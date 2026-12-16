@@ -1,0 +1,51 @@
+version = 1
+
+[execution]
+maxParallel = 2
+
+[resources]
+gpu = 1
+io = 1
+
+[operations."probe@1"]
+kind = "external"
+description = "Produce a finding"
+argv = ["probe"]
+outputs.text = { type = "string" }
+
+[operations."join@1"]
+kind = "external"
+description = "Combine two findings"
+argv = ["join-findings"]
+inputs.left = { type = "string" }
+inputs.right = { type = "string", enum = ["ok"] }
+outputs.report = { type = "string" }
+
+[operations."check@1"]
+kind = "command"
+argv = ["check-project"]
+
+[operations."review@1"]
+kind = "workflow"
+workflow = "review"
+
+[operations."objects@1"]
+kind = "external"
+argv = ["combine"]
+inputs.left = { type = "object" }
+inputs.right = { type = "object", required = ["from"] }
+outputs.result = { type = "object" }
+
+[operations."pair@1"]
+kind = "workflow"
+workflow = "pair"
+
+[operations."source@1"]
+kind = "external"
+argv = ["produce"]
+outputs.data = { type = "object" }
+
+[operations."count@1"]
+kind = "external"
+argv = ["count"]
+outputs.n = { type = "integer" }

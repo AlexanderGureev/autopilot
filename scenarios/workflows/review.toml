@@ -1,0 +1,13 @@
+version = 1
+
+[[nodes]]
+id = "draft"
+uses = "probe@1"
+resources = ["gpu"]
+
+[[nodes]]
+id = "verify"
+uses = "check@1"
+
+[outputs]
+text = { from = "draft.text" }

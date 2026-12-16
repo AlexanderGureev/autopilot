@@ -1,0 +1,45 @@
+[package]
+name = "autopilot"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+[[bin]]
+name = "autopilot"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+toml = "1"
+jsonschema = { version = "0.37", default-features = false, features = ["arbitrary-precision"] }
+schemars = "1"
+clap = { version = "4", features = ["derive"] }
+nix = { version = "0.31", features = ["signal"] }
+signal-hook = "0.4"
+tempfile = "3"
+
+[dev-dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "s"
+
+[[test]]
+name = "simulation"
+path = "tests/simulation.rs"
+harness = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+harness = false
+
+[[example]]
+name = "architecture"
+path = "tools/architecture.rs"

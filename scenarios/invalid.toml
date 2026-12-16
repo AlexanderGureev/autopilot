@@ -1,0 +1,13 @@
+responses = [
+  '{"status":"completed","message":"ok","outputs":{"text":"a","text":"b"}}',
+  '',
+  '{"status":"completed","message":"  "}',
+  '{"status":"completed","message":"ok","extra":1}',
+  '{"status":"completed","message":"ok","outputs":{}}',
+  '{"status":"completed","message":"ok","outputs":{"text":3}}',
+  '{"status":"completed","message":"ok","outputs":{"text":"ok","x":1}}',
+  '{"status":"completed","message":"ok"} {}',
+  '{"status":"blocked","message":"question","outputs":{"text":"ok"}}',
+  '{"status":"success","message":"wrong status"}',
+  '{"status":"completed","outputs":{"text":"ok"}}',
+]

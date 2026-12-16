@@ -1,0 +1,11 @@
+version = 1
+
+[operations."project.format@1"]
+description = "Print the format step"
+kind = "command"
+argv = ["/bin/echo", "format"]
+
+[operations."project.test@1"]
+description = "Print the test step"
+kind = "command"
+argv = ["/bin/echo", "test"]

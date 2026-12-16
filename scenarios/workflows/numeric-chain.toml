@@ -1,0 +1,10 @@
+version = 1
+
+[[nodes]]
+id = "count"
+uses = "count@1"
+
+[[nodes]]
+id = "first"
+uses = "check@1"
+when = { from = "count.n", eq = 0 }

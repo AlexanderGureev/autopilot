@@ -1,0 +1,152 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+pub(crate) type Map<T> = std::collections::BTreeMap<String, T>;
+pub(crate) type Values = Map<Value>;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Project {
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u8,
+    #[serde(default)]
+    pub execution: Execution,
+    #[serde(default)]
+    pub resources: Map<usize>,
+    #[serde(default)]
+    pub operations: Map<Declaration>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase", default)]
+pub(crate) struct Execution {
+    #[schemars(range(min = 1))]
+    pub max_parallel: usize,
+}
+
+impl Default for Execution {
+    fn default() -> Self {
+        Self { max_parallel: 1 }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Declaration {
+    Command {
+        description: Option<String>,
+        argv: Vec<String>,
+    },
+    External {
+        description: Option<String>,
+        argv: Vec<String>,
+        #[serde(default)]
+        inputs: Values,
+        #[serde(default)]
+        outputs: Values,
+    },
+    Workflow {
+        description: Option<String>,
+        workflow: String,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Workflow {
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u8,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub outputs: Map<Reference>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Node {
+    pub id: String,
+    pub uses: String,
+    #[serde(default)]
+    pub inputs: Map<Binding>,
+    #[serde(default)]
+    pub after: Vec<String>,
+    pub when: Option<Condition>,
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Binding {
+    From { from: String },
+    Literal { value: Value },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reference {
+    pub from: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Condition {
+    pub from: String,
+    pub eq: Value,
+}
+
+pub(super) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, String> {
+    let raw = toml::from_str::<toml::Value>(text)
+        .map_err(|e| format!("{file}: expected TOML: {}", e.message()))?;
+
+    check_json(&raw, file)?;
+
+    let data = serde_json::to_value(raw).map_err(|e| format!("{file}: {e}"))?;
+
+    serde_path_to_error::deserialize(&data).map_err(|e| {
+        let path = e.path().to_string();
+        let id = path
+            .strip_prefix("nodes[")
+            .and_then(|s| s.split_once(']'))
+            .and_then(|(s, _)| s.parse::<usize>().ok())
+            .and_then(|i| data["nodes"][i]["id"].as_str())
+            .unwrap_or("");
+
+        let hint = if path.contains("inputs.") {
+            " (expected { from = ... } or { value = ... })"
+        } else if path.contains("outputs.") {
+            " (expected { from = ... })"
+        } else {
+            ""
+        };
+
+        format!("{file} {id} {e}{hint}")
+    })
+}
+
+fn check_json(value: &toml::Value, path: &str) -> Result<(), String> {
+    match value {
+        toml::Value::Datetime(_) => {
+            return Err(format!("{path}: expected JSON value, got TOML date/time"));
+        }
+        toml::Value::Float(n) if !n.is_finite() => {
+            return Err(format!("{path}: expected finite number, got {n}"));
+        }
+        toml::Value::Table(t) => {
+            for (k, v) in t {
+                check_json(v, &format!("{path}.{k}"))?;
+            }
+        }
+        toml::Value::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                check_json(v, &format!("{path}[{i}]"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

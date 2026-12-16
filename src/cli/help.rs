@@ -1,0 +1,281 @@
+use std::fmt::Write;
+
+use schemars::schema_for;
+use serde_json::{Value, json};
+
+use crate::app::{Catalog, InputSchema, Map, Operation, Plan, Project, Workflow, protocol};
+
+const GUIDE: &str = r#"1. В корне проекта вызовите autopilot get workflows и autopilot get workflows checks.
+2. Если checks нет, посмотрите autopilot get operations и autopilot get operations project.format@1.
+   Программы объявлены в autopilot.toml. Используйте только доступные версии.
+   Пример workflows/checks.toml при наличии двух операций
+
+version = 1
+[[nodes]]
+id = "format"
+uses = "project.format@1"
+[[nodes]]
+id = "test"
+uses = "project.test@1"
+after = ["format"]
+
+3. Проверьте autopilot plan --workflow checks. Если after ссылается на fmt, замените его на format.
+   after задаёт порядок. inputs.doc = { from = "draft.text" } передаёт результат и задаёт зависимость.
+   { from = "input.topic" } читает вход графа, { value = "ru" } даёт литерал.
+   when = { from = "audit.count", eq = 0 } проверяет результат. Схемы — autopilot get plan.
+4. autopilot simulate --workflow checks остановится перед ответом (autopilot get simulate).
+   При поручении на исполнение запустите autopilot run --workflow checks (autopilot get run).
+Справка — autopilot get commands и autopilot get events. Для машинного ответа добавьте --json."#;
+
+const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужен ответ, 4 отмена";
+
+pub(crate) fn get(
+    topic: Option<&str>,
+    name: Option<&str>,
+    catalog: Option<&Catalog>,
+    scenarios: &[&str],
+) -> Result<Value, String> {
+    if name.is_some() && !matches!(topic, Some("workflows" | "operations")) {
+        return Err("unexpected detail name. See autopilot get commands".into());
+    }
+
+    let Some(topic) = topic else {
+        return Ok(json!(format!(
+            "Autopilot {}\n{GUIDE}",
+            env!("CARGO_PKG_VERSION")
+        )));
+    };
+
+    let mut data = match topic {
+        "commands" => {
+            return Ok(json!({
+                "get":"руководство и каталог","plan":"проверить и показать план",
+                "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте"
+            }));
+        }
+        "events" => {
+            return Ok(json!({
+                "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions.",
+                "event.type":{"begin":"старт","cancel":"запрос остановки","finished":"attemptId, outcome, diagnostics"},
+                "actions.type":{"start":"nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
+                "outcome.status":["completed","failed","blocked","cancelled"],
+                "state":"nodes, waits и result. Успех содержит outputs, отказ содержит reason.",
+                "status":{"waiting":"ожидание","active":"открытый граф","running":"получена попытка",
+                    "held":"запрет предшественника","skipped":"условие ложно","succeeded":"принято",
+                    "blocked":"решение владельца","failed":"ошибка","cancelled":"отмена"}
+            }));
+        }
+        "workflows" => return workflows(catalog.unwrap(), name),
+        "operations" => return operations(catalog.unwrap(), name),
+        "get" => json!({
+            "usage":"autopilot get [commands|get|plan|simulate|run|events|operations [uses]|workflows [имя]] [--json]",
+            "example":"autopilot get workflows checks",
+            "errors":"Проверьте точное имя через get operations или get workflows. Каталог требует корректный TOML."
+        }),
+        "plan" => json!({
+            "usage":"autopilot plan --workflow ИМЯ [--input СТРОКА] [--graph | --json]",
+            "example":"autopilot plan --workflow checks --graph",
+            "errors":"Исправьте порт по get operations, укажите доступную версию, уберите циклы. --graph выдаёт Markdown со сворачиваемыми группами.",
+            "schemas":{"version":1,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)}
+        }),
+        "run" => json!({
+            "usage":"autopilot run --workflow ИМЯ [--input СТРОКА] [--json]",
+            "example":"autopilot run --workflow checks",
+            "errors":"Проверьте PATH и права запуска. external требует exit 0 и один UTF-8 JSON без пояснений в stdout. Диагностика в stderr. При blocked сохраните вопрос, продолжения нет.",
+            "schemas":{"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)}
+        }),
+        "simulate" => json!({
+            "usage":"autopilot simulate (--workflow ИМЯ [--input СТРОКА] | --scenario ИМЯ [--seed N]) [--json]",
+            "example":"autopilot simulate --scenario parallel-join --seed 42 --json",
+            "errors":"Для workflow ожидаемый ответ указан в waitingFor. Для сценария совпадение даёт 0 даже при ожидаемой ошибке графа. Для повтора используйте тот же seed (по умолчанию 0). Пробы missing-response, foreign-attempt и deadline намеренно дают 1.",
+            "scenarios":scenarios
+        }),
+        _ => return Err(format!("unknown topic {topic}. See autopilot get commands")),
+    };
+
+    data["exitCodes"] = json!(EXITS);
+    Ok(data)
+}
+
+fn example_value(schema: &Value) -> Value {
+    if let Some(v) = schema
+        .get("const")
+        .or_else(|| schema["enum"].get(0))
+        .or_else(|| schema.get("default"))
+    {
+        return v.clone();
+    }
+
+    if let Some(parts) = schema["allOf"].as_array() {
+        for part in parts {
+            let candidate = example_value(part);
+
+            if InputSchema::Single(schema.clone())
+                .validate(&candidate)
+                .is_ok()
+            {
+                return candidate;
+            }
+        }
+    }
+
+    let target = schema["$ref"]
+        .as_str()
+        .and_then(|s| s.strip_prefix('#'))
+        .and_then(|pointer| schema.pointer(pointer))
+        .unwrap_or(schema);
+
+    if let Some(pattern) = target["pattern"].as_str() {
+        return json!(pattern.trim_start_matches('^').trim_end_matches('$'));
+    }
+
+    match schema["type"].as_str() {
+        Some("object") => {
+            let mut object = json!({});
+
+            if let Some(required) = schema["required"].as_array() {
+                for key in required.iter().filter_map(Value::as_str) {
+                    object[key] = example_value(&schema["properties"][key]);
+                }
+            }
+            object
+        }
+        Some("array") => json!([]),
+        Some("integer" | "number") => json!(0),
+        Some("boolean") => json!(false),
+        _ => json!("example"),
+    }
+}
+
+fn sample(port: &InputSchema) -> Option<Value> {
+    port.schemas()
+        .iter()
+        .map(example_value)
+        .find(|v| port.validate(v).is_ok())
+}
+
+fn node(uses: &str, inputs: &Map<InputSchema>) -> String {
+    let mut text = format!("[[nodes]]\nid = \"step\"\nuses = {uses:?}\n");
+
+    for (key, schema) in inputs {
+        if let Some(value) = sample(schema)
+            && let Ok(literal) = toml::Value::try_from(&value)
+        {
+            writeln!(text, "inputs.{key:?} = {{ value = {literal} }}").unwrap();
+        } else {
+            writeln!(
+                text,
+                "# Шаблон. Замените source.port ссылкой на подходящий выход."
+            )
+            .unwrap();
+            writeln!(text, r#"inputs.{key:?} = {{ from = "source.port" }}"#).unwrap();
+        }
+    }
+
+    text
+}
+
+fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
+    let Some(name) = name else {
+        return Ok(Value::Array(catalog.graphs.iter().map(|(name,g)|{
+            json!({"name":name,"description":g.source.description,"inputs":g.source.inputs,"version":g.source.version})
+        }).collect()));
+    };
+
+    let g = catalog
+        .graphs
+        .get(name)
+        .ok_or_else(|| format!("unknown workflow {name}. See autopilot get workflows"))?;
+    let mut entry = json!({"name":name,"version":g.source.version,"inputs":g.contract.inputs,"outputs":g.contract.outputs});
+
+    if let Some(desc) = &g.source.description {
+        entry["description"] = json!(desc);
+    }
+
+    let uses: Vec<_> = catalog
+        .definitions
+        .iter()
+        .filter_map(|(key, def)| {
+            matches!(&def.operation,Operation::Workflow{workflow} if workflow==name).then_some(key)
+        })
+        .collect();
+
+    entry["uses"] = json!(uses);
+
+    match g.direct() {
+        Ok(port) => {
+            let input = port.map_or_else(String::new, |p| {
+                let schema = &g.contract.inputs[p];
+                if let Some(Value::String(s)) = sample(schema) {
+                    format!(" --input='{}'", s.replace('\'', "'\"'\"'"))
+                } else {
+                    entry["template"] = json!("Подставьте строку по схеме inputs");
+                    " --input='<значение>'".into()
+                }
+            });
+            entry["direct"] = json!(true);
+            let separator = if name.starts_with('-') { "=" } else { " " };
+            entry["example"] = json!(format!("autopilot plan --workflow{separator}{name}{input}"));
+        }
+        Err(reason) => {
+            entry["direct"] = json!(false);
+            entry["reason"] = json!(reason);
+            let key = uses.first().map_or_else(
+                || {
+                    (1..)
+                        .map(|v| format!("project.{name}@{v}"))
+                        .find(|key| !catalog.definitions.contains_key(key))
+                        .unwrap()
+                },
+                |s| s.to_string(),
+            );
+            let caller = std::iter::once("caller".to_owned())
+                .chain((2..).map(|n| format!("caller{n}")))
+                .find(|s| !catalog.graphs.contains_key(s))
+                .unwrap();
+
+            if uses.is_empty() {
+                entry["autopilot.toml"] = json!(format!(
+                    "[operations.\"{key}\"]\nkind = \"workflow\"\nworkflow = \"{name}\""
+                ));
+            }
+
+            entry[format!("workflows/{caller}.toml")] =
+                json!(format!("version = 1\n{}", node(&key, &g.contract.inputs)));
+            entry["example"] = json!(format!("autopilot plan --workflow {caller}"));
+        }
+    }
+
+    Ok(entry)
+}
+
+fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
+    let Some(uses) = name else {
+        return Ok(Value::Array(catalog.definitions.iter().map(|(uses,def)|{
+            json!({"uses":uses,"description":def.description,"kind":json!(def.operation)["kind"]})
+        }).collect()));
+    };
+
+    let def = catalog.definitions.get(uses).ok_or_else(|| {
+        format!("unknown operation or version {uses}. See autopilot get operations")
+    })?;
+    let mut entry = json!({"uses":uses,"kind":json!(def.operation)["kind"],"inputs":def.contract.inputs,
+        "outputs":def.contract.outputs,"example":node(uses,&def.contract.inputs)});
+
+    if let Some(desc) = &def.description {
+        entry["description"] = json!(desc);
+    }
+
+    if let Some(argv) = def.operation.argv() {
+        entry["executor"] = json!(argv[0]);
+        entry["permissions"] = json!(
+            "Фиксированный argv в корне проекта, права текущего пользователя. Все объявленные порты обязательны."
+        );
+    } else if let Operation::Workflow { workflow } = &def.operation {
+        entry["workflow"] = json!(workflow);
+        entry["permissions"] =
+            json!("Только действия вложенного графа. Выходы доступны после его успеха.");
+    }
+
+    Ok(entry)
+}

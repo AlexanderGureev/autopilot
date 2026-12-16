@@ -1,0 +1,24 @@
+version = 1
+
+[[nodes]]
+id = "P"
+uses = "probe@1"
+
+[[nodes]]
+id = "A"
+uses = "join@1"
+inputs.left = { value = "ok" }
+inputs.right = { from = "P.text" }
+resources = ["gpu"]
+
+[[nodes]]
+id = "B"
+uses = "check@1"
+after = ["P"]
+resources = ["gpu", "io"]
+
+[[nodes]]
+id = "C"
+uses = "check@1"
+after = ["P"]
+resources = ["io"]

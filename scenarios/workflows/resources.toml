@@ -1,0 +1,29 @@
+version = 1
+
+[[nodes]]
+id = "D"
+uses = "check@1"
+resources = ["gpu"]
+
+[[nodes]]
+id = "C"
+uses = "check@1"
+resources = ["gpu"]
+
+[[nodes]]
+id = "A"
+uses = "check@1"
+resources = ["gpu"]
+
+[[nodes]]
+id = "B"
+uses = "check@1"
+resources = ["gpu"]
+
+[[nodes]]
+id = "E"
+uses = "check@1"
+
+[[nodes]]
+id = "F"
+uses = "check@1"

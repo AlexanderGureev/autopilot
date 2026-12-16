@@ -1,0 +1,19 @@
+version = 1
+description = "Wait for both findings before reporting"
+
+[[nodes]]
+id = "B"
+uses = "probe@1"
+
+[[nodes]]
+id = "A"
+uses = "probe@1"
+
+[[nodes]]
+id = "C"
+uses = "join@1"
+inputs.left = { from = "A.text" }
+inputs.right = { from = "B.text" }
+
+[outputs]
+report = { from = "C.report" }

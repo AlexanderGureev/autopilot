@@ -1,0 +1,19 @@
+version = 1
+
+[[nodes]]
+id = "001"
+uses = "source@1"
+
+[[nodes]]
+id = "verify"
+uses = "check@1"
+
+[[nodes]]
+id = "combine"
+uses = "pair@1"
+after = ["verify"]
+inputs.a = { from = "001.data" }
+inputs.b = { value = { from = "draft.text" } }
+
+[outputs]
+result = { from = "combine.out" }

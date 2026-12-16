@@ -1,0 +1,56 @@
+[checks]
+format = { stdout = "format\n" }
+test = { stdout = "test\n" }
+
+[parallel-join]
+A = { delay = 2, stdout = '{"status":"completed","message":"A","outputs":{"text":"ok"}}' }
+B = { delay = 5, stdout = '{"status":"completed","message":"B","outputs":{"text":"ok"}}' }
+C = { stdout = '{"status":"completed","message":"done","outputs":{"report":"ready"}}' }
+
+[nested-join]
+"A/draft" = { delay = 1, stdout = '{"status":"completed","message":"draft","outputs":{"text":"ok"}}' }
+"A/verify" = { delay = 8 }
+"B/draft" = { delay = 1, stdout = '{"status":"completed","message":"draft","outputs":{"text":"ok"}}' }
+"B/verify" = { delay = 2 }
+C = { stdout = '{"status":"completed","message":"done","outputs":{"report":"ready"}}' }
+
+[resources]
+A = { error = "cannot start" }
+B = { delay = 1, cancelled = true }
+C = { delay = 2, exit = 1 }
+D = { delay = 1 }
+E = { delay = 6 }
+F = { delay = 1 }
+
+[conditions]
+gate = { stdout = '{"status":"completed","message":"gate","outputs":{"text":"no"}}' }
+C = {}
+
+[bindings]
+001 = { delay = 1, stdout = '{"status":"completed","message":"source","outputs":{"data":{"id":"001"}}}' }
+verify = { delay = 4 }
+"combine/inner" = { stdout = '{"status":"completed","message":"ok","outputs":{"result":{"id":"001"}}}' }
+
+[protocol]
+one = { stdout = '{"status":"completed","message":"ok","outputs":{"text":"ok"}}' }
+
+[enum]
+B = { stdout = '{"status":"completed","message":"B","outputs":{"text":"wrong"}}' }
+
+[blocked]
+one = { stdout = '{"status":"blocked","message":"1. Decide?\n\n| A | B |\n|---|---|\n| x | y |\n\nChoose A."}' }
+
+[numeric-chain]
+count = { stdout = '{"status":"completed","message":"count","outputs":{"n":0.0}}' }
+first = { error = "start failure" }
+
+[invalid-resource]
+P = { stdout = '{"status":"completed","message":"bad data","outputs":{"text":"wrong"}}' }
+B = { delay = 2 }
+C = { delay = 1 }
+
+[precision]
+count = { stdout = '{"status":"completed","message":"count","outputs":{"n":1e-400}}' }
+
+[large-decimal]
+count = { stdout = '{"status":"completed","message":"count","outputs":{"n":9007199254740992.5}}' }

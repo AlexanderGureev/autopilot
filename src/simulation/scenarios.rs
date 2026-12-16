@@ -1,0 +1,444 @@
+use serde_json::{Value, json};
+
+use super::{Event, Map, Reply, Session, Simulation};
+use crate::app::{Catalog, Intent, Status};
+
+pub(crate) const NAMES: &[&str] = &[
+    "checks",
+    "parallel-join",
+    "parallel-failure",
+    "nested-join",
+    "nested-failure",
+    "invalid-resource",
+    "precision",
+    "large-decimal",
+    "numeric-chain",
+    "resources",
+    "cancel",
+    "conditions",
+    "missing-input",
+    "missing-condition",
+    "missing-output",
+    "skip-call",
+    "bindings",
+    "enum",
+    "protocol",
+    "blocked",
+    "missing-response",
+    "foreign-attempt",
+    "deadline",
+];
+
+pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
+    let mut simulation = Simulation {
+        run_id: format!("{name}-{seed}"),
+        ..Default::default()
+    };
+    let plan = fixture(name, seed, &mut simulation)?;
+    let mut session = Session::new(plan);
+
+    let result = session.drive(&mut simulation).and_then(|()| {
+        if let Some(missing) = simulation.missing {
+            return Err(format!("expected reply, got no fixture for {missing}"));
+        }
+
+        session.replay()?;
+        verify(name, &session)
+    });
+
+    if let Err(reason) = result {
+        let events: Vec<_> = session
+            .history
+            .iter()
+            .map(|r| json!({"time":r.time,"event":r.event,"actions":r.actions}))
+            .collect();
+
+        return Err(format!(
+            "{name} seed {seed}: first mismatch: expected scenario contract, got {reason}. Events: {}. Repeat: autopilot simulate --scenario {name} --seed {seed} --json",
+            json!(events)
+        ));
+    }
+
+    let mut report = session.report();
+    report["scenario"] = json!(name);
+    report["seed"] = json!(seed);
+    Ok(report)
+}
+
+fn fixture(name: &str, seed: u64, sim: &mut Simulation) -> Result<super::Plan, String> {
+    let workflow = match name {
+        "precision" | "large-decimal" => "numeric-chain",
+        "parallel-failure" | "enum" | "cancel" => "parallel-join",
+        "nested-failure" | "skip-call" => "nested-join",
+        "missing-condition" | "missing-input" | "missing-output" => "conditions",
+        "blocked" | "foreign-attempt" | "missing-response" | "deadline" => "protocol",
+        other => other,
+    };
+
+    let mut answers: Map<Map<Reply>> =
+        toml::from_str(include_str!("../../scenarios/answers.toml")).map_err(|e| format!("{e}"))?;
+    sim.replies = answers.remove(workflow).ok_or("missing scenario data")?;
+
+    let mut files: Map<String> = Map::from([
+        (
+            "checks".into(),
+            include_str!("../../examples/checks/workflows/checks.toml").into(),
+        ),
+        (
+            "parallel-join".into(),
+            include_str!("../../scenarios/workflows/parallel-join.toml").into(),
+        ),
+        (
+            "nested-join".into(),
+            include_str!("../../scenarios/workflows/nested-join.toml").into(),
+        ),
+        (
+            "review".into(),
+            include_str!("../../scenarios/workflows/review.toml").into(),
+        ),
+        (
+            "conditions".into(),
+            include_str!("../../scenarios/workflows/conditions.toml").into(),
+        ),
+        (
+            "resources".into(),
+            include_str!("../../scenarios/workflows/resources.toml").into(),
+        ),
+        (
+            "protocol".into(),
+            include_str!("../../scenarios/workflows/protocol.toml").into(),
+        ),
+        (
+            "bindings".into(),
+            include_str!("../../scenarios/workflows/bindings.toml").into(),
+        ),
+        (
+            "pair".into(),
+            include_str!("../../scenarios/workflows/pair.toml").into(),
+        ),
+    ]);
+
+    files.insert(
+        "numeric-chain".into(),
+        include_str!("../../scenarios/workflows/numeric-chain.toml").into(),
+    );
+
+    files.insert(
+        "invalid-resource".into(),
+        include_str!("../../scenarios/workflows/invalid-resource.toml").into(),
+    );
+
+    let project = if workflow == "checks" {
+        let checks = files.remove(workflow).unwrap();
+        files = Map::from([(workflow.into(), checks)]);
+        include_str!("../../examples/checks/autopilot.toml")
+    } else {
+        files.remove("checks");
+        include_str!("../../scenarios/autopilot.toml")
+    };
+
+    if workflow == "parallel-join" && seed % 2 == 1 {
+        sim.replies.get_mut("A").unwrap().delay = 7;
+    }
+
+    if workflow == "nested-join" && seed % 2 == 1 {
+        let review = files.get_mut("review").unwrap();
+        *review = review.replace("draft", "renamed");
+
+        for call in ["A", "B"] {
+            let reply = sim.replies.remove(&format!("{call}/draft")).unwrap();
+            sim.replies.insert(format!("{call}/renamed"), reply);
+        }
+    }
+
+    if let Some(overrides) = answers.remove(name) {
+        sim.replies.extend(overrides);
+    }
+
+    let graph = files.get_mut(workflow).unwrap();
+
+    match name {
+        "numeric-chain" => {
+            let mut predecessor = "first".to_owned();
+
+            for i in 1..=16 {
+                graph.push_str(&format!(
+                    "\n[[nodes]]\nid='n{i}'\nuses='check@1'\nafter=['{predecessor}']\n"
+                ));
+                predecessor = format!("n{i}");
+            }
+        }
+        "parallel-failure" => {
+            let a = sim.replies.get_mut("A").unwrap();
+
+            if seed.is_multiple_of(3) {
+                a.error = Some("start failure".into());
+            } else {
+                a.exit = 1;
+            }
+        }
+        "nested-failure" => {
+            // Let both drafts finish before A's independent verification fails.
+            *graph = graph.replace("resources = [\"gpu\"]", "");
+            sim.replies.get_mut("A/verify").unwrap().exit = 1;
+        }
+        "skip-call" => {
+            *graph = graph.replace(
+                "id = \"A\"",
+                "id = \"A\"\nwhen = { from = \"B.text\", eq = \"never\" }",
+            );
+        }
+        "cancel" => {
+            sim.pending.insert((1, String::new()), Event::Cancel);
+        }
+        "missing-input" | "missing-condition" => {
+            let mut source = toml::from_str::<toml::Table>(graph).map_err(|e| e.to_string())?;
+            let node = source["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|n| n["id"].as_str() == Some("B"))
+                .unwrap()
+                .as_table_mut()
+                .unwrap();
+
+            if name == "missing-input" {
+                node.remove("when");
+            } else {
+                node["when"]["from"] = "A.text".into();
+            }
+
+            *graph = toml::to_string(&source).map_err(|e| e.to_string())?;
+        }
+        "missing-output" => graph.push_str("\n[outputs]\nrequired = { from = \"A.text\" }\n"),
+        "protocol" => {
+            let data: Map<Vec<String>> =
+                toml::from_str(include_str!("../../scenarios/invalid.toml"))
+                    .map_err(|e| e.to_string())?;
+            let cases = &data["responses"];
+            sim.replies.get_mut("one").unwrap().stdout =
+                cases[(seed as usize) % cases.len()].clone();
+        }
+        "foreign-attempt" => sim.replies.get_mut("one").unwrap().foreign = true,
+        "missing-response" => sim.replies.clear(),
+        "deadline" => sim.replies.get_mut("one").unwrap().delay = 60_001,
+        _ => {}
+    }
+
+    Catalog::read(project, &files)?.plan("/simulation".into(), workflow, None)
+}
+
+fn verify(name: &str, session: &Session) -> Result<(), String> {
+    let mut starts = Map::new();
+    let mut accepted = Map::new();
+    let mut stops = Vec::new();
+
+    for (i, record) in session.history.iter().enumerate() {
+        for (id, status) in &record.changes {
+            if matches!(status, Status::Succeeded { .. }) {
+                accepted.insert(id.clone(), i);
+            }
+        }
+
+        for action in &record.actions {
+            match action {
+                Intent::Start(a) => {
+                    if starts.insert(a.node_id.clone(), (i, a)).is_some() {
+                        return Err(format!(
+                            "expected one start of {}, got duplicate",
+                            a.node_id
+                        ));
+                    }
+                }
+                Intent::Stop { attempt_id } => stops.push(attempt_id),
+            }
+        }
+    }
+
+    let draft = if session.plan.nodes.contains_key("A/draft") {
+        "draft"
+    } else {
+        "renamed"
+    };
+    let a = format!("A/{draft}");
+    let b = format!("B/{draft}");
+    let (code, expected): (u8, Vec<&str>) = match name {
+        "precision" | "large-decimal" => (1, vec!["count"]),
+        "numeric-chain" => (1, vec!["count", "first"]),
+        "invalid-resource" => (1, vec!["P", "B", "C"]),
+        "checks" => (0, vec!["format", "test"]),
+        "parallel-join" => (0, vec!["A", "B", "C"]),
+        "parallel-failure" | "enum" => (1, vec!["A", "B"]),
+        "nested-join" => (0, vec![&a, "A/verify", &b, "B/verify", "C"]),
+        "nested-failure" => (1, vec![&a, "A/verify", &b, "B/verify"]),
+        "skip-call" => (1, vec![&b, "B/verify"]),
+        "cancel" => (4, vec!["A", "B"]),
+        "resources" => (4, vec!["A", "B", "C", "D", "E", "F"]),
+        "conditions" => (0, vec!["gate", "C"]),
+        "missing-output" => (1, vec!["gate", "C"]),
+        "missing-input" | "missing-condition" => (1, vec!["gate"]),
+        "bindings" => (0, vec!["001", "verify", "combine/inner"]),
+        "protocol" => (1, vec!["one"]),
+        "blocked" => (3, vec!["one"]),
+        _ => return Err("expected rejection, got successful execution".into()),
+    };
+
+    if expected.len() != starts.len() || expected.iter().any(|id| !starts.contains_key(*id)) {
+        return Err(format!(
+            "expected starts {expected:?}, got {:?}",
+            starts.keys()
+        ));
+    }
+
+    if session.exit_code() != code {
+        return Err(format!("expected exit {code}, got {}", session.exit_code()));
+    }
+
+    let after = |id: &str, producer: &str| -> Result<(), String> {
+        if accepted.get(producer).is_none_or(|&i| i > starts[id].0) {
+            return Err(format!(
+                "expected {id} after {producer} success, got start at {}",
+                starts[id].0
+            ));
+        }
+        Ok(())
+    };
+
+    let report = session.report();
+    let state = &report["state"];
+    let reason = |id: &str| state["nodes"][id]["reason"].as_str().unwrap_or_default();
+
+    match name {
+        "nested-failure" => {
+            let failed = session
+                .history
+                .iter()
+                .position(|r| matches!(r.changes.get("A/verify"), Some(Status::Failed { .. })))
+                .ok_or("expected late A/verify failure")?;
+
+            for id in [a.as_str(), b.as_str(), "B"] {
+                if accepted.get(id).is_none_or(|i| *i >= failed) {
+                    return Err(format!(
+                        "expected {id} success before failure at event {failed}, got {accepted:?}"
+                    ));
+                }
+            }
+        }
+        "enum" if !reason("C").contains("enum") || !accepted.contains_key("B") => {
+            return Err(format!(
+                "expected producer success and C enum rejection, got {state}"
+            ));
+        }
+        "blocked"
+            if reason("one") != "1. Decide?\n\n| A | B |\n|---|---|\n| x | y |\n\nChoose A." =>
+        {
+            return Err(format!("expected complete Markdown, got {}", reason("one")));
+        }
+        "missing-input" | "missing-condition" if !reason("B").contains("A.text") => {
+            return Err(format!("expected missing A.text, got {}", reason("B")));
+        }
+        "missing-output"
+            if !state["result"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("required output")) =>
+        {
+            return Err(format!("expected unavailable required output, got {state}"));
+        }
+        "precision" | "large-decimal"
+            if !reason("count").contains("integer")
+                || !report["history"][1]["event"]["outcome"]["outputs"]["n"].is_number() =>
+        {
+            return Err(format!(
+                "expected rejection of fractional value, got {state}"
+            ));
+        }
+        "numeric-chain" => {
+            let reason = state["nodes"]["n16"]["reason"].as_str().unwrap_or_default();
+
+            if reason.matches("first").count() != 1
+                || !reason.contains("start failure")
+                || reason.contains('\\')
+            {
+                return Err(format!(
+                    "expected unescaped root cause, got {} bytes",
+                    reason.len()
+                ));
+            }
+        }
+        "invalid-resource" => after("C", "B")?,
+        "checks" => after("test", "format")?,
+        "parallel-join" | "nested-join" => {
+            if state["result"]["outputs"]["report"]["value"] != "ready" {
+                return Err(format!("expected ready report, got {}", state["result"]));
+            }
+
+            after("C", "A")?;
+            after("C", "B")?;
+
+            let inputs = &starts["C"].1.inputs;
+            let (left, right) = if name == "parallel-join" {
+                ("A", "B")
+            } else {
+                (a.as_str(), b.as_str())
+            };
+
+            for (port, source) in [("left", left), ("right", right)] {
+                let value = inputs
+                    .get(port)
+                    .ok_or_else(|| format!("expected input {port}, got {inputs:?}"))?;
+
+                if value.value != "ok"
+                    || value.source != format!("{source}.text")
+                    || value.attempt_id.as_ref() != Some(&starts[source].1.attempt_id)
+                {
+                    return Err(format!("expected ok from {source}, got {value:?}"));
+                }
+            }
+        }
+        "parallel-failure" if !accepted.contains_key("B") => {
+            return Err("expected independent B success".into());
+        }
+        "resources" => {
+            let times: Vec<_> = ["A", "B", "C", "D", "E", "F"]
+                .map(|id| session.history[starts[id].0].time)
+                .into();
+
+            if times != [0, 0, 1, 3, 0, 4] || starts["B"].0 == 0 || !accepted.contains_key("D") {
+                return Err(format!(
+                    "expected GPU handoffs at [0,0,1,3] and slots at [0,4], got {times:?}"
+                ));
+            }
+        }
+        "cancel" if stops.len() != 2 => {
+            return Err(format!("expected two stop actions, got {stops:?}"));
+        }
+        "bindings" => {
+            after("combine/inner", "001")?;
+            after("combine/inner", "verify")?;
+
+            let inputs = &starts["combine/inner"].1.inputs;
+
+            if inputs
+                .get("left")
+                .is_none_or(|v| v.value != json!({"id":"001"}))
+                || inputs.get("right").is_none_or(|v| {
+                    v.source != "combine.inputs.b" || v.value != json!({"from":"draft.text"})
+                })
+                || state["result"]["outputs"]["result"]["value"] != json!({"id":"001"})
+            {
+                return Err(format!(
+                    "expected both objects and exported result, got {inputs:?}"
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    if matches!(name, "parallel-join" | "parallel-failure")
+        && (starts["A"].0 != 0 || starts["B"].0 != 0)
+    {
+        return Err("expected overlapping A and B".into());
+    }
+
+    Ok(())
+}

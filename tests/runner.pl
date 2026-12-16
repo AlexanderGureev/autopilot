@@ -1,0 +1,24 @@
+use strict;
+use warnings;
+use JSON::PP;
+
+die if exists $ENV{TEST_SECRET};
+die unless @ARGV == 3 && $ARGV[0] eq 'two words' && $ARGV[1] eq '$(touch unexpected)' && $ARGV[2] eq '';
+
+# Both pipes must drain before the program can consume the large request.
+for (1 .. 128) {
+    print STDOUT ' ' x 4096;
+    print STDERR 'D' x 4096;
+}
+
+my $raw = do { local $/; <STDIN> };
+my $request = decode_json($raw);
+open(my $file, '>', "$ENV{AUTOPILOT_OUTPUT_DIR}/request") or die;
+print $file $raw;
+close $file or die;
+
+print encode_json({
+    status => 'completed',
+    message => "1. line\n\n| table |\n|---|\n| x |",
+    outputs => {size => length($request->{inputs}->{raw})}
+});

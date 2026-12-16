@@ -1,0 +1,11 @@
+version = 1
+inputs = ["a", "b"]
+
+[[nodes]]
+id = "inner"
+uses = "objects@1"
+inputs.left = { from = "input.a" }
+inputs.right = { from = "input.b" }
+
+[outputs]
+out = { from = "inner.result" }

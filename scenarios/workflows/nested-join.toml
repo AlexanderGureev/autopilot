@@ -1,0 +1,19 @@
+version = 1
+
+[[nodes]]
+id = "A"
+uses = "review@1"
+resources = ["gpu"]
+
+[[nodes]]
+id = "B"
+uses = "review@1"
+
+[[nodes]]
+id = "C"
+uses = "join@1"
+inputs.left = { from = "A.text" }
+inputs.right = { from = "B.text" }
+
+[outputs]
+report = { from = "C.report" }

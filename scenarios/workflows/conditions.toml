@@ -1,0 +1,22 @@
+version = 1
+
+[[nodes]]
+id = "gate"
+uses = "probe@1"
+
+[[nodes]]
+id = "A"
+uses = "probe@1"
+when = { from = "gate.text", eq = "yes" }
+
+[[nodes]]
+id = "B"
+uses = "join@1"
+when = { from = "gate.text", eq = "yes" }
+inputs.left = { from = "A.text" }
+inputs.right = { value = "ok" }
+
+[[nodes]]
+id = "C"
+uses = "check@1"
+after = ["B"]

@@ -1,0 +1,11 @@
+version = 1
+description = "Run format, then test"
+
+[[nodes]]
+id = "format"
+uses = "project.format@1"
+
+[[nodes]]
+id = "test"
+uses = "project.test@1"
+after = ["format"]
