@@ -5,7 +5,13 @@ use serde_json::{Value, json};
 
 use crate::app::{Catalog, InputSchema, Map, Operation, Plan, Project, Workflow, protocol};
 
-const GUIDE: &str = r#"1. В корне проекта вызовите autopilot get workflows и autopilot get workflows checks.
+const GUIDE: &str = r#"Выберите режим. Прямой граф работает и без Git. Укажите --workflow для plan, simulate, run и status.
+Для очереди откройте корень локальной ветки. Выполните autopilot available, затем autopilot get add.
+Предпросмотр назначения — autopilot add <спека> --workflow implement --dry-run. Запись — add без --dry-run.
+Проверьте autopilot queue и autopilot plan. Только отдельный autopilot run начинает исполнение очереди.
+
+Прямой граф
+1. В корне проекта вызовите autopilot get workflows и autopilot get workflows checks.
 2. Если checks нет, посмотрите autopilot get operations и autopilot get operations project.format@1.
    Программы объявлены в autopilot.toml. Используйте только доступные версии.
    Пример workflows/checks.toml при наличии двух операций
@@ -55,6 +61,7 @@ pub(crate) fn get(
     let mut data = match topic {
         "commands" => {
             return Ok(json!({
+                "available":"источник ветки","queue":"задания текущей ветки","add":"поставить без запуска","move":"изменить приоритет","remove":"снять назначение",
                 "get":"руководство и каталог","plan":"проверить и показать план",
                 "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте",
                 "status":"сводка","inspect":"детали задания или узла","why":"причины ожидания",
@@ -63,17 +70,29 @@ pub(crate) fn get(
                 "inbox":"ожидающие запросы","show":"раунд","answer":"ответ владельца"
             }));
         }
+        "available" | "queue" => {
+            json!({"usage":format!("autopilot {topic} [--json]"),"result":"available показывает спеки, расхождения, препятствия и ручную работу. queue показывает задания, приоритет, связи, барьеры и состояние."})
+        }
+        "add" => {
+            json!({"usage":"autopilot add <спеки...> [--workflow ИМЯ] [--with-deps] | add --all | add <спека> --replace | add --workflow ИМЯ [--input СТРОКА]","options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. add изменяет очередь, для запуска используйте отдельный run.","example":"autopilot add <спека> --workflow implement --dry-run"})
+        }
+        "move" => {
+            json!({"usage":"autopilot move jobId (--first | --before jobId)","result":"Меняет приоритет ожидающего задания с сохранением зависимостей и барьеров."})
+        }
+        "remove" => {
+            json!({"usage":"autopilot remove jobId [--abandon]","result":"Снять ожидающее задание или сверенное остановленное без потребителей. Материалы сохраняются."})
+        }
         "events" => {
             return Ok(json!({
                 "usage":"autopilot events --run ID --since N --json",
                 "example":"autopilot events --run r42 --since 2 --json | jq -c '.data | [.cursor,.event.type]'",
                 "cursor":"JSONL, один документ версии 1 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions.",
-                "event.type":{"begin":"старт","cancel":"окончательная отмена","pause":"запрет новых выдач",
+                "event.type":{"revise":"неизменяемая ревизия плана","begin":"старт","cancel":"окончательная отмена","pause":"запрет новых выдач",
                     "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
                     "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
                 "actions.type":{"start":"nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
-                "outcome.status":["completed","failed","blocked","cancelled","unstarted","unknown","lost"],
+                "outcome.status":["fact","completed","failed","blocked","cancelled","unstarted","unknown","lost"],
                 "state":"nodes, waits и result. Успех содержит outputs, отказ содержит reason.",
                 "status":{"waiting":"ожидание","active":"открытый граф","running":"получена попытка",
                     "held":"запрет предшественника","skipped":"условие ложно","succeeded":"принято",
@@ -88,13 +107,13 @@ pub(crate) fn get(
             "errors":"Проверьте точное имя через get operations или get workflows. Каталог требует корректный TOML."
         }),
         "plan" => json!({
-            "usage":"autopilot plan --workflow ИМЯ [--input СТРОКА] [--graph | --json]",
+            "usage":"autopilot plan [--workflow ИМЯ [--input СТРОКА]] [--graph | --json]",
             "example":"autopilot plan --workflow checks --graph",
             "errors":"Исправьте порт по get operations, укажите доступную версию, уберите циклы. --graph выдаёт Markdown со сворачиваемыми группами.",
             "schemas":{"version":1,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)}
         }),
         "status" => {
-            json!({"usage":"autopilot status (--workflow ИМЯ | --run ID) [--json]","storageVersion":crate::app::FORMAT,
+            json!({"usage":"autopilot status [--workflow ИМЯ | --run ID] [--json]","storageVersion":crate::app::FORMAT,
             "result":"state, active, mode, counts, planVersion, cursor, attention, nextRead. Активный запуск либо последний результат."})
         }
         "inspect" | "why" => {
@@ -120,13 +139,14 @@ pub(crate) fn get(
             "result":"Сначала сверить исполнителей, материалы и результаты. Снять паузу. Для отказа открыть запрос в inbox. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
             "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
-            "usage":"autopilot run --workflow ИМЯ [--input СТРОКА] [--json]",
+            "usage":"autopilot run [--workflow ИМЯ [--input СТРОКА]] [--json]",
+            "queue":"Без --workflow отдельно начать исполнение очереди после add. План с целью выводится до выдачи. Для активного запуска вернётся runId, для продолжения используйте resume.",
             "example":"autopilot run --workflow checks",
             "errors":"Проверьте PATH и права запуска. external требует exit 0 и один UTF-8 JSON без пояснений в stdout. Диагностика в stderr. При blocked читайте inbox и show. Для продолжения см. get resume.",
             "schemas":{"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)}
         }),
         "simulate" => json!({
-            "usage":"autopilot simulate (--workflow ИМЯ [--input СТРОКА] | --scenario ИМЯ [--seed N]) [--json]",
+            "usage":"autopilot simulate [--workflow ИМЯ [--input СТРОКА] | --scenario ИМЯ [--seed N]] [--json]",
             "example":"autopilot simulate --scenario parallel-join --seed 42 --json",
             "errors":"Для workflow ожидаемый ответ указан в waitingFor. Для сценария совпадение даёт 0 даже при ожидаемой ошибке графа. Для повтора используйте тот же seed (по умолчанию 0). Пробы missing-response, foreign-attempt и deadline намеренно дают 1.",
             "scenarios":scenarios
@@ -244,6 +264,22 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
 
     entry["uses"] = json!(uses);
 
+    if g.contract.inputs.contains_key("spec") && g.contract.inputs.contains_key("base") {
+        entry["direct"] = json!(false);
+        entry["assignment"] = json!(
+            "Очередь передаёт относительный путь spec и SHA базы base после приёмки зависимостей."
+        );
+        entry["example"] = json!(format!("autopilot add <спека> --workflow {name} --dry-run"));
+        return Ok(entry);
+    }
+    if catalog.config.milestones.iter().any(|m| m.workflow == name) {
+        entry["direct"] = json!(false);
+        entry["assignment"] = json!(
+            "base — SHA перед первой доставкой, head — после последней. Проверьте полную группу milestones в плане очереди."
+        );
+        entry["example"] = json!("autopilot plan");
+        return Ok(entry);
+    }
     match g.direct() {
         Ok(port) => {
             let input = port.map_or_else(String::new, |p| {
@@ -323,6 +359,15 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         );
     }
 
+    if let Some((id, inputs)) = crate::app::example(uses) {
+        let mut bindings = format!("[[nodes]]\nid = {id:?}\nuses = {uses:?}\n");
+        for (port, from) in inputs {
+            writeln!(bindings, "inputs.{port} = {{ from = {from:?} }}").unwrap();
+        }
+        entry["permissions"] = json!(def.description);
+        entry["example"] = json!(bindings);
+        return Ok(entry);
+    }
     if let Some(argv) = def.operation.argv() {
         entry["executor"] = json!(argv[0]);
         entry["permissions"] = json!(

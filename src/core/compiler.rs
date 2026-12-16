@@ -2,11 +2,11 @@ use serde_json::{Value, json};
 
 use super::model::*;
 use super::ports::{segment, validate_schema, validate_value};
-use super::source::{Binding, Condition, Declaration, Execution, Project, Workflow, parse};
+use super::source::{Binding, Condition, Declaration, Project, Workflow, parse};
 
 pub(crate) struct Catalog {
-    execution: Execution,
-    resources: Map<usize>,
+    pub config: Project,
+    pub sources: Sources,
     pub definitions: Map<Definition>,
     pub graphs: Map<Graph>,
 }
@@ -32,6 +32,10 @@ impl Graph {
 
 impl Catalog {
     pub fn read(project: &str, files: &Map<String>) -> Result<Self, String> {
+        let sources = Sources {
+            project: project.into(),
+            workflows: files.clone(),
+        };
         let project: Project = parse("autopilot.toml", project)?;
 
         if project.version != 1 || project.execution.max_parallel == 0 {
@@ -50,12 +54,13 @@ impl Catalog {
         }
 
         let mut catalog = Self {
-            execution: project.execution,
-            resources: project.resources,
+            config: project.clone(),
+            sources,
             definitions: Map::new(),
             graphs: Map::new(),
         };
 
+        let mut pending = super::development::supplied(&project)?;
         for (uses, decl) in project.operations {
             let Some((name, version)) = uses.split_once('@') else {
                 return Err(format!("autopilot.toml: expected name@version, got {uses}"));
@@ -70,6 +75,7 @@ impl Catalog {
 
             if let Operation::Workflow { workflow } = &def.operation
                 && !files.contains_key(workflow)
+                && !pending.contains_key(workflow)
             {
                 return Err(format!(
                     "autopilot.toml {uses}: missing workflows/{workflow}.toml"
@@ -79,12 +85,10 @@ impl Catalog {
             catalog.definitions.insert(uses, def);
         }
 
-        let mut pending = Map::new();
-
+        super::development::register(&catalog.config, &mut catalog.definitions)?;
         for (name, text) in files {
             let file = format!("workflows/{name}.toml");
             let source: Workflow = parse(&file, text)?;
-
             if !segment(name) || source.version != 1 {
                 return Err(format!(
                     "{file}: expected workflow name and version 1, got {name}@{}",
@@ -170,7 +174,7 @@ impl Catalog {
             }
 
             for r in &node.resources {
-                if !self.resources.contains_key(r) {
+                if !self.config.resources.contains_key(r) {
                     return Err(format!(
                         "{id}: expected resource with capacity >= 1, got undeclared {r}"
                     ));
@@ -360,13 +364,14 @@ impl Catalog {
 
         let mut plan = Plan {
             version: 1,
+            queue: None,
             workspace,
             workflow: name.into(),
             job_id: "1".into(),
             inputs,
             outputs: Map::new(),
-            execution: self.execution.clone(),
-            resources: self.resources.clone(),
+            execution: self.config.execution.clone(),
+            resources: self.config.resources.clone(),
             definitions: Map::new(),
             nodes: Map::new(),
             reviews: Map::new(),
@@ -375,10 +380,11 @@ impl Catalog {
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
         approvals(&plan).map_err(|e| format!("{file} {e}"))?;
         reviews(&mut plan).map_err(|e| format!("{file} {e}"))?;
+        super::development::standalone(&plan, None)?;
         Ok(plan)
     }
 
-    fn expand(
+    pub(super) fn expand(
         &self,
         graph: &Graph,
         parent: Option<&str>,
@@ -574,7 +580,7 @@ fn ports(inputs: Values, outputs: Values) -> Result<Contract, String> {
 
 // Waiting for a call waits for all its children. Entering a child, on the
 // other hand, only waits for the prerequisites of that call.
-fn predecessors(plan: &Plan) -> Result<Map<Names>, String> {
+pub(super) fn predecessors(plan: &Plan) -> Result<Map<Names>, String> {
     let mut edges = Map::new();
 
     for (id, step) in &plan.nodes {
@@ -617,7 +623,7 @@ fn predecessors(plan: &Plan) -> Result<Map<Names>, String> {
     Ok(resolved)
 }
 
-fn reviews(plan: &mut Plan) -> Result<(), String> {
+pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
     let mut by_author: Map<Map<String>> = Map::new();
 
     for (id, node) in plan.nodes.iter().filter(|(_, n)| n.check) {
@@ -762,7 +768,7 @@ fn approved_schema<'a>(plan: &'a Plan, from: &str) -> Result<Option<&'a Value>, 
     }
 }
 
-fn approvals(plan: &Plan) -> Result<(), String> {
+pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
     for (id, node) in &plan.nodes {
         let def = &plan.definitions[&node.uses];
         if matches!(def.operation, Operation::Approval)

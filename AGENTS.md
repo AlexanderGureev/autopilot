@@ -6,8 +6,9 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 
 - `src/main.rs` — точка сборки. `src/cli.rs` и `src/cli/help.rs` разбирают запросы и выводят план, справку и результаты.
 - `src/app.rs` — Session, фиксация решения, повтор истории, сверка и передача действий Runtime. `src/app/protocol.rs` — общий обмен с external и агентами, `src/app/view.rs` — чтение состояния. `src/storage.rs` владеет локальной SQLite и правом обслуживания запуска.
-- `src/core/` — форматы и проверенные значения в source, model и ports, компиляция в compiler, выбор в scheduler, переходы в engine.
-- `src/project.rs` читает исходники, `src/process.rs` владеет процессами и каналами, `src/process/` — адаптерами CLI и копиями материалов. `src/simulation.rs` управляет виртуальными ответами, `src/simulation/scenarios.rs` проверяет сценарии из `scenarios/` и `examples/checks/`, `src/simulation/agents.rs` — сценарии `examples/article/` и восстановления.
+- `src/app/queue.rs` — выбор поручений и просмотр очереди, `src/app/specs.rs` — источник Markdown и приёмка, `src/app/work.rs` — выдача действий Git и процессам. `src/git.rs` владеет worktree, снимками, служебными ссылками и локальной доставкой.
+- `src/core/` — форматы и проверенные значения в source, model и ports, компиляция в compiler, выбор в scheduler, переходы в engine. queue связывает экземпляры графов и барьеры, development задаёт правила процесса разработки.
+- `src/project.rs` читает исходники, `src/process.rs` владеет процессами и каналами, `src/process/` — адаптерами CLI и копиями материалов. `src/simulation.rs` управляет виртуальными ответами, `src/simulation/scenarios.rs` проверяет сценарии из `scenarios/` и `examples/checks/`, `src/simulation/agents.rs` — сценарии `examples/article/` и восстановления, `src/simulation/queue.rs` — сценарии `examples/development/`, очереди и доставки.
 - `tests/simulation.rs` и `tests/integration.rs` — два набора проверок. `tools/architecture.rs` проверяет импорты по синтаксическому дереву Rust.
 
 ## Статус

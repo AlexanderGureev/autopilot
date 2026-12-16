@@ -28,10 +28,44 @@ pub(crate) enum Command {
         topic: Option<String>,
         name: Option<String>,
     },
+    /// Доступные назначения в текущей ветке
+    Available,
+    /// Показать очередь
+    Queue,
+    /// Включить поручения в план без запуска
+    Add {
+        specs: Vec<String>,
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long, conflicts_with_all=["specs","replace","input"])]
+        all: bool,
+        #[arg(long)]
+        with_deps: bool,
+        #[arg(long)]
+        replace: bool,
+        #[arg(long)]
+        after: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Move {
+        id: String,
+        #[arg(long, required_unless_present = "before", conflicts_with = "before")]
+        first: bool,
+        #[arg(long)]
+        before: Option<String>,
+    },
+    Remove {
+        id: String,
+        #[arg(long)]
+        abandon: bool,
+    },
     /// Проверить описание и вывести план
     Plan {
         #[arg(long)]
-        workflow: String,
+        workflow: Option<String>,
         #[arg(long)]
         input: Option<String>,
         #[arg(long)]
@@ -40,7 +74,7 @@ pub(crate) enum Command {
     /// Выполнить доверенные команды проекта
     Run {
         #[arg(long)]
-        workflow: String,
+        workflow: Option<String>,
         #[arg(long)]
         input: Option<String>,
     },
@@ -48,11 +82,7 @@ pub(crate) enum Command {
     Saved(Control),
     /// Остановиться перед ответом или проверить сценарий
     Simulate {
-        #[arg(
-            long,
-            required_unless_present = "scenario",
-            conflicts_with = "scenario"
-        )]
+        #[arg(long, conflicts_with = "scenario")]
         workflow: Option<String>,
         #[arg(long, conflicts_with = "scenario")]
         input: Option<String>,
@@ -334,6 +364,9 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
         "Программы могут изменять файлы проекта и обращаться к доступным системе ресурсам.\n",
     );
 
+    if let Some(q) = &plan.queue {
+        writeln!(text,"target = {}  revision = {}  autoMerge = {}  order = {:?}\naudits = {}  implementation = {}  resolve = {:?}",q.target.branch,q.revision,q.auto_merge,q.order,json!(q.audits),json!(q.implementation),q.resolve).unwrap();
+    }
     render_group(&mut text, plan, None, graph);
 
     for (author, review) in &plan.reviews {
@@ -373,6 +406,20 @@ fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, graph: boo
         let mut lines = String::new();
         writeln!(lines, "  {}", json!(def.operation)).unwrap();
 
+        if let Some(q) = &plan.queue
+            && let Some(route) = q.routes.get(id)
+        {
+            writeln!(
+                lines,
+                "  actions {}  maxRepairs={}",
+                json!(route),
+                step.max_repairs
+            )
+            .unwrap();
+            if let Some(desc) = &def.description {
+                writeln!(lines, "  {desc}").unwrap();
+            }
+        }
         if !step.resources.is_empty() {
             writeln!(lines, "  resources {:?}", step.resources).unwrap();
         }

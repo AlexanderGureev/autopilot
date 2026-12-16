@@ -1,0 +1,68 @@
+version = 1
+
+[source]
+adapter = "specs"
+directory = "spec/actual"
+
+[execution]
+workflow = "implement"
+maxParallel = 2
+maxRetries = 0
+
+[git]
+target = "current"
+autoMerge = true
+
+[implementation]
+executor = "codex"
+prepare = ["npm", "ci"]
+verify = ["vp", "run", "verify"]
+maxRepairs = 2
+
+[integration]
+resolve = "project.resolve@1"
+
+[operations."project.resolve@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Устрани несовместимость в дереве интеграции. Защищённые решения передай владельцу."
+
+[operations."project.arch-review@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Проверь архитектуру и границы модулей без правок. Верни outputs.accepted и замечания в message."
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."project.perf-review@1"]
+kind = "agent"
+executor = "claude"
+instruction = "Проверь производительность и расход памяти без правок. Верни outputs.accepted и замечания в message."
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."project.audit@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Проверь архитектуру указанного коммита без правок. При блокере верни вопрос владельцу."
+inputs.commit = { type = "string" }
+
+[operations."project.range-review@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Проверь изменения от base до commit. Работай без правок. Критические замечания передай владельцу."
+inputs.base = { type = "string" }
+inputs.commit = { type = "string" }
+
+[operations."project.report@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Подготовь отчёт по переданной теме без изменения файлов."
+inputs.topic = { type = "string" }
+
+[resources]
+gpu = 1
+
+[[milestones]]
+every = 4
+workflow = "audit"

@@ -200,7 +200,7 @@ impl Storage for Database {
             let last: Option<String> = tx
                 .query_row(
                     "SELECT id FROM runs WHERE root=?1 AND workflow=?2 ORDER BY rowid DESC LIMIT 1",
-                    params![plan.workspace, plan.workflow],
+                    params![plan.scope(), plan.scope_key()],
                     |r| r.get(0),
                 )
                 .optional()
@@ -212,7 +212,7 @@ impl Storage for Database {
             let text = serde_json::to_string(plan).map_err(error)?;
             tx.execute(
                 "INSERT INTO runs VALUES (?1,?2,?3,?4,?5,0)",
-                params![id, plan.workspace, plan.workflow, text, digest(&text)],
+                params![id, plan.scope(), plan.scope_key(), text, digest(&text)],
             )
             .map_err(error)?;
         }

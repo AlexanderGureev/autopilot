@@ -4,6 +4,10 @@ use super::{Event, Map, Reply, Session, Simulation};
 use crate::app::{Catalog, Intent, Status};
 
 pub(crate) const NAMES: &[&str] = &[
+    "queue",
+    "queue-review",
+    "queue-audit",
+    "queue-candidate",
     "operator",
     "material",
     "external-repair",
@@ -37,6 +41,9 @@ pub(crate) const NAMES: &[&str] = &[
 ];
 
 pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
+    if name.starts_with("queue") {
+        return super::queue::run(name, seed);
+    }
     if matches!(
         name,
         "operator"

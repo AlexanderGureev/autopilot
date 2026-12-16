@@ -5,25 +5,33 @@ use serde_json::Value;
 pub(crate) type Map<T> = std::collections::BTreeMap<String, T>;
 pub(crate) type Values = Map<Value>;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Project {
     #[schemars(range(min = 1, max = 1))]
     pub version: u8,
     #[serde(default)]
     pub execution: Execution,
+    pub source: Option<Source>,
+    pub git: Option<Git>,
+    pub implementation: Option<Implementation>,
+    pub integration: Option<Integration>,
+    #[serde(default)]
+    pub milestones: Vec<Milestone>,
     #[serde(default)]
     pub resources: Map<usize>,
     #[serde(default)]
     pub operations: Map<Declaration>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase", default)]
 pub(crate) struct Execution {
     #[schemars(range(min = 1))]
     pub max_parallel: usize,
     pub max_retries: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 impl Default for Execution {
@@ -31,11 +39,12 @@ impl Default for Execution {
         Self {
             max_parallel: 1,
             max_retries: 0,
+            workflow: None,
         }
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Declaration {
     Command {
@@ -70,7 +79,7 @@ pub(crate) enum Declaration {
     },
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Workflow {
     #[schemars(range(min = 1, max = 1))]
@@ -83,7 +92,7 @@ pub(crate) struct Workflow {
     pub outputs: Map<Reference>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Node {
     pub id: String,
@@ -101,20 +110,20 @@ pub(crate) struct Node {
     pub resources: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Binding {
     From { from: String },
     Literal { value: Value },
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reference {
     pub from: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Condition {
     pub from: String,
@@ -171,4 +180,43 @@ fn check_json(value: &toml::Value, path: &str) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Source {
+    pub adapter: String,
+    pub directory: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Git {
+    pub target: String,
+    #[serde(default)]
+    pub auto_merge: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Implementation {
+    pub executor: String,
+    pub prepare: Option<Vec<String>>,
+    pub verify: Vec<String>,
+    #[serde(default)]
+    pub max_repairs: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Integration {
+    pub resolve: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Milestone {
+    #[schemars(range(min = 1))]
+    pub every: usize,
+    pub workflow: String,
 }

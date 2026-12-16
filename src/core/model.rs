@@ -9,8 +9,16 @@ use super::source::{Condition, Execution};
 pub(crate) use super::source::{Map, Values};
 pub(crate) type Names = BTreeSet<String>;
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Target {
+    pub repository: String,
+    pub branch: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Plan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Queue>,
     pub version: u8,
     pub workspace: String,
     pub workflow: String,
@@ -25,7 +33,7 @@ pub(crate) struct Plan {
     pub reviews: Map<Review>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Review {
     pub max_repairs: usize,
@@ -33,14 +41,14 @@ pub(crate) struct Review {
     pub repeat: Names,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub(crate) enum Resolved {
     From { from: String },
     Literal { value: Value, source: String },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 pub(crate) struct Step {
     pub parent: Option<String>,
     pub check: bool,
@@ -56,7 +64,7 @@ pub(crate) struct Step {
     pub exports: Map<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Definition {
     #[serde(flatten)]
     pub operation: Operation,
@@ -66,9 +74,10 @@ pub(crate) struct Definition {
     pub contract: Contract,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Operation {
+    Local,
     Command {
         argv: Vec<String>,
     },
@@ -86,7 +95,7 @@ pub(crate) enum Operation {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Task {
     Instruction(String),
@@ -97,18 +106,18 @@ impl Operation {
     pub fn argv(&self) -> Option<&[String]> {
         match self {
             Self::Command { argv } | Self::External { argv } => Some(argv),
-            Self::Approval | Self::Workflow { .. } | Self::Agent { .. } => None,
+            Self::Local | Self::Approval | Self::Workflow { .. } | Self::Agent { .. } => None,
         }
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Contract {
     pub inputs: Map<InputSchema>,
     pub outputs: Values,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub(crate) enum InputSchema {
     Intersection {
@@ -133,6 +142,8 @@ pub(crate) struct Material {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Action {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Work>,
     pub node_id: String,
     pub attempt_id: String,
     pub inputs: Map<Material>,
@@ -171,7 +182,7 @@ pub(crate) struct Feedback {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Intent {
-    Start(Action),
+    Start(Box<Action>),
     Stop {
         #[serde(rename = "attemptId")]
         attempt_id: String,
@@ -181,6 +192,10 @@ pub(crate) enum Intent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Event {
+    Revise {
+        revision: usize,
+        plan: Box<Plan>,
+    },
     Begin {
         #[serde(rename = "runId")]
         run_id: String,
@@ -212,6 +227,7 @@ pub(crate) enum Event {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum Outcome {
+    Fact { fact: Fact },
     Completed { message: String, outputs: Values },
     Unstarted { message: String, temporary: bool },
     Unknown { message: String },
@@ -233,6 +249,8 @@ pub(crate) struct Diagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout_tail: Option<String>,
     pub directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     pub session: Option<String>,
     pub artifacts: Map<String>,
 }
@@ -321,4 +339,159 @@ pub(crate) enum RequestKind {
         revision: String,
         retry: bool,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Chain {
+    pub author: String,
+    pub verify: String,
+    pub candidate: String,
+    pub deliver: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Edition {
+    pub id: String,
+    pub path: String,
+    pub text: String,
+    pub dependencies: Names,
+    pub archived: Map<Archive>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Archive {
+    pub text: String,
+    pub log: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Sources {
+    pub project: String,
+    pub workflows: Map<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Job {
+    pub job_id: String,
+    pub workflow: String,
+    pub input: Option<String>,
+    pub spec: Option<Edition>,
+    pub after: Names,
+    pub generation: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Audit {
+    pub workflow: String,
+    pub group: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Queue {
+    pub target: Target,
+    pub catalog: Sources,
+    pub jobs: Vec<Job>,
+    pub revision: usize,
+    pub next_id: usize,
+    pub order: Vec<String>,
+    pub chains: Map<Chain>,
+    pub routes: Map<Vec<Phase>>,
+    pub audits: Map<Audit>,
+    pub auto_merge: bool,
+    pub implementation: Option<super::source::Implementation>,
+    pub resolve: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Phase {
+    Checkout,
+    Prepare,
+    PrepareBase,
+    PrepareResolve,
+    Author,
+    Capture,
+    Copy,
+    CheckCopy,
+    Execute,
+    AcceptCopy,
+    Inspect,
+    Verify,
+    Commit,
+    Compare,
+    Integrate,
+    Resolve,
+    Seal,
+    Recheck,
+    Confirm,
+    CheckTarget,
+    FastForward,
+    FinishUpdate,
+    Cleanup,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Work {
+    pub phase: Phase,
+    pub answers: Map<String>,
+    pub dependencies: Map<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<Submission>,
+    pub slot: String,
+    pub base: String,
+    pub target: String,
+    pub source: String,
+    pub candidate: String,
+    pub tree: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Fact {
+    Partial,
+    Changed(String),
+    Obstacle(String),
+    Defect(String),
+    Moved(String),
+    Comparison {
+        target: String,
+        integrated: bool,
+        reusable: bool,
+    },
+    Conflict(String),
+    DependencyConflict(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Submission {
+    pub message: String,
+    pub outputs: Values,
+    pub artifacts: Map<String>,
+}
+
+impl Plan {
+    pub(super) fn affected(&self, root: &str) -> Names {
+        let mut repeat = Names::from([root.to_owned()]);
+        loop {
+            let size = repeat.len();
+            for (id, n) in &self.nodes {
+                let affected =
+                    |reference: &str| repeat.contains(reference.split_once('.').unwrap().0);
+                if n.inputs
+                    .values()
+                    .any(|v| matches!(v,Resolved::From{from} if affected(from)))
+                    || n.parent.as_ref().is_some_and(|p| repeat.contains(p))
+                    || n.when.as_ref().is_some_and(|w| affected(&w.from))
+                {
+                    repeat.insert(id.clone());
+                }
+            }
+            if size == repeat.len() {
+                return repeat;
+            }
+        }
+    }
 }

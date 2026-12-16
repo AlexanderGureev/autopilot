@@ -47,8 +47,12 @@ pub(super) fn candidates<'a>(nodes: &'a Map<Status>, plan: &Plan) -> (Vec<&'a st
         }
     }
 
-    // BTreeMap orders equally ready candidates by full path.
-    for (id, status) in nodes {
+    // Stable sort retains the full path order within a job.
+    let mut ordered: Vec<_> = nodes.iter().collect();
+    if let Some(q) = &plan.queue {
+        ordered.sort_by_key(|(id, _)| q.jobs.iter().position(|j| j.job_id == plan.job(id)));
+    }
+    for (id, status) in ordered {
         if *status != Status::Waiting {
             continue;
         }

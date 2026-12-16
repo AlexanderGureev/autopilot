@@ -11,6 +11,7 @@ pub(crate) enum Mode {
     Abandon,
 }
 
+use super::development::Next;
 use super::model::*;
 use super::ports::validate_outputs;
 use super::scheduler::{Readiness, candidates, dependencies};
@@ -18,6 +19,13 @@ use super::scheduler::{Readiness, candidates, dependencies};
 #[derive(Default, Debug, PartialEq, Clone, Serialize)]
 pub(crate) struct State {
     pub nodes: Map<Status>,
+    pub work: Map<Work>,
+    approvals: Map<Option<Work>>,
+    reconsider: Map<Request>,
+    pub obstacles: Names,
+    answered: Map<Map<String>>,
+    #[serde(skip)]
+    workspaces: Map<String>,
     result: Status,
     pub waits: Map<String>,
     pub mode: Mode,
@@ -33,6 +41,7 @@ pub(crate) struct State {
     run_id: String,
     next_request: u64,
     withdrawn: Names,
+    pub replaced: Names,
     pub attempts: Map<u64>,
     sessions: Map<String>,
     retired: Map<Names>,
@@ -48,6 +57,81 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn begun(&self) -> bool {
+        !self.run_id.is_empty()
+    }
+
+    fn revise(&mut self, old: &Plan, plan: &Plan) -> Result<(), String> {
+        let q = plan.queue.as_ref().ok_or("expected queue")?;
+        let mut reset = Names::new();
+        for id in &self.replaced {
+            if !plan.nodes.contains_key(id)
+                || q.jobs.iter().find(|j| &j.job_id == id).is_some_and(|j| {
+                    old.queue
+                        .as_ref()
+                        .unwrap()
+                        .jobs
+                        .iter()
+                        .any(|prior| prior.job_id == j.job_id && prior.generation != j.generation)
+                })
+            {
+                reset.insert(id.clone());
+            }
+        }
+        let removed: Vec<_> = self
+            .nodes
+            .keys()
+            .filter(|id| !plan.nodes.contains_key(*id) || reset.contains(plan.job(id)))
+            .cloned()
+            .collect();
+        for id in removed {
+            if matches!(self.nodes[&id], Status::Running { .. }) {
+                return Err(format!("{id}: active"));
+            }
+            self.nodes.remove(&id);
+            self.requests.retain(|_, r| r.node_id != id);
+            self.retire(old, &id);
+            self.answered.remove(&id);
+            self.workspaces.remove(&id);
+            self.reconsider.remove(&id);
+            self.turns.remove(&id);
+            self.retries.remove(&id);
+            self.latest.remove(&id);
+            self.work.remove(&id);
+            self.approvals.remove(&id);
+            self.obstacles.remove(&id);
+            self.evidence.remove(&id);
+            self.repairs.remove(&id);
+            self.charged.remove(&id);
+            self.started.remove(&id);
+            self.replaced.remove(&id);
+        }
+        self.waits.clear();
+        self.release();
+        for id in plan.nodes.keys() {
+            self.nodes.entry(id.clone()).or_default();
+        }
+        Ok(())
+    }
+
+    pub fn issued(&self, job: &str) -> bool {
+        self.latest.contains_key(&format!("{job}/@base"))
+    }
+
+    pub fn removable(&self, job: &str) -> bool {
+        let prefix = format!("{job}/");
+        !matches!(self.nodes[job], Status::Succeeded { .. })
+            && (self.paused()
+                || matches!(
+                    self.nodes[job],
+                    Status::Blocked { .. } | Status::Held { .. } | Status::Failed { .. }
+                ))
+            && !self.nodes.iter().any(|(id, s)| {
+                id.starts_with(&prefix)
+                    && (matches!(s, Status::Running { .. }) || self.unknown.contains_key(id))
+            })
+    }
+
     pub fn running(&self) -> impl Iterator<Item = &String> {
         self.nodes.values().filter_map(|s| match s {
             Status::Running { attempt_id } => Some(attempt_id),
@@ -157,6 +241,16 @@ impl State {
                         reason: format!("{id}: {reason}"),
                     });
                 }
+                Status::Held { .. } if failure.is_none() => {
+                    failure = Some(Status::Held {
+                        reason: status.cause(id),
+                    })
+                }
+                Status::Failed { .. } if matches!(failure, Some(Status::Held { .. })) => {
+                    failure = Some(Status::Failed {
+                        reason: status.cause(id),
+                    })
+                }
                 other if failure.is_none() => {
                     failure = Some(Status::Failed {
                         reason: other.cause(id),
@@ -218,13 +312,13 @@ impl State {
         let request_id = format!("Q{}-{}", self.next_request, self.run_id);
         let request = Request {
             request_id: request_id.clone(),
-            job_id: plan.job_id.clone(),
+            job_id: plan.job(id).into(),
             node_id: id.into(),
             operation: plan.nodes[id].uses.clone(),
             attempt_id: self.latest.get(id).map(|a| a.attempt_id.clone()),
             message: message.clone(),
             inputs,
-            workspace: plan.workspace.clone(),
+            workspace: self.workspaces.get(id).unwrap_or(&plan.workspace).clone(),
             session: self.sessions.get(id).cloned(),
             log: self.logs.get(id).cloned(),
             turn: self.turns.get(id).cloned(),
@@ -247,6 +341,10 @@ impl State {
         let status = match (&request.kind, answer) {
             (RequestKind::Question, Answer::Text(text)) if !text.trim().is_empty() => {
                 self.retries.remove(id);
+                self.answered
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(key.into(), text.clone());
                 self.evidence
                     .entry(id.clone())
                     .or_default()
@@ -268,6 +366,38 @@ impl State {
                     }
                 } else {
                     Status::Waiting
+                }
+            }
+            (RequestKind::Approval { retry: false, .. }, Answer::Approve)
+                if self.approvals.contains_key(id) =>
+            {
+                if let Some(work) = self.approvals.remove(id).unwrap() {
+                    self.work.insert(id.clone(), work);
+                    Status::Waiting
+                } else {
+                    self.replaced.insert(plan.job(id).into());
+                    Status::Blocked {
+                        reason: "assignment withdrawn, use add --replace or remove".into(),
+                    }
+                }
+            }
+            (RequestKind::Approval { .. }, Answer::Reject)
+                if self
+                    .approvals
+                    .get(id)
+                    .is_some_and(|w| w.as_ref().is_some_and(super::development::manual)) =>
+            {
+                self.reconsider.insert(id.clone(), request.clone());
+                Status::Blocked {
+                    reason: format!("{key} rejected, resume for reconsideration"),
+                }
+            }
+            (RequestKind::Approval { .. }, Answer::Reject)
+                if self.approvals.remove(id).is_some() =>
+            {
+                self.obstacles.insert(id.clone());
+                Status::Blocked {
+                    reason: format!("{key} rejected, resume to check again"),
                 }
             }
             (RequestKind::Approval { retry: false, .. }, Answer::Approve) => Status::Succeeded {
@@ -395,10 +525,36 @@ impl State {
 
                 let attempt = self.attempts.entry(id.clone()).or_default();
                 *attempt += 1;
-                let attempt_id = format!("{}:{id}:{attempt}", plan.job_id);
+                let attempt_id = format!("{}:{id}:{attempt}", plan.job(&id));
                 let turn = self.turns.get(&id).cloned().unwrap_or(Turn::Initial);
-                if matches!(turn, Turn::Repair { .. }) && self.charged.insert(id.clone()) {
-                    *self.repairs.entry(id.clone()).or_default() += 1;
+                let mut work = self.work.get(&id).cloned().or_else(|| {
+                    super::development::initial(
+                        plan,
+                        &self.nodes,
+                        &self.work,
+                        &id,
+                        &inputs,
+                        self.attempts[&id],
+                    )
+                });
+                if let Some(w) = &mut work {
+                    if let Some(author) = super::development::author(plan, &id) {
+                        w.answers = self.answered.get(author).cloned().unwrap_or_default();
+                    }
+                    self.work.insert(id.clone(), w.clone());
+                }
+                let owner = work
+                    .as_ref()
+                    .and_then(|w| super::development::budget(plan, &id, w))
+                    .or_else(|| {
+                        (matches!(turn, Turn::Repair { .. })
+                            && super::development::producer(work.as_ref()))
+                        .then_some(&id)
+                    });
+                if let Some(owner) = owner
+                    && self.charged.insert(id.clone())
+                {
+                    *self.repairs.entry(owner.into()).or_default() += 1;
                 }
                 let session = self.sessions.get(&id).cloned();
                 self.nodes.insert(
@@ -408,6 +564,7 @@ impl State {
                     },
                 );
                 let action = Action {
+                    work,
                     recovery: if self.recover.contains(&id) {
                         self.evidence[&id].clone()
                     } else {
@@ -422,7 +579,7 @@ impl State {
                         .into(),
                 };
                 self.latest.insert(action.node_id.clone(), action.clone());
-                actions.push(Intent::Start(action));
+                actions.push(Intent::Start(Box::new(action)));
             }
         }
 
@@ -444,11 +601,14 @@ impl State {
             return Err(format!("unknown or closed attempt {attempt}"));
         };
 
+        if let Some(path) = &diagnostics.workspace {
+            self.workspaces.insert(id.clone(), path.clone());
+        }
         if let Some(log) = &diagnostics.directory {
             self.logs.insert(id.clone(), log.clone());
         }
         let id = id.clone();
-        if self.withdrawn.contains(attempt) {
+        if self.withdrawn.contains(attempt) && !super::development::protected(&self.latest[&id]) {
             self.unknown.insert(id.clone(), attempt.into());
             let status = if self.mode == Mode::Abandon {
                 Status::Cancelled
@@ -472,10 +632,7 @@ impl State {
         }
 
         if let Some(session) = &diagnostics.session {
-            let executor = |node: &str| match &plan.definitions[&plan.nodes[node].uses].operation {
-                Operation::Agent { executor, .. } => Some(executor),
-                _ => None,
-            };
+            let executor = |node: &str| super::development::executor(plan, node);
 
             if self.sessions.iter().any(|(other, existing)| {
                 other != &id && existing == session && executor(other) == executor(&id)
@@ -496,23 +653,29 @@ impl State {
             self.recover.remove(&id);
         }
 
-        if matches!(self.turns.get(&id), Some(Turn::Repair { .. }))
+        if self.charged.contains(&id)
             && !matches!(outcome, Outcome::Unstarted { .. } | Outcome::Lost { .. })
         {
             self.started.insert(id.clone());
         }
 
-        if matches!(
-            plan.definitions[&plan.nodes[&id].uses].operation,
-            Operation::Agent { .. }
-        ) {
+        if super::development::executor(plan, &id).is_some() {
             self.evidence.entry(id.clone()).or_default().push(json!({
                 "attemptId":attempt,"outcome":outcome,"log":diagnostics.directory,
                 "stderr":diagnostics.stderr,"artifacts":diagnostics.artifacts,"turn":self.latest[&id].turn
             }));
         }
 
-        let next = match outcome {
+        let next = super::development::transition(plan, &self.latest[&id], outcome, diagnostics);
+        let Next::Finish(outcome) = next else {
+            if self.mode == Mode::Abandon {
+                self.nodes.insert(id, Status::Cancelled);
+                return Ok(());
+            }
+            return self.progress(plan, &id, next);
+        };
+        let next = match &outcome {
+            Outcome::Fact { .. } => return Err("unexpected process fact".into()),
             Outcome::Unstarted { message, temporary } => {
                 let count = self.retries.entry(id.clone()).or_default();
                 if *temporary && *count < plan.execution.max_retries {
@@ -520,7 +683,12 @@ impl State {
                     Status::Waiting
                 } else {
                     if !self.started.contains(&id) && self.charged.remove(&id) {
-                        *self.repairs.get_mut(&id).unwrap() -= 1;
+                        let owner = self
+                            .work
+                            .get(&id)
+                            .and_then(|w| super::development::budget(plan, &id, w))
+                            .unwrap_or(&id);
+                        *self.repairs.get_mut(owner).unwrap() -= 1;
                     }
                     Status::Failed {
                         reason: message.clone(),
@@ -552,11 +720,14 @@ impl State {
                 self.messages.insert(id.clone(), message.clone());
                 let schemas = &plan.definitions[&plan.nodes[&id].uses].contract.outputs;
 
+                let artifacts = self.latest[&id]
+                    .work
+                    .as_ref()
+                    .and_then(|w| w.report.as_ref())
+                    .map_or(&diagnostics.artifacts, |report| &report.artifacts);
                 let check = validate_outputs(schemas, outputs).and_then(|()| {
                     for (name, schema) in schemas {
-                        if schema["format"] == "artifact"
-                            && !diagnostics.artifacts.contains_key(name)
-                        {
+                        if schema["format"] == "artifact" && !artifacts.contains_key(name) {
                             return Err(format!("{id}.{name}: missing artifact revision"));
                         }
                     }
@@ -575,7 +746,7 @@ impl State {
                                         source: format!("{id}.{name}"),
                                         attempt_id: Some(attempt.into()),
                                         version: self.version,
-                                        artifact: diagnostics.artifacts.get(name).cloned(),
+                                        artifact: artifacts.get(name).cloned(),
                                     },
                                 )
                             })
@@ -594,12 +765,143 @@ impl State {
         Ok(())
     }
 
+    fn invalidate(&mut self, plan: &Plan, root: &str, keep_root: bool) {
+        let mut repeat = plan.affected(root);
+        repeat.retain(|id| plan.job(id) == plan.job(root));
+
+        for id in &repeat {
+            if id == root && keep_root {
+                continue;
+            }
+            self.reopen(plan, id);
+            self.work.remove(id);
+            self.turns.remove(id);
+            self.requests.retain(|_, r| r.node_id != *id);
+            self.approvals.remove(id);
+            self.obstacles.remove(id);
+            self.reconsider.remove(id);
+            self.verify.remove(id);
+            self.unknown.remove(id);
+            self.retries.remove(id);
+            self.recover.remove(id);
+            self.evidence.remove(id);
+            self.retire(plan, id);
+            self.messages.remove(id);
+            self.charged.remove(id);
+            self.started.remove(id);
+        }
+        for id in &repeat {
+            if plan.nodes[id]
+                .parent
+                .as_ref()
+                .is_some_and(|p| repeat.contains(p))
+            {
+                self.nodes.insert(id.clone(), Status::Waiting);
+            }
+        }
+        self.release();
+    }
+
+    fn repair(
+        &mut self,
+        plan: &Plan,
+        id: &str,
+        previous_outputs: Map<Material>,
+        repair: Vec<Feedback>,
+    ) {
+        self.reopen(plan, id);
+        self.work.remove(id);
+        self.charged.remove(id);
+        self.started.remove(id);
+        self.retries.remove(id);
+        self.turns.insert(
+            id.into(),
+            Turn::Repair {
+                previous_outputs,
+                repair,
+            },
+        );
+        self.limit(plan, id, id);
+    }
+
+    fn limit(&mut self, plan: &Plan, id: &str, owner: &str) {
+        let max = plan.nodes[owner].max_repairs;
+        if self.repairs.get(owner).copied().unwrap_or_default() >= max {
+            self.nodes.insert(
+                id.into(),
+                Status::Failed {
+                    reason: format!("maxRepairs={max} exhausted"),
+                },
+            );
+        }
+    }
+
+    fn progress(&mut self, plan: &Plan, id: &str, next: Next) -> Result<(), String> {
+        self.nodes.insert(id.into(), Status::Waiting);
+        match next {
+            Next::Continue(work) => {
+                self.work.insert(id.into(), work);
+            }
+            Next::Wait(reason) => {
+                self.obstacles.insert(id.into());
+                self.nodes.insert(id.into(), Status::Blocked { reason });
+            }
+            Next::Approval {
+                subject,
+                revision,
+                message,
+                approved,
+            } => {
+                let status = self.ask(
+                    plan,
+                    id,
+                    message,
+                    RequestKind::Approval {
+                        subject,
+                        revision,
+                        retry: false,
+                    },
+                )?;
+                self.approvals.insert(id.into(), approved);
+                self.nodes.insert(id.into(), status);
+            }
+            Next::Invalidate(root) => self.invalidate(plan, &root, false),
+            Next::Repair(author, message) => {
+                let prior = match &self.nodes[&author] {
+                    Status::Succeeded { outputs } => outputs.clone(),
+                    _ => Map::new(),
+                };
+                let feedback = Feedback {
+                    attempt_id: self.latest[&author].attempt_id.clone(),
+                    output: plan.definitions[&plan.nodes[&author].uses]
+                        .contract
+                        .outputs
+                        .keys()
+                        .next()
+                        .unwrap()
+                        .clone(),
+                    node_id: id.into(),
+                    message,
+                };
+                self.invalidate(plan, &author, true);
+                self.repair(plan, &author, prior, vec![feedback]);
+            }
+            Next::Resolve(work, owner) => {
+                self.work.insert(id.into(), work);
+                self.started.remove(id);
+                self.charged.remove(id);
+                self.limit(plan, id, &owner);
+            }
+            Next::Finish(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
     fn retire(&mut self, plan: &Plan, id: &str) -> bool {
         let Some(session) = self.sessions.remove(id) else {
             return false;
         };
-        if let Operation::Agent { executor, .. } = &plan.definitions[&plan.nodes[id].uses].operation
-        {
+        if let Some(executor) = super::development::executor(plan, id) {
             self.retired
                 .entry(executor.clone())
                 .or_default()
@@ -652,25 +954,7 @@ impl State {
                     continue;
                 }
 
-                self.reopen(plan, author);
-                self.charged.remove(author);
-                self.started.remove(author);
-                self.retries.remove(author);
-                self.turns.insert(
-                    author.clone(),
-                    Turn::Repair {
-                        previous_outputs,
-                        repair,
-                    },
-                );
-                if self.repairs.get(author).copied().unwrap_or_default() >= review.max_repairs {
-                    self.nodes.insert(
-                        author.clone(),
-                        Status::Failed {
-                            reason: format!("maxRepairs={} exhausted", review.max_repairs),
-                        },
-                    );
-                }
+                self.repair(plan, author, previous_outputs, repair);
 
                 for id in &review.repeat {
                     if let Some(parent) = &plan.nodes[id].parent
@@ -681,6 +965,7 @@ impl State {
                         self.reopen(plan, id);
                     }
                     self.turns.remove(id);
+                    self.work.remove(id);
                     self.requests.retain(|_, request| &request.node_id != id);
                     self.retries.remove(id);
                     self.recover.remove(id);
@@ -731,7 +1016,15 @@ impl State {
                 continue;
             }
 
+            if self.replaced.contains(plan.job(&id)) {
+                continue;
+            }
             let next = match status {
+                Status::Blocked { .. } if self.reconsider.contains_key(&id) => {
+                    let r = self.reconsider.remove(&id).unwrap();
+                    self.ask(plan, &id, r.message, r.kind)?
+                }
+                Status::Blocked { .. } if self.obstacles.remove(&id) => Status::Waiting,
                 Status::Blocked { .. }
                     if matches!(
                         plan.definitions[&plan.nodes[&id].uses].operation,
@@ -825,6 +1118,13 @@ pub(crate) fn decide(
                 .collect();
         }
         _ if previous.closed() => return Err("closed run".into()),
+        Event::Revise {
+            revision,
+            plan: new,
+        } if *revision as u64 == previous.version => {
+            state.revise(plan, new)?;
+        }
+        _ if !previous.begun() => return Err("queue has not started, use run".into()),
         Event::Answer { request_id, answer } if state.mode != Mode::Abandon => {
             state.answer(plan, request_id, answer)?
         }
@@ -855,7 +1155,13 @@ pub(crate) fn decide(
         _ => return Err(format!("event {event:?} not allowed in {:?}", state.result)),
     }
 
-    if state.mode == Mode::Abandon {
+    let plan = match &event {
+        Event::Revise { plan, .. } => plan.as_ref(),
+        _ => plan,
+    };
+    if !state.begun() {
+        state.result = Status::Waiting;
+    } else if state.mode == Mode::Abandon {
         if state.finished() {
             state.result = Status::Cancelled;
         }

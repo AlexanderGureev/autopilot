@@ -63,6 +63,37 @@ fn guide() {
     }
 }
 
+fn queue_guide() {
+    let dir = Sandbox::new();
+    dir.copy("examples/development");
+    let get = |topic: &str, name: &str| dir.cli(&["get", topic, name], 0)["data"].clone();
+    assert_eq!(
+        get("workflows", "implement")["example"],
+        "autopilot add <спека> --workflow implement --dry-run"
+    );
+    assert_eq!(get("workflows", "audit")["example"], "autopilot plan");
+    let verify = get("operations", "verification@1");
+    assert_eq!(verify["inputs"]["subject"]["type"], "string");
+    assert!(verify["example"].as_str().unwrap().contains("impl.tree"));
+    for op in ["git.candidate@1", "git.deliver@1"] {
+        assert!(
+            get("operations", op)["permissions"]
+                .as_str()
+                .unwrap()
+                .contains("назначение")
+        );
+    }
+    let help = dir.cli(&["get", "plan"], 0);
+    let project: toml::Value =
+        toml::from_str(include_str!("../examples/development/autopilot.toml")).unwrap();
+    validate(&help["data"]["schemas"]["project"], &json!(project));
+    let scenario = dir.cli(
+        &["simulate", "--scenario", "queue-audit", "--seed", "43"],
+        0,
+    );
+    validate(&help["data"]["schemas"]["plan"], &scenario["data"]["plan"]);
+}
+
 fn schemas() {
     let dir = Sandbox::new();
     let help = dir.cli(&["get", "plan"], 0);
@@ -511,6 +542,10 @@ fn scenarios() {
     }
 
     for required in [
+        "queue",
+        "queue-review",
+        "queue-audit",
+        "queue-candidate",
         "operator",
         "material",
         "external-repair",
@@ -557,6 +592,8 @@ fn scenarios() {
 fn main() {
     guide();
     schemas();
+    queue_guide();
+    queue_scope();
     compilation();
     independent_roots();
     generated_toml();
@@ -715,4 +752,76 @@ after=["b"]
     assert_eq!(reviews["a"]["groups"][0]["first/check"], "draft");
     assert_eq!(reviews["b"]["groups"][0]["second/check"], "draft");
     test(&format!("{nested}\nwhen={{from='b.draft',eq='never'}}"), 2);
+}
+
+// Feed the CLI branch facts and catalog changes without creating a repository
+// or granting a process the right to execute the preview.
+fn queue_scope() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Sandbox::new();
+    dir.copy("examples/development");
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    dir.write(
+        "no-tools/git",
+        r##"#!/usr/bin/perl
+use Cwd qw(getcwd);
+my $args=join(' ',@ARGV);
+if($args=~/--show-toplevel/){print getcwd()}
+elsif($args=~/--git-common-dir/){print 'sandbox'}
+elsif($args=~/symbolic-ref/){
+    open my $f,'<','branch' or die;
+    my $b=<$f>;
+    exit 1 if $b eq "detached";
+    print "refs/heads/$b";
+}elsif($args=~/ls-tree/){
+    for my $i (1..4){print "100644 blob 00$i\tspec/actual/00$i-task$i.md\0";}
+}elsif($args=~/cat-file blob (\d+)/){print "# $1. task\n"}
+elsif($args!~/diff|ls-files/){die $args}
+"##,
+    );
+    fs::set_permissions(
+        dir.root.path().join("no-tools/git"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    dir.write("branch", "main");
+    let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
+    assert!(!dir.home.path().join(".local").exists());
+    let added = dir.cli(&["add", "--all"], 0);
+    let id = added["runId"].as_str().unwrap();
+    let plan = dir.cli(&["plan"], 0);
+    assert_eq!(preview["data"]["plan"], plan["data"]);
+    assert_eq!(
+        plan["data"]["queue"]["audits"]["M1-1"]["group"],
+        json!(["J1", "J2", "J3", "J4"])
+    );
+    assert_eq!(dir.cli(&["simulate"], 3)["data"]["plan"], plan["data"]);
+    assert!(
+        dir.start(&["plan", "--graph"])
+            .wait(0)
+            .contains("M1-1/audit")
+    );
+    assert!(
+        dir.cli(&["plan", "--workflow", "report", "--input", "text"], 0)["data"]["queue"].is_null()
+    );
+    for name in ["AIS-20", "AIS-21"] {
+        dir.write("branch", name);
+        assert_eq!(dir.cli(&["queue"], 0)["data"]["jobs"], json!([]));
+        assert_ne!(dir.cli(&["add", "001"], 0)["runId"], id);
+        assert_eq!(
+            dir.cli(&["status", "--run", id], 0)["data"]["target"]["branch"],
+            "refs/heads/main"
+        );
+    }
+    dir.write("branch", "detached");
+    dir.cli(&["add", "001"], 2);
+    dir.write("branch", "main");
+    let path = dir.root.path().join("workflows/report.toml");
+    let source = fs::read_to_string(&path).unwrap();
+    dir.write("workflows/report.toml", &format!("{source}\n# changed"));
+    dir.cli(&["plan"], 2);
+    fs::remove_file(&path).unwrap();
+    dir.cli(&["run"], 2);
+    dir.write("workflows/report.toml", &source);
+    assert_eq!(dir.cli(&["plan"], 0), plan);
 }

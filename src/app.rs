@@ -1,5 +1,8 @@
 pub(crate) mod protocol;
+pub(crate) mod queue;
+pub(crate) mod specs;
 mod view;
+pub(crate) mod work;
 
 use crate::core::{State, decide};
 
@@ -15,15 +18,16 @@ pub(crate) trait Storage {
     ) -> Result<(), String>;
 }
 
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 pub(crate) use crate::core::{
-    Action, Answer, Catalog, Diagnostics, Event, InputSchema, Intent, Map, Material, Operation,
-    Outcome, Plan, Project, Record, Resolved, Status, Turn, Workflow,
+    Action, Answer, Archive, Catalog, Diagnostics, Edit, Edition, Event, Fact, InputSchema, Intent,
+    Map, Material, Names, Operation, Outcome, Phase, Plan, Project, Queue, Record, Resolved,
+    Status, Target, Turn, Work, Workflow, example,
 };
 
 pub(crate) trait Recovery {
-    fn reconcile(&self, workspace: &str, attempt: &str) -> Result<Option<Event>, String>;
+    fn reconcile(&self, plan: &Plan, action: &Action) -> Result<Option<Event>, String>;
 }
 
 pub(crate) enum Poll {
@@ -86,6 +90,9 @@ impl Session {
         self.history.try_reserve(1).map_err(|e| e.to_string())?;
         save(&self.plan, self.history.len(), &record)?;
 
+        if let Event::Revise { plan, .. } = &record.event {
+            self.plan = *plan.clone();
+        }
         self.history.push(record);
         self.state = state;
         Ok(())
@@ -182,7 +189,11 @@ impl Session {
             match self.commit(time, event.clone(), |plan, v, record| {
                 db.append(id, plan, v, record)
             }) {
-                Err(e) if e == "version conflict" && !self.history.is_empty() => {
+                Err(e)
+                    if e == "version conflict"
+                        && !self.history.is_empty()
+                        && !matches!(event, Event::Revise { .. } | Event::Begin { .. }) =>
+                {
                     *self = db.read(id)?
                 }
                 other => return other,
@@ -198,7 +209,14 @@ impl Session {
         attempts: &[String],
     ) -> Result<(), String> {
         for attempt in attempts {
-            if let Some(fact) = runtime.reconcile(&self.plan.workspace, attempt)? {
+            if let Some(fact) = runtime.reconcile(
+                &self.plan,
+                self.state
+                    .latest
+                    .values()
+                    .find(|a| &a.attempt_id == attempt)
+                    .ok_or("missing action")?,
+            )? {
                 self.apply(db, id, fact, 0)?;
             }
         }
@@ -230,9 +248,12 @@ impl Session {
                 *self = db.read(id)?;
             }
 
-            wake |= self.history[cursor..]
-                .iter()
-                .any(|r| matches!(r.event, Event::Answer { .. } | Event::Resume));
+            wake |= self.history[cursor..].iter().any(|r| {
+                matches!(
+                    r.event,
+                    Event::Answer { .. } | Event::Resume | Event::Revise { .. }
+                )
+            });
             self.dispatch(runtime, cursor)?;
             cursor = self.history.len();
 

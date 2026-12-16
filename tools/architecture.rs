@@ -136,7 +136,7 @@ impl Imports<'_> {
                             || owner == "app" && layer == "core"
                             || matches!(
                                 owner,
-                                "cli" | "process" | "project" | "simulation" | "storage"
+                                "git" | "cli" | "process" | "project" | "simulation" | "storage"
                             ) && layer == "app",
                         "forbidden import {} -> {target}",
                         self.module

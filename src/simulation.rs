@@ -1,4 +1,5 @@
 mod agents;
+mod queue;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -131,8 +132,12 @@ impl Simulation {
 }
 
 impl Recovery for Simulation {
-    fn reconcile(&self, _workspace: &str, attempt: &str) -> Result<Option<Event>, String> {
-        Ok(self.receipts.get(attempt).cloned())
+    fn reconcile(
+        &self,
+        _plan: &Plan,
+        action: &crate::app::Action,
+    ) -> Result<Option<Event>, String> {
+        Ok(self.receipts.get(&action.attempt_id).cloned())
     }
 }
 

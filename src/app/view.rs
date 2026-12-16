@@ -16,6 +16,12 @@ impl Session {
             .collect();
 
         for (id, status) in &self.state.nodes {
+            if let Status::Blocked { reason } = status
+                && (self.state.obstacles.contains(id)
+                    || self.state.replaced.contains(self.plan.job(id)))
+            {
+                items.push(json!({"nodeId":id,"reason":reason}));
+            }
             if let Status::Failed { reason } = status
                 && !matches!(
                     self.plan.definitions[&self.plan.nodes[id].uses].operation,
@@ -61,6 +67,17 @@ impl Session {
             "succeeded":self.state.nodes.values().filter(|s|matches!(s,Status::Succeeded{..})).count(),
             "requests":self.state.requests.len(),"repairs":self.state.repairs,"retries":self.state.retries}
         });
+        if let Some(q) = &self.plan.queue {
+            summary["planVersion"] = json!(q.revision);
+            summary["target"] = json!(q.target);
+            if !self.state.begun() {
+                summary["state"] = json!("queued");
+                summary["active"] = json!(false);
+                summary["attention"] = json!([]);
+                summary["nextStep"] = json!(["run"]);
+                return summary;
+            }
+        }
         if state == "cancelled" {
             summary["reason"] = json!("run abandoned")
         }
@@ -124,9 +141,17 @@ impl Session {
     }
 
     pub fn inspect(&self, name: &str) -> Result<Value, String> {
-        let job = name == self.plan.job_id;
+        let job = name == self.plan.job_id
+            || self.plan.queue.is_some()
+                && self.plan.nodes.contains_key(name)
+                && !name.contains('/');
         let ids = if job {
-            self.plan.nodes.keys().cloned().collect()
+            self.plan
+                .nodes
+                .keys()
+                .filter(|id| name == self.plan.job_id || self.plan.job(id) == name)
+                .cloned()
+                .collect()
         } else {
             vec![self.resolve(name)?]
         };
@@ -150,6 +175,21 @@ impl Session {
 
             let mut info = json!({"state":self.state.nodes[&id],"waits":chain,"lastAttempt":self.state.latest.get(&id),
                 "currentTurn":self.state.turns.get(&id),"operation":self.plan.nodes[&id].uses});
+            if let Some(action) = self.state.latest.get(&id) {
+                info["message"] = json!(self.history.iter().rev().find_map(|r| match &r.event {
+                    Event::Finished {
+                        attempt_id,
+                        outcome: super::Outcome::Completed { message, .. },
+                        ..
+                    }
+                    | Event::Reconciled {
+                        attempt_id,
+                        outcome: super::Outcome::Completed { message, .. },
+                        ..
+                    } if *attempt_id == action.attempt_id => Some(message),
+                    _ => None,
+                }));
+            }
             for (author, review) in &self.plan.reviews {
                 if author != &id && !review.repeat.contains(&id) {
                     continue;

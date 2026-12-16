@@ -1,0 +1,8 @@
+version = 1
+inputs = ["topic"]
+outputs = {}
+
+[[nodes]]
+id = "report"
+uses = "project.report@1"
+inputs.topic = { from = "input.topic" }

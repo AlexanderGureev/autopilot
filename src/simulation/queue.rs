@@ -1,0 +1,1320 @@
+use serde_json::{Value, json};
+
+use super::Memory;
+use crate::app::{
+    Catalog, Edit, Event, Map, Names, Plan, Session, Target, queue::Add, specs::Inventory,
+};
+
+const PROJECT: &str = include_str!("../../examples/development/autopilot.toml");
+const HEAVY: &str = include_str!("../../examples/development/workflows/implement-heavy.toml");
+
+fn workflows() -> Map<String> {
+    Map::from([
+        ("implement-heavy".into(), HEAVY.into()),
+        (
+            "audit".into(),
+            include_str!("../../examples/development/workflows/audit.toml").into(),
+        ),
+        (
+            "report".into(),
+            include_str!("../../examples/development/workflows/report.toml").into(),
+        ),
+    ])
+}
+
+fn inventory() -> Inventory {
+    let mut files = Map::new();
+    for (id, name) in [
+        ("009a", "equipment"),
+        ("010", "inventory"),
+        ("012", "report-log"),
+        ("abcd0001", "first"),
+        ("abcd0002", "last"),
+        ("031", "manual"),
+        ("032", "draft"),
+        ("033", "blocked"),
+        ("034", "dup"),
+        ("035", "dirty"),
+    ] {
+        let mut text = format!("# {id}. {name}\n");
+        match id {
+            "012" => text.push_str("## Зависимости\n- 009a: A\n- 010: B"),
+            "033" => text.push_str("## Открытые вопросы\n"),
+            _ => {}
+        }
+        files.insert(format!("spec/actual/{id}-{name}.md"), text);
+    }
+    files.insert(
+        "spec/actual/031-manual-log.md".into(),
+        "# 031. manual: лог\nСостояние — в работе".into(),
+    );
+    files.insert("spec/actual/034-other.md".into(), "# 034. other".into());
+    files.insert("spec/actual/032-draft.md".into(), "draft".into());
+    files.insert(
+        "spec/actual/036-one-log.md".into(),
+        "# 036. one: лог\nСостояние — в работе".into(),
+    );
+    for (id, state) in [
+        ("001", "выполнена"),
+        ("002", "отложена"),
+        ("003", "отклонена"),
+    ] {
+        files.insert(format!("spec/archive/{id}-x.md"), format!("# {id}. x"));
+        files.insert(
+            format!("spec/archive/{id}-x-log.md"),
+            format!("# {id}. x: лог\nСостояние — {state}"),
+        );
+    }
+    Inventory::read(
+        "spec/actual",
+        &files,
+        &Names::from(["spec/actual/035-dirty.md".into()]),
+    )
+}
+
+fn ensure(cond: bool, message: &str) -> Result<(), String> {
+    if !cond {
+        return Err(message.into());
+    }
+    Ok(())
+}
+
+fn empty(c: &Catalog) -> Session {
+    Session::new(Plan::empty(
+        "/virtual".into(),
+        Target {
+            repository: "repo".into(),
+            branch: "refs/heads/main".into(),
+        },
+        c,
+    ))
+}
+
+fn add(keys: &[&str]) -> Add {
+    Add {
+        specs: keys.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
+    let next = s.plan.propose(&s.state, c, edit)?;
+    s.revise(&mut Memory::snapshot(s), "run", next)
+}
+
+fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
+    change(s, c, s.select(&inventory(), a)?)
+}
+
+fn composition(c: &Catalog) -> Result<Session, String> {
+    let mut s = empty(c);
+    let items = inventory();
+    for (key, id) in [
+        ("010", "010"),
+        ("009", "009a"),
+        ("report-log", "012"),
+        ("spec/actual/010-inventory.md", "010"),
+    ] {
+        ensure(items.find(key)?.id == id, "selection")?;
+    }
+    ensure(
+        items.find("abcd").is_err() && items.accepted.len() == 1,
+        "ambiguous or archive",
+    )?;
+    select(
+        &mut s,
+        c,
+        Add {
+            all: true,
+            ..Default::default()
+        },
+    )?;
+    ensure(
+        s.plan
+            .queue
+            .as_ref()
+            .unwrap()
+            .jobs
+            .iter()
+            .filter_map(|j| j.spec_id())
+            .eq(["009a", "010", "012", "abcd0001", "abcd0002"]),
+        "--all inventory",
+    )?;
+
+    let mut s = empty(c);
+    select(
+        &mut s,
+        c,
+        Add {
+            workflow: Some("implement-heavy".into()),
+            ..add(&["010"])
+        },
+    )?;
+    let before = s.history.clone();
+    ensure(
+        select(&mut s, c, add(&["012"])).is_err()
+            && select(&mut s, c, add(&["009a", "031"])).is_err()
+            && s.history == before,
+        "atomic refusal",
+    )?;
+    select(
+        &mut s,
+        c,
+        Add {
+            with_deps: true,
+            ..add(&["012"])
+        },
+    )?;
+    select(&mut s, c, add(&["012"]))?;
+    let q = s.plan.queue.as_ref().unwrap();
+    ensure(
+        q.jobs.len() == 3
+            && q.jobs[0].workflow == "implement-heavy"
+            && q.order == ["J1", "J3", "J2"],
+        "dependency order",
+    )?;
+    for abandon in [false, true] {
+        ensure(
+            change(
+                &mut s,
+                c,
+                Edit::Remove {
+                    key: "010".into(),
+                    abandon,
+                },
+            )
+            .is_err(),
+            "dependency removed",
+        )?;
+    }
+    change(
+        &mut s,
+        c,
+        Edit::Move {
+            key: "J3".into(),
+            before: None,
+        },
+    )?;
+    ensure(s.plan.queue.as_ref().unwrap().order[0] == "J3", "move")?;
+    ensure(
+        select(
+            &mut s,
+            c,
+            Add {
+                replace: true,
+                after: Names::from(["J2".into()]),
+                ..add(&["010"])
+            },
+        )
+        .is_err(),
+        "cycle",
+    )?;
+    ensure(
+        select(
+            &mut s,
+            c,
+            Add {
+                workflow: Some("implement".into()),
+                ..add(&["010"])
+            },
+        )
+        .is_err(),
+        "implicit change",
+    )?;
+    select(
+        &mut s,
+        c,
+        Add {
+            replace: true,
+            workflow: Some("implement".into()),
+            ..add(&["010"])
+        },
+    )?;
+    let report = || Add {
+        workflow: Some("report".into()),
+        input: Some("architecture".into()),
+        ..Default::default()
+    };
+    ensure(
+        select(
+            &mut s,
+            c,
+            Add {
+                input: None,
+                ..report()
+            },
+        )
+        .is_err()
+            && select(
+                &mut s,
+                c,
+                Add {
+                    after: Names::from(["J999".into()]),
+                    ..report()
+                },
+            )
+            .is_err(),
+        "bad standalone job",
+    )?;
+    select(&mut s, c, report())?;
+    select(&mut s, c, report())?;
+    select(
+        &mut s,
+        c,
+        Add {
+            after: Names::from(["J1".into(), "J3".into()]),
+            ..report()
+        },
+    )?;
+    ensure(
+        s.plan.nodes["J4/@base"].needs.is_empty() && s.plan.nodes["J5/@base"].needs.len() == 2,
+        "report waits",
+    )?;
+    s.replay()?;
+    Ok(s)
+}
+
+pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
+    let c = Catalog::read(PROJECT, &workflows())?;
+    if name != "queue" {
+        let s = match name {
+            "queue-review" => reviews(seed)?,
+            "queue-audit" => barriers(seed)?,
+            _ => candidates(seed)?,
+        };
+        let mut report = s.report();
+        report["scenario"] = json!(name);
+        report["seed"] = json!(seed);
+        return Ok(report);
+    }
+    for name in ["base", "cleanup"] {
+        let mut files = workflows();
+        files.insert(name.into(), files["report"].clone());
+        let catalog = Catalog::read(PROJECT, &files)?;
+        let mut job = begin(
+            &catalog,
+            Add {
+                workflow: Some(name.into()),
+                input: Some("topic".into()),
+                ..Default::default()
+            },
+        )?;
+        settle(&mut job, seed)?;
+        ensure(job.exit_code() == 0, "reserved job")?;
+    }
+    artifact()?;
+    invalid_graphs()?;
+    acceptance(&c)?;
+    edits(&c)?;
+    editions(&c)?;
+    questions(&c, seed)?;
+    let mut s = composition(&c)?;
+    s.apply(
+        &mut Memory::snapshot(&s),
+        "run",
+        Event::Begin {
+            run_id: "run".into(),
+        },
+        seed,
+    )?;
+    ensure(s.state.running().count() == 2, "parallel checkout")?;
+    s.replay()?;
+    Ok(json!({"scenario":name,"seed":seed,"state":s.state,"plan":s.plan,"history":s.history}))
+}
+
+use crate::app::{Action, Answer, Diagnostics, Fact, Intent, Outcome, Phase, Status, Turn, specs};
+use Phase::*;
+
+fn ok() -> Outcome {
+    Outcome::Completed {
+        message: "ok".into(),
+        outputs: Map::new(),
+    }
+}
+fn out(port: &str, value: Value) -> Outcome {
+    Outcome::Completed {
+        message: format!("result {port}"),
+        outputs: Map::from([(port.into(), value)]),
+    }
+}
+fn fact(fact: Fact) -> Outcome {
+    Outcome::Fact { fact }
+}
+fn failed() -> Outcome {
+    Outcome::Failed {
+        message: "exit 1".into(),
+    }
+}
+
+fn begin(c: &Catalog, a: Add) -> Result<Session, String> {
+    let mut s = empty(c);
+    select(&mut s, c, a)?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    Ok(s)
+}
+
+fn send(s: &mut Session, event: Event) -> Result<(), String> {
+    s.apply(&mut Memory::snapshot(s), "run", event, 1)
+}
+
+fn answer(s: &mut Session, reply: Answer) -> Result<(), String> {
+    let request_id = s
+        .state
+        .requests
+        .keys()
+        .next()
+        .ok_or("missing question")?
+        .clone();
+    send(
+        s,
+        Event::Answer {
+            request_id,
+            answer: reply,
+        },
+    )?;
+    send(s, Event::Wake)
+}
+
+fn restart(s: &mut Session) -> Result<(), String> {
+    *s = Session::restore(s.plan.clone(), s.history.clone())?;
+    send(s, Event::Resume)?;
+    send(s, Event::Wake)
+}
+
+fn actions(s: &Session, p: Phase) -> Vec<&Action> {
+    s.history
+        .iter()
+        .flat_map(|r| &r.actions)
+        .filter_map(|i| match i {
+            Intent::Start(a) if a.work.as_ref().is_some_and(|w| w.phase == p) => Some(a.as_ref()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn automatic(s: &Session, a: &Action) -> Outcome {
+    let w = a.work.as_ref().unwrap();
+    let job = s.plan.job(&a.node_id);
+    let deliveries = actions(s, FastForward);
+    let base = deliveries
+        .last()
+        .map_or("initial", |a| &a.work.as_ref().unwrap().candidate);
+    match w.phase {
+        Checkout => out(
+            "base",
+            json!(if w.base.is_empty() { base } else { &w.base }),
+        ),
+        Capture => out(
+            "tree",
+            json!(format!("T{job}-{}", actions(s, Capture).len())),
+        ),
+        Commit => out(
+            "commit",
+            json!(format!("S{job}-{}", actions(s, Commit).len())),
+        ),
+        Compare => fact(Fact::Comparison {
+            target: base.into(),
+            integrated: false,
+            reusable: false,
+        }),
+        Integrate if w.base == w.target => out("commit", json!(w.source)),
+        Seal => out("commit", json!(format!("C{}", actions(s, Seal).len()))),
+        Execute if s.plan.nodes[&a.node_id].check => out("accepted", json!(true)),
+        _ => ok(),
+    }
+}
+
+fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
+    let phase = a.work.as_ref().unwrap().phase;
+    let mut diagnostics = Diagnostics {
+        workspace: Some(format!("/virtual/{}", a.work.as_ref().unwrap().slot)),
+        ..Default::default()
+    };
+    if matches!(phase, Author | Resolve | Execute) {
+        diagnostics.session = Some(
+            a.session
+                .clone()
+                .unwrap_or_else(|| format!("session-{}", a.attempt_id)),
+        );
+    }
+    if let Outcome::Completed { outputs, .. } = &outcome
+        && outputs.contains_key("attachment")
+    {
+        diagnostics
+            .artifacts
+            .insert("attachment".into(), "digest".into());
+    }
+    if matches!(outcome, Outcome::Failed { .. }) {
+        diagnostics.exit_code = Some(1);
+        diagnostics.stdout = "stdout diagnostic".into();
+        diagnostics.stderr = "stderr diagnostic".into();
+    }
+    send(
+        s,
+        Event::Finished {
+            attempt_id: a.attempt_id.clone(),
+            outcome,
+            diagnostics,
+        },
+    )
+}
+
+fn drive(
+    s: &mut Session,
+    seed: u64,
+    mut respond: impl FnMut(&Session, &Action, Phase) -> Option<Outcome>,
+) -> Result<(), String> {
+    for i in 0..240 {
+        let mut live = s
+            .state
+            .nodes
+            .iter()
+            .filter_map(|(id, status)| matches!(status, Status::Running { .. }).then_some(id))
+            .collect::<Vec<_>>();
+        if live.is_empty() {
+            return Ok(());
+        }
+        ensure(
+            live.len() <= s.plan.execution.max_parallel,
+            "shared capacity",
+        )?;
+        if (seed + i) % 2 == 1 {
+            live.reverse()
+        }
+        let a = s.state.latest[live[0]].clone();
+        let phase = a.work.as_ref().unwrap().phase;
+        let Some(outcome) = respond(s, &a, phase) else {
+            return Ok(());
+        };
+        finish(s, &a, outcome)?;
+    }
+    Err("queue failed to settle".into())
+}
+
+fn settle(s: &mut Session, seed: u64) -> Result<(), String> {
+    drive(s, seed, |s, a, _| Some(automatic(s, a)))
+}
+
+fn heavy() -> Add {
+    Add {
+        workflow: Some("implement-heavy".into()),
+        ..add(&["010"])
+    }
+}
+
+fn reviews(seed: u64) -> Result<Session, String> {
+    let c = Catalog::read(
+        &PROJECT.replace("autoMerge = true", "autoMerge = false"),
+        &workflows(),
+    )?;
+    let mut s = begin(&c, heavy())?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(match p {
+            Execute if s.plan.nodes[&a.node_id].check && actions(s, Capture).len() == 1 => {
+                out("accepted", json!(false))
+            }
+            Verify if actions(s, Verify).len() == 1 => failed(),
+            _ => automatic(s, a),
+        })
+    })?;
+    let authors = actions(&s, Author);
+    ensure(
+        authors.len() == 3
+            && authors[1].session.is_some()
+            && authors[1].session == authors[2].session,
+        "repair session",
+    )?;
+    ensure(
+        matches!(&authors[1].turn,Turn::Repair{repair,..} if repair.len()==2)
+            && matches!(&authors[2].turn,Turn::Repair{repair,..} if repair[0].message.contains("stderr diagnostic")),
+        "combined feedback and command diagnostics",
+    )?;
+    let reviewers: Vec<_> = actions(&s, Execute)
+        .into_iter()
+        .filter(|a| s.plan.nodes[&a.node_id].check)
+        .collect();
+    let commands = actions(&s, Verify);
+    ensure(
+        reviewers.len() == 6
+            && commands.len() == 2
+            && actions(&s, Commit).len() == 1
+            && s.state.repairs["J1/impl"] == 2,
+        "versioned checks",
+    )?;
+    for (i, pair) in reviewers.as_chunks::<2>().0.iter().enumerate() {
+        ensure(
+            pair[0].inputs["subject"] == pair[1].inputs["subject"]
+                && (i == 0 || pair[0].inputs["subject"] == commands[i - 1].inputs["subject"]),
+            "one material",
+        )?;
+    }
+    ensure(
+        actions(&s, FastForward).is_empty() && s.state.requests.len() == 1,
+        "missing approval",
+    )?;
+    answer(&mut s, Answer::Reject)?;
+    ensure(actions(&s, FastForward).is_empty(), "reject")?;
+    restart(&mut s)?;
+    settle(&mut s, seed)?;
+    answer(&mut s, Answer::Approve)?;
+    drive(&mut s, seed, |s, a, p| match p {
+        FastForward if actions(s, FastForward).len() == 1 => {
+            Some(fact(Fact::Moved("new-target".into())))
+        }
+        Compare => Some(fact(Fact::Comparison {
+            target: "new-target".into(),
+            integrated: false,
+            reusable: false,
+        })),
+        _ => Some(automatic(s, a)),
+    })?;
+    ensure(
+        actions(&s, Execute)
+            .iter()
+            .filter(|a| a.node_id == "J1/audit")
+            .count()
+            == 2
+            && s.state.requests.len() == 1,
+        "new audit and approval",
+    )?;
+    answer(&mut s, Answer::Approve)?;
+    send(&mut s, Event::Pause)?;
+    settle(&mut s, seed)?;
+    ensure(
+        matches!(s.state.nodes["J1/deliver"], Status::Succeeded { .. }),
+        "pause lost delivery",
+    )?;
+    ensure(
+        change(
+            &mut s,
+            &c,
+            Edit::Remove {
+                key: "J1".into(),
+                abandon: true,
+            },
+        )
+        .is_err(),
+        "removed accepted delivery while paused",
+    )?;
+    restart(&mut s)?;
+    settle(&mut s, seed)?;
+    ensure(s.closed() && s.exit_code() == 0, "heavy delivery")?;
+    s.replay()?;
+    Ok(s)
+}
+
+fn barriers(seed: u64) -> Result<Session, String> {
+    let c = Catalog::read(PROJECT, &workflows())?;
+    for extra in [true, false] {
+        let mut s = begin(&c, add(&["009a", "010", "012", "abcd0001"]))?;
+        ensure(
+            select(
+                &mut s,
+                &c,
+                Add {
+                    replace: true,
+                    ..add(&["010"])
+                },
+            )
+            .is_err(),
+            "replaced in flight",
+        )?;
+        if extra {
+            select(&mut s, &c, add(&["abcd0002"]))?;
+            send(&mut s, Event::Wake)?;
+        }
+        drive(&mut s, seed, |s, a, p| {
+            Some(if p == Execute && a.node_id.starts_with("M1-1/") {
+                if extra {
+                    Outcome::Blocked {
+                        message: "critical".into(),
+                    }
+                } else {
+                    failed()
+                }
+            } else {
+                automatic(s, a)
+            })
+        })?;
+        ensure(
+            actions(&s, FastForward)
+                .iter()
+                .map(|a| s.plan.job(&a.node_id))
+                .eq(["J1", "J2", "J3", "J4"]),
+            "delivery order",
+        )?;
+        let events = actions(&s, Execute);
+        let audit = events.first().ok_or("missing audit")?;
+        ensure(
+            events.len() == 1
+                && audit.inputs["base"].value == "initial"
+                && audit.inputs["commit"].value == s.state.work["J4/deliver"].candidate
+                && !s.closed(),
+            "audit head and terminal barrier",
+        )?;
+        if extra {
+            let mut updated = inventory();
+            updated.items.remove("010");
+            updated.accepted.insert(
+                "010".into(),
+                crate::app::Archive {
+                    text: "# 010. inventory\n".into(),
+                    log: "proof".into(),
+                },
+            );
+            let again = s.select(&updated, add(&["010"]))?;
+            ensure(
+                s.plan.propose(&s.state, &c, again)? == s.plan,
+                "duplicate after delivery during audit",
+            )?;
+            ensure(!s.state.issued("J5"), "early next group")?;
+            change(
+                &mut s,
+                &c,
+                Edit::Move {
+                    key: "J5".into(),
+                    before: None,
+                },
+            )?;
+            send(&mut s, Event::Wake)?;
+            ensure(!s.state.issued("J5"), "barrier bypass")?;
+            answer(&mut s, Answer::Text("address it".into()))?;
+            settle(&mut s, seed)?;
+            ensure(
+                s.closed() && actions(&s, FastForward).len() == 5,
+                "post audit",
+            )?;
+        } else {
+            send(&mut s, Event::Cancel)?;
+            ensure(
+                s.wait("run", false, false).unwrap().0 == 4
+                    && matches!(s.state.nodes["M1-1/audit"], Status::Failed { .. }),
+                "abandon lost audit",
+            )?;
+            s.replay()?;
+            return Ok(s);
+        }
+    }
+    unreachable!()
+}
+
+fn candidates(seed: u64) -> Result<Session, String> {
+    let mut last = None;
+    for mode in [
+        "known", "already", "reject", "conflict", "manual", "exhaust", "defect", "install",
+        "prepare", "question", "drift", "stopped",
+    ] {
+        let mut project = PROJECT.to_owned();
+        if mode == "manual" {
+            project = project.replace("[integration]\nresolve = \"project.resolve@1\"", "");
+        }
+        let c = Catalog::read(&project, &workflows())?;
+        let mut s = begin(&c, add(&["010"]))?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(match p {
+                Compare if mode == "already" || mode == "known" => fact(Fact::Comparison {
+                    target: if mode == "already" {
+                        "accepted"
+                    } else {
+                        "initial"
+                    }
+                    .into(),
+                    integrated: mode == "already",
+                    reusable: mode == "known",
+                }),
+                Recheck if mode == "reject" && actions(s, Recheck).len() == 1 => failed(),
+                Recheck
+                    if mode == "exhaust"
+                        || mode == "conflict" && actions(s, Recheck).len() == 1 =>
+                {
+                    failed()
+                }
+                Integrate if matches!(mode, "conflict" | "manual" | "exhaust" | "question") => {
+                    fact(Fact::Conflict("file in integration workspace".into()))
+                }
+                Resolve if mode == "question" => Outcome::Blocked {
+                    message: "resolve?".into(),
+                },
+                Capture if mode == "defect" && actions(s, Capture).len() == 1 => {
+                    fact(Fact::Defect("missing evidence".into()))
+                }
+                Checkout if mode == "drift" => fact(Fact::Changed("spec changed".into())),
+                Prepare
+                    if mode == "prepare"
+                        || mode == "install" && a.node_id.ends_with("/candidate") =>
+                {
+                    failed()
+                }
+                FastForward if mode == "stopped" => return None,
+                _ => automatic(s, a),
+            })
+        })?;
+        if mode == "conflict" {
+            ensure(
+                actions(&s, Prepare)
+                    .iter()
+                    .filter(|a| a.node_id == "J1/candidate")
+                    .count()
+                    == 2
+                    && actions(&s, PrepareResolve).len() == 1,
+                "prepare before resolve",
+            )?;
+        }
+        match mode {
+            "known" | "already" => ensure(
+                actions(&s, Recheck).is_empty() && s.exit_code() == 0,
+                "reused or integrated",
+            )?,
+            "reject" | "defect" => ensure(
+                actions(&s, Author).len() == 2
+                    && actions(&s, Author)[1].session.is_some()
+                    && s.exit_code() == 0,
+                "return to author",
+            )?,
+            "manual" => {
+                ensure(
+                    actions(&s, Resolve).is_empty() && actions(&s, Seal).is_empty(),
+                    "manual conflict bypass",
+                )?;
+                ensure(
+                    s.state
+                        .requests
+                        .values()
+                        .next()
+                        .unwrap()
+                        .workspace
+                        .contains("integration-"),
+                    "wrong workspace",
+                )?;
+                answer(&mut s, Answer::Reject)?;
+                restart(&mut s)?;
+                ensure(s.state.requests.len() == 1, "manual recheck not renewed")?;
+                answer(&mut s, Answer::Approve)?;
+                drive(&mut s, seed, |_, _, _| {
+                    Some(fact(Fact::Conflict("still conflicts".into())))
+                })?;
+                answer(&mut s, Answer::Approve)?;
+                settle(&mut s, seed)?;
+                ensure(
+                    actions(&s, Recheck).len() == 1 && s.exit_code() == 0,
+                    "manual recheck",
+                )?;
+            }
+            "conflict" => ensure(
+                actions(&s, Resolve).len() == 2
+                    && actions(&s, Resolve)[1].session.is_some()
+                    && actions(&s, Recheck)[0].work.as_ref().unwrap().candidate
+                        != actions(&s, Recheck)[1].work.as_ref().unwrap().candidate
+                    && s.exit_code() == 0,
+                "C0 to C1",
+            )?,
+            "exhaust" => {
+                restart(&mut s)?;
+                ensure(
+                    s.state.repairs["J1/impl"] == 2
+                        && s.state.requests.len() == 1
+                        && actions(&s, FastForward).is_empty(),
+                    "shared repair limit",
+                )?;
+            }
+            "question" => {
+                answer(&mut s, Answer::Text("only integration".into()))?;
+                settle(&mut s, seed)?;
+                ensure(
+                    actions(&s, Resolve)[1].session.is_some() && actions(&s, Author).len() == 1,
+                    "resolve answer",
+                )?;
+            }
+            "drift" => {
+                ensure(
+                    s.state
+                        .requests
+                        .values()
+                        .next()
+                        .unwrap()
+                        .workspace
+                        .ends_with("/author"),
+                    "wrong workspace",
+                )?;
+                answer(&mut s, Answer::Reject)?;
+                restart(&mut s)?;
+                drive(&mut s, seed, |_, _, _| {
+                    Some(fact(Fact::Changed("again".into())))
+                })?;
+                answer(&mut s, Answer::Approve)?;
+                ensure(s.state.replaced.contains("J1"), "replacement not held")?;
+                select(
+                    &mut s,
+                    &c,
+                    Add {
+                        replace: true,
+                        ..add(&["010"])
+                    },
+                )?;
+                restart(&mut s)?;
+                settle(&mut s, seed)?;
+                ensure(s.exit_code() == 0, "explicit replace")?;
+            }
+            "stopped" => {
+                send(&mut s, Event::Stop)?;
+                settle(&mut s, seed)?;
+                ensure(
+                    matches!(s.state.nodes["J1/deliver"], Status::Succeeded { .. }),
+                    "stopped after grant",
+                )?;
+            }
+            _ => ensure(
+                s.state.repairs.is_empty()
+                    && actions(&s, FastForward).is_empty()
+                    && s.exit_code() == 1,
+                "failed prepare",
+            )?,
+        }
+        s.replay()?;
+        last = Some(s)
+    }
+    Ok(last.unwrap())
+}
+
+fn invalid_graphs() -> Result<(), String> {
+    let mut variants=vec![
+        HEAVY.replace("after = [\"audit\"]","after=['audit','side']").replace("[outputs]","[[nodes]]\nid='side'\nuses='project.report@1'\ninputs.topic={from='impl.tree'}\nafter=['architecture','performance']\n[outputs]"),
+        HEAVY.replace("maxRepairs = 2", "maxRepairs = 3"),
+        HEAVY.replace(
+            "uses = \"verification@1\"",
+            "uses = \"verification@1\"\nmaxRepairs=0",
+        ),
+        HEAVY.replace(
+            "after = [\"architecture\", \"performance\"]",
+            "after=['performance']",
+        ),
+        HEAVY.replace("after = [\"audit\"]", ""),
+        HEAVY.replace(
+            "inputs.spec = { from = \"input.spec\" }",
+            "inputs.spec={value='literal'}",
+        ),
+        HEAVY.replace(
+            "inputs.subject = { from = \"impl.tree\" }",
+            "inputs.payload={from='impl.tree'}",
+        ),
+        HEAVY.replace(
+            "inputs.subject = { from = \"impl.tree\" }",
+            "inputs.subject={value='sha'}",
+        ),
+        HEAVY.replace(
+            "inputs.source = { from = \"verify.commit\" }",
+            "inputs.source={value='sha'}\nafter=['verify']",
+        ),
+        HEAVY.replace(
+            "inputs.candidate = { from = \"candidate.commit\" }",
+            "inputs.candidate={from='verify.commit'}",
+        ),
+        HEAVY.replace(
+            "commit = { from = \"deliver.commit\" }",
+            "commit={from='verify.commit'}",
+        ),
+        HEAVY.replace(
+            "id = \"audit\"",
+            "id='audit'\nwhen={from='candidate.commit',eq='fake'}",
+        ),
+        format!(
+            "{HEAVY}\n[[nodes]]\nid='other'\nuses='git.deliver@1'\ninputs.candidate={{from='candidate.commit'}}"
+        ),
+        format!(
+            "{HEAVY}\n[[nodes]]\nid='other'\nuses='implementation@1'\ninputs.spec={{from='input.spec'}}\ninputs.base={{from='input.base'}}"
+        ),
+    ];
+    for graph in &mut variants {
+        *graph = graph
+            .replace("id = \"impl\"", "id='writer'")
+            .replace("impl.tree", "writer.tree");
+        let mut files = workflows();
+        files.insert("implement-heavy".into(), graph.clone());
+        if let Ok(c) = Catalog::read(PROJECT, &files) {
+            ensure(
+                select(&mut empty(&c), &c, heavy()).is_err(),
+                &format!("invalid graph accepted {graph}"),
+            )?;
+        }
+    }
+    let mut files = workflows();
+    let config = format!("{PROJECT}\n[operations.'sub@1']\nkind='workflow'\nworkflow='sub'");
+    files.insert("sub".into(),"version=1\n[[nodes]]\nid='hidden'\nuses='implementation@1'\ninputs.spec={value='x'}\ninputs.base={value='abc'}".into());
+    let hidden = "[[nodes]]\nid='nested'\nuses='sub@1'";
+    files.insert("report".into(), format!("version=1\n{hidden}"));
+    files.insert(
+        "audit".into(),
+        format!("version=1\ninputs=['base','head']\n{hidden}"),
+    );
+    let c = Catalog::read(&config, &files)?;
+    ensure(
+        c.plan("/".into(), "report", None).is_err()
+            && select(
+                &mut empty(&c),
+                &c,
+                Add {
+                    workflow: Some("report".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+            && select(
+                &mut empty(&c),
+                &c,
+                Add {
+                    all: true,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "nested authority",
+    )?;
+    for max in ["", "maxRepairs = 0", "maxRepairs = 2"] {
+        let mut files = workflows();
+        files.insert(
+            "implement-heavy".into(),
+            HEAVY.replace("maxRepairs = 2", max),
+        );
+        let c = Catalog::read(PROJECT, &files)?;
+        let mut s = begin(&c, heavy())?;
+        drive(&mut s, 42, |s, a, p| {
+            Some(if p == Execute {
+                out("accepted", json!(false))
+            } else {
+                automatic(s, a)
+            })
+        })?;
+        ensure(
+            actions(&s, Author).len() == if max.ends_with('2') { 3 } else { 1 }
+                && actions(&s, Commit).is_empty()
+                && s.exit_code() == 1,
+            "review exhaustion",
+        )?;
+    }
+    Ok(())
+}
+
+fn acceptance(c: &Catalog) -> Result<(), String> {
+    let mut s = begin(c, add(&["010"]))?;
+    let q = s.plan.queue.as_ref().unwrap();
+    let query = |files: &Map<String>| {
+        specs::validate(
+            q,
+            "J1",
+            files,
+            &Names::new(),
+            true,
+            &Map::new(),
+            &Map::new(),
+        )
+    };
+    let item = q.jobs[0].spec.as_ref().unwrap();
+    let file = specs::archived(&item.path);
+    let log = specs::log(&file);
+    let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | smoke OK |\n| Общая проверка проекта | verify OK |\n";
+    let mut files = Map::from([(file.clone(), item.text.clone())]);
+    ensure(query(&files).is_err(), "missing archive log")?;
+    for bad in [
+        "выполнена",
+        "Независимый подагент",
+        "1. Код",
+        "Общая проверка проекта",
+    ] {
+        files.insert(log.clone(), proof.replace(bad, "отложена"));
+        ensure(query(&files).is_err(), bad)?;
+    }
+    let mut bypass = vec![];
+    for invalid in [
+        proof.replace(
+            "Независимый подагент, находок нет",
+            "Независимое ревью не проведено. Находки не исправлены.",
+        ),
+        proof.replace("verify OK", "./tools/check упал"),
+    ] {
+        files.insert(log.clone(), invalid.clone());
+        if query(&files).is_ok() {
+            bypass.push(invalid)
+        }
+    }
+    files.insert(log, proof.into());
+    let mut owner = q.clone();
+    let edited = owner.jobs[0].spec.as_mut().unwrap();
+    edited
+        .text
+        .push_str("## Решения\n## Критерии готовности\n1. [владелец] Принять код\n");
+    files.insert(file.clone(), edited.text.clone());
+    if specs::validate(
+        &owner,
+        "J1",
+        &files,
+        &Names::new(),
+        true,
+        &Map::new(),
+        &Map::new(),
+    )
+    .is_ok()
+    {
+        bypass.push("owner acceptance".into())
+    }
+    edited_text(&mut owner, &mut files, &file);
+    if specs::validate(
+        &owner,
+        "J1",
+        &files,
+        &Names::new(),
+        true,
+        &Map::from([("Q1".into(), "other".into())]),
+        &Map::new(),
+    )
+    .is_ok()
+    {
+        bypass.push("fake decision".into())
+    }
+    files.insert(file.clone(), item.text.clone());
+    ensure(bypass.is_empty(), &format!("formal acceptance: {bypass:?}"))?;
+    query(&files)?;
+    files.insert(file.clone(), format!("{}\n## Открытые вопросы", item.text));
+    ensure(query(&files).is_err(), "open questions")?;
+    files.insert(file, item.text.clone());
+    files.insert(item.path.clone(), item.text.clone());
+    let why = query(&files).expect_err("active duplicate");
+    drive(&mut s, 0, |s, a, p| {
+        Some(if p == Capture && actions(s, Capture).len() == 1 {
+            fact(Fact::Defect(why.clone()))
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        actions(&s, Author).len() == 2 && s.closed(),
+        "incomplete submission bypass",
+    )?;
+    Ok(())
+}
+
+fn edits(c: &Catalog) -> Result<(), String> {
+    let mut changed = begin(c, add(&["010"]))?;
+    drive(&mut changed, 1, |_, _, _| {
+        Some(fact(Fact::Changed("edition".into())))
+    })?;
+    answer(&mut changed, Answer::Approve)?;
+    let mut fresh = inventory();
+    let new = fresh.items.get_mut("010").unwrap();
+    new.dependencies.insert("009a".into());
+    new.edition.dependencies = new.dependencies.clone();
+    let edit = changed.select(
+        &fresh,
+        Add {
+            replace: true,
+            with_deps: true,
+            ..add(&["010"])
+        },
+    )?;
+    change(&mut changed, c, edit)?;
+    ensure(
+        changed.plan.queue.as_ref().unwrap().order == ["J2", "J1"],
+        "new dependency after withdrawal",
+    )?;
+    let mut s = begin(c, add(&["009a", "010"]))?;
+    let mut db = Memory::snapshot(&s);
+    let mut stale = Session::restore(s.plan.clone(), s.history.clone())?;
+    let before = s.state.latest.clone();
+    let edit = s.select(&inventory(), add(&["abcd0001"]))?;
+    let next = s.plan.propose(&s.state, c, edit)?;
+    s.revise(&mut db, "run", next.clone())?;
+    ensure(
+        stale.revise(&mut db, "run", next).is_err() && s.state.latest == before,
+        "two clients and pinned attempts",
+    )?;
+    drive(&mut s, 1, |s, a, p| {
+        Some(if p == Author && a.node_id == "J1/impl" {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(actions(&s, FastForward).is_empty(), "bypass delivery order")?;
+    change(
+        &mut s,
+        c,
+        Edit::Remove {
+            key: "J1".into(),
+            abandon: true,
+        },
+    )?;
+    send(&mut s, Event::Wake)?;
+    settle(&mut s, 1)?;
+    ensure(
+        s.closed()
+            && actions(&s, FastForward).len() == 2
+            && select(&mut s, c, add(&["009a"])).is_err(),
+        "abandon failed or reopened closed run",
+    )?;
+    s.replay()?;
+
+    let mut s = begin(c, add(&["010"]))?;
+    select(
+        &mut s,
+        c,
+        Add {
+            workflow: Some("report".into()),
+            input: Some("topic".into()),
+            after: Names::from(["J1".into()]),
+            ..Default::default()
+        },
+    )?;
+    drive(&mut s, 1, |s, a, p| {
+        Some(if p == Author {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        change(
+            &mut s,
+            c,
+            Edit::Remove {
+                key: "J1".into(),
+                abandon: true,
+            },
+        )
+        .is_err(),
+        "explicit consumer",
+    )?;
+    Ok(())
+}
+
+fn edited_text(q: &mut crate::app::Queue, files: &mut Map<String>, path: &str) {
+    let spec = q.jobs[0].spec.as_mut().unwrap();
+    spec.text = "# 010. inventory\n## Решения\n".into();
+    files.insert(
+        path.into(),
+        format!("{}- **arbitrary** (владелец, X) — changed\n", spec.text),
+    );
+}
+
+fn artifact() -> Result<(), String> {
+    let config = PROJECT.replace(
+        "inputs.topic =",
+        "outputs.attachment={type='string',format='artifact'}\ninputs.topic =",
+    );
+    let graph=HEAVY.replace("after = [\"audit\"]","after=['audit','extra']").replace("[outputs]","[[nodes]]\nid='extra'\nuses='project.report@1'\ninputs.topic={from='candidate.commit'}\n[outputs]\nattachment={from='extra.attachment'}");
+    let mut files = workflows();
+    files.insert("implement-heavy".into(), graph);
+    let c = Catalog::read(&config, &files)?;
+    let mut s = begin(&c, heavy())?;
+    drive(&mut s, 42, |s, a, p| {
+        Some(if p == Execute && a.node_id == "J1/extra" {
+            out("attachment", json!("data"))
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(s.exit_code() == 0, "lost attachment")
+}
+
+fn editions(c: &Catalog) -> Result<(), String> {
+    let s = begin(c, add(&["010"]))?;
+    let mut q = s.plan.queue.unwrap();
+    let spec = q.jobs[0].spec.as_mut().unwrap();
+    spec.path = "tasks/active/010-inventory.md".into();
+    spec.text = "# 010. inventory\n## Решения\nсм. tasks/active/012-report-log.md".into();
+    let changed = spec.text.replace("tasks/active/", "tasks/archive/");
+    let path = spec.path.clone();
+    let mut files = Map::from([
+        (path.clone(), changed.clone()),
+        (
+            "tasks/archive/012-report-log.md".into(),
+            "# 012. report-log".into(),
+        ),
+        (
+            "tasks/archive/012-report-log-log.md".into(),
+            "# 012. report-log: лог\nСостояние — выполнена".into(),
+        ),
+    ]);
+    let check = |files: &Map<String>| {
+        specs::validate(
+            &q,
+            "J1",
+            files,
+            &Names::new(),
+            false,
+            &Map::new(),
+            &Map::new(),
+        )
+    };
+    check(&files)?;
+    files.insert(path.clone(), format!("{changed}\nchanged"));
+    ensure(
+        check(&files).is_err(),
+        "substitution mistaken for link change",
+    )?;
+    files.insert(path.clone(), changed);
+    files.remove("tasks/archive/012-report-log-log.md");
+    ensure(check(&files).is_err(), "link without accepted pair")?;
+    Ok(())
+}
+
+fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
+    for dependent in [false, true] {
+        let mut s = begin(c, heavy())?;
+        select(
+            &mut s,
+            c,
+            Add {
+                workflow: Some("report".into()),
+                input: Some("topic".into()),
+                ..Default::default()
+            },
+        )?;
+        send(&mut s, Event::Wake)?;
+        let question = if dependent { "J1/audit" } else { "J2/report" };
+        drive(&mut s, seed, |s, a, p| {
+            Some(if p == Execute && a.node_id == question {
+                Outcome::Blocked {
+                    message: "decision".into(),
+                }
+            } else {
+                automatic(s, a)
+            })
+        })?;
+        ensure(
+            actions(&s, FastForward).is_empty() == dependent,
+            "unrelated question or delivery bypass",
+        )?;
+        answer(&mut s, Answer::Text("approved".into()))?;
+        settle(&mut s, seed)?;
+        ensure(
+            s.exit_code() == 0 && actions(&s, FastForward).len() == 1,
+            "answer did not resume",
+        )?;
+    }
+    for obstruction in ["staged index", "checkout changed", "local edit"] {
+        let mut s = begin(c, add(&["010"]))?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(if p == CheckTarget {
+                fact(Fact::Obstacle(obstruction.into()))
+            } else {
+                automatic(s, a)
+            })
+        })?;
+        ensure(
+            actions(&s, FastForward).is_empty()
+                && s.inspect("J1")?.to_string().contains(obstruction),
+            "unsafe checkout",
+        )?;
+        restart(&mut s)?;
+        settle(&mut s, seed)?;
+        ensure(
+            actions(&s, Commit).len() == 1 && s.exit_code() == 0,
+            "resume recomputed submission",
+        )?;
+    }
+    Ok(())
+}

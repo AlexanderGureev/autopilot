@@ -1,4 +1,5 @@
 mod common;
+mod delivery;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -231,6 +232,11 @@ after=["A"]
 }
 
 fn main() {
+    delivery::route(&Sandbox::new());
+    if std::env::args().nth(1).as_deref() == Some("delivery") {
+        delivery::crash(&Sandbox::new());
+        return;
+    }
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
     cancel(&Sandbox::new());
@@ -391,6 +397,7 @@ inputs.summary={type="object"}
     assert_eq!(trace.lines().last(), Some("export"));
 }
 
+#[track_caller]
 fn until(mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
@@ -402,6 +409,7 @@ fn until(mut ready: impl FnMut() -> bool) {
 // A virtual store cannot reproduce SQLite lock contention, process death
 // across an outstanding commit, or two real processes taking over I/O.
 fn sqlite(dir: &Sandbox) {
+    delivery::crash(&Sandbox::new());
     dir.write(
         "autopilot.toml",
         r#"version=1

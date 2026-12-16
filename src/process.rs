@@ -241,6 +241,7 @@ impl Running {
         let mut diagnostics = Diagnostics {
             duration_ms: self.started.elapsed().as_millis() as u64,
             exit_code: status.code(),
+            workspace: Some(self.workspace.display().to_string()),
             directory: Some(self.directory.display().to_string()),
             stderr_tail: tail(&self.directory.join("stderr"))?,
             stdout_tail: if self.external {
@@ -490,7 +491,9 @@ impl Runtime for Processes {
 }
 
 impl crate::app::Recovery for Processes {
-    fn reconcile(&self, workspace: &str, attempt: &str) -> Result<Option<Event>, String> {
+    fn reconcile(&self, plan: &Plan, action: &Action) -> Result<Option<Event>, String> {
+        let workspace = &plan.workspace;
+        let attempt = action.attempt_id.as_str();
         let directory = self.root.join(files::key(attempt));
         let error = |e: io::Error| format!("reconcile {attempt}: {e}");
         let pid = directory.join("pid");

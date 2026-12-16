@@ -1,0 +1,9 @@
+version = 1
+description = "Оценить принятый диапазон base..head"
+inputs = ["base", "head"]
+
+[[nodes]]
+id = "audit"
+uses = "project.range-review@1"
+inputs.commit = { from = "input.head" }
+inputs.base = { from = "input.base" }

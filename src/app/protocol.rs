@@ -131,7 +131,7 @@ pub(crate) fn request(plan: &Plan, run_id: &str, action: &Action) -> Option<Vec<
     let data = Request {
         version: 1,
         run_id,
-        job_id: &plan.job_id,
+        job_id: plan.job(&action.node_id),
         node_id: &action.node_id,
         attempt_id: &action.attempt_id,
         workspace: &plan.workspace,
