@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#050505">
+  <title>Autopilot — один файл, весь процесс</title>
+  <meta name="description" content="Опишите конвейер в TOML: ИИ‑агенты и скрипты пишут, проверяют и дорабатывают сами. Человека зовут только с блокирующим вопросом или решением, которое меняет подход.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Autopilot — один файл, весь процесс">
+  <meta property="og:description" content="Локальный конвейер для ИИ‑агентов и скриптов. Работу делают они, решения принимаете вы.">
+  <meta property="og:image" content="assets/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/shaft.webp" as="image">
+  <link rel="preload" href="assets/fonts/onest-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script>document.documentElement.classList.add('js')</script>
+  <noscript>
+    <style>
+      .stage { position: relative; height: var(--height); }
+      .hero { margin-top: calc(-1 * var(--height)); }
+      .stage canvas, .rooms, .controls, .slide-nav, .focus, .dial, #clipboard, .bench-bar, .bench-status, .graph, .console, .resume-hint, .hud, .dock, .screenful, #replay { display: none; }
+      .script[hidden] { display: block !important; }
+      .process, .glue, .anatomy { height: auto; }
+      .process-pin, .glue-pin { position: static; height: auto; min-height: 0; padding-block: 80px; }
+      .process-pin { display: block; }
+      .slides { display: block; }
+      .slides article, .slides article[hidden] { display: block !important; margin-bottom: 64px; }
+      .glue-text span, .glue-answer, .glue-after, .note, .stop { opacity: 1 !important; --lit: 1 !important; }
+      .chapters p, .belt li { opacity: 1 !important; transform: none !important; }
+      .chapters button { cursor: default; }
+      .bench-body { grid-template-columns: 1fr; }
+      .editor textarea { display: none; }
+      .editor .paint { position: static; }
+      @media (max-width: 760px), (max-aspect-ratio: 1/1) {
+        .stage img { top: 52%; height: 45%; object-fit: cover; object-position: right; }
+      }
+    </style>
+  </noscript>
+  <script defer src="factory.js"></script>
+  <script defer src="site.js"></script>
+  <script defer src="workbench.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <defs>
+      <linearGradient id="crate-face" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#5c2817"/>
+        <stop offset="1" stop-color="#1d0d08"/>
+      </linearGradient>
+    </defs>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7.5-7.5L20 12l-7.5 7.5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6.8 4.7Q6.8 3.7 7.7 4.2L20 11.5Q20.8 12 20 12.5L7.7 19.8Q6.8 20.3 6.8 19.3Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8.2 5v14m7.6-14v14" stroke-width="2.8"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 5V4.8A1.8 1.8 0 0 0 13.7 3H5a2 2 0 0 0-2 2v8.7a1.8 1.8 0 0 0 1.8 1.8H5"/></symbol>
+    <symbol id="ok" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 3.5v4h4"/></symbol>
+    <symbol id="kind-command" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5m8 1h6"/></symbol>
+    <symbol id="kind-external" viewBox="0 0 24 24"><path d="M9 3v4m6-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></symbol>
+    <symbol id="kind-agent" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="4"/><path d="M12 7V3.5M9 12v2m6-2v2"/></symbol>
+    <symbol id="kind-approval" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
+    <symbol id="kind-workflow" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1.5"/></symbol>
+  </svg>
+
+  <main>
+    <div class="story">
+      <div class="stage" aria-hidden="true">
+        <canvas width="1200" height="900"></canvas>
+        <noscript><img src="assets/hero-bg.jpg" alt=""></noscript>
+      </div>
+
+      <section id="home" class="hero frame" aria-labelledby="title">
+        <header>
+          <a class="brand" href="#home"><img src="assets/logo.svg" alt="" width="43" height="43">Autopilot</a>
+          <a class="guide" href="guide.md" download="Autopilot.md" title="Скачать руководство в Markdown">Руководство <svg><use href="#download"/></svg></a>
+        </header>
+
+        <div class="intro">
+          <p class="eyebrow">Локальный CLI для процессов</p>
+          <h1 id="title"><span class="line"><span>Один файл.</span></span><span class="line"><span>Весь процесс<i>.</i></span></span></h1>
+          <p class="deck">Опишите конвейер в TOML: ИИ‑агенты и скрипты пишут, проверяют и&nbsp;дорабатывают сами. Вас позовут, только когда нужен ответ на блокирующий вопрос или решение, которое меняет подход.</p>
+          <div class="actions">
+            <a class="primary" href="#start"><span>Начать</span> <svg><use href="#arrow"/></svg></a>
+            <a class="secondary" href="#process"><svg><use href="#play"/></svg> Как это работает</a>
+          </div>
+        </div>
+
+        <nav class="rooms" aria-label="Этапы разработки">
+          <a href="#process" data-room="0"><span>Код</span></a>
+          <a href="#process" data-room="1"><span>Ревью</span></a>
+          <a href="#process" data-room="2"><span>Тесты</span></a>
+          <a href="#process" data-room="3"><span>Коммит</span></a>
+        </nav>
+
+        <div class="controls">
+          <button id="sound" type="button" aria-pressed="false" aria-label="Звук цеха">
+            <span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+            <span class="sound-state">Звук выкл.</span>
+          </button>
+          <span class="divider"></span>
+          <button id="motion" type="button" aria-label="Приостановить анимацию" title="Приостановить анимацию">
+            <svg><use href="#pause"/></svg>
+          </button>
+        </div>
+      </section>
+
+      <section id="process" class="process" aria-label="Как работает Autopilot на примере разработки">
+        <div class="process-pin frame">
+          <div class="focus" aria-hidden="true">
+            <span class="focus-label"></span>
+          </div>
+          <div class="explanation">
+            <p class="eyebrow">Пример: от задачи до коммита</p>
+            <ol class="dial" aria-hidden="true">
+              <li>Код</li><li>Ревью</li><li>Тесты</li><li>Коммит</li>
+            </ol>
+            <div class="slides" aria-live="polite">
+              <article>
+                <h2>Агент пишет код<i>.</i></h2>
+                <p>Задача&nbsp;— спека в&nbsp;Markdown. Codex реализует её в&nbsp;отдельной копии репозитория. Если в&nbsp;спеке пробел, агент не гадает, а&nbsp;спрашивает вас, и&nbsp;ответ записывается в&nbsp;спеку.</p>
+                <div class="source">workflows/implement-heavy.toml</div>
+                <pre><code><b>[[nodes]]</b>
+id = <em>"impl"</em>
+<mark>uses = <em>"implementation@1"</em></mark>
+inputs.spec = { from = <em>"input.spec"</em> }
+maxRepairs = <strong>1</strong></code></pre>
+              </article>
+              <article hidden>
+                <h2>Два ревью сразу<i>.</i></h2>
+                <p>Codex проверяет архитектуру, Claude Code&nbsp;— производительность. Замечания уходят обратно агенту, который писал код, и&nbsp;он дорабатывает его без вашего участия.</p>
+                <div class="source">workflows/implement-heavy.toml</div>
+                <pre><code><b>[[nodes]]</b>
+id = <em>"performance"</em>
+uses = <em>"project.perf-review@1"</em>
+inputs.subject = { from = <em>"impl.tree"</em> }
+<mark>check = <strong>true</strong></mark></code></pre>
+              </article>
+              <article hidden>
+                <h2>Тесты после «да»<i>.</i></h2>
+                <p>Пока оба рецензента не согласны, тесты не запустятся. Они проверят ровно ту версию кода, которую одобрили. Порядок задаёт одна строка.</p>
+                <div class="source">workflows/implement-heavy.toml</div>
+                <pre><code><b>[[nodes]]</b>
+id = <em>"verify"</em>
+uses = <em>"verification@1"</em>
+inputs.subject = { from = <em>"impl.tree"</em> }
+<mark>after = [<em>"architecture"</em>, <em>"performance"</em>]</mark></code></pre>
+              </article>
+              <article hidden>
+                <h2>Коммит в вашу ветку<i>.</i></h2>
+                <p>После финального аудита Autopilot добавит коммит в&nbsp;локальную ветку. Без push и&nbsp;без сюрпризов. Хотите нажимать кнопку сами — выключите <code>autoMerge</code>.</p>
+                <div class="source">autopilot.toml</div>
+                <pre><code><b>[git]</b>
+target = <em>"current"</em>
+<mark>autoMerge = <strong>true</strong></mark>
+
+<b>[[milestones]]</b>
+every = <strong>4</strong>
+workflow = <em>"audit"</em></code></pre>
+              </article>
+            </div>
+            <div class="slide-nav">
+              <button type="button" class="back" aria-label="Предыдущий этап"><svg><use href="#arrow"/></svg></button>
+              <button type="button" class="next" aria-label="Следующий этап"><svg><use href="#arrow"/></svg></button>
+              <a href="#glue">Дальше <svg><use href="#arrow"/></svg></a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section id="glue" class="glue" aria-labelledby="glue-title">
+      <div class="glue-pin frame">
+        <div class="glue-copy">
+          <p class="eyebrow" id="glue-title">Зачем это нужно</p>
+          <p class="glue-text">Без Autopilot клей между программами&nbsp;— это вы. Запускаете <b class="chip"><svg><use href="#kind-command"/></svg>скрипт</b>, ждёте, копируете результат <b class="chip"><svg><use href="#kind-agent"/></svg>агенту</b>, носите код <b class="chip"><svg><use href="#kind-agent"/></svg>рецензенту</b> и&nbsp;обратно, а&nbsp;каждое решение, даже мелкое, ждёт <b class="chip"><svg><use href="#kind-approval"/></svg>вас</b>. После сбоя всё начинается сначала.</p>
+          <p class="glue-answer">Autopilot берёт это на&nbsp;себя<i>.</i></p>
+          <p class="glue-after">Агенты и&nbsp;скрипты работают по&nbsp;описанному конвейеру: передают результаты, дорабатывают по&nbsp;замечаниям, продолжают после сбоя. Вы нужны, только когда есть блокирующий вопрос или решение, которое меняет подход.</p>
+        </div>
+        <ol class="glue-flow" aria-hidden="true">
+          <li class="stop"><svg><use href="#kind-command"/></svg><b>скрипт</b><small>command</small></li>
+          <li class="link"><i></i><span class="you">вы копируете вывод</span><span class="auto">from — передаёт результат</span></li>
+          <li class="stop"><svg><use href="#kind-agent"/></svg><b>агент</b><small>agent · codex</small></li>
+          <li class="link"><i></i><span class="you">вы носите правки туда и&nbsp;обратно</span><span class="auto">check — правки снова агенту</span></li>
+          <li class="stop"><svg><use href="#kind-agent"/></svg><b>рецензент</b><small>agent · claude</small></li>
+          <li class="link"><i></i><span class="you">каждое решение ждёт вас</span><span class="auto">только блокирующие вопросы</span></li>
+          <li class="stop"><svg><use href="#kind-approval"/></svg><b>вы</b><small>владелец</small></li>
+          <li class="flow-state"><span class="you">○ Waiting · на вас</span><span class="auto">▶ Running · само</span></li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="anatomy" class="anatomy" aria-labelledby="anatomy-title">
+      <div class="drawing frame">
+        <div class="anatomy-head">
+          <p class="eight" aria-hidden="true">8</p>
+          <div class="anatomy-copy">
+            <p class="eyebrow">Язык процесса</p>
+            <h2 id="anatomy-title"><span class="sr-only">Восемь </span>полей у&nbsp;шага<i>.</i></h2>
+            <p class="lead">Больше в языке ничего нет. Обязательны два: <code>id</code> и&nbsp;<code>uses</code>. Остальные добавляйте, когда понадобятся.</p>
+          </div>
+        </div>
+
+        <div class="blueprint">
+          <pre class="specimen" aria-label="Пример workflow с тремя шагами"><code><span class="row"><b>[[nodes]]</b></span>
+<span class="row" data-field="id">id = <em>"write"</em></span>
+<span class="row" data-field="uses">uses = <em>"project.write@1"</em></span>
+<span class="row" data-field="maxRepairs">maxRepairs = <strong>2</strong></span>
+<span class="row gap"> </span>
+<span class="row"><b>[[nodes]]</b></span>
+<span class="row">id = <em>"review"</em></span>
+<span class="row">uses = <em>"project.review@1"</em></span>
+<span class="row" data-field="inputs">inputs.subject = { from = <em>"write.draft"</em> }</span>
+<span class="row" data-field="check">check = <strong>true</strong></span>
+<span class="row gap"> </span>
+<span class="row"><b>[[nodes]]</b></span>
+<span class="row">id = <em>"translate"</em></span>
+<span class="row">uses = <em>"project.translate@1"</em></span>
+<span class="row">inputs.text = { from = <em>"write.draft"</em> }</span>
+<span class="row" data-field="after">after = [<em>"review"</em>]</span>
+<span class="row" data-field="when">when = { from = <em>"write.lang"</em>, eq = <em>"ru"</em> }</span>
+<span class="row" data-field="resources">resources = [<em>"gpu"</em>]</span></code></pre>
+
+          <ol class="notes">
+            <li class="note" data-field="id"><code>id</code><span>Имя шага. По нему другие шаги к нему обращаются.</span></li>
+            <li class="note" data-field="uses"><code>uses</code><span>Что выполнить: команду, программу, агента, вопрос человеку или целый процесс.</span></li>
+            <li class="note" data-field="maxRepairs"><code>maxRepairs</code><span>Сколько раз исполнитель доработает результат по&nbsp;замечаниям, прежде чем спросить вас.</span></li>
+            <li class="note" data-field="inputs"><code>inputs</code><span>Что взять и у кого. Заодно задаёт порядок: review начнётся после write.</span></li>
+            <li class="note" data-field="check"><code>check</code><span>Обязательная проверка. Если рецензент против, работа с&nbsp;замечаниями вернётся исполнителю.</span></li>
+            <li class="note" data-field="after"><code>after</code><span>Кого ещё дождаться, ничего у него не забирая.</span></li>
+            <li class="note" data-field="when"><code>when</code><span>Условие. Если не выполнено, шаг пропускается.</span></li>
+            <li class="note" data-field="resources"><code>resources</code><span>Что занять на время работы. Шаги с одной видеокартой не столкнутся.</span></li>
+          </ol>
+        </div>
+
+        <div class="kinds">
+          <p class="kinds-title"><code>uses</code> выбирает одно из пяти действий</p>
+          <ul class="belt">
+            <li style="--i:0">
+              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-command"/></svg></div>
+              <p><b>command</b><span>Команда с&nbsp;аргументами. Успех&nbsp;— код&nbsp;0.</span></p>
+            </li>
+            <li style="--i:1">
+              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-external"/></svg></div>
+              <p><b>external</b><span>Ваша программа. JSON на входе и&nbsp;на&nbsp;выходе.</span></p>
+            </li>
+            <li style="--i:2">
+              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-agent"/></svg></div>
+              <p><b>agent</b><span>Codex или Claude Code с&nbsp;инструкцией.</span></p>
+            </li>
+            <li style="--i:3">
+              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-approval"/></svg></div>
+              <p><b>approval</b><span>Решение человека о&nbsp;конкретной версии.</span></p>
+            </li>
+            <li style="--i:4">
+              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-workflow"/></svg></div>
+              <p><b>workflow</b><span>Другой процесс целиком как один шаг.</span></p>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="workbench" class="workbench frame" aria-labelledby="bench-title">
+      <div class="bench-head">
+        <div>
+          <p class="eyebrow">Песочница</p>
+          <h2 id="bench-title">Попробуйте<br>без установки<i>.</i></h2>
+        </div>
+        <p class="lead">Слева — TOML, справа — план, который соберёт из него Autopilot. Правьте текст: граф перестроится, а&nbsp;ошибка найдётся до&nbsp;запуска. Потом нажмите «Запустить».</p>
+      </div>
+
+      <div class="bench">
+        <div class="bench-bar">
+          <div class="files" role="tablist" aria-label="Примеры">
+            <button type="button" role="tab" data-preset="checks">checks.toml</button>
+            <button type="button" role="tab" data-preset="article">article.toml</button>
+            <button type="button" role="tab" data-preset="report">report.toml</button>
+            <button type="button" role="tab" data-preset="implement">implement-heavy.toml</button>
+          </div>
+          <div class="bench-actions">
+            <div class="views" role="group" aria-label="Представление">
+              <button type="button" data-view="graph" aria-pressed="true">Граф</button>
+              <button type="button" data-view="plan" aria-pressed="false">plan</button>
+            </div>
+            <button type="button" class="run"><svg><use href="#play"/></svg><span>Запустить</span></button>
+          </div>
+        </div>
+
+        <div class="bench-body">
+          <div class="editor">
+            <pre class="gutter" aria-hidden="true"></pre>
+            <div class="code">
+              <pre class="paint" aria-hidden="true"><code>version = 1
+
+[[nodes]]
+id = "write"
+uses = "project.write@1"
+maxRepairs = 2
+
+[[nodes]]
+id = "review"
+uses = "project.review@1"
+inputs.subject = { from = "write.draft" }
+check = true
+
+[[nodes]]
+id = "facts"
+uses = "project.facts@1"
+inputs.subject = { from = "write.draft" }
+check = true
+
+[[nodes]]
+id = "approve"
+uses = "project.approve@1"
+inputs.subject = { from = "write.draft" }
+inputs.question = { value = "Разрешить экспорт этой редакции?" }
+after = ["review", "facts"]
+
+[[nodes]]
+id = "export"
+uses = "project.export@1"
+inputs.document = { from = "approve.subject" }</code></pre>
+              <textarea wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Текст workflow в формате TOML"></textarea>
+            </div>
+          </div>
+          <div class="viewer">
+            <svg class="graph" role="img" aria-label="Граф шагов"></svg>
+            <pre class="plan-out" hidden></pre>
+            <div class="legend" aria-hidden="true">
+              <span class="l-from">from — передаёт результат</span>
+              <span class="l-after">after — только порядок</span>
+              <span class="l-check">check — обязательная проверка</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-status">
+          <p class="state"><b>○ Ready</b><span></span></p>
+          <ol class="log"></ol>
+          <p class="sr-only" role="status"></p>
+        </div>
+      </div>
+      <p class="footnote">Это симуляция в браузере: агенты и команды не вызываются, время ускорено. Ошибки плана сформулированы так же, как у&nbsp;<code>autopilot plan</code>.</p>
+    </section>
+
+    <section id="resume" class="resume frame" aria-labelledby="resume-title">
+      <div class="resume-copy">
+        <p class="eyebrow">Надёжность</p>
+        <h2 id="resume-title">Можно выдернуть шнур<i>.</i></h2>
+        <p class="lead">Autopilot записывает каждое решение в&nbsp;локальную базу до того, как действовать. После сбоя <code>resume</code> сверит, что успело завершиться, и&nbsp;продолжит с&nbsp;того же места. Если исход шага неизвестен, Autopilot не станет повторять его вслепую, а&nbsp;спросит вас.</p>
+        <dl class="extras">
+          <div><dt>watch</dt><dd>Следите за запуском и отвечайте на вопросы из второго терминала.</dd></div>
+          <div><dt>notifications</dt><dd>Сигнал в терминал и на рабочий стол, когда нужно ваше решение.</dd></div>
+          <div><dt>queue</dt><dd>Очередь задач из Markdown, которая превращается в коммиты.</dd></div>
+          <div><dt>simulate</dt><dd>Прогон графа с виртуальным временем, без моделей и расходов.</dd></div>
+        </dl>
+      </div>
+
+      <div class="console" data-power="on">
+        <div class="screen">
+          <pre class="tui" aria-hidden="true"></pre>
+        </div>
+        <div class="console-foot">
+          <button type="button" class="switch" aria-pressed="true">
+            <span class="power" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3.5v8"/><path d="M6.7 6.9a7.5 7.5 0 1 0 10.6 0"/></svg></span>
+            <span class="switch-text">Питание</span>
+          </button>
+          <p class="resume-hint" aria-live="polite">Выключите питание посреди работы</p>
+          <button type="button" class="resume-run" hidden><span>❯</span> autopilot resume</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="start" class="start frame" aria-labelledby="quick-start">
+      <div class="lesson">
+        <p class="eyebrow">Быстрый старт</p>
+        <h2 id="quick-start">Первый запуск<i>.</i></h2>
+        <p class="lead">Пример из двух шагов. Не нужны ни Git, ни модели — только Rust.</p>
+        <div class="training">
+          <div class="chapters">
+            <ol>
+              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>Нужны Unix, Rust&nbsp;stable и&nbsp;Cargo. Распакуйте архив и&nbsp;выполните команду в&nbsp;папке <code>autopilot</code>.</p></li>
+              <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p><code>plan</code> покажет шаги и&nbsp;связи, ничего не&nbsp;запуская. <code>test</code> ждёт <code>format</code>.</p></li>
+              <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p><code>run</code> выполнит оба шага, <code>status</code> покажет итог. Дальше&nbsp;— <code>examples/article</code> с&nbsp;агентами.</p></li>
+            </ol>
+            <a class="download" download href="assets/autopilot.zip"><svg><use href="#download"/></svg>Скачать исходники <small>ZIP · 213 КБ</small></a>
+          </div>
+          <div class="terminal">
+            <div class="terminal-top">
+              <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span id="directory">~/autopilot</span>
+              <span role="status" id="copied"></span>
+              <button id="replay" type="button" aria-label="Проиграть заново" title="Проиграть заново"><svg><use href="#reset"/></svg></button>
+              <button id="clipboard" type="button" aria-label="Скопировать все команды" title="Скопировать все команды"><svg><use href="#copy"/></svg></button>
+            </div>
+            <div class="session" aria-live="off">
+              <pre class="script" hidden>
+<span data-chapter="0" data-cwd="~/autopilot"></span><kbd><b>cargo</b> install --path . --locked</kbd>
+<samp>  Installing autopilot v0.1.0
+    Finished `release` profile [optimized]
+   <ins>Installed</ins> package `autopilot v0.1.0` (executable `autopilot`)</samp>
+<span data-chapter="1"></span><kbd><b>cd</b> examples/checks</kbd>
+<kbd><b>autopilot</b> plan --workflow checks</kbd>
+<samp>/…/examples/checks  •  checks@1  •  job 1
+maxParallel = 1   resources = {}
+
+<u>format</u>  [project.format@1]
+  {"argv":["/bin/echo","format"],"kind":"command"}
+
+<u>test</u>  [project.test@1]
+  {"argv":["/bin/echo","test"],"kind":"command"}
+  format → test (after)
+  waits for {"format"}</samp>
+<span data-chapter="2"></span><kbd><b>autopilot</b> run --workflow checks</kbd>
+<samp>/…/examples/checks  •  checks@1  •  job 1
+<em>… ещё 232 строки: план и история запуска</em></samp>
+<kbd><b>autopilot</b> status --workflow checks</kbd>
+<samp><ins>✓ Completed</ins>  ·  исполнителей 0
+1  checks  <ins>✓ Completed</ins></samp></pre>
+              <pre class="screenful"><code></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="finale frame">
+      <div class="dock" aria-hidden="true">
+        <canvas width="1200" height="300"></canvas>
+        <p class="dock-note"><b>✓ Completed</b><span>коммит в&nbsp;локальной ветке</span></p>
+      </div>
+      <div class="finale-top">
+        <div class="finale-brand">
+          <svg class="logo-live" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <mask id="logo-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+                <rect width="64" height="64" fill="#fff" stroke="none"/>
+                <g stroke="#000" stroke-width="4.2" stroke-linecap="butt" stroke-linejoin="miter" fill="none">
+                  <path d="M4 32H17.5"/>
+                  <path d="M17.5 32L32 17.5L46.5 32L32 46.5Z"/>
+                  <path d="M32 4V17.5"/>
+                  <path d="M46.5 32H60"/>
+                </g>
+                <g fill="#000" stroke="none">
+                  <circle cx="17.5" cy="32" r="5.1"/>
+                  <circle cx="32" cy="17.5" r="5.1"/>
+                  <circle cx="32" cy="46.5" r="5.1"/>
+                  <circle cx="46.5" cy="32" r="7.3"/>
+                </g>
+              </mask>
+              <clipPath id="logo-hull">
+                <polygon points="18,6 46,6 58,18 58,46 46,58 18,58 6,46 6,18"/>
+              </clipPath>
+            </defs>
+            <polygon class="hull" points="18,6 46,6 58,18 58,46 46,58 18,58 6,46 6,18" mask="url(#logo-cut)"/>
+            <g clip-path="url(#logo-hull)">
+              <path class="flow a" pathLength="100" d="M4 32H17.5L32 17.5L46.5 32H60"/>
+              <path class="flow b" pathLength="100" d="M32 4V17.5L17.5 32L32 46.5L46.5 32H60"/>
+            </g>
+            <circle class="core" cx="46.5" cy="32" r="4.3"/>
+          </svg>
+          <div>
+            <p class="finale-name">Autopilot</p>
+            <p class="finale-about">Локальный конвейер для ИИ‑агентов и&nbsp;скриптов. Работу делают они, решения принимаете вы.</p>
+          </div>
+        </div>
+        <nav class="finale-links" aria-label="Разделы">
+          <div>
+            <p>Продукт</p>
+            <a href="#process">Как это работает</a>
+            <a href="#anatomy">Язык процесса</a>
+            <a href="#workbench">Песочница</a>
+            <a href="#resume">Надёжность</a>
+          </div>
+          <div>
+            <p>Начать</p>
+            <a href="#start">Быстрый старт</a>
+            <a download href="assets/autopilot.zip">Исходники <small>ZIP</small></a>
+            <a href="guide.md" download="Autopilot.md">Руководство <small>MD</small></a>
+          </div>
+        </nav>
+      </div>
+      <div class="colophon">
+        <span>Autopilot 0.1.0</span>
+        <span>Rust · SQLite · Git · работает локально</span>
+        <a class="top" href="#home">Наверх <svg><use href="#arrow"/></svg></a>
+      </div>
+    </footer>
+  </main>
+
+  <div class="blackout" aria-hidden="true"></div>
+  <aside class="hud" aria-label="Ход страницы">
+    <ol class="rail">
+      <li><a href="#process"><i></i><span>Пример</span></a></li>
+      <li><a href="#glue"><i></i><span>Зачем</span></a></li>
+      <li><a href="#anatomy"><i></i><span>Язык</span></a></li>
+      <li><a href="#workbench"><i></i><span>Песочница</span></a></li>
+      <li><a href="#resume"><i></i><span>Надёжность</span></a></li>
+      <li><a href="#start"><i></i><span>Старт</span></a></li>
+    </ol>
+    <div class="island">
+      <span class="island-state">○ Ready</span>
+      <span class="island-step"></span>
+      <span class="island-count"></span>
+      <span class="island-clock">00:00</span>
+      <button type="button" class="island-sound" aria-pressed="false" aria-label="Звук"><span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></button>
+    </div>
+  </aside>
+</body>
+</html>
