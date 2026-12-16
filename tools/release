@@ -13,7 +13,7 @@ file "$bin" | grep -q 'Mach-O 64-bit executable arm64' || {
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp "$bin" README.md Cargo.lock "$stage/"
-for path in skills/autopilot/SKILL.md scenarios/answers.toml scenarios/autopilot.toml \
+for path in docs/guide.md skills/autopilot/SKILL.md scenarios/answers.toml scenarios/autopilot.toml \
     scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
     scenarios/workflows/pair.toml scenarios/workflows/review.toml \
     examples/checks/autopilot.toml examples/checks/workflows/checks.toml \
@@ -27,5 +27,5 @@ do
     mkdir -p "$stage/$(dirname "$path")"
     cp "$path" "$stage/$path"
 done
-COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" autopilot README.md Cargo.lock skills examples scenarios
+COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" autopilot README.md Cargo.lock docs skills examples scenarios
 printf '%s\n' "$out"
