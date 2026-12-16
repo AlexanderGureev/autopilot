@@ -4,6 +4,13 @@ use super::{Event, Map, Reply, Session, Simulation};
 use crate::app::{Catalog, Intent, Status};
 
 pub(crate) const NAMES: &[&str] = &[
+    "operator",
+    "material",
+    "external-repair",
+    "parallel-review",
+    "blocked-and-resume",
+    "recovery",
+    "review-interruption",
     "checks",
     "parallel-join",
     "parallel-failure",
@@ -30,6 +37,18 @@ pub(crate) const NAMES: &[&str] = &[
 ];
 
 pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
+    if matches!(
+        name,
+        "operator"
+            | "material"
+            | "external-repair"
+            | "parallel-review"
+            | "blocked-and-resume"
+            | "recovery"
+            | "review-interruption"
+    ) {
+        return super::agents::run(name, seed);
+    }
     let mut simulation = Simulation {
         run_id: format!("{name}-{seed}"),
         ..Default::default()
@@ -37,7 +56,7 @@ pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
     let plan = fixture(name, seed, &mut simulation)?;
     let mut session = Session::new(plan);
 
-    let result = session.drive(&mut simulation).and_then(|()| {
+    let result = simulation.begin(&mut session).and_then(|()| {
         if let Some(missing) = simulation.missing {
             return Err(format!("expected reply, got no fixture for {missing}"));
         }

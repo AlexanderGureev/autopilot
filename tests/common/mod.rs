@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 pub struct Sandbox {
     pub root: TempDir,
+    pub home: TempDir,
 }
 
 pub struct Invocation {
@@ -21,7 +22,10 @@ impl Sandbox {
     pub fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("workflows")).unwrap();
-        Self { root }
+        Self {
+            root,
+            home: tempfile::tempdir().unwrap(),
+        }
     }
 
     pub fn write(&self, file: &str, contents: &str) {
@@ -52,7 +56,7 @@ impl Sandbox {
             .args(args)
             .env_clear()
             .env("PATH", self.root.path().join("no-tools"))
-            .env("HOME", self.root.path())
+            .env("HOME", self.home.path())
             .env("TMPDIR", self.root.path())
             .env("TEST_SECRET", "never-record-901487")
             .current_dir(self.root.path())

@@ -1,0 +1,10 @@
+version = 1
+inputs = ["left", "right"]
+outputs.draft = { from = "write.draft" }
+
+[[nodes]]
+id = "write"
+uses = "project.compose@1"
+maxRepairs = 2
+inputs.left = { from = "input.left" }
+inputs.right = { from = "input.right" }

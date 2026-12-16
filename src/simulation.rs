@@ -1,9 +1,13 @@
+mod agents;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::app::{Diagnostics, Event, Intent, Map, Outcome, Plan, Runtime, Session, protocol};
+use crate::app::{
+    Diagnostics, Event, Intent, Map, Outcome, Plan, Poll, Record, Recovery, Runtime, Session,
+    Storage, protocol,
+};
 
 pub(crate) mod scenarios;
 
@@ -25,6 +29,7 @@ struct Simulation {
     pending: BTreeMap<(u64, String), Event>,
     missing: Option<Value>,
     run_id: String,
+    receipts: Map<Event>,
 }
 
 impl Runtime for Simulation {
@@ -76,9 +81,9 @@ impl Runtime for Simulation {
         Ok(())
     }
 
-    fn next(&mut self) -> Result<Option<(u64, Event)>, String> {
+    fn next(&mut self) -> Result<Poll, String> {
         if self.missing.is_some() {
-            return Ok(None);
+            return Ok(Poll::Yield);
         }
 
         let ((time, _), event) = self
@@ -91,7 +96,7 @@ impl Runtime for Simulation {
         }
 
         self.now = time;
-        Ok(Some((time, event)))
+        Ok(Poll::Ready(time, Box::new(event)))
     }
 }
 
@@ -109,10 +114,61 @@ pub(crate) fn preview(plan: Plan, run_id: String) -> Result<(u8, Value), String>
         ..Default::default()
     };
     let mut session = Session::new(plan);
-    session.drive(&mut simulation)?;
+    simulation.begin(&mut session)?;
 
     let mut report = session.report();
     report["waitingFor"] = json!(simulation.missing);
 
     Ok((session.exit_code(), report))
+}
+
+impl Simulation {
+    fn begin(&mut self, s: &mut Session) -> Result<(), String> {
+        let mut db = Memory::snapshot(s);
+        let id = self.run_id.clone();
+        s.execute(self, &mut db, &id, Event::Begin { run_id: id.clone() })
+    }
+}
+
+impl Recovery for Simulation {
+    fn reconcile(&self, _workspace: &str, attempt: &str) -> Result<Option<Event>, String> {
+        Ok(self.receipts.get(attempt).cloned())
+    }
+}
+
+struct Memory {
+    plan: Plan,
+    records: Vec<Record>,
+    reject: bool,
+}
+
+impl Memory {
+    fn snapshot(session: &Session) -> Self {
+        Self {
+            plan: session.plan.clone(),
+            records: session.history.clone(),
+            reject: false,
+        }
+    }
+}
+
+impl Storage for Memory {
+    fn read(&self, _: &str) -> Result<Session, String> {
+        Session::restore(self.plan.clone(), self.records.clone())
+    }
+
+    fn version(&self, _: &str) -> Result<usize, String> {
+        Ok(self.records.len())
+    }
+
+    fn append(&mut self, _: &str, _: &Plan, v: usize, r: &Record) -> Result<(), String> {
+        if self.reject {
+            return Err("write refused".into());
+        }
+        if v != self.records.len() {
+            return Err("version conflict".into());
+        }
+        self.records.push(r.clone());
+        Ok(())
+    }
 }

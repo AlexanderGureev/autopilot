@@ -1,0 +1,52 @@
+version = 1
+
+[execution]
+maxParallel = 2
+
+[operations."project.write@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Подготовь статью и верни путь к файлу черновика."
+outputs.draft = { type = "string", format = "artifact" }
+
+[operations."project.review@1"]
+kind = "agent"
+description = "Проверяет статью и сообщает вердикт и замечания"
+executor = "claude"
+instruction = "Проверь статью. Верни вердикт в outputs.accepted и замечания в message."
+inputs.subject = { type = "string", format = "artifact" }
+outputs.accepted = { type = "boolean" }
+
+[operations."project.facts@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Проверь факты в статье. Верни вердикт в outputs.accepted и замечания в message."
+inputs.subject = { type = "string", format = "artifact" }
+outputs.accepted = { type = "boolean" }
+
+[operations."project.approve@1"]
+kind = "approval"
+
+[operations."project.export@1"]
+kind = "external"
+argv = ["export-report"]
+inputs.document = { type = "string", format = "artifact" }
+
+[operations."project.collect@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Собери материал по теме из inputs.topic и верни его в outputs.notes."
+inputs.topic = { type = "string" }
+outputs.notes = { type = "string" }
+
+[operations."project.compose@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Подготовь статью по материалам inputs.left и inputs.right. Сохрани черновик и верни путь в outputs.draft."
+inputs.left = { type = "string" }
+inputs.right = { type = "string" }
+outputs.draft = { type = "string", format = "artifact" }
+
+[operations."project.submission@1"]
+kind = "workflow"
+workflow = "submission"

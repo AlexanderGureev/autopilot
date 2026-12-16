@@ -25,6 +25,12 @@ after = ["format"]
    when = { from = "audit.count", eq = 0 } проверяет результат. Схемы — autopilot get plan.
 4. autopilot simulate --workflow checks остановится перед ответом (autopilot get simulate).
    При поручении на исполнение запустите autopilot run --workflow checks (autopilot get run).
+5. Прочитайте autopilot status --workflow checks --json. Возьмите runId и выполните
+   autopilot wait --run ID --for attention,completed --json. Причины — autopilot why 1 --run ID.
+   Для запроса из attention вызовите autopilot show Q17 --run ID. Передайте решение человека
+   дословно через autopilot answer Q17 --run ID --file - --json или по его решению --approve / --reject.
+   При needsResume выполните autopilot resume --run ID и снова проверьте status.
+   Оператор сам согласия не даёт. Для примеров подставьте свои ID и requestId.
 Справка — autopilot get commands и autopilot get events. Для машинного ответа добавьте --json."#;
 
 const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужен ответ, 4 отмена";
@@ -50,15 +56,24 @@ pub(crate) fn get(
         "commands" => {
             return Ok(json!({
                 "get":"руководство и каталог","plan":"проверить и показать план",
-                "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте"
+                "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте",
+                "status":"сводка","inspect":"детали задания или узла","why":"причины ожидания",
+                "wait":"дождаться события","events":"экспорт JSONL","logs":"хвост диагностики",
+                "pause":"пауза","stop":"остановка","resume":"сверка и продолжение",
+                "inbox":"ожидающие запросы","show":"раунд","answer":"ответ владельца"
             }));
         }
         "events" => {
             return Ok(json!({
+                "usage":"autopilot events --run ID --since N --json",
+                "example":"autopilot events --run r42 --since 2 --json | jq -c '.data | [.cursor,.event.type]'",
+                "cursor":"JSONL, один документ версии 1 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions.",
-                "event.type":{"begin":"старт","cancel":"запрос остановки","finished":"attemptId, outcome, diagnostics"},
+                "event.type":{"begin":"старт","cancel":"окончательная отмена","pause":"запрет новых выдач",
+                    "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
+                    "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
                 "actions.type":{"start":"nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
-                "outcome.status":["completed","failed","blocked","cancelled"],
+                "outcome.status":["completed","failed","blocked","cancelled","unstarted","unknown","lost"],
                 "state":"nodes, waits и result. Успех содержит outputs, отказ содержит reason.",
                 "status":{"waiting":"ожидание","active":"открытый граф","running":"получена попытка",
                     "held":"запрет предшественника","skipped":"условие ложно","succeeded":"принято",
@@ -78,10 +93,36 @@ pub(crate) fn get(
             "errors":"Исправьте порт по get operations, укажите доступную версию, уберите циклы. --graph выдаёт Markdown со сворачиваемыми группами.",
             "schemas":{"version":1,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)}
         }),
+        "status" => {
+            json!({"usage":"autopilot status (--workflow ИМЯ | --run ID) [--json]","storageVersion":crate::app::FORMAT,
+            "result":"state, active, mode, counts, planVersion, cursor, attention, nextRead. Активный запуск либо последний результат."})
+        }
+        "inspect" | "why" => {
+            json!({"usage":format!("autopilot {topic} УЗЕЛ_ИЛИ_ЗАДАНИЕ [--run ID] [--json]"),
+            "example":"autopilot why article/write --run ID"})
+        }
+        "logs" => {
+            json!({"usage":"autopilot logs УЗЕЛ_ИЛИ_ЗАДАНИЕ --tail N [--run ID]","result":"Последние строки сохранённой диагностики. Полный вывод в directory."})
+        }
+        "wait" => json!({"usage":"autopilot wait --for attention,completed [--run ID] [--json]",
+            "result":"Запрос, отказ или пауза при attention, любой терминальный исход при любом выборе."}),
+        "inbox" | "show" | "answer" => {
+            json!({"usage":"autopilot inbox [--run ID] • autopilot show Q17 [--run ID] • autopilot answer Q17 [--run ID] [--text ТЕКСТ | --file - | --approve | --reject] [--json]",
+            "decision":"question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. При needsResume выполните resume."})
+        }
+        "pause" => {
+            json!({"usage":"autopilot pause --run ID","result":"Запрет выдачи. Уже начатые действия могут завершиться."})
+        }
+        "stop" => {
+            json!({"usage":"autopilot stop [--abandon] --run ID","result":"Остановить исполнителей. --abandon окончательно закрывает запуск после сверки. Состоявшиеся эффекты сохраняются."})
+        }
+        "resume" => json!({"usage":"autopilot resume --run ID [--json]",
+            "result":"Сначала сверить исполнителей, материалы и результаты. Снять паузу. Для отказа открыть запрос в inbox. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
+            "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
             "usage":"autopilot run --workflow ИМЯ [--input СТРОКА] [--json]",
             "example":"autopilot run --workflow checks",
-            "errors":"Проверьте PATH и права запуска. external требует exit 0 и один UTF-8 JSON без пояснений в stdout. Диагностика в stderr. При blocked сохраните вопрос, продолжения нет.",
+            "errors":"Проверьте PATH и права запуска. external требует exit 0 и один UTF-8 JSON без пояснений в stdout. Диагностика в stderr. При blocked читайте inbox и show. Для продолжения см. get resume.",
             "schemas":{"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)}
         }),
         "simulate" => json!({
@@ -158,7 +199,8 @@ fn node(uses: &str, inputs: &Map<InputSchema>) -> String {
     let mut text = format!("[[nodes]]\nid = \"step\"\nuses = {uses:?}\n");
 
     for (key, schema) in inputs {
-        if let Some(value) = sample(schema)
+        if !schema.artifact()
+            && let Some(value) = sample(schema)
             && let Ok(literal) = toml::Value::try_from(&value)
         {
             writeln!(text, "inputs.{key:?} = {{ value = {literal} }}").unwrap();
@@ -266,11 +308,35 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         entry["description"] = json!(desc);
     }
 
+    if matches!(
+        def.operation,
+        Operation::External { .. } | Operation::Agent { .. }
+    ) {
+        entry["checks"] = json!(
+            "На авторе maxRepairs = 2. На каждом рецензенте check = true, inputs.subject = { from = \"write.draft\" } и булев выход accepted. Вердикты обязательны, согласие человека даёт только approval."
+        );
+    }
+
+    if matches!(def.operation, Operation::External { .. }) {
+        entry["continuation"] = json!(
+            "Автор обязан принимать previousOutputs и непустой repair рядом с inputs. Ответ человеку использует отдельную пару requestId и answer."
+        );
+    }
+
     if let Some(argv) = def.operation.argv() {
         entry["executor"] = json!(argv[0]);
         entry["permissions"] = json!(
             "Фиксированный argv в корне проекта, права текущего пользователя. Все объявленные порты обязательны."
         );
+    } else if matches!(def.operation, Operation::Approval) {
+        entry["example"] = json!(format!(
+            "[[nodes]]\nid='approve'\nuses='{uses}'\ninputs.subject={{from='write.draft'}}\ninputs.question={{value='Разрешить экспорт?'}}"
+        ));
+        entry["permissions"] =
+            json!("Согласие владельца на конкретную версию. subject сохраняет исходный тип.");
+    } else if let Operation::Agent { executor, .. } = &def.operation {
+        entry["executor"] = json!(executor);
+        entry["permissions"] = json!("Отдельная сессия в папке проекта с защитой выбранного CLI.");
     } else if let Operation::Workflow { workflow } = &def.operation {
         entry["workflow"] = json!(workflow);
         entry["permissions"] =

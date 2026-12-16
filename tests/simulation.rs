@@ -488,6 +488,16 @@ fn scenarios() {
                     scenario(name, 43, 0);
                     scenario(name, 44, 0);
                 }
+                "material"
+                | "external-repair"
+                | "parallel-review"
+                | "review-interruption"
+                | "recovery" => {
+                    for seed in 0..12 {
+                        scenario(name, seed, 0);
+                    }
+                }
+                "blocked-and-resume" => assert_eq!(report, scenario(name, 42, 0)),
                 "protocol" => {
                     for seed in 0..11 {
                         scenario(name, seed, 0);
@@ -501,6 +511,13 @@ fn scenarios() {
     }
 
     for required in [
+        "operator",
+        "material",
+        "external-repair",
+        "parallel-review",
+        "review-interruption",
+        "blocked-and-resume",
+        "recovery",
         "parallel-join",
         "parallel-failure",
         "nested-join",
@@ -532,7 +549,7 @@ fn scenarios() {
     }
 
     println!(
-        "Simulation OK ({} scenarios, seeds 0..10, 42, 43, 44)",
+        "Simulation OK ({} scenarios, seeds 0..11, 42, 43, 44)",
         ran.len()
     );
 }
@@ -544,5 +561,158 @@ fn main() {
     independent_roots();
     generated_toml();
     catalog();
+    review_plans();
     scenarios();
+}
+
+fn review_plans() {
+    let dir = Sandbox::new();
+    dir.copy("examples/article");
+    let project = include_str!("../examples/article/autopilot.toml");
+    let graph = include_str!("../examples/article/workflows/article.toml");
+    let plan = ["plan", "--workflow", "article"];
+    let schemas = dir.cli(&["get", "plan"], 0);
+    let checked = dir.cli(&plan, 0);
+    validate(&schemas["data"]["schemas"]["plan"], &checked["data"]);
+    let review = dir.cli(&["get", "operations", "project.review@1"], 0);
+    assert_eq!(review["data"]["executor"], "claude");
+    assert_eq!(review["data"]["inputs"]["subject"]["format"], "artifact");
+    let test = |source: &str, code| {
+        dir.write("workflows/article.toml", source);
+        dir.cli(&plan, code)
+    };
+    for invalid in [
+        graph.replace("check = true", "check = {maxRepairs=1}"),
+        graph.replace("check = true", "check = true\nmaxRepairs=0"),
+        graph.replace("maxRepairs = 2", "maxRepairs=-1"),
+        graph.replace("from = \"write.draft\"", "value = \"draft\""),
+        graph.replace("after = [\"review\", \"facts\"]", "after = [\"review\"]"),
+        graph.replace(
+            "check = true",
+            "check = true\nwhen={from='review.accepted',eq=true}",
+        ),
+        graph.replace(
+            "inputs.question = { value = \"Разрешить экспорт этой редакции?\" }",
+            "",
+        ),
+        graph.replace(
+            "inputs.subject = { from = \"write.draft\" }\ninputs.question",
+            "inputs.question",
+        ),
+        graph.replace(
+            "inputs.subject = { from = \"write.draft\" }\ninputs.question",
+            "inputs.subject={value='x'}\ninputs.question",
+        ),
+        graph.replace("maxRepairs = 2", "after=['review']"),
+    ] {
+        test(&invalid, 2);
+    }
+
+    test(
+        &format!("{graph}\nwhen={{from='approve.subject',eq=123}}"),
+        2,
+    );
+
+    let conditional = graph.replace(
+        "after = [\"review\", \"facts\"]",
+        "when={from='review.accepted',eq=true}",
+    );
+    test(&conditional, 2);
+    test(&conditional.replace("id = \"facts\"\nuses = \"project.facts@1\"\ninputs.subject = { from = \"write.draft\" }\ncheck = true\n\n[[nodes]]\n",""),0);
+
+    let series = graph.replace("id = \"facts\"", "id='facts'\nafter=['review']");
+    assert_eq!(
+        test(&series, 0)["data"]["reviews"]["write"]["groups"],
+        json!([{"review":"draft"},{"facts":"draft"}])
+    );
+
+    for bad in [
+        project.replace("executor = \"codex\"", "executor = 'codex'\nskill='x'"),
+        project.replace("type = \"boolean\"", "type = 'string'"),
+        project.replace("type = \"string\", format", "type = 'object', format"),
+        project.replace(
+            "inputs.document = { type = \"string\", format = \"artifact\" }",
+            "inputs.document={type='string'}",
+        ),
+    ] {
+        dir.write("autopilot.toml", &bad);
+        test(graph, 2);
+    }
+
+    dir.write(
+        "autopilot.toml",
+        &project.replace(
+            "outputs.draft =",
+            "outputs.summary={type='string',format='artifact'}\noutputs.draft =",
+        ),
+    );
+    let early = graph.replace("approve.subject", "write.summary");
+    test(&early, 2);
+    test(&format!("{early}\nafter=['approve']"), 0);
+    let pair = graph.replace(
+        "id = \"facts\"\nuses = \"project.facts@1\"\ninputs.subject = { from = \"write.draft\" }",
+        "id='facts'\nuses='project.facts@1'\ninputs.subject={from='write.summary'}",
+    );
+    assert_eq!(
+        test(&pair, 0)["data"]["reviews"]["write"]["groups"][0]["facts"],
+        "summary"
+    );
+
+    dir.write(
+        "autopilot.toml",
+        &format!("{project}\n[operations.'inner@1']\nkind='workflow'\nworkflow='inner'"),
+    );
+    dir.write("workflows/inner.toml","version=1\ninputs=['item']\n[[nodes]]\nid='check'\nuses='project.review@1'\ninputs.subject={from='input.item'}\ncheck=true");
+    let nested = "version=1\n[[nodes]]\nid='a'\nuses='project.write@1'\n[[nodes]]\nid='b'\nuses='project.write@1'\n[[nodes]]\nid='first'\nuses='inner@1'\ninputs.item={from='a.draft'}\n[[nodes]]\nid='second'\nuses='inner@1'\ninputs.item={from='b.draft'}";
+    dir.write(
+        "workflows/publish.toml",
+        "version=1\n[[nodes]]\nid='copy'\nuses='project.write@1'",
+    );
+    dir.write("autopilot.toml",&format!("{project}\n[operations.'inner@1']\nkind='workflow'\nworkflow='inner'\n[operations.'publish@1']\nkind='workflow'\nworkflow='publish'"));
+    test(
+        &format!(
+            "{nested}\n[[nodes]]\nid='publish'\nuses='publish@1'\nwhen={{from='a.draft',eq='ok'}}"
+        ),
+        2,
+    );
+    let cyclic = r#"version=1
+[[nodes]]
+id="one"
+uses="project.write@1"
+[[nodes]]
+id="two"
+uses="project.write@1"
+[[nodes]]
+id="a"
+uses="project.review@1"
+inputs.subject={from="one.draft"}
+check=true
+after=["c"]
+[[nodes]]
+id="b"
+uses="project.review@1"
+inputs.subject={from="one.draft"}
+check=true
+[[nodes]]
+id="c"
+uses="project.review@1"
+inputs.subject={from="two.draft"}
+check=true
+[[nodes]]
+id="d"
+uses="project.review@1"
+inputs.subject={from="two.draft"}
+check=true
+after=["b"]
+"#;
+    assert!(
+        test(cyclic, 2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cyclic review wait")
+    );
+    let reviews = &test(nested, 0)["data"]["reviews"];
+    assert_eq!(reviews["a"]["groups"][0]["first/check"], "draft");
+    assert_eq!(reviews["b"]["groups"][0]["second/check"], "draft");
+    test(&format!("{nested}\nwhen={{from='b.draft',eq='never'}}"), 2);
 }

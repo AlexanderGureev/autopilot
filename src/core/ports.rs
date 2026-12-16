@@ -15,6 +15,10 @@ pub(super) fn validate_schema(name: &str, schema: &Value) -> Result<(), String> 
         ));
     }
 
+    if schema["format"] == "artifact" && schema["type"] != "string" {
+        return Err(format!("{name}: artifact requires type string"));
+    }
+
     jsonschema::validator_for(schema).map_err(|e| format!("{name}: invalid JSON Schema: {e}"))?;
     Ok(())
 }
@@ -62,7 +66,14 @@ impl InputSchema {
         Ok(())
     }
 
+    pub fn artifact(&self) -> bool {
+        self.schemas().iter().any(|s| s["format"] == "artifact")
+    }
+
     fn kind(&self) -> Option<&str> {
+        if self.artifact() {
+            return Some("artifact");
+        }
         match self {
             Self::Single(schema) => schema["type"].as_str(),
             Self::Intersection { kind, .. } => Some(kind),

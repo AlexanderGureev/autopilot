@@ -23,11 +23,15 @@ pub(crate) struct Project {
 pub(crate) struct Execution {
     #[schemars(range(min = 1))]
     pub max_parallel: usize,
+    pub max_retries: usize,
 }
 
 impl Default for Execution {
     fn default() -> Self {
-        Self { max_parallel: 1 }
+        Self {
+            max_parallel: 1,
+            max_retries: 0,
+        }
     }
 }
 
@@ -41,6 +45,20 @@ pub(crate) enum Declaration {
     External {
         description: Option<String>,
         argv: Vec<String>,
+        #[serde(default)]
+        inputs: Values,
+        #[serde(default)]
+        outputs: Values,
+    },
+    Approval {
+        description: Option<String>,
+    },
+    #[schemars(extend("oneOf" = [{"required":["instruction"]},{"required":["skill"]}]))]
+    Agent {
+        description: Option<String>,
+        executor: String,
+        instruction: Option<String>,
+        skill: Option<String>,
         #[serde(default)]
         inputs: Values,
         #[serde(default)]
@@ -69,6 +87,10 @@ pub(crate) struct Workflow {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Node {
     pub id: String,
+    #[serde(default)]
+    pub check: bool,
+    #[serde(rename = "maxRepairs")]
+    pub max_repairs: Option<usize>,
     pub uses: String,
     #[serde(default)]
     pub inputs: Map<Binding>,

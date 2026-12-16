@@ -1,0 +1,20 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use JSON::PP;
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+
+my $request = decode_json(do { local $/; <STDIN> });
+my $document = $request->{inputs}->{document};
+open(my $input, "<:raw", $document) or die "$document: $!";
+sysopen(my $report, "report.md", O_WRONLY | O_CREAT | O_EXCL, 0600) or die "report.md: $!";
+
+while (1) {
+    my $count = read($input, my $block, 65536);
+    die "read: $!" unless defined $count;
+    last unless $count;
+    print $report $block or die "write: $!";
+}
+close $report or die "report.md: $!";
+
+print encode_json({status => "completed", message => "Saved report.md"});

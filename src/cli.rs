@@ -44,6 +44,8 @@ pub(crate) enum Command {
         #[arg(long)]
         input: Option<String>,
     },
+    #[command(flatten)]
+    Saved(Control),
     /// Остановиться перед ответом или проверить сценарий
     Simulate {
         #[arg(
@@ -61,6 +63,145 @@ pub(crate) enum Command {
     },
 }
 
+#[derive(Subcommand)]
+pub(crate) enum Control {
+    Status {
+        #[arg(long, conflicts_with = "run")]
+        workflow: Option<String>,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Inspect {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Why {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Logs {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+        #[arg(long, default_value_t = 20)]
+        tail: usize,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Events {
+        #[arg(long, default_value_t = 0)]
+        since: usize,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Wait {
+        #[arg(long="for",default_value="attention,completed",value_delimiter=',',value_parser=["attention","completed"])]
+        conditions: Vec<String>,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Inbox {
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Show {
+        request: String,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Answer {
+        request: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[command(flatten)]
+        decision: Decision,
+    },
+    Pause {
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Stop {
+        #[arg(long, requires = "run")]
+        abandon: bool,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Resume {
+        #[arg(long)]
+        run: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+#[group(multiple = false)]
+pub(crate) struct Decision {
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    approve: bool,
+    #[arg(long)]
+    reject: bool,
+}
+
+impl Decision {
+    pub fn read(self) -> Result<crate::app::Answer, Failure> {
+        use crate::app::Answer;
+        use std::io::Read;
+        if self.approve {
+            return Ok(Answer::Approve);
+        }
+        if self.reject {
+            return Ok(Answer::Reject);
+        }
+        if let Some(text) = self.text {
+            return Ok(Answer::Text(text));
+        }
+        let mut text = String::new();
+        if let Some(file) = self.file
+            && file != "-"
+        {
+            text = std::fs::read_to_string(file).map_err(|e| Failure::request(e.to_string()))?;
+        } else {
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| Failure::request(e.to_string()))?;
+        }
+        Ok(Answer::Text(text))
+    }
+}
+
+impl Control {
+    pub fn address(&self) -> (Option<&str>, Option<&str>) {
+        let run = match self {
+            Self::Status { run, workflow } => return (run.as_deref(), workflow.as_deref()),
+            Self::Inspect { run, .. }
+            | Self::Why { run, .. }
+            | Self::Logs { run, .. }
+            | Self::Events { run, .. }
+            | Self::Wait { run, .. }
+            | Self::Inbox { run }
+            | Self::Show { run, .. }
+            | Self::Answer { run, .. }
+            | Self::Pause { run }
+            | Self::Stop { run, .. }
+            | Self::Resume { run } => run,
+        };
+        (run.as_deref(), None)
+    }
+
+    pub fn write(&self) -> bool {
+        matches!(
+            self,
+            Self::Answer { .. } | Self::Pause { .. } | Self::Stop { .. } | Self::Resume { .. }
+        )
+    }
+}
+
 pub(crate) struct Failure {
     code: &'static str,
     message: String,
@@ -72,6 +213,14 @@ impl Failure {
         Self {
             code: "invalid_request",
             message: message.into(),
+            exit: 2,
+        }
+    }
+
+    pub fn stale() -> Self {
+        Self {
+            code: "stale_request",
+            message: "Устаревший запрос или другое решение.".into(),
             exit: 2,
         }
     }
@@ -105,6 +254,16 @@ pub(crate) fn print_result(
 
     if let Some(id) = run_id {
         envelope["runId"] = json!(id);
+    }
+
+    if command == "events"
+        && let Ok((code, Value::Array(records))) = &result
+    {
+        for record in records {
+            envelope["data"] = record.clone();
+            println!("{envelope}");
+        }
+        return *code;
     }
 
     let exit = match result {
@@ -177,6 +336,17 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
 
     render_group(&mut text, plan, None, graph);
 
+    for (author, review) in &plan.reviews {
+        writeln!(
+            text,
+            "review {author} maxRepairs={} groups={} repeat={:?}",
+            review.max_repairs,
+            json!(review.groups),
+            review.repeat
+        )
+        .unwrap();
+    }
+
     for (port, source) in &plan.outputs {
         writeln!(text, "{source} → outputs.{port}").unwrap();
     }
@@ -191,7 +361,7 @@ fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, graph: boo
         }
 
         let def = &plan.definitions[&step.uses];
-        let group = def.operation.argv().is_none();
+        let group = matches!(def.operation, crate::app::Operation::Workflow { .. });
         let label = format!("{id}  [{}]", step.uses);
 
         if graph && group {

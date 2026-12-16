@@ -1,0 +1,43 @@
+version = 1
+inputs = []
+outputs = {}
+
+[[nodes]]
+id = "left"
+uses = "project.collect@1"
+inputs.topic = { value = "История" }
+
+[[nodes]]
+id = "right"
+uses = "project.collect@1"
+inputs.topic = { value = "Применение" }
+
+[[nodes]]
+id = "article"
+uses = "project.submission@1"
+inputs.left = { from = "left.notes" }
+inputs.right = { from = "right.notes" }
+
+[[nodes]]
+id = "review"
+uses = "project.review@1"
+inputs.subject = { from = "article.draft" }
+check = true
+
+[[nodes]]
+id = "facts"
+uses = "project.facts@1"
+inputs.subject = { from = "article.draft" }
+check = true
+
+[[nodes]]
+id = "approve"
+uses = "project.approve@1"
+inputs.subject = { from = "article.draft" }
+inputs.question = { value = "Разрешить экспорт этой редакции?" }
+after = ["review", "facts"]
+
+[[nodes]]
+id = "export"
+uses = "project.export@1"
+inputs.document = { from = "approve.subject" }

@@ -191,7 +191,39 @@ impl Catalog {
 
         for node in &source.nodes {
             let id = &node.id;
-            let expected = &self.definitions[&node.uses].contract.inputs;
+            let def = &self.definitions[&node.uses];
+            let expected = &def.contract.inputs;
+            let external = matches!(
+                def.operation,
+                Operation::External { .. } | Operation::Agent { .. }
+            );
+
+            if matches!(def.operation, Operation::Approval)
+                && (!matches!(node.inputs.get("question"), Some(Binding::Literal { .. }))
+                    || !matches!(node.inputs.get("subject"), Some(Binding::From { .. })))
+            {
+                return Err(format!(
+                    "{id}: approval requires inputs.question value and inputs.subject from a result"
+                ));
+            }
+
+            if node.max_repairs.is_some() && (node.check || !external) {
+                return Err(format!("{id}: maxRepairs belongs to the producer"));
+            }
+            if node.check
+                && (!external
+                    || node.when.is_some()
+                    || !matches!(node.inputs.get("subject"), Some(Binding::From { .. }))
+                    || def
+                        .contract
+                        .outputs
+                        .get("accepted")
+                        .is_none_or(|s| s["type"] != "boolean"))
+            {
+                return Err(format!(
+                    "{id}: unconditional check requires subject reference and boolean accepted"
+                ));
+            }
 
             if node.inputs.keys().ne(expected.keys()) {
                 return Err(format!(
@@ -214,8 +246,10 @@ impl Catalog {
             if let Some(when) = &node.when {
                 let schema = output(&when.from).map_err(|e| format!("{id}.when: {e}"))?;
 
-                validate_value(&json!({"type":schema["type"]}), &when.eq)
-                    .map_err(|e| format!("{id}.when: {e}"))?;
+                if schema["type"].is_string() {
+                    validate_value(&json!({"type":schema["type"]}), &when.eq)
+                        .map_err(|e| format!("{id}.when: {e}"))?;
+                }
                 deps.insert(owner(&when.from).into());
             }
 
@@ -224,6 +258,9 @@ impl Catalog {
                 let location = format!("{id}.inputs.{port}");
 
                 match binding {
+                    Binding::Literal { .. } if schema.artifact() => {
+                        Err("artifact requires a result reference".into())
+                    }
                     Binding::Literal { value } => schema.validate(value),
                     Binding::From { from } => {
                         if let Some(name) = from.strip_prefix("input.") {
@@ -234,7 +271,14 @@ impl Catalog {
                         } else {
                             let actual = output(from).map_err(|e| format!("{location}: {e}"))?;
                             deps.insert(owner(from).into());
-                            schema.accepts(actual["type"].as_str().unwrap())
+                            if actual["type"].is_null() {
+                                continue;
+                            }
+                            schema.accepts(if actual["format"] == "artifact" {
+                                "artifact"
+                            } else {
+                                actual["type"].as_str().unwrap()
+                            })
                         }
                     }
                 }
@@ -325,9 +369,12 @@ impl Catalog {
             resources: self.resources.clone(),
             definitions: Map::new(),
             nodes: Map::new(),
+            reviews: Map::new(),
         };
 
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
+        approvals(&plan).map_err(|e| format!("{file} {e}"))?;
+        reviews(&mut plan).map_err(|e| format!("{file} {e}"))?;
         Ok(plan)
     }
 
@@ -407,6 +454,8 @@ impl Catalog {
                 id,
                 Step {
                     parent: parent.map(String::from),
+                    check: node.check,
+                    max_repairs: node.max_repairs.unwrap_or_default(),
                     uses: node.uses.clone(),
                     inputs: bound,
                     after,
@@ -443,21 +492,47 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
             argv,
             inputs,
             outputs,
+        } => (
+            description,
+            Operation::External { argv },
+            ports(inputs, outputs)?,
+        ),
+        Declaration::Approval { description } => (
+            description,
+            Operation::Approval,
+            Contract {
+                inputs: Map::from([
+                    (
+                        "question".into(),
+                        InputSchema::Single(json!({"type":"string","pattern":r"\S"})),
+                    ),
+                    ("subject".into(), InputSchema::Single(json!({}))),
+                ]),
+                outputs: Map::from([("subject".into(), json!({}))]),
+            },
+        ),
+        Declaration::Agent {
+            description,
+            executor,
+            instruction,
+            skill,
+            inputs,
+            outputs,
         } => {
-            for (name, schema) in inputs.iter().chain(&outputs) {
-                validate_schema(name, schema)?;
+            let task = match (instruction, skill) {
+                (Some(text), None) if !text.trim().is_empty() => Task::Instruction(text),
+                (None, Some(name)) if !name.trim().is_empty() => Task::Skill(name),
+                _ => return Err("agent requires exactly one nonempty instruction or skill".into()),
+            };
+
+            if !segment(&executor) {
+                return Err("expected executor name".into());
             }
 
             (
                 description,
-                Operation::External { argv },
-                Contract {
-                    inputs: inputs
-                        .into_iter()
-                        .map(|(key, schema)| (key, InputSchema::Single(schema)))
-                        .collect(),
-                    outputs,
-                },
+                Operation::Agent { executor, task },
+                ports(inputs, outputs)?,
             )
         }
         Declaration::Workflow {
@@ -481,4 +556,249 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
         operation,
         contract,
     })
+}
+
+fn ports(inputs: Values, outputs: Values) -> Result<Contract, String> {
+    for (name, schema) in inputs.iter().chain(&outputs) {
+        validate_schema(name, schema)?;
+    }
+
+    Ok(Contract {
+        inputs: inputs
+            .into_iter()
+            .map(|(key, schema)| (key, InputSchema::Single(schema)))
+            .collect(),
+        outputs,
+    })
+}
+
+// Waiting for a call waits for all its children. Entering a child, on the
+// other hand, only waits for the prerequisites of that call.
+fn predecessors(plan: &Plan) -> Result<Map<Names>, String> {
+    let mut edges = Map::new();
+
+    for (id, step) in &plan.nodes {
+        let mut deps = step.needs.clone();
+        let mut parent = step.parent.as_ref();
+
+        while let Some(p) = parent {
+            deps.extend(plan.nodes[p].needs.iter().cloned());
+            parent = plan.nodes[p].parent.as_ref();
+        }
+
+        for dep in deps.clone() {
+            let prefix = format!("{dep}/");
+            deps.extend(
+                plan.nodes
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned(),
+            );
+        }
+        edges.insert(id.clone(), deps);
+    }
+
+    let mut resolved: Map<Names> = Map::new();
+    while !edges.is_empty() {
+        let Some(id) = edges
+            .iter()
+            .find(|(_, deps)| deps.iter().all(|p| resolved.contains_key(p)))
+            .map(|(id, _)| id.clone())
+        else {
+            return Err(format!("cyclic review wait among {:?}", edges.keys()));
+        };
+
+        let mut deps = edges.remove(&id).unwrap();
+        for dep in deps.clone() {
+            deps.extend(resolved[&dep].iter().cloned());
+        }
+        resolved.insert(id, deps);
+    }
+    Ok(resolved)
+}
+
+fn reviews(plan: &mut Plan) -> Result<(), String> {
+    let mut by_author: Map<Map<String>> = Map::new();
+
+    for (id, node) in plan.nodes.iter().filter(|(_, n)| n.check) {
+        let mut ancestor = node.parent.as_ref();
+        while let Some(p) = ancestor {
+            if plan.nodes[p].when.is_some() {
+                return Err(format!("{id}: check cannot be skipped by {p}.when"));
+            }
+            ancestor = plan.nodes[p].parent.as_ref();
+        }
+
+        let bad = || format!("{id}.inputs.subject: expected unambiguous producer output");
+        let Resolved::From { from } = &node.inputs["subject"] else {
+            return Err(bad());
+        };
+        let (author, port) = from.split_once('.').ok_or_else(bad)?;
+        let producer = plan.nodes.get(author).ok_or_else(bad)?;
+
+        if producer.check
+            || !matches!(
+                plan.definitions[&producer.uses].operation,
+                Operation::Agent { .. } | Operation::External { .. }
+            )
+        {
+            return Err(bad());
+        }
+
+        by_author
+            .entry(author.into())
+            .or_default()
+            .insert(id.clone(), port.into());
+    }
+
+    if by_author.is_empty() {
+        return Ok(());
+    }
+    let before = predecessors(plan)?;
+
+    for (author, mut pending) in by_author {
+        let checks: Names = pending.keys().cloned().collect();
+        let mut groups = Vec::new();
+        while !pending.is_empty() {
+            let layer: Map<_> = pending
+                .iter()
+                .filter(|(id, _)| before[*id].iter().all(|k| !pending.contains_key(k)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            pending.retain(|k, _| !layer.contains_key(k));
+            groups.push(layer);
+        }
+
+        // Only work consuming this edition and leading to a check is replayed.
+        let mut repeat = checks.clone();
+        let mut affected = Names::from([author.clone()]);
+        loop {
+            let size = affected.len();
+            for (id, node) in &plan.nodes {
+                if node
+                    .inputs
+                    .values()
+                    .any(|v| matches!(v,Resolved::From{from} if affected.contains(owner(from))))
+                    || node
+                        .when
+                        .as_ref()
+                        .is_some_and(|w| affected.contains(owner(&w.from)))
+                {
+                    affected.insert(id.clone());
+                }
+            }
+            if affected.len() == size {
+                break;
+            }
+        }
+
+        for (id, node) in &plan.nodes {
+            if id == &author || checks.contains(id) || !affected.contains(id) {
+                continue;
+            }
+            if !matches!(plan.definitions[&node.uses].operation, Operation::Approval)
+                && checks
+                    .iter()
+                    .any(|check| before[check].contains(id) || check.starts_with(&format!("{id}/")))
+            {
+                repeat.insert(id.clone());
+            } else if !checks.is_subset(&before[id]) {
+                return Err(format!(
+                    "{id}: bypasses checks {:?} for {author}",
+                    checks.difference(&before[id]).collect::<Vec<_>>()
+                ));
+            }
+        }
+
+        for (id, node) in &mut plan.nodes {
+            let mut required = Names::new();
+            for group in &groups {
+                if group.contains_key(id)
+                    || group.keys().any(|check| {
+                        before[check].contains(id) || check.starts_with(&format!("{id}/"))
+                    })
+                {
+                    break;
+                }
+                if checks.iter().any(|c| before[id].contains(c)) || repeat.contains(id) {
+                    required.extend(group.keys().cloned());
+                }
+            }
+            node.needs.extend(required);
+        }
+
+        plan.reviews.insert(
+            author.clone(),
+            Review {
+                max_repairs: plan.nodes[&author].max_repairs,
+                groups,
+                repeat,
+            },
+        );
+    }
+
+    predecessors(plan)?;
+    Ok(())
+}
+
+// An approval is polymorphic. At the call site the expanded reference
+// identifies the concrete schema, including through nested calls.
+fn approved_schema<'a>(plan: &'a Plan, from: &str) -> Result<Option<&'a Value>, String> {
+    let mut source = from;
+    loop {
+        let (producer, name) = source.split_once('.').unwrap();
+        let Some(step) = plan.nodes.get(producer) else {
+            return Ok(None);
+        };
+        let origin = &plan.definitions[&step.uses];
+
+        if !matches!(origin.operation, Operation::Approval) {
+            return Ok(Some(&origin.contract.outputs[name]));
+        }
+        let Resolved::From { from } = &step.inputs["subject"] else {
+            return Err(format!("{producer}: approval needs result"));
+        };
+        source = from;
+    }
+}
+
+fn approvals(plan: &Plan) -> Result<(), String> {
+    for (id, node) in &plan.nodes {
+        let def = &plan.definitions[&node.uses];
+        if matches!(def.operation, Operation::Approval)
+            && !matches!(&node.inputs["subject"],Resolved::From{from} if !from.starts_with("input."))
+        {
+            return Err(format!("{id}: approval needs result"));
+        }
+
+        let approval = |source: &str| {
+            plan.nodes
+                .get(owner(source))
+                .is_some_and(|n| matches!(plan.definitions[&n.uses].operation, Operation::Approval))
+        };
+        if let Some(w) = &node.when
+            && approval(&w.from)
+            && let Some(schema) = approved_schema(plan, &w.from)?
+        {
+            validate_value(&json!({"type":schema["type"]}), &w.eq)
+                .map_err(|e| format!("{id}.when: {e}"))?;
+        }
+
+        for (port, binding) in &node.inputs {
+            if let Resolved::From { from } = binding
+                && approval(from)
+                && let Some(schema) = approved_schema(plan, from)?
+            {
+                let kind = if schema["format"] == "artifact" {
+                    "artifact"
+                } else {
+                    schema["type"].as_str().unwrap()
+                };
+                def.contract.inputs[port]
+                    .accepts(kind)
+                    .map_err(|e| format!("{id}.inputs.{port}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }

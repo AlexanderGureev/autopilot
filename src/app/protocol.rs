@@ -5,10 +5,14 @@ use serde::{
 };
 use std::fmt;
 
-use crate::core::{Action, Diagnostics, Event, Operation, Outcome, Plan, Values};
+use crate::core::{
+    Action, Diagnostics, Event, Feedback, Map, Operation, Outcome, Plan, Turn, Values,
+};
+use serde_json::Value;
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(extend("not"={"required":["answer","repair"]}))]
 pub(crate) struct Request<'a> {
     #[schemars(range(min = 1, max = 1))]
     version: u8,
@@ -18,6 +22,32 @@ pub(crate) struct Request<'a> {
     attempt_id: &'a str,
     workspace: &'a str,
     inputs: Values,
+    #[serde(flatten)]
+    continuation: Continuation<'a>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+enum Continuation<'a> {
+    Initial {},
+    Answer {
+        #[serde(rename = "requestId")]
+        request_id: &'a str,
+        answer: &'a str,
+    },
+    Repair {
+        #[serde(rename = "previousOutputs")]
+        previous_outputs: Map<Previous<'a>>,
+        #[schemars(length(min = 1))]
+        repair: &'a [Feedback],
+    },
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Previous<'a> {
+    revision: u64,
+    value: &'a Value,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -81,10 +111,20 @@ fn unique_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Values, D
     deserializer.deserialize_map(Object)
 }
 
+pub(crate) fn object(text: &str) -> Result<Value, String> {
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    let items = unique_object(&mut decoder).map_err(|e| format!("provider JSON: {e}"))?;
+    decoder.end().map_err(|e| format!("provider JSON: {e}"))?;
+    Ok(Value::Object(items.into_iter().collect()))
+}
+
 pub(crate) fn request(plan: &Plan, run_id: &str, action: &Action) -> Option<Vec<u8>> {
     let operation = &plan.definitions[&plan.nodes[&action.node_id].uses].operation;
 
-    if !matches!(operation, Operation::External { .. }) {
+    if !matches!(
+        operation,
+        Operation::External { .. } | Operation::Agent { .. }
+    ) {
         return None;
     }
 
@@ -95,6 +135,28 @@ pub(crate) fn request(plan: &Plan, run_id: &str, action: &Action) -> Option<Vec<
         node_id: &action.node_id,
         attempt_id: &action.attempt_id,
         workspace: &plan.workspace,
+        continuation: match &action.turn {
+            Turn::Answer { request_id, answer } => Continuation::Answer { request_id, answer },
+            Turn::Initial => Continuation::Initial {},
+            Turn::Repair {
+                previous_outputs,
+                repair,
+            } => Continuation::Repair {
+                previous_outputs: previous_outputs
+                    .iter()
+                    .map(|(port, m)| {
+                        (
+                            port.clone(),
+                            Previous {
+                                revision: m.version,
+                                value: &m.value,
+                            },
+                        )
+                    })
+                    .collect(),
+                repair,
+            },
+        },
         inputs: action
             .inputs
             .iter()

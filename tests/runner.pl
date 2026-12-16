@@ -11,6 +11,8 @@ for (1 .. 128) {
     print STDERR 'D' x 4096;
 }
 
+print STDERR "\nlast diagnostic\n";
+
 my $raw = do { local $/; <STDIN> };
 my $request = decode_json($raw);
 open(my $file, '>', "$ENV{AUTOPILOT_OUTPUT_DIR}/request") or die;

@@ -105,6 +105,9 @@ n = {{ from = "001.size" }}
         "attemptId":event["attemptId"],"workspace":dir.root.path().canonicalize().unwrap(),"inputs":{"raw":payload}})
     );
 
+    let logs = dir.cli(&["logs", "001", "--tail", "1"], 0);
+    assert_eq!(logs["data"][0]["line"], "last diagnostic");
+
     let help = dir.cli(&["get", "run"], 0);
     let schemas = &help["data"]["schemas"];
     validate(&schemas["request"], &request);
@@ -232,6 +235,690 @@ fn main() {
     pipes(&Sandbox::new());
     cancel(&Sandbox::new());
     pending_cancel(&Sandbox::new());
+    agents(&Sandbox::new());
+    article(&Sandbox::new());
+    sqlite(&Sandbox::new());
+    control(&Sandbox::new());
+    orphan(&Sandbox::new());
+    damaged_material(&Sandbox::new());
+    invalid_provider(&Sandbox::new());
+    probe_stop(&Sandbox::new());
+    vanished(&Sandbox::new());
 
-    println!("Integration OK (checks, duplex pipes, cancellation)");
+    println!(
+        "Integration OK (checks, duplex pipes, cancellation, agents, artifacts, SQLite, control)"
+    );
+}
+
+// Provider flags, provider envelopes, pipe EOF and persistence of actual
+// file copies are outside the virtual executor's observation.
+fn agents(dir: &Sandbox) {
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_autopilot"),
+        dir.root.path().join("no-tools/autopilot"),
+    )
+    .unwrap();
+    for name in ["codex", "claude"] {
+        let relative = format!("no-tools/{name}");
+        dir.write(&relative, include_str!("provider.pl"));
+        fs::set_permissions(
+            dir.root.path().join(relative),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[execution]
+maxParallel=2
+[operations."a@1"]
+kind="agent"
+executor="codex"
+instruction="ask"
+[operations."b@1"]
+kind="agent"
+executor="claude"
+skill="ask"
+"#,
+    );
+    dir.write(
+        "workflows/two.toml",
+        r#"version=1
+[[nodes]]
+id="one"
+uses="a@1"
+[[nodes]]
+id="two"
+uses="b@1"
+"#,
+    );
+
+    let run = dir.cli(&["run", "--workflow", "two"], 3);
+    let id = run["runId"].as_str().unwrap();
+    let inbox = dir.cli(&["inbox", "--run", id], 0);
+    let requests = inbox["data"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+
+    for q in requests {
+        let request = q["requestId"].as_str().unwrap();
+        let node = q["nodeId"].as_str().unwrap();
+        assert_eq!(q["kind"], "question");
+        assert_eq!(q["session"], format!("session-{node}-1"));
+        assert_eq!(dir.cli(&["show", request], 0)["data"], *q);
+        let text = format!("{node}\nline 2\n");
+        let args = ["answer", request, "--run", id, "--text", &text];
+        let answer = dir.cli(&args, 0);
+        assert_eq!(
+            answer["data"],
+            json!({"accepted":true,"requestId":request,"needsResume":true})
+        );
+        assert_eq!(dir.cli(&args, 0), answer);
+        assert_eq!(
+            dir.cli(&["answer", request, "--text", "other"], 2)["error"]["code"],
+            "stale_request"
+        );
+    }
+
+    let restored = dir.cli(&["resume", "--run", id], 0);
+    assert_eq!(restored["data"]["status"]["counts"]["attempts"], 4);
+    assert_eq!(
+        dir.cli(&["wait", "--for", "completed"], 0)["data"]["state"],
+        "succeeded"
+    );
+}
+
+fn article(dir: &Sandbox) {
+    dir.copy("examples/article");
+    let project = r#"version=1
+[execution]
+maxParallel=2
+[operations."project.write@1"]
+kind="external"
+argv=["/usr/bin/perl","article.pl"]
+inputs.topic={type="string"}
+outputs.draft={type="string",format="artifact"}
+outputs.summary={type="object"}
+[operations."project.review@1"]
+kind="external"
+argv=["/usr/bin/perl","article.pl"]
+inputs.subject={type="string",format="artifact"}
+outputs.accepted={type="boolean"}
+[operations."project.approve@1"]
+kind="approval"
+[operations."project.export@1"]
+kind="external"
+argv=["/usr/bin/perl","article.pl"]
+inputs.document={type="string",format="artifact"}
+inputs.summary={type="object"}
+"#;
+    dir.write("autopilot.toml", project);
+    for name in ["report", "submission"] {
+        fs::remove_file(dir.root.path().join(format!("workflows/{name}.toml"))).unwrap();
+    }
+
+    let graph = include_str!("../examples/article/workflows/article.toml")
+        .replace(
+            "maxRepairs = 2",
+            "maxRepairs = 1\ninputs.topic={value='topic'}",
+        )
+        .replace("project.facts", "project.review");
+    dir.write(
+        "workflows/article.toml",
+        &format!("{graph}\ninputs.summary={{from='write.summary'}}"),
+    );
+    dir.write("article.pl", include_str!("article.pl"));
+    dir.cli(&["plan", "--workflow", "article"], 0);
+    assert!(!dir.root.path().join("trace").exists());
+    let run = dir.cli(&["run", "--workflow", "article"], 3);
+    let status = &run["data"]["status"];
+    assert_eq!(status["counts"]["repairs"]["write"], 1);
+    let q = status["attention"][0]["requestId"].as_str().unwrap();
+    let request = dir.cli(&["show", q], 0);
+    assert_eq!(request["data"]["kind"], "approval");
+    assert!(
+        request["data"]["revision"]
+            .as_str()
+            .unwrap()
+            .contains("1:write:2")
+    );
+    dir.write("draft", "forgery");
+    dir.cli(&["answer", q, "--approve"], 0);
+    dir.cli(&["resume"], 0);
+    let trace = fs::read_to_string(dir.root.path().join("trace")).unwrap();
+    assert_eq!(trace.lines().count(), 7);
+    assert_eq!(trace.lines().last(), Some("export"));
+}
+
+fn until(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(8), "fixture timeout");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// A virtual store cannot reproduce SQLite lock contention, process death
+// across an outstanding commit, or two real processes taking over I/O.
+fn sqlite(dir: &Sandbox) {
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[operations."action@1"]
+kind="command"
+argv=["/usr/bin/perl","step.pl"]
+"#,
+    );
+    dir.write(
+        "workflows/crash.toml",
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="first"
+uses="action@1"
+[[nodes]]
+id="second"
+uses="action@1"
+after=["first"]
+"#,
+    );
+    dir.write(
+        "step.pl",
+        r#"
+open(my $f,">>","trace") or die;
+print $f "start\n";
+close $f;
+open(my $d,">","directory") or die;
+print $d $ENV{AUTOPILOT_OUTPUT_DIR};
+close $d;
+until (-f "finish") {select undef,undef,undef,0.02}
+"#,
+    );
+    let args = ["run", "--workflow", "crash", "--input", "x"];
+    let mut active = dir.start(&args);
+
+    let root = dir.root.path();
+    until(|| root.join("directory").is_file());
+    let status = dir.cli(&["status", "--workflow", "crash"], 0);
+    let id = status["runId"].as_str().unwrap();
+    assert!(status["data"]["live"].as_bool().unwrap());
+    assert_eq!(dir.cli(&args, 3)["runId"], id);
+    let conflict = dir.cli(&["run", "--workflow", "crash", "--input", "y"], 2);
+    assert!(conflict["error"]["message"].as_str().unwrap().contains(id));
+
+    let database = dir.home.path().join(".local/state/autopilot/runs.sqlite3");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    dir.write("finish", "");
+    let directory = fs::read_to_string(root.join("directory")).unwrap();
+    until(|| std::path::Path::new(&directory).join("result").is_file());
+    active.child.kill().unwrap();
+    active.child.wait().unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+
+    dir.write("autopilot.toml", "invalid while recovering");
+    let resume = ["resume", "--run", id, "--json"];
+    let first = dir.start(&resume);
+    let second = dir.start(&resume);
+    for mut invocation in [first, second] {
+        let mut code = None;
+        until(|| {
+            code = invocation.child.try_wait().unwrap().and_then(|s| s.code());
+            code.is_some()
+        });
+        assert!(matches!(code, Some(0 | 3)));
+        let data: Value = serde_json::from_str(&invocation.wait(code.unwrap())).unwrap();
+        assert_eq!(data["runId"], id);
+    }
+    let done = dir.cli(&["status", "--run", id], 0);
+    assert_eq!(done["data"]["state"], "succeeded");
+    assert_eq!(
+        fs::read_to_string(root.join("trace")).unwrap(),
+        "start\nstart\n"
+    );
+    let events = dir
+        .start(&["events", "--run", id, "--since", "1", "--json"])
+        .wait(0);
+    let records: Vec<Value> = events
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records[0]["data"]["cursor"], 2);
+    let confirmations: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            r["data"]["event"]["type"] == "reconciled"
+                && r["data"]["event"]["attemptId"] == "1:first:1"
+        })
+        .collect();
+    assert_eq!(confirmations.len(), 1);
+    assert_eq!(
+        confirmations[0]["data"]["changes"]["first"]["status"],
+        "succeeded"
+    );
+    let grant = records
+        .iter()
+        .find(|r| r["data"]["actions"][0]["nodeId"] == "second")
+        .unwrap();
+    assert!(
+        confirmations[0]["data"]["cursor"].as_u64().unwrap()
+            < grant["data"]["cursor"].as_u64().unwrap()
+    );
+    assert_eq!(
+        records.last().unwrap()["data"]["cursor"],
+        done["data"]["cursor"]
+    );
+    assert!(
+        dir.start(&[
+            "events",
+            "--since",
+            &done["data"]["cursor"].to_string(),
+            "--json"
+        ])
+        .wait(0)
+        .is_empty()
+    );
+    dir.cli(&["why", "second"], 0);
+    dir.cli(&["inspect", "1"], 0);
+    dir.cli(&["logs", "first", "--tail", "1"], 0);
+    assert_eq!(dir.cli(&["status", "--run", id], 0), done);
+
+    for corrupt in [false, true] {
+        let copy = Sandbox::new();
+        copy.copy("examples/checks");
+        let target = copy.home.path().join(".local/state/autopilot/runs.sqlite3");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(&database, &target).unwrap();
+        if corrupt {
+            fs::write(&target, b"damaged").unwrap();
+        } else {
+            let db = rusqlite::Connection::open(&target).unwrap();
+            db.execute_batch("PRAGMA user_version=999").unwrap();
+        }
+        let bytes = fs::read(&target).unwrap();
+        assert_eq!(
+            copy.cli(&["run", "--workflow", "checks"], 1)["error"]["code"],
+            "storage"
+        );
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+    }
+}
+
+fn control(dir: &Sandbox) {
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[execution]
+maxParallel=2
+[operations."action@1"]
+kind="command"
+argv=["/usr/bin/perl","long.pl"]
+[operations."fail@1"]
+kind="command"
+argv=["/bin/sh","-c","exit 1"]
+"#,
+    );
+    dir.write(
+        "workflows/control.toml",
+        r#"version=1
+[[nodes]]
+id="A"
+uses="fail@1"
+[[nodes]]
+id="B"
+uses="action@1"
+"#,
+    );
+    dir.write(
+        "long.pl",
+        r#"
+open(my $f,">","pid") or die; print $f $$; close $f;
+until (-f "finish") {select undef,undef,undef,0.01}
+"#,
+    );
+    let running = dir.start(&["run", "--workflow", "control", "--json"]);
+    until(|| dir.root.path().join("pid").exists());
+    let attention = dir.cli(&["wait", "--for", "attention,completed"], 1);
+    assert_eq!(attention["data"]["nodeId"], "A");
+    assert_eq!(attention["data"]["running"][0], "1:B:1");
+    let id = attention["runId"].as_str().unwrap();
+    dir.cli(&["pause", "--run", id], 0);
+    let terminal = dir.start(&["wait", "--for", "completed", "--run", id, "--json"]);
+    let stopped = dir.cli(&["stop", "--run", id], 0);
+    assert_eq!(stopped["data"]["running"], json!([]));
+    assert_eq!(stopped["data"]["unknown"]["B"], "1:B:1");
+    running.wait(3);
+    assert_eq!(
+        dir.cli(&["wait", "--run", id], 3)["data"]["nextRead"][0],
+        "show"
+    );
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    assert_eq!(
+        serde_json::from_str::<Value>(&terminal.wait(4)).unwrap()["data"]["state"],
+        "cancelled"
+    );
+    dir.write("finish", "");
+    let fresh = dir.cli(&["run", "--workflow", "control"], 1);
+    assert_ne!(fresh["runId"], id);
+    assert_eq!(fresh["data"]["state"]["nodes"]["B"]["status"], "succeeded");
+    assert_eq!(
+        dir.cli(&["wait", "--for", "attention"], 1)["data"]["nodeId"],
+        "A"
+    );
+    assert_eq!(
+        dir.cli(&["status", "--run", id], 0)["data"]["state"],
+        "cancelled"
+    );
+}
+
+fn damaged_material(dir: &Sandbox) {
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[operations."make@1"]
+kind="external"
+argv=["/usr/bin/perl","make.pl"]
+outputs.file={type="string",format="artifact"}
+[operations."approve@1"]
+kind="approval"
+[operations."send@1"]
+kind="external"
+argv=["/usr/bin/touch","forbidden"]
+inputs.file={type="string",format="artifact"}
+"#,
+    );
+    dir.write(
+        "workflows/files.toml",
+        r#"version=1
+[[nodes]]
+id="make"
+uses="make@1"
+[[nodes]]
+id="approve"
+uses="approve@1"
+inputs.subject={from="make.file"}
+inputs.question={value="Accept?"}
+[[nodes]]
+id="send"
+uses="send@1"
+inputs.file={from="approve.subject"}
+"#,
+    );
+    std::os::unix::fs::symlink(dir.home.path(), dir.root.path().join("link")).unwrap();
+    fs::write(dir.home.path().join("outside"), "outside").unwrap();
+    for relative in ["link/outside", "../escape", "missing", "safe"] {
+        dir.write("make.pl",&format!(r#"use JSON::PP; local $/; <STDIN>; print encode_json({{status=>"completed",message=>"done",outputs=>{{file=>"{relative}"}}}});"#));
+        dir.write("safe", "original");
+        let run = dir.cli(
+            &["run", "--workflow", "files"],
+            if relative == "safe" { 3 } else { 1 },
+        );
+        let id = run["runId"].as_str().unwrap();
+        if relative != "safe" {
+            assert!(
+                run["data"]["state"]["nodes"]["make"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("artifact")
+            );
+            assert_eq!(dir.cli(&["inbox"], 0)["data"], json!([]));
+            dir.cli(&["stop", "--abandon", "--run", id], 4);
+            continue;
+        }
+
+        let q = run["data"]["status"]["attention"][0]["requestId"]
+            .as_str()
+            .unwrap();
+        let hash = run["data"]["state"]["nodes"]["make"]["outputs"]["file"]["artifact"]
+            .as_str()
+            .unwrap();
+        fs::write(
+            dir.home
+                .path()
+                .join(".local/state/autopilot")
+                .join(id)
+                .join("artifacts")
+                .join(hash),
+            "forged",
+        )
+        .unwrap();
+        dir.cli(&["answer", q, "--approve"], 0);
+        let result = dir.cli(&["resume"], 1);
+        assert!(
+            result["data"]["state"]["nodes"]["send"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("changed")
+        );
+    }
+    assert!(!dir.root.path().join("forbidden").exists());
+}
+
+fn orphan(dir: &Sandbox) {
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[operations."one@1"]
+kind="command"
+argv=["/usr/bin/perl","orphan.pl"]
+"#,
+    );
+    dir.write(
+        "workflows/orphan.toml",
+        "version=1\n[[nodes]]\nid='one'\nuses='one@1'",
+    );
+    dir.write(
+        "orphan.pl",
+        r#"
+open(my $file,">>","times") or die;
+print $file "$$\n";
+close $file;
+sleep 120 unless -e "ok";
+"#,
+    );
+
+    let mut running = dir.start(&["run", "--workflow", "orphan"]);
+    let trace = dir.root.path().join("times");
+    until(|| fs::read_to_string(&trace).is_ok_and(|s| s.contains('\n')));
+    let pid = Pid::from_raw(fs::read_to_string(&trace).unwrap().trim().parse().unwrap());
+    running.child.kill().unwrap();
+    running.child.wait().unwrap();
+    until(|| kill(pid, None) == Err(Errno::ESRCH));
+    let held = dir.cli(&["resume"], 3);
+    let q = held["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    assert!(
+        dir.cli(&["show", q], 0)["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown")
+    );
+    dir.cli(&["resume"], 3);
+    assert_eq!(fs::read_to_string(&trace).unwrap().lines().count(), 1);
+    dir.cli(&["answer", q, "--approve"], 0);
+    dir.write("ok", "");
+    dir.cli(&["resume"], 0);
+    assert_eq!(fs::read_to_string(&trace).unwrap().lines().count(), 2);
+}
+
+// These faults occur in the provider envelope before protocol validation.
+fn invalid_provider(dir: &Sandbox) {
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    let path = dir.root.path().join("no-tools/claude");
+    dir.write("no-tools/claude",r#"#!/usr/bin/perl
+use JSON::PP;
+if ($ARGV[0] eq "--help") { print "--print --output-format --json-schema --resume";exit }
+my $q=decode_json(do {local $/;<STDIN>})->{request};
+my $keys=$q->{nodeId} eq "bad"?'"accepted":false,"accepted":true':'"accepted":true';
+print '{"type":"result","session_id":"shared","structured_output":{"status":"completed","message":"ok","outputs":{'.$keys.'}}}';
+"#);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[operations."provider@1"]
+kind="agent"
+executor="claude"
+instruction="go"
+outputs.accepted={type="boolean"}
+[operations."other@1"]
+kind="command"
+argv=["/bin/echo","ok"]
+"#,
+    );
+    dir.write(
+        "workflows/session.toml",
+        r#"version=1
+[[nodes]]
+id="first"
+uses="provider@1"
+[[nodes]]
+id="second"
+uses="provider@1"
+[[nodes]]
+id="third"
+uses="other@1"
+"#,
+    );
+    let run = dir.cli(&["run", "--workflow", "session"], 1);
+    assert_eq!(run["data"]["state"]["nodes"]["second"]["status"], "failed");
+    assert_eq!(
+        run["data"]["state"]["nodes"]["third"]["status"],
+        "succeeded"
+    );
+    dir.cli(
+        &["stop", "--abandon", "--run", run["runId"].as_str().unwrap()],
+        4,
+    );
+    dir.write(
+        "workflows/duplicate.toml",
+        "version=1\n[[nodes]]\nid='bad'\nuses='provider@1'",
+    );
+    let bad = dir.cli(&["run", "--workflow", "duplicate"], 1);
+    assert_eq!(bad["data"]["state"]["nodes"]["bad"]["status"], "failed");
+    dir.cli(
+        &["stop", "--abandon", "--run", bad["runId"].as_str().unwrap()],
+        4,
+    );
+    dir.write(
+        "no-tools/codex",
+        r#"#!/usr/bin/perl
+use JSON::PP;
+if ($ARGV[-1] eq "--help") {print "--json --output-schema resume";exit}
+local $/; <STDIN>;
+my $bad='{"status":"completed","message":"ok","outputs":{"accepted":false,"accepted":true}}';
+print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"one"},
+    {type=>"item.completed",item=>{type=>"agent_message",text=>$bad}},{type=>"turn.completed"});
+"#,
+    );
+    fs::set_permissions(
+        dir.root.path().join("no-tools/codex"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let project = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
+    dir.write("autopilot.toml", &project.replace("claude", "codex"));
+    let bad = dir.cli(&["run", "--workflow", "duplicate"], 1);
+    assert_eq!(bad["data"]["state"]["nodes"]["bad"]["status"], "failed");
+}
+
+fn probe_stop(dir: &Sandbox) {
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    dir.write(
+        "no-tools/claude",
+        r#"#!/usr/bin/perl
+if ($ARGV[0] eq "--help") {
+    open(my $f,">","probe") or die;
+    print $f $$;
+    close $f;
+    sleep 60;
+    print "--print --resume --json-schema --output-format";
+} else {
+    open(my $f,">","forbidden") or die;
+}
+"#,
+    );
+    fs::set_permissions(
+        dir.root.path().join("no-tools/claude"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    dir.write(
+        "autopilot.toml",
+        "version=1\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='ask'",
+    );
+    dir.write(
+        "workflows/w.toml",
+        "version=1\n[[nodes]]\nid='a'\nuses='a@1'",
+    );
+    let running = dir.start(&["run", "--workflow", "w"]);
+    let probe = dir.root.path().join("probe");
+    until(|| fs::read_to_string(&probe).is_ok_and(|s| !s.is_empty()));
+    let pid = Pid::from_raw(fs::read_to_string(probe).unwrap().parse().unwrap());
+    let stop = dir.cli(&["stop"], 0);
+    assert_eq!(stop["data"]["running"], json!([]));
+    running.wait(3);
+    until(|| kill(pid, None) == Err(Errno::ESRCH));
+    assert!(!dir.root.path().join("forbidden").exists());
+}
+
+fn vanished(dir: &Sandbox) {
+    dir.write(
+        "writer",
+        r#"#!/usr/bin/perl
+local $/; <STDIN>;
+unlink "writer" or die;
+print '{"status":"completed","message":"ok","outputs":{"text":"submitted"}}';
+"#,
+    );
+    fs::set_permissions(
+        dir.root.path().join("writer"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    dir.write("autopilot.toml",r#"version=1
+[operations."write@1"]
+kind="external"
+argv=["./writer"]
+outputs.text={type="string"}
+[operations."check@1"]
+kind="external"
+argv=["/usr/bin/perl","-e",'local $/; <STDIN>; print q|{"status":"completed","message":"fix","outputs":{"accepted":false}}|;']
+inputs.subject={type="string"}
+outputs.accepted={type="boolean"}
+"#);
+    dir.write(
+        "workflows/fail.toml",
+        r#"version=1
+[[nodes]]
+id="-author"
+uses="write@1"
+maxRepairs=1
+[[nodes]]
+id="audit"
+uses="check@1"
+inputs.subject={from="-author.text"}
+check=true
+"#,
+    );
+    let run = dir.cli(&["run", "--workflow", "fail"], 1);
+    assert_eq!(run["data"]["status"]["counts"]["repairs"]["-author"], 0);
+    assert_eq!(
+        run["data"]["history"][3]["event"]["outcome"]["status"],
+        "unstarted"
+    );
+    let args: Vec<_> = run["data"]["status"]["nextRead"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let why: Value = serde_json::from_str(&dir.start(&args).wait(0)).unwrap();
+    assert_eq!(
+        why["data"]["nodes"]["-author"]["review"]["verdicts"]["audit"]["accepted"],
+        false
+    );
 }
