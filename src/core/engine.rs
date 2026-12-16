@@ -88,22 +88,12 @@ impl State {
             if matches!(self.nodes[&id], Status::Running { .. }) {
                 return Err(format!("{id}: active"));
             }
+            self.clear_edition(old, &id);
+
+            // An assignment ends here. Attempt numbers stay unique in this run.
             self.nodes.remove(&id);
-            self.requests.retain(|_, r| r.node_id != id);
-            self.retire(old, &id);
-            self.answered.remove(&id);
-            self.workspaces.remove(&id);
-            self.reconsider.remove(&id);
-            self.turns.remove(&id);
-            self.retries.remove(&id);
             self.latest.remove(&id);
-            self.work.remove(&id);
-            self.approvals.remove(&id);
-            self.obstacles.remove(&id);
-            self.evidence.remove(&id);
             self.repairs.remove(&id);
-            self.charged.remove(&id);
-            self.started.remove(&id);
             self.replaced.remove(&id);
         }
         self.waits.clear();
@@ -765,40 +755,53 @@ impl State {
         Ok(())
     }
 
-    fn invalidate(&mut self, plan: &Plan, root: &str, keep_root: bool) {
-        let mut repeat = plan.affected(root);
-        repeat.retain(|id| plan.job(id) == plan.job(root));
+    // Drop decisions tied to the old edition, retaining the assignment's
+    // attempt sequence, repair budget and historical diagnostics.
+    fn clear_edition(&mut self, plan: &Plan, id: &str) {
+        self.retire(plan, id);
+        self.requests.retain(|_, request| request.node_id != id);
+        self.answered.remove(id);
+        self.approvals.remove(id);
+        self.obstacles.remove(id);
+        self.reconsider.remove(id);
+        self.verify.remove(id);
+        self.unknown.remove(id);
 
-        for id in &repeat {
-            if id == root && keep_root {
-                continue;
-            }
-            self.reopen(plan, id);
-            self.work.remove(id);
-            self.turns.remove(id);
-            self.requests.retain(|_, r| r.node_id != *id);
-            self.approvals.remove(id);
-            self.obstacles.remove(id);
-            self.reconsider.remove(id);
-            self.verify.remove(id);
-            self.unknown.remove(id);
-            self.retries.remove(id);
-            self.recover.remove(id);
-            self.evidence.remove(id);
-            self.retire(plan, id);
-            self.messages.remove(id);
-            self.charged.remove(id);
-            self.started.remove(id);
-        }
-        for id in &repeat {
+        self.work.remove(id);
+        self.workspaces.remove(id);
+        self.logs.remove(id);
+        self.turns.remove(id);
+        self.retries.remove(id);
+        self.recover.remove(id);
+        self.evidence.remove(id);
+        self.messages.remove(id);
+        self.charged.remove(id);
+        self.started.remove(id);
+    }
+
+    fn repeat(&mut self, plan: &Plan, nodes: &Names) {
+        for id in nodes {
+            self.clear_edition(plan, id);
             if plan.nodes[id]
                 .parent
                 .as_ref()
-                .is_some_and(|p| repeat.contains(p))
+                .is_some_and(|p| nodes.contains(p))
             {
                 self.nodes.insert(id.clone(), Status::Waiting);
+            } else {
+                self.reopen(plan, id);
             }
         }
+    }
+
+    fn invalidate(&mut self, plan: &Plan, root: &str, keep_root: bool) {
+        let mut repeat = plan.affected(root, true);
+        repeat.retain(|id| plan.job(id) == plan.job(root));
+        if keep_root {
+            repeat.remove(root);
+        }
+
+        self.repeat(plan, &repeat);
         self.release();
     }
 
@@ -956,24 +959,7 @@ impl State {
 
                 self.repair(plan, author, previous_outputs, repair);
 
-                for id in &review.repeat {
-                    if let Some(parent) = &plan.nodes[id].parent
-                        && review.repeat.contains(parent)
-                    {
-                        self.nodes.insert(id.clone(), Status::Waiting);
-                    } else {
-                        self.reopen(plan, id);
-                    }
-                    self.turns.remove(id);
-                    self.work.remove(id);
-                    self.requests.retain(|_, request| &request.node_id != id);
-                    self.retries.remove(id);
-                    self.recover.remove(id);
-                    self.evidence.remove(id);
-
-                    self.retire(plan, id);
-                    self.messages.remove(id);
-                }
+                self.repeat(plan, &review.repeat);
                 break;
             }
         }
@@ -1007,10 +993,8 @@ impl State {
         self.mode = Mode::Running;
 
         for (id, status) in self.nodes.clone() {
-            if matches!(
-                plan.definitions[&plan.nodes[&id].uses].operation,
-                Operation::Workflow { .. }
-            ) || self.requests.values().any(|q| q.node_id == id)
+            if plan.is_call(&id)
+                || self.requests.values().any(|q| q.node_id == id)
                 || self.verify.contains(&id)
             {
                 continue;

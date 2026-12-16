@@ -307,6 +307,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     artifact()?;
     invalid_graphs()?;
     acceptance(&c)?;
+    owner_criteria(&c, seed)?;
     edits(&c)?;
     editions(&c)?;
     questions(&c, seed)?;
@@ -1006,6 +1007,80 @@ fn invalid_graphs() -> Result<(), String> {
     Ok(())
 }
 
+fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
+    let mut session = empty(c);
+    let path = "spec/actual/010-task.md";
+    let text = "# 010. task\n## Критерии готовности ##\n1. [владелец] Проверить результат";
+    let source = Map::from([(path.into(), text.into())]);
+    let items = Inventory::read("spec/actual", &source, &Names::new());
+    let edit = session.select(&items, add(&["010"]))?;
+    change(&mut session, c, edit)?;
+    send(
+        &mut session,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    settle(&mut session, seed)?;
+
+    let (key, _) = session
+        .state
+        .requests
+        .first_key_value()
+        .ok_or("owner decision missing")?;
+    let first = session.show(key).unwrap();
+    ensure(
+        first["subject"] == "accept-criteria"
+            && first["message"]
+                .as_str()
+                .unwrap()
+                .contains("Проверить результат")
+            && actions(&session, FastForward).is_empty(),
+        "implicit owner acceptance",
+    )?;
+    answer(&mut session, Answer::Reject)?;
+    restart(&mut session)?;
+    ensure(
+        actions(&session, FastForward).is_empty(),
+        "rejection bypass",
+    )?;
+    settle(&mut session, seed)?;
+    answer(&mut session, Answer::Approve)?;
+
+    drive(&mut session, seed, |s, a, phase| {
+        Some(match phase {
+            CheckTarget if actions(s, CheckTarget).len() == 1 => {
+                fact(Fact::Moved("advanced".into()))
+            }
+            Compare => fact(Fact::Comparison {
+                target: "advanced".into(),
+                integrated: false,
+                reusable: false,
+            }),
+            _ => automatic(s, a),
+        })
+    })?;
+
+    let key = session
+        .state
+        .requests
+        .keys()
+        .next()
+        .ok_or("missing renewed decision")?;
+    ensure(
+        session.show(key).unwrap()["revision"] != first["revision"]
+            && actions(&session, FastForward).is_empty(),
+        "stale owner approval",
+    )?;
+    restart(&mut session)?;
+    answer(&mut session, Answer::Approve)?;
+    settle(&mut session, seed)?;
+    ensure(
+        session.exit_code() == 0 && actions(&session, FastForward).len() == 1,
+        "approved candidate not delivered",
+    )
+}
+
 fn acceptance(c: &Catalog) -> Result<(), String> {
     let mut s = begin(c, add(&["010"]))?;
     let q = s.plan.queue.as_ref().unwrap();
@@ -1023,7 +1098,7 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
     let item = q.jobs[0].spec.as_ref().unwrap();
     let file = specs::archived(&item.path);
     let log = specs::log(&file);
-    let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | smoke OK |\n| Общая проверка проекта | verify OK |\n";
+    let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | OK | smoke |\n| Общая проверка проекта | OK | verify |\n";
     let mut files = Map::from([(file.clone(), item.text.clone())]);
     ensure(query(&files).is_err(), "missing archive log")?;
     for bad in [
@@ -1041,14 +1116,26 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
             "Независимый подагент, находок нет",
             "Независимое ревью не проведено. Находки не исправлены.",
         ),
-        proof.replace("verify OK", "./tools/check упал"),
+        proof.replace("OK | verify", "./tools/check упал"),
+        proof.replace("OK | smoke", "FAIL | smoke"),
+        proof.replace("OK | verify", "NOT OK | verify"),
+        proof.replace("OK | verify", "OK | NOT OK"),
+        proof.replace("OK | verify", "OK | ./tools/check завершилась с кодом 1"),
+        proof.replace("OK | verify", "OK | exit status 1"),
+        proof.replace("OK | smoke", "OK | ERROR"),
+        proof.replace("OK | smoke", "OK | SKIPPED"),
+        proof.replace("OK | smoke", "OK | PENDING"),
+        proof.replace("OK | smoke", "OK | FAIL"),
+        proof.replace("OK | verify", "OK | ./tools/check упал"),
+        proof.replace("OK | verify", "OK | -"),
+        proof.replace("OK | verify", "2026-12-16 владелец не одобрил"),
     ] {
         files.insert(log.clone(), invalid.clone());
         if query(&files).is_ok() {
             bypass.push(invalid)
         }
     }
-    files.insert(log, proof.into());
+    files.insert(log.clone(), proof.into());
     let mut owner = q.clone();
     let edited = owner.jobs[0].spec.as_mut().unwrap();
     edited
@@ -1068,6 +1155,40 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
     {
         bypass.push("owner acceptance".into())
     }
+    for claim in [
+        "2026-12-16 владелец не одобрил",
+        "2026-12-16 владелец одобрил",
+    ] {
+        files.insert(log.clone(), proof.replace("OK | smoke", claim));
+        if specs::validate(
+            &owner,
+            "J1",
+            &files,
+            &Names::new(),
+            true,
+            &Map::new(),
+            &Map::new(),
+        )
+        .is_ok()
+        {
+            bypass.push(claim.into());
+        }
+    }
+
+    files.insert(
+        log.clone(),
+        proof.replace("OK | smoke", "OWNER | Проверить код"),
+    );
+    specs::validate(
+        &owner,
+        "J1",
+        &files,
+        &Names::new(),
+        true,
+        &Map::new(),
+        &Map::new(),
+    )?;
+    files.insert(log, proof.into());
     edited_text(&mut owner, &mut files, &file);
     if specs::validate(
         &owner,
@@ -1085,6 +1206,48 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
     files.insert(file.clone(), item.text.clone());
     ensure(bypass.is_empty(), &format!("formal acceptance: {bypass:?}"))?;
     query(&files)?;
+
+    let sibling = "spec/actual/020-other.md";
+    let original = Map::from([
+        (item.path.clone(), item.text.clone()),
+        (sibling.into(), format!("# 020. See {}", item.path)),
+        ("spec/archive/001-other.md".into(), "# 001. Done".into()),
+    ]);
+    let mut submitted = files.clone();
+    submitted.insert("spec/archive/001-other.md".into(), "# 001. Done".into());
+    ensure(
+        specs::validate_changes(item, &original, &submitted).is_err(),
+        "deleted sibling",
+    )?;
+    submitted.insert(sibling.into(), "# 020. Replaced".into());
+    ensure(
+        specs::validate_changes(item, &original, &submitted).is_err(),
+        "changed sibling",
+    )?;
+    submitted.insert(sibling.into(), format!("# 020. See {file}"));
+    specs::validate_changes(item, &original, &submitted)?;
+    let mut repeated = original.clone();
+    repeated.insert(
+        sibling.into(),
+        format!("# 020. See {} {}.bak", item.path, item.path),
+    );
+    submitted.insert(
+        sibling.into(),
+        format!("# 020. See {file} {}.bak", item.path),
+    );
+    specs::validate_changes(item, &repeated, &submitted)?;
+    submitted.insert(sibling.into(), format!("# 020. See {file} {file}.bak"));
+    ensure(
+        specs::validate_changes(item, &repeated, &submitted).is_err(),
+        "changed link prefix",
+    )?;
+    submitted.insert(sibling.into(), format!("# 020. See {file}"));
+    submitted.remove("spec/archive/001-other.md");
+    ensure(
+        specs::validate_changes(item, &original, &submitted).is_err(),
+        "removed archive",
+    )?;
+
     files.insert(file.clone(), format!("{}\n## Открытые вопросы", item.text));
     ensure(query(&files).is_err(), "open questions")?;
     files.insert(file, item.text.clone());
@@ -1105,6 +1268,32 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
 }
 
 fn edits(c: &Catalog) -> Result<(), String> {
+    let mut renamed = begin(c, heavy())?;
+    drive(&mut renamed, 42, |s, a, phase| {
+        Some(if phase == CheckTarget {
+            fact(Fact::Changed("changed assignment".into()))
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    answer(&mut renamed, Answer::Approve)?;
+    let edit = renamed.select(
+        &inventory(),
+        Add {
+            workflow: Some("implement".into()),
+            replace: true,
+            ..add(&["010"])
+        },
+    )?;
+    change(&mut renamed, c, edit)?;
+    ensure(
+        renamed
+            .logs("J1", 100)?
+            .to_string()
+            .contains("J1/architecture"),
+        "job logs lost prior workflow",
+    )?;
+
     let mut changed = begin(c, add(&["010"]))?;
     drive(&mut changed, 1, |_, _, _| {
         Some(fact(Fact::Changed("edition".into())))

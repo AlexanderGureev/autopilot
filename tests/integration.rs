@@ -232,6 +232,8 @@ after=["A"]
 }
 
 fn main() {
+    delivery::preflight(&Sandbox::new());
+    delivery::protected_checkout(&Sandbox::new());
     delivery::route(&Sandbox::new());
     if std::env::args().nth(1).as_deref() == Some("delivery") {
         delivery::crash(&Sandbox::new());

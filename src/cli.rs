@@ -276,6 +276,17 @@ impl Failure {
     }
 }
 
+impl From<crate::app::runs::StartError> for Failure {
+    fn from(error: crate::app::runs::StartError) -> Self {
+        use crate::app::runs::StartError;
+        match error {
+            StartError::EmptyQueue => Failure::request("empty queue, use add"),
+            StartError::MissingTool(message) => Failure::execution("missing_tool", message),
+            StartError::Execution(message) => Failure::execution("runtime", message),
+        }
+    }
+}
+
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
@@ -417,6 +428,9 @@ fn summary(data: &Value) -> String {
             )
             .unwrap();
         }
+    }
+    if let Some(reason) = data["resolution"].as_str() {
+        write!(text, "\n{reason}").unwrap();
     }
     if let Some(args) = data["nextRead"]
         .as_array()

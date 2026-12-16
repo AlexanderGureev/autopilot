@@ -138,9 +138,51 @@ impl Session {
     }
 }
 
-impl Catalog {
-    pub fn frozen(plan: &Plan) -> Result<Self, String> {
-        let files = &plan.queue.as_ref().ok_or("not a queue")?.catalog;
-        Self::read(&files.project, &files.workflows)
+impl Session {
+    pub fn queue_catalog(
+        &self,
+        check_pending: bool,
+        load: impl FnOnce() -> Result<Catalog, String>,
+    ) -> Result<Catalog, String> {
+        let queue = self.plan.queue.as_ref().ok_or("not a queue")?;
+        let frozen = &queue.catalog;
+        if self.state.begun() || !check_pending && !queue.jobs.is_empty() {
+            return Catalog::read(&frozen.project, &frozen.workflows);
+        }
+
+        let fresh = load().map_err(|error| format!("invalid queued definitions: {error}"))?;
+        if !queue.jobs.is_empty() && &fresh.sources != frozen {
+            let changed = fresh
+                .sources
+                .workflows
+                .keys()
+                .chain(frozen.workflows.keys())
+                .filter(|name| fresh.sources.workflows.get(*name) != frozen.workflows.get(*name))
+                .collect::<std::collections::BTreeSet<_>>();
+            return Err(format!(
+                "queued definitions changed (autopilot.toml={}, workflows={changed:?}), remove and add again",
+                fresh.sources.project != frozen.project
+            ));
+        }
+
+        Ok(fresh)
     }
+}
+
+pub(crate) fn check_revision(
+    current: Option<&(String, Session)>,
+    watched: Option<(&str, usize)>,
+) -> Result<(), String> {
+    if let Some((expected, revision)) = watched
+        && !current.is_some_and(|(id, s)| {
+            id == expected
+                && s.plan
+                    .queue
+                    .as_ref()
+                    .is_some_and(|q| q.revision == revision)
+        })
+    {
+        return Err("version conflict: queue changed, check current jobs".into());
+    }
+    Ok(())
 }

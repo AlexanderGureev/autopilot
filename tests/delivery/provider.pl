@@ -32,9 +32,12 @@ if ($q->{nodeId}=~m{/impl$}) {
     mkdir "spec/archive" unless -d "spec/archive";
     my $archive=$spec;
     $archive=~s/actual/archive/;
+    open(my $source, '<', $spec) or die;
+    my $verdict = (grep { /\[владелец\]/ } <$source>) ? "OWNER" : "OK";
+    close $source or die;
     rename($spec,$archive) or die;
     $archive=~s/.md$/-log.md/;
-    write_file($archive,"# $num. task: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | smoke OK |\n| Общая проверка проекта | verify OK |\n");
+    write_file($archive,"# $num. task: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | $verdict | smoke |\n| Общая проверка проекта | OK | verify |\n");
     write_file("$id.txt",$session);
 }elsif ($q->{nodeId}=~/architecture|performance/){
     die unless -f "$id.txt" && $q->{inputs}->{subject};

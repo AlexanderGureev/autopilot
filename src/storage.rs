@@ -114,8 +114,10 @@ impl Database {
             previous: None,
         })
     }
+}
 
-    pub fn latest(
+impl crate::app::runs::RunIndex for Database {
+    fn latest(
         &mut self,
         root: &str,
         workflow: Option<&str>,
@@ -132,6 +134,23 @@ impl Database {
         id.map(|id| self.load(&id).map(|s| (id, s))).transpose()
     }
 
+    fn workflows(&self, root: &str) -> Result<Vec<String>, String> {
+        let Some(db) = &self.connection else {
+            return Ok(Vec::new());
+        };
+        let mut query = db
+            .prepare("SELECT DISTINCT workflow FROM runs WHERE root=?1 ORDER BY workflow")
+            .map_err(error)?;
+
+        query
+            .query_map([root], |r| r.get::<_, String>(0))
+            .map_err(error)?
+            .collect::<Result<_, _>>()
+            .map_err(error)
+    }
+}
+
+impl Database {
     pub fn refresh(&self, id: &str, session: &mut Session) -> Result<(), String> {
         if self.version(id)? != session.history.len() {
             *session = self.load(id)?;
@@ -298,51 +317,6 @@ pub(crate) fn driver(id: &str) -> Result<Option<std::fs::File>, String> {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(error(e)),
-    }
-}
-
-impl Database {
-    pub fn scoped(
-        &mut self,
-        root: &str,
-        workflow: Option<&str>,
-    ) -> Result<Option<(String, Session)>, String> {
-        if workflow.is_some() {
-            return self.latest(root, workflow);
-        }
-        let Some(db) = &self.connection else {
-            return Ok(None);
-        };
-        let mut query = db
-            .prepare("SELECT workflow FROM runs WHERE root=?1 GROUP BY workflow ORDER BY workflow")
-            .map_err(error)?;
-        let names = query
-            .query_map([root], |r| r.get::<_, String>(0))
-            .map_err(error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(error)?;
-        drop(query);
-
-        let mut options = Vec::new();
-        for name in names {
-            if let Some((id, s)) = self.latest(root, Some(&name))?
-                && !s.closed()
-            {
-                options.push((id, s));
-            }
-        }
-
-        match options.len() {
-            0 => self.latest(root, None),
-            1 => Ok(options.pop()),
-            _ => Err(format!(
-                "select --run from {:?}",
-                options
-                    .iter()
-                    .map(|(id, s)| (id, &s.plan.workflow))
-                    .collect::<Vec<_>>()
-            )),
-        }
     }
 }
 

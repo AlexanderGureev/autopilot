@@ -740,6 +740,8 @@ text={from="optional.text"}
             && status["notifications"][0]["notice"]["nodeId"] == "call"
     );
     finish(&mut s, "other", json!({"text":"done"}))?;
+    resume(&mut s)?;
+    require!(s.summary("simulation", false, s.time())["nextStep"][0] == "stop");
     require!(
         s.exit_code() == 1
             && s.summary("simulation", false, s.time())["notifications"]
@@ -751,8 +753,70 @@ text={from="optional.text"}
     Ok(())
 }
 
+fn rejected_call_input() -> Result<(), String> {
+    let project = r#"version=1
+[operations."produce@1"]
+kind="external"
+argv=["producer"]
+outputs.text={type="string"}
+[operations."nested@1"]
+kind="workflow"
+workflow="child"
+[operations."consume@1"]
+kind="external"
+argv=["consumer"]
+inputs.text={type="string",enum=["wanted"]}
+"#;
+    let child = r#"version=1
+inputs=["arg"]
+[[nodes]]
+id="consumer"
+uses="consume@1"
+inputs.text={from="input.arg"}
+"#;
+    let outer = r#"version=1
+[[nodes]]
+id="start"
+uses="produce@1"
+[[nodes]]
+id="call"
+uses="nested@1"
+inputs.arg={from="start.text"}
+"#;
+    let catalog = Catalog::read(
+        project,
+        &Map::from([
+            ("child".into(), child.into()),
+            ("outer".into(), outer.into()),
+        ]),
+    )?;
+    let mut session = Session::new(catalog.plan("/simulation".into(), "outer", None)?);
+    send(
+        &mut session,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    finish(&mut session, "start", json!({"text": "other"}))?;
+
+    for _ in 0..2 {
+        restart(&mut session)?;
+        resume(&mut session)?;
+        let summary = session.summary("simulation", false, session.time());
+        require!(
+            summary["nodeId"] == "call"
+                && summary["nextStep"] == json!(["stop", "--abandon", "--run", "simulation"])
+                && summary["counts"]["attempts"] == 1
+                && summary["counts"]["requests"] == 0
+                && session.exit_code() == 1
+        );
+    }
+    Ok(())
+}
+
 fn operator() -> Result<Session, String> {
     nested_failure()?;
+    rejected_call_input()?;
     let config = r#"version=1
 [notifications]
 channels=["terminal"]

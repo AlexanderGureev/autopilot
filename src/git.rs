@@ -1,3 +1,5 @@
+mod index;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -48,6 +50,17 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .to_string())
 }
 
+pub(crate) fn discover(root: &str) -> Result<Option<Target>, String> {
+    for parent in Path::new(root).ancestors() {
+        match parent.join(".git").symlink_metadata() {
+            Ok(_) => return scope(root).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(error(e)),
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn scope(root: &str) -> Result<Target, String> {
     let dir = Path::new(root);
     if git(dir, &["rev-parse", "--show-toplevel"])? != root {
@@ -65,31 +78,98 @@ pub(crate) fn scope(root: &str) -> Result<Target, String> {
     Ok(Target { repository, branch })
 }
 
-pub(crate) fn documents(
-    root: &Path,
-    rev: &str,
-    dirs: &[&str],
-) -> Result<crate::app::Map<String>, String> {
-    let mut args = vec!["ls-tree", "-z", rev, "--"];
-    let folders: Vec<_> = dirs.iter().map(|s| format!("{s}/")).collect();
-    args.extend(folders.iter().map(String::as_str));
-    let mut files = crate::app::Map::new();
-    for entry in git(root, &args)?.split_terminator('\0') {
-        let (meta, path) = entry.split_once('\t').ok_or("invalid ls-tree")?;
-        if path.ends_with(".md") && meta.starts_with("100") {
-            let blob = meta.split_whitespace().last().ok_or("missing blob")?;
-            let args = ["cat-file", "blob", blob];
-            files.insert(path.into(), check(invoke(root, &args)?, &args)?);
+#[derive(Default)]
+pub(crate) struct Documents {
+    pub files: Map<String>,
+    executable: Names,
+}
+
+impl Documents {
+    fn validate_against(&self, prior: &Self, scope: &Inspection<'_>) -> Result<(), String> {
+        for path in self.executable.symmetric_difference(&prior.executable) {
+            if self.files.contains_key(path) && prior.files.contains_key(path) {
+                return Err(format!("preserve file mode of {path}"));
+            }
         }
+        scope.validate_changes(&prior.files, &self.files)
     }
-    Ok(files)
+}
+
+pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documents, String> {
+    use std::io::{BufRead, Seek, Write};
+
+    let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", rev, "--"];
+    args.extend(dirs);
+    let listing = git(root, &args)?;
+    let mut entries = Vec::new();
+    let mut docs = Documents::default();
+
+    for entry in listing.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').ok_or("invalid ls-tree")?;
+        if !path.ends_with(".md") {
+            continue;
+        }
+        if meta.starts_with("100755 ") {
+            docs.executable.insert(path.into());
+        } else if !meta.starts_with("100644 ") {
+            return Err(format!("expected regular Markdown file {path}"));
+        }
+
+        let blob = meta.split_whitespace().last().ok_or("missing blob")?;
+        entries.push((path, blob));
+    }
+
+    if entries.is_empty() {
+        return Ok(docs);
+    }
+
+    // A seekable input avoids blocking on a full stdout pipe for large catalogs.
+    let mut input = tempfile::tempfile().map_err(error)?;
+    for (_, blob) in &entries {
+        writeln!(input, "{blob}").map_err(error)?;
+    }
+    input.rewind().map_err(error)?;
+
+    let args = ["cat-file", "--batch"];
+    let output = command(root)
+        .args(args)
+        .stdin(input)
+        .output()
+        .map_err(error)?;
+    let batch = check(output, &args)?;
+    let mut data = batch.as_bytes();
+
+    for (path, blob) in entries {
+        let mut header = String::new();
+        data.read_line(&mut header).map_err(error)?;
+        let len = header
+            .trim_end()
+            .strip_prefix(&format!("{blob} blob "))
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| format!("unexpected git object for {path}: {header}"))?;
+        let (bytes, rest) = data
+            .split_at_checked(len)
+            .ok_or_else(|| format!("incomplete blob {blob} at {path}"))?;
+        data = rest
+            .strip_prefix(b"\n")
+            .ok_or_else(|| format!("missing delimiter for {blob} at {path}"))?;
+        docs.files.insert(
+            path.into(),
+            std::str::from_utf8(bytes).map_err(error)?.to_owned(),
+        );
+    }
+    if !data.is_empty() {
+        return Err("unexpected trailing Git data".into());
+    }
+
+    Ok(docs)
 }
 
 pub(crate) fn changed(root: &Path, rev: &str, dirs: &[&str]) -> Result<crate::app::Names, String> {
     let mut paths = crate::app::Names::new();
     for mut args in [
         vec!["diff", "--no-renames", "--name-only", "-z", rev, "--"],
-        vec!["ls-files", "--others", "--exclude-standard", "-z", "--"],
+        vec!["ls-files", "--others", "-z", "--"],
         vec![
             "diff",
             "--cached",
@@ -100,16 +180,17 @@ pub(crate) fn changed(root: &Path, rev: &str, dirs: &[&str]) -> Result<crate::ap
             "--",
         ],
     ] {
+        args.insert(0, "--literal-pathspecs");
         args.extend(dirs);
         paths.extend(git(root, &args)?.split_terminator('\0').map(String::from));
     }
     Ok(paths)
 }
 
+use crate::app::receipt;
 use crate::app::work::{Inspection, Workspace};
 use crate::app::{Action, Fact, Map, Names, Outcome, Phase, Plan};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -124,14 +205,7 @@ fn error(e: impl std::fmt::Display) -> String {
 }
 
 fn key(value: &str) -> String {
-    hash(value.as_bytes())
-}
-
-fn hash(value: &[u8]) -> String {
-    Sha256::digest(value)
-        .iter()
-        .map(|n| format!("{n:02x}"))
-        .collect()
+    receipt::digest(value.as_bytes())
 }
 
 fn completed(message: &str) -> Outcome {
@@ -237,6 +311,13 @@ fn identity(path: &Path) -> Result<String, String> {
     Ok(format!("{}:{}", m.dev(), m.ino()))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Reservation {
+    identity: String,
+    base: String,
+    branch: Option<String>,
+}
+
 struct Attempt<'a> {
     root: &'a Path,
     scope: Inspection<'a>,
@@ -281,27 +362,30 @@ impl Workspace for Git {
     fn perform(&self, plan: &Plan, a: &Action) -> Result<Outcome, String> {
         let ctx = self.attempt(plan, a);
         let result = ctx.perform()?;
-        let path = ctx.receipt();
-        fs::create_dir_all(path.parent().unwrap()).map_err(error)?;
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(error)?;
-        let data = serde_json::to_string(&result).map_err(error)?;
-        serde_json::to_writer(&mut temp, &(key(&data), data)).map_err(error)?;
-        temp.as_file().sync_all().map_err(error)?;
-        temp.persist_noclobber(path).map_err(error)?;
+        receipt::publish(
+            &ctx.receipt(),
+            &(&self.run, &a.attempt_id, ctx.scope.work.phase, &result),
+        )
+        .map_err(error)?;
         Ok(result)
     }
 
     fn recover(&self, plan: &Plan, a: &Action) -> Result<Option<Outcome>, String> {
         let ctx = self.attempt(plan, a);
-        let path = ctx.receipt();
-        if path.try_exists().map_err(error)? {
-            let (digest, data): (String, String) =
-                serde_json::from_slice(&fs::read(path).map_err(error)?).map_err(error)?;
-            if digest != key(&data) {
-                return Err("damaged Git receipt".into());
+        if let Some((run, attempt, phase, result)) =
+            receipt::read::<(String, String, Phase, Outcome)>(&ctx.receipt()).map_err(error)?
+        {
+            if run != self.run || attempt != a.attempt_id || phase != ctx.scope.work.phase {
+                return Err("wrong Git action receipt".into());
             }
-            return serde_json::from_str(&data).map(Some).map_err(error);
+            if ctx.scope.work.phase == Phase::Checkout
+                && matches!(result, Outcome::Completed { .. })
+            {
+                return ctx.recover_checkout();
+            }
+            return Ok(Some(result));
         }
+
         ctx.recover()
     }
 }
@@ -350,6 +434,48 @@ impl Attempt<'_> {
         Ok(git(self.root, &args)?.is_empty())
     }
 
+    fn affected_paths(&self) -> Result<String, String> {
+        let work = self.scope.work;
+        git(
+            self.root,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &work.target,
+                &work.candidate,
+            ],
+        )
+    }
+
+    fn delivered_files_match(
+        &self,
+        run: impl Fn(&[&str]) -> Result<String, String>,
+    ) -> Result<bool, String> {
+        let paths = self.affected_paths()?;
+        let affected = paths.split_terminator('\0').collect::<Vec<_>>();
+        for chunk in affected.chunks(128) {
+            for mut args in [
+                vec![
+                    "--literal-pathspecs",
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    &self.scope.work.candidate,
+                    "--",
+                ],
+                vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"],
+            ] {
+                args.extend(chunk);
+                if !run(&args)?.is_empty() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn partial(&self) -> Result<bool, String> {
         let w = self.scope.work;
         Ok(w.target != w.candidate
@@ -359,7 +485,7 @@ impl Attempt<'_> {
                 &["diff", "--cached", "--name-only", &w.candidate],
             )?
             .is_empty()
-            && git(self.root, &["diff", "--name-only", &w.candidate])?.is_empty())
+            && self.delivered_files_match(|args| git(self.root, args))?)
     }
 
     fn own_reference(&self, id: &str) -> Result<(), String> {
@@ -390,6 +516,21 @@ impl Attempt<'_> {
         };
         let dirs = [folders[0].as_str(), folders[1].as_str()];
         let files = documents(self.root, rev, &dirs)?;
+        if submitted {
+            let work = self.scope.work;
+            let base = match work.phase {
+                Phase::Capture => Some(&work.base),
+                Phase::Seal => Some(&work.target),
+                _ => None,
+            };
+            if let Some(base) = base {
+                let prior = documents(self.root, base, &dirs)?;
+                if let Err(message) = files.validate_against(&prior, &self.scope) {
+                    return Ok(Some(fact(Fact::Defect(message))));
+                }
+            }
+        }
+
         let dirty = if submitted {
             Names::new()
         } else {
@@ -397,13 +538,110 @@ impl Attempt<'_> {
         };
         let mut deliveries = Map::new();
         for (id, commit) in &self.scope.work.dependencies {
-            deliveries.insert(id.clone(), documents(self.root, commit, &dirs)?);
+            deliveries.insert(id.clone(), documents(self.root, commit, &dirs)?.files);
         }
-        match self.scope.validate(&files, &dirty, submitted, &deliveries) {
+        match self
+            .scope
+            .validate(&files.files, &dirty, submitted, &deliveries)
+        {
             Ok(()) => Ok(None),
             Err(e) if submitted => Ok(Some(fact(Fact::Defect(e)))),
             Err(e) => Ok(Some(fact(Fact::Changed(e)))),
         }
+    }
+
+    fn reservation(&self) -> PathBuf {
+        self.dir.with_extension("reserved")
+    }
+
+    fn registered_slot(&self, slot: &Reservation) -> Result<bool, String> {
+        let pointer = self.dir.join(".git");
+        if !pointer.is_file() || pointer.is_symlink() {
+            return Ok(false);
+        }
+        let git_dir = PathBuf::from(git(&self.dir, &["rev-parse", "--absolute-git-dir"])?);
+        let backlink = fs::read_to_string(git_dir.join("gitdir")).map_err(error)?;
+        let linked = git_dir.join(backlink.trim_end_matches('\n'));
+        if linked.canonicalize().map_err(error)? != pointer.canonicalize().map_err(error)? {
+            return Ok(false);
+        }
+
+        let args = ["symbolic-ref", "-q", "HEAD"];
+        let out = invoke(&self.dir, &args)?;
+        match out.status.code() {
+            Some(0) => Ok(slot
+                .branch
+                .as_ref()
+                .is_some_and(|b| out.stdout == format!("refs/heads/{b}\n").as_bytes())),
+            Some(1) => Ok(slot.branch.is_none()),
+            _ => check(out, &args).map(|_| false),
+        }
+    }
+
+    fn recover_checkout(&self) -> Result<Option<Outcome>, String> {
+        let Some(slot) = receipt::read::<Reservation>(&self.reservation()).map_err(error)? else {
+            return Ok(None);
+        };
+
+        let obstacle = |reason: &str| {
+            Some(fact(Fact::Obstacle(format!(
+                "{reason} at {}. Preserve the checkout, inspect git worktree list and {}. Restore the reserved tree or stop --abandon and requeue after verifying ownership.",
+                self.dir.display(),
+                self.branch
+            ))))
+        };
+        let branch = self.scope.folders().is_some().then_some(&self.branch);
+        if slot.branch.as_ref() != branch
+            || !self.scope.work.base.is_empty() && slot.base != self.scope.work.base
+            || identity(&self.dir).as_ref() != Ok(&slot.identity)
+        {
+            return Ok(obstacle("unconfirmed worktree ownership"));
+        }
+
+        let location = self.dir.canonicalize().map_err(error)?;
+        let entry = format!("worktree {}", location.display());
+        let expected = format!("HEAD {}", slot.base);
+        let reference = slot
+            .branch
+            .as_ref()
+            .map_or("detached".into(), |b| format!("branch refs/heads/{b}"));
+        let listing = git(self.root, &["worktree", "list", "--porcelain", "-z"])?;
+        let registered = listing.split("\0\0").any(|record| {
+            record
+                .split('\0')
+                .eq([entry.as_str(), expected.as_str(), reference.as_str()])
+        });
+
+        if !registered
+            || !self.registered_slot(&slot)?
+            || git(
+                &self.dir,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )? != self.scope.queue.target.repository
+            || head(&self.dir, "HEAD")? != slot.base
+            || !git(
+                &self.dir,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--ignored",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                    "-z",
+                ],
+            )?
+            .is_empty()
+        {
+            return Ok(obstacle(
+                "unconfirmed registration, branch, HEAD or local files",
+            ));
+        }
+
+        if let Some(issue) = self.check(&self.target()?, false)? {
+            return Ok(Some(issue));
+        }
+        self.record(&slot.base)?;
+        Ok(Some(output("base", &slot.base)))
     }
 
     fn create(&self, base: &str, branch: bool, expected: &str) -> Result<(), String> {
@@ -412,6 +650,18 @@ impl Attempt<'_> {
         if self.dir.try_exists().map_err(error)? {
             return Err(format!("worktree collision {dir}"));
         }
+        // Git accepts an existing empty directory. Reserve its inode before
+        // worktree add so a crash cannot turn a mere path into proof of ownership.
+        if self.scope.work.phase == Phase::Checkout {
+            fs::create_dir(&self.dir).map_err(error)?;
+            let reservation = Reservation {
+                identity: identity(&self.dir)?,
+                base: base.into(),
+                branch: branch.then(|| self.branch.clone()),
+            };
+            receipt::publish(&self.reservation(), &reservation).map_err(error)?;
+        }
+
         let mut args = vec!["worktree", "add"];
         if branch {
             args.extend(["-b", self.branch.as_str()])
@@ -471,6 +721,18 @@ impl Attempt<'_> {
                 if let Some(problem) = self.check(&base, false)? {
                     return Ok(problem);
                 }
+                if let Some(result) = self.recover_checkout()? {
+                    return Ok(result);
+                }
+
+                if self.dir.try_exists().map_err(error)? {
+                    return Ok(fact(Fact::Obstacle(format!(
+                        "worktree collision {}. Inspect git worktree list and {}, preserve foreign files, free the path and resume",
+                        self.dir.display(),
+                        self.branch
+                    ))));
+                }
+
                 self.create(&base, self.scope.folders().is_some(), &base)?;
                 Ok(output("base", &base))
             }
@@ -502,7 +764,7 @@ impl Attempt<'_> {
                             .ok_or("expected artifact path")?;
                         let file = self.dir.join(path);
                         let bytes = fs::read(file).map_err(error)?;
-                        if hash(&bytes) != *digest {
+                        if receipt::digest(&bytes) != *digest {
                             return Err(format!("changed artifact {path}"));
                         }
                         exclude.push(path);
@@ -540,7 +802,7 @@ impl Attempt<'_> {
                 Ok(output("commit", &self.commit(&actual, &[&w.base])?))
             }
             Compare | Integrate | Seal | Confirm => self.candidate(),
-            CheckTarget | FastForward | FinishUpdate => self.deliver(),
+            CheckCriteria | CheckTarget | FastForward | FinishUpdate => self.deliver(),
             Cleanup => self.cleanup(),
             _ => Err("unexpected Git phase".into()),
         }
@@ -637,9 +899,9 @@ impl Attempt<'_> {
                 }
                 if let Some(dirs) = self.scope.folders() {
                     let archives = [dirs[1].as_str()];
-                    let final_docs = documents(self.root, &actual, &archives)?;
+                    let final_docs = documents(self.root, &actual, &archives)?.files;
                     for rev in [&target, &w.source] {
-                        for (path, text) in documents(self.root, rev, &archives)? {
+                        for (path, text) in documents(self.root, rev, &archives)?.files {
                             if final_docs.get(&path) != Some(&text) {
                                 return Ok(fact(Fact::Conflict(format!(
                                     "preserve {path} from {rev} in {}",
@@ -687,60 +949,6 @@ impl Attempt<'_> {
         self.record(commit)
     }
 
-    // prepare locks the named branch at the expected SHA. Check HEAD inside
-    // that transaction as well: a checkout may still point to the same SHA
-    // while the owner has selected a different branch.
-    fn advance(&self, branch: &str, old: &str, new: &str) -> Result<(), String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::Stdio;
-
-        let mut child = command(self.root)
-            .args(["update-ref", "--no-deref", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(error)?;
-        let mut input = child.stdin.take().unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let result = (|| {
-            writeln!(input, "start\nupdate {branch} {new} {old}\nprepare").map_err(error)?;
-            for reply in ["start: ok\n", "prepare: ok\n"] {
-                let mut line = String::new();
-                output.read_line(&mut line).map_err(error)?;
-                if line != reply {
-                    return Err(format!("failed to lock {branch} at {old}"));
-                }
-            }
-            let finishing = self.scope.work.phase == Phase::FinishUpdate;
-            if git(self.root, &["symbolic-ref", "HEAD"])? != branch
-                || if finishing {
-                    !self.partial()?
-                } else {
-                    !git(self.root, &["diff", "--cached", "--name-only", old])?.is_empty()
-                }
-            {
-                return Err(format!(
-                    "checkout or index changed while preparing {branch}"
-                ));
-            }
-            if !finishing {
-                git(self.root, &["read-tree", "-m", "-u", old, new])?;
-            }
-            writeln!(input, "commit").map_err(error)
-        })();
-        // Closing stdin before commit aborts a prepared transaction.
-        drop(input);
-        let out = child.wait_with_output().map_err(error)?;
-        if !out.status.success() {
-            return Err(format!(
-                "{result:?} {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        result
-    }
-
     fn deliver(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
         let branch = &self.scope.queue.target.branch;
@@ -761,7 +969,7 @@ impl Attempt<'_> {
         if target == w.candidate {
             return Ok(completed("already delivered"));
         }
-        for name in [
+        let operations = [
             "MERGE_HEAD",
             "REBASE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -771,18 +979,33 @@ impl Attempt<'_> {
             "sequencer",
             "index.lock",
             "BISECT_LOG",
-        ] {
-            if self
-                .root
-                .join(git(self.root, &["rev-parse", "--git-path", name])?)
-                .try_exists()
-                .map_err(error)?
-            {
+        ];
+        let mut paths = vec!["rev-parse"];
+        for name in operations {
+            paths.extend(["--git-path", name]);
+        }
+        let paths = git(self.root, &paths)?;
+        if paths.lines().count() != operations.len() {
+            return Err("cannot resolve checkout operation paths".into());
+        }
+        for (name, path) in operations.into_iter().zip(paths.lines()) {
+            if self.root.join(path).try_exists().map_err(error)? {
                 return Ok(fact(Fact::Obstacle(format!(
                     "unfinished Git operation {name}, then resume"
                 ))));
             }
         }
+        if matches!(w.phase, Phase::FastForward | Phase::FinishUpdate)
+            && let Some(folders) = self.scope.folders()
+        {
+            let dirs = [folders[0].as_str(), folders[1].as_str()];
+            let before = documents(self.root, &target, &dirs)?;
+            let after = documents(self.root, &w.candidate, &dirs)?;
+            if let Err(message) = after.validate_against(&before, &self.scope) {
+                return Ok(fact(Fact::Changed(message)));
+            }
+        }
+
         if w.phase == Phase::FinishUpdate {
             if !self.partial()? {
                 return Ok(fact(Fact::Obstacle(
@@ -795,20 +1018,21 @@ impl Attempt<'_> {
                     "staged changes in owner index, then resume".into(),
                 )));
             }
-            let affected = git(
-                self.root,
-                &[
-                    "diff",
-                    "--name-only",
-                    "--no-renames",
-                    "-z",
-                    &target,
-                    &w.candidate,
-                ],
-            )?;
-            let dirty = changed(self.root, &target, &[])?;
-            for path in affected.split_terminator('\0') {
-                if dirty.contains(path) {
+            let affected = self.affected_paths()?;
+            // Restrict the untracked scan to destinations so unrelated ignored
+            // build directories do not have to be enumerated. A symlinked
+            // parent must never be followed into another checkout.
+            let paths = affected.split_terminator('\0').collect::<Vec<_>>();
+            for path in &paths {
+                for ancestor in Path::new(path).ancestors().skip(1) {
+                    if self.root.join(ancestor).is_symlink() {
+                        return Ok(fact(Fact::Obstacle(format!("symlink ancestor of {path}"))));
+                    }
+                }
+            }
+
+            for chunk in paths.chunks(128) {
+                if let Some(path) = changed(self.root, &target, chunk)?.first() {
                     return Ok(fact(Fact::Obstacle(format!(
                         "local changes to {path}, remove obstruction then resume"
                     ))));
@@ -818,7 +1042,7 @@ impl Attempt<'_> {
                 return Ok(issue);
             }
         }
-        if w.phase == Phase::CheckTarget {
+        if matches!(w.phase, Phase::CheckCriteria | Phase::CheckTarget) {
             return Ok(completed("target and material checked"));
         }
         if self.target()? != target {
@@ -842,7 +1066,12 @@ impl Attempt<'_> {
 
     fn recover(&self) -> Result<Option<Outcome>, String> {
         let w = self.scope.work;
+        if matches!(w.phase, Phase::FastForward | Phase::FinishUpdate) {
+            self.recover_index()?;
+        }
+
         match w.phase {
+            Phase::Checkout => self.recover_checkout(),
             Phase::FastForward | Phase::FinishUpdate
                 if ancestor(self.root, &w.candidate, &self.target()?)? =>
             {

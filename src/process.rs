@@ -24,6 +24,7 @@ use signal_hook::{
 
 use crate::app::{
     Action, Diagnostics, Event, Intent, Map, Operation, Outcome, Plan, Poll, Runtime, protocol,
+    receipt,
 };
 
 const PREVIEW: usize = 32 * 1024;
@@ -471,17 +472,7 @@ impl Runtime for Processes {
         if let Event::Finished { attempt_id, .. } = &event {
             let directory = self.root.join(files::key(attempt_id));
             files::directory(&directory).map_err(|e| e.to_string())?;
-            let mut receipt =
-                tempfile::NamedTempFile::new_in(&directory).map_err(|e| e.to_string())?;
-            let data = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-            serde_json::to_writer(&mut receipt, &(files::key(&data), data))
-                .map_err(|e| e.to_string())?;
-            receipt.as_file().sync_all().map_err(|e| e.to_string())?;
-            receipt
-                .persist(directory.join("result"))
-                .map_err(|e| e.to_string())?;
-            File::open(directory)
-                .and_then(|d| d.sync_all())
+            receipt::publish(&directory.join("result"), &(&self.run_id, &event))
                 .map_err(|e| e.to_string())?;
         }
 
@@ -522,16 +513,12 @@ impl crate::app::Recovery for Processes {
                 diagnostics: Diagnostics::default(),
             }));
         }
-        let receipt = directory.join("result");
-        if receipt.try_exists().map_err(error)? {
-            let (hash, data): (String, String) =
-                serde_json::from_slice(&fs::read(receipt).map_err(error)?)
-                    .map_err(|e| e.to_string())?;
-            if files::key(&data) != hash {
-                return Err("damaged result receipt".into());
+        if let Some((run, result)) =
+            receipt::read::<(String, Event)>(&directory.join("result")).map_err(error)?
+        {
+            if run != self.run_id {
+                return Err("wrong run in process receipt".into());
             }
-
-            let result = serde_json::from_str::<Event>(&data).map_err(|e| e.to_string())?;
             if let Event::Finished {
                 attempt_id,
                 outcome,

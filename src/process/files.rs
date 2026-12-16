@@ -17,7 +17,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub(super) fn key(value: &str) -> String {
-    hex(&Sha256::digest(value.as_bytes()))
+    crate::app::receipt::digest(value.as_bytes())
 }
 
 pub(super) fn directory(path: &Path) -> io::Result<()> {

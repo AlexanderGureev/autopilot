@@ -3,6 +3,26 @@
 use super::{Edition, Map, Names};
 use serde::Serialize;
 
+const OWNER: &str = "[владелец]";
+
+impl super::Catalog {
+    pub(crate) fn read(project: &str, files: &Map<String>) -> Result<Self, String> {
+        Self::compile(project, files, INSTRUCTION)
+    }
+}
+
+const INSTRUCTION: &str = "autopilot/v1. Выполни $impl для точного inputs.spec на inputs.base. \
+    Одна спека, без индекса, коммитов, управления очередью и доставки. \
+    Обязателен свежий независимый подагент без контекста автора. Если недоступен, верни blocked. \
+    Выполни предпроверку, ревью и исправления, итоговые проверки, запиши доказательства и перенеси пару в архив. \
+    Решения по ответам запиши в спеку под ## Решения в виде - **дословный ответ одной строкой** (владелец, ГГГГ-ММ-ДД) — обоснование. \
+    В ## Готовность лога заполни таблицу | Критерий | Итог | Доказательство |. \
+    Для каждого пункта нужен номер с точкой и текст. Укажи OK только для подтверждённых проверок. \
+    Обязательна строка | Общая проверка проекта | OK | команда и результат |. \
+    Для [владелец] укажи OWNER вместо OK и опиши предмет приёмки. \
+    Согласие запросит Autopilot для конкретного коммита, не утверждай его от имени владельца. \
+    Продолжай с первого незавершённого пункта. При доработке перепроверь критерии и обнови лог. Дерево зафиксирует Autopilot.";
+
 pub(crate) fn archive(directory: &str) -> String {
     directory
         .rsplit_once('/')
@@ -28,12 +48,24 @@ fn valid(id: &str) -> bool {
             && id.bytes().any(|b| b.is_ascii_lowercase()))
 }
 
+fn heading(line: &str) -> Option<&str> {
+    let title = line.trim().strip_prefix("##")?;
+    if !title.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(title.trim().trim_end_matches('#').trim_end())
+}
+
+fn owner_marker(line: &str) -> bool {
+    line.to_lowercase().contains(OWNER)
+}
+
 fn section<'a>(text: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
     text.lines()
         .map(str::trim)
-        .skip_while(move |s| s.strip_prefix("## ") != Some(name))
+        .skip_while(move |s| heading(s) != Some(name))
         .skip(1)
-        .take_while(|s| !s.starts_with("## "))
+        .take_while(|s| heading(s).is_none())
 }
 
 fn state(text: &str) -> Option<&str> {
@@ -122,14 +154,32 @@ impl Inventory {
                 }
             }
 
-            let heading = title(source, &id);
+            let owner_criteria: Vec<_> = section(source, "Критерии готовности")
+                .filter(|line| owner_marker(line))
+                .map(str::to_owned)
+                .collect();
+            let caption = title(source, &id);
             if specs.len() != 1 || paths.iter().any(|p| p != path && p != &pair) {
                 problem = Some(format!("duplicate or orphan pair {paths:?}"));
             } else if !paths.is_disjoint(dirty) {
                 problem = Some(format!("uncommitted spec or manual log {paths:?}"));
-            } else if heading.is_none() || state(source).is_some() {
+            } else if caption.is_none() || state(source).is_some() {
                 problem = Some(format!("inconsistent title or log {path}"));
-            } else if source.lines().any(|l| l.trim() == "## Открытые вопросы") {
+            } else if source
+                .lines()
+                .filter(|s| heading(s) == Some("Критерии готовности"))
+                .count()
+                > 1
+            {
+                problem = Some("duplicate criteria section".into());
+            } else if path.starts_with(&format!("{dir}/"))
+                && source.lines().filter(|line| owner_marker(line)).count() != owner_criteria.len()
+            {
+                problem = Some("owner marker outside criteria section".into());
+            } else if source
+                .lines()
+                .any(|l| heading(l) == Some("Открытые вопросы"))
+            {
                 problem = Some("Открытые вопросы".into());
             } else if paths.contains(&pair)
                 && !title(text(&pair), &id).is_some_and(|s| s.ends_with(": лог"))
@@ -165,6 +215,7 @@ impl Inventory {
                 id: id.clone(),
                 path: path.clone(),
                 text: source.into(),
+                owner_criteria,
                 dependencies: dependencies.clone(),
                 archived: Map::new(),
             };
@@ -173,7 +224,7 @@ impl Inventory {
                 Item {
                     id,
                     path: path.clone(),
-                    title: heading.unwrap_or_default().into(),
+                    title: caption.unwrap_or_default().into(),
                     slug: slug.into(),
                     problem,
                     dependencies,
@@ -288,6 +339,52 @@ fn dated(s: &str) -> bool {
     })
 }
 
+// Permit individual whole-path edits, never a prefix of another filename.
+fn same_except_links(mut before: &str, mut after: &str, links: &[(&str, &str)]) -> bool {
+    if before == after {
+        return true;
+    }
+    let mut boundary = true;
+    while !before.is_empty() {
+        if boundary && before.starts_with("./") && after.starts_with("./") {
+            before = &before[2..];
+            after = &after[2..];
+            continue;
+        }
+        if boundary
+            && let Some((old, new)) = links.iter().find(|(old, new)| {
+                let Some(rest) = before.strip_prefix(old) else {
+                    return false;
+                };
+                let end = rest
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || ")]}>\"'`#?,;:".contains(c))
+                    || rest
+                        .strip_prefix('.')
+                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace));
+                end && after.starts_with(new)
+            })
+        {
+            before = &before[old.len()..];
+            after = &after[new.len()..];
+            boundary = false;
+            continue;
+        }
+
+        let Some(ch) = before.chars().next() else {
+            return false;
+        };
+        let Some(rest) = after.strip_prefix(ch) else {
+            return false;
+        };
+        before = &before[ch.len_utf8()..];
+        after = rest;
+        boundary = ch.is_whitespace() || "([{<\"'`".contains(ch);
+    }
+    after.is_empty()
+}
+
 fn compatible(
     before: &str,
     after: &str,
@@ -295,7 +392,7 @@ fn compatible(
     files: &Map<String>,
     answers: &Map<String>,
 ) -> bool {
-    let mut expected = before.to_owned();
+    let mut targets = Vec::new();
     let archived = archive(dir);
     for path in files
         .keys()
@@ -304,10 +401,14 @@ fn compatible(
         if files.get(&log(path)).and_then(|t| state(t)) == Some("выполнена") && after.contains(path)
         {
             let active = path.replacen(&archived, dir, 1);
-            expected = expected.replace(&active, path);
+            targets.push((active, path));
         }
     }
-    let mut original = expected.lines().peekable();
+    let links: Vec<_> = targets
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let mut original = before.lines().peekable();
     let mut decisions = false;
     let mut remaining = answers
         .values()
@@ -315,7 +416,10 @@ fn compatible(
         .collect::<Vec<_>>();
     let mut inserted = false;
     for line in after.lines() {
-        if original.peek() == Some(&line) {
+        if original
+            .peek()
+            .is_some_and(|old| same_except_links(old, line, &links))
+        {
             original.next();
             if line.starts_with("## ") {
                 decisions = line.starts_with("## Решения");
@@ -324,7 +428,7 @@ fn compatible(
         }
         if !remaining.is_empty()
             && line == "## Решения"
-            && !expected.contains("## Решения")
+            && !before.contains("## Решения")
             && !inserted
         {
             inserted = true;
@@ -350,6 +454,101 @@ fn compatible(
         inserted = false;
     }
     original.next().is_none() && !inserted
+}
+
+// Only the dedicated verdict column establishes success. Explicit contrary
+// results in the accompanying evidence invalidate that row.
+fn consistent_evidence(text: &str) -> bool {
+    if text.is_empty() || text == "-" {
+        return false;
+    }
+
+    let lower = text.to_lowercase();
+    let words = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    if words.is_empty()
+        || words.iter().any(|word| {
+            matches!(
+                *word,
+                "fail"
+                    | "failed"
+                    | "failure"
+                    | "error"
+                    | "skipped"
+                    | "pending"
+                    | "blocked"
+                    | "aborted"
+                    | "cancelled"
+                    | "timeout"
+                    | "упал"
+                    | "провал"
+                    | "ошибка"
+                    | "пропущено"
+                    | "ожидает"
+                    | "ждёт"
+            )
+        })
+    {
+        return false;
+    }
+    !words.iter().enumerate().any(|(i, _)| match &words[i..] {
+        ["not", "ok" | "passed", ..] => true,
+        ["не", word, ..] => ["пройд", "выполн", "успеш", "провер", "одобр", "приня"]
+            .iter()
+            .any(|p| word.starts_with(p)),
+        ["exit", "code" | "status", value, ..]
+        | ["код" | "кодом", "возврата" | "выхода", value, ..]
+        | ["exit" | "код" | "кодом", value, ..] => {
+            value.bytes().all(|b| b.is_ascii_digit()) && *value != "0"
+        }
+        _ => false,
+    })
+}
+
+// Compare each submission to its own base (or the integration target).
+// Only links to the accepted assignment may change in a sibling source.
+pub(crate) fn validate_changes(
+    spec: &Edition,
+    before: &Map<String>,
+    after: &Map<String>,
+) -> Result<(), String> {
+    let active = spec.path.rsplit_once('/').unwrap().0;
+    let archive_path = archived(&spec.path);
+    let proof = log(&archive_path);
+    if before.contains_key(&archive_path) || before.contains_key(&proof) {
+        return Err(format!("existing archive pair for {}", spec.id));
+    }
+
+    for (path, text) in before {
+        if path == &spec.path || after.get(path) == Some(text) {
+            continue;
+        }
+
+        if let Some((folder, name)) = path.rsplit_once('/')
+            && folder == active
+            && let Some((id, _)) = name.split_once('-')
+            && valid(id)
+            && title(text, id).is_some_and(|s| !s.ends_with(": лог"))
+            && state(text).is_none()
+            && after.get(path).is_some_and(|updated| {
+                same_except_links(text, updated, &[(&spec.path, &archive_path)])
+            })
+        {
+            continue;
+        }
+
+        return Err(format!("preserve unrelated specification or log {path}"));
+    }
+
+    if let Some(path) = after
+        .keys()
+        .find(|path| !before.contains_key(*path) && **path != archive_path && **path != proof)
+    {
+        return Err(format!("unexpected document {path}"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate(
@@ -450,77 +649,73 @@ pub(crate) fn validate(
     {
         return Err("expected independent review and disposition of findings".into());
     }
-    let mut criteria = Names::new();
-    let mut general = false;
-    let mut approved = Names::new();
-    for line in section(proof, "Готовность") {
-        let mut row = line.trim_matches('|').split('|').map(str::trim);
-        let (Some(key), Some(evidence)) = (row.next(), row.next()) else {
-            continue;
-        };
-        let status = evidence.to_lowercase();
-        if status.is_empty()
-            || status.contains("ждёт")
-            || status.contains("не пройд")
-            || status.contains("не выполн")
-            || [
-                "failed",
-                "не принят",
-                "не пройден",
-                "упал",
-                "неуспеш",
-                "ожидает",
-                "не запуск",
-                "не провер",
-                "fail ",
-                "пропущ",
-            ]
-            .iter()
-            .any(|term| status.contains(term))
-            || status == "-"
+
+    for name in ["Готовность", "Ревью"] {
+        if proof
+            .lines()
+            .filter(|line| heading(line) == Some(name))
+            .count()
+            != 1
         {
-            return Err(format!("missing or negative evidence for {key}"));
-        }
-        if key.contains("Общая проверка проекта") {
-            general = [
-                "код 0",
-                "exit 0",
-                "ok",
-                "успеш",
-                "прош",
-                "пройд",
-                "зелён",
-                "passed",
-                "exit=0",
-                "код возврата 0",
-            ]
-            .iter()
-            .any(|term| status.contains(term))
-        }
-        if let Some((n, _)) = key.split_once('.')
-            && n.parse::<usize>().is_ok()
-        {
-            if dated(evidence)
-                && status.contains("владел")
-                && (status.contains("прин")
-                    || status.contains("подтверд")
-                    || status.contains("одобр"))
-            {
-                approved.insert(n.to_owned());
-            }
-            criteria.insert(n.to_owned());
+            return Err(format!("expected a single {name} section"));
         }
     }
-    let missing = section(contents, "Критерии готовности")
-        .filter_map(|l| l.split_once(". "))
-        .any(|(n, line)| {
-            n.parse::<usize>().is_ok()
-                && (!criteria.contains(n) || line.contains("[владелец]") && !approved.contains(n))
-        });
+
+    let mut criteria = Map::new();
+    let mut general = false;
+    for line in section(proof, "Готовность") {
+        let row: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let key = row[0];
+        let number = key
+            .split_once(". ")
+            .and_then(|(n, _)| n.parse::<usize>().ok());
+        if key != "Общая проверка проекта" && number.is_none() {
+            continue;
+        }
+
+        let [_, verdict, evidence] = row.as_slice() else {
+            return Err(format!("expected | {key} | OK or OWNER | evidence |"));
+        };
+        if !matches!(*verdict, "OK" | "OWNER") || !consistent_evidence(evidence) {
+            return Err(format!("missing or negative evidence for {key}"));
+        }
+
+        if let Some(n) = number {
+            if criteria
+                .insert(n.to_string(), (*verdict).to_owned())
+                .is_some()
+            {
+                return Err(format!("duplicate criterion {n}"));
+            }
+        } else if general || *verdict != "OK" {
+            return Err("expected one successful general project check".into());
+        } else {
+            general = true;
+        }
+    }
+
+    let mut required = Names::new();
+    for line in section(contents, "Критерии готовности") {
+        let Some((n, _)) = line
+            .split_once(". ")
+            .filter(|(n, _)| n.parse::<usize>().is_ok())
+        else {
+            continue;
+        };
+        let expected = if owner_marker(line) { "OWNER" } else { "OK" };
+        if !required.insert(n.into()) || criteria.get(n).map(String::as_str) != Some(expected) {
+            return Err(format!("criterion {n} requires one {expected} row"));
+        }
+    }
+
     if !general
         || criteria.is_empty()
-        || missing
-        || proof.lines().any(|l| l.trim() == "## Открытые вопросы")
+        || criteria
+            .iter()
+            .any(|(n, result)| result == "OWNER" && !required.contains(n))
+        || proof
+            .lines()
+            .any(|l| heading(l) == Some("Открытые вопросы"))
         || section(proof, "Не сделано, риски, вопросы владельцу").any(|l| !l.is_empty())
     {
         return Err(

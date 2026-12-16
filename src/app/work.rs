@@ -1,3 +1,4 @@
+use super::runs::PreparedTools;
 use super::{
     Action, Diagnostics, Event, Intent, Operation, Outcome, Phase, Plan, Poll, Recovery, Runtime,
     Work,
@@ -14,6 +15,7 @@ pub(crate) struct Environment<R, G> {
     processes: R,
     git: G,
     ready: VecDeque<Event>,
+    preparing: super::Map<PreparedTools>,
 }
 
 impl<R, G> Environment<R, G> {
@@ -22,6 +24,7 @@ impl<R, G> Environment<R, G> {
             processes,
             git,
             ready: VecDeque::new(),
+            preparing: super::Map::new(),
         }
     }
 }
@@ -100,11 +103,26 @@ impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
             }
             _ => {}
         }
-        self.processes.submit(&local, intent)
+        self.processes.submit(&local, intent)?;
+        if let Some(tools) = PreparedTools::for_action(plan, a, local.workspace) {
+            self.preparing.insert(a.attempt_id.clone(), tools);
+        }
+
+        Ok(())
     }
 
     fn next(&mut self) -> Result<Poll, String> {
-        let process = self.processes.next()?;
+        let mut process = self.processes.next()?;
+        if let Poll::Ready(event) = &mut process
+            && let Event::Finished {
+                attempt_id,
+                outcome,
+                ..
+            } = event.as_mut()
+            && let Some(tools) = self.preparing.remove(attempt_id)
+        {
+            tools.check(outcome);
+        }
         if !matches!(process, Poll::Pending) {
             return Ok(process);
         }
@@ -124,7 +142,13 @@ impl<R: Recovery, G: Workspace> Recovery for Environment<R, G> {
         if program(w) {
             let mut local = plan.clone();
             local.workspace = path;
-            return self.processes.reconcile(&local, action);
+            let mut event = self.processes.reconcile(&local, action)?;
+            if let Some(Event::Reconciled { outcome, .. }) = &mut event
+                && let Some(tools) = PreparedTools::for_action(plan, action, local.workspace)
+            {
+                tools.check(outcome);
+            }
+            return Ok(event);
         }
         let outcome = self
             .git
@@ -150,14 +174,26 @@ pub(crate) struct Inspection<'a> {
 }
 
 impl Inspection<'_> {
-    pub fn folders(&self) -> Option<[String; 2]> {
-        let spec = self
-            .queue
+    fn spec(&self) -> Option<&super::Edition> {
+        self.queue
             .jobs
             .iter()
             .find(|j| j.job_id == self.job)?
             .spec
-            .as_ref()?;
+            .as_ref()
+    }
+
+    pub fn validate_changes(
+        &self,
+        before: &super::Map<String>,
+        after: &super::Map<String>,
+    ) -> Result<(), String> {
+        let spec = self.spec().ok_or("expected assigned spec")?;
+        super::specs::validate_changes(spec, before, after)
+    }
+
+    pub fn folders(&self) -> Option<[String; 2]> {
+        let spec = self.spec()?;
         let dir = spec.path.rsplit_once('/').unwrap().0;
         Some([dir.into(), super::specs::archive(dir)])
     }

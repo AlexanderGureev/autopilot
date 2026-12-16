@@ -1,0 +1,49 @@
+// Publish an immutable action receipt before acknowledging its effect to the
+// engine. Both adapters use the same checksum, no-clobber and fsync rules.
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|n| format!("{n:02x}"))
+        .collect()
+}
+
+pub(crate) fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing receipt directory"))?;
+    if !dir.try_exists()? {
+        fs::create_dir_all(dir)?;
+    }
+
+    let data = serde_json::to_string(value)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, &(digest(data.as_bytes()), data))?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    File::open(dir)?.sync_all()
+}
+
+pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let data = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    let (checksum, text): (String, String) = serde_json::from_slice(&data)?;
+    if digest(text.as_bytes()) != checksum {
+        return Err(io::Error::other(format!(
+            "damaged receipt {}",
+            path.display()
+        )));
+    }
+
+    Ok(Some(serde_json::from_str(&text)?))
+}

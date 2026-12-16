@@ -130,20 +130,20 @@ pub(crate) fn get(
         }),
         "status" => {
             json!({"usage":"autopilot status [--workflow ИМЯ | --run ID] [--json]","storageVersion":crate::app::FORMAT,
-            "result":"state, active, mode, progress, counts, jobs, executors, notifications, planVersion, cursor, attention, nextRead. Активный запуск либо последний результат."})
+            "result":"state, active, mode, progress, counts, jobs, executors, notifications, planVersion, cursor, attention, nextRead. В detached HEAD укажите --run ID. При ошибке неизменяемого входа графа смотрите resolution."})
         }
         "inspect" | "why" => {
             json!({"usage":format!("autopilot {topic} УЗЕЛ_ИЛИ_ЗАДАНИЕ [--run ID] [--json]"),
             "example":"autopilot why article/write --run ID"})
         }
         "logs" => {
-            json!({"usage":"autopilot logs УЗЕЛ_ИЛИ_ЗАДАНИЕ --tail N [--run ID]","result":"Последние строки сохранённой диагностики. Полный вывод в directory."})
+            json!({"usage":"autopilot logs УЗЕЛ_ИЛИ_ЗАДАНИЕ --tail N [--run ID]","result":"Общий хвост попыток задания (J1) или одного узла (J1/impl). Полный вывод в directory."})
         }
         "wait" => json!({"usage":"autopilot wait --for attention,completed [--run ID] [--json]",
             "result":"Запрос, отказ или пауза при attention, любой терминальный исход при любом выборе."}),
         "inbox" | "show" | "answer" => {
             json!({"usage":"autopilot inbox [--run ID] • autopilot show Q17 [--run ID] • autopilot answer Q17 [--run ID] [--text ТЕКСТ | --file - | --approve | --reject] [--json]",
-            "decision":"question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. При needsResume выполните resume."})
+            "decision":"question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. При needsResume выполните resume. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
         }
         "pause" => {
             json!({"usage":"autopilot pause --run ID","result":"Запрет выдачи. Уже начатые действия могут завершиться."})
@@ -152,7 +152,7 @@ pub(crate) fn get(
             json!({"usage":"autopilot stop [--abandon] --run ID","result":"Остановить исполнителей. --abandon окончательно закрывает запуск после сверки. Состоявшиеся эффекты сохраняются."})
         }
         "resume" => json!({"usage":"autopilot resume --run ID [--json]",
-            "result":"Сначала сверить исполнителей, материалы и результаты. Снять паузу. Для отказа открыть запрос в inbox. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
+            "result":"Сначала сверить исполнителей, материалы и результаты. Снять паузу. Для повторяемого отказа открыть запрос в inbox. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
             "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
             "usage":"autopilot run [--workflow ИМЯ [--input СТРОКА]] [--json]",

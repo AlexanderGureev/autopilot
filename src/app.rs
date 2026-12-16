@@ -1,6 +1,8 @@
 mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;
+pub(crate) mod receipt;
+pub(crate) mod runs;
 pub(crate) mod specs;
 mod view;
 pub(crate) mod work;
@@ -20,7 +22,7 @@ pub(crate) trait Storage {
     ) -> Result<(), String>;
 }
 
-pub(crate) const FORMAT: u32 = 3;
+pub(crate) const FORMAT: u32 = 4;
 
 pub(crate) type Channel = fn(&str) -> Result<(), String>;
 
@@ -210,38 +212,6 @@ impl Session {
             _ => 1,
         }
     }
-}
-
-pub(crate) fn preflight(plan: &Plan) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-
-    let path = std::env::var_os("PATH").unwrap_or_default();
-
-    for (uses, def) in &plan.definitions {
-        let Some(argv) = def.operation.argv() else {
-            continue;
-        };
-        let program = &argv[0];
-
-        let executable = |p: &Path| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        };
-        let found = if program.contains('/') {
-            executable(&Path::new(&plan.workspace).join(program))
-        } else {
-            std::env::split_paths(&path).any(|p| executable(&p.join(program)))
-        };
-
-        if !found {
-            return Err(format!(
-                "{uses}: executable {program:?} unavailable. Check argv and PATH"
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 impl Session {

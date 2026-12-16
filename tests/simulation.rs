@@ -849,7 +849,13 @@ elsif($args=~/symbolic-ref/){
     print "refs/heads/$b";
 }elsif($args=~/ls-tree/){
     for my $i (1..4){print "100644 blob 00$i\tspec/actual/00$i-task$i.md\0";}
-}elsif($args=~/cat-file blob (\d+)/){print "# $1. task\n"}
+}elsif($args=~/cat-file --batch/){
+    while (<STDIN>) {
+        chomp;
+        my $text = "# $_. task\n";
+        print "$_ blob ",length($text),"\n",$text,"\n";
+    }
+}
 elsif($args!~/diff|ls-files/){die $args}
 "##,
     );
@@ -858,6 +864,7 @@ elsif($args!~/diff|ls-files/){die $args}
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
     let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
     assert!(!dir.home.path().join(".local").exists());
@@ -912,6 +919,11 @@ elsif($args!~/diff|ls-files/){die $args}
     }
     dir.write("branch", "detached");
     dir.cli(&["add", "001"], 2);
+    for command in ["status", "pause", "resume", "stop"] {
+        let err = dir.cli(&[command], 2);
+        assert!(err["error"]["message"].as_str().unwrap().contains("--run"));
+    }
+    assert_eq!(dir.cli(&["status", "--run", id], 0), status);
     dir.write("branch", "main");
     let path = dir.root.path().join("workflows/report.toml");
     let source = fs::read_to_string(&path).unwrap();

@@ -215,7 +215,18 @@ impl Session {
                     "--json"
                 ])
             };
-            if item["requestId"].is_null()
+            let fixed = item["kind"] == "failed"
+                && item["nodeId"]
+                    .as_str()
+                    .is_none_or(|id| self.plan.is_call(id));
+            if fixed {
+                summary["resolution"] = json!(
+                    "Ошибка зафиксированного входа или обязательного выхода графа. Изучите причину. Когда это безопасно, закройте запуск через stop --abandon и запустите исправленный план."
+                );
+                if self.state.finished() && attention.len() == 1 {
+                    summary["nextStep"] = json!(["stop", "--abandon", "--run", id]);
+                }
+            } else if item["requestId"].is_null()
                 && !self
                     .state
                     .replaced
@@ -265,7 +276,7 @@ impl Session {
         }
     }
 
-    pub fn inspect(&self, name: &str) -> Result<Value, String> {
+    fn selection(&self, name: &str) -> Result<(String, super::Names), String> {
         let job = name == self.plan.job_id
             || self.plan.queue.is_some()
                 && self.plan.nodes.contains_key(name)
@@ -278,8 +289,15 @@ impl Session {
                 .cloned()
                 .collect()
         } else {
-            vec![self.resolve(name)?]
+            let node = self.resolve(name)?;
+            return Ok((self.plan.job(&node).into(), super::Names::from([node])));
         };
+
+        Ok((name.into(), ids))
+    }
+
+    pub fn inspect(&self, name: &str) -> Result<Value, String> {
+        let (job, ids) = self.selection(name)?;
         let mut nodes = json!({});
 
         for id in ids {
@@ -374,17 +392,36 @@ impl Session {
             nodes[&id] = info;
         }
 
-        Ok(
-            json!({"jobId":self.plan.job_id,"result":self.state.result(),"mode":self.state.mode,"nodes":nodes}),
-        )
+        let result = if job == self.plan.job_id {
+            self.state.result()
+        } else {
+            &self.state.nodes[&job]
+        };
+
+        Ok(json!({"jobId":job,"result":result,"mode":self.state.mode,"nodes":nodes}))
     }
 
     pub fn logs(&self, name: &str, tail: usize) -> Result<Value, String> {
-        let node = if name == self.plan.job_id {
-            None
-        } else {
-            Some(self.resolve(name)?)
+        let (job, ids) = self.selection(name)?;
+        let selected = |node: &str| {
+            if name == job {
+                job == self.plan.job_id || self.plan.job(node) == job
+            } else {
+                ids.contains(node)
+            }
         };
+        let attempts = self
+            .history
+            .iter()
+            .flat_map(|r| &r.actions)
+            .filter_map(|intent| match intent {
+                super::Intent::Start(action) if selected(&action.node_id) => {
+                    Some(&action.attempt_id)
+                }
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+
         let mut lines = Vec::new();
         for record in self.history.iter().rev() {
             if let Event::Finished {
@@ -398,10 +435,7 @@ impl Session {
                 diagnostics,
             } = &record.event
             {
-                if node
-                    .as_ref()
-                    .is_some_and(|id| attempt_id.split(':').nth(1) != Some(id))
-                {
+                if !attempts.contains(attempt_id) {
                     continue;
                 }
                 let result = json!(outcome);

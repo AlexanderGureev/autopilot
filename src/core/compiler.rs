@@ -32,7 +32,11 @@ impl Graph {
 }
 
 impl Catalog {
-    pub fn read(project: &str, files: &Map<String>) -> Result<Self, String> {
+    pub(crate) fn compile(
+        project: &str,
+        files: &Map<String>,
+        instruction: &str,
+    ) -> Result<Self, String> {
         let sources = Sources {
             project: project.into(),
             workflows: files.clone(),
@@ -88,7 +92,7 @@ impl Catalog {
             catalog.definitions.insert(uses, def);
         }
 
-        super::development::register(&catalog.config, &mut catalog.definitions)?;
+        super::development::register(&catalog.config, &mut catalog.definitions, instruction)?;
         for (name, text) in files {
             let file = format!("workflows/{name}.toml");
             let source: Workflow = parse(&file, text)?;
@@ -681,26 +685,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
 
         // Only work consuming this edition and leading to a check is replayed.
         let mut repeat = checks.clone();
-        let mut affected = Names::from([author.clone()]);
-        loop {
-            let size = affected.len();
-            for (id, node) in &plan.nodes {
-                if node
-                    .inputs
-                    .values()
-                    .any(|v| matches!(v,Resolved::From{from} if affected.contains(owner(from))))
-                    || node
-                        .when
-                        .as_ref()
-                        .is_some_and(|w| affected.contains(owner(&w.from)))
-                {
-                    affected.insert(id.clone());
-                }
-            }
-            if affected.len() == size {
-                break;
-            }
-        }
+        let affected = plan.affected(&author, false);
 
         for (id, node) in &plan.nodes {
             if id == &author || checks.contains(id) || !affected.contains(id) {

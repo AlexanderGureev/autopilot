@@ -29,6 +29,16 @@ fn setup(s: &Sandbox) {
             "git",
             r#"#!/bin/sh
 case " $* " in
+  *" checkout --no-overwrite-ignore "*)
+    if [ -f "$HOME/stage" ]; then
+        /bin/rm "$HOME/stage"
+        echo STAGED > unrelated
+        /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/git add unrelated || exit $?
+    fi
+    if [ -f "$HOME/late" ]; then
+        /bin/rm "$HOME/late"
+        echo draft > J1.txt
+    fi;;
   *" update-ref --no-deref --stdin "*)
     if [ -f "$HOME/divert" ]; then
        /bin/rm "$HOME/divert"
@@ -37,10 +47,23 @@ case " $* " in
 esac
 /usr/bin/git "$@" || exit $?
 case " $* " in
-  *" read-tree -m -u "*)
+  *" worktree add "*)
+     if [ -f "$HOME/crash-checkout" ]; then
+        /bin/rm "$HOME/crash-checkout"
+        kill -KILL "$PPID"
+     fi;;
+  *" checkout --no-overwrite-ignore "*)
      if [ -f "$HOME/crash-partial" ]; then
         /bin/rm "$HOME/crash-partial"
         kill -KILL "$PPID"
+        # Hold the inherited index lease until the first recovery attempt.
+        count=0
+        while [ ! -e "$HOME/release-checkout" ] && [ "$count" -lt 200 ]; do
+            /bin/sleep 0.05
+            count=$((count + 1))
+        done
+        exec 0</dev/null
+        /usr/bin/touch "$HOME/checkout-exited"
      fi;;
   *" update-ref refs/autopilot/"*)
      if [ -f "$HOME/crash-commit" ] && [ "$(/usr/bin/git cat-file -t "$7")" = commit ]; then
@@ -155,6 +178,27 @@ pub(super) fn route(s: &Sandbox) {
         fs::read_to_string(s.root.path().join("J1.txt")).unwrap(),
         "owner content"
     );
+    // The same obstruction remains protected when it becomes ignored.
+    s.write(".git/info/exclude", "J1.txt\n");
+    s.cli(&["resume", "--run", id], 3);
+    assert_eq!(git(s, &["rev-parse", "HEAD"]), owner);
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("J1.txt")).unwrap(),
+        "owner content"
+    );
+    s.write(".git/info/exclude", "");
+
+    let logs = s.cli(&["logs", "J1", "--tail", "2"], 0);
+    let rows = logs["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r["attemptId"].as_str().unwrap().starts_with("J1:"))
+    );
+    for name in ["J1", "J1/impl"] {
+        assert_eq!(s.cli(&["inspect", name], 0)["data"]["jobId"], "J1");
+    }
+
     fs::remove_file(s.root.path().join("J1.txt")).unwrap();
     let extra = format!("refs/autopilot/autopilot/{id}/J1-0/foreign");
     git(s, &["update-ref", &extra, &base]);
@@ -227,26 +271,287 @@ pub(super) fn route(s: &Sandbox) {
     assert_eq!(s.cli(&["status"], 0)["data"]["state"], "succeeded");
 }
 
+pub(super) fn preflight(s: &Sandbox) {
+    setup(s);
+    // Only the real command adapter can leave this side effect before a
+    // missing second executable is detected. Both run modes must preflight.
+    let test = s.home.path().join("unexpected");
+    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    s.write(
+        "autopilot.toml",
+        &format!(
+            r#"{cfg}
+[operations."marker@1"]
+kind = "command"
+argv = ["/usr/bin/touch", "{}"]
+[operations."absent@1"]
+kind = "command"
+argv = ["missing-review-tool"]
+"#,
+            test.display()
+        ),
+    );
+    s.write(
+        "workflows/tools.toml",
+        r#"version = 1
+[[nodes]]
+id = "first"
+uses = "marker@1"
+[[nodes]]
+id = "last"
+uses = "absent@1"
+after = ["first"]
+"#,
+    );
+    s.cli(&["add", "--workflow", "tools"], 0);
+    for args in [&["run", "--workflow", "tools"][..], &["run"]] {
+        let result = s.cli(args, 1);
+        assert_eq!(result["error"]["code"], "missing_tool");
+        assert!(!test.exists());
+    }
+    assert_eq!(s.cli(&["status"], 0)["data"]["counts"]["attempts"], 0);
+
+    s.cli(&["remove", "J1"], 0);
+    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    fs::remove_file(s.root.path().join("no-tools/claude")).unwrap();
+    s.write(
+        "autopilot.toml",
+        &cfg.replace(
+            "kind = \"command\"\nargv = [\"missing-review-tool\"]",
+            "kind = \"agent\"\nexecutor = \"claude\"\ninstruction = \"review\"",
+        ),
+    );
+    let missing = s.cli(&["run", "--workflow", "tools"], 1);
+    assert_eq!(missing["error"]["code"], "missing_tool");
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("claude")
+    );
+    assert!(!test.exists());
+
+    s.write(
+        "autopilot.toml",
+        &cfg.replace("missing-review-tool", "./missing-review-tool"),
+    );
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "relative tool after prepare"]);
+    s.cli(&["add", "--workflow", "tools"], 0);
+    let failed = s.cli(&["run"], 1);
+    assert_eq!(failed["data"]["status"]["nodeId"], "J2/@base");
+    assert!(
+        failed["data"]["status"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("./missing-review-tool")
+    );
+    assert!(!test.exists());
+}
+
+// A simulated Git cannot check whether the OS checkout overwrites ignored
+// files, particularly those created between the final check and the write.
+pub(super) fn protected_checkout(s: &Sandbox) {
+    setup(s);
+    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    s.write(
+        "autopilot.toml",
+        &cfg.replace("autoMerge = true", "autoMerge = false"),
+    );
+    s.write(
+        "spec/actual/010-one.md",
+        "# 010. task\n## Критерии готовности\n1. [владелец] Код\n",
+    );
+    git(s, &["commit", "-am", "manual delivery"]);
+    let old = git(s, &["rev-parse", "HEAD"]);
+    fs::write(s.home.path().join("go"), "").unwrap();
+
+    let added = s.cli(&["add", "010"], 0);
+    let run = added["runId"].as_str().unwrap();
+    // An unrelated directory at the predicted path is not a checkout receipt.
+    let slot = s
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(run)
+        .join("work/J1-0/author");
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(slot.join("foreign"), "preserve").unwrap();
+    let collision = s.cli(&["run"], 3);
+    assert!(
+        collision["data"]["status"]["attention"]
+            .to_string()
+            .contains("collision")
+    );
+    assert_eq!(
+        fs::read_to_string(slot.join("foreign")).unwrap(),
+        "preserve"
+    );
+    fs::rename(&slot, s.home.path().join("foreign")).unwrap();
+    s.cli(&["resume", "--run", run], 3);
+
+    for subject in ["accept-criteria", "deliver"] {
+        let inbox = s.cli(&["inbox"], 0);
+        assert_eq!(inbox["data"][0]["subject"], subject);
+        let question = inbox["data"][0]["requestId"].as_str().unwrap();
+        assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
+        s.cli(&["answer", question, "--approve"], 0);
+        if subject == "accept-criteria" {
+            s.cli(&["resume", "--run", run], 3);
+        }
+    }
+
+    let draft = s.root.path().join("J1.txt");
+    s.write(".git/info/exclude", "J1.txt\n");
+    s.write("J1.txt", "draft\n");
+
+    for late in [false, true] {
+        if late {
+            fs::write(s.home.path().join("late"), "").unwrap();
+        }
+
+        let held = s.cli(&["resume", "--run", run], 3);
+        assert!(
+            held["data"]["status"]["attention"]
+                .to_string()
+                .contains("J1.txt")
+        );
+        assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
+        assert_eq!(git(s, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(fs::read_to_string(&draft).unwrap(), "draft\n");
+        fs::remove_file(&draft).unwrap();
+    }
+
+    // A second real Git writer races the final checkout after all early checks.
+    fs::write(s.home.path().join("stage"), "").unwrap();
+    s.cli(&["resume", "--run", run], 3);
+    assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
+    assert_eq!(git(s, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("unrelated")).unwrap(),
+        "STAGED\n"
+    );
+    assert!(s.root.path().join("spec/actual/010-one.md").exists());
+    assert!(!draft.exists());
+    assert!(!s.root.path().join(".git/index.lock").exists());
+
+    s.cli(&["resume", "--run", run], 0);
+    assert_eq!(fs::read_to_string(draft).unwrap(), "session-J1/impl");
+    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "3");
+}
+
 // SQLite cannot atomically move Git refs. Kill after the real effect but
 // before a receipt is available and race two new drivers on the same DB.
 pub(super) fn crash(s: &Sandbox) {
     setup(s);
-    for f in ["go", "crash-commit", "crash-partial"] {
+    for f in ["go", "crash-checkout", "crash-commit", "crash-partial"] {
         fs::write(s.home.path().join(f), "").unwrap();
     }
     let added = s.cli(&["add", "one"], 0);
     let id = added["runId"].as_str().unwrap();
     let mut active = s.start(&["run"]);
     until(|| active.child.try_wait().unwrap().is_some());
+    assert!(!s.home.path().join("crash-checkout").exists());
+    assert!(s.home.path().join("crash-commit").exists());
+
+    // A user's Git configuration can suppress untracked paths. Recovery
+    // must not silently authorize overwriting such a file in a reserved tree.
+    git(s, &["config", "status.showUntrackedFiles", "no"]);
+    let folder = s
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(id)
+        .join("work/J1-0/author");
+    let draft = folder.join("J1.txt");
+    fs::write(&draft, "owner").unwrap();
+    let held = s.cli(&["resume", "--run", id], 3);
+    assert_eq!(held["data"]["status"]["nodeId"], "J1/@base");
+    assert_eq!(fs::read_to_string(&draft).unwrap(), "owner");
+    assert!(!s.home.path().join("J1").exists());
+    fs::remove_file(&draft).unwrap();
+
+    // A second registered worktree can share the same repository and SHA.
+    // Swapping its .git pointer must not transfer ownership to the runner.
+    let other = s.home.path().join("other");
+    git(
+        s,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            other.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let pointer = folder.join(".git");
+    let saved = fs::read(&pointer).unwrap();
+    fs::copy(other.join(".git"), &pointer).unwrap();
+    s.cli(&["resume", "--run", id], 3);
+    assert!(!s.home.path().join("J1").exists());
+    fs::write(pointer, saved).unwrap();
+    git(s, &["worktree", "remove", other.to_str().unwrap()]);
+
+    let mut checkout = s.start(&["resume", "--run", id]);
+    until(|| checkout.child.try_wait().unwrap().is_some());
     assert!(!s.home.path().join("crash-commit").exists());
     assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
+    // Simulation does not read receipts from disk. A valid checksum alone
+    // must not credit a result accidentally copied from a different action.
+    let status = s.cli(&["status", "--run", id], 0);
+    let attempt = status["data"]["running"][0].as_str().unwrap();
+    let receipts = s
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(id)
+        .join("git");
+    let other = fs::read_dir(&receipts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(attempt.as_bytes());
+    let copy = receipts.join(hash.iter().map(|n| format!("{n:02x}")).collect::<String>());
+    assert!(!copy.exists());
+    fs::copy(other, &copy).unwrap();
+    let mismatch = s.cli(&["resume", "--run", id], 1);
+    assert!(
+        mismatch["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("wrong Git action receipt")
+    );
+    assert_eq!(
+        s.cli(&["status", "--run", id], 0)["data"]["cursor"],
+        status["data"]["cursor"]
+    );
+    fs::remove_file(copy).unwrap();
+
+    let unrelated = "no-tools/\n# unrelated owner draft\n";
+    s.write(".gitignore", unrelated);
     let resume = ["resume", "--run", id, "--json"];
     let mut partial = s.start(&resume);
     until(|| partial.child.try_wait().unwrap().is_some());
     assert!(!s.home.path().join("crash-partial").exists());
     assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
-    assert!(git(s, &["diff", "--cached", "--name-only"]).contains("J1.txt"));
+    let still_live = s.cli(&["resume", "--run", id], 1);
+    assert!(
+        still_live["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("still in use")
+    );
+    assert!(s.root.path().join(".git/index.lock").exists());
+    assert!(git(s, &["diff", "--cached", "--name-only"]).is_empty());
+
+    fs::write(s.home.path().join("release-checkout"), "").unwrap();
+    until(|| s.home.path().join("checkout-exited").exists());
+
     let held = s.cli(&["resume", "--run", id], 3);
+    assert!(git(s, &["diff", "--cached", "--name-only"]).contains("J1.txt"));
+    assert!(!s.root.path().join(".git/index.lock").exists());
     let request = held["data"]["status"]["attention"][0]["requestId"]
         .as_str()
         .unwrap();
@@ -269,6 +574,7 @@ pub(super) fn crash(s: &Sandbox) {
         assert_eq!(status["runId"], id);
     }
     assert_eq!(s.cli(&["status"], 0)["data"]["state"], "succeeded");
+    assert!(!s.root.path().join(".git/index.lock").exists());
     assert_eq!(git(s, &["rev-list", "--count", "--all"]), "2");
     assert_eq!(
         git(s, &["reflog", "show", "--format=%H", "main"])
@@ -276,8 +582,13 @@ pub(super) fn crash(s: &Sandbox) {
             .count(),
         2
     );
+    assert_eq!(
+        fs::read_to_string(s.root.path().join(".gitignore")).unwrap(),
+        unrelated
+    );
+    assert_eq!(git(s, &["diff", "--name-only"]), ".gitignore");
     let history = s.start(&["events", "--run", id, "--json"]).wait(0);
-    assert_eq!(history.matches("\"type\":\"reconciled\"").count(), 3);
+    assert_eq!(history.matches("\"type\":\"reconciled\"").count(), 4);
     assert!(s.root.path().join("spec/archive/010-one-log.md").exists());
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
 }

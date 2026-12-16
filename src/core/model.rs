@@ -358,6 +358,7 @@ pub(crate) struct Edition {
     pub id: String,
     pub path: String,
     pub text: String,
+    pub owner_criteria: Vec<String>,
     pub dependencies: Names,
     pub archived: Map<Archive>,
 }
@@ -430,6 +431,7 @@ pub(crate) enum Phase {
     Seal,
     Recheck,
     Confirm,
+    CheckCriteria,
     CheckTarget,
     FastForward,
     FinishUpdate,
@@ -477,7 +479,14 @@ pub(crate) struct Submission {
 }
 
 impl Plan {
-    pub(super) fn affected(&self, root: &str) -> Names {
+    pub(crate) fn is_call(&self, node: &str) -> bool {
+        matches!(
+            self.definitions[&self.nodes[node].uses].operation,
+            Operation::Workflow { .. }
+        )
+    }
+
+    pub(super) fn affected(&self, root: &str, include_children: bool) -> Names {
         let mut repeat = Names::from([root.to_owned()]);
         loop {
             let size = repeat.len();
@@ -487,7 +496,7 @@ impl Plan {
                 if n.inputs
                     .values()
                     .any(|v| matches!(v,Resolved::From{from} if affected(from)))
-                    || n.parent.as_ref().is_some_and(|p| repeat.contains(p))
+                    || include_children && n.parent.as_ref().is_some_and(|p| repeat.contains(p))
                     || n.when.as_ref().is_some_and(|w| affected(&w.from))
                 {
                     repeat.insert(id.clone());

@@ -52,7 +52,11 @@ pub(super) fn builtin(inputs: &[&str], outputs: &[&str], description: &str) -> D
     }
 }
 
-pub(super) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<(), String> {
+pub(super) fn register(
+    p: &Project,
+    defs: &mut Map<Definition>,
+    instruction: &str,
+) -> Result<(), String> {
     if let Some(source) = &p.source
         && (source.adapter != "specs"
             || source
@@ -85,10 +89,15 @@ pub(super) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<(), St
         &["tree"],
         "Назначение spec и base обязательно. Собственное дерево, prepare, $impl autopilot/v1, проверка архива и снимок до коммита.",
     );
-    author.operation=Operation::Agent{
-        executor:p.implementation.as_ref().map_or("codex",|i|&i.executor).into(),
-        task:Task::Instruction("autopilot/v1. Выполни $impl для точного inputs.spec на inputs.base. Одна спека, без индекса, коммитов, управления очередью и доставки. Обязателен свежий независимый подагент без контекста автора. Если недоступен, верни blocked. Выполни предпроверку, ревью и исправления, итоговые проверки, запиши доказательства и перенеси пару в архив. Решения по ответам запиши в спеку под ## Решения в виде - **дословный ответ одной строкой** (владелец, ГГГГ-ММ-ДД) — обоснование, продолжай с первого незавершённого пункта. При доработке перепроверь критерии и обнови лог. Дерево зафиксирует Autopilot.".into())
+    author.operation = Operation::Agent {
+        executor: p
+            .implementation
+            .as_ref()
+            .map_or("codex", |i| &i.executor)
+            .into(),
+        task: Task::Instruction(instruction.into()),
     };
+
     for (key, def) in [
         (AUTHOR, author),
         (
@@ -207,7 +216,7 @@ pub(super) fn assignment(
     }
     // A negative check can withdraw the edition. Every consumer of that
     // edition must have settled before the check or wait for its success.
-    let affected = plan.affected(author);
+    let affected = plan.affected(author, true);
     for gate in [verify, candidate] {
         for (id, _) in members() {
             if affected.contains(id)
@@ -278,13 +287,19 @@ pub(super) fn routes(plan: &Plan, q: &mut Queue) {
                 Recheck,
                 Confirm,
             ],
-            DELIVER => vec![CheckTarget, FastForward, FinishUpdate],
+            DELIVER => vec![CheckCriteria, CheckTarget, FastForward, FinishUpdate],
             _ if q.chains.contains_key(plan.job(id)) => {
                 vec![Copy, Prepare, CheckCopy, Execute, AcceptCopy]
             }
             _ => vec![Execute],
         };
         route.retain(|p| match p {
+            CheckCriteria => q
+                .jobs
+                .iter()
+                .find(|j| j.job_id == plan.job(id))
+                .and_then(|j| j.spec.as_ref())
+                .is_some_and(|s| !s.owner_criteria.is_empty()),
             Prepare => prepare,
             PrepareResolve => prepare && q.resolve.is_some(),
             Resolve => q.resolve.is_some(),
@@ -439,11 +454,16 @@ pub(super) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
     let (outputs, message) = match outcome {
         Outcome::Fact { fact } => {
             return match fact {
+                Fact::Partial if !matches!(phase, FastForward | FinishUpdate) => {
+                    Next::Finish(Outcome::Failed {
+                        message: format!("unexpected partial delivery during {phase:?}"),
+                    })
+                }
                 Fact::Partial => Next::Approval {
                     subject: "finish-delivery".into(),
                     revision: format!("{},{}", w.target, w.candidate),
                     message: format!(
-                        "После обрыва файлы и индекс совпадают с {}. Подтвердить завершение обновления ссылки {} с {} без записи в файлы?",
+                        "После обрыва затронутые файлы и индекс совпадают с {}. Подтвердить завершение обновления ссылки {} с {} без записи в файлы?",
                         w.candidate, q.target.branch, w.target
                     ),
                     approved: Some(Work {
@@ -555,6 +575,29 @@ pub(super) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
             prepare(&w)
         }
         Confirm => completed("commit", &w.candidate, message),
+        CheckCriteria => {
+            let assignment = q.jobs.iter().find(|j| j.job_id == job).unwrap();
+            let spec = assignment.spec.as_ref().unwrap();
+
+            Next::Approval {
+                subject: "accept-criteria".into(),
+                revision: format!(
+                    "{job}/{}/{},{},{}",
+                    assignment.generation, spec.id, w.target, w.candidate
+                ),
+                message: format!(
+                    "Принять критерии {} для кандидата {} на базе {}?\n{}",
+                    spec.path,
+                    w.candidate,
+                    w.target,
+                    spec.owner_criteria.join("\n")
+                ),
+                approved: Some(Work {
+                    phase: CheckTarget,
+                    ..w
+                }),
+            }
+        }
         CheckTarget if !q.auto_merge && w.target != w.candidate => Next::Approval {
             subject: "deliver".into(),
             revision: format!("{},{}", w.target, w.candidate),
