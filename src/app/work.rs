@@ -41,6 +41,10 @@ fn program(w: &Work) -> bool {
 }
 
 impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
+    fn now(&self) -> Result<u64, String> {
+        self.processes.now()
+    }
+
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
         let Intent::Start(a) = intent else {
             return self.processes.submit(plan, intent);
@@ -105,7 +109,7 @@ impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
             return Ok(process);
         }
         if let Some(event) = self.ready.pop_front() {
-            return Ok(Poll::Ready(0, Box::new(event)));
+            return Ok(Poll::Ready(Box::new(event)));
         }
         Ok(Poll::Pending)
     }

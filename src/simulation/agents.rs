@@ -27,7 +27,7 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
             ("report".into(), REPORT.into()),
             (
                 "submission".into(),
-                SUBMISSION.replace("maxRepairs = 2", &format!("maxRepairs = {limit}")),
+                SUBMISSION.replace("maxRepairs = 1", &format!("maxRepairs = {limit}")),
             ),
         ]),
     )?
@@ -40,14 +40,19 @@ fn send(s: &mut Session, event: Event) -> Result<(), String> {
         event,
         Event::Answer { .. } | Event::Pause | Event::Stop | Event::Cancel
     ) {
-        return s.apply(&mut db, "simulation", event, s.history.len() as u64);
+        return s.apply(
+            &mut db.journal(),
+            "simulation",
+            event,
+            s.history.len() as u64,
+        );
     }
 
     let mut runtime = super::Simulation {
         run_id: "simulation".into(),
         ..Default::default()
     };
-    s.execute(&mut runtime, &mut db, "simulation", event)
+    s.execute(&mut runtime, &mut db.journal(), "simulation", event)
 }
 
 fn restart(s: &mut Session) -> Result<(), String> {
@@ -157,6 +162,14 @@ fn reviews(seed: u64) -> Result<Session, String> {
     require!(action(&s, order[1])?.inputs["subject"] == old);
     let why = s.inspect(AUTHOR)?;
     require!(why["nodes"][AUTHOR]["review"]["verdicts"][order[1]]["accepted"] == "pending");
+    let view = &why["nodes"][AUTHOR]["review"];
+    require!(
+        view["pending"] == json!([order[1]])
+            && view["author"] == AUTHOR
+            && view["remaining"] == 1
+            && view["verdicts"][order[0]]["version"] == old.version
+            && s.summary("simulation", true, s.time())["progress"]["kind"] == "running"
+    );
     finish(&mut s, order[1], json!({"accepted":yes(order[1])}))?;
 
     let mut accepted = old;
@@ -190,6 +203,15 @@ fn reviews(seed: u64) -> Result<Session, String> {
         require!(send(&mut s, late).is_err());
         let new = action(&s, "facts")?.inputs["subject"].clone();
         require!(new.artifact != accepted.artifact && new.version > accepted.version);
+        let view = &s.inspect("facts")?["nodes"]["facts"]["review"];
+        require!(
+            view["remaining"] == 0
+                && view["current"] == true
+                && ["facts", "review"]
+                    .iter()
+                    .all(|check| view["verdicts"][check]["accepted"] == "pending"
+                        && view["verdicts"][check]["version"] == new.version)
+        );
         accepted = new;
 
         for check in ["facts", "review"] {
@@ -292,7 +314,10 @@ fn blocked() -> Result<Session, String> {
     decide(&mut s, "approve", Answer::Approve)?;
     resume(&mut s)?;
     finish(&mut s, "export", json!({}))?;
-    require!(s.wait("r", false, true).is_some_and(|(code, _)| code == 0));
+    require!(
+        s.wait("r", false, true, 0)
+            .is_some_and(|(code, _)| code == 0)
+    );
     Ok(s)
 }
 
@@ -312,18 +337,18 @@ fn recovery(seed: u64) -> Result<Session, String> {
         run_id: "simulation".into(),
     };
     require!(
-        s.execute(&mut runtime, &mut db, "simulation", begin.clone())
+        s.execute(&mut runtime, &mut db.journal(), "simulation", begin.clone())
             .is_err()
     );
     require!(s.history.is_empty() && s.state.finished() && runtime.missing.is_none());
 
     db.reject = false;
-    s.execute(&mut runtime, &mut db, "simulation", begin)?;
+    s.execute(&mut runtime, &mut db.journal(), "simulation", begin)?;
     let mut other = Session::restore(s.plan.clone(), s.history.clone())?;
-    other.apply(&mut db, "simulation", Event::Pause, 1)?;
+    other.apply(&mut db.journal(), "simulation", Event::Pause, 1)?;
     let first = action(&s, "left")?.attempt_id.clone();
     s.apply(
-        &mut db,
+        &mut db.journal(),
         "simulation",
         Event::Finished {
             attempt_id: first,
@@ -338,7 +363,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     respond(&mut s, "right", temporary())?;
     require!(
-        s.wait("r", true, true)
+        s.wait("r", true, true, 0)
             .is_some_and(|(code, data)| code == 1 && data["nodeId"] == "right")
     );
     let attempt_id = action(&s, "left")?.attempt_id.clone();
@@ -353,7 +378,10 @@ fn recovery(seed: u64) -> Result<Session, String> {
             diagnostics: Diagnostics::default(),
         },
     )?;
-    require!(s.wait("r", false, true).is_some_and(|(code, _)| code == 1));
+    require!(
+        s.wait("r", false, true, 0)
+            .is_some_and(|(code, _)| code == 1)
+    );
     restart(&mut s)?;
     resume(&mut s)?;
     require!(
@@ -395,7 +423,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
         .receipts
         .insert(s.state.unknown[AUTHOR].clone(), unknown);
     let mut db = super::Memory::snapshot(&s);
-    s.execute(&mut runtime, &mut db, "simulation", Event::Resume)?;
+    s.execute(&mut runtime, &mut db.journal(), "simulation", Event::Resume)?;
     require!(s.state.attempts[AUTHOR] == 2);
 
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
@@ -652,10 +680,113 @@ inputs.text={from="write.summary"}
     Ok(s)
 }
 
+fn nested_failure() -> Result<(), String> {
+    let project = r#"version=1
+[execution]
+maxParallel=2
+[notifications]
+channels=["terminal"]
+[operations."call@1"]
+kind="workflow"
+workflow="inner"
+[operations."probe@1"]
+kind="external"
+argv=["probe"]
+outputs.text={type="string"}
+"#;
+    let outer = r#"version=1
+[[nodes]]
+id="call"
+uses="call@1"
+[[nodes]]
+id="other"
+uses="probe@1"
+"#;
+    let inner = r#"version=1
+[[nodes]]
+id="gate"
+uses="probe@1"
+[[nodes]]
+id="optional"
+uses="probe@1"
+when={from="gate.text", eq="yes"}
+[outputs]
+text={from="optional.text"}
+"#;
+    let c = Catalog::read(
+        project,
+        &Map::from([
+            ("outer".into(), outer.into()),
+            ("inner".into(), inner.into()),
+        ]),
+    )?;
+    let mut s = Session::new(c.plan("/simulation".into(), "outer", None)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    finish(&mut s, "call/gate", json!({"text":"no"}))?;
+
+    let (code, status) = s
+        .wait("simulation", true, true, 0)
+        .ok_or("silent nested failure")?;
+    require!(
+        code == 1
+            && status["nodeId"] == "call"
+            && status["counts"]["active"] == 1
+            && status["progress"]["kind"] == "failed"
+            && status["notifications"][0]["notice"]["nodeId"] == "call"
+    );
+    finish(&mut s, "other", json!({"text":"done"}))?;
+    require!(
+        s.exit_code() == 1
+            && s.summary("simulation", false, s.time())["notifications"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1
+    );
+    Ok(())
+}
+
 fn operator() -> Result<Session, String> {
+    nested_failure()?;
+    let config = r#"version=1
+[notifications]
+channels=["terminal"]
+[operations."ask@1"]
+kind="external"
+argv=["ask"]
+"#;
+    let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
+    let c = Catalog::read(config, &Map::from([("question".into(), graph.into())]))?;
+    let mut concurrent = Session::new(c.plan("/simulation".into(), "question", None)?);
+    let mut db = super::Memory::snapshot(&concurrent);
+    db.answer_during_notification = Some("owner".into());
+    let mut runtime = super::Simulation {
+        run_id: "r".into(),
+        ..Default::default()
+    };
+    runtime.replies.insert(
+        "ask".into(),
+        super::Reply {
+            stdout: json!({"status":"blocked","message":"question"}).to_string(),
+            ..Default::default()
+        },
+    );
+    concurrent.execute(
+        &mut runtime,
+        &mut db.journal(),
+        "r",
+        Event::Begin { run_id: "r".into() },
+    )?;
+    require!(matches!(&action(&concurrent,"ask")?.turn,Turn::Answer{answer,..} if answer=="owner"));
+
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: "r".into() })?;
-    require!(s.wait("r", true, true).is_none());
+    require!(s.wait("r", true, true, 0).is_none());
     let attempt_id = action(&s, "left")?.attempt_id.clone();
     send(
         &mut s,
@@ -671,7 +802,7 @@ fn operator() -> Result<Session, String> {
             },
         },
     )?;
-    let failure = s.wait("r", true, true).ok_or("no attention")?;
+    let failure = s.wait("r", true, true, 0).ok_or("no attention")?;
     require!(
         failure.0 == 1 && failure.1["nextRead"] == json!(["why", "left", "--run", "r", "--json"])
     );
@@ -684,15 +815,27 @@ fn operator() -> Result<Session, String> {
             message: "What next?".into(),
         },
     )?;
-    let request = s.wait("r", false, true).ok_or("no question")?;
+    let request = s.wait("r", false, true, 0).ok_or("no question")?;
     require!(request.0 == 3 && request.1["nextRead"][0] == "show");
     decide(&mut s, "right", Answer::Text("go".into()))?;
     resume(&mut s)?;
     let attempt = action(&s, "right")?.attempt_id.clone();
     send(&mut s, Event::Stop)?;
-    require!(s.wait("r", false, false).is_none());
+    require!(s.wait("r", false, false, 0).is_none());
     let late = finish(&mut s, "right", json!({"notes":"late"}))?;
     require!(s.state.unknown["right"] == attempt && send(&mut s, late).is_err());
+    let unknown = s.summary("r", false, s.time());
+    require!(
+        unknown["progress"]["kind"] == "needsAttention"
+            && unknown["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["nodeId"] == "right"
+                    && v["reason"] == "unknown outcome"
+                    && v["requestId"].is_string())
+            && unknown["unknown"]["right"] == attempt
+    );
     restart(&mut s)?;
     resume(&mut s)?;
     decide(&mut s, "right", Answer::Approve)?;
@@ -708,14 +851,17 @@ fn operator() -> Result<Session, String> {
         },
     );
     let mut db = super::Memory::snapshot(&s);
-    s.execute(&mut runtime, &mut db, "r", Event::Resume)?;
+    s.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
     require!(s.state.attempts["right"] == 3);
     send(&mut s, Event::Cancel)?;
     require!(!s.closed());
     respond(&mut s, "right", Outcome::Cancelled)?;
     require!(
-        s.wait("r", false, true)
-            .is_some_and(|(code, v)| code == 4 && v["reason"].is_string())
+        s.wait("r", false, true, 0)
+            .is_some_and(|(code, v)| code == 4
+                && v["reason"].is_string()
+                && v["progress"]["kind"] == "cancelled"
+                && v["nextStep"].is_null())
     );
     let mut new = Session::new(s.plan.clone());
     send(

@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app::{
-    Diagnostics, Event, Intent, Map, Outcome, Plan, Poll, Record, Recovery, Runtime, Session,
-    Storage, protocol,
+    Delivery, Diagnostics, Event, Intent, Journal, Map, Outcome, Plan, Poll, Record, Recovery,
+    Runtime, Session, Storage, protocol,
 };
 
 pub(crate) mod scenarios;
@@ -34,6 +34,10 @@ struct Simulation {
 }
 
 impl Runtime for Simulation {
+    fn now(&self) -> Result<u64, String> {
+        Ok(self.now)
+    }
+
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
         let action = match intent {
             Intent::Start(action) => action,
@@ -97,7 +101,7 @@ impl Runtime for Simulation {
         }
 
         self.now = time;
-        Ok(Poll::Ready(time, Box::new(event)))
+        Ok(Poll::Ready(Box::new(event)))
     }
 }
 
@@ -127,7 +131,12 @@ impl Simulation {
     fn begin(&mut self, s: &mut Session) -> Result<(), String> {
         let mut db = Memory::snapshot(s);
         let id = self.run_id.clone();
-        s.execute(self, &mut db, &id, Event::Begin { run_id: id.clone() })
+        s.execute(
+            self,
+            &mut db.journal(),
+            &id,
+            Event::Begin { run_id: id.clone() },
+        )
     }
 }
 
@@ -145,25 +154,79 @@ struct Memory {
     plan: Plan,
     records: Vec<Record>,
     reject: bool,
+    answer_during_notification: Option<String>,
+    receipts: Map<Delivery>,
 }
 
 impl Memory {
+    fn journal(&mut self) -> Journal<'_> {
+        fn check(text: &str) -> Result<(), String> {
+            if text.contains("SECRET")
+                || !text.contains("autopilot ")
+                || !text.contains("--run ")
+                || !text.contains("last activity")
+                || !text.contains("ms active")
+            {
+                return Err("unsafe or incomplete notification".into());
+            }
+            Ok(())
+        }
+        let mut channels = Map::<crate::app::Channel>::new();
+        channels.insert("terminal".into(), check);
+        channels.insert("desktop".into(), |text| {
+            check(text)?;
+            Err("simulated desktop unavailable".into())
+        });
+        Journal::new(self, channels)
+    }
+
     fn snapshot(session: &Session) -> Self {
         Self {
             plan: session.plan.clone(),
             records: session.history.clone(),
             reject: false,
+            answer_during_notification: None,
+            receipts: session.receipts.clone(),
         }
     }
 }
 
 impl Storage for Memory {
     fn read(&self, _: &str) -> Result<Session, String> {
-        Session::restore(self.plan.clone(), self.records.clone())
+        let mut s = Session::restore(self.plan.clone(), self.records.clone())?;
+        s.receipts = self.receipts.clone();
+        Ok(s)
     }
 
     fn version(&self, _: &str) -> Result<usize, String> {
         Ok(self.records.len())
+    }
+
+    fn receipt(&mut self, id: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
+        if let Some(text) = self.answer_during_notification.take() {
+            let mut other = self.read(id)?;
+            let request_id = other
+                .state
+                .requests
+                .keys()
+                .next()
+                .ok_or("no pending request")?
+                .clone();
+            other.apply(
+                &mut self.journal(),
+                id,
+                Event::Answer {
+                    request_id,
+                    answer: crate::app::Answer::Text(text),
+                },
+                other.time(),
+            )?;
+        }
+
+        if self.receipts.insert(key.into(), delivery.clone()).is_some() {
+            return Err("duplicate notification".into());
+        }
+        Ok(())
     }
 
     fn append(&mut self, _: &str, _: &Plan, v: usize, r: &Record) -> Result<(), String> {

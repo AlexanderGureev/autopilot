@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::Memory;
+use super::{Memory, Storage};
 use crate::app::{
     Catalog, Edit, Event, Map, Names, Plan, Session, Target, queue::Add, specs::Inventory,
 };
@@ -99,7 +99,7 @@ fn add(keys: &[&str]) -> Add {
 
 fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
     let next = s.plan.propose(&s.state, c, edit)?;
-    s.revise(&mut Memory::snapshot(s), "run", next)
+    s.revise(&mut Memory::snapshot(s).journal(), "run", next, 0)
 }
 
 fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
@@ -278,6 +278,8 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     let c = Catalog::read(PROJECT, &workflows())?;
     if name != "queue" {
         let s = match name {
+            "queue-notifications" => notifications(seed)?,
+            "queue-control" => control(&c, seed)?,
             "queue-review" => reviews(seed)?,
             "queue-audit" => barriers(seed)?,
             _ => candidates(seed)?,
@@ -310,7 +312,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     questions(&c, seed)?;
     let mut s = composition(&c)?;
     s.apply(
-        &mut Memory::snapshot(&s),
+        &mut Memory::snapshot(&s).journal(),
         "run",
         Event::Begin {
             run_id: "run".into(),
@@ -359,7 +361,7 @@ fn begin(c: &Catalog, a: Add) -> Result<Session, String> {
 }
 
 fn send(s: &mut Session, event: Event) -> Result<(), String> {
-    s.apply(&mut Memory::snapshot(s), "run", event, 1)
+    s.apply(&mut Memory::snapshot(s).journal(), "run", event, 1)
 }
 
 fn answer(s: &mut Session, reply: Answer) -> Result<(), String> {
@@ -508,9 +510,14 @@ fn heavy() -> Add {
 }
 
 fn reviews(seed: u64) -> Result<Session, String> {
+    let mut files = workflows();
+    files.insert(
+        "implement-heavy".into(),
+        HEAVY.replace("maxRepairs = 1", "maxRepairs = 2"),
+    );
     let c = Catalog::read(
         &PROJECT.replace("autoMerge = true", "autoMerge = false"),
-        &workflows(),
+        &files,
     )?;
     let mut s = begin(&c, heavy())?;
     drive(&mut s, seed, |s, a, p| {
@@ -692,7 +699,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
         } else {
             send(&mut s, Event::Cancel)?;
             ensure(
-                s.wait("run", false, false).unwrap().0 == 4
+                s.wait("run", false, false, 0).unwrap().0 == 4
                     && matches!(s.state.nodes["M1-1/audit"], Status::Failed { .. }),
                 "abandon lost audit",
             )?;
@@ -884,7 +891,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
 fn invalid_graphs() -> Result<(), String> {
     let mut variants=vec![
         HEAVY.replace("after = [\"audit\"]","after=['audit','side']").replace("[outputs]","[[nodes]]\nid='side'\nuses='project.report@1'\ninputs.topic={from='impl.tree'}\nafter=['architecture','performance']\n[outputs]"),
-        HEAVY.replace("maxRepairs = 2", "maxRepairs = 3"),
+        HEAVY.replace("maxRepairs = 1", "maxRepairs = 3"),
         HEAVY.replace(
             "uses = \"verification@1\"",
             "uses = \"verification@1\"\nmaxRepairs=0",
@@ -978,7 +985,7 @@ fn invalid_graphs() -> Result<(), String> {
         let mut files = workflows();
         files.insert(
             "implement-heavy".into(),
-            HEAVY.replace("maxRepairs = 2", max),
+            HEAVY.replace("maxRepairs = 1", max),
         );
         let c = Catalog::read(PROJECT, &files)?;
         let mut s = begin(&c, heavy())?;
@@ -1126,9 +1133,9 @@ fn edits(c: &Catalog) -> Result<(), String> {
     let before = s.state.latest.clone();
     let edit = s.select(&inventory(), add(&["abcd0001"]))?;
     let next = s.plan.propose(&s.state, c, edit)?;
-    s.revise(&mut db, "run", next.clone())?;
+    s.revise(&mut db.journal(), "run", next.clone(), 0)?;
     ensure(
-        stale.revise(&mut db, "run", next).is_err() && s.state.latest == before,
+        stale.revise(&mut db.journal(), "run", next, 0).is_err() && s.state.latest == before,
         "two clients and pinned attempts",
     )?;
     drive(&mut s, 1, |s, a, p| {
@@ -1317,4 +1324,397 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
         )?;
     }
     Ok(())
+}
+
+fn report(input: &str) -> Add {
+    Add {
+        workflow: Some("report".into()),
+        input: Some(input.into()),
+        ..Default::default()
+    }
+}
+
+fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
+    let mut s = empty(c);
+    select(&mut s, c, report("A"))?;
+    select(&mut s, c, report("B"))?;
+    select(
+        &mut s,
+        c,
+        Add {
+            after: Names::from(["J1".into()]),
+            ..report("C")
+        },
+    )?;
+    let queued = s.summary("run", false, s.time());
+    ensure(
+        queued["state"] == "queued" && queued["progress"]["kind"] == "waiting",
+        "queued",
+    )?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+
+    let running = s.summary("run", true, s.time() + 7000);
+    ensure(
+        running["progress"]["kind"] == "running"
+            && running["counts"]["active"] == 2
+            && running["progress"]["durationMs"] == 7000
+            && running["jobs"][2]["progress"]["reason"] == "dependency J1",
+        &format!("running or dependency {running}"),
+    )?;
+
+    send(&mut s, Event::Pause)?;
+    let paused = s.summary("run", true, 5000);
+    ensure(
+        paused["progress"]["kind"] == "paused" && paused["running"] == running["running"],
+        "pause lost issued attempt",
+    )?;
+    restart(&mut s)?;
+
+    prepare_reports(&mut s)?;
+    let first = s.state.latest["J1/report"].clone();
+    let mut failed_run = Memory::snapshot(&s).read("run")?;
+    finish(&mut failed_run, &first, failed())?;
+    let failure = failed_run
+        .wait("run", true, true, 0)
+        .ok_or("missing failure")?;
+    ensure(
+        failure.0 == 1
+            && failure.1["progress"]["kind"] == "failed"
+            && failure.1["jobs"][1]["progress"]["kind"] == "running"
+            && failure.1["nodeId"] == "J1/report",
+        "failure priority",
+    )?;
+
+    finish(
+        &mut s,
+        &first,
+        Outcome::Blocked {
+            message: "first\nsecond".into(),
+        },
+    )?;
+    let cursor = s.history.len();
+    let question = s.summary("run", true, s.time() + 5000);
+    ensure(
+        s.wait("run", true, true, s.time() + 5000)
+            .ok_or("expected attention")?
+            .1
+            == question
+            && question["executors"][0]["durationMs"] == 5000,
+        "stale live time",
+    )?;
+    let request = question["attention"][0]["requestId"]
+        .as_str()
+        .ok_or("missing request")?;
+    let detail = s.inspect("J1/report")?;
+    ensure(
+        question["progress"]["kind"] == "needsAttention"
+            && question["jobs"][0]["progress"]["requestId"] == request
+            && question["jobs"][1]["progress"]["kind"] == "running"
+            && question["nextRead"][1] == request
+            && detail["nodes"]["J1/report"]["state"]["status"] == "blocked"
+            && detail["nodes"]["J1/report"]["lastAttempt"]["attemptId"] == first.attempt_id
+            && s.show(request).ok_or("show")?["message"] == "first\nsecond"
+            && s.history.len() == cursor,
+        "inconsistent reads",
+    )?;
+
+    answer(&mut s, Answer::Text("  owner  ".into()))?;
+    settle(&mut s, seed)?;
+    let done = s.summary("run", false, s.time());
+    ensure(
+        done["progress"]["kind"] == "completed"
+            && done["state"] == "succeeded"
+            && done["attention"] == json!([])
+            && s.show(request).is_none(),
+        "stale decision",
+    )?;
+    s.replay()?;
+    Ok(s)
+}
+
+fn prepare_reports(s: &mut Session) -> Result<(), String> {
+    for node in ["J1/@base", "J2/@base"] {
+        while matches!(s.state.nodes[node], Status::Running { .. }) {
+            let base = s.state.latest[node].clone();
+            let result = automatic(s, &base);
+            finish(s, &base, result)?;
+        }
+    }
+    Ok(())
+}
+
+fn notifications(seed: u64) -> Result<Session, String> {
+    const MINUTE: u64 = 60_000;
+    let at = |s: &mut Session, minutes, event| {
+        s.apply(
+            &mut Memory::snapshot(s).journal(),
+            "run",
+            event,
+            1 + minutes * MINUTE,
+        )
+    };
+    let result = |s: &Session, node: &str, outcome| Event::Finished {
+        attempt_id: s.state.latest[node].attempt_id.clone(),
+        outcome,
+        diagnostics: Diagnostics {
+            stdout: "SECRET".into(),
+            ..Default::default()
+        },
+    };
+    let project = PROJECT.replace("maxRetries = 0", "maxRetries = 1")
+        + "\n[notifications]\nchannels=['terminal','desktop']\n";
+    let disabled = Catalog::read(&project, &workflows())?;
+    let mut quiet = begin(&disabled, report("SECRET"))?;
+    at(&mut quiet, 90, Event::Activity)?;
+    settle(&mut quiet, seed)?;
+    ensure(
+        quiet.summary("run", false, quiet.time())["notifications"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 2,
+        "signal without threshold",
+    )?;
+
+    let c = Catalog::read(&(project + "longRunningAfter='45m'"), &workflows())?;
+    recovered_activity(&c)?;
+    let mut changed = begin(&c, add(&["010"]))?;
+    drive(&mut changed, seed, |s, a, p| {
+        Some(if p == Capture {
+            fact(Fact::Changed("assignment withdrawn".into()))
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    answer(&mut changed, Answer::Approve)?;
+    let notices = changed.summary("run", false, changed.time());
+    ensure(
+        notices["notifications"].as_array().unwrap().len() == 4
+            && notices["notifications"][2]["notice"]["kind"] == "obstacle",
+        "duplicate replacement obstacle",
+    )?;
+
+    let mut s = empty(&c);
+    select(&mut s, &c, report("SECRET"))?;
+    select(&mut s, &c, report("B"))?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    prepare_reports(&mut s)?;
+    let ask = result(
+        &s,
+        "J1/report",
+        Outcome::Blocked {
+            message: "SECRET question".into(),
+        },
+    );
+    at(&mut s, 10, ask)?;
+    let question = s.wait("run", true, true, 0).ok_or("wait for question")?;
+    let key = question.1["attention"][0]["requestId"]
+        .as_str()
+        .ok_or("request")?;
+    ensure(
+        question.0 == 3 && question.1["notifications"][0]["notice"]["requestId"] == key,
+        "request notification",
+    )?;
+    at(&mut s, 15, Event::Pause)?;
+    at(&mut s, 75, Event::Resume)?;
+    at(
+        &mut s,
+        90,
+        Event::Answer {
+            request_id: key.into(),
+            answer: Answer::Text("SECRET".into()),
+        },
+    )?;
+    send(&mut s, Event::Wake)?;
+
+    let mut failure = Memory::snapshot(&s).read("run")?;
+    let refusal = result(
+        &failure,
+        "J1/report",
+        Outcome::Failed {
+            message: "SECRET".into(),
+        },
+    );
+    at(&mut failure, 95, refusal)?;
+    let refusal = failure
+        .wait("run", true, true, 0)
+        .ok_or("wait for failure")?;
+    ensure(
+        refusal.0 == 1 && refusal.1["notifications"][2]["notice"]["kind"] == "failed",
+        "failure notice",
+    )?;
+    send(&mut failure, Event::Resume)?;
+    ensure(
+        failure.summary("run", true, failure.time())["notifications"][4]["notice"]["kind"]
+            == "decision",
+        "retry decision",
+    )?;
+    send(&mut failure, Event::Cancel)?;
+    let stopped = result(&failure, "J2/report", Outcome::Cancelled);
+    send(&mut failure, stopped)?;
+    let cancelled = failure
+        .wait("run", false, false, 0)
+        .ok_or("wait for terminal cancellation")?;
+    ensure(
+        cancelled.0 == 4 && cancelled.1["notifications"][6]["notice"]["kind"] == "cancelled",
+        "abandoned notice",
+    )?;
+
+    let retry = result(
+        &s,
+        "J1/report",
+        Outcome::Unstarted {
+            message: "SECRET".into(),
+            temporary: true,
+        },
+    );
+    at(&mut s, 100, retry)?;
+    let before = s.history.len();
+    at(&mut s, 104, Event::Activity)?;
+    ensure(
+        s.history.len() == before && s.state.retries["J1/report"] == 1,
+        "early notification",
+    )?;
+
+    let mut denied = Memory::snapshot(&s);
+    denied.reject = true;
+    ensure(
+        s.apply(
+            &mut denied.journal(),
+            "run",
+            Event::Activity,
+            105 * MINUTE + 1,
+        )
+        .is_err()
+            && denied.receipts.len() == 2
+            && s.history.len() == before,
+        "sent without commit",
+    )?;
+    at(&mut s, 105, Event::Activity)?;
+    let mut crash = Memory::snapshot(&s);
+    // The send completed but the OS stopped the driver before its receipt.
+    crash
+        .receipts
+        .remove(&format!("{}:0:terminal", s.history.len()));
+    s = crash.read("run")?;
+    select(
+        &mut s,
+        &c,
+        Add {
+            after: Names::from(["J1".into()]),
+            ..report("C")
+        },
+    )?;
+    send(&mut s, Event::Wake)?;
+    at(&mut s, 124, Event::Activity)?;
+    ensure(s.receipts.len() == 3, "included owner wait or pause")?;
+    at(&mut s, 125, Event::Activity)?;
+    at(&mut s, 190, Event::Activity)?;
+    ensure(
+        s.state.running().count() == 2 && s.state.attempts["J1/report"] == 3,
+        "signal changed attempts",
+    )?;
+    settle(&mut s, seed)?;
+    s.replay()?;
+    let done = Memory::snapshot(&s)
+        .read("run")?
+        .wait("run", false, true, 0)
+        .ok_or("wait for success")?;
+    let notices = done.1["notifications"]
+        .as_array()
+        .ok_or("missing notifications")?;
+    ensure(
+        done.0 == 0
+            && notices.len() == 8
+            && notices[6]["notice"]["kind"] == "completed"
+            && !json!(notices).to_string().contains("SECRET"),
+        "completion or duplicate",
+    )?;
+
+    for (i, node) in [(2, "J2/report"), (4, "J1/report")] {
+        let notice = &notices[i]["notice"];
+        ensure(
+            notice["kind"] == "longRunning"
+                && notice["durationMs"] == 45 * MINUTE
+                && notice["nodeId"] == node
+                && notice["jobId"] == s.plan.job(node),
+            "active time or identity",
+        )?;
+    }
+    for item in notices {
+        let receipt = &item["delivery"];
+        ensure(
+            if item["channel"] == "terminal" {
+                receipt["status"]
+                    == if item["notice"]["nodeId"] == "J2/report" {
+                        "unknown"
+                    } else {
+                        "delivered"
+                    }
+            } else {
+                receipt["status"] == "failed"
+                    && receipt["message"] == "simulated desktop unavailable"
+            },
+            "unsafe send, missing diagnostics or blind retry",
+        )?;
+    }
+    Ok(s)
+}
+
+// A persisted result can outlive its driver. Count its confirmed interval
+// just once, even if another attempt finished earlier in the same run.
+fn recovered_activity(c: &Catalog) -> Result<(), String> {
+    let mut s = empty(c);
+    select(&mut s, c, report("first"))?;
+    select(&mut s, c, report("second"))?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    prepare_reports(&mut s)?;
+    let mut db = Memory::snapshot(&s);
+    let mut runtime = super::Simulation {
+        now: 9_000_000,
+        ..Default::default()
+    };
+    for (node, duration_ms) in [("J1/report", 2_800_000), ("J2/report", 300_000)] {
+        let attempt = &s.state.latest[node].attempt_id;
+        runtime.receipts.insert(
+            attempt.clone(),
+            Event::Reconciled {
+                attempt_id: attempt.clone(),
+                outcome: ok(),
+                diagnostics: Diagnostics {
+                    duration_ms,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    s.execute(&mut runtime, &mut db.journal(), "run", Event::Pause)?;
+    ensure(
+        s.state.paused() && s.state.finished(),
+        "pause issued work during reconciliation",
+    )?;
+    s.execute(&mut runtime, &mut db.journal(), "run", Event::Resume)?;
+    let status = s.summary("run", true, s.time());
+    ensure(
+        status["notifications"].as_array().unwrap().len() == 2
+            && status["notifications"][0]["notice"]["nodeId"] == "J1/report"
+            && status["notifications"][0]["notice"]["durationMs"] == 2_800_000,
+        "lost or overstated recovered activity",
+    )?;
+    s.replay()
 }

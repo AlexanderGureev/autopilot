@@ -6,6 +6,7 @@ use super::source::{Binding, Condition, Declaration, Project, Workflow, parse};
 
 pub(crate) struct Catalog {
     pub config: Project,
+    pub notifications: Notifications,
     pub sources: Sources,
     pub definitions: Map<Definition>,
     pub graphs: Map<Graph>,
@@ -54,6 +55,8 @@ impl Catalog {
         }
 
         let mut catalog = Self {
+            notifications: notifications(&project)
+                .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
             config: project.clone(),
             sources,
             definitions: Map::new(),
@@ -371,6 +374,7 @@ impl Catalog {
             inputs,
             outputs: Map::new(),
             execution: self.config.execution.clone(),
+            notifications: self.notifications.clone(),
             resources: self.config.resources.clone(),
             definitions: Map::new(),
             nodes: Map::new(),
@@ -807,4 +811,42 @@ pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn notifications(project: &Project) -> Result<Notifications, String> {
+    let Some(settings) = &project.notifications else {
+        return Ok(Notifications::default());
+    };
+
+    let channels: Names = settings.channels.iter().cloned().collect();
+    if channels.len() != settings.channels.len() || channels.iter().any(|c| !segment(c)) {
+        return Err("expected unique channel names".into());
+    }
+
+    let long_running_ms = if let Some(value) = &settings.long_running_after {
+        let error = "longRunningAfter expects a positive duration, e.g. 30s, 45m or 1h";
+        let unit = match value.chars().last() {
+            Some('s') => 1000,
+            Some('m') => 60_000,
+            Some('h') => 3_600_000,
+            _ => return Err(error.into()),
+        };
+        let n = &value[..value.len() - 1];
+        if !matches!(n.as_bytes().first(), Some(b'1'..=b'9')) {
+            return Err(error.into());
+        }
+        Some(
+            n.parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(unit))
+                .ok_or(error)?,
+        )
+    } else {
+        None
+    };
+
+    Ok(Notifications {
+        channels,
+        long_running_ms,
+    })
 }

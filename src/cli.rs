@@ -1,7 +1,8 @@
 mod help;
+pub(crate) mod watch;
 pub(crate) use help::get;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -100,6 +101,15 @@ pub(crate) enum Control {
         workflow: Option<String>,
         #[arg(long)]
         run: Option<String>,
+    },
+    /// Наблюдать за графом и очередью из второго терминала
+    Watch {
+        #[arg(long, conflicts_with = "run")]
+        workflow: Option<String>,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, requires = "json")]
+        since: Option<usize>,
     },
     Inspect {
         #[arg(allow_hyphen_values = true)]
@@ -208,7 +218,9 @@ impl Decision {
 impl Control {
     pub fn address(&self) -> (Option<&str>, Option<&str>) {
         let run = match self {
-            Self::Status { run, workflow } => return (run.as_deref(), workflow.as_deref()),
+            Self::Status { run, workflow } | Self::Watch { run, workflow, .. } => {
+                return (run.as_deref(), workflow.as_deref());
+            }
             Self::Inspect { run, .. }
             | Self::Why { run, .. }
             | Self::Logs { run, .. }
@@ -286,6 +298,10 @@ pub(crate) fn print_result(
         envelope["runId"] = json!(id);
     }
 
+    if command == "watch" && matches!(result, Ok((_, Value::Null))) {
+        return 0;
+    }
+
     if command == "events"
         && let Ok((code, Value::Array(records))) = &result
     {
@@ -299,7 +315,11 @@ pub(crate) fn print_result(
     let exit = match result {
         Ok((code, data)) => {
             if !machine {
-                if let Some(text) = data.as_str() {
+                if data["progress"].is_object()
+                    && matches!(command, "status" | "queue" | "wait" | "pause" | "stop")
+                {
+                    println!("{}", summary(&data));
+                } else if let Some(text) = data.as_str() {
                     println!("{text}");
                 } else {
                     print_text(&data, 0);
@@ -310,8 +330,14 @@ pub(crate) fn print_result(
             code
         }
         Err(e) => {
-            eprintln!("{}", e.message);
-            envelope["error"] = json!({"code":e.code,"message":e.message});
+            let topic = if command != "get" && Args::command().find_subcommand(command).is_some() {
+                command
+            } else {
+                "commands"
+            };
+            let message = format!("{}\nСправка — autopilot get {topic}", e.message.trim_end());
+            eprintln!("{message}");
+            envelope["error"] = json!({"code":e.code,"message":message});
             e.exit
         }
     };
@@ -320,6 +346,89 @@ pub(crate) fn print_result(
         println!("{envelope}");
     }
     exit
+}
+
+fn label(progress: &Value) -> String {
+    let mut line = match progress["kind"].as_str().unwrap() {
+        "running" => "▶ Running",
+        "waiting" => "○ Waiting",
+        "paused" => "Ⅱ Paused",
+        "needsAttention" => "? Needs attention",
+        "failed" => "✗ Failed",
+        "completed" => "✓ Completed",
+        "cancelled" => "cancelled",
+        _ => unreachable!(),
+    }
+    .to_string();
+
+    for key in ["nodeId", "requestId", "reason"] {
+        if let Some(s) = progress[key].as_str() {
+            write!(line, "  {}", s.lines().next().unwrap_or("")).unwrap();
+        }
+    }
+    if let Some(ms) = progress["durationMs"].as_u64() {
+        write!(line, "  {}s", ms / 1000).unwrap();
+    }
+    line
+}
+
+fn summary_title(data: &Value) -> String {
+    format!(
+        "{}  ·  исполнителей {}",
+        label(&data["progress"]),
+        data["counts"]["active"]
+    )
+}
+
+fn summary(data: &Value) -> String {
+    let mut text = summary_title(data);
+    for key in ["jobs", "audits"] {
+        for job in data[key].as_array().into_iter().flatten() {
+            write!(
+                text,
+                "\n{}  {}  {}",
+                job["jobId"].as_str().unwrap(),
+                job["workflow"].as_str().unwrap(),
+                label(&job["progress"])
+            )
+            .unwrap();
+            for field in ["priority", "spec", "input", "dependencies", "group"] {
+                if !job[field].is_null() {
+                    write!(text, "  {field}={}", job[field]).unwrap();
+                }
+            }
+        }
+    }
+    for action in data["executors"].as_array().unwrap() {
+        write!(
+            text,
+            "\n  {}  {}s",
+            action["attemptId"].as_str().unwrap(),
+            action["durationMs"].as_u64().unwrap() / 1000
+        )
+        .unwrap();
+    }
+    for item in data["notifications"].as_array().into_iter().flatten() {
+        if item["delivery"]["status"] != "delivered" {
+            write!(
+                text,
+                "\n! notification {} #{} {}",
+                item["channel"], item["cursor"], item["delivery"]
+            )
+            .unwrap();
+        }
+    }
+    if let Some(args) = data["nextRead"]
+        .as_array()
+        .or_else(|| data["nextStep"].as_array())
+    {
+        let fields = args
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| *s != "--json");
+        write!(text, "\n→ autopilot {}", shlex::try_join(fields).unwrap()).unwrap();
+    }
+    text
 }
 
 fn print_text(data: &Value, depth: usize) {

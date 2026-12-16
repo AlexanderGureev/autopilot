@@ -12,6 +12,7 @@ pub(crate) struct Project {
     pub version: u8,
     #[serde(default)]
     pub execution: Execution,
+    pub notifications: Option<NotificationSettings>,
     pub source: Option<Source>,
     pub git: Option<Git>,
     pub implementation: Option<Implementation>,
@@ -219,4 +220,12 @@ pub(crate) struct Milestone {
     #[schemars(range(min = 1))]
     pub every: usize,
     pub workflow: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct NotificationSettings {
+    pub channels: Vec<String>,
+    #[schemars(regex(pattern = "^[1-9][0-9]*[smh]$"))]
+    pub long_running_after: Option<String>,
 }

@@ -1,4 +1,4 @@
-use super::{Catalog, Edit, Event, Names, Plan, Session, Status, Storage, specs::Inventory};
+use super::{Catalog, Edit, Event, Journal, Names, Plan, Session, Status, specs::Inventory};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -100,7 +100,13 @@ impl Session {
         })
     }
 
-    pub fn revise(&mut self, db: &mut impl Storage, id: &str, plan: Plan) -> Result<(), String> {
+    pub fn revise(
+        &mut self,
+        db: &mut Journal,
+        id: &str,
+        plan: Plan,
+        now: u64,
+    ) -> Result<(), String> {
         let revision = self.history.len();
         if plan != self.plan {
             self.apply(
@@ -110,7 +116,7 @@ impl Session {
                     revision,
                     plan: Box::new(plan),
                 },
-                0,
+                now,
             )?;
         }
         Ok(())

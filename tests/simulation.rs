@@ -63,6 +63,77 @@ fn guide() {
     }
 }
 
+fn examples() {
+    for name in ["report", "implement-heavy", "conditions"] {
+        let dir = Sandbox::new();
+        let guide = dir.start(&["get"]).wait(0);
+        assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name}")));
+
+        let sample = dir.cli(&["get", "examples", name], 0);
+        for (path, text) in sample["data"]["files"].as_object().unwrap() {
+            dir.write(path, text.as_str().unwrap());
+        }
+        let entry = dir.cli(&["get", "workflows", name], 0);
+        assert_eq!(entry["data"]["name"], name);
+        if entry["data"]["direct"] == true {
+            let plan = dir.cli(&["plan", "--workflow", name], 0);
+            if name == "report" {
+                assert_eq!(plan["data"]["reviews"]["article/write"]["maxRepairs"], 1);
+                assert_eq!(
+                    plan["data"]["nodes"]["review"]["inputs"]["subject"]["from"],
+                    "article/write.draft"
+                );
+            }
+        } else {
+            let prepare = dir.cli(&["get", "operations", "git.candidate@1"], 0);
+            let delivery = dir.cli(&["get", "operations", "git.deliver@1"], 0);
+            assert!(
+                prepare["data"]["permissions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Цель не меняется")
+            );
+            assert!(
+                delivery["data"]["permissions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fast-forward")
+            );
+            assert!(!delivery.to_string().contains("project.report"));
+        }
+        assert!(!dir.home.path().join(".local").exists());
+    }
+    let dir = Sandbox::new();
+    dir.copy("examples/checks");
+    let project =
+        include_str!("../examples/checks/autopilot.toml").to_owned() + "\n[notifications]\n";
+    for bad in [
+        "channels=['terminal','terminal']",
+        "channels=['none']",
+        "channels=['desktop']\nlongRunningAfter='0m'",
+        "channels=['terminal']\nlongRunningAfter='18446744073709551615h'",
+        "channels=['terminal']\nlongRunningAfter='3'",
+    ] {
+        dir.write("autopilot.toml", &format!("{project}{bad}"));
+        assert!(
+            dir.cli(&["plan", "--workflow", "checks"], 2)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("notifications")
+        );
+    }
+    let source = format!("{project}channels=['terminal']\nlongRunningAfter='45m'");
+    dir.write("autopilot.toml", &source);
+    let schemas = dir.cli(&["get", "plan"], 0);
+    validate(
+        &schemas["data"]["schemas"]["project"],
+        &json!(toml::from_str::<toml::Value>(&source).unwrap()),
+    );
+    let plan = dir.cli(&["plan", "--workflow", "checks"], 0);
+    assert_eq!(plan["data"]["notifications"]["longRunningMs"], 2_700_000);
+    validate(&schemas["data"]["schemas"]["plan"], &plan["data"]);
+}
+
 fn queue_guide() {
     let dir = Sandbox::new();
     dir.copy("examples/development");
@@ -543,6 +614,8 @@ fn scenarios() {
 
     for required in [
         "queue",
+        "queue-notifications",
+        "queue-control",
         "queue-review",
         "queue-audit",
         "queue-candidate",
@@ -592,6 +665,7 @@ fn scenarios() {
 fn main() {
     guide();
     schemas();
+    examples();
     queue_guide();
     queue_scope();
     compilation();
@@ -789,6 +863,29 @@ elsif($args!~/diff|ls-files/){die $args}
     assert!(!dir.home.path().join(".local").exists());
     let added = dir.cli(&["add", "--all"], 0);
     let id = added["runId"].as_str().unwrap();
+    let status = dir.cli(&["status"], 0);
+    let cursor = status["data"]["cursor"].to_string();
+    assert_eq!(dir.cli(&["watch"], 0)["data"], status["data"]);
+    assert_eq!(dir.cli(&["queue"], 0)["data"], status["data"]);
+    let text = dir.start(&["status"]).wait(0);
+    assert!(text.contains("○ Waiting") && text.contains("J4"));
+    for command in ["watch", "queue"] {
+        assert_eq!(dir.start(&[command]).wait(0), text);
+    }
+    for command in ["events", "watch"] {
+        assert!(
+            dir.start(&[command, "--since", &cursor, "--json"])
+                .wait(0)
+                .is_empty()
+        );
+    }
+    let records = dir.start(&["events", "--json"]).wait(0);
+    let lines: Vec<serde_json::Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["data"]["cursor"], 1);
+    assert_eq!(dir.cli(&["status"], 0), status);
     let plan = dir.cli(&["plan"], 0);
     assert_eq!(preview["data"]["plan"], plan["data"]);
     assert_eq!(

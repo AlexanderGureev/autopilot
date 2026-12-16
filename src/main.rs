@@ -4,6 +4,7 @@ mod app;
 mod cli;
 mod core;
 mod git;
+mod notify;
 mod process;
 mod project;
 mod simulation;
@@ -18,7 +19,11 @@ use serde_json::{Value, json};
 use app::{Event, Storage};
 use cli::{Args, Command, Control, Failure};
 
-fn execute(args: Args, run_id: &mut Option<String>) -> Result<(u8, Value), Failure> {
+fn execute(
+    args: Args,
+    run_id: &mut Option<String>,
+    watched: Option<(&str, usize)>,
+) -> Result<(u8, Value), Failure> {
     if args.json && matches!(args.command, Command::Plan { graph: true, .. }) {
         return Err(Failure::request(
             "--json and --graph are mutually exclusive",
@@ -38,7 +43,7 @@ fn execute(args: Args, run_id: &mut Option<String>) -> Result<(u8, Value), Failu
     }
 
     match args.command {
-        Command::Saved(cmd) => saved(cmd, run_id),
+        Command::Saved(cmd) => saved(cmd, args.json, run_id),
         Command::Get { topic, name } => {
             let catalog = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
                 Some(catalog()?)
@@ -89,7 +94,7 @@ fn execute(args: Args, run_id: &mut Option<String>) -> Result<(u8, Value), Failu
                     input,
                     ..
                 } => (workflow, input),
-                _ => return queue(command, args.json, run_id),
+                _ => return queue(command, args.json, run_id, watched),
             };
 
             let workspace = workspace()?;
@@ -131,7 +136,7 @@ fn execute(args: Args, run_id: &mut Option<String>) -> Result<(u8, Value), Failu
 
                     if let Err(e) = session.execute(
                         &mut runtime(&id)?,
-                        &mut db,
+                        &mut journal(&mut db),
                         &id,
                         Event::Begin { run_id: id.clone() },
                     ) {
@@ -146,7 +151,7 @@ fn execute(args: Args, run_id: &mut Option<String>) -> Result<(u8, Value), Failu
                     }
 
                     drop(lease);
-                    Ok(report(&session, &id, false))
+                    report(&session, &id, false)
                 }
                 _ => unreachable!(),
             }
@@ -173,7 +178,7 @@ fn main() -> ExitCode {
     let mut run_id = None;
 
     let result = match Args::try_parse() {
-        Ok(args) => execute(args, &mut run_id),
+        Ok(args) => execute(args, &mut run_id, None),
         Err(e) if e.exit_code() == 0 => Ok((0, Value::String(e.to_string()))),
         Err(e) => Err(Failure::request(e.to_string())),
     };
@@ -206,10 +211,10 @@ fn storage_error(message: String) -> Failure {
     Failure::execution("storage", message)
 }
 
-fn report(session: &app::Session, id: &str, live: bool) -> (u8, Value) {
+fn report(session: &app::Session, id: &str, live: bool) -> Result<(u8, Value), Failure> {
     let mut data = session.report();
-    data["status"] = session.summary(id, live);
-    (session.exit_code(), data)
+    data["status"] = session.summary(id, live, app::now()?);
+    Ok((session.exit_code(), data))
 }
 
 fn existing(
@@ -222,14 +227,14 @@ fn existing(
     if json!(plan) != json!(session.plan) {
         return Err(Failure::request(format!("conflict with active run {id}")));
     }
-    Ok(report(
-        session,
-        id,
-        storage::live(id).map_err(storage_error)?,
-    ))
+    report(session, id, storage::live(id).map_err(storage_error)?)
 }
 
-fn saved(command: Control, run_id: &mut Option<String>) -> Result<(u8, Value), Failure> {
+fn saved(
+    command: Control,
+    machine: bool,
+    run_id: &mut Option<String>,
+) -> Result<(u8, Value), Failure> {
     let (address, workflow) = command.address();
     let mut db = storage::Database::open(command.write()).map_err(storage_error)?;
     let root = workspace()?;
@@ -262,7 +267,28 @@ fn saved(command: Control, run_id: &mut Option<String>) -> Result<(u8, Value), F
     *run_id = Some(id.clone());
     let live = || storage::live(&id).map_err(storage_error);
     let data = match command {
-        Control::Status { .. } => session.summary(&id, live()?),
+        Control::Watch { since, .. } => {
+            cli::watch::watch(
+                &id,
+                &mut session,
+                machine,
+                since,
+                |s| {
+                    let active = live()?;
+                    db.refresh(&id, s).map_err(storage_error)?;
+                    Ok(active)
+                },
+                |command, revision| {
+                    let args = Args {
+                        command,
+                        json: true,
+                    };
+                    execute(args, &mut None, Some((&id, revision))).map(|(_, data)| data)
+                },
+            )?;
+            Value::Null
+        }
+        Control::Status { .. } => session.summary(&id, live()?, app::now()?),
         Control::Inspect { id, .. } | Control::Why { id, .. } => {
             session.inspect(&id).map_err(Failure::request)?
         }
@@ -276,43 +302,48 @@ fn saved(command: Control, run_id: &mut Option<String>) -> Result<(u8, Value), F
                 .map(|(i, r)| {
                     let mut value = json!(r);
                     value["cursor"] = json!(i + 1);
+                    if r.event == Event::Cancel {
+                        value["reason"] = json!("run abandoned");
+                    }
                     value
                 })
                 .collect(),
         ),
         Control::Wait { conditions, .. } => loop {
-            if let Some(result) =
-                session.wait(&id, live()?, conditions.iter().any(|c| c == "attention"))
-            {
+            if let Some(result) = session.wait(
+                &id,
+                live()?,
+                conditions.iter().any(|c| c == "attention"),
+                app::now()?,
+            ) {
                 return Ok(result);
             }
 
             std::thread::sleep(std::time::Duration::from_millis(50));
-            if db.version(&id).map_err(storage_error)? != session.history.len() {
-                session = db.load(&id).map_err(storage_error)?;
-            }
+            db.refresh(&id, &mut session).map_err(storage_error)?;
         },
-        Control::Inbox { .. } => json!(session.state.requests.values().collect::<Vec<_>>()),
-        Control::Show { request, .. } => json!(
+        Control::Inbox { .. } => json!(
             session
                 .state
                 .requests
-                .get(&request)
-                .ok_or_else(Failure::stale)?
+                .keys()
+                .filter_map(|k| session.show(k))
+                .collect::<Vec<_>>()
         ),
+        Control::Show { request, .. } => session.show(&request).ok_or_else(Failure::stale)?,
         Control::Answer {
             request, decision, ..
         } => {
             let answer = decision.read()?;
             session
                 .apply(
-                    &mut db,
+                    &mut journal(&mut db),
                     &id,
                     Event::Answer {
                         request_id: request.clone(),
                         answer,
                     },
-                    0,
+                    session.observed_time(live()?, app::now()?),
                 )
                 .map_err(|e| {
                     if e == "stale_request" {
@@ -332,22 +363,27 @@ fn saved(command: Control, run_id: &mut Option<String>) -> Result<(u8, Value), F
                 _ => unreachable!(),
             };
 
-            if event == Event::Pause {
+            if event == Event::Pause && session.state.finished() {
                 session
-                    .apply(&mut db, &id, event, 0)
-                    .map_err(storage_error)?;
+                    .apply(&mut journal(&mut db), &id, event, app::now()?)
+                    .map_err(Failure::request)?;
             } else if let Some(lease) = storage::driver(&id).map_err(storage_error)? {
                 session = db.load(&id).map_err(storage_error)?;
                 session
-                    .execute(&mut runtime(&id)?, &mut db, &id, event.clone())
+                    .execute(
+                        &mut runtime(&id)?,
+                        &mut journal(&mut db),
+                        &id,
+                        event.clone(),
+                    )
                     .map_err(|e| Failure::execution("runtime", e))?;
                 drop(lease);
                 if matches!(event, Event::Resume | Event::Cancel) {
-                    return Ok(report(&session, &id, false));
+                    return report(&session, &id, false);
                 }
             } else {
                 session
-                    .apply(&mut db, &id, event.clone(), 0)
+                    .apply(&mut journal(&mut db), &id, event.clone(), app::now()?)
                     .map_err(storage_error)?;
                 if matches!(event, Event::Stop | Event::Cancel) {
                     while !session.state.finished() && live()? {
@@ -355,12 +391,12 @@ fn saved(command: Control, run_id: &mut Option<String>) -> Result<(u8, Value), F
                         session = db.load(&id).map_err(storage_error)?;
                     }
                     if event == Event::Cancel {
-                        return Ok(report(&session, &id, live()?));
+                        return report(&session, &id, live()?);
                     }
                 }
             }
 
-            session.summary(&id, live()?)
+            session.summary(&id, live()?, app::now()?)
         }
     };
     Ok((0, data))
@@ -373,8 +409,27 @@ fn providers() -> app::Map<process::Provider> {
     ])
 }
 
+fn channels() -> app::Map<app::Channel> {
+    app::Map::from([
+        ("terminal".into(), notify::terminal as app::Channel),
+        ("desktop".into(), notify::desktop as app::Channel),
+    ])
+}
+
+fn journal(db: &mut impl Storage) -> app::Journal<'_> {
+    app::Journal::new(db, channels())
+}
+
 fn catalog() -> Result<app::Catalog, Failure> {
     let catalog = project::load()?;
+    let registered = channels();
+    for channel in &catalog.notifications.channels {
+        if !registered.contains_key(channel) {
+            return Err(Failure::request(format!(
+                "autopilot.toml notifications: unknown channel {channel}"
+            )));
+        }
+    }
     let providers = providers();
     for (name, def) in &catalog.definitions {
         if let app::Operation::Agent { executor, .. } = &def.operation
@@ -419,6 +474,7 @@ fn queue(
     command: Command,
     json: bool,
     run_id: &mut Option<String>,
+    watched: Option<(&str, usize)>,
 ) -> Result<(u8, Value), Failure> {
     let root = workspace()?;
     let target = git::scope(&root)?;
@@ -433,7 +489,22 @@ fn queue(
     let current = db
         .latest(&target.repository, Some(&target.branch))
         .map_err(storage_error)?
-        .filter(|(_, s)| !s.closed());
+        .filter(|(_, s)| !s.closed() || matches!(command, Command::Queue));
+    if let Some((expected, revision)) = watched
+        && !current.as_ref().is_some_and(|(id, session)| {
+            id == expected
+                && session
+                    .plan
+                    .queue
+                    .as_ref()
+                    .is_some_and(|q| q.revision == revision)
+        })
+    {
+        return Err(Failure::request(
+            "version conflict: queue changed, check current jobs",
+        ));
+    }
+
     let (id, mut session, catalog) = if let Some((id, s)) = current {
         *run_id = Some(id.clone());
         let frozen = app::Catalog::frozen(&s.plan)?;
@@ -492,7 +563,10 @@ fn queue(
                 .collect();
             return Ok((0, json!({"target":target,"specs":items})));
         }
-        Command::Queue => return Ok((0, session.queue_view())),
+        Command::Queue => {
+            let live = !session.history.is_empty() && storage::live(&id).map_err(storage_error)?;
+            return Ok((0, session.summary(&id, live, app::now()?)));
+        }
         Command::Plan { input: Some(_), .. }
         | Command::Run { input: Some(_), .. }
         | Command::Simulate { input: Some(_), .. } => {
@@ -518,14 +592,10 @@ fn queue(
             }
             *run_id = Some(id.clone());
             if session.state.begun() {
-                return Ok(report(
-                    &session,
-                    &id,
-                    storage::live(&id).map_err(storage_error)?,
-                ));
+                return report(&session, &id, storage::live(&id).map_err(storage_error)?);
             }
             let Some(_lease) = storage::driver(&id).map_err(storage_error)? else {
-                return Ok(report(&db.load(&id).map_err(storage_error)?, &id, true));
+                return report(&db.load(&id).map_err(storage_error)?, &id, true);
             };
             session = db.load(&id).map_err(storage_error)?;
             if !session.state.begun() {
@@ -533,13 +603,13 @@ fn queue(
                 session
                     .execute(
                         &mut runtime(&id)?,
-                        &mut db,
+                        &mut journal(&mut db),
                         &id,
                         Event::Begin { run_id: id.clone() },
                     )
                     .map_err(|e| Failure::execution("runtime", e))?;
             }
-            return Ok(report(&session, &id, false));
+            return report(&session, &id, false);
         }
         _ => {}
     }
@@ -582,7 +652,8 @@ fn queue(
     let after = plan.queue.as_ref().unwrap();
     let delta = json!({"before":before,"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":target});
     if write {
-        session.revise(&mut db, &id, plan)?;
+        let now = session.observed_time(storage::live(&id).map_err(storage_error)?, app::now()?);
+        session.revise(&mut journal(&mut db), &id, plan, now)?;
         *run_id = Some(id);
         Ok((0, json!({"change":delta,"queue":session.queue_view()})))
     } else if json {

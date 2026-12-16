@@ -237,23 +237,25 @@ fn main() {
         delivery::crash(&Sandbox::new());
         return;
     }
+    processes();
+    sqlite(&Sandbox::new());
+
+    println!("Integration OK (child processes, SQLite recovery, Git worktrees)");
+}
+
+fn processes() {
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
+    stalled_terminal(&Sandbox::new());
     cancel(&Sandbox::new());
     pending_cancel(&Sandbox::new());
     agents(&Sandbox::new());
     article(&Sandbox::new());
-    sqlite(&Sandbox::new());
     control(&Sandbox::new());
-    orphan(&Sandbox::new());
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
     probe_stop(&Sandbox::new());
     vanished(&Sandbox::new());
-
-    println!(
-        "Integration OK (checks, duplex pipes, cancellation, agents, artifacts, SQLite, control)"
-    );
 }
 
 // Provider flags, provider envelopes, pipe EOF and persistence of actual
@@ -409,6 +411,7 @@ fn until(mut ready: impl FnMut() -> bool) {
 // A virtual store cannot reproduce SQLite lock contention, process death
 // across an outstanding commit, or two real processes taking over I/O.
 fn sqlite(dir: &Sandbox) {
+    orphan(&Sandbox::new());
     delivery::crash(&Sandbox::new());
     dir.write(
         "autopilot.toml",
@@ -734,6 +737,13 @@ sleep 120 unless -e "ok";
     running.child.kill().unwrap();
     running.child.wait().unwrap();
     until(|| kill(pid, None) == Err(Errno::ESRCH));
+    // The actual driver lease disappears on SIGKILL. An operator write
+    // before recovery must not charge the time spent without a driver.
+    let idle = dir.cli(&["status"], 0);
+    let paused = dir.cli(&["pause"], 0);
+    assert_eq!(idle["data"]["executors"][0]["durationMs"], 0);
+    assert!(paused["data"]["executors"].as_array().unwrap().is_empty());
+    assert_eq!(paused["data"]["unknown"]["one"], "1:one:1");
     let held = dir.cli(&["resume"], 3);
     let q = held["data"]["status"]["attention"][0]["requestId"]
         .as_str()
@@ -928,5 +938,59 @@ check=true
     assert_eq!(
         why["data"]["nodes"]["-author"]["review"]["verdicts"]["audit"]["accepted"],
         false
+    );
+}
+
+// A virtual sender cannot fill the real descriptor connected to stderr.
+// Exercise the channel with backpressure in the existing process route.
+fn stalled_terminal(dir: &Sandbox) {
+    use std::io::{ErrorKind, Write};
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::process::{Command, Stdio};
+
+    dir.write("autopilot.toml",r#"version=1
+[notifications]
+channels=["terminal"]
+[operations."hold@1"]
+kind="command"
+argv=["/usr/bin/perl","-e","alarm 10; mkdir 'started' or die; until(-e 'go'){select undef,undef,undef,0.01}"]
+"#);
+    dir.write(
+        "workflows/hold.toml",
+        "version=1\n[[nodes]]\nid='hold'\nuses='hold@1'",
+    );
+    let (_reader, mut writer) = UnixStream::pair().unwrap();
+    let output = OwnedFd::from(writer.try_clone().unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+        .args(["run", "--workflow", "hold", "--json"])
+        .current_dir(dir.root.path())
+        .env_clear()
+        .env("HOME", dir.home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(output))
+        .spawn()
+        .unwrap();
+
+    until(|| dir.root.path().join("started").exists());
+    writer.set_nonblocking(true).unwrap();
+    loop {
+        match writer.write(&[0; 4096]) {
+            Ok(n) => assert!(n > 0),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("fill descriptor: {e}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    dir.write("go", "");
+    until(|| child.try_wait().unwrap().is_some());
+    assert!(child.wait().unwrap().success());
+
+    let status = dir.cli(&["status", "--workflow", "hold"], 0);
+    assert_eq!(status["data"]["state"], "succeeded");
+    assert_eq!(
+        status["data"]["notifications"][0]["delivery"]["status"],
+        "failed"
     );
 }

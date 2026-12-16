@@ -5,6 +5,8 @@ use crate::app::{Catalog, Intent, Status};
 
 pub(crate) const NAMES: &[&str] = &[
     "queue",
+    "queue-notifications",
+    "queue-control",
     "queue-review",
     "queue-audit",
     "queue-candidate",
@@ -316,6 +318,16 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         ));
     }
 
+    if name == "conditions" {
+        let nodes = session.inspect("A")?;
+        let state = &nodes["nodes"]["A"]["state"];
+        if state["status"] != "skipped"
+            || state["reason"] != "gate.text != \"yes\""
+            || !nodes["nodes"]["A"]["lastAttempt"].is_null()
+        {
+            return Err("missing skipped condition".into());
+        }
+    }
     if session.exit_code() != code {
         return Err(format!("expected exit {code}, got {}", session.exit_code()));
     }

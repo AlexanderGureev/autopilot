@@ -10,6 +10,12 @@ const GUIDE: &str = r#"Выберите режим. Прямой граф раб
 Предпросмотр назначения — autopilot add <спека> --workflow implement --dry-run. Запись — add без --dry-run.
 Проверьте autopilot queue и autopilot plan. Только отдельный autopilot run начинает исполнение очереди.
 
+Сначала найдите операции и процессы своего проекта через autopilot get operations и autopilot get workflows.
+Адресная справка — autopilot get workflows implement и autopilot get operations git.deliver@1 --json.
+Готовые файлы для изучения — autopilot get examples report (отчёт вне Git), autopilot get examples implement-heavy
+(рецензии и аудит кандидата), autopilot get examples conditions (when и after).
+Составление TOML, plan и add --dry-run не добавляют работу и не дают разрешения на исполнение.
+
 Прямой граф
 1. В корне проекта вызовите autopilot get workflows и autopilot get workflows checks.
 2. Если checks нет, посмотрите autopilot get operations и autopilot get operations project.format@1.
@@ -37,7 +43,8 @@ after = ["format"]
    дословно через autopilot answer Q17 --run ID --file - --json или по его решению --approve / --reject.
    При needsResume выполните autopilot resume --run ID и снова проверьте status.
    Оператор сам согласия не даёт. Для примеров подставьте свои ID и requestId.
-Справка — autopilot get commands и autopilot get events. Для машинного ответа добавьте --json."#;
+Наблюдение во втором терминале — autopilot get watch. События — autopilot get events.
+При ошибке откройте autopilot get ИМЯ_КОМАНДЫ. Список — autopilot get commands. Для машинного ответа добавьте --json."#;
 
 const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужен ответ, 4 отмена";
 
@@ -47,7 +54,7 @@ pub(crate) fn get(
     catalog: Option<&Catalog>,
     scenarios: &[&str],
 ) -> Result<Value, String> {
-    if name.is_some() && !matches!(topic, Some("workflows" | "operations")) {
+    if name.is_some() && !matches!(topic, Some("workflows" | "operations" | "examples")) {
         return Err("unexpected detail name. See autopilot get commands".into());
     }
 
@@ -64,7 +71,7 @@ pub(crate) fn get(
                 "available":"источник ветки","queue":"задания текущей ветки","add":"поставить без запуска","move":"изменить приоритет","remove":"снять назначение",
                 "get":"руководство и каталог","plan":"проверить и показать план",
                 "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте",
-                "status":"сводка","inspect":"детали задания или узла","why":"причины ожидания",
+                "status":"сводка","watch":"наблюдение и управление","inspect":"детали задания или узла","why":"причины ожидания",
                 "wait":"дождаться события","events":"экспорт JSONL","logs":"хвост диагностики",
                 "pause":"пауза","stop":"остановка","resume":"сверка и продолжение",
                 "inbox":"ожидающие запросы","show":"раунд","answer":"ответ владельца"
@@ -82,13 +89,22 @@ pub(crate) fn get(
         "remove" => {
             json!({"usage":"autopilot remove jobId [--abandon]","result":"Снять ожидающее задание или сверенное остановленное без потребителей. Материалы сохраняются."})
         }
+        "examples" => return examples(name),
+        "watch" => json!({
+            "usage":"autopilot watch [--workflow ИМЯ | --run ID] [--json [--since N]]",
+            "keys":"j/k выбор или прокрутка, Enter раскрывает и сворачивает, g граф, o сводка и очередь, f план, d детали, ? следующий полный запрос, p пауза. q отсоединяет без отмены.",
+            "owner":"Откройте запрос через ?. Для текста нажмите t и введите ответ дословно. Для файла введите :answer ID --file ПУТЬ. Для решения владельца :answer ID --approve либо :answer ID --reject. Enter передаёт команду, Esc отменяет ввод. При needsResume см. autopilot get resume.",
+            "queue":"В очереди введите :add 010, :move J2 --first или :remove J2. Аргументы с пробелами берите в кавычки. При конфликте проверьте обновлённый состав перед повтором.",
+            "stream":"Вне TTY — текст. --json всегда выдаёт JSONL со сводками status без ввода. Первое чтение и изменения cursor до закрытия или выхода обслуживающего процесса. --since N пропускает курсоры до N включительно. Все промежуточные события доступны через get events.",
+            "notifications":"В autopilot.toml укажите [notifications]\nchannels = [\"terminal\", \"desktop\"]\nlongRunningAfter = \"45m\"\nПорог необязателен, целое число s, m или h. Доставка и диагностика в status."
+        }),
         "events" => {
             return Ok(json!({
                 "usage":"autopilot events --run ID --since N --json",
                 "example":"autopilot events --run r42 --since 2 --json | jq -c '.data | [.cursor,.event.type]'",
                 "cursor":"JSONL, один документ версии 1 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
-                "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions.",
-                "event.type":{"revise":"неизменяемая ревизия плана","begin":"старт","cancel":"окончательная отмена","pause":"запрет новых выдач",
+                "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions. notifications содержит зафиксированные сигналы, status показывает доставку.",
+                "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","cancel":"окончательная отмена","pause":"запрет новых выдач",
                     "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
                     "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
                 "actions.type":{"start":"nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
@@ -102,7 +118,7 @@ pub(crate) fn get(
         "workflows" => return workflows(catalog.unwrap(), name),
         "operations" => return operations(catalog.unwrap(), name),
         "get" => json!({
-            "usage":"autopilot get [commands|get|plan|simulate|run|events|operations [uses]|workflows [имя]] [--json]",
+            "usage":"autopilot get [commands|get|plan|simulate|run|watch|events|examples [имя]|operations [uses]|workflows [имя]] [--json]",
             "example":"autopilot get workflows checks",
             "errors":"Проверьте точное имя через get operations или get workflows. Каталог требует корректный TOML."
         }),
@@ -114,7 +130,7 @@ pub(crate) fn get(
         }),
         "status" => {
             json!({"usage":"autopilot status [--workflow ИМЯ | --run ID] [--json]","storageVersion":crate::app::FORMAT,
-            "result":"state, active, mode, counts, planVersion, cursor, attention, nextRead. Активный запуск либо последний результат."})
+            "result":"state, active, mode, progress, counts, jobs, executors, notifications, planVersion, cursor, attention, nextRead. Активный запуск либо последний результат."})
         }
         "inspect" | "why" => {
             json!({"usage":format!("autopilot {topic} УЗЕЛ_ИЛИ_ЗАДАНИЕ [--run ID] [--json]"),
@@ -156,6 +172,43 @@ pub(crate) fn get(
 
     data["exitCodes"] = json!(EXITS);
     Ok(data)
+}
+
+fn examples(name: Option<&str>) -> Result<Value, String> {
+    match name {
+        None => Ok(json!(["report", "implement-heavy", "conditions"])),
+        Some("report") => Ok(json!({
+            "purpose":"Вне Git. У project.collect@1 inputs.topic определяет тип, у left и right тот же порт получает литерал. Ссылки на notes ведут к двум входам submission. Выход draft вложенного автора получают обе проверки. Один возврат всех замечаний автору. Только согласие владельца открывает экспорт.",
+            "preview":"autopilot plan --workflow report",
+            "files":{
+                "autopilot.toml":include_str!("../../examples/article/autopilot.toml"),
+                "workflows/report.toml":include_str!("../../examples/article/workflows/report.toml"),
+                "workflows/submission.toml":include_str!("../../examples/article/workflows/submission.toml")
+            }
+        })),
+        Some("implement-heavy") => Ok(json!({
+            "purpose":"В локальной ветке. Две рецензии impl.tree, один общий возврат автору, затем verification того же дерева. Аудит читает candidate.commit. У git.candidate нет права менять цель, у git.deliver есть. Настройте prepare, verify и autoMerge своего проекта перед запуском.",
+            "preview":"autopilot add <спека> --workflow implement-heavy --dry-run",
+            "files":{
+                "autopilot.toml":include_str!("../../examples/development/autopilot.toml"),
+                "workflows/implement-heavy.toml":include_str!("../../examples/development/workflows/implement-heavy.toml"),
+                "workflows/audit.toml":include_str!("../../examples/development/workflows/audit.toml")
+            }
+        })),
+        Some("conditions") => Ok(json!({
+            "purpose":"Условие when проверяет выход gate.text. При пропуске A условие защищает чтение A.text в B. Узел C ждёт B через after без передачи данных.",
+            "preview":"autopilot plan --workflow conditions",
+            "files":{
+                "autopilot.toml":include_str!("../../scenarios/autopilot.toml"),
+                "workflows/conditions.toml":include_str!("../../scenarios/workflows/conditions.toml"),
+                "workflows/review.toml":include_str!("../../scenarios/workflows/review.toml"),
+                "workflows/pair.toml":include_str!("../../scenarios/workflows/pair.toml")
+            }
+        })),
+        Some(name) => Err(format!(
+            "unknown example {name}. See autopilot get examples"
+        )),
+    }
 }
 
 fn example_value(schema: &Value) -> Value {
@@ -349,7 +402,7 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         Operation::External { .. } | Operation::Agent { .. }
     ) {
         entry["checks"] = json!(
-            "На авторе maxRepairs = 2. На каждом рецензенте check = true, inputs.subject = { from = \"write.draft\" } и булев выход accepted. Вердикты обязательны, согласие человека даёт только approval."
+            "На авторе maxRepairs = 1 для одного возврата сразу всех замечаний. Дождитесь всех check этой версии, даже при первом отрицательном вердикте. На каждом рецензенте check = true, inputs.subject = { from = \"write.draft\" } и булев выход accepted. Вердикты обязательны, согласие человека даёт только approval."
         );
     }
 

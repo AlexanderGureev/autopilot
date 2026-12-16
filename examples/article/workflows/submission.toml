@@ -1,10 +1,11 @@
 version = 1
+description = "Автор принимает две заметки и возвращает именованный выход draft"
 inputs = ["left", "right"]
 outputs.draft = { from = "write.draft" }
 
 [[nodes]]
 id = "write"
 uses = "project.compose@1"
-maxRepairs = 2
+maxRepairs = 1
 inputs.left = { from = "input.left" }
 inputs.right = { from = "input.right" }

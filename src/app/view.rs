@@ -4,52 +4,157 @@ use super::{Event, Session, Status, Turn};
 use crate::core::Operation;
 
 impl Session {
-    fn attention(&self) -> Vec<Value> {
-        if self.closed() {
+    pub fn show(&self, key: &str) -> Option<Value> {
+        self.state
+            .requests
+            .get(key)
+            .filter(|_| !self.closed())
+            .map(|q| json!(q))
+    }
+
+    pub(super) fn primary_failure(&self, state: &super::State, id: &str) -> bool {
+        // A call may fail on its own required export, even if every child
+        // succeeded or was skipped. Suppress only propagated failures.
+        !state.nodes.iter().any(|(child, status)| {
+            matches!(status, Status::Failed { .. })
+                && self.plan.nodes[child].parent.as_deref() == Some(id)
+        })
+    }
+
+    pub(super) fn primary_block(&self, state: &super::State, id: &str) -> bool {
+        !matches!(
+            self.plan.definitions[&self.plan.nodes[id].uses].operation,
+            Operation::Workflow { .. }
+        ) && !state.requests.values().any(|q| q.node_id == id)
+    }
+
+    fn attention(&self, live: bool) -> Vec<Value> {
+        if self.closed() || !self.state.begun() {
             return vec![];
         }
-        let mut items: Vec<_> = self
-            .state
-            .requests
-            .values()
-            .map(|q| json!({"requestId":q.request_id,"nodeId":q.node_id,"reason":"owner decision"}))
-            .collect();
 
+        let mut items: Vec<_> = self.state.requests.values().map(|q| {
+            let reason = if self.state.unknown.contains_key(&q.node_id) {
+                "unknown outcome"
+            } else {
+                "owner decision"
+            };
+            json!({"kind":"needsAttention","requestId":q.request_id,"jobId":q.job_id,"nodeId":q.node_id,"reason":reason})
+        }).collect();
+
+        let mut failures = Vec::new();
         for (id, status) in &self.state.nodes {
-            if let Status::Blocked { reason } = status
-                && (self.state.obstacles.contains(id)
-                    || self.state.replaced.contains(self.plan.job(id)))
-            {
-                items.push(json!({"nodeId":id,"reason":reason}));
-            }
-            if let Status::Failed { reason } = status
-                && !matches!(
-                    self.plan.definitions[&self.plan.nodes[id].uses].operation,
-                    Operation::Workflow { .. }
-                )
-            {
-                items.push(json!({"nodeId":id,"reason":reason}));
+            let job = self.plan.job(id);
+            match status {
+                Status::Blocked { reason } if self.primary_block(&self.state, id) => {
+                    items.push(
+                        json!({"kind":"needsAttention","jobId":job,"nodeId":id,"reason":reason}),
+                    );
+                }
+                Status::Failed { reason } if self.primary_failure(&self.state, id) => {
+                    failures.push(json!({"kind":"failed","jobId":job,"nodeId":id,"reason":reason}))
+                }
+                _ => {}
             }
         }
+        items.extend(failures);
 
         if items.is_empty() {
             if let Status::Failed { reason } = self.state.result() {
-                items.push(json!({"jobId":self.plan.job_id,"reason":reason}));
+                items.push(json!({"kind":"failed","jobId":self.plan.job_id,"reason":reason}));
             } else if self.state.paused() {
-                items.push(json!({"reason":self.state.mode}));
+                items.push(json!({"kind":"paused","reason":self.state.mode}));
+            } else if !live {
+                items
+                    .push(json!({"kind":"paused","reason":"no driver, resume for reconciliation"}));
             } else if self.state.finished() {
-                items.push(json!({"reason":"resume required"}));
+                items.push(json!({"kind":"waiting","reason":"resume required"}));
             }
         }
         items
     }
 
-    pub fn summary(&self, id: &str, live: bool) -> Value {
-        let mut attention = self.attention();
-        if !live && !self.closed() && attention.is_empty() {
-            attention.push(json!({"reason":"no driver, resume for reconciliation"}));
+    fn progress(
+        &self,
+        job: Option<&str>,
+        attention: &[Value],
+        active: &[Value],
+        live: bool,
+    ) -> Value {
+        let belongs = |node: &str| job.is_none_or(|j| self.plan.job(node) == j);
+        let matches_job = |item: &&Value| job.is_none_or(|j| item["jobId"] == j);
+        let result = job
+            .and_then(|j| self.state.nodes.get(j))
+            .unwrap_or(self.state.result());
+
+        if matches!(result, Status::Succeeded { .. })
+            && (job.is_none()
+                || self
+                    .state
+                    .nodes
+                    .iter()
+                    .filter(|(id, _)| belongs(id))
+                    .all(|(_, s)| matches!(s, Status::Succeeded { .. } | Status::Skipped { .. })))
+        {
+            return json!({"kind":"completed"});
+        }
+        if matches!(self.state.result(), Status::Cancelled) {
+            return json!({"kind":"cancelled","reason":"run abandoned"});
+        }
+        if !self.state.begun() {
+            return json!({"kind":"waiting","reason":"run"});
+        }
+        if let Some(item) = attention.iter().find(matches_job) {
+            return item.clone();
+        }
+        if self.state.paused() {
+            return json!({"kind":"paused","reason":self.state.mode});
+        }
+        if let Some(step) = active.iter().find(matches_job) {
+            if !live {
+                return json!({"kind":"paused","nodeId":step["nodeId"],"reason":"no driver, resume for reconciliation"});
+            }
+            return json!({"kind":"running","nodeId":step["nodeId"],"durationMs":step["durationMs"]});
         }
 
+        let waits = self.state.waits.iter().filter(|(id, _)| belongs(id));
+        if let Some((node, reason)) = waits.min_by_key(|(_, reason)| {
+            reason
+                .strip_prefix("dependency ")
+                .or_else(|| reason.strip_prefix("call "))
+                .is_some_and(|parent| belongs(parent) && self.state.waits.contains_key(parent))
+        }) {
+            return json!({"kind":"waiting","nodeId":node,"reason":reason});
+        }
+        if let Some((node, Status::Held { reason })) = self
+            .state
+            .nodes
+            .iter()
+            .find(|(id, status)| belongs(id) && matches!(status, Status::Held { .. }))
+        {
+            return json!({"kind":"waiting","nodeId":node,"reason":reason});
+        }
+        json!({"kind":"waiting","reason":if live {"scheduler"} else {"resume"}})
+    }
+
+    pub fn summary(&self, id: &str, live: bool, now: u64) -> Value {
+        let attention = self.attention(live);
+        let durations = self.durations(self.observed_time(live, now));
+        let active: Vec<_> = self
+            .state
+            .nodes
+            .iter()
+            .filter_map(|(node, status)| {
+                let Status::Running { attempt_id } = status else {
+                    return None;
+                };
+                Some(
+                    json!({"nodeId":node,"jobId":self.plan.job(node),"attemptId":attempt_id,
+                "durationMs":durations.get(node).copied().unwrap_or_default()}),
+                )
+            })
+            .collect();
+        let progress = self.progress(None, &attention, &active, live);
         let running: Vec<_> = self.state.running().collect();
         let state = match self.state.result() {
             Status::Cancelled => "cancelled",
@@ -59,27 +164,42 @@ impl Session {
             _ => "running",
         };
         let mut summary = json!({
-            "state":state,"active":!self.closed(),"workflow":self.plan.workflow,
+            "state":state,"active":!self.closed(),"workflow":self.plan.workflow,"progress":progress,
             "mode":self.state.mode,"planVersion":self.plan.version,"storageVersion":super::FORMAT,
-            "cursor":self.history.len(),"attention":attention,"running":running,
+            "notifications":self.delivery_status(),
+            "cursor":self.history.len(),"attention":attention,"running":running,"executors":active,
             "unknown":self.state.unknown,"live":live,
-            "counts":{"nodes":self.plan.nodes.len(),"attempts":self.state.attempts.values().sum::<u64>(),
+            "counts":{"active":active.len(),"nodes":self.plan.nodes.len(),"attempts":self.state.attempts.values().sum::<u64>(),
             "succeeded":self.state.nodes.values().filter(|s|matches!(s,Status::Succeeded{..})).count(),
-            "requests":self.state.requests.len(),"repairs":self.state.repairs,"retries":self.state.retries}
+            "requests":if self.closed(){0}else{self.state.requests.len()},"repairs":self.state.repairs,"retries":self.state.retries}
         });
         if let Some(q) = &self.plan.queue {
             summary["planVersion"] = json!(q.revision);
-            summary["target"] = json!(q.target);
+            let mut queue = self.queue_view();
+            for key in ["jobs", "audits"] {
+                for job in queue[key].as_array_mut().unwrap() {
+                    let p = self.progress(job["jobId"].as_str(), &attention, &active, live);
+                    if p["kind"] == "waiting" {
+                        job["waitingFor"] = p["reason"].clone();
+                    }
+                    job["progress"] = p;
+                }
+            }
+            summary
+                .as_object_mut()
+                .unwrap()
+                .append(queue.as_object_mut().unwrap());
             if !self.state.begun() {
                 summary["state"] = json!("queued");
                 summary["active"] = json!(false);
-                summary["attention"] = json!([]);
                 summary["nextStep"] = json!(["run"]);
                 return summary;
             }
+        } else {
+            summary["jobs"] = json!([{"jobId":self.plan.job_id,"workflow":self.plan.workflow,"progress":progress}]);
         }
         if state == "cancelled" {
-            summary["reason"] = json!("run abandoned")
+            summary["reason"] = progress["reason"].clone();
         }
         if let Some(item) = attention.first() {
             summary["reason"] = item["reason"].clone();
@@ -95,7 +215,12 @@ impl Session {
                     "--json"
                 ])
             };
-            if item["requestId"].is_null() {
+            if item["requestId"].is_null()
+                && !self
+                    .state
+                    .replaced
+                    .contains(item["jobId"].as_str().unwrap_or(""))
+            {
                 summary["nextStep"] = json!(["resume", "--run", id]);
             }
         } else if !self.closed() {
@@ -111,8 +236,8 @@ impl Session {
         summary
     }
 
-    pub fn wait(&self, id: &str, live: bool, attention: bool) -> Option<(u8, Value)> {
-        let data = self.summary(id, live);
+    pub fn wait(&self, id: &str, live: bool, attention: bool, now: u64) -> Option<(u8, Value)> {
+        let data = self.summary(id, live, now);
         if self.closed() || attention && data["attention"][0].is_object() {
             return Some((self.exit_code(), data));
         }
@@ -173,8 +298,13 @@ impl Session {
                 }
             }
 
-            let mut info = json!({"state":self.state.nodes[&id],"waits":chain,"lastAttempt":self.state.latest.get(&id),
-                "currentTurn":self.state.turns.get(&id),"operation":self.plan.nodes[&id].uses});
+            let step = &self.plan.nodes[&id];
+            let mut info = json!({
+                "state":self.state.nodes[&id], "waits":chain, "lastAttempt":self.state.latest.get(&id),
+                "currentTurn":self.state.turns.get(&id), "operation":step.uses,
+                "planned":step, "executor":self.plan.definitions[&step.uses].operation,
+                "requestId":self.state.requests.values().find(|q| q.node_id == id && !self.closed()).map(|q| &q.request_id)
+            });
             if let Some(action) = self.state.latest.get(&id) {
                 info["message"] = json!(self.history.iter().rev().find_map(|r| match &r.event {
                     Event::Finished {
@@ -195,6 +325,19 @@ impl Session {
                     continue;
                 }
                 let mut verdicts = json!({});
+                let mut pending = Vec::new();
+                let used = self.state.repairs.get(author).copied().unwrap_or_default();
+                let (versions, current) =
+                    match (&self.state.nodes[author], self.state.turns.get(author)) {
+                        (Status::Succeeded { outputs }, _) => (Some(outputs), true),
+                        (
+                            _,
+                            Some(Turn::Repair {
+                                previous_outputs, ..
+                            }),
+                        ) => (Some(previous_outputs), false),
+                        _ => (None, false),
+                    };
                 for group in &review.groups {
                     for (check, port) in group {
                         let verdict = match &self.state.nodes[check] {
@@ -215,12 +358,17 @@ impl Session {
                                 _ => json!("pending"),
                             },
                         };
-                        verdicts[check] = json!({"output":port,"accepted":verdict,"status":self.state.nodes[check]});
+                        if current && verdict == "pending" {
+                            pending.push(check);
+                        }
+                        verdicts[check] = json!({"output":port,"accepted":verdict,"status":self.state.nodes[check],
+                            "version":versions.and_then(|v| v.get(port)).map(|m| m.version)});
                     }
                 }
 
                 info["review"] = json!({"author":author,"submission":self.state.nodes[author],
-                    "used":self.state.repairs.get(author).copied().unwrap_or_default(),"maxRepairs":review.max_repairs,
+                    "used":used,"remaining":review.max_repairs.saturating_sub(used),"maxRepairs":review.max_repairs,
+                    "current":current,"pending":pending,
                     "verdicts":verdicts,"groups":review.groups,"repair":self.state.turns.get(author)});
             }
             nodes[&id] = info;

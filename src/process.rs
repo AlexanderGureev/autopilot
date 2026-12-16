@@ -366,7 +366,6 @@ pub(crate) struct Processes {
     root: PathBuf,
     providers: Map<Provider>,
     signals: Signals,
-    started: Instant,
     running: Map<Running>,
     ready: VecDeque<Event>,
     cancelling: bool,
@@ -379,7 +378,6 @@ impl Processes {
             root,
             providers,
             signals: Signals::new([SIGINT, SIGTERM, SIGCHLD])?,
-            started: Instant::now(),
             running: Map::new(),
             ready: VecDeque::new(),
             cancelling: false,
@@ -424,6 +422,10 @@ impl Processes {
 }
 
 impl Runtime for Processes {
+    fn now(&self) -> Result<u64, String> {
+        crate::app::now()
+    }
+
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
         match intent {
             Intent::Start(action) => match Running::spawn(plan, action, self) {
@@ -483,10 +485,7 @@ impl Runtime for Processes {
                 .map_err(|e| e.to_string())?;
         }
 
-        Ok(Poll::Ready(
-            self.started.elapsed().as_millis() as u64,
-            Box::new(event),
-        ))
+        Ok(Poll::Ready(Box::new(event)))
     }
 }
 

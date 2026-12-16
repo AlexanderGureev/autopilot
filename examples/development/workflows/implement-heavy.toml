@@ -1,4 +1,5 @@
 version = 1
+description = "Две рецензии дерева до проверки, аудит кандидата до доставки"
 inputs = ["spec", "base"]
 
 [[nodes]]
@@ -6,7 +7,7 @@ id = "impl"
 uses = "implementation@1"
 inputs.spec = { from = "input.spec" }
 inputs.base = { from = "input.base" }
-maxRepairs = 2
+maxRepairs = 1
 
 [[nodes]]
 id = "architecture"

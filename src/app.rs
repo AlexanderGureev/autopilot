@@ -1,3 +1,4 @@
+mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;
 pub(crate) mod specs;
@@ -9,6 +10,7 @@ use crate::core::{State, decide};
 pub(crate) trait Storage {
     fn read(&self, id: &str) -> Result<Session, String>;
     fn version(&self, id: &str) -> Result<usize, String>;
+    fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String>;
     fn append(
         &mut self,
         run: &str,
@@ -18,7 +20,25 @@ pub(crate) trait Storage {
     ) -> Result<(), String>;
 }
 
-pub(crate) const FORMAT: u32 = 2;
+pub(crate) const FORMAT: u32 = 3;
+
+pub(crate) type Channel = fn(&str) -> Result<(), String>;
+
+type Task = (String, std::thread::JoinHandle<Result<(), String>>);
+
+pub(crate) struct Journal<'a> {
+    storage: &'a mut dyn Storage,
+    channels: Map<Channel>,
+    pending: Option<Vec<Task>>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(crate) enum Delivery {
+    Unknown,
+    Delivered,
+    Failed { message: String },
+}
 
 pub(crate) use crate::core::{
     Action, Answer, Archive, Catalog, Diagnostics, Edit, Edition, Event, Fact, InputSchema, Intent,
@@ -31,12 +51,20 @@ pub(crate) trait Recovery {
 }
 
 pub(crate) enum Poll {
-    Ready(u64, Box<Event>),
+    Ready(Box<Event>),
     Pending,
     Yield,
 }
 
+pub(crate) fn now() -> Result<u64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_millis() as u64)
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) trait Runtime {
+    fn now(&self) -> Result<u64, String>;
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String>;
     fn next(&mut self) -> Result<Poll, String>;
 }
@@ -45,6 +73,9 @@ pub(crate) struct Session {
     pub plan: Plan,
     pub state: State,
     pub history: Vec<Record>,
+    active_ms: Map<u64>,
+    busy_ms: u64,
+    pub receipts: Map<Delivery>,
 }
 
 impl Session {
@@ -53,6 +84,9 @@ impl Session {
             plan,
             state: State::default(),
             history: Vec::new(),
+            active_ms: Map::new(),
+            busy_ms: 0,
+            receipts: Map::new(),
         }
     }
 
@@ -75,6 +109,39 @@ impl Session {
         self.state.closed()
     }
 
+    pub fn time(&self) -> u64 {
+        self.history.last().map_or(0, |r| r.time)
+    }
+
+    pub fn observed_time(&self, live: bool, now: u64) -> u64 {
+        if !live && !self.state.finished() {
+            self.time()
+        } else {
+            now
+        }
+    }
+
+    fn active_delta(&self, now: u64) -> u64 {
+        if self.state.paused() || self.state.finished() {
+            0
+        } else {
+            now.saturating_sub(self.time())
+        }
+    }
+
+    fn durations(&self, now: u64) -> Map<u64> {
+        let mut durations = self.active_ms.clone();
+        let delta = self.active_delta(now);
+        if delta != 0 {
+            for (node, status) in &self.state.nodes {
+                if matches!(status, Status::Running { .. }) {
+                    *durations.entry(node.clone()).or_default() += delta;
+                }
+            }
+        }
+        durations
+    }
+
     fn commit(
         &mut self,
         time: u64,
@@ -85,11 +152,16 @@ impl Session {
             return Err("non-monotonic time".into());
         }
 
-        let (state, record) = decide(&self.plan, &self.state, time, event)?;
+        let (state, mut record) = decide(&self.plan, &self.state, time, event)?;
+        let durations = self.durations(time);
+        let busy_ms = self.busy_ms + self.active_delta(time);
+        record.notifications = self.notices(&state, &record, &durations, busy_ms);
 
         self.history.try_reserve(1).map_err(|e| e.to_string())?;
         save(&self.plan, self.history.len(), &record)?;
 
+        self.active_ms = durations;
+        self.busy_ms = busy_ms;
         if let Event::Revise { plan, .. } = &record.event {
             self.plan = *plan.clone();
         }
@@ -175,28 +247,32 @@ pub(crate) fn preflight(plan: &Plan) -> Result<(), String> {
 impl Session {
     pub fn apply(
         &mut self,
-        db: &mut impl Storage,
+        db: &mut Journal,
         id: &str,
         event: Event,
-        elapsed: u64,
+        now: u64,
     ) -> Result<(), String> {
         loop {
-            if self.state.redundant(&event)? {
+            if self.state.redundant(&event)? || event == Event::Activity && !self.due(now) {
                 return Ok(());
             }
 
-            let time = self.history.last().map_or(elapsed, |r| r.time.max(elapsed));
+            let time = self.time().max(now);
             match self.commit(time, event.clone(), |plan, v, record| {
-                db.append(id, plan, v, record)
+                db.storage.append(id, plan, v, record)
             }) {
                 Err(e)
                     if e == "version conflict"
                         && !self.history.is_empty()
                         && !matches!(event, Event::Revise { .. } | Event::Begin { .. }) =>
                 {
-                    *self = db.read(id)?
+                    *self = db.storage.read(id)?
                 }
-                other => return other,
+                Ok(()) => {
+                    self.deliver(db, id);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -204,21 +280,47 @@ impl Session {
     fn reconcile(
         &mut self,
         runtime: &impl Recovery,
-        db: &mut impl Storage,
+        db: &mut Journal,
         id: &str,
         attempts: &[String],
     ) -> Result<(), String> {
+        // Process receipts may have been persisted in a different order
+        // from the node IDs. Credit only confirmed intervals before restart.
+        let mut facts = Vec::new();
         for attempt in attempts {
-            if let Some(fact) = runtime.reconcile(
-                &self.plan,
-                self.state
-                    .latest
-                    .values()
-                    .find(|a| &a.attempt_id == attempt)
-                    .ok_or("missing action")?,
-            )? {
-                self.apply(db, id, fact, 0)?;
-            }
+            let action = self
+                .state
+                .latest
+                .values()
+                .find(|a| &a.attempt_id == attempt)
+                .ok_or("missing action")?;
+            let Some(fact) = runtime.reconcile(&self.plan, action)? else {
+                continue;
+            };
+            let Event::Reconciled { diagnostics, .. } = &fact else {
+                return Err("expected reconciliation receipt".into());
+            };
+
+            let started = self
+                .history
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.actions
+                        .iter()
+                        .any(|intent| matches!(intent,Intent::Start(a) if &a.attempt_id == attempt))
+                })
+                .ok_or("missing issued attempt")?
+                .time;
+            let confirmed = started
+                .checked_add(diagnostics.duration_ms)
+                .ok_or("receipt time overflow")?;
+            facts.push((confirmed, fact));
+        }
+
+        facts.sort_by_key(|(time, _)| *time);
+        for (time, fact) in facts {
+            self.apply(db, id, fact, time)?;
         }
         Ok(())
     }
@@ -226,7 +328,20 @@ impl Session {
     pub fn execute(
         &mut self,
         runtime: &mut (impl Runtime + Recovery),
-        db: &mut impl Storage,
+        db: &mut Journal,
+        id: &str,
+        command: Event,
+    ) -> Result<(), String> {
+        db.pending = Some(Vec::new());
+        let result = self.drive(runtime, db, id, command);
+        self.collect(db, id, true);
+        result
+    }
+
+    fn drive(
+        &mut self,
+        runtime: &mut (impl Runtime + Recovery),
+        db: &mut Journal,
         id: &str,
         command: Event,
     ) -> Result<(), String> {
@@ -239,13 +354,13 @@ impl Session {
         if self.closed() {
             return Ok(());
         }
-        self.apply(db, id, command.clone(), 0)?;
+        self.apply(db, id, command.clone(), runtime.now()?)?;
 
-        let start = self.history.last().unwrap().time;
         let mut wake = matches!(command, Event::Resume);
         loop {
-            if db.version(id)? != self.history.len() {
-                *self = db.read(id)?;
+            self.collect(db, id, false);
+            if db.storage.version(id)? != self.history.len() {
+                *self = db.storage.read(id)?;
             }
 
             wake |= self.history[cursor..].iter().any(|r| {
@@ -268,18 +383,29 @@ impl Session {
                     .map(|node| self.state.unknown[node].clone())
                     .collect();
                 self.reconcile(runtime, db, id, &pending)?;
-                self.apply(db, id, Event::Wake, 0)?;
+                self.apply(db, id, Event::Wake, runtime.now()?)?;
                 wake = false;
                 continue;
             }
 
-            if self.state.running().all(|attempt| old.contains(attempt)) {
+            let idle = self.state.running().all(|attempt| old.contains(attempt));
+            if idle && db.pending.as_ref().is_none_or(Vec::is_empty) {
                 return Ok(());
             }
 
-            match runtime.next()? {
-                Poll::Ready(time, event) => self.apply(db, id, *event, start + time)?,
-                Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(20)),
+            // While a channel is finishing, the lease still promises that
+            // answers from another terminal will be picked up by this driver.
+            let poll = if idle { Poll::Pending } else { runtime.next()? };
+            match poll {
+                Poll::Ready(event) => self.apply(db, id, *event, runtime.now()?)?,
+                Poll::Pending => {
+                    let now = runtime.now()?;
+                    if self.due(now) {
+                        self.apply(db, id, Event::Activity, now)?;
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
                 Poll::Yield => return Ok(()),
             }
         }

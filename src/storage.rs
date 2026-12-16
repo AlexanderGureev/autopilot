@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use crate::app::{FORMAT, Plan, Record, Session, Storage};
+use crate::app::{Delivery, FORMAT, Map, Plan, Record, Session, Storage};
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
@@ -15,6 +15,10 @@ CREATE TABLE runs (
 CREATE TABLE history (
     run TEXT REFERENCES runs(id), seq INTEGER, record TEXT NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY(run, seq)
+) STRICT;
+CREATE TABLE deliveries (
+    run TEXT REFERENCES runs(id), key TEXT, receipt TEXT NOT NULL, digest BLOB NOT NULL,
+    PRIMARY KEY(run, key)
 ) STRICT;";
 
 pub(crate) struct Database {
@@ -128,6 +132,34 @@ impl Database {
         id.map(|id| self.load(&id).map(|s| (id, s))).transpose()
     }
 
+    pub fn refresh(&self, id: &str, session: &mut Session) -> Result<(), String> {
+        if self.version(id)? != session.history.len() {
+            *session = self.load(id)?;
+        } else if session.pending_receipts() {
+            session.receipts = self.receipts(id)?;
+        }
+        Ok(())
+    }
+
+    fn receipts(&self, id: &str) -> Result<Map<Delivery>, String> {
+        let db = self.connection.as_ref().ok_or("no runs")?;
+        let mut receipts = Map::new();
+        {
+            let mut query = db
+                .prepare("SELECT key,receipt,digest FROM deliveries WHERE run=?1")
+                .map_err(error)?;
+            let mut rows = query.query([id]).map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                receipts.insert(
+                    row.get(0).map_err(error)?,
+                    decode(row.get(1).map_err(error)?, row.get(2).map_err(error)?)?,
+                );
+            }
+        }
+
+        Ok(receipts)
+    }
+
     pub fn load(&self, id: &str) -> Result<Session, String> {
         let db = self.connection.as_ref().ok_or("no saved runs")?;
         let tx = db.unchecked_transaction().map_err(error)?;
@@ -164,8 +196,11 @@ impl Database {
             return Err(error("incomplete history"));
         }
 
+        let receipts = self.receipts(id)?;
         tx.commit().map_err(error)?;
-        Session::restore(plan, records)
+        let mut session = Session::restore(plan, records)?;
+        session.receipts = receipts;
+        Ok(session)
     }
 }
 
@@ -180,6 +215,17 @@ impl Storage for Database {
             .query_row("SELECT version FROM runs WHERE id=?1", [id], |r| r.get(0))
             .map_err(error)?;
         usize::try_from(v).map_err(error)
+    }
+
+    fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
+        let db = self.connection.as_ref().ok_or("storage is read only")?;
+        let text = serde_json::to_string(delivery).map_err(error)?;
+        db.execute(
+            "INSERT INTO deliveries VALUES (?1,?2,?3,?4)",
+            params![run, key, text, digest(&text)],
+        )
+        .map_err(error)?;
+        Ok(())
     }
 
     fn append(

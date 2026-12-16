@@ -27,6 +27,7 @@ pub(crate) struct Plan {
     pub inputs: Values,
     pub outputs: Map<String>,
     pub execution: Execution,
+    pub notifications: Notifications,
     pub resources: Map<usize>,
     pub definitions: Map<Definition>,
     pub nodes: Map<Step>,
@@ -204,6 +205,7 @@ pub(crate) enum Event {
     Stop,
     Resume,
     Wake,
+    Activity,
     Reconciled {
         #[serde(rename = "attemptId")]
         attempt_id: String,
@@ -302,6 +304,8 @@ pub(crate) struct Record {
     pub event: Event,
     pub changes: Map<Status>,
     pub actions: Vec<Intent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<Notice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -494,4 +498,38 @@ impl Plan {
             }
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Notifications {
+    pub channels: Names,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_running_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Notice {
+    #[serde(flatten)]
+    pub kind: NoticeKind,
+    pub job_id: Option<String>,
+    pub node_id: Option<String>,
+    pub duration_ms: u64,
+    pub last_activity: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum NoticeKind {
+    LongRunning { threshold_ms: u64 },
+    Decision { request_id: String },
+    Obstacle,
+    Failed,
+    Completed,
+    Cancelled,
 }

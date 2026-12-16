@@ -1136,7 +1136,7 @@ pub(crate) fn decide(
             }));
         }
         Event::Resume if state.mode != Mode::Abandon => state.resume(plan)?,
-        Event::Wake => {}
+        Event::Wake | Event::Activity => {}
         Event::Reconciled {
             attempt_id,
             outcome,
@@ -1193,6 +1193,7 @@ pub(crate) fn decide(
             event,
             changes,
             actions,
+            notifications: Vec::new(),
         },
     ))
 }
