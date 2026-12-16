@@ -8,6 +8,11 @@ die if exists $ENV{TEST_SECRET};
 die unless $ENV{AUTOPILOT_ROLE} eq "executor";
 
 my $codex = basename($0) eq "codex";
+if ($^O eq "darwin" && !$codex) {
+    die unless ($ENV{USER} // '') eq "autopilot-fixture";
+} else {
+    die if exists $ENV{USER};
+}
 if ($ARGV[-1] eq "--help") {
     print $codex ? "exec resume SESSION_ID --json --output-schema" : "--print --resume --output-format --json-schema";
     exit;

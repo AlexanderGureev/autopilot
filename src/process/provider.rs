@@ -12,9 +12,14 @@ pub(crate) enum Provider {
     Claude,
 }
 
-fn supports(program: &str, args: &[&str], flags: &[&str]) -> io::Result<String> {
+fn supports(
+    provider: Provider,
+    program: &str,
+    args: &[&str],
+    flags: &[&str],
+) -> io::Result<String> {
     let mut cmd = Command::new(program);
-    super::command::isolate(&mut cmd);
+    provider.isolate(&mut cmd);
     let mut file = tempfile::tempfile()?;
     let status = cmd
         .args(args)
@@ -44,6 +49,34 @@ fn supports(program: &str, args: &[&str], flags: &[&str]) -> io::Result<String> 
     }
 
     Ok(text)
+}
+
+// The raw result may contain account details. Only expose a known reason
+// and a numeric status. The complete response stays in the attempt directory.
+fn claude_error(value: &Value, exit_code: i32) -> String {
+    let status = value["api_error_status"].as_u64();
+    let missing = value["api_error"] == "no_credential"
+        || value["result"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Not logged in"));
+
+    let reason = match status {
+        _ if missing => "Not logged in. Выполните claude auth login.",
+        Some(401) => "HTTP 401. Проверьте claude auth status и выполните claude auth login.",
+        Some(403) => "HTTP 403. Проверьте права доступа к модели.",
+        Some(429) => "HTTP 429. Превышен лимит запросов.",
+        Some(code @ 400..=599) => {
+            return format!(
+                "Claude Code (exit {exit_code}). HTTP {code}. Подробности в каталоге попытки."
+            );
+        }
+        _ if value["api_error"] == "authentication_error" => {
+            "Ошибка авторизации. Проверьте claude auth status и выполните claude auth login."
+        }
+        _ => "Ошибка CLI. Подробности в stdout и stderr каталога попытки.",
+    };
+
+    format!("Claude Code (exit {exit_code}). {reason}")
 }
 
 // The outer object lets providers requiring an object root use a discriminated
@@ -76,6 +109,18 @@ fn schema(outputs: &Map<Value>) -> Value {
 }
 
 impl Provider {
+    pub(super) fn isolate(self, cmd: &mut Command) {
+        super::command::isolate(cmd);
+
+        // Claude Code on macOS uses USER to locate the signed-in account.
+        if cfg!(target_os = "macos")
+            && matches!(self, Self::Claude)
+            && let Some(user) = std::env::var_os("USER")
+        {
+            cmd.env("USER", user);
+        }
+    }
+
     pub(super) fn command(
         self,
         plan: &Plan,
@@ -127,12 +172,13 @@ impl Provider {
         match self {
             Self::Codex => {
                 let help = supports(
+                    self,
                     executor,
                     &["exec"],
                     &["--json", "--output-schema", "resume"],
                 )?;
                 if args.iter().any(|arg| arg == "resume") {
-                    supports(executor, &["exec", "resume"], &["SESSION_ID"])?;
+                    supports(self, executor, &["exec", "resume"], &["SESSION_ID"])?;
                 }
                 if help.contains("--skip-git-repo-check") {
                     args.insert(1, "--skip-git-repo-check".into());
@@ -140,6 +186,7 @@ impl Provider {
             }
             Self::Claude => {
                 supports(
+                    self,
                     executor,
                     &[],
                     &["--print", "--output-format", "--json-schema", "--resume"],
@@ -168,19 +215,25 @@ impl Provider {
         self,
         stdout: &str,
         expected: Option<&str>,
+        exit_code: i32,
     ) -> Result<(String, String), String> {
         let parse = protocol::object;
         let (id, result) = match self {
             Self::Claude => {
-                let value = parse(stdout)?;
-                if value["is_error"] == true {
-                    return Err(format!("Claude failed: {}", value["result"]));
+                let value = parse(stdout).map_err(|_| {
+                    format!("Claude Code (exit {exit_code}). Некорректный JSON в stdout.")
+                })?;
+                if exit_code != 0 || value["is_error"] == true {
+                    return Err(claude_error(&value, exit_code));
                 }
 
                 (
                     value["session_id"].clone(),
                     value["structured_output"].clone(),
                 )
+            }
+            Self::Codex if exit_code != 0 => {
+                return Err(format!("Codex CLI exited with code {exit_code}"));
             }
             Self::Codex => {
                 let mut id = Value::Null;

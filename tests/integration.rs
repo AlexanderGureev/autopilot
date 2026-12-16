@@ -764,7 +764,8 @@ sleep 120 unless -e "ok";
     assert_eq!(fs::read_to_string(&trace).unwrap().lines().count(), 2);
 }
 
-// These faults occur in the provider envelope before protocol validation.
+// Simulation cannot see the provider's real exit code alongside the JSON
+// envelope, or check which environment survived the launcher and resume.
 fn invalid_provider(dir: &Sandbox) {
     fs::create_dir(dir.root.path().join("no-tools")).unwrap();
     let path = dir.root.path().join("no-tools/claude");
@@ -772,6 +773,16 @@ fn invalid_provider(dir: &Sandbox) {
 use JSON::PP;
 if ($ARGV[0] eq "--help") { print "--print --output-format --json-schema --resume";exit }
 my $q=decode_json(do {local $/;<STDIN>})->{request};
+if ($q->{nodeId} eq "login" || $q->{nodeId} eq "denied") {
+    print encode_json({type=>"result",is_error=>JSON::PP::true,
+        api_error=>"no_credential",result=>"Not logged in - never-record-901487"});
+    exit($q->{nodeId} eq "login" ? 1 : 0);
+}
+if ($q->{nodeId} eq "busy") {
+    print encode_json({type=>"result",is_error=>JSON::PP::true,
+        api_error_status=>429,result=>"never-record-901487"});
+    exit 1;
+}
 my $keys=$q->{nodeId} eq "bad"?'"accepted":false,"accepted":true':'"accepted":true';
 print '{"type":"result","session_id":"shared","structured_output":{"status":"completed","message":"ok","outputs":{'.$keys.'}}}';
 "#);
@@ -789,6 +800,43 @@ kind="command"
 argv=["/bin/echo","ok"]
 "#,
     );
+    dir.write(
+        "workflows/errors.toml",
+        r#"version=1
+[[nodes]]
+id="login"
+uses="provider@1"
+[[nodes]]
+id="denied"
+uses="provider@1"
+[[nodes]]
+id="busy"
+uses="provider@1"
+"#,
+    );
+    let failed = dir.cli(&["run", "--workflow", "errors"], 1);
+    let id = failed["runId"].as_str().unwrap();
+    let nodes = &failed["data"]["state"]["nodes"];
+    for node in ["login", "denied"] {
+        let reason = nodes[node]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("Not logged in") && reason.contains("claude auth login"),
+            "{reason}"
+        );
+        assert!(
+            dir.cli(&["why", node, "--run", id], 0)
+                .to_string()
+                .contains(reason)
+        );
+    }
+    assert!(nodes["busy"]["reason"].as_str().unwrap().contains("429"));
+    assert!(
+        dir.cli(&["logs", "login", "--run", id], 0)
+            .to_string()
+            .contains("claude auth login")
+    );
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
     dir.write(
         "workflows/session.toml",
         r#"version=1

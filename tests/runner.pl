@@ -3,6 +3,7 @@ use warnings;
 use JSON::PP;
 
 die if exists $ENV{TEST_SECRET};
+die if exists $ENV{USER};
 die unless @ARGV == 3 && $ARGV[0] eq 'two words' && $ARGV[1] eq '$(touch unexpected)' && $ARGV[2] eq '';
 
 # Both pipes must drain before the program can consume the large request.

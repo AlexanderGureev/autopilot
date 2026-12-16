@@ -58,6 +58,7 @@ impl Sandbox {
             .env("PATH", self.root.path().join("no-tools"))
             .env("HOME", self.home.path())
             .env("TMPDIR", self.root.path())
+            .env("USER", "autopilot-fixture")
             .env("TEST_SECRET", "never-record-901487")
             .current_dir(self.root.path())
             .stdin(Stdio::null())

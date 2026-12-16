@@ -136,7 +136,11 @@ impl Running {
             .arg(if provider.is_some() { "agent" } else { "argv" })
             .arg(command.get_program())
             .args(command.get_args());
-        isolate(&mut gate);
+        match provider {
+            Some(provider) => provider.isolate(&mut gate),
+            None => isolate(&mut gate),
+        }
+
         gate.current_dir(&plan.workspace)
             .process_group(0)
             .stdin(Stdio::piped())
@@ -266,7 +270,7 @@ impl Running {
             });
         }
 
-        if self.stopping || status.code().is_none() {
+        let Some(exit_code) = status.code().filter(|_| !self.stopping) else {
             return Ok(Event::Finished {
                 attempt_id: attempt,
                 outcome: Outcome::Unknown {
@@ -274,7 +278,7 @@ impl Running {
                 },
                 diagnostics,
             });
-        }
+        };
 
         let limit = if self.external { RESPONSE } else { PREVIEW };
 
@@ -297,10 +301,8 @@ impl Running {
             });
         }
 
-        if let Some(provider) = self.provider
-            && status.success()
-        {
-            match provider.parse(&diagnostics.stdout, self.expected.as_deref()) {
+        if let Some(provider) = self.provider {
+            match provider.parse(&diagnostics.stdout, self.expected.as_deref(), exit_code) {
                 Ok((id, payload)) => {
                     diagnostics.session = Some(id);
                     diagnostics.stdout = payload;
