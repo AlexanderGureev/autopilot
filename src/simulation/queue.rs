@@ -537,12 +537,18 @@ fn reviews(seed: u64) -> Result<Session, String> {
             && authors[1].session == authors[2].session,
         "repair session",
     )?;
-    ensure(
-        s.agent_attempt("J1/impl")
-            .is_some_and(|a| a.id == authors[2].attempt_id)
-            && s.agent_attempt("J1/verify").is_none(),
-        "agent view follows the last repair across Git phases",
-    )?;
+    for (node, phase) in [("J1/impl", Author), ("J1/verify", Verify)] {
+        let step = s.step(node);
+        let selected = &step.attempts[step.preferred().ok_or("missing process")?];
+        ensure(
+            selected.action.attempt_id == actions(&s, phase).last().unwrap().attempt_id
+                && matches!(
+                    step.attempts.last().unwrap().source,
+                    crate::app::steps::Source::Git
+                ),
+            "follow last process across Git phases",
+        )?;
+    }
     ensure(
         matches!(&authors[1].turn,Turn::Repair{repair,..} if repair.len()==2)
             && matches!(&authors[2].turn,Turn::Repair{repair,..} if repair[0].message.contains("stderr diagnostic")),
@@ -720,8 +726,19 @@ fn barriers(seed: u64) -> Result<Session, String> {
 fn candidates(seed: u64) -> Result<Session, String> {
     let mut last = None;
     for mode in [
-        "known", "already", "reject", "conflict", "manual", "exhaust", "defect", "install",
-        "prepare", "question", "drift", "stopped",
+        "known",
+        "already",
+        "reject",
+        "conflict",
+        "manual",
+        "exhaust",
+        "defect",
+        "install",
+        "prepare",
+        "question",
+        "drift",
+        "changed-author",
+        "stopped",
     ] {
         let mut project = PROJECT.to_owned();
         if mode == "manual" {
@@ -758,6 +775,11 @@ fn candidates(seed: u64) -> Result<Session, String> {
                     fact(Fact::Defect("missing evidence".into()))
                 }
                 Checkout if mode == "drift" => fact(Fact::Changed("spec changed".into())),
+                Capture if mode == "changed-author" => fact(Fact::Changed("spec changed".into())),
+                Author if mode == "changed-author" => Outcome::Completed {
+                    message: "previous workflow diagnostic".into(),
+                    outputs: Map::new(),
+                },
                 Prepare
                     if mode == "prepare"
                         || mode == "install" && a.node_id.ends_with("/candidate") =>
@@ -844,7 +866,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                     "resolve answer",
                 )?;
             }
-            "drift" => {
+            "drift" | "changed-author" => {
                 ensure(
                     s.state
                         .requests
@@ -862,17 +884,49 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 })?;
                 answer(&mut s, Answer::Approve)?;
                 ensure(s.state.replaced.contains("J1"), "replacement not held")?;
+                let prior = actions(&s, Author).first().map(|a| a.attempt_id.clone());
                 select(
                     &mut s,
                     &c,
                     Add {
                         replace: true,
+                        workflow: (mode == "changed-author").then(|| "implement-heavy".into()),
                         ..add(&["010"])
                     },
                 )?;
+                let check = |s: &Session| -> Result<(), String> {
+                    let Some(prior) = prior.as_deref() else {
+                        return ensure(
+                            s.step("J1/@base").questions.is_empty(),
+                            "checkout inherited question",
+                        );
+                    };
+                    ensure(
+                        s.step("J1/impl").questions.is_empty()
+                            && s.step("J1/impl")
+                                .attempts
+                                .iter()
+                                .all(|a| a.action.attempt_id != prior)
+                            && s.logs("J1", 100)?.as_array().unwrap().iter().any(|l| {
+                                l["attemptId"] == prior
+                                    && l["line"] == "previous workflow diagnostic"
+                            }),
+                        "replacement crossed generation or erased logs",
+                    )
+                };
+                ensure(
+                    s.step("J1/impl").preferred().is_none(),
+                    "replacement inherited attempt",
+                )?;
+                check(&s)?;
                 restart(&mut s)?;
                 settle(&mut s, seed)?;
-                ensure(s.exit_code() == 0, "explicit replace")?;
+                s = Session::restore(s.plan.clone(), s.history.clone())?;
+                check(&s)?;
+                ensure(
+                    s.exit_code() == 0 && s.step("J1/impl").preferred().is_some(),
+                    "explicit replace",
+                )?;
             }
             "stopped" => {
                 send(&mut s, Event::Stop)?;
@@ -1582,6 +1636,10 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
 
     send(&mut s, Event::Pause)?;
+    ensure(
+        s.step("J1/@base").attempts.len() == 1 && s.step("J3/report").preferred().is_none(),
+        "pause changed visible attempts",
+    )?;
     let paused = s.summary("run", true, 5000);
     ensure(
         paused["progress"]["kind"] == "paused" && paused["running"] == running["running"],
@@ -1591,6 +1649,19 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
 
     prepare_reports(&mut s)?;
     let first = s.state.latest["J1/report"].clone();
+    let before = s.report();
+    for node in ["J1/report", "J2/report"] {
+        let step = s.step(node);
+        ensure(
+            step.attempts[step.preferred().ok_or("missing report")?]
+                .action
+                .attempt_id
+                == s.state.latest[node].attempt_id
+                && step.attempts.iter().all(|a| a.action.node_id == node),
+            "mixed report steps",
+        )?;
+    }
+    ensure(before == s.report(), "view changed execution")?;
     let mut failed_run = Memory::snapshot(&s).read("run")?;
     finish(&mut failed_run, &first, failed())?;
     let failure = failed_run

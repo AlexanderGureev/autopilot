@@ -6,7 +6,7 @@ use super::frame::*;
 use super::graph::{Graph, Row};
 use super::pages::{self, Item};
 use super::paint::*;
-use super::{Browser, Failure, Page, Prompt, ReadAgent};
+use super::{Browser, Failure, Open, Page, Prompt};
 use crate::app::{Event, Operation, Session, Status};
 
 impl Frame<'_> {
@@ -506,47 +506,11 @@ impl Browser {
         lines
     }
 
-    pub(super) fn draw(
-        &mut self,
-        s: &Session,
-        id: &str,
-        live: bool,
-        c: Canvas,
-        tick: usize,
-        read_agent: ReadAgent,
-    ) -> Result<Vec<String>, Failure> {
-        self.layout(s)?;
-        if matches!(self.page, Page::Question(None)) && !s.closed() {
-            self.page = Page::Question(s.state.requests.keys().next().cloned());
-        }
-
-        let now = crate::app::now()?;
-        let time = s.observed_time(live, now);
-        let start = s
-            .history
-            .iter()
-            .find(|r| matches!(r.event, Event::Begin { .. }));
-        let end = if live && !s.closed() { time } else { s.time() };
-        let heading = self
-            .graphs
-            .get(self.task)
-            .filter(|_| self.revision.is_some() && matches!(self.page, Page::Graph | Page::Details))
-            .map(|g| g.id.clone());
-        let frame = Frame {
-            s,
-            canvas: c,
-            live,
-            tick,
-            status: s.summary(id, live, now),
-            elapsed: elapsed(start.map_or(0, |r| end.saturating_sub(r.time))),
-            durations: s.durations(time),
-            heading: heading.as_deref(),
-        };
-
+    pub(super) fn focus(&mut self, s: &Session, status: &serde_json::Value) {
         if let Some(graph) = self.graphs.get(self.task) {
             let contains = |id: &str| graph.rows.iter().any(|r| r.id == id);
             if self.follow || !contains(&self.selected) {
-                let focus = frame.job(self.task)["progress"]["nodeId"]
+                let focus = super::frame::job(status, self.task)["progress"]["nodeId"]
                     .as_str()
                     .filter(|id| contains(id))
                     .or_else(|| {
@@ -570,9 +534,49 @@ impl Browser {
                 self.selected = focus.unwrap_or_default().to_owned();
             }
         }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        s: &Session,
+        id: &str,
+        live: bool,
+        c: Canvas,
+        tick: usize,
+        open: Open,
+    ) -> Result<Vec<String>, Failure> {
+        if matches!(self.page, Page::Question(None)) && !s.closed() {
+            self.page = Page::Question(s.state.requests.keys().next().cloned());
+        }
+
+        let now = crate::app::now()?;
+        let time = s.observed_time(live, now);
+        let start = s
+            .history
+            .iter()
+            .find(|r| matches!(r.event, Event::Begin { .. }));
+        let end = if live && !s.closed() { time } else { s.time() };
+        let heading = self
+            .graphs
+            .get(self.task)
+            .filter(|_| self.revision.is_some() && matches!(self.page, Page::Graph | Page::Details))
+            .map(|g| g.id.clone());
+        let frame = Frame {
+            s,
+            canvas: c,
+            live,
+            tick,
+            now,
+            status: s.summary(id, live, now),
+            elapsed: elapsed(start.map_or(0, |r| end.saturating_sub(r.time))),
+            durations: s.durations(time),
+            heading: heading.as_deref(),
+        };
+
+        self.focus(s, &frame.status);
 
         let size = match (Size::of(c), &self.page) {
-            (Size::Large, Page::Agent(_)) => Size::Medium,
+            (Size::Large, Page::Session(_)) => Size::Medium,
             (size, _) => size,
         };
         // Small screens keep the graph and drop the tabs: the page title and
@@ -591,8 +595,8 @@ impl Browser {
             self.queue_lines(&frame, space)
         } else if matches!(self.page, Page::Graph) {
             self.graph_lines(&frame, space)
-        } else if matches!(self.page, Page::Agent(_)) {
-            self.agent_lines(&frame, space, id, read_agent)
+        } else if let Page::Session(view) = &mut self.page {
+            view.render(&frame, space, id, open, &self.selected, &mut self.scroll)
         } else {
             let (title, note, items) = self.page_items(&frame, id);
             let rows = pages::paint(&items, c);
@@ -901,31 +905,30 @@ impl Browser {
                 ],
                 Page::Graph => {
                     let group = !self.selected.is_empty() && s.plan.is_call(&self.selected);
-                    let agent = s.agent_attempt(&self.selected).is_some();
                     let mut keys = vec![
                         ("↑↓", "Выбор"),
                         (
                             "Enter",
                             if group {
                                 "Группа"
-                            } else if agent {
-                                "Сессия"
                             } else {
-                                "Детали"
+                                "Сессия"
                             },
                         ),
+                        ("d", "Детали"),
                     ];
-                    if agent {
-                        keys.push(("d", "Детали"));
-                    }
                     if s.plan.queue.is_some() {
                         keys.push(("Esc", "Очередь"));
                     }
                     keys
                 }
-                Page::Agent(_) => vec![
+                Page::Session(_) if !s.state.latest.contains_key(&self.selected) => {
+                    vec![("Esc", "Граф"), ("↑↓", "Прокрутка"), ("d", "Детали")]
+                }
+                Page::Session(_) => vec![
+                    ("[ ]", "Попытка"),
+                    ("G", "Слежение"),
                     ("↑↓", "Прокрутка"),
-                    ("G", "В конец"),
                     ("Esc", "Граф"),
                     ("d", "Детали"),
                 ],
@@ -994,7 +997,7 @@ impl Browser {
         let s = frame.s;
         let node = &self.selected;
         match &self.page {
-            Page::Queue | Page::Graph | Page::Agent(_) => unreachable!(),
+            Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
             Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame, run)),
             Page::Error(e) => (
                 "Ошибка".into(),

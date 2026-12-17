@@ -227,6 +227,22 @@ fn reviews(seed: u64) -> Result<Session, String> {
         question.message == "Разрешить экспорт этой редакции?"
             && question.inputs["subject"] == accepted
     );
+    let approval = s.step("approve");
+    require!(
+        approval.preferred().is_none()
+            && approval.questions.len() == 1
+            && approval.questions[0]
+                .approval
+                .as_ref()
+                .is_some_and(|(_, revision)| revision.ends_with(&format!(":{}", accepted.version)))
+    );
+    let mut withdrawn = Session::restore(s.plan.clone(), s.history.clone())?;
+    send(&mut withdrawn, Event::Cancel)?;
+    require!(matches!(
+        withdrawn.step("approve").questions[0].resolution(&withdrawn),
+        Some((_, None))
+    ));
+
     require!(decide(&mut s, "approve", Answer::Text("yes".into())).is_err());
     let rejection = decide(&mut s, "approve", Answer::Reject)?;
     require!(s.state.finished() && s.state.requests.is_empty());
@@ -246,6 +262,19 @@ fn reviews(seed: u64) -> Result<Session, String> {
 
     decide(&mut s, "approve", Answer::Approve)?;
     resume(&mut s)?;
+    let approval = s.step("approve");
+    require!(
+        approval.attempts.is_empty()
+            && approval.questions.len() == 2
+            && matches!(
+                approval.questions[0].resolution(&s),
+                Some((_, Some(Answer::Reject)))
+            )
+            && matches!(
+                approval.questions[1].resolution(&s),
+                Some((_, Some(Answer::Approve)))
+            )
+    );
     require!(action(&s, "export")?.inputs["document"] == accepted);
     finish(&mut s, "export", json!({}))?;
     require!(s.exit_code() == 0 && s.state.attempts["left"] == 1 && s.state.attempts["right"] == 1);
@@ -826,6 +855,51 @@ argv=["ask"]
 "#;
     let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
     let c = Catalog::read(config, &Map::from([("question".into(), graph.into())]))?;
+    let schema = config.to_owned() + "outputs.value={type='string'}\n";
+    let schema = Catalog::read(&schema, &Map::from([("question".into(), graph.into())]))?;
+    let mut retry = Session::new(schema.plan("/simulation".into(), "question", None)?);
+    send(
+        &mut retry,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    for value in [json!(42), json!("ok")] {
+        let reply = protocol::finished(
+            action(&retry, "ask")?.attempt_id.clone(),
+            true,
+            Diagnostics {
+                stdout: json!({"status":"completed","message":"done","outputs":{"value":value}})
+                    .to_string(),
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            None,
+        );
+        send(&mut retry, reply)?;
+        if value == 42 {
+            require!(retry.exit_code() == 1);
+            resume(&mut retry)?;
+            decide(&mut retry, "ask", Answer::Approve)?;
+            resume(&mut retry)?;
+        }
+    }
+    restart(&mut retry)?;
+    let before = retry.report();
+    let step = retry.step("ask");
+    require!(retry.exit_code() == 0 && step.attempts.len() == 2 && step.preferred() == Some(1));
+    let first = step.attempts[0].result.ok_or("missing refusal")?;
+    require!(
+        matches!(first.outcome, Outcome::Completed { .. })
+            && first.diagnostics.exit_code == Some(0)
+            && matches!(&first.record.changes["ask"],crate::app::Status::Failed{reason} if reason.contains("outputs.value"))
+            && matches!(
+                step.attempts[1].result.unwrap().record.changes["ask"],
+                crate::app::Status::Succeeded { .. }
+            )
+            && retry.report() == before
+    );
+
     let mut concurrent = Session::new(c.plan("/simulation".into(), "question", None)?);
     let mut db = super::Memory::snapshot(&concurrent);
     db.answer_during_notification = Some("owner".into());
@@ -888,6 +962,7 @@ argv=["ask"]
     require!(s.wait("r", false, false, 0).is_none());
     let late = finish(&mut s, "right", json!({"notes":"late"}))?;
     require!(s.state.unknown["right"] == attempt && send(&mut s, late).is_err());
+    let stopped_at = s.time();
     let unknown = s.summary("r", false, s.time());
     require!(
         unknown["progress"]["kind"] == "needsAttention"
@@ -902,6 +977,12 @@ argv=["ask"]
     );
     restart(&mut s)?;
     resume(&mut s)?;
+    s.apply(
+        &mut super::Memory::snapshot(&s).journal(),
+        "r",
+        Event::Wake,
+        stopped_at + 3600000,
+    )?;
     decide(&mut s, "right", Answer::Approve)?;
     let mut runtime = super::Simulation::default();
     runtime.receipts.insert(
@@ -917,6 +998,15 @@ argv=["ask"]
     let mut db = super::Memory::snapshot(&s);
     s.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
     require!(s.state.attempts["right"] == 3);
+    let history = s.step("right");
+    require!(
+        history.attempts.len() == 3
+            && history.attempts[1].end() == Some(stopped_at)
+            && history.preferred() == Some(2)
+            && history.attempts[1]
+                .result
+                .is_some_and(|r| matches!(r.record.event, Event::Reconciled { .. }))
+    );
     send(&mut s, Event::Cancel)?;
     require!(!s.closed());
     respond(&mut s, "right", Outcome::Cancelled)?;

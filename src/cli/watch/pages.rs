@@ -48,8 +48,12 @@ pub(super) fn paint(items: &[Item], c: Canvas) -> Vec<String> {
                 }
             }
             Item::Key(key, text) => {
-                let pad = " ".repeat(20usize.saturating_sub(key.width()).max(2));
-                push(&mut rows, &[(BOLD, key), (PLAIN, &pad), (PLAIN, text)]);
+                let indent = 20.min(width / 2).max(key.width() + 1).min(width - 1);
+                for (i, line) in wrap(text, width - indent).iter().enumerate() {
+                    let key = if i == 0 { *key } else { "" };
+                    let pad = " ".repeat(indent.saturating_sub(key.width()));
+                    push(&mut rows, &[(BOLD, key), (PLAIN, &pad), (PLAIN, line)]);
+                }
             }
             Item::Text(style, value) => {
                 for text in wrap(value, width) {
@@ -215,8 +219,10 @@ pub(super) fn help(driver: bool, queue: bool) -> Vec<Item> {
     items.extend([
         Item::Key("← →", "Соседняя вкладка по кругу"),
         Item::Key("↑ ↓   j k", "Выбрать строку или прокрутить текст"),
-        Item::Key("Enter", "Открыть сессию агента, детали шага или группу"),
-        Item::Key("G", "К новым сообщениям в сессии агента"),
+        Item::Key("Enter", "Сессия шага или свернуть и раскрыть группу"),
+        Item::Key("[  ]", "Предыдущая и следующая попытка"),
+        Item::Key("G", "К концу ленты последнего процесса или операции"),
+        Item::Text(MUTED,"Выбор попытки или прокрутка вверх останавливают слежение. Сессия доступна только для чтения.".into()),
         Item::Key("g", "Граф и слежение за активным шагом"),
         Item::Key("f  d", "Полный план, детали шага"),
         Item::Key("Esc", "Назад на один уровень или отмена ввода"),
@@ -380,6 +386,16 @@ pub(super) fn details(frame: &Frame, id: &str) -> Result<Vec<Item>, String> {
         .filter_map(Value::as_str)
     {
         items.push(Item::Field("Ожидание".into(), MUTED, wait.into()));
+    }
+
+    let (inputs, outputs) = s.ports(id);
+    for (title, ports) in [("Входы", inputs), ("Выходы", outputs)] {
+        if !ports.is_empty() {
+            items.push(Item::Head(title.into()));
+            for (port, source) in ports {
+                items.push(Item::Text(PLAIN, format!("{port} ← {source}")));
+            }
+        }
     }
 
     let review = &info["review"];

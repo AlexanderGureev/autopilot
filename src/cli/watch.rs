@@ -1,13 +1,15 @@
-mod agent;
 mod frame;
 mod graph;
 mod marks;
 mod pages;
 mod paint;
 mod queue;
+mod session;
 mod view;
 
-use std::io::{self, IsTerminal, Read, Write};
+use super::terminal::{interactive, report, terminal};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -16,21 +18,12 @@ use serde_json::{Value, json};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Args, Command, Control, Decision, Failure, summary};
-use crate::app::{AgentAttempt, AgentOutput, Names, Session};
+use crate::app::{Names, Session, activity::Open};
 use graph::Graph;
 use paint::Canvas;
 
-type ReadAgent = fn(&str, AgentAttempt, Option<u64>) -> Result<Option<AgentOutput>, String>;
-
 fn io_error(e: impl std::fmt::Display) -> Failure {
     Failure::execution("watch", e.to_string())
-}
-
-fn interactive(machine: bool) -> bool {
-    !machine
-        && io::stdin().is_terminal()
-        && io::stdout().is_terminal()
-        && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
 }
 
 // Called once after preflight and then between driver polls. Closing the
@@ -39,19 +32,18 @@ pub(crate) fn launch<'a>(
     id: &'a str,
     machine: bool,
     mut apply: impl FnMut(Command, usize) -> Result<Value, Failure> + 'a,
-    read_agent: ReadAgent,
+    open: Open,
 ) -> impl FnMut(&Session) -> bool + 'a {
     let mut screen = None;
 
     move |s| {
         if !s.state.begun() {
             if interactive(machine) {
-                match Screen::open(true, read_agent) {
+                match Screen::open(true, open) {
                     Ok(view) => screen = Some(view),
-                    Err(e) => eprintln!("Autopilot · {}", e.message),
+                    Err(e) => report(&format!("Autopilot · {}\n", e.message)),
                 }
-            }
-            if screen.is_none() {
+            } else {
                 eprint!("{}", super::launch_plan(&s.plan));
             }
         }
@@ -62,9 +54,7 @@ pub(crate) fn launch<'a>(
         if s.closed() {
             let rows = view.ui.result_rows(s, view.canvas());
             drop(screen.take());
-            for row in rows {
-                println!("{row}");
-            }
+            report(&format!("{}\n", rows.join("\n")));
             return false;
         }
 
@@ -73,14 +63,14 @@ pub(crate) fn launch<'a>(
             Ok(false) => {
                 drop(screen.take());
                 if !s.state.finished() {
-                    eprintln!(
-                        "Выполнение продолжается. Для просмотра откройте ap watch --run {id}"
-                    );
+                    report(&format!(
+                        "Выполнение продолжается. Для просмотра откройте ap watch --run {id}\n"
+                    ));
                 }
             }
             Err(e) => {
                 drop(screen.take());
-                eprintln!("Autopilot · {}", e.message);
+                report(&format!("Autopilot · {}\n", e.message));
             }
         }
         false
@@ -94,7 +84,7 @@ pub(crate) fn watch(
     since: Option<usize>,
     mut refresh: impl FnMut(&mut Session) -> Result<bool, Failure>,
     mut apply: impl FnMut(Command, usize) -> Result<Value, Failure>,
-    read_agent: ReadAgent,
+    open: Open,
 ) -> Result<(), Failure> {
     if !interactive(machine) {
         let mut cursor = since;
@@ -125,7 +115,7 @@ pub(crate) fn watch(
     }
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
-    let mut screen = Screen::open(false, read_agent)?;
+    let mut screen = Screen::open(false, open)?;
 
     while signals.pending().next().is_none() {
         let live = refresh(s)?;
@@ -137,8 +127,11 @@ pub(crate) fn watch(
 }
 
 struct Screen {
+    terminal: File,
+    pending: Vec<u8>,
+    written: usize,
     saved: Termios,
-    read_agent: ReadAgent,
+    open: Open,
     ui: Browser,
     previous: Vec<String>,
     size: (u16, u16),
@@ -149,7 +142,8 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(driver: bool, read_agent: ReadAgent) -> Result<Self, Failure> {
+    fn open(driver: bool, open: Open) -> Result<Self, Failure> {
+        let terminal = terminal().map_err(io_error)?;
         let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
         let mut mode = saved.clone();
         mode.make_raw();
@@ -158,8 +152,11 @@ impl Screen {
         termios::tcsetattr(io::stdin(), OptionalActions::Now, &mode).map_err(io_error)?;
 
         let screen = Self {
+            terminal,
+            pending: b"\x1b[?1049h\x1b[?25l".to_vec(),
+            written: 0,
             saved,
-            read_agent,
+            open,
             ui: Browser {
                 driver,
                 follow: true,
@@ -172,7 +169,6 @@ impl Screen {
             last: None,
             color: std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
         };
-        write!(io::stdout(), "\x1b[?1049h\x1b[?25l").map_err(io_error)?;
         Ok(screen)
     }
 
@@ -191,6 +187,25 @@ impl Screen {
         }
     }
 
+    fn flush_frame(&mut self) -> Result<(), Failure> {
+        if self.written < self.pending.len() {
+            match self.terminal.write(&self.pending[self.written..]) {
+                Ok(n) => self.written += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        if self.written == self.pending.len() {
+            self.pending.clear();
+            self.written = 0;
+        }
+        Ok(())
+    }
+
     fn update(
         &mut self,
         s: &Session,
@@ -205,14 +220,18 @@ impl Screen {
         // The intro plays once per screen. Later frames only matter while a
         // driver works: the clock, spinners and the signal in the logo move.
         let tick = (self.start.elapsed().as_millis() / paint::FRAME_MS) as usize;
-        let moving = live || tick < paint::INTRO;
+        let moving = live || tick < paint::INTRO || matches!(self.ui.page, Page::Session(_));
         let stamp = (
             s.history.len(),
             if moving { tick } else { paint::INTRO },
             live,
         );
 
-        if reset || self.last != Some(stamp) {
+        // Finish a partial escape sequence before drawing another frame.
+        // Skip stale frames but still handle keys and plan replacements.
+        self.flush_frame()?;
+        self.ui.layout(s)?;
+        if self.pending.is_empty() && (reset || self.last != Some(stamp)) {
             let mut output = Vec::new();
             if reset {
                 output.extend_from_slice(b"\x1b[2J");
@@ -220,22 +239,15 @@ impl Screen {
                 self.size = (size.ws_col, size.ws_row);
                 self.receipts = s.receipts.len();
             }
-            let rows = self
-                .ui
-                .draw(s, id, live, self.canvas(), tick, self.read_agent)?;
+            let rows = self.ui.draw(s, id, live, self.canvas(), tick, self.open)?;
             for (i, line) in rows.iter().enumerate() {
                 if self.previous.get(i) != Some(line) {
                     write!(output, "\x1b[{};1H{line}\x1b[K", i + 1).map_err(io_error)?;
                 }
             }
 
-            if !output.is_empty() {
-                let mut stdout = io::stdout().lock();
-                stdout
-                    .write_all(&output)
-                    .and_then(|_| stdout.flush())
-                    .map_err(io_error)?;
-            }
+            self.pending = output;
+            self.flush_frame()?;
             self.previous = rows;
             self.last = Some(stamp);
         }
@@ -258,14 +270,24 @@ impl Screen {
             }
             self.ui.escape = Escape::None;
         }
-        for &key in &keys[..n] {
+        for (index, &key) in keys[..n].iter().enumerate() {
             if key == 3 && self.ui.driver {
                 // Raw mode disables VINTR. Use the usual process cancellation path.
                 nix::sys::signal::raise(nix::sys::signal::Signal::SIGINT).map_err(io_error)?;
                 break;
             }
+            let was_following = matches!(self.ui.page, Page::Graph) && self.ui.follow;
             if !self.ui.key(key, s, id, live, apply) {
                 return Ok(false);
+            }
+            // An Enter in the same read as g or a task selection must
+            // operate on the graph we just opened.
+            if index + 1 < n
+                && !was_following
+                && matches!(self.ui.page, Page::Graph)
+                && self.ui.follow
+            {
+                self.ui.focus(s, &s.summary(id, live, crate::app::now()?));
             }
         }
         Ok(true)
@@ -274,13 +296,19 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        if let Err(e) = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.saved) {
-            eprintln!("Autopilot: {e}");
-        }
-        if let Err(e) =
-            write!(io::stdout(), "\x1b[0m\x1b[?25h\x1b[?1049l").and_then(|_| io::stdout().flush())
+        let restored = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.saved);
+        let leave = b"\x1b[0m\x1b[?25h\x1b[?1049l";
+        if let Err(e) = self.terminal.write_all(leave)
+            && e.kind() == io::ErrorKind::WouldBlock
         {
-            eprintln!("Autopilot: {e}");
+            // The terminal cannot display the last frame. Discard the
+            // pending screen bytes to leave room for cursor restoration.
+            if termios::tcflush(&self.terminal, termios::QueueSelector::OFlush).is_ok() {
+                let _ = self.terminal.write_all(leave);
+            }
+        }
+        if let Err(e) = restored {
+            let _ = writeln!(self.terminal, "Autopilot · {e}");
         }
     }
 }
@@ -293,20 +321,10 @@ enum Page {
     Overview,
     Plan,
     Details,
-    Agent(Transcript),
+    Session(Box<session::Transcript>),
     Help,
     Question(Option<String>),
     Error(String),
-}
-
-#[derive(Default)]
-struct Transcript {
-    scrolled: bool,
-    attempt: String,
-    session: Option<String>,
-    bytes: Option<u64>,
-    width: usize,
-    rows: Vec<String>,
 }
 
 enum Prompt {
@@ -351,7 +369,7 @@ impl Browser {
         } else {
             vec![graph, (b'o', "Сводка", matches!(self.page, Page::Overview))]
         };
-        if matches!(self.page, Page::Agent(_)) {
+        if matches!(self.page, Page::Session(_)) {
             let index = tabs.iter().position(|t| t.0 == b'g').unwrap();
             tabs.insert(index + 1, (b'\r', "Сессия", true));
         }
@@ -399,11 +417,21 @@ impl Browser {
 
         let graphs = Graph::layout(&s.plan, &self.folded)?;
         let current = self.graphs.get(self.task);
-        let index = current.and_then(|g| graphs.iter().position(|next| next.id == g.id));
+        let index = current.and_then(|g| {
+            graphs.iter().position(|next| {
+                next.id == g.id
+                    && next.generation == g.generation
+                    && (!matches!(self.page, Page::Session(_))
+                        || next.steps.contains(&self.selected))
+            })
+        });
 
         if let Some(index) = index {
             self.task = index;
         } else {
+            self.prompt = None;
+            self.line.clear();
+            self.message.clear();
             self.select_task(self.task.min(graphs.len().saturating_sub(1)));
             if revision.is_some() && (!first || graphs.len() != 1) {
                 self.page = Page::Queue;
@@ -441,7 +469,7 @@ impl Browser {
         } else {
             self.page = match self.page {
                 Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
-                Page::Details | Page::Agent(_) => Page::Graph,
+                Page::Details | Page::Session(_) => Page::Graph,
                 _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
                 _ => Page::Graph,
             };
@@ -547,16 +575,19 @@ impl Browser {
                     self.message.clear();
                 }
             }
-            b'j' => self.scroll += 1,
-            b'k' => {
-                if let Page::Agent(view) = &mut self.page {
-                    view.scrolled = true;
+            b'j' | b'k' => {
+                self.scroll = if key == b'j' {
+                    self.scroll + 1
+                } else {
+                    self.scroll.saturating_sub(1)
+                };
+                if let Page::Session(view) = &mut self.page {
+                    view.scroll(self.scroll);
                 }
-                self.scroll = self.scroll.saturating_sub(1);
             }
-            b'G' => {
-                if let Page::Agent(view) = &mut self.page {
-                    view.scrolled = false;
+            b'[' | b']' | b'G' => {
+                if let Page::Session(view) = &mut self.page {
+                    view.navigate(key, &s.step(&self.selected));
                 }
             }
             b'\r' | b'\n' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
@@ -570,11 +601,7 @@ impl Browser {
                         Err(message) => self.page = Page::Error(message),
                     }
                 } else {
-                    self.page = if s.agent_attempt(&self.selected).is_some() {
-                        Page::Agent(Transcript::default())
-                    } else {
-                        Page::Details
-                    };
+                    self.page = Page::Session(Box::default());
                     self.scroll = 0;
                 }
             }

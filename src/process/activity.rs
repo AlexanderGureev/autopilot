@@ -1,63 +1,25 @@
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-
 use serde_json::Value;
 
-use super::{Provider, files};
-use crate::app::{Activity, AgentOutput};
+use super::Provider;
+use crate::app::activity::{Activity, Batch, Entry};
 
-// A view of the selected attempt's private stdout. Never read the child's
-// pipe here or use these unconfirmed events to decide the outcome.
 impl Provider {
-    pub(crate) fn output(
-        self,
-        root: &Path,
-        attempt: &str,
-        seen: Option<u64>,
-    ) -> io::Result<Option<AgentOutput>> {
-        let path = root.join(files::key(attempt)).join("stdout");
-        let mut file = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("stdout не является обычным файлом"));
-        }
-
-        // The process adapter only appends to stdout within an attempt.
-        if seen == Some(metadata.len()) {
-            return Ok(None);
-        }
-
-        // Read one extra byte so a record exactly on the boundary survives.
-        let start = metadata.len().saturating_sub(128 * 1024 + 1);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(metadata.len() - start).read_to_end(&mut bytes)?;
-        let mut output = AgentOutput {
-            bytes: metadata.len(),
-            truncated: start != 0,
-            ..Default::default()
+    pub(super) fn activity(self, line: &[u8], time: Option<u64>, batch: &mut Batch) {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            batch.entries.push(Entry {
+                time,
+                activity: Activity::Damage("Повреждён пакет JSON".into()),
+            });
+            return;
         };
-
-        for line in bytes
-            .split(|&b| b == b'\n')
-            .skip(usize::from(output.truncated))
-        {
-            // A concurrent write can end mid-record, even mid-codepoint.
-            // The strict parser runs once the process and both pipes close.
-            let Ok(event) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            match self {
-                Self::Codex => codex(&event, &mut output),
-                Self::Claude => claude(&event, &mut output),
-            }
+        let mut entries = Vec::new();
+        match self {
+            Self::Codex => codex(&event, &mut batch.session, &mut entries),
+            Self::Claude => claude(&event, &mut batch.session, &mut entries),
         }
-        Ok(Some(output))
+        batch
+            .entries
+            .extend(entries.into_iter().map(|activity| Entry { time, activity }));
     }
 }
 
@@ -65,20 +27,17 @@ fn message(value: &Value) -> Option<&str> {
     value.get("response").unwrap_or(value)["message"].as_str()
 }
 
-fn codex(event: &Value, output: &mut AgentOutput) {
+fn codex(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {
     let item = &event["item"];
     let kind = event["type"].as_str();
-    let entries = &mut output.entries;
 
     match (kind, item["type"].as_str()) {
         (Some("thread.started"), _) => {
-            output.session = event["thread_id"].as_str().map(str::to_owned);
+            *session = event["thread_id"].as_str().map(str::to_owned);
         }
         (Some("item.completed"), Some("agent_message")) => {
             if let Some(text) = item["text"].as_str() {
-                let reply = serde_json::from_str::<Value>(text).ok();
-                let text = reply.as_ref().and_then(message).unwrap_or(text);
-                entries.push(Activity::Message(text.into()));
+                visible_message(text, entries);
             }
         }
         (Some("item.started"), Some("command_execution")) => {
@@ -122,15 +81,14 @@ fn codex(event: &Value, output: &mut AgentOutput) {
     }
 }
 
-fn claude(event: &Value, output: &mut AgentOutput) {
+fn claude(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {
     if event["error"].is_string() || event["is_error"] == true {
         return;
     }
     if let Some(id) = event["session_id"].as_str() {
-        output.session = Some(id.into());
+        *session = Some(id.into());
     }
 
-    let entries = &mut output.entries;
     let kind = event["type"].as_str();
     if kind == Some("result")
         && let Some(text) = message(&event["structured_output"])
@@ -142,7 +100,7 @@ fn claude(event: &Value, output: &mut AgentOutput) {
         match (kind, block["type"].as_str()) {
             (Some("assistant"), Some("text")) => {
                 if let Some(text) = block["text"].as_str() {
-                    entries.push(Activity::Message(text.into()));
+                    visible_message(text, entries);
                 }
             }
             (Some("assistant"), Some("tool_use")) => {
@@ -175,4 +133,18 @@ fn claude(event: &Value, output: &mut AgentOutput) {
             _ => {}
         }
     }
+}
+
+// A structured reply can include the assignment or material values.
+// Only a message is presentation text.
+fn visible_message(text: &str, entries: &mut Vec<Activity>) {
+    if text.trim_start().starts_with(['{', '['])
+        && let Ok(reply) = serde_json::from_str::<Value>(text)
+    {
+        if let Some(text) = message(&reply) {
+            entries.push(Activity::Message(text.into()));
+        }
+        return;
+    }
+    entries.push(Activity::Message(text.into()));
 }

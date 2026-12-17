@@ -53,10 +53,13 @@ $| = 1;
 if ($codex) {
     print encode_json({type=>"thread.started",thread_id=>$id}),"\n";
     if (!$answer) {
+        print encode_json({type=>"item.completed",item=>{type=>"reasoning",text=>"never-record-901487" x 8000}}),"\n";
         print encode_json({type=>"item.completed",item=>{type=>"agent_message",text=>"progress $_"}}),"\n"
             for 100..124;
         print encode_json({type=>"item.started",item=>{type=>"command_execution",command=>"cargo check --offline"}}),"\n";
         print '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"piece';
+        open(my $ready,">","partial-ready") or die;
+        close($ready) or die;
         until (-e "finish-line"){select undef,undef,undef,0.01}
         print ' complete","exit_code":0}}',"\n";
     }
@@ -65,7 +68,7 @@ if ($codex) {
         {type=>"system",subtype=>"init",session_id=>$id,account=>"never-record-901487"},
         {type=>"assistant",message=>{content=>[
             {type=>"thinking",thinking=>"never-record-901487"},
-            {type=>"text",text=>"Checking \e[2Jproject"},
+            {type=>"text",text=>"[1/3] Checking \e[2Jproject"},
             {type=>"tool_use",name=>"Read",input=>{file_path=>"src/second.rs"}}
         ]}};
 }

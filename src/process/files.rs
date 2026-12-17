@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 use sha2::{Digest, Sha256};
 
 use crate::app::{Action, Map, Material};
@@ -220,4 +221,25 @@ pub(super) fn recover_copies(dir: &Path, workspace: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) const FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
+// Reject special files before opening them. Recheck the opened
+// descriptor as the entry can change between statat and openat.
+pub(super) fn regular(dir: &File, name: &str) -> io::Result<(File, fs::Metadata)> {
+    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+        return Err(io::Error::other("не обычный файл"));
+    }
+
+    let file = File::from(openat(dir, name, FLAGS, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("файл подменён"));
+    }
+    Ok((file, meta))
 }

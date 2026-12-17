@@ -1,7 +1,9 @@
 mod activity;
 mod command;
+pub(crate) mod output;
 use command::isolate;
 mod files;
+mod marks;
 mod provider;
 pub(crate) use provider::Provider;
 
@@ -49,9 +51,23 @@ struct Running {
     _copies: files::Copies,
 }
 
-fn drain(mut pipe: impl Read + Send + 'static, mut file: File) -> io::Result<Pipe> {
+fn drain(
+    mut pipe: impl Read + Send + 'static,
+    mut file: File,
+    marks: marks::Shared,
+    stream: usize,
+) -> io::Result<Pipe> {
     thread::Builder::new().spawn(move || {
-        io::copy(&mut pipe, &mut file)?;
+        let mut bytes = [0; 16384];
+        loop {
+            let n = match pipe.read(&mut bytes) {
+                Ok(0) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            file.write_all(&bytes[..n])?;
+            marks::received(&marks, stream, n);
+        }
         Ok(())
     })
 }
@@ -166,12 +182,19 @@ impl Running {
             stopping: false,
         };
 
-        running
-            .pipes
-            .push(drain(running.child.stdout.take().unwrap(), stdout)?);
-        running
-            .pipes
-            .push(drain(running.child.stderr.take().unwrap(), stderr)?);
+        let marks = marks::create(&running.directory);
+        running.pipes.push(drain(
+            running.child.stdout.take().unwrap(),
+            stdout,
+            marks.clone(),
+            0,
+        )?);
+        running.pipes.push(drain(
+            running.child.stderr.take().unwrap(),
+            stderr,
+            marks,
+            1,
+        )?);
 
         // A pipe owned only by this driver closes even on SIGKILL. The
         // guardian can then stop its own attempt without trusting a saved PID.

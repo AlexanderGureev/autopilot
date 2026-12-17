@@ -3,6 +3,7 @@ use crate::app::{Map, Names, Plan};
 pub(super) struct Graph {
     pub id: String,
     pub title: String,
+    pub generation: Option<usize>,
     pub rows: Vec<Row>,
     pub steps: Vec<String>,
     pub width: usize,
@@ -156,6 +157,7 @@ impl Graph {
 
         Self {
             id: task.into(),
+            generation: crate::app::steps::generation(plan, task),
             title,
             width: lanes.len().saturating_mul(2).saturating_sub(1),
             steps,

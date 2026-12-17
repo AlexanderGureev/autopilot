@@ -219,6 +219,7 @@ pub(super) struct Frame<'a> {
     pub(super) canvas: Canvas,
     pub(super) status: Value,
     pub(super) live: bool,
+    pub(super) now: u64,
     pub(super) tick: usize,
     pub(super) elapsed: String,
     pub(super) durations: Map<u64>,
@@ -234,10 +235,7 @@ impl Frame<'_> {
     }
 
     pub(super) fn job(&self, index: usize) -> &Value {
-        // Graphs and the summary both follow queue order, then audit order.
-        let jobs = &self.status["jobs"];
-        jobs.get(index)
-            .unwrap_or_else(|| &self.status["audits"][index - jobs.as_array().unwrap().len()])
+        job(&self.status, index)
     }
 
     pub(super) fn count(&self, key: &str) -> u64 {
@@ -255,4 +253,11 @@ impl Frame<'_> {
         let running = matches!(self.s.state.nodes.get(id), Some(Status::Running { .. }));
         step_time(self.durations.get(id), running)
     }
+}
+
+pub(super) fn job(status: &Value, index: usize) -> &Value {
+    // Graphs and the summary both follow queue order, then audit order.
+    let jobs = &status["jobs"];
+    jobs.get(index)
+        .unwrap_or_else(|| &status["audits"][index - jobs.as_array().unwrap().len()])
 }

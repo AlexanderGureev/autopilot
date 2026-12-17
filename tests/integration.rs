@@ -255,6 +255,11 @@ after=["A"]
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("terminal") {
+        terminals();
+        agents(&Sandbox::new());
+        return;
+    }
     delivery::preflight(&Sandbox::new());
     delivery::protected_checkout(&Sandbox::new());
     delivery::route(&Sandbox::new());
@@ -268,8 +273,14 @@ fn main() {
     println!("Integration OK (child processes, SQLite recovery, Git worktrees)");
 }
 
-fn processes() {
+fn terminals() {
     terminal::interactive(&Sandbox::new());
+    terminal::backpressure(&Sandbox::new());
+    terminal::streams(&Sandbox::new());
+}
+
+fn processes() {
+    terminals();
     quickstart(&Sandbox::new());
     release(&Sandbox::new());
     checks(&Sandbox::new());

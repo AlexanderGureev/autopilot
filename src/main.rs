@@ -217,7 +217,7 @@ fn start(
         runtime,
         &mut journal(db),
         id,
-        cli::watch::launch(id, machine, controls(id), agent_output),
+        cli::watch::launch(id, machine, controls(id), read_output),
     )
 }
 
@@ -285,7 +285,7 @@ fn saved(
                 since,
                 |s| db.refresh(&id, s).map_err(storage_error),
                 controls(&id),
-                agent_output,
+                read_output,
             )?;
             Value::Null
         }
@@ -415,22 +415,8 @@ fn saved(
     Ok((0, data))
 }
 
-fn agent_output(
-    run: &str,
-    attempt: app::AgentAttempt,
-    seen: Option<u64>,
-) -> Result<Option<app::AgentOutput>, String> {
-    let root = storage::directory()?.join(run);
-    let provider = providers()
-        .get(attempt.executor)
-        .copied()
-        .ok_or_else(|| format!("Неизвестный исполнитель {}", attempt.executor))?;
-
-    match provider.output(&root, attempt.id, seen) {
-        Ok(output) => Ok(output),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(app::AgentOutput::default())),
-        Err(e) => Err(format!("Ошибка чтения stdout · {e}")),
-    }
+fn read_output(run: &str, attempt: &app::steps::Attempt) -> Result<app::activity::Read, String> {
+    process::output::reader(&storage::directory()?.join(run), attempt, &providers())
 }
 
 fn providers() -> app::Map<process::Provider> {

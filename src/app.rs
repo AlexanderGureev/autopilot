@@ -1,9 +1,11 @@
+pub(crate) mod activity;
 mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;
 pub(crate) mod receipt;
 pub(crate) mod runs;
 pub(crate) mod specs;
+pub(crate) mod steps;
 mod view;
 pub(crate) mod work;
 
@@ -71,29 +73,21 @@ pub(crate) trait Runtime {
     fn next(&mut self) -> Result<Poll, String>;
 }
 
-pub(crate) struct AgentAttempt<'a> {
-    pub id: &'a str,
-    pub executor: &'a str,
-}
-
-#[derive(Default)]
-pub(crate) struct AgentOutput {
-    pub bytes: u64,
-    pub session: Option<String>,
-    pub entries: Vec<Activity>,
-    pub truncated: bool,
-}
-
-pub(crate) enum Activity {
-    Message(String),
-    Tool { name: String, target: String },
-    Result { success: bool, output: String },
+pub(crate) struct Question {
+    pub id: String,
+    pub message: String,
+    pub attempt: Option<String>,
+    pub approval: Option<(String, String)>,
+    pub opened: u64,
+    pub closed: Option<usize>,
+    generation: Option<usize>,
 }
 
 pub(crate) struct Session {
     pub plan: Plan,
     pub state: State,
     pub history: Vec<Record>,
+    questions: Map<Vec<Question>>,
     active_ms: Map<u64>,
     busy_ms: u64,
     pub receipts: Map<Delivery>,
@@ -105,6 +99,7 @@ impl Session {
             plan,
             state: State::default(),
             history: Vec::new(),
+            questions: Map::new(),
             active_ms: Map::new(),
             busy_ms: 0,
             receipts: Map::new(),
@@ -186,6 +181,7 @@ impl Session {
         if let Event::Revise { plan, .. } = &record.event {
             self.plan = *plan.clone();
         }
+        self.track_questions(&state, &record);
         self.history.push(record);
         self.state = state;
         Ok(())

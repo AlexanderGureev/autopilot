@@ -1,41 +1,9 @@
 use serde_json::{Value, json};
 
-use super::{AgentAttempt, Event, Intent, Session, Status, Turn, work};
+use super::{Event, Session, Status, Turn};
 use crate::core::Operation;
 
 impl Session {
-    // Git may already have recorded the snapshot for the same node. Find
-    // the most recent assignment to an agent, including a resumed turn.
-    pub fn agent_attempt(&self, node: &str) -> Option<AgentAttempt<'_>> {
-        self.history
-            .iter()
-            .rev()
-            .flat_map(|r| &r.actions)
-            .find_map(|intent| {
-                let Intent::Start(action) = intent else {
-                    return None;
-                };
-                if action.node_id != node {
-                    return None;
-                }
-
-                let phase = action.work.as_ref().map(|w| w.phase);
-                let work::Executor::Operation(uses) = work::executor(&self.plan, node, phase)
-                else {
-                    return None;
-                };
-                let Operation::Agent { executor, .. } = &self.plan.definitions[uses].operation
-                else {
-                    return None;
-                };
-
-                Some(AgentAttempt {
-                    id: &action.attempt_id,
-                    executor,
-                })
-            })
-    }
-
     pub fn show(&self, key: &str) -> Option<Value> {
         self.state
             .requests
@@ -449,48 +417,36 @@ impl Session {
             }
         };
         let attempts = self
-            .history
-            .iter()
-            .flat_map(|r| &r.actions)
-            .filter_map(|intent| match intent {
-                super::Intent::Start(action) if selected(&action.node_id) => {
-                    Some(&action.attempt_id)
-                }
-                _ => None,
-            })
+            .issues()
+            .filter(|(_, _, a)| selected(&a.node_id))
+            .map(|(_, _, a)| a.attempt_id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
 
         let mut lines = Vec::new();
-        for record in self.history.iter().rev() {
-            if let Event::Finished {
-                attempt_id,
+        for result in self.completions().rev() {
+            let super::steps::Completion {
+                id: attempt_id,
                 outcome,
                 diagnostics,
+                ..
+            } = result;
+            if !attempts.contains(attempt_id) {
+                continue;
             }
-            | Event::Reconciled {
-                attempt_id,
-                outcome,
-                diagnostics,
-            } = &record.event
-            {
-                if !attempts.contains(attempt_id) {
-                    continue;
-                }
-                let result = json!(outcome);
-                for text in [
-                    diagnostics
-                        .stderr_tail
-                        .as_deref()
-                        .unwrap_or(&diagnostics.stderr),
-                    diagnostics
-                        .stdout_tail
-                        .as_deref()
-                        .unwrap_or(&diagnostics.stdout),
-                    result["message"].as_str().unwrap_or(""),
-                ] {
-                    for line in text.lines().rev().take(tail - lines.len()) {
-                        lines.push(json!({"attemptId":attempt_id,"line":line,"directory":diagnostics.directory}));
-                    }
+            let result = json!(outcome);
+            for text in [
+                diagnostics
+                    .stderr_tail
+                    .as_deref()
+                    .unwrap_or(&diagnostics.stderr),
+                diagnostics
+                    .stdout_tail
+                    .as_deref()
+                    .unwrap_or(&diagnostics.stdout),
+                result["message"].as_str().unwrap_or(""),
+            ] {
+                for line in text.lines().rev().take(tail - lines.len()) {
+                    lines.push(json!({"attemptId":attempt_id,"line":line,"directory":diagnostics.directory}));
                 }
             }
             if lines.len() == tail {

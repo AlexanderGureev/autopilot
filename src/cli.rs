@@ -1,4 +1,5 @@
 mod help;
+mod terminal;
 pub(crate) mod watch;
 pub(crate) use help::get;
 
@@ -361,13 +362,19 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
         "status" if data["state"] == "absent" => println!("Сохранённых запусков нет."),
         "run" | "resume" | "stop" | "status" | "queue" | "wait" | "pause" => {
             let status = data.get("status").unwrap_or(data);
-            println!("{}", summary(status));
+            let mut text = format!("{}\n", summary(status));
 
             if let Some(id) = run_id
                 && let Some(outputs) = data["state"]["result"]["outputs"].as_object()
             {
                 let job = data["plan"]["jobId"].as_str().unwrap();
-                print_outputs(outputs, job, id);
+                append_outputs(&mut text, outputs, job, id);
+            }
+            if command == "run" && terminal::interactive(false) {
+                text.retain(|c| c == '\n' || !c.is_control());
+                terminal::report(&text);
+            } else {
+                print!("{text}");
             }
         }
         "simulate" => print_simulation(data),
@@ -375,20 +382,29 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
     }
 }
 
-fn print_outputs(outputs: &serde_json::Map<String, Value>, job: &str, run_id: &str) {
+fn append_outputs(
+    text: &mut String,
+    outputs: &serde_json::Map<String, Value>,
+    job: &str,
+    run_id: &str,
+) {
     let mut shortened = false;
     for (name, material) in outputs {
         let value = material["value"].to_string();
         if let Some((end, _)) = value.char_indices().nth(80) {
-            println!("  {name} = {}…", &value[..end]);
+            writeln!(text, "  {name} = {}…", &value[..end]).unwrap();
             shortened = true;
         } else {
-            println!("  {name} = {value}");
+            writeln!(text, "  {name} = {value}").unwrap();
         }
     }
 
     if shortened {
-        println!("Полный результат → autopilot inspect {job} --run {run_id} --json");
+        writeln!(
+            text,
+            "Полный результат → autopilot inspect {job} --run {run_id} --json"
+        )
+        .unwrap();
     }
 }
 

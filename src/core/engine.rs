@@ -163,7 +163,7 @@ impl State {
         &self.result
     }
 
-    fn material(&self, plan: &Plan, reference: &str) -> Result<Material, String> {
+    pub(crate) fn material(&self, plan: &Plan, reference: &str) -> Result<Material, String> {
         let (id, port) = reference.split_once('.').unwrap();
 
         if id == "input" {

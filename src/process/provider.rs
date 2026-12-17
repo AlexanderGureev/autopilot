@@ -280,7 +280,8 @@ impl Provider {
                 }
                 (Self::Codex, Some("turn.completed")) => complete = true,
                 (Self::Codex, Some("turn.failed")) if exit_code == 0 => {
-                    return Err(format!("Codex failed: {}", event["error"]));
+                    // Provider errors can also carry account and request metadata.
+                    return Err("Codex failed: turn.failed".into());
                 }
                 _ => {}
             }

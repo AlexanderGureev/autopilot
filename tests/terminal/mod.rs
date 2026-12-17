@@ -198,6 +198,8 @@ pub(super) fn completed_queue(dir: &Sandbox) {
     watch.expect("architecture");
 
     watch.input.write_all(b"\r").unwrap();
+    watch.expect("Слежение");
+    watch.input.write_all(b"d").unwrap();
     watch.expect("Операция");
     watch.input.write_all(b"\x1b").unwrap();
     watch.expect("architecture");
@@ -218,6 +220,7 @@ pub(super) fn completed_queue(dir: &Sandbox) {
 // A simulated executor cannot split writes on live pipes or reveal a watch
 // that waits for process exit, mixes attempts or interprets terminal escapes.
 pub(super) fn agents(dir: &Sandbox) {
+    until(|| dir.root.path().join("partial-ready").exists());
     let mut watch = Terminal::open(dir, &["watch", "--workflow", "two"]);
     watch.expect("Сессия");
     watch.input.write_all(b"k\r").unwrap();
@@ -226,7 +229,8 @@ pub(super) fn agents(dir: &Sandbox) {
 
     assert!(!codex.contains("progress 100"));
     watch.input.write_all(&[b'k'; 30]).unwrap();
-    watch.expect("progress 100");
+    let beginning = watch.expect("progress 100");
+    assert!(beginning.contains("session-one-1") && !beginning.contains("never-record-901487"));
 
     dir.write("finish-line", "");
     watch.input.write_all(b"G").unwrap();
@@ -237,11 +241,305 @@ pub(super) fn agents(dir: &Sandbox) {
     watch.input.write_all(b"j\r").unwrap();
     let claude = watch.expect("src/second.rs");
     assert!(!claude.contains("piece complete") && !claude.contains("never-record-901487"));
-    assert!(claude.contains("Checking ") && !claude.contains("\x1b[2Jproject"));
+    assert!(claude.contains("[1/3] Checking ") && !claude.contains("\x1b[2Jproject"));
 
     watch.input.write_all(b"d").unwrap();
     watch.expect("Операция");
     watch.input.write_all(b"q").unwrap();
     watch.expect("\x1b[?1049l");
     watch.finish(0);
+}
+
+// Only a kernel PTY can prove EAGAIN before the first child exits, while
+// cancellation and dispatch still have to work on that very same terminal.
+pub(super) fn backpressure(dir: &Sandbox) {
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[operations."first@1"]
+kind="command"
+argv=["/bin/sh","-c","touch first; while test ! -e release; do sleep 0.05; done"]
+[operations."second@1"]
+kind="command"
+argv=["/bin/sh","-c","touch second; sleep 30"]
+"#,
+    );
+    dir.write(
+        "workflows/flow.toml",
+        r#"version=1
+[[nodes]]
+id="one"
+uses="first@1"
+[[nodes]]
+id="two"
+uses="second@1"
+after=["one"]
+"#,
+    );
+    let mut run = Terminal::open(dir, &["run", "--workflow", "flow"]);
+    run.expect("Выполняется");
+    until(|| dir.root.path().join("first").exists());
+
+    rustix::io::ioctl_fionbio(&run.output, true).unwrap();
+    loop {
+        match run.output.write(&[b' '; 1024]) {
+            Ok(n) => assert!(n > 0),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    rustix::io::ioctl_fionbio(&run.output, false).unwrap();
+    let status = || dir.cli(&["status", "--workflow", "flow"], 0)["data"].clone();
+    assert_eq!(status()["executors"][0]["nodeId"], "one");
+    let mut fds = [PollFd::new(run.output.as_fd(), PollFlags::POLLOUT)];
+    assert_eq!(poll(&mut fds, 0u16).unwrap(), 0);
+
+    dir.write("release", "");
+    until(|| dir.root.path().join("second").exists());
+    run.input.write_all(b"\x03").unwrap();
+    until(|| status()["state"] == "cancelled");
+    run.finish(4);
+}
+
+// Split UTF-8, marker loss, replacement with a FIFO and parallel terminal
+// observers all require real files, pipes and independent clients.
+pub(super) fn streams(dir: &Sandbox) {
+    use std::fs;
+    dir.write(
+        "autopilot.toml",
+        r#"version=1
+[operations."script@1"]
+kind="command"
+argv=["/usr/bin/perl","script.pl","two words"]
+[operations."external@1"]
+kind="external"
+argv=["/usr/bin/perl","external.pl"]
+"#,
+    );
+    dir.write(
+        "workflows/streams.toml",
+        r#"version=1
+[[nodes]]
+id="script"
+uses="script@1"
+[[nodes]]
+id="external"
+uses="external@1"
+after=["script"]
+"#,
+    );
+    dir.write(
+        "script.pl",
+        r#"
+$|=1;
+sub wait_for {until(-e $_[0]){select undef,undef,undef,0.01}}
+alarm 40;
+print "start-old\n";
+wait_for("next");
+print "before-err\n";
+wait_for("err");
+print STDERR "middle-err\n";
+wait_for("split");
+print "broken-\xd0";
+wait_for("more");
+print "\xb6\e[2J-safe\n";
+print "x"x40000,"\n\x00bad\n";
+print "row $_\n" for 1..35;
+wait_for("append");
+print "one record ","y"x150,"\n";
+wait_for("evict");
+print "extra $_\n" for 1..1300;
+wait_for("lose-index");
+open my $index,">","$ENV{AUTOPILOT_OUTPUT_DIR}/activity" or die;
+close $index;
+wait_for("done");
+print "last-no-newline";
+"#,
+    );
+    dir.write(
+        "external.pl",
+        r#"
+use JSON::PP;
+my $req=decode_json(do {local $/;<STDIN>});
+$|=1;
+if(!exists $req->{answer}){
+ print '{"status":"blocked","message":"Continue?"}';
+ print STDERR "external-live\n";
+ until(-e "answer"){select undef,undef,undef,0.01}
+}else{
+ print '{"private":"hidden-json-value"}';
+ print STDERR "external-retry\n";
+ until(-e "final"){select undef,undef,undef,0.01}
+}
+"#,
+    );
+    let mut run = Terminal::open(dir, &["run", "--workflow", "streams"]);
+    run.expect("Выполняется");
+    run.input.write_all(b"\r").unwrap();
+    let old = run.expect("stdout  start-old");
+    assert!(old.contains("two words") && !old.contains("??:??"));
+
+    run.expect("Активность 00:01 назад");
+    let mut watch = Terminal::open(dir, &["watch", "--workflow", "streams"]);
+    watch.expect("Выполняется");
+    watch.input.write_all(b"\r").unwrap();
+    let late = watch.expect("stdout  start-old");
+    assert!(late.contains("Активность 00:") && !late.contains("Активность 00:00 назад"));
+    watch.input.write_all(b"\x1b").unwrap();
+    watch.expect("ИСПОЛНИТЕЛЬ");
+    watch.input.write_all(b"j\r").unwrap();
+    let waiting = watch.expect("Ждёт script");
+    assert!(!waiting.contains("1/1"));
+    watch.input.write_all(b"g\r").unwrap();
+    watch.expect("stdout  start-old");
+    dir.write("next", "");
+    watch.expect("stdout  before-err");
+    dir.write("err", "");
+    watch.expect("stderr  middle-err");
+    dir.write("split", "");
+    let ordered = run.expect("stderr  middle-err");
+    assert!(ordered.find("before-err").unwrap() < ordered.find("middle-err").unwrap());
+    dir.write("more", "");
+    let split = watch.expect("stdout  row 35");
+    assert!(!split.contains("\x1b[2J-safe"));
+    watch.input.write_all(&[b'k'; 40]).unwrap();
+    let first = watch.expect("broken-ж");
+    assert!(
+        first.contains("Длинная запись")
+            && first.contains("повреждённая строка")
+            && !first.contains("\x1b[2J-safe")
+    );
+    dir.write("append", "");
+    watch.expect("Новых записей +1");
+    dir.write("evict", "");
+    watch.expect("Вытеснено");
+    watch.input.write_all(b"G").unwrap();
+    watch.expect("extra 1300");
+
+    dir.write("lose-index", "");
+    let age = watch.expect("Активность 00:01 назад");
+    assert!(!age.contains("сокращён") && !age.contains("заменён"));
+    dir.write("done", "");
+    let done = watch.expect("last-no-newline");
+    if !done.contains("exit 0") {
+        watch.expect("exit 0");
+    }
+    watch.input.write_all(b"g\r").unwrap();
+    let external = watch.expect("stderr  external-live");
+    assert!(!external.contains("blocked") && !external.contains("Continue?"));
+    dir.write("answer", "");
+    watch.expect("Continue?");
+    watch.input.write_all(b"[?t[]Gjk\r").unwrap();
+    watch.expect("Ответ принят");
+    watch.input.write_all(b"g\r").unwrap();
+    let retry = watch.expect("external-retry");
+    assert!(retry.contains("2/2") && !retry.contains("hidden-json-value"));
+    watch.input.write_all(b"[k").unwrap();
+    let previous = watch.expect("external-live");
+    assert!(previous.contains("История  1/2") && !previous.contains("external-retry"));
+    watch.input.write_all(b"]").unwrap();
+    watch.expect("external-retry");
+    watch.input.write_all(b"[").unwrap();
+    watch.expect("external-live");
+    dir.write("final", "");
+    watch.expect("Ошибка");
+    watch.input.write_all(b"G").unwrap();
+    let bad = watch.expect("expected one external response");
+    assert!(!bad.contains("hidden-json-value"));
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+    run.finish(1);
+
+    let facts = || {
+        ["status", "inspect", "events", "logs"].map(|cmd| match cmd {
+            "inspect" | "logs" => dir.cli(&[cmd, "script"], 0),
+            "events" => serde_json::Value::String(dir.start(&["events", "--json"]).wait(0)),
+            _ => dir.cli(&[cmd, "--workflow", "streams"], 0),
+        })
+    };
+    let before = facts();
+    let log = dir.cli(&["logs", "script", "--tail", "1"], 0);
+    let path = std::path::Path::new(log["data"][0]["directory"].as_str().unwrap());
+    assert!(
+        fs::read(path.join("stdout"))
+            .unwrap()
+            .ends_with(b"last-no-newline")
+    );
+    fs::remove_file(path.join("activity")).unwrap();
+
+    let mut saved = Terminal::open(dir, &["watch", "--workflow", "streams"]);
+    saved.expect("Сессия");
+    saved.input.write_all(b"k\r").unwrap();
+    let unmarked = saved.expect("last-no-newline");
+    assert!(unmarked.contains("??:??") && unmarked.contains("exit 0"));
+    assert_eq!(facts(), before);
+
+    fs::write(path.join("stdout"), "replacement\n").unwrap();
+    saved.expect("сокращён");
+    let original = path.join("stdout");
+    fs::rename(&original, path.join("old")).unwrap();
+    fs::write(&original, "another\n").unwrap();
+    saved.expect("заменён");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&original)
+        .unwrap()
+        .write_all(b"fresh-data\n")
+        .unwrap();
+
+    let fresh = saved.expect("fresh-data");
+    assert!(
+        !fresh.contains("last-no-newline")
+            && !fresh.contains("replacement")
+            && !fresh.contains("another")
+    );
+    for forgery in ["missing", "hard", "link", "fifo"] {
+        saved.input.write_all(b"\x1b").unwrap();
+        saved.expect("ИСПОЛНИТЕЛЬ");
+        let stdout = path.join("stdout");
+        if forgery != "hard" {
+            fs::remove_file(&stdout).unwrap();
+        }
+        match forgery {
+            "link" => std::os::unix::fs::symlink(path.join("stderr"), stdout).unwrap(),
+            "hard" => fs::hard_link(path.join("old"), stdout).unwrap(),
+            "fifo" => assert!(
+                Command::new("/usr/bin/mkfifo")
+                    .arg(stdout)
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            _ => {}
+        }
+        saved.input.write_all(b"\r").unwrap();
+        let view = saved.expect("Вывод недоступен");
+        assert!(view.contains("exit 0") && view.contains("принято"));
+    }
+    saved.input.write_all(b"\x03").unwrap();
+    saved.finish(0);
+    assert_eq!(facts(), before);
+
+    dir.write(
+        "workflows/failed.toml",
+        "version=1\n[[nodes]]\nid='failure'\nuses='script@1'",
+    );
+    dir.write(
+        "script.pl",
+        "print STDERR 'warning-without-newline'; until(-e 'later'){select undef,undef,undef,0.01} print \"later-stdout\\n\"; exit 7;",
+    );
+    let mut script = Terminal::open(dir, &["run", "--workflow", "failed"]);
+    script.expect("Выполняется");
+    script.input.write_all(b"\r").unwrap();
+    script.expect("warning-without-newline");
+    dir.write("later", "");
+    script.finish(1);
+    let mut failed = Terminal::open(dir, &["watch", "--workflow", "failed"]);
+    failed.expect("Сессия");
+    failed.input.write_all(b"\r").unwrap();
+    let view = failed.expect("warning-without-newline");
+    assert!(view.contains("exit 7") && view.contains("отказ"));
+    assert!(view.find("warning-without-newline").unwrap() < view.find("later-stdout").unwrap());
+    failed.input.write_all(b"q").unwrap();
+    failed.finish(0);
 }
