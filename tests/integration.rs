@@ -329,8 +329,6 @@ fn quickstart(dir: &Sandbox) {
         .unwrap();
     let (commands, _) = html.split_once("</kbd>").unwrap();
 
-    assert!(commands.contains(concat!("version=", env!("CARGO_PKG_VERSION"), "\n")));
-
     dir.copy("examples/checks");
     let offline = r#"
 curl() {

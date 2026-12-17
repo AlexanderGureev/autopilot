@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 archive="autopilot-$1.tar.gz"
 dist="$PWD/dist"
-base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
 package=$(mktemp -d "${TMPDIR:-/tmp}/autopilot-test.XXXXXXXX")
 trap 'rm -rf "$package"' EXIT
 
@@ -18,12 +18,12 @@ mkdir "$package/bin" "$package/home"
 cat > "$package/bin/curl" <<'CURL'
 #!/bin/sh
 set -eu
-for argument do url=$argument; done
-if [ "$url" != "$EXPECTED_URL" ]; then
-    echo "Unexpected download URL: $url" >&2
-    exit 1
-fi
+test "$*" = "-qfsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 120 $EXPECTED_URL"
 cat "$ARCHIVE"
+case "$FAILURE" in
+    timeout) exit 28 ;;
+    interrupt) kill -TERM "$PPID" ;;
+esac
 CURL
 chmod +x "$package/bin/curl"
 
@@ -34,7 +34,8 @@ short="$bin/ap"
 check_install() {
     code=0
     env -i HOME="$package/home" PATH="$package/bin:$bin:/usr/bin:/bin" \
-        EXPECTED_URL="$base_url/$archive" ARCHIVE="$1" /bin/sh < "$dist/install.sh" 2>"$package/error" || code=$?
+        EXPECTED_URL="$base_url/$archive" ARCHIVE="$1" FAILURE="${2:-}" VERSION="${RELEASE_TAG#v}" \
+        /bin/sh < "${3:-$dist/install.sh}" 2>"$package/error" || code=$?
 
     cat "$package/error" >&2
     return "$code"
@@ -51,24 +52,51 @@ test ! -s "$package/error"
 test "$(readlink "$short")" = autopilot
 cmp "$package/autopilot" "$short"
 
-# A bad update must fail before replacing the installed executable.
+# A bad update must fail before replacing even a different installed executable.
+reject_update() {
+    if check_install "$@"; then
+        echo "Installer accepted a bad update: $*" >&2
+        exit 1
+    fi
+    cmp "$package/old" "$cli"
+    test "$(readlink "$short")" = autopilot
+    test -z "$(find "$bin" -name '.autopilot.*')"
+}
+
+printf 'old' > "$package/old"
+cp "$package/old" "$cli"
+reject_update "$dist/$archive" timeout
+reject_update "$dist/$archive" interrupt
 printf 'corrupt' > "$package/bad"
-if check_install "$package/bad"; then
-    echo "Installer accepted a corrupt archive" >&2
-    exit 1
-fi
+reject_update "$package/bad"
 grep -Fq "SHA-256" "$package/error"
-cmp "$package/autopilot" "$cli"
-echo "Corrupt update rejected, installed CLI preserved"
+
+# Give the invalid tar and the wrong CLIs valid checksums in a private copy.
+mkdir "$package/wrong"
+printf '%s\n' '#!/bin/sh' 'echo autopilot 0.0.0-wrong' > "$package/wrong/autopilot"
+tar -czf "$package/wrong.tar.gz" -C "$package/wrong" autopilot
+printf '%s\n' '#!/bin/sh' 'echo "autopilot $VERSION"' 'echo' > "$package/wrong/autopilot"
+tar -czf "$package/blank.tar.gz" -C "$package/wrong" autopilot
+
+for file in "$package/bad" "$package/wrong.tar.gz" "$package/blank.tar.gz"; do
+    digest=$(shasum -a 256 < "$file")
+    sed "s/^[0-9a-f]*  $archive$/${digest%% *}  $archive/" "$dist/install.sh" > "$package/install.sh"
+    reject_update "$file" "" "$package/install.sh"
+    if [ "$file" != "$package/bad" ]; then
+        grep -Fq "Версия CLI" "$package/error"
+    fi
+done
+check_install "$dist/$archive"
 
 cd "$package/examples/checks"
 export HOME="$package/home" PATH="$bin:/usr/bin:/bin"
 version=$("$cli" --version)
-if [ "$version" != "autopilot ${GITHUB_REF_NAME#v}" ]; then
-    echo "Tag $GITHUB_REF_NAME does not match $version" >&2
+if [ "$version" != "autopilot ${RELEASE_TAG#v}" ]; then
+    echo "Tag $RELEASE_TAG does not match $version" >&2
     exit 1
 fi
 
+"$cli" get | grep -Fx "Autopilot ${RELEASE_TAG#v}"
 ap plan --workflow checks
 "$cli" run --workflow checks --json > "$package/run.json"
 status=$("$cli" status --workflow checks)
@@ -116,7 +144,7 @@ EOF
 #!/bin/sh
 set -eu
 /usr/bin/tar "$@" > /dev/null
-printf '%s\n' '#!/bin/sh' 'test "$1" = --version'
+printf '%s\n' '#!/bin/sh' 'test "$1" = --version && echo "autopilot $VERSION"'
 TAR
     chmod +x "$package/bin/uname" "$package/bin/tar"
     check_install "$path"

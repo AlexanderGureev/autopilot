@@ -6,6 +6,7 @@ on:
     paths:
       - 'docs/**'
       - 'tools/landing'
+      - 'tools/release-assets'
       - '.github/workflows/pages.yml'
   workflow_run:
     workflows: [Release]
@@ -14,74 +15,49 @@ on:
 
 permissions:
   contents: read
-  pages: read
+  pages: write
+  id-token: write
 
+# Every deployment, including a retry, resolves both channels inside this group.
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-24.04
-    outputs:
-      ready: ${{ steps.release.outputs.ready }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check the release linked from the quick start
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$(sed -nE 's/^  version=([0-9]+\.[0-9]+\.[0-9]+)$/v\1/p' docs/index.html)
-          test -n "$tag"
-          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq "
-            .[] | select(.tag_name == \"$tag\" and (.draft or .prerelease | not))
-            | .assets[] | select(.state == \"uploaded\") | .name")
-
-          if [[ -z "$assets" && "$GITHUB_EVENT_NAME" == push ]]; then
-            echo "::notice::Waiting for Release to publish $tag before deploying Pages"
-            exit 0
-          fi
-
-          for asset in install.sh SHA256SUMS autopilot-{macos,linux}-{arm64,x86_64}.tar.gz; do
-            grep -Fxq "$asset" <<< "$assets" || { echo "::error::Missing $tag/$asset"; exit 1; }
-          done
-          echo 'ready=true' >> "$GITHUB_OUTPUT"
-
-      - id: pages
-        if: steps.release.outputs.ready == 'true'
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-
-      - name: Prepare the social preview and standalone guide
-        if: steps.release.outputs.ready == 'true'
-        env:
-          SITE_URL: ${{ steps.pages.outputs.base_url }}
-        run: |
-          test -s docs/assets/og.jpg
-          sed -i "s|content=\"assets/|content=\"${SITE_URL%/}/assets/|" docs/index.html
-          ./tools/landing --guide > "$RUNNER_TEMP/guide.md"
-          mv "$RUNNER_TEMP/guide.md" docs/guide.md
-
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        if: steps.release.outputs.ready == 'true'
-        with:
-          path: docs
-
   deploy:
-    needs: prepare
-    if: needs.prepare.outputs.ready == 'true'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    permissions:
-      pages: write
-      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Resolve and verify the published stable and nightly releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release-assets pages
+
+      - id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Prepare the social preview and standalone guide
+        env:
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          test -s dist/assets/og.jpg
+          sed -i "s|content=\"assets/|content=\"${SITE_URL%/}/assets/|" dist/index.html
+          ./tools/landing --guide > dist/guide.md
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: dist
+
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

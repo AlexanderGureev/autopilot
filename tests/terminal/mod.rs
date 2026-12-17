@@ -156,6 +156,7 @@ print encode_json($request->{answer} eq "ready"
     let mut run = Terminal::open(dir, &["run", "--workflow", "feature"]);
     let screen = run.expect("Review now?");
     assert!(screen.contains("Autopilot") && screen.contains("RUN"));
+    assert!(screen.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
     assert!(screen.contains("├─╮") && screen.contains("├─╯"));
     assert!(screen.contains("/usr/bin/perl") && !screen.contains("history"));
 

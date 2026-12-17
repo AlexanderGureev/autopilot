@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Prepare a native install test or the full release, and publish only a full candidate."""
+"""Bind the release to one push, prepare native or full assets and verify publication."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 
 dist = Path("dist")
+component = r"(?:0|[1-9][0-9]*)"
+version = rf"{component}\.{component}\.{component}"
+tag_pattern = re.compile(rf"v(?P<base>{version})(?:-nightly\.(?P<number>[1-9][0-9]*))?")
 all_archives = [
     f"autopilot-{system}-{arch}.tar.gz"
     for system in ("macos", "linux")
@@ -21,6 +25,53 @@ all_archives = [
 def require(condition, message):
     if not condition:
         sys.exit(message)
+
+
+def cargo_versions():
+    # Only edit the root package's own version, in the checked-in Cargo layout.
+    files = {}
+    for name, section in (("Cargo.toml", "[package]"), ("Cargo.lock", "[[package]]")):
+        path = Path(name)
+        text = path.read_text()
+        prefix = f'{section}\nname = "autopilot"\nversion = "'
+        matches = re.findall(rf'^{re.escape(prefix)}({version})"$', text, re.MULTILINE)
+        require(len(matches) == 1, f"Expected one autopilot X.Y.Z in {path}")
+        files[path] = (text, prefix, matches[0])
+
+    bases = {base for _, _, base in files.values()}
+    require(len(bases) == 1, "Cargo.toml and Cargo.lock disagree on the autopilot version")
+    return bases.pop(), files
+
+
+def identify():
+    base, _ = cargo_versions()
+    ref = os.environ["GITHUB_REF"]
+    tag = f"v{base}"
+    if ref == "refs/heads/main":
+        number = os.environ["GITHUB_RUN_NUMBER"]
+        require(re.fullmatch("[1-9][0-9]*", number), f"Invalid Release run number: {number}")
+        tag += f"-nightly.{number}"
+    else:
+        require(ref == f"refs/tags/{tag}", f"Expected main or stable {tag}, got {ref}")
+
+    commit = os.environ["GITHUB_SHA"] + "^{commit}"
+    source, head = subprocess.check_output(["git", "rev-parse", commit, "HEAD"], text=True).splitlines()
+    require(source == head, "Checkout does not match the push commit")
+    print(f"sha={source}")
+    print(f"tag={tag}")
+
+
+def stamp(tag):
+    base, files = cargo_versions()
+    require(tag["base"] == base, f"Release {tag[0]} does not match Cargo version {base}")
+
+    if tag["number"]:
+        for path, (text, prefix, _) in files.items():
+            path.write_text(text.replace(prefix + base, prefix + tag[0][1:]))
+
+
+def checksums(digests, archives):
+    return "".join(f"{digests[name]}  {name}\n" for name in archives)
 
 
 def candidate(repo, tag, archives, *, prepare):
@@ -35,7 +86,7 @@ def candidate(repo, tag, archives, *, prepare):
         require(path.is_file() and not path.is_symlink() and path.stat().st_size, f"Invalid {path}")
         digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
 
-    sums = "".join(f"{digests[name]}  {name}\n" for name in archives)
+    sums = checksums(digests, archives)
     installer = (
         Path("tools/install.sh.in").read_text()
         .replace("@REPOSITORY@", repo)
@@ -64,8 +115,12 @@ def api(endpoint, *args):
 def check_tag(repo, tag, source):
     git = f"repos/{repo}/git"
     target = api(f"{git}/ref/tags/{tag}")["object"]
-    if target["type"] == "tag":
-        target = api(f"{git}/tags/{target['sha']}")["object"]
+    seen = set()
+    while target["type"] == "tag":
+        sha = target["sha"]
+        require(sha not in seen, f"{tag}: circular annotated tag")
+        seen.add(sha)
+        target = api(f"{git}/tags/{sha}")["object"]
 
     require(
         target["type"] == "commit" and target["sha"] == source,
@@ -73,44 +128,156 @@ def check_tag(repo, tag, source):
     )
 
 
-def missing_assets(release, tag, source, expected):
+def releases(repo):
+    pages = api(f"repos/{repo}/releases", "--paginate", "--slurp")
+    return [release for page in pages for release in page]
+
+
+def stable_version(tag):
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def newest(inventory, *, nightly):
+    candidates = {}
+    for release in inventory:
+        tag = release["tag_name"]
+        match = tag_pattern.fullmatch(tag)
+        if not match or release["draft"] or bool(match["number"]) != nightly:
+            continue
+
+        key = int(match["number"]) if nightly else stable_version(tag)
+        require(key not in candidates, f"Ambiguous publication for {tag}")
+        candidates[key] = release
+
+    return candidates[max(candidates)] if candidates else None
+
+
+def check_latest(repo, expected):
+    latest = api(f"repos/{repo}/releases/latest")
     require(
-        release["tag_name"] == tag and release["target_commitish"] == source and not release["prerelease"],
-        f"Release does not match {tag} at {source}",
+        latest["tag_name"] == expected and not latest["draft"] and not latest["prerelease"],
+        f"Expected Latest {expected}, got {latest['tag_name']}",
     )
 
-    missing = set(expected)
+
+def fingerprint(digest):
+    # The installer binds all archive digests, even before the first upload.
+    return f"<!-- install.sh {digest} -->"
+
+
+def missing_assets(repo, release, tag, source, expected=None):
+    url = f"https://api.github.com/repos/{repo}/releases/{release['id']}"
+    require(
+        release["url"] == url and release["tag_name"] == tag
+        and release["target_commitish"] == source and release["prerelease"] == ("-nightly." in tag),
+        f"Release does not match {repo} {tag} at {source} or its channel",
+    )
+
+    body = release.get("body") or ""
+    if expected:
+        require(fingerprint(expected["install.sh"][1]) in body, f"{tag}: different release candidate")
+
+    missing = set(all_archives + ["SHA256SUMS", "install.sh"])
     for asset in release["assets"]:
         name = asset["name"]
-        require(name in missing, f"Unexpected or duplicate remote asset: {name}")
+        require(name in missing, f"{tag}: unexpected or duplicate remote asset: {name}")
+        size, digest = asset["size"], asset.get("digest")
         require(
-            asset["state"] == "uploaded" and (asset["size"], asset.get("digest")) == expected[name],
-            f"Remote asset {name} has a conflicting state, size or SHA-256. Refusing to replace it.",
+            asset["state"] == "uploaded" and size > 0 and re.fullmatch("sha256:[0-9a-f]{64}", digest or "")
+            and (expected is None or (size, digest) == expected[name]),
+            f"{tag}: conflicting state, size or SHA-256 for {name}. Refusing to replace it.",
         )
+
+        # Stable releases predating the two channels don't have a fingerprint.
+        if name == "install.sh" and (release["prerelease"] or "<!-- install.sh " in body):
+            require(fingerprint(digest) in body, f"{tag}: installer differs from the verified candidate")
         missing.remove(name)
 
     return missing
 
 
-def publish(repo, tag, source, expected):
+def verified_installer(repo, release):
+    tag = release["tag_name"]
+    source = release["target_commitish"]
+    require(not release["draft"] and re.fullmatch("[a-f0-9]{40}", source), f"{tag}: not a published commit")
+    missing = missing_assets(repo, release, tag, source)
+    require(not missing, f"{tag}: incomplete release, missing {sorted(missing)}")
     check_tag(repo, tag, source)
+
+    # Check the published bytes against GitHub, without regenerating an old
+    # installer from the current branch's (possibly newer) template.
+    digests = {}
+    files = {}
+    for asset in release["assets"]:
+        name = asset["name"]
+        data = subprocess.check_output([
+            "gh", "api", f"repos/{repo}/releases/assets/{asset['id']}",
+            "-H", "Accept: application/octet-stream",
+        ])
+        digest = hashlib.sha256(data).hexdigest()
+        require(len(data) == asset["size"] and "sha256:" + digest == asset["digest"],
+                f"{tag}: invalid download of {name}")
+        digests[name] = digest
+        if name not in all_archives:
+            files[name] = data
+
+    sums = checksums(digests, all_archives).encode()
+    installer = files["install.sh"]
+    require(
+        files["SHA256SUMS"] == sums and sums in installer
+        and f"https://github.com/{repo}/releases/download/{tag}/$archive".encode() in installer,
+        f"{tag}: wrong checksums or installer URL",
+    )
+    return installer
+
+
+def publish(repo, tag, source, expected):
     endpoint = f"repos/{repo}/releases"
-    pages = api(endpoint, "--paginate", "--slurp")
-    matches = [r for page in pages for r in page if r["tag_name"] == tag]
+    inventory = releases(repo)
+    matches = [r for r in inventory if r["tag_name"] == tag]
     require(len(matches) <= 1, f"Ambiguous release for {tag}")
+
+    number = tag_pattern.fullmatch(tag)["number"]
+    if number and not matches:
+        git = f"repos/{repo}/git"
+        ref = f"refs/tags/{tag}"
+        refs = api(f"{git}/matching-refs/tags/{tag}")
+        if not any(item["ref"] == ref for item in refs):
+            api(f"{git}/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={source}")
+
+    check_tag(repo, tag, source)
+    promote = False
+    if not number:
+        nightly = newest([
+            r for r in inventory
+            if r["tag_name"].startswith(tag + "-nightly.") and r["target_commitish"] == source
+        ], nightly=True)
+        require(nightly, f"{tag}: no published nightly for {source}")
+        verified_installer(repo, nightly)
+
+        # The publish job holds the stable concurrency group through the final read.
+        previous = newest(inventory, nightly=False)
+        if previous:
+            check_latest(repo, previous["tag_name"])
+        promote = not previous or stable_version(tag) > stable_version(previous["tag_name"])
 
     if matches:
         release = matches[0]
     else:
+        body = f"Release run {number}, commit {source}\n\n" if number else ""
+        body += fingerprint(expected["install.sh"][1])
         release = api(
             endpoint, "-X", "POST",
             "-f", f"tag_name={tag}", "-f", f"target_commitish={source}",
-            "-F", "draft=true", "-F", "generate_release_notes=true",
+            "-F", "draft=true", "-F", f"prerelease={str(bool(number)).lower()}",
+            "-f", "make_latest=false", "-f", f"body={body}",
+            "-F", f"generate_release_notes={str(not number).lower()}",
         )
+        require(release["draft"], f"{tag}: expected a draft")
 
-    missing = missing_assets(release, tag, source, expected)
+    missing = missing_assets(repo, release, tag, source, expected)
     if not release["draft"]:
-        require(not missing, f"Published release is missing {sorted(missing)}")
+        require(not missing, f"{tag}: published release is missing {sorted(missing)}")
         print(f"{tag} already published and verified")
         return
 
@@ -118,29 +285,75 @@ def publish(repo, tag, source, expected):
         paths = [dist / name for name in sorted(missing)]
         subprocess.run(["gh", "release", "upload", tag, *paths, "--repo", repo], check=True)
 
-    # Re-read the complete inventory after any uploads. Only this PATCH makes it public.
     url = f"{endpoint}/{release['id']}"
     remote = api(url)
-    missing = missing_assets(remote, tag, source, expected)
-    require(not missing, f"Incomplete release: {sorted(missing)}")
-    check_tag(repo, tag, source)
+    missing = missing_assets(repo, remote, tag, source, expected)
+    require(not missing, f"{tag}: incomplete release, missing {sorted(missing)}")
 
     if remote["draft"]:
-        remote = api(url, "-X", "PATCH", "-F", "draft=false")
-        require(not remote["draft"], "Release is still a draft")
-        require(not missing_assets(remote, tag, source, expected), "Published release is incomplete")
+        if not number:
+            check_tag(repo, nightly["tag_name"], source)
+        check_tag(repo, tag, source)
+        api(url, "-X", "PATCH", "-F", "draft=false", "-f", f"make_latest={str(promote).lower()}")
+
+    public = api(f"{endpoint}/tags/{tag}")
+    require(not public["draft"], f"{tag}: still a draft")
+    require(not missing_assets(repo, public, tag, source, expected), f"{tag}: incomplete publication")
+    if not number:
+        check_latest(repo, tag if promote else previous["tag_name"])
 
     print(f"Verified release {tag} at {source}")
 
 
+def pages(repo):
+    inventory = releases(repo)
+    stable = newest(inventory, nightly=False)
+    require(stable, "No published stable release")
+    tag = stable["tag_name"]
+    check_latest(repo, tag)
+    verified_installer(repo, stable)
+
+    nightly = newest(inventory, nightly=True)
+    installer = verified_installer(repo, nightly) if nightly else None
+
+    # The checked-in session is also a working offline preview. Render the
+    # deployed copy from Latest, independently of the preview and Cargo.
+    html = Path("docs/index.html").read_text()
+    for prefix in ("^  version=", "^autopilot ", "<span>Autopilot "):
+        html, count = re.subn(f"({prefix}){version}", rf"\g<1>{tag[1:]}", html, flags=re.MULTILINE)
+        require(count == 1, f"Expected one stable version after {prefix}")
+
+    shutil.copytree("docs", dist, ignore=shutil.ignore_patterns("nightly.sh"))
+    (dist / "index.html").write_text(html)
+    if installer:
+        (dist / "nightly.sh").write_bytes(installer)
+        print(f"nightly.sh: {nightly['tag_name']}")
+    print(f"Latest: {tag}")
+
+
 def main(args):
+    if args == ["identify"]:
+        identify()
+        return
+
+    if args == ["pages"]:
+        pages(os.environ["GITHUB_REPOSITORY"])
+        return
+
     preparing = args[:1] == ["prepare"] and len(args) <= 2
-    require(preparing or args == ["publish"], "Usage: tools/release-assets prepare [platform] | publish")
+    require(
+        preparing or args in (["stamp"], ["publish"]),
+        "Usage: tools/release-assets identify | stamp | prepare [platform] | publish | pages",
+    )
+
+    tag = os.environ["RELEASE_TAG"]
+    match = tag_pattern.fullmatch(tag)
+    require(match, f"Invalid release tag: {tag}")
+    if args == ["stamp"]:
+        stamp(match)
+        return
 
     repo = os.environ["GITHUB_REPOSITORY"]
-    tag = os.environ["GITHUB_REF_NAME"]
-    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), f"Invalid release tag: {tag}")
-
     if preparing:
         archives = all_archives
         if len(args) == 2:
@@ -151,8 +364,10 @@ def main(args):
         candidate(repo, tag, archives, prepare=True)
         return
 
+    source = os.environ["RELEASE_SHA"]
+    print(f"Publishing {repo} {tag} at {source}", flush=True)
     assets = candidate(repo, tag, all_archives, prepare=False)
-    publish(repo, tag, os.environ["GITHUB_SHA"], assets)
+    publish(repo, tag, source, assets)
 
 
 if __name__ == "__main__":

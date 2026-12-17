@@ -133,6 +133,7 @@ const viewport = find('.stage')
 const focusFrame = find('.focus')
 const focusLabel = find('.focus-label')
 const chatSection = find('.chat')
+const runSection = find('.watch')
 const processSection = find('.process')
 const pin = find('.process-pin')
 const slides = findAll('.slides article')
@@ -162,7 +163,7 @@ slides.forEach(slide => {
   slide.hidden = false
   const title = find('h2', slide)
   title.innerHTML = '<span>' + title.innerHTML + '</span>'
-  const code = find('code', slide)
+  const code = find('pre code', slide)
   code.innerHTML = code.innerHTML.split('\n').map((line, i) => `<span class="ln" style="--i:${i}">${line || ' '}</span>`).join('')
 })
 
@@ -222,7 +223,7 @@ function layout() {
   canvas.height = Math.round(height * scale)
   geometry = {
     width, height, heroHeight, size, processTop,
-    chatTop, chatBottom: chatTop + chatSection.offsetHeight,
+    chatTop, chatBottom: runSection.getBoundingClientRect().bottom + scrollY,
     span: processSection.offsetHeight - pin.offsetHeight,
     pinHeight: pin.offsetHeight,
     x: compact.matches ? width * .505 : width * .713,
@@ -272,8 +273,8 @@ function draw(now) {
 
   const { width, height, heroHeight, size, x, y, targetX, targetY, targetSize, processTop, span, pinHeight, chatTop, chatBottom } = geometry
 
-  // The conversation slides over the shaft like a sheet; while it covers the
-  // whole screen there is nothing to draw. Scrolling wakes the scene up again.
+  // The conversation and the run screen slide over the shaft like a sheet; while
+  // they cover the whole screen there is nothing to draw. Scrolling wakes the scene up again.
   if (scrollY >= chatTop && scrollY + height <= chatBottom) {
     previousTime = null
     lastScroll = null
@@ -396,7 +397,7 @@ findAll('.primary').forEach(button => {
 // Section titles rise out of a mask the first time they are seen, and the mono
 // captions decode like a terminal catching up.
 const glyphs = '▮▯░▒/\\|<>_=+01'
-const reveals = findAll('.chat-head h2, .anatomy-head h2, .bench-head h2, .resume h2, .start h2')
+const reveals = findAll('.chat-head h2, .watch-head h2, .anatomy-head h2, .bench-head h2, .resume h2, .start h2')
 const captions = findAll('main .eyebrow').filter(caption => !caption.closest('.hero'))
 
 for (const title of reveals) {
@@ -613,7 +614,7 @@ const hud = find('.hud')
 const rail = find('.rail')
 const railItems = findAll('.rail li')
 const sections = railItems.map(item => find(find('a', item).getAttribute('href')))
-const titles = ['Одно сообщение агенту', 'Пример: от задачи до коммита', 'Зачем это нужно', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
+const titles = ['Одно сообщение агенту', 'Один экран, все блокеры', 'Пример: от задачи до коммита', 'Зачем это нужно', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
 const island = find('.island')
 const islandState = find('.island-state')
 const islandStep = find('.island-step')

@@ -177,6 +177,10 @@ fn main() -> ExitCode {
 
     let result = match Args::try_parse() {
         Ok(args) => execute(args, &mut run_id, None),
+        // Clap and print_human both terminate the version line.
+        Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
+            Ok((0, Value::String(e.to_string().trim_end().into())))
+        }
         Err(e) if e.exit_code() == 0 => Ok((0, Value::String(e.to_string()))),
         Err(e) => Err(Failure::request(e.to_string())),
     };

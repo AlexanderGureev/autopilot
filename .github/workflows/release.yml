@@ -2,17 +2,31 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
+  identity:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: release
+        run: ./tools/release-assets identify >> "$GITHUB_OUTPUT"
+
   build:
+    needs: identity
+    env: &release
+      RELEASE_TAG: ${{ needs.identity.outputs.tag }}
+      RELEASE_SHA: ${{ needs.identity.outputs.sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,8 +40,10 @@ jobs:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.identity.outputs.sha }}
           persist-credentials: false
 
+      - run: ./tools/release-assets stamp
       - run: cargo fetch --locked
       - run: ./tools/check
 
@@ -47,7 +63,8 @@ jobs:
           compression-level: 0
 
   prepare:
-    needs: build
+    needs: [identity, build]
+    env: *release
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -93,7 +110,12 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: prepare
+    needs: [identity, prepare]
+    env: *release
+    # Serialize the stable maximum check and publication. Nightlies are independent.
+    concurrency:
+      group: release-${{ github.ref_type == 'tag' && 'stable' || github.run_id }}
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write

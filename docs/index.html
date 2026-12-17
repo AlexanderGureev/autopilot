@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050505">
   <title>Autopilot — один файл, весь процесс</title>
-  <meta name="description" content="Скажите агенту словами, какой нужен процесс: он соберёт конвейер в TOML, поставит задачи в очередь и запустит. ИИ‑агенты и скрипты пишут, проверяют и дорабатывают сами, человека зовут только с блокирующим вопросом.">
+  <meta name="description" content="Скажите агенту словами, какой нужен процесс: он соберёт конвейер в TOML и поставит задачи в очередь, а ap run покажет всю работу на одном экране. ИИ‑агенты и скрипты пишут, проверяют и дорабатывают сами, человека зовут только с блокирующим вопросом.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Autopilot — один файл, весь процесс">
   <meta property="og:description" content="Локальный конвейер для ИИ‑агентов и скриптов. Работу делают они, решения принимаете вы.">
@@ -22,7 +22,7 @@
     <style>
       .stage { position: relative; height: var(--height); }
       .hero { margin-top: calc(-1 * var(--height)); }
-      .stage canvas, .rooms, .controls, .slide-nav, .focus, .dial, #clipboard, .bench-bar, .bench-status, .graph, .console, .resume-hint, .hud, .dock, .screenful, #replay { display: none; }
+      .stage canvas, .rooms, .controls, .slide-nav, .focus, .dial, #clipboard, .bench-bar, .bench-status, .graph, .console, .resume-hint, .hud, .dock, .screenful, #replay, .tour, .handoff { display: none; }
       .script[hidden] { display: block !important; white-space: pre-wrap; overflow-wrap: anywhere; }
       .session { height: auto; }
       .process, .glue, .anatomy { height: auto; }
@@ -46,6 +46,7 @@
   <script defer src="site.js"></script>
   <script defer src="workbench.js"></script>
   <script defer src="chat.js"></script>
+  <script defer src="run.js"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -62,6 +63,7 @@
     <symbol id="ok" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
     <symbol id="download" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
     <symbol id="reset" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 3.5v4h4"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15Z"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/></symbol>
     <symbol id="branch" viewBox="0 0 24 24"><circle cx="6" cy="5.5" r="2.2"/><circle cx="6" cy="18.5" r="2.2"/><circle cx="18" cy="7.5" r="2.2"/><path d="M6 7.7v8.6M18 9.7c0 4.3-3.2 5.1-9.8 7.4"/></symbol>
     <symbol id="kind-command" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5m8 1h6"/></symbol>
     <symbol id="kind-external" viewBox="0 0 24 24"><path d="M9 3v4m6-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></symbol>
@@ -86,11 +88,16 @@
         <div class="intro">
           <p class="eyebrow">Локальный CLI для процессов</p>
           <h1 id="title"><span class="line"><span>Один файл.</span></span><span class="line"><span>Весь процесс<i>.</i></span></span></h1>
-          <p class="deck">Файл напишет ваш агент: <b class="word">скажите ему словами</b>, какой нужен процесс, и&nbsp;он соберёт конвейер и&nbsp;запустит задачи. Агенты пишут, проверяют и&nbsp;дорабатывают сами, а&nbsp;вас позовут только с&nbsp;блокирующим вопросом.</p>
+          <p class="deck">Файл напишет ваш агент: <b class="word">скажите ему словами</b>, какой нужен процесс, и&nbsp;он соберёт конвейер. Агенты пишут, проверяют и&nbsp;дорабатывают сами, а&nbsp;вас позовут только с&nbsp;блокирующим вопросом.</p>
           <div class="actions">
             <a class="primary" href="#start"><span>Начать</span> <svg><use href="#arrow"/></svg></a>
             <a class="secondary" href="#chat"><svg><use href="#play"/></svg> Как это работает</a>
           </div>
+          <ol class="path" aria-label="Работа в трёх действиях">
+            <li><a href="#chat"><b>01</b>Опишите процесс агенту</a></li>
+            <li><a href="#run"><b>02</b>Запустите <code>ap run</code></a></li>
+            <li><a href="#run"><b>03</b>Отвечайте на&nbsp;блокеры</a></li>
+          </ol>
         </div>
 
         <nav class="rooms" aria-label="Этапы разработки">
@@ -115,10 +122,10 @@
       <section id="chat" class="chat frame" aria-labelledby="chat-title">
         <div class="chat-head">
           <div>
-            <p class="eyebrow">Управление словами</p>
+            <p class="eyebrow">Шаг 1 · сообщение агенту</p>
             <h2 id="chat-title">Одно сообщение<br>агенту<i>.</i></h2>
           </div>
-          <p class="lead">TOML можно не учить. Напишите своему агенту, какой процесс нужен, как написали бы коллеге. Он прочитает справку Autopilot, соберёт граф, проверит план, поставит задачи в&nbsp;очередь и&nbsp;запустит. Агенты работают параллельно, а&nbsp;вы только отвечаете на&nbsp;вопросы.</p>
+          <p class="lead">TOML можно не учить. Напишите своему агенту, какой процесс нужен, как написали бы коллеге. Он прочитает справку Autopilot, соберёт граф, проверит план и&nbsp;поставит задачи в&nbsp;очередь. Вам останется одна команда.</p>
         </div>
 
         <div class="talk">
@@ -131,23 +138,18 @@
 
             <ol class="thread" aria-label="Переписка с агентом">
               <li class="msg request">
-                <p class="said">Собери конвейер: <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">коммит в&nbsp;мою ветку</b>. Возьми <b class="word" data-to="tasks">спеки 010–014</b> и&nbsp;<b class="word" data-to="run">запусти</b>, <b class="word" data-to="slots">до&nbsp;трёх агентов одновременно</b>.</p>
+                <p class="said">Собери конвейер: <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">коммит в&nbsp;мою ветку</b>. Поставь в&nbsp;очередь <b class="word" data-to="tasks">спеки 010–014</b>, <b class="word" data-to="slots">до&nbsp;трёх агентов одновременно</b>. <b class="word" data-to="notify">Если понадобится решение, пусть придёт уведомление</b>.</p>
               </li>
               <li class="msg tools">
-                <button type="button" class="tools-head" aria-expanded="true"><i class="tick"></i><span class="tools-title">5 шагов: справка, граф, план, очередь, запуск</span><svg><use href="#arrow"/></svg></button>
+                <button type="button" class="tools-head" aria-expanded="true"><i class="tick"></i><span class="tools-title">4 шага: справка, граф, план, очередь</span><svg><use href="#arrow"/></svg></button>
                 <ol class="steps">
                   <li><i class="tick"></i><code>autopilot get</code><span>прочитал руководство</span></li>
-                  <li><i class="tick"></i><code>✎ autopilot.toml, workflows/develop.toml</code><span>граф разработки</span></li>
+                  <li><i class="tick"></i><code>✎ autopilot.toml, workflows/develop.toml</code><span>граф, лимит и&nbsp;уведомления</span></li>
                   <li><i class="tick"></i><code>autopilot add 010 011 012 013 014 <span>--dry-run</span></code><span>план проверен, ошибок нет</span></li>
-                  <li><i class="tick"></i><code>autopilot add 010 011 012 013 014</code><span>5 задач в очереди</span></li>
-                  <li><i class="tick"></i><code>autopilot run</code><span>конвейер запущен</span></li>
+                  <li><i class="tick"></i><code>autopilot add 010 011 012 013 014</code><span>5 задач в&nbsp;очереди</span></li>
                 </ol>
               </li>
-              <li class="msg agent"><p>Работает: три задачи сразу, каждую параллельно проверяют Codex и&nbsp;Claude Code. Позову вас, только если понадобится решение.</p></li>
-              <li class="msg agent ask"><p><small>autopilot show Q7 · задача 012</small>Codex спрашивает: импортировать клиентов только из&nbsp;CSV или ещё из&nbsp;Excel?</p></li>
-              <li class="msg you"><p>Только CSV. Excel сделаем отдельной задачей.</p></li>
-              <li class="msg tools single"><div class="steps"><p><i class="tick"></i><code>autopilot answer Q7 <span>--file -</span></code><span>передал ваш ответ дословно</span></p></div></li>
-              <li class="msg agent done"><p><small>autopilot status · ✓ Completed</small>Готово: 5&nbsp;задач, 5&nbsp;коммитов в&nbsp;<code>main</code> по порядку очереди. Задачу 011 Claude Code вернул с&nbsp;замечаниями, Codex исправил её сам.</p></li>
+              <li class="msg agent done"><p><small>autopilot queue · ○ Waiting · → autopilot run</small>Готово: граф проверен, пять задач ждут в&nbsp;очереди. Запустите в&nbsp;терминале <a class="cmd" href="#run" data-launch>ap run</a>. Там видно всю очередь и&nbsp;граф каждой задачи. Если агенту понадобится решение, придёт уведомление.</p></li>
             </ol>
 
             <div class="composer" aria-hidden="true">
@@ -157,41 +159,95 @@
           </div>
 
           <div class="board">
-            <p class="sr-only">Граф из пяти шагов: Codex пишет код, затем Codex и Claude Code параллельно проверяют его, потом тесты и коммит. До трёх агентов работают одновременно. Пять задач прошли граф и стали пятью коммитами в ветке main по порядку очереди.</p>
+            <p class="sr-only">Граф из пяти шагов: Codex пишет код, затем Codex и Claude Code параллельно проверяют его, потом тесты и коммит. Пять задач стоят в очереди, одновременно работают до трёх агентов. Если понадобится решение, придёт уведомление на рабочий стол.</p>
             <div class="board-top" aria-hidden="true">
               <span class="file">workflows/develop.toml</span>
+              <span class="bell" data-key="notify"><svg><use href="#bell"/></svg>desktop</span>
               <span class="branch"><svg><use href="#branch"/></svg>main</span>
             </div>
 
             <div class="flow" aria-hidden="true">
               <svg class="wires"></svg>
-              <div class="op" data-key="code"><svg><use href="#kind-agent"/></svg><b>Код</b><em>✓ 5</em><small>Codex</small><span class="toks"></span></div>
+              <div class="op" data-key="code"><svg><use href="#kind-agent"/></svg><b>Код</b><small>impl · codex</small></div>
               <div class="ops-pair">
                 <span class="pair-label">параллельно</span>
-                <div class="op" data-key="arch"><svg><use href="#kind-agent"/></svg><b>Архитектура</b><em>✓ 5</em><small>Codex</small><span class="toks"></span></div>
-                <div class="op" data-key="review"><svg><use href="#kind-agent"/></svg><b>Ревью</b><em>✓ 5</em><small>Claude Code</small><span class="toks"></span></div>
+                <div class="op" data-key="arch"><svg><use href="#kind-agent"/></svg><b>Архитектура</b><small>architecture · codex</small></div>
+                <div class="op" data-key="review"><svg><use href="#kind-agent"/></svg><b>Ревью</b><small>review · claude</small></div>
               </div>
-              <div class="op" data-key="tests"><svg><use href="#kind-command"/></svg><b>Тесты</b><em>✓ 5</em><small>npm test</small><span class="toks"></span></div>
-              <div class="op" data-key="commit"><svg><use href="#branch"/></svg><b>Коммит</b><em>✓ 5</em><small>git</small><span class="toks"></span></div>
+              <div class="op" data-key="tests"><svg><use href="#kind-command"/></svg><b>Тесты</b><small>verify · npm test</small></div>
+              <div class="op" data-key="commit"><svg><use href="#branch"/></svg><b>Коммит</b><small>deliver · git</small></div>
             </div>
 
             <ol class="jobs" aria-hidden="true">
-              <li class="job" data-hash="4f2a9c1"><span class="task"><small>J1 · 010</small><span>Экспорт в CSV</span></span><span class="trail"><i data-k="code" data-state="done"></i><span class="duo"><i data-k="arch" data-state="done"></i><i data-k="review" data-state="done"></i></span><i data-k="tests" data-state="done"></i><i data-k="commit" data-state="done"></i></span><span class="say" data-tone="ok">✓ 4f2a9c1</span></li>
-              <li class="job" data-hash="b71e03d"><span class="task"><small>J2 · 011</small><span>Фильтр по дате</span></span><span class="trail"><i data-k="code" data-state="done"></i><span class="duo"><i data-k="arch" data-state="done"></i><i data-k="review" data-state="done"></i></span><i data-k="tests" data-state="done"></i><i data-k="commit" data-state="done"></i></span><span class="say" data-tone="ok">✓ b71e03d · после правок</span></li>
-              <li class="job" data-hash="9c5d2e8"><span class="task"><small>J3 · 012</small><span>Импорт клиентов</span></span><span class="trail"><i data-k="code" data-state="done"></i><span class="duo"><i data-k="arch" data-state="done"></i><i data-k="review" data-state="done"></i></span><i data-k="tests" data-state="done"></i><i data-k="commit" data-state="done"></i></span><span class="say" data-tone="ok">✓ 9c5d2e8 · ответ Q7</span></li>
-              <li class="job" data-hash="e03a7f4"><span class="task"><small>J4 · 013</small><span>Тёмная тема</span></span><span class="trail"><i data-k="code" data-state="done"></i><span class="duo"><i data-k="arch" data-state="done"></i><i data-k="review" data-state="done"></i></span><i data-k="tests" data-state="done"></i><i data-k="commit" data-state="done"></i></span><span class="say" data-tone="ok">✓ e03a7f4</span></li>
-              <li class="job" data-hash="16b8d5a"><span class="task"><small>J5 · 014</small><span>Поиск по заказам</span></span><span class="trail"><i data-k="code" data-state="done"></i><span class="duo"><i data-k="arch" data-state="done"></i><i data-k="review" data-state="done"></i></span><i data-k="tests" data-state="done"></i><i data-k="commit" data-state="done"></i></span><span class="say" data-tone="ok">✓ 16b8d5a</span></li>
+              <li class="job"><span class="task"><small>J1 · 010</small><span>Экспорт в CSV</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
+              <li class="job"><span class="task"><small>J2 · 011</small><span>Фильтр по дате</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
+              <li class="job"><span class="task"><small>J3 · 012</small><span>Импорт клиентов</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
+              <li class="job"><span class="task"><small>J4 · 013</small><span>Тёмная тема</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
+              <li class="job"><span class="task"><small>J5 · 014</small><span>Поиск по заказам</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
             </ol>
 
             <div class="board-foot">
-              <span class="board-state" data-tone="ok" aria-hidden="true">✓ Completed</span>
-              <span class="board-load" aria-hidden="true"><span class="slots"><i></i><i></i><i></i></span><span class="load-text">исполнителей 0</span></span>
-              <span class="board-branch" aria-hidden="true">в ветке <b>5/5</b></span>
-              <button type="button" class="again" hidden><svg><use href="#reset"/></svg>Ещё раз</button>
+              <span class="board-state" aria-hidden="true">○ Waiting</span>
+              <span class="board-load" aria-hidden="true"><span class="slots"><i></i><i></i><i></i></span><span class="load-text">до 3 одновременно</span></span>
+              <a class="handoff" href="#run" data-launch><span>❯</span>ap run<svg><use href="#arrow"/></svg></a>
             </div>
           </div>
         </div>
-        <p class="footnote">Иллюстрация работы очереди с&nbsp;<code>maxParallel = 3</code>. Время ускорено, модели не вызываются. Подготовка и&nbsp;доставка коммита показаны вместе.</p>
+        <p class="footnote">Иллюстрация разговора: команды, файлы и&nbsp;подсказка <code>autopilot queue</code> как в&nbsp;настоящей сессии. Время ускорено, модели не&nbsp;вызываются.</p>
+      </section>
+
+      <section id="run" class="watch frame" aria-labelledby="run-title">
+        <div class="watch-head">
+          <div>
+            <p class="eyebrow">Шаг 2 · каждый день</p>
+            <h2 id="run-title">Один экран.<br>Все блокеры<i>.</i></h2>
+          </div>
+          <p class="lead"><code>ap run</code> показывает всю очередь: кто над чем работает, что идёт параллельно и&nbsp;где задача ждёт. Когда агенту нужно решение, строка загорается жёлтым и&nbsp;приходит уведомление. Вы отвечаете одной строкой, и&nbsp;работа продолжается.</p>
+        </div>
+
+        <div class="desk">
+          <div class="window">
+            <div class="window-top">
+              <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="window-title">~/work/shop — ap run</span>
+              <span class="window-size" aria-hidden="true"></span>
+              <button type="button" class="window-again" hidden><svg><use href="#reset"/></svg>Заново</button>
+            </div>
+            <div class="window-body">
+              <pre class="tty" tabindex="0" aria-roledescription="терминал" aria-label="Экран ap run. Стрелки выбирают строку, Enter открывает граф и сессию шага, вопросительный знак открывает вопрос, t начинает ответ, q сворачивает экран."><span class="ln">  Autopilot   RUN    shop  /  main                       ◆ Нужно решение   04:12</span><span class="ln">  Очередь · 5 задач    0 готово    3 в работе    1 требует внимания    1 ждёт</span><span class="ln">  ━━━━━━────────────────────────   7 из 40 шагов               Исполнители  3 из 3</span><span class="ln"> </span><span class="ln">    ID  ЗАДАЧА                    ШАГИ   СЕЙЧАС / ОЖИДАНИЕ</span><span class="ln">    J1  010  Экспорт в CSV        3/8    architecture + review</span><span class="ln">    J2  011  Фильтр по дате       2/8    review</span><span class="ln">    J3  012  Импорт клиентов      1/8    ? Нужен ответ · Импортировать клиентов только из CSV или ещё из Excel?</span><span class="ln">    J4  013  Тёмная тема          1/8    impl</span><span class="ln">    J5  014  Поиск по заказам     0/8    ○ Ждёт свободного исполнителя</span></pre>
+              <input class="tty-input" aria-hidden="true" tabindex="-1" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <ol class="tour" aria-label="Попробуйте в терминале">
+              <li data-step="graph">
+                <button type="button" class="tour-do">
+                  <kbd>Enter</kbd>
+                  <span class="tour-text"><b>Откройте граф задачи</b><small>Кто работает и&nbsp;что идёт параллельно</small></span>
+                  <em class="tour-act">Открыть</em>
+                </button>
+              </li>
+              <li data-step="answer">
+                <button type="button" class="tour-do">
+                  <kbd>?</kbd>
+                  <span class="tour-text"><b>Ответьте на вопрос</b><small>Задача ждёт вас, остальные идут дальше</small></span>
+                  <em class="tour-act">Ждёт вопроса</em>
+                </button>
+              </li>
+              <li data-step="hide">
+                <button type="button" class="tour-do">
+                  <kbd>q</kbd>
+                  <span class="tour-text"><b>Сверните экран</b><small>Уведомление позовёт, когда нужно решение</small></span>
+                  <em class="tour-act">Свернуть</em>
+                </button>
+              </li>
+            </ol>
+          </div>
+          <div class="toast" role="status" hidden>
+            <img src="assets/logo.svg" alt="" width="36" height="36">
+            <div><b>Autopilot</b><p></p></div>
+            <time>сейчас</time>
+          </div>
+        </div>
+        <p class="footnote">Иллюстрация экрана <code>ap run</code>: раскладка, цвета и&nbsp;надписи как в&nbsp;терминале. Задачи из&nbsp;разговора выше, время ускорено, модели не&nbsp;вызываются.</p>
       </section>
 
       <section id="process" class="process" aria-label="Как работает Autopilot на примере разработки">
@@ -491,11 +547,15 @@ inputs.document = { from = "approve.subject" }</code></pre>
   printf 'Каталог примера — %s\n' "$work"
   repo=https://github.com/AlexanderGureev/autopilot
   version=0.1.2
-  curl -qfsSL --proto '=https' -o install.sh "$repo/releases/download/v$version/install.sh"
+  download() {
+    curl -qfsSL --proto '=https' --proto-redir '=https' \
+      --connect-timeout 10 --max-time 120 -o "$1" "$repo/$2"
+  }
+  download install.sh "releases/download/v$version/install.sh"
   sh install.sh
   export PATH="$HOME/.local/bin:$PATH"
 
-  curl -qfsSL --proto '=https' -o example.tar.gz "$repo/archive/refs/tags/v$version.tar.gz"
+  download example.tar.gz "archive/refs/tags/v$version.tar.gz"
   tar -xzf example.tar.gz
   cd "./autopilot-$version/examples/checks"
   autopilot plan --workflow checks
@@ -506,7 +566,6 @@ inputs.document = { from = "approve.subject" }</code></pre>
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
 autopilot 0.1.2
-
 Установлено в /Users/you/.local/bin/autopilot
 Создана ссылка /Users/you/.local/bin/ap → autopilot
 Чтобы команда autopilot запускала эту версию, выполните
@@ -581,6 +640,7 @@ inputs = {}
           <div>
             <p>Продукт</p>
             <a href="#chat">Как это работает</a>
+            <a href="#run">Экран ap run</a>
             <a href="#process">Пример конвейера</a>
             <a href="#anatomy">Язык процесса</a>
             <a href="#workbench">Песочница</a>
@@ -606,6 +666,7 @@ inputs = {}
   <aside class="hud" aria-label="Ход страницы">
     <ol class="rail">
       <li><a href="#chat"><i></i><span>Сообщение</span></a></li>
+      <li><a href="#run"><i></i><span>ap run</span></a></li>
       <li><a href="#process"><i></i><span>Пример</span></a></li>
       <li><a href="#glue"><i></i><span>Зачем</span></a></li>
       <li><a href="#anatomy"><i></i><span>Язык</span></a></li>

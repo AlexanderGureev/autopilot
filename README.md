@@ -20,16 +20,33 @@ Autopilot проверяет план, следит за порядком шаг
 
 Готовые сборки для macOS и Linux (ARM64 и x86-64) работают без Rust и Cargo. На Linux подойдёт Ubuntu 24.04 или другая система с glibc 2.39 и новее. Для ARM64 это минимальная версия glibc. На Windows используйте терминал Linux внутри [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
 
-Выполните эти команды в Bash или Zsh.
+Для установки или обновления **stable** выполните в Bash или Zsh весь блок.
 
 ```sh
-installer=$(curl -qfsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh) &&
+url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
+installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' \
+  --connect-timeout 10 --max-time 60 "$url") &&
 printf '%s\n' "$installer" | sh &&
 export PATH="$HOME/.local/bin:$PATH" &&
-autopilot get
+autopilot --version
 ```
 
-Установщик проверит SHA-256 архива и положит CLI в `~/.local/bin`. Если этого каталога нет в `PATH`, он покажет команду для настройки оболочки. Для обновления повторите весь блок. [Установка вручную и сборка из исходников](docs/guide.md#установка-и-первый-запуск).
+Для **nightly** замените первую строку блока следующей.
+
+```sh
+url=https://alexandergureev.github.io/autopilot/nightly.sh
+```
+
+Для **точной версии** подставьте вместо первой строки две строки ниже. Укажите существующий тег из [списка выпусков](https://github.com/AlexanderGureev/autopilot/releases), включая суффикс `-nightly.N` для предварительной сборки.
+
+```sh
+tag=v0.1.2
+url="https://github.com/AlexanderGureev/autopilot/releases/download/$tag/install.sh"
+```
+
+**Nightly экспериментальна.** Оба канала заменяют один файл `~/.local/bin/autopilot` и используют общее состояние в `~/.local/state/autopilot`. Обратная совместимость не гарантируется. Завершите запуски и сохраните копию состояния до смены версии. Для возврата к stable повторите исходный блок. До первой nightly её адрес недоступен.
+
+Скрипт запускается после полной загрузки. Установщик проверяет SHA-256 архива, а в новых выпусках ещё и точную версию CLI до замены. До первого нового stable адрес Latest выдаёт прежний установщик `v0.1.2`. Если каталога установки нет в `PATH`, скрипт покажет команду для настройки оболочки. [Установка вручную и сборка из исходников](docs/guide.md#установка-и-первый-запуск).
 
 Если имя `ap` свободно, установщик создаст ссылку `ap → autopilot`. Тогда команды можно писать короче, например `ap get` или `ap plan --workflow checks`. Если имя занято, установщик предупредит об этом и сохранит существующую команду.
 
@@ -79,5 +96,11 @@ inputs.document = { from = "approve.subject" }
 Строка `inputs.document` задаёт и источник документа, и порядок действий. Экспорт дождётся вашего согласия и получит именно ту версию, которую вы одобрили.
 
 Посмотреть весь план без вызова моделей можно командой `autopilot plan --workflow report` в папке `examples/article`.
+
+## Выпуск из проверенной сборки
+
+Перед первым push с новым workflow и в начале каждого следующего цикла проверьте локальные и удалённые теги. Например, выполните `git tag --list v0.1.3` и `git ls-remote --tags origin refs/tags/v0.1.3`. Только если оба запроса успешны и пусты, укажите `0.1.3` для пакета Autopilot в `Cargo.toml` и `Cargo.lock`. Для занятого тега выберите новую свободную версию и получите с ней nightly.
+
+Каждый push в `main` собирает nightly из последнего отправленного коммита. Для stable выберите опубликованную nightly этой версии, сверьте SHA по её описанию и тегу и отправьте аннотированный тег `vX.Y.Z` на этот SHA. Ветка может уже уйти вперёд. При обрыве повторите **Re-run failed jobs** того же Release. Проверьте, что оба адреса выше выдают те же байты, что и точные установщики наибольшего stable и nightly с наибольшим номером запуска. [Команды публикации, повтора и проверки](docs/guide.md#публикация-выпуска).
 
 [Руководство](docs/guide.md) · [Готовые примеры](examples) · [Лицензия MIT](LICENSE) · Справка в терминале — `autopilot get`

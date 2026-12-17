@@ -29,7 +29,8 @@ install_autopilot() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    curl -qfsSL --proto '=https' "$url" > "$tmp/$archive"
+    curl -qfsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 10 --max-time 120 "$url" > "$tmp/$archive"
 
     expected=$(awk -v name="$archive" '$2 == name {print $1}' <<'SUMS'
 @SHA256SUMS@
@@ -48,7 +49,14 @@ SUMS
 
     tar -xOzf "$tmp/$archive" autopilot > "$tmp/autopilot"
     chmod 755 "$tmp/autopilot"
-    "$tmp/autopilot" --version
+    tag=@TAG@
+    "$tmp/autopilot" --version > "$tmp/version"
+    if ! printf 'autopilot %s\n' "${tag#v}" | cmp -s - "$tmp/version"; then
+        echo "Версия CLI не совпадает с тегом $tag" >&2
+        exit 1
+    fi
+
+    cat "$tmp/version"
     mv -f "$tmp/autopilot" "$dest"
     printf 'Установлено в %s\n' "$dest"
 
