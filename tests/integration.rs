@@ -388,7 +388,11 @@ uses="b@1"
 "#,
     );
 
-    let run = dir.cli(&["run", "--workflow", "two"], 3);
+    let driver = dir.start(&["run", "--workflow", "two", "--json"]);
+    until(|| dir.cli(&["status", "--workflow", "two"], 0)["data"]["counts"]["active"] == 2);
+    terminal::agents(dir);
+    dir.write("finish-turn", "");
+    let run: Value = serde_json::from_str(&driver.wait(3)).unwrap();
     let id = run["runId"].as_str().unwrap();
     let pending = dir.start(&["run", "--workflow", "two"]).wait(3);
     assert!(pending.contains("? Needs attention") && pending.contains("autopilot show"));
@@ -864,7 +868,7 @@ fn invalid_provider(dir: &Sandbox) {
     let path = dir.root.path().join("no-tools/claude");
     dir.write("no-tools/claude",r#"#!/usr/bin/perl
 use JSON::PP;
-if ($ARGV[0] eq "--help") { print "--print --output-format --json-schema --resume";exit }
+if ($ARGV[0] eq "--help") { print "--print --output-format stream-json --verbose --json-schema --resume";exit }
 my $q=decode_json(do {local $/;<STDIN>})->{request};
 if ($q->{nodeId} eq "login" || $q->{nodeId} eq "denied") {
     print encode_json({type=>"result",is_error=>JSON::PP::true,
@@ -998,7 +1002,7 @@ if ($ARGV[0] eq "--help") {
     print $f $$;
     close $f;
     sleep 60;
-    print "--print --resume --json-schema --output-format";
+    print "--print --resume --json-schema --output-format stream-json --verbose";
 } else {
     open(my $f,">","forbidden") or die;
 }

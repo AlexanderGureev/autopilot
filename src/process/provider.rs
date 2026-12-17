@@ -1,4 +1,5 @@
-use std::io::{self, Read, Seek};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -10,6 +11,11 @@ use crate::app::{Action, Map, Operation, Plan, protocol};
 pub(crate) enum Provider {
     Codex,
     Claude,
+}
+
+pub(super) enum Reply {
+    Lost,
+    Response { session: String, payload: String },
 }
 
 fn supports(
@@ -147,7 +153,14 @@ impl Provider {
                 cmd.arg("-");
             }
             Self::Claude => {
-                cmd.args(["-p", "--output-format", "json", "--json-schema", &schema]);
+                cmd.args([
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--json-schema",
+                    &schema,
+                ]);
 
                 if let Some(session) = &action.session {
                     cmd.arg("--resume").arg(session);
@@ -189,81 +202,111 @@ impl Provider {
                     self,
                     executor,
                     &[],
-                    &["--print", "--output-format", "--json-schema", "--resume"],
+                    &[
+                        "--print",
+                        "--output-format",
+                        "stream-json",
+                        "--verbose",
+                        "--json-schema",
+                        "--resume",
+                    ],
                 )?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn lost(self, stdout: &str) -> bool {
-        stdout
-            .lines()
-            .filter_map(|line| protocol::object(line).ok())
-            .any(|event| {
-                matches!(
-                    event["type"].as_str(),
-                    Some("turn.failed" | "result" | "error")
-                ) && matches!(
+    // Bound each JSONL record, not the sum of a turn's tool output. Only
+    // the final structured response enters the application protocol.
+    pub(super) fn parse(
+        self,
+        path: &Path,
+        limit: usize,
+        expected: Option<&str>,
+        exit_code: i32,
+    ) -> Result<Reply, String> {
+        let mut stream = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+        let mut line = String::new();
+        let mut id = Value::Null;
+        let mut message = Value::Null;
+        let mut complete = false;
+
+        loop {
+            line.clear();
+            let bytes = stream
+                .by_ref()
+                .take(limit as u64 + 1)
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            if bytes == 0 {
+                break;
+            }
+            if bytes > limit {
+                return Err(format!("provider event exceeds {limit} bytes"));
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+
+            let mut event = protocol::object(&line).map_err(|e| match self {
+                Self::Claude => {
+                    format!("Claude Code (exit {exit_code}). Некорректный JSON в stdout.")
+                }
+                Self::Codex => e,
+            })?;
+            let kind = event["type"].as_str();
+            if expected.is_some()
+                && matches!(kind, Some("turn.failed" | "result" | "error"))
+                && matches!(
                     event["error"]["code"].as_str(),
                     Some("session_not_found" | "thread_not_found")
                 )
-            })
-    }
+            {
+                return Ok(Reply::Lost);
+            }
 
-    pub(super) fn parse(
-        self,
-        stdout: &str,
-        expected: Option<&str>,
-        exit_code: i32,
-    ) -> Result<(String, String), String> {
-        let parse = protocol::object;
-        let (id, result) = match self {
+            match (self, kind) {
+                (Self::Claude, Some("result")) => message = event,
+                (Self::Codex, Some("thread.started")) => {
+                    if !id.is_null() {
+                        return Err("ambiguous thread id".into());
+                    }
+                    id = event["thread_id"].take();
+                }
+                (Self::Codex, Some("item.completed"))
+                    if event["item"]["type"] == "agent_message" =>
+                {
+                    message = event["item"]["text"].take();
+                }
+                (Self::Codex, Some("turn.completed")) => complete = true,
+                (Self::Codex, Some("turn.failed")) if exit_code == 0 => {
+                    return Err(format!("Codex failed: {}", event["error"]));
+                }
+                _ => {}
+            }
+        }
+
+        let result = match self {
             Self::Claude => {
-                let value = parse(stdout).map_err(|_| {
-                    format!("Claude Code (exit {exit_code}). Некорректный JSON в stdout.")
-                })?;
-                if exit_code != 0 || value["is_error"] == true {
-                    return Err(claude_error(&value, exit_code));
+                if exit_code != 0 || message["is_error"] == true {
+                    return Err(claude_error(&message, exit_code));
+                }
+                if message.is_null() {
+                    return Err("missing Claude result".into());
                 }
 
-                (
-                    value["session_id"].clone(),
-                    value["structured_output"].clone(),
-                )
-            }
-            Self::Codex if exit_code != 0 => {
-                return Err(format!("Codex CLI exited with code {exit_code}"));
+                id = message["session_id"].take();
+                message["structured_output"].take()
             }
             Self::Codex => {
-                let mut id = Value::Null;
-                let mut message = Value::Null;
-                let mut complete = false;
-
-                for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
-                    let event = parse(line)?;
-                    match event["type"].as_str() {
-                        Some("thread.started") if id.is_null() => id = event["thread_id"].clone(),
-                        Some("thread.started") => return Err("ambiguous thread id".into()),
-                        Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                            message = event["item"]["text"].clone()
-                        }
-                        Some("turn.completed") => complete = true,
-                        Some("turn.failed") => {
-                            return Err(format!("Codex failed: {}", event["error"]));
-                        }
-                        _ => {}
-                    }
+                if exit_code != 0 {
+                    return Err(format!("Codex CLI exited with code {exit_code}"));
                 }
-
                 if !complete {
                     return Err("missing Codex turn.completed".into());
                 }
 
-                (
-                    id,
-                    parse(message.as_str().ok_or("missing final Codex message")?)?,
-                )
+                protocol::object(message.as_str().ok_or("missing final Codex message")?)?
             }
         };
 
@@ -276,6 +319,9 @@ impl Provider {
         }
 
         let payload = result.get("response").unwrap_or(&result);
-        Ok((session.into(), payload.to_string()))
+        Ok(Reply::Response {
+            session: session.into(),
+            payload: payload.to_string(),
+        })
     }
 }

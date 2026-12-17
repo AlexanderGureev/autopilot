@@ -71,6 +71,25 @@ pub(crate) trait Runtime {
     fn next(&mut self) -> Result<Poll, String>;
 }
 
+pub(crate) struct AgentAttempt<'a> {
+    pub id: &'a str,
+    pub executor: &'a str,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentOutput {
+    pub bytes: u64,
+    pub session: Option<String>,
+    pub entries: Vec<Activity>,
+    pub truncated: bool,
+}
+
+pub(crate) enum Activity {
+    Message(String),
+    Tool { name: String, target: String },
+    Result { success: bool, output: String },
+}
+
 pub(crate) struct Session {
     pub plan: Plan,
     pub state: State,

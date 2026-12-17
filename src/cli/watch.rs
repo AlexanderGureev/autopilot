@@ -1,3 +1,4 @@
+mod agent;
 mod frame;
 mod graph;
 mod marks;
@@ -15,9 +16,11 @@ use serde_json::{Value, json};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Args, Command, Control, Decision, Failure, summary};
-use crate::app::{Names, Session};
+use crate::app::{AgentAttempt, AgentOutput, Names, Session};
 use graph::Graph;
 use paint::Canvas;
+
+type ReadAgent = fn(&str, AgentAttempt, Option<u64>) -> Result<Option<AgentOutput>, String>;
 
 fn io_error(e: impl std::fmt::Display) -> Failure {
     Failure::execution("watch", e.to_string())
@@ -36,13 +39,14 @@ pub(crate) fn launch<'a>(
     id: &'a str,
     machine: bool,
     mut apply: impl FnMut(Command, usize) -> Result<Value, Failure> + 'a,
+    read_agent: ReadAgent,
 ) -> impl FnMut(&Session) -> bool + 'a {
     let mut screen = None;
 
     move |s| {
         if !s.state.begun() {
             if interactive(machine) {
-                match Screen::open(true) {
+                match Screen::open(true, read_agent) {
                     Ok(view) => screen = Some(view),
                     Err(e) => eprintln!("Autopilot · {}", e.message),
                 }
@@ -90,6 +94,7 @@ pub(crate) fn watch(
     since: Option<usize>,
     mut refresh: impl FnMut(&mut Session) -> Result<bool, Failure>,
     mut apply: impl FnMut(Command, usize) -> Result<Value, Failure>,
+    read_agent: ReadAgent,
 ) -> Result<(), Failure> {
     if !interactive(machine) {
         let mut cursor = since;
@@ -120,7 +125,7 @@ pub(crate) fn watch(
     }
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
-    let mut screen = Screen::open(false)?;
+    let mut screen = Screen::open(false, read_agent)?;
 
     while signals.pending().next().is_none() {
         let live = refresh(s)?;
@@ -133,6 +138,7 @@ pub(crate) fn watch(
 
 struct Screen {
     saved: Termios,
+    read_agent: ReadAgent,
     ui: Browser,
     previous: Vec<String>,
     size: (u16, u16),
@@ -143,7 +149,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(driver: bool) -> Result<Self, Failure> {
+    fn open(driver: bool, read_agent: ReadAgent) -> Result<Self, Failure> {
         let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
         let mut mode = saved.clone();
         mode.make_raw();
@@ -153,6 +159,7 @@ impl Screen {
 
         let screen = Self {
             saved,
+            read_agent,
             ui: Browser {
                 driver,
                 follow: true,
@@ -213,7 +220,9 @@ impl Screen {
                 self.size = (size.ws_col, size.ws_row);
                 self.receipts = s.receipts.len();
             }
-            let rows = self.ui.draw(s, id, live, self.canvas(), tick)?;
+            let rows = self
+                .ui
+                .draw(s, id, live, self.canvas(), tick, self.read_agent)?;
             for (i, line) in rows.iter().enumerate() {
                 if self.previous.get(i) != Some(line) {
                     write!(output, "\x1b[{};1H{line}\x1b[K", i + 1).map_err(io_error)?;
@@ -284,9 +293,20 @@ enum Page {
     Overview,
     Plan,
     Details,
+    Agent(Transcript),
     Help,
     Question(Option<String>),
     Error(String),
+}
+
+#[derive(Default)]
+struct Transcript {
+    scrolled: bool,
+    attempt: String,
+    session: Option<String>,
+    bytes: Option<u64>,
+    width: usize,
+    rows: Vec<String>,
 }
 
 enum Prompt {
@@ -331,6 +351,10 @@ impl Browser {
         } else {
             vec![graph, (b'o', "Сводка", matches!(self.page, Page::Overview))]
         };
+        if matches!(self.page, Page::Agent(_)) {
+            let index = tabs.iter().position(|t| t.0 == b'g').unwrap();
+            tabs.insert(index + 1, (b'\r', "Сессия", true));
+        }
         tabs.extend([
             (b'f', "План", matches!(self.page, Page::Plan)),
             (b'd', "Детали", matches!(self.page, Page::Details)),
@@ -417,7 +441,7 @@ impl Browser {
         } else {
             self.page = match self.page {
                 Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
-                Page::Details => Page::Graph,
+                Page::Details | Page::Agent(_) => Page::Graph,
                 _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
                 _ => Page::Graph,
             };
@@ -524,7 +548,17 @@ impl Browser {
                 }
             }
             b'j' => self.scroll += 1,
-            b'k' => self.scroll = self.scroll.saturating_sub(1),
+            b'k' => {
+                if let Page::Agent(view) = &mut self.page {
+                    view.scrolled = true;
+                }
+                self.scroll = self.scroll.saturating_sub(1);
+            }
+            b'G' => {
+                if let Page::Agent(view) = &mut self.page {
+                    view.scrolled = false;
+                }
+            }
             b'\r' | b'\n' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
                 self.follow = false;
                 if s.plan.is_call(&self.selected) {
@@ -536,7 +570,11 @@ impl Browser {
                         Err(message) => self.page = Page::Error(message),
                     }
                 } else {
-                    self.page = Page::Details;
+                    self.page = if s.agent_attempt(&self.selected).is_some() {
+                        Page::Agent(Transcript::default())
+                    } else {
+                        Page::Details
+                    };
                     self.scroll = 0;
                 }
             }

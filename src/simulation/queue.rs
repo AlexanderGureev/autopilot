@@ -538,6 +538,12 @@ fn reviews(seed: u64) -> Result<Session, String> {
         "repair session",
     )?;
     ensure(
+        s.agent_attempt("J1/impl")
+            .is_some_and(|a| a.id == authors[2].attempt_id)
+            && s.agent_attempt("J1/verify").is_none(),
+        "agent view follows the last repair across Git phases",
+    )?;
+    ensure(
         matches!(&authors[1].turn,Turn::Repair{repair,..} if repair.len()==2)
             && matches!(&authors[2].turn,Turn::Repair{repair,..} if repair[0].message.contains("stderr diagnostic")),
         "combined feedback and command diagnostics",

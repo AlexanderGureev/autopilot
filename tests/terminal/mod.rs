@@ -214,3 +214,34 @@ pub(super) fn completed_queue(dir: &Sandbox) {
     watch.expect("\x1b[?1049l");
     watch.finish(0);
 }
+
+// A simulated executor cannot split writes on live pipes or reveal a watch
+// that waits for process exit, mixes attempts or interprets terminal escapes.
+pub(super) fn agents(dir: &Sandbox) {
+    let mut watch = Terminal::open(dir, &["watch", "--workflow", "two"]);
+    watch.expect("Сессия");
+    watch.input.write_all(b"k\r").unwrap();
+    let codex = watch.expect("cargo check --offline");
+    assert!(!codex.contains("piece") && !codex.contains("src/second.rs"));
+
+    assert!(!codex.contains("progress 100"));
+    watch.input.write_all(&[b'k'; 30]).unwrap();
+    watch.expect("progress 100");
+
+    dir.write("finish-line", "");
+    watch.input.write_all(b"G").unwrap();
+    watch.expect("piece complete");
+    watch.input.write_all(b"\x1b").unwrap();
+    watch.expect("ИСПОЛНИТЕЛЬ");
+
+    watch.input.write_all(b"j\r").unwrap();
+    let claude = watch.expect("src/second.rs");
+    assert!(!claude.contains("piece complete") && !claude.contains("never-record-901487"));
+    assert!(claude.contains("Checking ") && !claude.contains("\x1b[2Jproject"));
+
+    watch.input.write_all(b"d").unwrap();
+    watch.expect("Операция");
+    watch.input.write_all(b"q").unwrap();
+    watch.expect("\x1b[?1049l");
+    watch.finish(0);
+}

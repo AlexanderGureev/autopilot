@@ -7,7 +7,7 @@ use Cwd qw(getcwd abs_path);
 
 my $codex = basename($0) eq 'codex';
 if ($ARGV[-1] eq '--help') {
-    print $codex ? "exec resume SESSION_ID --json --output-schema" : "--print --resume --output-format --json-schema";
+    print $codex ? "exec resume SESSION_ID --json --output-schema" : "--print --resume --output-format stream-json --verbose --json-schema";
     exit;
 }
 my $payload=decode_json(do {local $/; <STDIN>});

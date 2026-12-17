@@ -14,7 +14,7 @@ if ($^O eq "darwin" && !$codex) {
     die if exists $ENV{USER};
 }
 if ($ARGV[-1] eq "--help") {
-    print $codex ? "exec resume SESSION_ID --json --output-schema" : "--print --resume --output-format --json-schema";
+    print $codex ? "exec resume SESSION_ID --json --output-schema" : "--print --resume --output-format stream-json --verbose --json-schema";
     exit;
 }
 
@@ -36,9 +36,9 @@ if ($codex) {
     $schema = decode_json(do {local $/; <$file>});
     die unless join(" ", @ARGV[4..$#ARGV]) eq ($answer ? "resume $id -" : "-");
 } else {
-    die unless join(" ",@ARGV[0..3]) eq "-p --output-format json --json-schema";
-    $schema = decode_json($ARGV[4]);
-    die unless join(" ", @ARGV[5..$#ARGV]) eq ($answer ? "--resume $id" : "");
+    die unless join(" ",@ARGV[0..4]) eq "-p --output-format stream-json --verbose --json-schema";
+    $schema = decode_json($ARGV[5]);
+    die unless join(" ", @ARGV[6..$#ARGV]) eq ($answer ? "--resume $id" : "");
 }
 die unless $schema->{properties}->{response};
 
@@ -48,11 +48,40 @@ if ($answer) {
 
 my $reply = {response => $answer ? {status=>"completed",message=>"ok",outputs=>{}} :
     {status=>"blocked",message=>"question from $node"}};
+alarm 30;
+$| = 1;
 if ($codex) {
-    print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
-        {type=>"item.completed",item=>{type=>"command_execution",text=>"ignore"}},
-        {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($reply)}},
-        {type=>"turn.completed"});
+    print encode_json({type=>"thread.started",thread_id=>$id}),"\n";
+    if (!$answer) {
+        print encode_json({type=>"item.completed",item=>{type=>"agent_message",text=>"progress $_"}}),"\n"
+            for 100..124;
+        print encode_json({type=>"item.started",item=>{type=>"command_execution",command=>"cargo check --offline"}}),"\n";
+        print '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"piece';
+        until (-e "finish-line"){select undef,undef,undef,0.01}
+        print ' complete","exit_code":0}}',"\n";
+    }
 } else {
-    print encode_json({type=>"result",session_id=>$id,structured_output=>$reply,is_error=>JSON::PP::false,result=>"ignore"});
+    print encode_json($_),"\n" for
+        {type=>"system",subtype=>"init",session_id=>$id,account=>"never-record-901487"},
+        {type=>"assistant",message=>{content=>[
+            {type=>"thinking",thinking=>"never-record-901487"},
+            {type=>"text",text=>"Checking \e[2Jproject"},
+            {type=>"tool_use",name=>"Read",input=>{file_path=>"src/second.rs"}}
+        ]}};
+}
+until (-e "finish-turn"){select undef,undef,undef,0.01}
+
+if ($codex) {
+    print encode_json($_),"\n" for
+        {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($reply)}},
+        {type=>"turn.completed"};
+} else {
+    # The combined stream is larger than the limit for an individual response.
+    if ($answer) {
+        my $record = '{"type":"user","message":{"content":"' . ("x" x 1048576) . '"}}';
+        print "$record\n" for 1..9;
+    }
+    print encode_json($_),"\n" for
+        {type=>"result",session_id=>$id,structured_output=>$reply,is_error=>JSON::PP::false,result=>"ignore"},
+        {type=>"system",subtype=>"task_notification"};
 }

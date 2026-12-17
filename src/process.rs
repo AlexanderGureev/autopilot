@@ -1,3 +1,4 @@
+mod activity;
 mod command;
 use command::isolate;
 mod files;
@@ -280,34 +281,29 @@ impl Running {
             });
         };
 
-        let limit = if self.external { RESPONSE } else { PREVIEW };
-
-        match read(&self.directory.join("stdout"), limit, self.external) {
-            Ok(text) => diagnostics.stdout = text,
-            Err(e) => errors.push(e.to_string()),
-        }
-
-        if let Some(provider) = self.provider
-            && self.expected.is_some()
-            && provider.lost(&diagnostics.stdout)
-        {
-            diagnostics.stdout.clear();
-            return Ok(Event::Finished {
-                attempt_id: attempt,
-                outcome: Outcome::Lost {
-                    message: "session lost, restoring in a fresh session".into(),
-                },
-                diagnostics,
-            });
-        }
-
+        let stdout = self.directory.join("stdout");
         if let Some(provider) = self.provider {
-            match provider.parse(&diagnostics.stdout, self.expected.as_deref(), exit_code) {
-                Ok((id, payload)) => {
-                    diagnostics.session = Some(id);
+            match provider.parse(&stdout, RESPONSE, self.expected.as_deref(), exit_code) {
+                Ok(provider::Reply::Lost) => {
+                    return Ok(Event::Finished {
+                        attempt_id: attempt,
+                        outcome: Outcome::Lost {
+                            message: "session lost, restoring in a fresh session".into(),
+                        },
+                        diagnostics,
+                    });
+                }
+                Ok(provider::Reply::Response { session, payload }) => {
+                    diagnostics.session = Some(session);
                     diagnostics.stdout = payload;
                 }
                 Err(e) => errors.push(e),
+            }
+        } else {
+            let limit = if self.external { RESPONSE } else { PREVIEW };
+            match read(&stdout, limit, self.external) {
+                Ok(text) => diagnostics.stdout = text,
+                Err(e) => errors.push(e.to_string()),
             }
         }
 

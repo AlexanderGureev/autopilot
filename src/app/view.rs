@@ -1,9 +1,41 @@
 use serde_json::{Value, json};
 
-use super::{Event, Session, Status, Turn};
+use super::{AgentAttempt, Event, Intent, Session, Status, Turn, work};
 use crate::core::Operation;
 
 impl Session {
+    // Git may already have recorded the snapshot for the same node. Find
+    // the most recent assignment to an agent, including a resumed turn.
+    pub fn agent_attempt(&self, node: &str) -> Option<AgentAttempt<'_>> {
+        self.history
+            .iter()
+            .rev()
+            .flat_map(|r| &r.actions)
+            .find_map(|intent| {
+                let Intent::Start(action) = intent else {
+                    return None;
+                };
+                if action.node_id != node {
+                    return None;
+                }
+
+                let phase = action.work.as_ref().map(|w| w.phase);
+                let work::Executor::Operation(uses) = work::executor(&self.plan, node, phase)
+                else {
+                    return None;
+                };
+                let Operation::Agent { executor, .. } = &self.plan.definitions[uses].operation
+                else {
+                    return None;
+                };
+
+                Some(AgentAttempt {
+                    id: &action.attempt_id,
+                    executor,
+                })
+            })
+    }
+
     pub fn show(&self, key: &str) -> Option<Value> {
         self.state
             .requests

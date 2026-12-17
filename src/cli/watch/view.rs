@@ -6,7 +6,7 @@ use super::frame::*;
 use super::graph::{Graph, Row};
 use super::pages::{self, Item};
 use super::paint::*;
-use super::{Browser, Failure, Page, Prompt};
+use super::{Browser, Failure, Page, Prompt, ReadAgent};
 use crate::app::{Event, Operation, Session, Status};
 
 impl Frame<'_> {
@@ -232,7 +232,7 @@ impl Frame<'_> {
                 break;
             }
             let badge = badge(key);
-            let key = char::from(key).to_string();
+            let key = if key == b'\r' { '↵' } else { char::from(key) }.to_string();
             names.put(if current { STRONG } else { FAINT }, &key);
             names.spaces(1);
             names.put(if current { BOLD } else { MUTED }, name);
@@ -513,6 +513,7 @@ impl Browser {
         live: bool,
         c: Canvas,
         tick: usize,
+        read_agent: ReadAgent,
     ) -> Result<Vec<String>, Failure> {
         self.layout(s)?;
         if matches!(self.page, Page::Question(None)) && !s.closed() {
@@ -570,7 +571,10 @@ impl Browser {
             }
         }
 
-        let size = Size::of(c);
+        let size = match (Size::of(c), &self.page) {
+            (Size::Large, Page::Agent(_)) => Size::Medium,
+            (size, _) => size,
+        };
         // Small screens keep the graph and drop the tabs: the page title and
         // the keys below still tell where the user is.
         let mut lines = frame.header(self.driver, &self.graphs, size);
@@ -587,6 +591,8 @@ impl Browser {
             self.queue_lines(&frame, space)
         } else if matches!(self.page, Page::Graph) {
             self.graph_lines(&frame, space)
+        } else if matches!(self.page, Page::Agent(_)) {
+            self.agent_lines(&frame, space, id, read_agent)
         } else {
             let (title, note, items) = self.page_items(&frame, id);
             let rows = pages::paint(&items, c);
@@ -895,22 +901,34 @@ impl Browser {
                 ],
                 Page::Graph => {
                     let group = !self.selected.is_empty() && s.plan.is_call(&self.selected);
+                    let agent = s.agent_attempt(&self.selected).is_some();
                     let mut keys = vec![
                         ("↑↓", "Выбор"),
                         (
                             "Enter",
                             if group {
                                 "Группа"
+                            } else if agent {
+                                "Сессия"
                             } else {
                                 "Детали"
                             },
                         ),
                     ];
+                    if agent {
+                        keys.push(("d", "Детали"));
+                    }
                     if s.plan.queue.is_some() {
                         keys.push(("Esc", "Очередь"));
                     }
                     keys
                 }
+                Page::Agent(_) => vec![
+                    ("↑↓", "Прокрутка"),
+                    ("G", "В конец"),
+                    ("Esc", "Граф"),
+                    ("d", "Детали"),
+                ],
                 Page::Question(Some(key)) => {
                     let mut keys = match s.show(key) {
                         Some(q) if q["kind"] == "approval" => {
@@ -976,7 +994,7 @@ impl Browser {
         let s = frame.s;
         let node = &self.selected;
         match &self.page {
-            Page::Queue | Page::Graph => unreachable!(),
+            Page::Queue | Page::Graph | Page::Agent(_) => unreachable!(),
             Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame, run)),
             Page::Error(e) => (
                 "Ошибка".into(),
