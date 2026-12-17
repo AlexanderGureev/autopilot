@@ -67,18 +67,40 @@ def scenario():
     Path("gh").symlink_to(Path(__file__).resolve())
     Path("tools").symlink_to(Path(__file__).resolve().parents[1] / "tools")
     Path("dist").mkdir()
-    for system in ("macos", "linux"):
-        for arch in ("arm64", "x86_64"):
-            name = f"autopilot-{system}-{arch}.tar.gz"
-            Path("dist", name).write_text(name)
 
-    def run(action, mode="", succeeds=True):
+    def run(action, mode="", succeeds=True, platform=None):
         env = dict(os.environ, PATH=f"{Path.cwd()}:/usr/bin:/bin", GITHUB_REPOSITORY=repo,
                    GITHUB_REF_NAME=tag, GITHUB_SHA=source, MODE=mode)
-        result = subprocess.run(["tools/release-assets", action], env=env, capture_output=True)
+        command = ["tools/release-assets", action]
+        if platform:
+            command.append(platform)
+
+        result = subprocess.run(command, env=env, capture_output=True)
         assert (result.returncode == 0) == succeeds, (action, mode, result)
 
+    # A native install test must never be accepted by the publisher as a release.
+    archive = Path("dist/autopilot-macos-arm64.tar.gz")
+    archive.write_text(archive.name)
+    run("prepare", succeeds=False)
+    run("prepare", platform="macos-arm64")
+    run("publish", succeeds=False)
+    assert not state.exists()
+
+    installer = Path("dist/install.sh")
+    sums = Path("dist/SHA256SUMS")
+    native_installer = installer.read_bytes()
+    native_sum = sums.read_bytes()
+    installer.unlink()
+    sums.unlink()
+
+    for platform in ("macos-x86_64", "linux-arm64", "linux-x86_64"):
+        archive = Path("dist", f"autopilot-{platform}.tar.gz")
+        archive.write_text(archive.name)
+
     run("prepare")
+    assert native_sum in sums.read_bytes()
+    assert installer.read_bytes().replace(sums.read_bytes(), native_sum) == native_installer
+
     run("publish", "moved", False)
     assert not state.exists()
 

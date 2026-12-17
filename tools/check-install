@@ -1,11 +1,11 @@
 #!/bin/sh
-# Test the final installer in a fresh HOME. Only the HTTPS transport is local.
+# Test installation from the local archive in a fresh HOME.
 set -eu
 cd "$(dirname "$0")/.."
 
 archive="autopilot-$1.tar.gz"
 dist="$PWD/dist"
-url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive"
+base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
 package=$(mktemp -d "${TMPDIR:-/tmp}/autopilot-test.XXXXXXXX")
 trap 'rm -rf "$package"' EXIT
 
@@ -34,7 +34,7 @@ short="$bin/ap"
 check_install() {
     code=0
     env -i HOME="$package/home" PATH="$package/bin:$bin:/usr/bin:/bin" \
-        EXPECTED_URL="$url" ARCHIVE="$1" /bin/sh < "$dist/install.sh" 2>"$package/error" || code=$?
+        EXPECTED_URL="$base_url/$archive" ARCHIVE="$1" /bin/sh < "$dist/install.sh" 2>"$package/error" || code=$?
 
     cat "$package/error" >&2
     return "$code"
@@ -88,3 +88,36 @@ test ! -e "$short"
 test ! -L "$short"
 test "$(readlink "$package/bin/ap")" = /bin/sh
 grep -Fq "$package/bin/ap" "$package/error"
+unlink "$package/bin/ap"
+
+# In the complete candidate, also exercise URL selection and SHA-256 for each
+# foreign host. Extract its binary, but only run a local --version stub.
+for path in "$dist"/autopilot-*.tar.gz; do
+    archive=${path##*/}
+    [ "$archive" != "autopilot-$1.tar.gz" ] || continue
+
+    case "$archive" in
+        autopilot-macos-arm64.tar.gz) system=Darwin machine=arm64 ;;
+        autopilot-macos-x86_64.tar.gz) system=Darwin machine=x86_64 ;;
+        autopilot-linux-arm64.tar.gz) system=Linux machine=aarch64 ;;
+        autopilot-linux-x86_64.tar.gz) system=Linux machine=x86_64 ;;
+        *) echo "Unexpected archive: $archive" >&2; exit 1 ;;
+    esac
+
+    cat > "$package/bin/uname" <<EOF
+#!/bin/sh
+case "\$1" in
+    -s) echo "$system" ;;
+    -m) echo "$machine" ;;
+    *) exit 1 ;;
+esac
+EOF
+    cat > "$package/bin/tar" <<'TAR'
+#!/bin/sh
+set -eu
+/usr/bin/tar "$@" > /dev/null
+printf '%s\n' '#!/bin/sh' 'test "$1" = --version'
+TAR
+    chmod +x "$package/bin/uname" "$package/bin/tar"
+    check_install "$path"
+done

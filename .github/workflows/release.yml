@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    strategy: &platforms
+    strategy:
       fail-fast: false
       matrix:
         include:
@@ -30,12 +30,19 @@ jobs:
 
       - run: cargo fetch --locked
       - run: ./tools/check
-      - run: ./tools/release
+
+      - name: Package and test the native installer and bundled example offline
+        run: |
+          archive=$(./tools/release)
+          mkdir dist
+          mv "$archive" dist/
+          ./tools/release-assets prepare ${{ matrix.platform }}
+          ./tools/check-install ${{ matrix.platform }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.platform }}
-          path: target/release/autopilot-${{ matrix.platform }}.tar.gz
+          path: dist/autopilot-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
           compression-level: 0
 
@@ -68,10 +75,13 @@ jobs:
           pattern: build-*
           path: dist
           merge-multiple: true
+          digest-mismatch: error
 
-      - name: Generate checksums and pin the installer
+      - name: Generate checksums and test the complete installer
         if: steps.previous.outputs.id == ''
-        run: ./tools/release-assets prepare
+        run: |
+          ./tools/release-assets prepare
+          ./tools/check-install linux-x86_64
 
       - id: save
         if: steps.previous.outputs.id == ''
@@ -82,35 +92,21 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  install:
-    needs: prepare
-    strategy: *platforms
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - *checkout
-      - &candidate
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.prepare.outputs.candidate }}
-          github-token: ${{ github.token }}
-          path: dist
-          digest-mismatch: error
-
-      - name: Test installation and run the bundled example offline
-        run: ./tools/check-install ${{ matrix.platform }}
-
   publish:
-    needs: [prepare, install]
+    needs: prepare
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
     steps:
       - *checkout
-      - *candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.candidate }}
+          github-token: ${{ github.token }}
+          path: dist
+          digest-mismatch: error
+
       - name: Reconcile the draft and publish only matching assets
         env:
           GH_TOKEN: ${{ github.token }}
