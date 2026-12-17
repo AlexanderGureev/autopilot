@@ -58,6 +58,12 @@ fn decode<T: DeserializeOwned>(path: &Path, data: &[u8]) -> io::Result<T> {
     Ok(serde_json::from_str(&text)?)
 }
 
+// A process can die before publishing its result. Bind the freshly created
+// directory to the run and attempt before exposing it to the executor.
+pub(crate) fn attempt_owner(run: &str, key: &str, device: u64, inode: u64) -> String {
+    format!("{run}\n{key}\n{device}:{inode}\n")
+}
+
 // Read just the material's address. Event types, outcomes and diagnostics
 // are private to the owner and are not needed to identify a foreign receipt.
 pub(crate) fn verify_attempt(data: &[u8], run: &str, key: &str) -> io::Result<()> {

@@ -967,6 +967,10 @@ sleep 120 unless -e "ok";
     dir.write("ok", "");
     dir.cli(&["resume"], 0);
     assert_eq!(fs::read_to_string(&trace).unwrap().lines().count(), 2);
+
+    // The killed process never wrote a result. Its directory must still
+    // carry enough evidence for safe cleanup after the retry succeeds.
+    dir.cli(&["clean", "--run", id], 0);
 }
 
 // Simulation cannot see the provider's real exit code alongside the JSON

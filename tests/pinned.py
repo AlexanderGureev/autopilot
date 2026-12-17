@@ -676,6 +676,29 @@ def history():
     assert run(path, "history", env=role)["data"] == state
     assert before == snapshot()
 
+    # A correctly named directory and a familiar stream name are not proof
+    # of ownership. This queue was cancelled without issuing any attempts.
+    key = hashlib.sha256(b"1:format:1").hexdigest()
+    stray = site.state / pending / "attempts" / key / "stdout"
+    stray.parent.mkdir()
+    stray.write_text("unrelated material")
+    before = snapshot()
+    for flags in (["--dry-run"], []):
+        assert run(path, "clean", "--run", pending, *flags, code=1)["error"]["code"] == "storage"
+    skipped = run(path, "clean", "--dry-run")["data"]["skipped"]
+    assert any(row["runId"] == pending and row["reason"] for row in skipped)
+    assert snapshot() == before and stray.read_text() == "unrelated material"
+
+    # A valid marker copied from a different run must not authorize removal.
+    marker = stray.with_name("owner")
+    shutil.copyfile(next((site.state / queue).glob("attempts/*/owner")), marker)
+    before = snapshot()
+    run(path, "clean", "--run", pending, code=1)
+    assert before == snapshot()
+    marker.unlink()
+    stray.unlink()
+    stray.parent.rmdir()
+
     # A broken owner, missing directory and damaged event are per-run failures.
     folder = site.state / one
     saved = root / "saved-materials"
@@ -975,6 +998,65 @@ def aborted_start():
     gone(path, existing)
 
 
+def older_index():
+    # Rolling back only SQLite restores the creation counter as well. A
+    # saved, unstarted queue still owns its binary even with empty materials.
+    path = project("older-index", True)
+    switch(new)
+    direct = run(path, "run", "--workflow", "checks")["runId"]
+    earlier = site.database.read_bytes()
+
+    rid = run(path, "add", "--workflow", "checks", cli=alternate)["runId"]
+    row = run(path, "history")["data"]["runs"][0]
+    assert row["runId"] == rid and row["state"] == "queued" and row["sizeBytes"] == 0
+    build = row["build"]
+    owner = site.versions / f'{build["version"]}-{build["sha256"]}' / "autopilot"
+    assert owner.is_file()
+    saved = site.database.read_bytes()
+
+    site.database.write_bytes(earlier)
+    before = snapshot()
+    assert b"index" in switch(new) and owner.is_file()
+    for args in (["history"], ["clean", "--dry-run"], ["add", "--workflow", "checks"]):
+        assert run(path, *args, code=1)["error"]["code"] == "storage"
+    assert snapshot() == before
+
+    site.database.write_bytes(saved)
+    assert run(path, "queue")["runId"] == rid
+    run(path, "stop", "--abandon", "--run", rid, code=4)
+    run(path, "clean", "--run", rid)
+    assert not owner.exists()
+    run(path, "clean", "--run", direct)
+
+
+def interrupted_creation():
+    # Hold the writer until another directory occupies the publication name.
+    # A committed queue must remain recoverable without replacing that path.
+    path = project("interrupted-creation", True)
+    with sqlite3.connect(site.database) as db:
+        db.execute("BEGIN IMMEDIATE")
+        child = start(path, "add", "--workflow", "checks")
+        wait(lambda: list(site.state.glob(".new-*/work")))
+        stage, = site.state.glob(".new-*")
+        rid = stage.name[len(".new-"):]
+        destination = site.state / rid
+        destination.mkdir()
+        db.rollback()
+
+    check(child, 1)
+    assert stage.is_dir() and not list(destination.iterdir())
+    destination.rmdir()
+    before = snapshot()
+    row, = run(path, "history")["data"]["runs"]
+    assert row["runId"] == rid and row["reason"]
+    run(path, "clean", "--dry-run")
+    assert before == snapshot()
+    assert run(path, "status", "--run", rid)["data"]["state"] == "queued"
+    assert not stage.exists() and destination.is_dir()
+    run(path, "stop", "--abandon", "--run", rid, code=4)
+    run(path, "clean", "--run", rid)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     osname = "macos" if sys.platform == "darwin" else "linux"
@@ -993,6 +1075,8 @@ with tempfile.TemporaryDirectory() as tmp:
     old = site.publish(alternate)
     site.install(old)
     history()
+    older_index()
+    interrupted_creation()
     repositories()
     interrupted(previous)
     aborted_start()

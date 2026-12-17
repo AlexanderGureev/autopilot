@@ -1,9 +1,9 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, statat};
 use sha2::{Digest, Sha256};
 
 use crate::app::{Action, Map, Material};
@@ -21,8 +21,23 @@ pub(super) fn key(value: &str) -> String {
     crate::app::receipt::digest(value.as_bytes())
 }
 
-pub(super) fn new_attempt(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().mode(0o700).create(path)
+pub(super) fn new_attempt(root: &Path, run: &str, attempt: &str) -> io::Result<PathBuf> {
+    let key = key(attempt);
+    let flags = FLAGS | OFlags::DIRECTORY;
+    let base = open(root, flags, Mode::empty())?;
+    let attempts = openat(base, "attempts", flags, Mode::empty())?;
+    mkdirat(&attempts, &key, Mode::RWXU)?;
+
+    let dir = File::from(openat(attempts, &key, flags, Mode::empty())?);
+    let meta = dir.metadata()?;
+    let owner = crate::app::receipt::attempt_owner(run, &key, meta.dev(), meta.ino());
+    let create = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let mut file = File::from(openat(&dir, "owner", create, Mode::RUSR | Mode::WUSR)?);
+    file.write_all(owner.as_bytes())?;
+    file.sync_all()?;
+    dir.sync_all()?;
+
+    Ok(root.join("attempts").join(key))
 }
 
 fn copy(mut source: File, mut dest: impl Write) -> io::Result<String> {

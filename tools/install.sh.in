@@ -59,6 +59,17 @@ install_autopilot() {
     fi
     dir="${HOME:?}/.local/bin"
     dest="$dir/autopilot"
+
+    # A pre-format-5 installation may have just one copy of the old CLI.
+    # Do not execute it or open the database to guess its format.
+    if [ -f "$dest" ] && [ ! -L "$dest" ] && [ -e "$HOME/.local/state/autopilot/runs.sqlite3" ]; then
+        echo 'Сохранены прежний файл autopilot и база запусков. Проверьте формат через autopilot get status --json.' >&2
+        echo 'Для формата 4 сначала сохраните CLI и состояние по инструкции «Переход на формат 5».' >&2
+        echo 'Для формата 5 сохраните прежний файл CLI отдельно и освободите его имя перед установкой.' >&2
+        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#переход-на-формат-5' >&2
+        exit 1
+    fi
+
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/autopilot.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM

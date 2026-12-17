@@ -164,7 +164,8 @@ fn execute(
                 let mut session = app::Session::new(plan);
                 context.create(&mut db, &id, &mut session, selected.previous)?;
 
-                let lease = storage::driver(&id)
+                let lease = db
+                    .driver(&id)
                     .map_err(storage_error)?
                     .ok_or_else(|| Failure::request("driver conflict"))?;
                 let started = context.start(&mut session, &mut db, &id, args.json);
@@ -416,6 +417,9 @@ impl Context<'_> {
                 }
 
                 if !transferred {
+                    if usage != Use::Preview {
+                        db.recover_creation(&entry).map_err(storage_error)?;
+                    }
                     if usage == Use::Read {
                         app::cleanup::reopen(db, &entry, git::cleanup::check)
                             .map_err(storage_error)?;
@@ -758,7 +762,7 @@ fn saved(
                 session
                     .apply(&mut journal(&mut db), &id, event, app::now()?)
                     .map_err(Failure::request)?;
-            } else if let Some(lease) = storage::driver(&id).map_err(storage_error)? {
+            } else if let Some(lease) = db.driver(&id).map_err(storage_error)? {
                 if context.watched.is_some() {
                     return Err(Failure::request(
                         "Исполнитель отключился. Используйте ap resume.",
@@ -974,7 +978,7 @@ fn queue(
             if session.state.begun() {
                 return report(&session, &id, storage::live(&id).map_err(storage_error)?);
             }
-            let Some(_lease) = storage::driver(&id).map_err(storage_error)? else {
+            let Some(_lease) = db.driver(&id).map_err(storage_error)? else {
                 return report(&db.load(&id).map_err(storage_error)?, &id, true);
             };
             // Begin must commit against the revision selected before reading
@@ -1031,8 +1035,11 @@ fn queue(
         if session.history.is_empty() {
             context.create(&mut db, &id, &mut session, selected.previous)?;
         }
-        let now = session.observed_time(storage::live(&id).map_err(storage_error)?, app::now()?);
-        session.revise(&mut journal(&mut db), &id, plan, now)?;
+        let active = !session.history.is_empty() && storage::live(&id).map_err(storage_error)?;
+        let now = session.observed_time(active, app::now()?);
+        session
+            .revise(&mut journal(&mut db), &id, plan, now)
+            .map_err(storage_error)?;
         *run_id = Some(id);
         Ok((0, json!({"change":delta,"queue":session.queue_view()})))
     } else if json {

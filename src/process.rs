@@ -468,16 +468,12 @@ impl Runtime for Processes<'_> {
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
         match intent {
             Intent::Start(action) => {
-                let directory = self
-                    .root
-                    .join("attempts")
-                    .join(files::key(&action.attempt_id));
-                if self.root.join("attempts").is_symlink()
-                    || self.root.join("artifacts").is_symlink()
-                {
+                if self.root.join("artifacts").is_symlink() {
                     return Err("unsafe process storage".into());
                 }
-                files::new_attempt(&directory).map_err(|e| e.to_string())?;
+
+                let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
+                    .map_err(|e| e.to_string())?;
                 match Running::spawn(plan, action, self, directory) {
                     Ok(running) => {
                         self.running.insert(action.attempt_id.clone(), running);

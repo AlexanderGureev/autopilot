@@ -164,6 +164,20 @@ fi
         assert (site.home / "probed").exists() != executor and not site.cli.exists()
 
     origin = site.publish(binary)
+
+    # Only a real installation can replace the one executable still able
+    # to open a format-4 database. Preserve both until the user archives it.
+    site.cli.parent.mkdir(parents=True)
+    site.cli.write_bytes(b"old CLI")
+    site.state.mkdir(parents=True)
+    site.database.write_bytes(b"saved state")
+    installer = (root / f"v{origin}/install.sh").read_bytes()
+    result = subprocess.run(["/bin/sh"], input=installer, env=site.env, cwd=root, capture_output=True)
+    assert result.returncode == 1 and b"autopilot get status" in result.stderr, result
+    assert site.cli.read_bytes() == b"old CLI" and site.database.read_bytes() == b"saved state"
+    assert not site.versions.exists()
+    site.state.rename(root / "archive")
+
     site.install(origin)
     held = site.cli.resolve()
     channel = site.channel(origin)

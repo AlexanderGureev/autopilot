@@ -1470,6 +1470,8 @@ pre strong { color: #fff3db; font-weight: 500; }
 /* First run: one take of a real terminal session, chapters follow along. */
 .start { padding-block: clamp(80px, 12svh, 160px) clamp(60px, 9svh, 120px); }
 .start h2 { font-size: clamp(56px, 6.05vw, 108px); margin-block: .28em .21em; }
+.start .lead a { color: var(--paper); text-decoration: underline; text-underline-offset: .2em; }
+.start .lead a:hover { color: var(--orange); }
 .training { display: grid; grid-template-columns: 36% 58%; justify-content: space-between; align-items: start; margin-top: 6.4svh; }
 .chapters ol { border-top: 1px solid var(--edge); }
 .chapters li { position: relative; padding-block: 22px; border-bottom: 1px solid var(--edge); }

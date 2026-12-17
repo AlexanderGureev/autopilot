@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rustix::fs::{RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 
 use crate::app::runs::{Address, Entry, Use};
@@ -185,25 +186,16 @@ fn valid_id(id: &str) -> bool {
     })
 }
 
-// A crash before the first commit can leave empty directories. No actions
-// can have produced files in them until after that commit.
-fn empty_materials(dir: &Path) -> std::io::Result<bool> {
-    for part in MATERIALS {
-        let path = dir.join(part);
-        let meta = match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        if !meta.is_dir() || fs::read_dir(path)?.next().transpose()?.is_some() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn preparing(id: &str) -> String {
+    format!(".new-{id}")
 }
 
-// A partial restore can lose whole runs while passing SQLite's checks.
-// A gap in creation order alone proves nothing, but alongside an orphan
-// it can also reveal the loss of a queue that never started.
+fn rename(state: &File, from: &str, to: &str) -> Result<(), String> {
+    renameat_with(state, from, state, to, RenameFlags::NOREPLACE).map_err(error)
+}
+
+// A run ID becomes visible only after its first commit and disappears
+// before the deletion commits. Even an empty published queue needs a row.
 fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), String> {
     let known: std::collections::BTreeSet<_> = index
         .iter()
@@ -221,23 +213,18 @@ fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), String> {
             return Err(error(format!("unsafe materials {}", item.path().display())));
         }
 
-        let empty = empty_materials(&item.path()).map_err(error)?;
-        // Recheck the ID and sequence together in case another process
-        // committed its first event after our snapshot. Each accepted
-        // deletion increments the cleanups sequence in the same transaction
-        // that removes the run. Finished receipts themselves are discarded.
-        let missing: bool = db
-            .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE id=?1)
-             AND (NOT ?2 OR EXISTS(SELECT 1 FROM sqlite_sequence
-                 WHERE name='runs' AND seq > (SELECT count(*) FROM runs)
-                    + coalesce((SELECT seq FROM sqlite_sequence WHERE name='cleanups'),0)))",
-                params![id, empty],
-                |r| r.get(0),
-            )
+        // Publication or cleanup may have raced the original index snapshot.
+        let saved: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)", [id], |r| {
+                r.get(0)
+            })
             .map_err(error)?;
-        if missing {
-            return Err(error(format!("run index missing for materials {id}")));
+        if !saved {
+            match item.path().symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(error(e)),
+                Ok(_) => return Err(error(format!("run index missing for materials {id}"))),
+            }
         }
     }
     Ok(())
@@ -261,9 +248,9 @@ fn file(path: &Path, new: bool) -> Result<File, String> {
 
 // The access file is never replaced. Its shared flock spans selection,
 // exec and observation, independent of the driver lease and SQLite.
-fn acquire(address: Address, creating: bool, previous: Option<String>) -> Result<Binding, String> {
+fn acquire(address: Address) -> Result<Binding, String> {
     let dir = directory()?.join(&address.id);
-    acquire_at(address, creating, previous, dir)
+    acquire_at(address, false, None, dir)
 }
 
 fn acquire_at(
@@ -342,11 +329,12 @@ impl Database {
         if !path.try_exists().map_err(error)? {
             if dir.try_exists().map_err(error)? {
                 for item in std::fs::read_dir(&dir).map_err(error)? {
-                    if item
-                        .map_err(error)?
-                        .path()
-                        .extension()
-                        .is_some_and(|s| s == "access")
+                    let path = item.map_err(error)?.path();
+                    if path.extension().is_some_and(|s| s == "access")
+                        || path
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .is_some_and(valid_id)
                     {
                         return Err(error("runs.sqlite3 missing alongside saved runs"));
                     }
@@ -457,15 +445,36 @@ impl Database {
     }
 
     pub fn bind(&mut self, entry: &Entry) -> Result<&File, String> {
-        let binding = self
-            .binding
-            .insert(acquire(entry.address.clone(), false, None)?);
+        let binding = self.binding.insert(acquire(entry.address.clone())?);
         let db = self.connection.as_ref().ok_or("unknown run")?;
         let now = binding.entry(db)?;
         if now.created != entry.created || now.version < entry.version {
             return Err(error("run changed during selection"));
         }
         Ok(&binding.access)
+    }
+
+    // A crash between the first SQLite commit and rename leaves a real
+    // session. Only ordinary access can publish it, never a history preview.
+    pub fn recover_creation(&self, entry: &Entry) -> Result<(), String> {
+        if entry.version != 1 {
+            return Ok(());
+        }
+
+        let dir = directory()?;
+        let id = &entry.address.id;
+        let path = dir.join(preparing(id));
+        if !path.try_exists().map_err(error)? {
+            return Ok(());
+        }
+
+        let binding = acquire_at(entry.address.clone(), false, None, path)?;
+        binding.access.try_lock().map_err(error)?;
+        if binding.entry(self.connection.as_ref().ok_or("no runs")?)? != *entry {
+            return Err(error("run changed during publication"));
+        }
+
+        binding.publish()
     }
 
     pub fn create(
@@ -485,8 +494,20 @@ impl Database {
         };
         let db = self.connection.as_ref().ok_or("no runs")?;
         available(db, id)?;
-        self.binding = Some(acquire(address, true, previous)?);
+        let dir = directory()?.join(preparing(id));
+        self.binding = Some(acquire_at(address, true, previous, dir)?);
         Ok(())
+    }
+
+    pub fn driver(&self, id: &str) -> Result<Option<File>, String> {
+        let binding = bound(&self.binding, id)?;
+        let dir = directory()?;
+        let path = if binding.materials.creating {
+            dir.join(preparing(id))
+        } else {
+            dir.join(id)
+        };
+        driver(&path)
     }
 
     pub fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
@@ -572,6 +593,14 @@ fn bound<'a>(binding: &'a Option<Binding>, id: &str) -> Result<&'a Binding, Stri
 }
 
 impl Binding {
+    fn publish(&self) -> Result<(), String> {
+        let id = &self.address.id;
+        let state = File::open(directory()?).map_err(error)?;
+        self.materials.verify()?;
+        rename(&state, &preparing(id), id)?;
+        state.sync_all().map_err(error)
+    }
+
     fn entry(&self, db: &Connection) -> Result<Entry, String> {
         entries(db, Some(&self.address.id))?
             .pop()
@@ -666,7 +695,18 @@ impl Storage for Database {
         )
         .map_err(error)?;
         tx.commit().map_err(error)?;
-        self.binding.as_mut().unwrap().materials.creating = false;
+
+        if version == 0 {
+            // From here on rollback must never discard the saved materials.
+            // Keep the shared access lock and the driver's directory inode
+            // across publication, before returning any actions to Runtime.
+            let binding = self.binding.as_mut().unwrap();
+            binding.materials.creating = false;
+            binding
+                .publish()
+                .map_err(|e| format!("{e}. Проверьте ap status --run {id}"))?;
+            self.binding = Some(acquire(entry.address)?);
+        }
 
         Ok(())
     }
@@ -674,11 +714,11 @@ impl Storage for Database {
 
 // The driver holds the run directory itself. The separate .access file
 // remains shared by drivers, controllers and readers for the whole session.
-pub(crate) fn driver(id: &str) -> Result<Option<File>, String> {
+fn driver(path: &Path) -> Result<Option<File>, String> {
     let file = File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
-        .open(directory()?.join(id))
+        .open(path)
         .map_err(error)?;
 
     match file.try_lock() {
@@ -689,5 +729,5 @@ pub(crate) fn driver(id: &str) -> Result<Option<File>, String> {
 }
 
 pub(crate) fn live(id: &str) -> Result<bool, String> {
-    Ok(driver(id)?.is_none())
+    Ok(driver(&directory()?.join(id))?.is_none())
 }

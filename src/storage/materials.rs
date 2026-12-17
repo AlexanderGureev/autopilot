@@ -147,7 +147,7 @@ fn known(path: &Path, mark: &Mark) -> bool {
                 "attempts",
                 id,
                 "stdout" | "stderr" | "activity" | "pid" | "result" | "unstarted" | "copies"
-                | "schema.json",
+                | "schema.json" | "owner",
             ],
             Mark::File { .. },
         ) => hash(id),
@@ -220,7 +220,44 @@ impl Manifest {
             files.paths.insert(path.to_owned(), mark);
             Ok(())
         })?;
+
+        // After commit the receipt already identifies the exact files and
+        // either proof may have been unlinked by an interrupted cleanup.
+        if saved {
+            files.check_attempts(id)?;
+        }
         Ok(files)
+    }
+
+    fn check_attempts(&self, id: &str) -> io::Result<()> {
+        let unconfirmed = || io::Error::other("Не подтверждена принадлежность каталога попытки");
+        for (path, mark) in &self.paths {
+            let Mark::Directory(device, inode) = mark else {
+                continue;
+            };
+            if path.parent() != Some(Path::new("attempts")) {
+                continue;
+            }
+
+            let valid = match self.paths.get(&path.join("owner")) {
+                Some(Mark::File { sha256, .. }) => {
+                    let key = path
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .ok_or_else(unconfirmed)?;
+                    let owner = crate::app::receipt::attempt_owner(id, key, *device, *inode);
+                    *sha256 == crate::app::receipt::digest(owner.as_bytes())
+                }
+                // Earlier format-5 builds only published a result. The scan
+                // has already verified its checksum, run ID and attempt key.
+                None => self.paths.contains_key(&path.join("result")),
+                _ => false,
+            };
+            if !valid {
+                return Err(unconfirmed());
+            }
+        }
+        Ok(())
     }
 
     pub fn bytes(&self) -> u64 {

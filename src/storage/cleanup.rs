@@ -3,13 +3,12 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, TransactionBehavior, params};
-use rustix::fs::{RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 
 use super::materials::Manifest;
 use super::{
     Binding, Database, acquire, acquire_at, available, check_materials, decode, digest, directory,
-    entries, error, file, has_cleanups, valid_id,
+    entries, error, file, has_cleanups, rename, valid_id,
 };
 use crate::app::cleanup::{Checked, Error, Snapshot, Store, Target};
 use crate::app::runs::Entry;
@@ -66,10 +65,6 @@ fn exclusive(access: &File) -> Result<(), Error> {
         )),
         Err(e) => Err(Error::Storage(error(e))),
     }
-}
-
-fn rename(state: &File, from: &str, to: &str) -> Result<(), String> {
-    renameat_with(state, from, state, to, RenameFlags::NOREPLACE).map_err(error)
 }
 
 fn ensure_saved(db: &Connection, entry: &Entry) -> Result<(), String> {
@@ -165,7 +160,7 @@ impl Store for Database {
             }
             (access, name, files)
         } else {
-            let binding = acquire(entry.address.clone(), false, None)?;
+            let binding = acquire(entry.address.clone())?;
             exclusive(&binding.access)?;
             ensure_saved(db, entry)?;
             match dir.join(staged(id)).symlink_metadata() {
