@@ -12,7 +12,11 @@
 
 ## Установка и первый запуск
 
-Готовые сборки доступны для macOS (Apple Silicon и Intel) и Linux с glibc (ARM64 и x86-64). На Windows используйте терминал Linux в [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install). Для установки и обновления CLI выполните в Bash или Zsh один и тот же блок.
+Готовые сборки доступны для macOS (Apple Silicon и Intel) и Linux (ARM64 и x86-64). На Windows используйте терминал Linux в [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
+
+На Linux проверьте версию glibc командой `getconf GNU_LIBC_VERSION`. Для ARM64 нужна glibc 2.39 или новее. На x86-64 нижняя граница для загрузки бинарника — 2.34, но на Ubuntu 22.04 с glibc 2.35 загрузчик выводит предупреждение о `GLIBC_2.39`. На Ubuntu 24.04 обе сборки работают без этого предупреждения. Для старых систем можно [собрать CLI из исходников](#установка-вручную-и-сборка-из-исходников).
+
+Для установки и обновления CLI выполните в Bash или Zsh один и тот же блок.
 
 ```sh
 installer=$(curl -qfsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh) &&
@@ -68,7 +72,7 @@ autopilot get
 Включите Actions и в Settings → Pages выберите источник GitHub Actions. Сверьте версию в `Cargo.toml`, `Cargo.lock` и `docs/index.html`. В чистой ветке `main` запустите `./tools/check` и `./tools/release`. Для новой версии создайте аннотированный тег на проверенном коммите. Если тег уже подготовлен, достаточно сверить коммит. Не переносите опубликованные теги.
 
 ```sh
-tag=v0.1.0
+tag=v0.1.1
 if ! git show-ref --verify --quiet "refs/tags/$tag"; then
   git tag -a "$tag" -m "Autopilot ${tag#v}"
 fi

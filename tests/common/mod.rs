@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -14,6 +14,7 @@ pub struct Sandbox {
 
 pub struct Invocation {
     pub child: Child,
+    progress: PathBuf,
     stdout: File,
     stderr: File,
 }
@@ -68,12 +69,14 @@ impl Sandbox {
             .unwrap();
 
         Invocation {
+            progress: self.home.path().join(format!("progress-{}", child.id())),
             child,
             stdout,
             stderr,
         }
     }
 
+    #[track_caller]
     pub fn cli(&self, args: &[&str], code: i32) -> Value {
         let mut flags = args.to_vec();
         flags.push("--json");
@@ -96,27 +99,56 @@ impl Sandbox {
 }
 
 impl Invocation {
+    #[track_caller]
     pub fn wait(self, code: i32) -> String {
         self.streams(code).0
     }
 
-    pub fn streams(mut self, code: i32) -> (String, String) {
+    #[track_caller]
+    pub fn wait_until(&mut self, mut ready: impl FnMut(&mut Child) -> bool) {
         let started = Instant::now();
+        let mut last_progress = started;
+        let mut completed = 0;
 
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
+        while !ready(&mut self.child) {
+            // A delivery may finish hundreds of Git commands on a slow runner.
+            // Only the fixture for this child can report progress.
+            let count = match self.progress.metadata() {
+                Ok(meta) => meta.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => panic!("Cannot read fixture progress: {e}"),
+            };
+
+            if count > completed {
+                completed = count;
+                last_progress = Instant::now();
             }
 
-            if started.elapsed() > Duration::from_secs(15) {
+            if last_progress.elapsed() > Duration::from_secs(15)
+                || started.elapsed() > Duration::from_secs(300)
+            {
                 self.child.kill().unwrap();
                 self.child.wait().unwrap();
-                panic!("CLI timed out");
+                panic!(
+                    "CLI timed out after {:?}, {completed} operations completed, idle for {:?}",
+                    started.elapsed(),
+                    last_progress.elapsed()
+                );
             }
 
             std::thread::sleep(Duration::from_millis(5));
-        };
+        }
+    }
 
+    #[track_caller]
+    pub fn wait_for_exit(&mut self) -> ExitStatus {
+        self.wait_until(|child| child.try_wait().unwrap().is_some());
+        self.child.wait().unwrap()
+    }
+
+    #[track_caller]
+    pub fn streams(mut self, code: i32) -> (String, String) {
+        let status = self.wait_for_exit();
         let mut text = String::new();
         let mut error = String::new();
 

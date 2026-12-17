@@ -18,7 +18,9 @@ Autopilot проверяет план, следит за порядком шаг
 
 ## Установка
 
-Готовые сборки для macOS и Linux с glibc (ARM64 и x86-64) работают без Rust и Cargo. Запустите команды в Bash или Zsh. На Windows используйте терминал Linux внутри [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
+Готовые сборки для macOS и Linux (ARM64 и x86-64) работают без Rust и Cargo. На Linux подойдёт Ubuntu 24.04 или другая система с glibc 2.39 и новее. Для ARM64 это минимальная версия glibc. На Windows используйте терминал Linux внутри [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
+
+Выполните эти команды в Bash или Zsh.
 
 ```sh
 installer=$(curl -qfsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh) &&

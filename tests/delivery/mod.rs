@@ -45,7 +45,10 @@ case " $* " in
        /usr/bin/git switch diversion || exit 1
     fi;;
 esac
+
 /usr/bin/git "$@" || exit $?
+printf . >> "$HOME/progress-$PPID" || exit 1
+
 case " $* " in
   *" worktree add "*)
      if [ -f "$HOME/crash-checkout" ]; then
@@ -134,15 +137,17 @@ pub(super) fn route(s: &Sandbox) {
     );
     let graph = s.start(&["plan", "--graph"]).wait(0);
     assert!(graph.contains("refs/heads/AIS-20") && graph.contains("J2/architecture"));
+
     let mut run = s.start(&["run", "--json"]);
-    until(|| {
-        if run.child.try_wait().unwrap().is_some() {
+    run.wait_until(|child| {
+        if child.try_wait().unwrap().is_some() {
             panic!("authors exited: {}", s.cli(&["inspect", "queue"], 0));
         }
         ["J1", "J2"]
             .iter()
             .all(|id| s.home.path().join(id).exists())
     });
+
     s.write(
         "spec/actual/030-three.md",
         "# 030. three\n## Зависимости\n- 010: first\n- 020: second\n",
@@ -450,7 +455,7 @@ pub(super) fn crash(s: &Sandbox) {
     let added = s.cli(&["add", "one"], 0);
     let id = added["runId"].as_str().unwrap();
     let mut active = s.start(&["run"]);
-    until(|| active.child.try_wait().unwrap().is_some());
+    active.wait_for_exit();
     assert!(!s.home.path().join("crash-checkout").exists());
     assert!(s.home.path().join("crash-commit").exists());
 
@@ -493,7 +498,7 @@ pub(super) fn crash(s: &Sandbox) {
     git(s, &["worktree", "remove", other.to_str().unwrap()]);
 
     let mut checkout = s.start(&["resume", "--run", id]);
-    until(|| checkout.child.try_wait().unwrap().is_some());
+    checkout.wait_for_exit();
     assert!(!s.home.path().join("crash-commit").exists());
     assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
     // Simulation does not read receipts from disk. A valid checksum alone
@@ -533,7 +538,7 @@ pub(super) fn crash(s: &Sandbox) {
     s.write(".gitignore", unrelated);
     let resume = ["resume", "--run", id, "--json"];
     let mut partial = s.start(&resume);
-    until(|| partial.child.try_wait().unwrap().is_some());
+    partial.wait_for_exit();
     assert!(!s.home.path().join("crash-partial").exists());
     assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
     let still_live = s.cli(&["resume", "--run", id], 1);
@@ -562,13 +567,13 @@ pub(super) fn crash(s: &Sandbox) {
     s.cli(&["answer", request, "--approve", "--run", id], 0);
     fs::write(s.home.path().join("crash-delivery"), "").unwrap();
     let mut delivery = s.start(&resume);
-    until(|| delivery.child.try_wait().unwrap().is_some());
+    delivery.wait_for_exit();
     assert!(!s.home.path().join("crash-delivery").exists());
+
     let first = s.start(&resume);
     let second = s.start(&resume);
     for mut inv in [first, second] {
-        until(|| inv.child.try_wait().unwrap().is_some());
-        let code = inv.child.wait().unwrap().code().unwrap();
+        let code = inv.wait_for_exit().code().unwrap();
         assert!(matches!(code, 0 | 3));
         let status: Value = serde_json::from_str(&inv.wait(code)).unwrap();
         assert_eq!(status["runId"], id);

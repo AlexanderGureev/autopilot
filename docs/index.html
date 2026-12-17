@@ -469,7 +469,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
         <div class="training">
           <div class="chapters">
             <ol>
-              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS и&nbsp;Linux с&nbsp;glibc на ARM64 и&nbsp;x86-64. В&nbsp;Windows используйте WSL&nbsp;2. Скрипт проверит SHA-256 и&nbsp;положит CLI в&nbsp;<code>~/.local/bin</code>.</p></li>
+              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS и&nbsp;Linux с&nbsp;glibc 2.39+ на ARM64 и&nbsp;x86-64. В&nbsp;Windows используйте WSL&nbsp;2. Скрипт проверит SHA-256 и&nbsp;положит CLI в&nbsp;<code>~/.local/bin</code>.</p></li>
               <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p>Скачайте пример. <code>plan</code> покажет шаги и&nbsp;связи, ничего не&nbsp;запуская. <code>test</code> ждёт <code>format</code>.</p></li>
               <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p><code>run</code> выполнит оба шага, <code>status</code> покажет итог. Дальше&nbsp;— <code>examples/article</code> с&nbsp;агентами.</p></li>
             </ol>
@@ -490,7 +490,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   cd "$work"
   printf 'Каталог примера — %s\n' "$work"
   repo=https://github.com/AlexanderGureev/autopilot
-  version=0.1.0
+  version=0.1.1
   curl -qfsSL --proto '=https' -o install.sh "$repo/releases/download/v$version/install.sh"
   sh install.sh
   export PATH="$HOME/.local/bin:$PATH"
@@ -504,9 +504,10 @@ inputs.document = { from = "approve.subject" }</code></pre>
   autopilot status --workflow checks
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
-autopilot 0.1.0
+autopilot 0.1.1
 
 Установлено в /Users/you/.local/bin/autopilot
+Создана ссылка /Users/you/.local/bin/ap → autopilot
 Чтобы команда autopilot запускала эту версию, выполните
   echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; ~/.zshrc
   export PATH="$HOME/.local/bin:$PATH"</samp>
@@ -592,7 +593,7 @@ inputs = {}
         </nav>
       </div>
       <div class="colophon">
-        <span>Autopilot 0.1.0</span>
+        <span>Autopilot 0.1.1</span>
         <span>Rust · SQLite · Git · работает локально</span>
         <a class="top" href="#home">Наверх <svg><use href="#arrow"/></svg></a>
       </div>
