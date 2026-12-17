@@ -136,11 +136,18 @@ pub(crate) fn select(entries: &[Entry], request: &Selection, usage: Use) -> Resu
 
 impl Entry {
     pub fn validate(&self, usage: Use, session: &Session) -> Result<(), String> {
-        if matches!(usage, Use::Create | Use::Edit | Use::Start)
-            && (session.closed() || (self.address.queue && self.version != session.history.len()))
-        {
+        if !matches!(usage, Use::Create | Use::Edit | Use::Start) {
+            return Ok(());
+        }
+
+        // Once begun, a repeated run only reports the selected queue's progress.
+        let reporting = usage == Use::Start && session.state.begun();
+        let changed = self.address.queue && self.version != session.history.len();
+
+        if session.closed() || (changed && !reporting) {
             return Err("version conflict: selected run changed".into());
         }
+
         Ok(())
     }
 }

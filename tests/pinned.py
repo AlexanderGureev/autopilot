@@ -379,6 +379,20 @@ exec /usr/bin/git "$@"
     assert "version conflict" in check(begin, (1, 2))[0]["error"]["message"]
     pending = run(path, "queue")["data"]
     assert pending["state"] == "queued" and pending["counts"]["attempts"] == 0
+
+    # Only a real exec can separate index selection from replay by the owner.
+    # A repeated run must report progress made during that transfer.
+    assert run(path, "run", code=3)["runId"] == selected
+    (site.home / "first").touch()
+    repeat = start(path, "run", cli=cli)
+    wait(held.exists)
+    try:
+        run(path, "pause", "--run", selected)
+    finally:
+        held.unlink()
+
+    report = check(repeat, 3)[0]
+    assert report["runId"] == selected and report["data"]["status"]["mode"] == "paused"
     run(path, "stop", "--abandon", "--run", selected, code=4)
 
     for target in (new, old):
