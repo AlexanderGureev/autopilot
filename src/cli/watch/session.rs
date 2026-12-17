@@ -450,7 +450,9 @@ impl Transcript {
                         .map(|reason| frame.wait_text(reason))
                 })
                 .unwrap_or_else(|| {
-                    if !s.state.begun() {
+                    if s.closed() {
+                        "Запуск закрыт"
+                    } else if !s.state.begun() {
                         "Ожидает запуска"
                     } else if s.state.paused() || !frame.live {
                         "Ждёт продолжения"

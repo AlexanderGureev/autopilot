@@ -35,6 +35,9 @@ nix = { version = "0.31", features = ["term"] }
 proc-macro2 = "1"
 syn = { version = "2", features = ["full", "visit"] }
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 strip = true
 lto = "thin"

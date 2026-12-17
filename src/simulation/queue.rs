@@ -1674,6 +1674,67 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && snapshot["nextStep"].is_null(),
         "removed last job",
     )?;
+
+    for refill in [false, true] {
+        let mut pending = Session::restore(retired.plan.clone(), retired.history.clone())?;
+        if refill {
+            select(&mut pending, c, report("again"))?;
+            ensure(
+                pending.queue_view()["jobs"][0]["jobId"] == "J2",
+                "lost queue",
+            )?;
+        }
+
+        send(&mut pending, Event::Cancel)?;
+        pending.replay()?;
+        let cursor = pending.history.len();
+        send(&mut pending, Event::Cancel)?;
+        send(&mut pending, Event::Resume)?;
+        let begin = Event::Begin {
+            run_id: "run".into(),
+        };
+        ensure(
+            send(&mut pending, begin).is_err(),
+            "started after cancellation",
+        )?;
+        let view = pending.summary("run", false, pending.time());
+        ensure(
+            pending.closed()
+                && pending.exit_code() == 4
+                && view["state"] == "cancelled"
+                && view["startedAt"]["status"] == "notApplicable"
+                && view["nextStep"].is_null()
+                && view["nextRead"].is_null()
+                && cursor == pending.history.len()
+                && pending.history.iter().all(|r| r.actions.is_empty())
+                && pending.state.attempts.is_empty(),
+            "cancel before start",
+        )?;
+    }
+
+    select(&mut retired, c, report("again"))?;
+    send(
+        &mut retired,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    let issued = retired
+        .state
+        .latest
+        .values()
+        .next()
+        .ok_or("no issuance after refill")?
+        .clone();
+    send(&mut retired, Event::Cancel)?;
+    ensure(!retired.closed(), "must reconcile started work")?;
+    finish(&mut retired, &issued, Outcome::Cancelled)?;
+    retired.replay()?;
+    ensure(
+        retired.closed() && retired.exit_code() == 4,
+        "cancel after start",
+    )?;
+
     let mut s = empty(c);
     ensure(
         s.summary("run", false, 0)["resolution"]

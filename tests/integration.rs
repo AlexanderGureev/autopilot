@@ -268,10 +268,44 @@ fn main() {
         delivery::crash(&Sandbox::new());
         return;
     }
+    pinned(&Sandbox::new());
     processes();
     sqlite(&Sandbox::new());
 
     println!("Integration OK (child processes, SQLite recovery, Git worktrees)");
+}
+
+// Only real binaries can exercise exec, inherited locks and incompatible
+// private histories in a single database during a concurrent update.
+fn pinned(dir: &Sandbox) {
+    let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = std::process::Command::new("python3");
+    command
+        .args(["-I"])
+        .arg(project.join("tests/pinned.py"))
+        .arg(env!("CARGO_BIN_EXE_autopilot"))
+        .current_dir(dir.root.path())
+        .env_clear()
+        .env("CARGO", env!("CARGO"))
+        .env(
+            "CARGO_HOME",
+            std::env::var_os("CARGO_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cargo")
+                }),
+        )
+        .env("HOME", dir.home.path())
+        .env("TMPDIR", dir.root.path())
+        .env("PATH", std::env::var_os("PATH").unwrap());
+    let rustup = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup")
+        });
+    command.env("RUSTUP_HOME", rustup);
+    let status = command.status().unwrap();
+    assert!(status.success(), "pinned runs: {status}");
 }
 
 fn terminals() {

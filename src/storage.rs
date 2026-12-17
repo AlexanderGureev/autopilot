@@ -1,17 +1,24 @@
-use std::fs::DirBuilder;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, File, Metadata};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use crate::app::{Delivery, FORMAT, Map, Plan, Record, Session, Storage};
+use crate::app::runs::{Address, Entry, Use};
+use crate::app::{Build, Delivery, FORMAT, Map, Plan, Record, Session, Storage};
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
-    id TEXT PRIMARY KEY, root TEXT NOT NULL, workflow TEXT NOT NULL,
-    plan TEXT NOT NULL, digest BLOB NOT NULL, version INTEGER NOT NULL
+    created INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL,
+    queue INTEGER NOT NULL CHECK(queue IN (0,1)), root TEXT NOT NULL, workflow TEXT NOT NULL,
+    build_version TEXT NOT NULL, sha256 TEXT NOT NULL,
+    closed INTEGER NOT NULL CHECK(closed IN (0,1)), version INTEGER NOT NULL, summary_digest BLOB NOT NULL,
+    plan TEXT NOT NULL, digest BLOB NOT NULL
 ) STRICT;
+CREATE UNIQUE INDEX open_scope ON runs(queue,root,workflow) WHERE closed=0;
 CREATE TABLE history (
     run TEXT REFERENCES runs(id), seq INTEGER, record TEXT NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY(run, seq)
@@ -21,9 +28,64 @@ CREATE TABLE deliveries (
     PRIMARY KEY(run, key)
 ) STRICT;";
 
+const MATERIALS: [&str; 4] = ["attempts", "artifacts", "git", "work"];
+
 pub(crate) struct Database {
     connection: Option<Connection>,
+    binding: Option<Binding>,
+}
+
+struct Binding {
+    address: Address,
+    access: File,
     previous: Option<String>,
+    materials: Materials,
+}
+
+struct Materials {
+    paths: Vec<(PathBuf, Metadata)>,
+    creating: bool,
+}
+
+impl Materials {
+    // Long-lived readers and drivers must notice replacement after bind.
+    fn verify(&self) -> Result<(), String> {
+        for (path, original) in &self.paths {
+            let current = path.symlink_metadata().map_err(error)?;
+            if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                return Err(error(format!("materials changed: {}", path.display())));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for Materials {
+    fn drop(&mut self) {
+        if !self.creating {
+            return;
+        }
+
+        // Before the first commit nothing has been issued. Roll back just
+        // our own files and empty directories, including a losing start.
+        for (path, original) in self.paths.iter().rev() {
+            let result = path.symlink_metadata().and_then(|current| {
+                if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                    return Err(std::io::Error::other("path changed during creation"));
+                }
+
+                if current.is_dir() {
+                    fs::remove_dir(path)
+                } else {
+                    fs::remove_file(path)
+                }
+            });
+            if let Err(e) = result {
+                eprintln!("remove {}: {e}", path.display());
+            }
+        }
+    }
 }
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -31,14 +93,7 @@ fn error(e: impl std::fmt::Display) -> String {
 }
 
 pub(crate) fn directory() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME required for storage")?;
-    let path = PathBuf::from(home).join(".local/state/autopilot");
-
-    if !path.is_absolute() {
-        return Err("expected absolute HOME".into());
-    }
-
-    Ok(path)
+    crate::app::local("state/autopilot").map_err(error)
 }
 
 fn digest(text: &str) -> Vec<u8> {
@@ -53,16 +108,214 @@ fn decode<T: serde::de::DeserializeOwned>(text: String, checksum: Vec<u8>) -> Re
     serde_json::from_str(&text).map_err(error)
 }
 
+// Read only the shared contract. Do not even deserialize a foreign plan.
+fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
+    let mut query = db.prepare(
+        "SELECT id,workspace,queue,root,workflow,build_version,sha256,version,closed,created,summary_digest
+         FROM runs WHERE (?1 IS NULL OR id=?1) ORDER BY created DESC"
+    ).map_err(error)?;
+    let rows = query
+        .query_map([id], |r| {
+            let address = Address {
+                id: r.get(0)?,
+                workspace: r.get(1)?,
+                queue: r.get(2)?,
+                root: r.get(3)?,
+                workflow: r.get(4)?,
+                build: Build {
+                    version: r.get(5)?,
+                    sha256: r.get(6)?,
+                },
+            };
+            let entry = Entry {
+                address,
+                version: r.get::<_, u32>(7)? as usize,
+                closed: r.get(8)?,
+                created: r.get(9)?,
+            };
+            Ok((entry, r.get::<_, Vec<u8>>(10)?))
+        })
+        .map_err(error)?;
+
+    rows.map(|row| {
+        let (entry, expected) = row.map_err(error)?;
+        let a = &entry.address;
+        if entry.version == 0
+            || entry.created <= 0
+            || !valid_id(&a.id)
+            || !Path::new(&a.workspace).is_absolute()
+            || (!a.queue && a.workspace != a.root)
+            || (a.queue && !a.workflow.starts_with("refs/heads/"))
+            || digest(&serde_json::to_string(&entry).map_err(error)?) != expected
+        {
+            return Err(error("damaged run index"));
+        }
+        Ok(entry)
+    })
+    .collect()
+}
+
+fn valid_id(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(time, pid)| {
+        [time, pid]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+// A crash before the first commit can leave empty directories. No actions
+// can have produced files in them until after that commit.
+fn empty_materials(dir: &Path) -> std::io::Result<bool> {
+    for part in MATERIALS {
+        let path = dir.join(part);
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !meta.is_dir() || fs::read_dir(path)?.next().transpose()?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// A partial restore can lose whole runs while passing SQLite's checks.
+// A gap in creation order alone proves nothing, but alongside an orphan
+// it can also reveal the loss of a queue that never started.
+fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), String> {
+    let known: std::collections::BTreeSet<_> = index
+        .iter()
+        .map(|entry| entry.address.id.as_str())
+        .collect();
+
+    for item in fs::read_dir(directory()?).map_err(error)? {
+        let item = item.map_err(error)?;
+        let name = item.file_name();
+        let Some(id) = name.to_str().filter(|s| valid_id(s) && !known.contains(s)) else {
+            continue;
+        };
+
+        if !item.file_type().map_err(error)?.is_dir() {
+            return Err(error(format!("unsafe materials {}", item.path().display())));
+        }
+
+        let empty = empty_materials(&item.path()).map_err(error)?;
+        // Recheck the ID and sequence together in case another process
+        // committed its first event after our snapshot.
+        let missing: bool = db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE id=?1)
+             AND (NOT ?2 OR EXISTS(SELECT 1 FROM sqlite_sequence
+                 WHERE name='runs' AND seq > (SELECT count(*) FROM runs)))",
+                params![id, empty],
+                |r| r.get(0),
+            )
+            .map_err(error)?;
+        if missing {
+            return Err(error(format!("run index missing for materials {id}")));
+        }
+    }
+    Ok(())
+}
+
+fn file(path: &Path, new: bool) -> Result<File, String> {
+    let f = File::options()
+        .read(true)
+        .write(new)
+        .create_new(new)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(error)?;
+    let metadata = f.metadata().map_err(error)?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(error(format!("unsafe file {}", path.display())));
+    }
+    Ok(f)
+}
+
+// The access file is never replaced. Its shared flock spans selection,
+// exec and observation, independent of the driver lease and SQLite.
+fn acquire(address: Address, creating: bool, previous: Option<String>) -> Result<Binding, String> {
+    let state = directory()?;
+    let id = &address.id;
+    if !valid_id(id) {
+        return Err(error("invalid run ID"));
+    }
+
+    let path = state.join(format!("{id}.access"));
+    let mut lock = file(&path, creating)?;
+    let mut materials = Materials {
+        paths: vec![(path, lock.metadata().map_err(error)?)],
+        creating,
+    };
+    lock.try_lock_shared().map_err(error)?;
+
+    let dir = state.join(id);
+    for path in std::iter::once(dir.clone()).chain(MATERIALS.map(|part| dir.join(part))) {
+        if creating {
+            DirBuilder::new().mode(0o700).create(&path).map_err(error)?;
+        }
+
+        let meta = path.symlink_metadata().map_err(error)?;
+        if !meta.is_dir() {
+            return Err(error(format!("unsafe materials {}", path.display())));
+        }
+        materials.paths.push((path, meta));
+    }
+
+    let identities: Vec<_> = materials
+        .paths
+        .iter()
+        .map(|(_, m)| (m.dev(), m.ino()))
+        .collect();
+    let marker = serde_json::to_vec(&(id, &address.build, identities)).map_err(error)?;
+    if creating {
+        lock.write_all(&marker).map_err(error)?;
+        lock.sync_all().map_err(error)?;
+        for path in [dir, state] {
+            File::open(path).and_then(|f| f.sync_all()).map_err(error)?;
+        }
+    } else {
+        let mut data = Vec::new();
+        lock.read_to_end(&mut data).map_err(error)?;
+        if data != marker {
+            return Err(error(format!("wrong materials directory for {id}")));
+        }
+    }
+
+    Ok(Binding {
+        address,
+        access: lock,
+        previous,
+        materials,
+    })
+}
+
 impl Database {
-    pub fn open(write: bool) -> Result<Self, String> {
+    pub fn open(usage: Use) -> Result<Self, String> {
         let dir = directory()?;
         let path = dir.join("runs.sqlite3");
-
+        if path.is_symlink() {
+            return Err(error("unexpected link to runs.sqlite3"));
+        }
         if !path.try_exists().map_err(error)? {
-            if !write {
+            if dir.try_exists().map_err(error)? {
+                for item in std::fs::read_dir(&dir).map_err(error)? {
+                    if item
+                        .map_err(error)?
+                        .path()
+                        .extension()
+                        .is_some_and(|s| s == "access")
+                    {
+                        return Err(error("runs.sqlite3 missing alongside saved runs"));
+                    }
+                }
+            }
+            if usage != Use::Create {
                 return Ok(Self {
                     connection: None,
-                    previous: None,
+                    binding: None,
                 });
             }
 
@@ -73,7 +326,6 @@ impl Database {
                 .map_err(error)?;
             let temp = tempfile::NamedTempFile::new_in(&dir).map_err(error)?;
             let db = Connection::open(temp.path()).map_err(error)?;
-
             db.execute_batch(SCHEMA).map_err(error)?;
             db.pragma_update(None, "user_version", FORMAT)
                 .map_err(error)?;
@@ -86,16 +338,16 @@ impl Database {
             }
         }
 
-        let flags = if write {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-        } else {
+        let flags = if matches!(usage, Use::Read | Use::Preview) {
             OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
         };
-        let db = Connection::open_with_flags(path, flags).map_err(error)?;
+        let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            .map_err(error)?;
         let version: u32 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(error)?;
-
         if version != FORMAT {
             return Err(format!(
                 "incompatible SQLite format {version}, expected {FORMAT}"
@@ -109,108 +361,120 @@ impl Database {
             return Err(error(check));
         }
 
+        // quick_check does not detect history or receipts whose run was
+        // lost. Such a database cannot prove that any build is unused.
+        let damaged: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+             OR EXISTS(SELECT 1 FROM runs r WHERE
+               (SELECT count(*) FROM history WHERE run=r.id) != r.version
+               OR (SELECT min(seq) FROM history WHERE run=r.id) != 1
+               OR (SELECT max(seq) FROM history WHERE run=r.id) != r.version)
+             OR EXISTS(SELECT 1 FROM deliveries WHERE run IS NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(error)?;
+        if damaged {
+            return Err(error("damaged run index or incomplete history"));
+        }
+
         Ok(Self {
             connection: Some(db),
-            previous: None,
+            binding: None,
         })
     }
-}
 
-impl crate::app::runs::RunIndex for Database {
-    fn latest(
-        &mut self,
-        root: &str,
-        workflow: Option<&str>,
-    ) -> Result<Option<(String, Session)>, String> {
-        let Some(db) = &self.connection else {
-            return Ok(None);
-        };
-        let id: Option<String> = db.query_row(
-            "SELECT id FROM runs WHERE root=?1 AND (?2 IS NULL OR workflow=?2) ORDER BY rowid DESC LIMIT 1",
-            params![root,workflow], |r| r.get(0)
-        ).optional().map_err(error)?;
-
-        self.previous = id.clone();
-        id.map(|id| self.load(&id).map(|s| (id, s))).transpose()
-    }
-
-    fn workflows(&self, root: &str) -> Result<Vec<String>, String> {
+    pub fn index(&self) -> Result<Vec<Entry>, String> {
         let Some(db) = &self.connection else {
             return Ok(Vec::new());
         };
-        let mut query = db
-            .prepare("SELECT DISTINCT workflow FROM runs WHERE root=?1 ORDER BY workflow")
-            .map_err(error)?;
 
-        query
-            .query_map([root], |r| r.get::<_, String>(0))
-            .map_err(error)?
-            .collect::<Result<_, _>>()
-            .map_err(error)
+        let index = entries(db, None)?;
+        check_materials(db, &index)?;
+        Ok(index)
     }
-}
 
-impl Database {
+    pub fn bind(&mut self, entry: &Entry) -> Result<&File, String> {
+        let binding = self
+            .binding
+            .insert(acquire(entry.address.clone(), false, None)?);
+        let db = self.connection.as_ref().ok_or("unknown run")?;
+        let now = binding.entry(db)?;
+        if now.created != entry.created || now.version < entry.version {
+            return Err(error("run changed during selection"));
+        }
+        Ok(&binding.access)
+    }
+
+    pub fn create(
+        &mut self,
+        id: &str,
+        plan: &Plan,
+        build: Build,
+        previous: Option<String>,
+    ) -> Result<(), String> {
+        let address = Address {
+            id: id.into(),
+            workspace: plan.workspace.clone(),
+            queue: plan.queue.is_some(),
+            root: plan.scope().into(),
+            workflow: plan.scope_key().into(),
+            build,
+        };
+        self.binding = Some(acquire(address, true, previous)?);
+        Ok(())
+    }
+
     pub fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
-        // The driver commits its last event before releasing the lease.
-        // Observe the lease first so a stopped driver cannot leave us one event behind.
+        // Observe the lease before the last event, which precedes its release.
         let active = live(id)?;
-
         if self.version(id)? != session.history.len() {
             *session = self.load(id)?;
         } else if session.pending_receipts() {
             session.receipts = self.receipts(id)?;
         }
-
         Ok(active)
     }
 
     fn receipts(&self, id: &str) -> Result<Map<Delivery>, String> {
         let db = self.connection.as_ref().ok_or("no runs")?;
         let mut receipts = Map::new();
-        {
-            let mut query = db
-                .prepare("SELECT key,receipt,digest FROM deliveries WHERE run=?1")
-                .map_err(error)?;
-            let mut rows = query.query([id]).map_err(error)?;
-            while let Some(row) = rows.next().map_err(error)? {
-                receipts.insert(
-                    row.get(0).map_err(error)?,
-                    decode(row.get(1).map_err(error)?, row.get(2).map_err(error)?)?,
-                );
-            }
+        let mut query = db
+            .prepare("SELECT key,receipt,digest FROM deliveries WHERE run=?1")
+            .map_err(error)?;
+        let mut rows = query.query([id]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            receipts.insert(
+                row.get(0).map_err(error)?,
+                decode(row.get(1).map_err(error)?, row.get(2).map_err(error)?)?,
+            );
         }
-
         Ok(receipts)
     }
 
     pub fn load(&self, id: &str) -> Result<Session, String> {
         let db = self.connection.as_ref().ok_or("unknown run")?;
+        let binding = bound(&self.binding, id)?;
         let tx = db.unchecked_transaction().map_err(error)?;
-        let (text, checksum, version): (String, Vec<u8>, i64) = tx
-            .query_row(
-                "SELECT plan,digest,version FROM runs WHERE id=?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(error)?
-            .ok_or("unknown run")?;
+        let entry = binding.entry(&tx)?;
+        let (text, checksum): (String, Vec<u8>) = tx
+            .query_row("SELECT plan,digest FROM runs WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(error)?;
 
         let plan = decode(text, checksum)?;
         let mut records = Vec::new();
-
         {
             let mut query = tx
                 .prepare("SELECT seq,record,digest FROM history WHERE run=?1 ORDER BY seq")
                 .map_err(error)?;
             let mut rows = query.query([id]).map_err(error)?;
-
             while let Some(row) = rows.next().map_err(error)? {
                 if row.get::<_, i64>(0).map_err(error)? != records.len() as i64 + 1 {
                     return Err(error("history gap"));
                 }
-
                 records.push(decode(
                     row.get(1).map_err(error)?,
                     row.get(2).map_err(error)?,
@@ -218,15 +482,38 @@ impl Database {
             }
         }
 
-        if version == 0 || version != records.len() as i64 {
-            return Err(error("incomplete history"));
+        if entry.version != records.len() || !entry.address.matches(&plan) {
+            return Err(error("incomplete history or wrong plan"));
         }
-
         let receipts = self.receipts(id)?;
         tx.commit().map_err(error)?;
+
         let mut session = Session::restore(plan, records)?;
+        if entry.closed != session.closed() || !entry.address.matches(&session.plan) {
+            return Err(error("index disagrees with replay"));
+        }
+        session.build = Some(entry.address.build);
         session.receipts = receipts;
         Ok(session)
+    }
+}
+
+fn bound<'a>(binding: &'a Option<Binding>, id: &str) -> Result<&'a Binding, String> {
+    let binding = binding
+        .as_ref()
+        .filter(|b| b.address.id == id)
+        .ok_or_else(|| error("run not acquired"))?;
+    binding.materials.verify()?;
+
+    Ok(binding)
+}
+
+impl Binding {
+    fn entry(&self, db: &Connection) -> Result<Entry, String> {
+        entries(db, Some(&self.address.id))?
+            .pop()
+            .filter(|e| e.address == self.address)
+            .ok_or_else(|| error("unknown run or owner changed"))
     }
 }
 
@@ -237,21 +524,23 @@ impl Storage for Database {
 
     fn version(&self, id: &str) -> Result<usize, String> {
         let db = self.connection.as_ref().ok_or("no runs")?;
-        let v: i64 = db
-            .query_row("SELECT version FROM runs WHERE id=?1", [id], |r| r.get(0))
-            .map_err(error)?;
-        usize::try_from(v).map_err(error)
+        Ok(bound(&self.binding, id)?.entry(db)?.version)
     }
 
     fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
-        let db = self.connection.as_ref().ok_or("storage is read only")?;
+        let db = self.connection.as_mut().ok_or("storage is read only")?;
+        let binding = bound(&self.binding, run)?;
         let text = serde_json::to_string(delivery).map_err(error)?;
-        db.execute(
-            "INSERT INTO deliveries VALUES (?1,?2,?3,?4)",
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        binding.entry(&tx)?;
+        tx.execute(
+            "INSERT INTO deliveries(run,key,receipt,digest) VALUES (?1,?2,?3,?4)",
             params![run, key, text, digest(&text)],
         )
         .map_err(error)?;
-        Ok(())
+        tx.commit().map_err(error)
     }
 
     fn append(
@@ -260,64 +549,72 @@ impl Storage for Database {
         plan: &Plan,
         version: usize,
         record: &Record,
+        closed: bool,
     ) -> Result<(), String> {
         let db = self.connection.as_mut().ok_or("storage is read only")?;
-        let version = i64::try_from(version).map_err(error)?;
+        let binding = bound(&self.binding, id)?;
+        let a = &binding.address;
+        if !a.matches(plan) {
+            return Err(error("plan changed scope"));
+        }
+
         let data = serde_json::to_string(record).map_err(error)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
-
-        if version == 0 {
-            let last: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM runs WHERE root=?1 AND workflow=?2 ORDER BY rowid DESC LIMIT 1",
-                    params![plan.scope(), plan.scope_key()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(error)?;
-            if last != self.previous {
+        let created = if version == 0 {
+            let last: Option<String> = tx.query_row(
+                "SELECT id FROM runs WHERE queue=?1 AND root=?2 AND workflow=?3 ORDER BY created DESC LIMIT 1",
+                params![a.queue,a.root,a.workflow], |r| r.get(0)
+            ).optional().map_err(error)?;
+            if !binding.materials.creating || last != binding.previous {
                 return Err("version conflict".into());
             }
 
             let text = serde_json::to_string(plan).map_err(error)?;
             tx.execute(
-                "INSERT INTO runs VALUES (?1,?2,?3,?4,?5,0)",
-                params![id, plan.scope(), plan.scope_key(), text, digest(&text)],
-            )
-            .map_err(error)?;
-        }
+                "INSERT INTO runs(id,workspace,queue,root,workflow,build_version,sha256,closed,version,summary_digest,plan,digest)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,x'',?9,?10)",
+                params![id,a.workspace,a.queue,a.root,a.workflow,a.build.version,a.build.sha256,closed,text,digest(&text)],
+            ).map_err(error)?;
+            tx.last_insert_rowid()
+        } else {
+            binding.entry(&tx)?.created
+        };
 
-        if tx
-            .execute(
-                "UPDATE runs SET version=version+1 WHERE id=?1 AND version=?2",
-                params![id, version],
-            )
-            .map_err(error)?
-            != 1
-        {
+        let entry = Entry {
+            address: a.clone(),
+            version: version + 1,
+            closed,
+            created,
+        };
+        let checksum = digest(&serde_json::to_string(&entry).map_err(error)?);
+        if tx.execute(
+            "UPDATE runs SET version=version+1,closed=?3,summary_digest=?4 WHERE id=?1 AND version=?2",
+            params![id,version as i64,closed,checksum],
+        ).map_err(error)? != 1 {
             return Err("version conflict".into());
         }
 
         tx.execute(
-            "INSERT INTO history VALUES (?1,?2,?3,?4)",
-            params![id, version + 1, data, digest(&data)],
+            "INSERT INTO history(run,seq,record,digest) VALUES (?1,?2,?3,?4)",
+            params![id, (version + 1) as i64, data, digest(&data)],
         )
         .map_err(error)?;
-        tx.commit().map_err(error)
+        tx.commit().map_err(error)?;
+        self.binding.as_mut().unwrap().materials.creating = false;
+
+        Ok(())
     }
 }
 
-// The lease identifies a process responsible for child I/O. It never
-// excludes readers or other writers of the journal.
-pub(crate) fn driver(id: &str) -> Result<Option<std::fs::File>, String> {
-    let path = directory()?.join(format!("{id}.driver"));
-    let file = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
+// The driver holds the run directory itself. The separate .access file
+// remains shared by drivers, controllers and readers for the whole session.
+pub(crate) fn driver(id: &str) -> Result<Option<File>, String> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+        .open(directory()?.join(id))
         .map_err(error)?;
 
     match file.try_lock() {
@@ -328,14 +625,5 @@ pub(crate) fn driver(id: &str) -> Result<Option<std::fs::File>, String> {
 }
 
 pub(crate) fn live(id: &str) -> Result<bool, String> {
-    let path = directory()?.join(format!("{id}.driver"));
-    if !path.try_exists().map_err(error)? {
-        return Ok(false);
-    }
-
-    match std::fs::File::open(path).map_err(error)?.try_lock() {
-        Ok(()) => Ok(false),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-        Err(e) => Err(error(e)),
-    }
+    Ok(driver(id)?.is_none())
 }

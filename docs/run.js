@@ -1640,8 +1640,10 @@ function runScreen(root) {
     for (const [step, item] of tour) item.classList.toggle('now', step === next && view.running && !sim.closed)
     tour.get('hide').classList.toggle('done', done.has('hide') && !hidden)
 
+    // After the run a step never tried restarts the scene.
+    const over = sim?.closed && ui.mode !== 'tui'
     const text = {
-      graph: ui.page === 'graph' ? 'Сессия шага' : ui.page === 'session' || done.has('graph') ? 'Открыто' : 'Открыть',
+      graph: over && !done.has('graph') ? 'Заново' : ui.page === 'graph' ? 'Сессия шага' : ui.page === 'session' || done.has('graph') ? 'Открыто' : 'Открыть',
       answer: done.has('answer') ? 'Ответ принят'
         : !sim?.question ? 'Ждёт вопроса'
         : ui.mode !== 'tui' ? 'Открыть ap watch'
@@ -1649,7 +1651,7 @@ function runScreen(root) {
         : ui.prompt === null ? 'Ответить'
         : ui.prompt.trim() ? 'Отправить'
         : 'Вставить ответ',
-      hide: hidden ? 'Открыть ap watch' : sim?.closed ? 'Готово' : done.has('hide') ? 'Свернуть снова' : 'Свернуть'
+      hide: hidden ? 'Открыть ap watch' : over && !done.has('hide') ? 'Заново' : sim?.closed ? 'Готово' : done.has('hide') ? 'Свернуть снова' : 'Свернуть'
     }
     for (const [step, item] of tour) {
       const label = find('.tour-act', item)
@@ -1659,6 +1661,10 @@ function runScreen(root) {
 
   // A tour step does the next keystroke for the reader.
   function act(step) {
+    if (sim?.closed && ui.mode !== 'tui') {
+      if (!done.has(step)) restart()
+      return
+    }
     if (ui.mode !== 'tui') {
       tty.focus({ preventScroll: true })
       if (!view.launched) launch(true)
@@ -1675,7 +1681,11 @@ function runScreen(root) {
       else if (!ui.prompt.trim()) typeAnswer()
       else press('Enter')
     }
-    if (step === 'hide') press('q')
+    // An open answer field takes q as a letter, so the step closes it first.
+    if (step === 'hide') {
+      if (ui.prompt !== null) closePrompt()
+      press('q')
+    }
     ;(ui.prompt === null ? tty : input).focus({ preventScroll: true })
   }
 

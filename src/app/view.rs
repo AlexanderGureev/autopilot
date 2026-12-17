@@ -234,6 +234,9 @@ impl Session {
         });
         if !self.history.is_empty() {
             summary["runId"] = json!(id);
+            if let Some(build) = &self.build {
+                summary["build"] = json!(build);
+            }
         }
         if let Some(q) = &self.plan.queue {
             summary["planVersion"] = json!(q.revision);
@@ -255,7 +258,7 @@ impl Session {
                 .as_object_mut()
                 .unwrap()
                 .append(queue.as_object_mut().unwrap());
-            if !self.state.begun() {
+            if !self.closed() && !self.state.begun() {
                 summary["state"] = json!("queued");
                 summary["active"] = json!(false);
             }
@@ -263,6 +266,10 @@ impl Session {
             summary["jobs"] = json!([{"jobId":self.plan.job_id,"workflow":self.plan.workflow,"progress":progress}]);
         }
         if state == "cancelled" {
+            if started.is_none() {
+                summary["startedAt"] = json!({"status":"notApplicable"});
+                summary["durationMs"] = json!({"status":"notApplicable"});
+            }
             summary["reason"] = progress["reason"].clone();
         }
         if let Some(item) = attention.first() {

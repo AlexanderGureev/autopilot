@@ -278,7 +278,11 @@ impl Browser {
         let c = frame.canvas;
         let Some(selected) = self.graphs.get(self.task) else {
             let mut empty = c.line();
-            empty.put(MUTED, "  Очередь пуста  ·  :add ID добавит задачу");
+            if frame.s.closed() {
+                empty.put(MUTED, "  Очередь закрыта");
+            } else {
+                empty.put(MUTED, "  Очередь пуста  ·  :add ID добавит задачу");
+            }
             return vec![empty.finish()];
         };
 

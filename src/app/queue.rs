@@ -146,7 +146,7 @@ impl Session {
     ) -> Result<Catalog, String> {
         let queue = self.plan.queue.as_ref().ok_or("not a queue")?;
         let frozen = &queue.catalog;
-        if self.state.begun() || !check_pending && !queue.jobs.is_empty() {
+        if self.closed() || self.state.begun() || !check_pending && !queue.jobs.is_empty() {
             return Catalog::read(&frozen.project, &frozen.workflows);
         }
 

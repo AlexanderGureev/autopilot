@@ -140,7 +140,7 @@ const slides = findAll('.slides article')
 const dial = findAll('.dial li')
 const rooms = [
   { x: 208, y: 396, span: 291, label: 'impl', uses: 'implementation@1' },
-  { x: 663, y: 405, span: 283, label: 'architecture ∥ performance', uses: 'check = true' },
+  { x: 663, y: 405, span: 283, label: 'architecture ∥ review', uses: 'check = true' },
   { x: 328, y: 658, span: 271, label: 'verify', uses: 'verification@1' },
   { x: 660, y: 741, span: 299, label: 'deliver', uses: 'git.deliver@1' }
 ]
@@ -614,7 +614,7 @@ const hud = find('.hud')
 const rail = find('.rail')
 const railItems = findAll('.rail li')
 const sections = railItems.map(item => find(find('a', item).getAttribute('href')))
-const titles = ['Одно сообщение агенту', 'Один экран, все блокеры', 'Пример: от задачи до коммита', 'Зачем это нужно', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
+const titles = ['Одно сообщение агенту', 'Один экран, все блокеры', 'Пример: от задачи до коммита', 'Что меняется', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
 const island = find('.island')
 const islandState = find('.island-state')
 const islandStep = find('.island-step')
@@ -713,227 +713,743 @@ addEventListener('resize', report)
 setInterval(() => run.finished === null && !paused && tickClock(), 1000)
 report()
 
-// Recovery: a watch screen in the real format, a power switch that cuts the
-// whole page, and a resume that reconciles before it asks to repeat anything.
-const consoleBox = find('.console')
-const tui = find('.tui')
-const powerSwitch = find('.switch')
-const hint = find('.resume-hint')
-const resumeButton = find('.resume-run')
-const runId = '1797459601835728000-17993'
-const keys = [
-  'j/k выбор   Enter сессия   d детали   g граф   q выход',
-  `ap status --run ${runId}`,
-  `ap events --run ${runId} --timeline`
-]
-const demo = { nodes: [], clock: 0, phase: 'running', last: 0, history: 0, question: null, prompt: '' }
-
-function freshRun() {
-  demo.clock = 52
-  demo.phase = 'running'
-  demo.history = 14
-  demo.question = null
-  demo.prompt = ''
-  demo.recovered = false
-  demo.request = 3
-  demo.asking = null
-  demo.nodes = [
-    { id: 'write', uses: 'project.write@1', status: 'succeeded' },
-    { id: 'review', uses: 'project.review@1', check: true, status: 'running', started: 52, length: 9, extra: '1:review:1' },
-    { id: 'facts', uses: 'project.facts@1', check: true, status: 'running', started: 52, length: 15, extra: '1:facts:1' },
-    { id: 'approve', uses: 'project.approve@1', status: 'waiting', extra: 'ждёт review, facts' },
-    { id: 'export', uses: 'project.export@1', status: 'waiting', extra: 'dependency approve' }
-  ]
-  consoleBox.dataset.power = 'on'
-  powerSwitch.setAttribute('aria-pressed', 'true')
-  powerSwitch.disabled = false
-  resumeButton.hidden = true
-  hint.innerHTML = 'Выключите питание, пока идут <b>проверки</b>'
-}
-
 function escapeText(text) {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 }
 
-// The demo pairs each watch state with read-only commands for that run.
-function renderConsole(now) {
-  const running = demo.nodes.filter(node => node.status === 'running')
-  const label = {
-    running: `▶ Running  ${Math.floor(demo.clock)}s`,
-    off: `▶ Running  ${Math.floor(demo.clock)}s`,
-    ask: `? Needs attention  ${demo.asking?.id}  ${demo.asking?.request}`,
-    approval: `? Needs attention  approve  Q${demo.request}`
-  }[demo.phase]
-  const compact = tui.clientWidth < 500
-  const title = `${label}  ·  ${running.length} в работе  #${demo.history}`
-  const focus = demo.phase === 'ask' ? demo.asking.id : demo.phase === 'approval' ? 'approve' : 'write'
+// Recovery: `ap run` of the article example on a monitor and a power switch that
+// cuts the whole page. Then `resume` drives the run without a screen, and the
+// monitor shows `ap watch`. Layout, colours, states and words repeat the terminal
+// UI of the same run captured in a PTY. Time runs faster, nothing is executed.
+{
+  const consoleBox = find('.console')
+  const tui = find('.tui')
+  const powerSwitch = find('.switch')
+  const hint = find('.resume-hint')
+  const resumeButton = find('.resume-run')
+  const runId = '1797459601835728000-17993'
+  const version = find('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '0.1.2'
 
-  let body
-  if (demo.question) {
-    body = demo.question.map(line => `<span class="ask">${escapeText(line)}</span>`).join('\n')
-  } else {
-    body = demo.nodes.map(node => {
-      const row = `${node.id === focus ? '>' : ' '}  ${node.id}  ${compact ? '' : node.uses + (node.check ? ' check  ' : '  ')}<span class="${node.status}">${node.status}</span>  <span class="dim">${node.extra ?? ''}</span>`
-      return node.id === focus ? `<span class="sel">${row}</span>` : row
-    }).join('\n')
+  const PLAIN = ''
+  const BOLD = 'b'
+  const MUTED = 'm'
+  const FAINT = 'f'
+  const ORANGE = 'o'
+  const STRONG = 's'
+  const GOLD = 'y'
+  const GREEN = 'g'
+  const BLUE = 'u'
+  const CLAUDE = 'c'
+  const SPARK = 'k'
+  const ROWS = 22
+  const GAP = 4
+  const SLOT = 3
+  const SPINNER = [...'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏']
+
+  const STEPS = [
+    { id: 'write', uses: 'project.write@1', who: 'codex', after: '├─╮' },
+    { id: 'facts', uses: 'project.facts@1', who: 'codex', check: true, rails: '  │', after: '│ │' },
+    { id: 'review', uses: 'project.review@1', who: 'claude', check: true, lane: 1, rails: '│  ', after: '│ │' },
+    { id: 'approve', uses: 'project.approve@1', who: 'Владелец', before: '├─╯', after: '│' },
+    { id: 'export', uses: 'project.export@1', who: 'export-report' }
+  ]
+  const MARKS = {
+    codex: { frames: ['>_', '> '], pace: 6 },
+    claude: { frames: ['✻', '✽', '✻', '✶', '✢', '✶'], pace: 2, color: CLAUDE }
+  }
+  const STATES = {
+    done: [GREEN, '✓', 'Готово'],
+    stale: [GOLD, '!', 'Нужна сверка'],
+    asking: [GOLD, '?', 'Ждёт ответа'],
+    blocked: [GOLD, '!', 'Блокировка'],
+    held: [GOLD, '◌', 'Задержан'],
+    waiting: [MUTED, '○', 'Ожидает']
+  }
+  const REQUESTS = { facts: 'Q1', review: 'Q2', approve: 'Q3' }
+
+  const demo = { steps: {}, last: 0 }
+  const view = { cols: 80 }
+  const width = text => [...text].length
+  const later = (ms, next) => setTimeout(next, quiet.matches ? 0 : ms)
+
+  // ------------------------------------------------------------ the run
+
+  function freshRun() {
+    Object.assign(demo, {
+      phase: 'run',
+      driver: true,
+      clock: 8,
+      page: 'graph',
+      focus: 'facts',
+      asking: null,
+      prompt: null,
+      accepted: false,
+      recovered: false
+    })
+    demo.steps = {
+      write: { status: 'done', length: 4 },
+      facts: { status: 'running', since: 4, length: 13 },
+      review: { status: 'running', since: 4, length: 19 },
+      approve: { status: 'waiting' },
+      export: { status: 'waiting' }
+    }
+
+    consoleBox.dataset.power = 'on'
+    powerSwitch.setAttribute('aria-pressed', 'true')
+    powerSwitch.disabled = false
+    resumeButton.hidden = true
+    hint.innerHTML = 'Выключите питание, пока идут <b>проверки</b>'
   }
 
-  const caret = Math.floor(now / 550) % 2 ? '' : '<span class="caret"></span>'
-  const prompt = demo.prompt ? `<span class="prompt">${escapeText(demo.prompt)}</span>${caret}` : ''
-  tui.innerHTML = `<span class="tui-main"><span class="title">${escapeText(title)}</span>\n${body}</span><span class="tui-keys">${(compact ? keys.slice(1) : keys).join('\n')}\n${prompt}</span>`
-}
+  const request = id => `${REQUESTS[id]}-${runId}`
 
-function advanceRun(seconds) {
-  if (demo.phase !== 'running') return
-  demo.clock += seconds
+  function question(id) {
+    if (id === 'approve') return 'Разрешить экспорт этой редакции?'
+    const step = STEPS.find(item => item.id === id)
+    return `1:${id}:1: no confirmed result after interruption, effects unknown\nРазрешить один повтор ${id} ${step.uses}? Возможен повтор внешнего эффекта.`
+  }
 
-  for (const node of demo.nodes) {
-    if (node.status === 'running' && demo.clock - node.started >= node.length) {
-      node.status = 'succeeded'
-      node.extra = ''
-      demo.history += 2
-      sfx('tick')
+  const count = status => STEPS.filter(step => demo.steps[step.id].status === status).length
+
+  function look(id, tick) {
+    const st = demo.steps[id]
+    return st.status === 'running' ? [ORANGE, SPINNER[tick % SPINNER.length], 'Выполняется'] : STATES[st.status]
+  }
+
+  function elapsed(seconds) {
+    const s = Math.max(0, Math.floor(seconds))
+    return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
+  }
+
+  function stepTime(id) {
+    const st = demo.steps[id]
+    if (st.status === 'running') return elapsed(demo.clock - st.since)
+    return st.status === 'done' ? elapsed(st.length) : '—'
+  }
+
+  // The screen follows the step that works or waits for an answer.
+  function follow() {
+    const active = STEPS.find(step => ['asking', 'running'].includes(demo.steps[step.id].status))
+    if (active) demo.focus = active.id
+  }
+
+  function advance(seconds) {
+    if (demo.phase === 'off') return
+    demo.clock += seconds
+    if (!['run', 'resumed'].includes(demo.phase)) return
+
+    for (const step of STEPS) {
+      const st = demo.steps[step.id]
+      if (st.status === 'running' && demo.clock - st.since >= st.length) {
+        st.status = 'done'
+        st.length = demo.clock - st.since
+        sfx('tick')
+      }
+    }
+    follow()
+
+    if (count('running') === 0) checked()
+  }
+
+  // Both checks passed: the run asks the owner about the export, as it would anyway.
+  function checked() {
+    demo.steps.approve.status = 'asking'
+    demo.steps.export.status = 'held'
+    demo.phase = 'done'
+    follow()
+
+    run.override = { state: '? Needs attention', step: `approve  ${REQUESTS.approve}`, tone: 'ask' }
+    report()
+    sfx('ask')
+    finish(demo.recovered
+      ? '<b>Ничего не потеряно.</b> write не перезапускался, повторились только прерванные проверки.'
+      : 'Не успели? Запустите сценарий заново и выключите питание раньше.')
+  }
+
+  function finish(text) {
+    hint.innerHTML = text
+    powerSwitch.disabled = true
+    offer('↺ Ещё раз', freshRun, true)
+  }
+
+  function offer(html, action, ghost = false) {
+    resumeButton.hidden = false
+    resumeButton.className = ghost ? 'resume-run ghost' : 'resume-run'
+    resumeButton.innerHTML = html
+    resumeButton.onclick = () => {
+      sfx('click')
+      resumeButton.hidden = true
+      action()
     }
   }
 
-  const checks = demo.nodes.filter(node => node.check)
-  const pending = checks.find(node => node.status !== 'succeeded')
-  if (pending) {
-    demo.nodes[3].extra = 'ждёт ' + checks.filter(node => node.status !== 'succeeded').map(node => node.id).join(', ')
-    return
+  function setPower(state) {
+    if (state === 'on') delete document.body.dataset.power
+    else document.body.dataset.power = state
   }
 
-  demo.request++
-  demo.nodes[3].extra = 'Q' + demo.request
-  demo.phase = 'approval'
-  demo.history += 1
-  sfx('ask')
-  finishDemo(demo.recovered
-    ? '<b>Ничего не потеряно.</b> write не перезапускался, повтор достался только прерванному шагу.'
-    : 'Не успели? Запустите сценарий заново и выключите питание раньше.')
-}
+  powerSwitch.addEventListener('click', () => {
+    if (demo.phase !== 'run') return
 
-function finishDemo(text) {
-  hint.innerHTML = text
-  powerSwitch.disabled = true
-  resumeButton.hidden = false
-  resumeButton.className = 'resume-run ghost'
-  resumeButton.innerHTML = '↺ Ещё раз'
-  resumeButton.onclick = freshRun
-}
+    sfx('cut')
+    demo.phase = 'off'
+    demo.driver = false
+    for (const step of STEPS) {
+      if (demo.steps[step.id].status === 'running') demo.steps[step.id].status = 'stale'
+    }
 
-function setPower(state) {
-  if (state === 'on') delete document.body.dataset.power
-  else document.body.dataset.power = state
-}
-
-powerSwitch.addEventListener('click', () => {
-  if (demo.phase !== 'running') return
-
-  sfx('cut')
-  demo.phase = 'off'
-  powerSwitch.setAttribute('aria-pressed', 'false')
-  consoleBox.dataset.power = 'off'
-  setPower('off')
-  run.override = { state: '✗ Interrupted', step: 'питание отключено', tone: 'bad' }
-  report()
-  hint.innerHTML = `<b>Ведущий процесс отключён.</b> Нужна сверка. Проверьте <code>ap status --run ${runId}</code>`
-  resumeButton.hidden = false
-  resumeButton.className = 'resume-run'
-  resumeButton.innerHTML = '<span>❯</span>autopilot resume'
-  resumeButton.onclick = resume
-  powerSwitch.disabled = true
-})
-
-// Resume walks the finished steps in order before anything runs again.
-function resume() {
-  sfx('boot')
-  resumeButton.hidden = true
-  powerSwitch.setAttribute('aria-pressed', 'true')
-  consoleBox.dataset.power = 'boot'
-  setPower('boot')
-  setTimeout(() => setPower('on'), quiet.matches ? 0 : 1200)
-
-  const finished = railItems.filter(item => item.classList.contains('done') || item.classList.contains('now'))
-  finished.forEach((item, i) => setTimeout(() => {
-    flash(item, 'flash', 260)
-    sfx('tick')
-    run.override = { state: '↻ resume', step: `сверка ${i + 1}/${finished.length}`, tone: '' }
+    powerSwitch.setAttribute('aria-pressed', 'false')
+    powerSwitch.disabled = true
+    consoleBox.dataset.power = 'off'
+    setPower('off')
+    run.override = { state: '✗ Interrupted', step: 'питание отключено', tone: 'bad' }
     report()
-  }, quiet.matches ? 0 : 300 + i * 220))
-
-  const interrupted = demo.nodes.filter(node => node.status === 'running')
-  interrupted.forEach(node => {
-    node.status = 'blocked'
-    node.extra = 'stopped, external effects unknown'
-    node.request = 'Q' + ++demo.request
+    hint.innerHTML = '<b>Ведущий процесс отключён</b> посреди проверок'
+    offer('<span>❯</span>autopilot resume', resume)
   })
-  setTimeout(() => ask(interrupted), quiet.matches ? 0 : 400 + finished.length * 220)
-}
 
-// Every interrupted attempt gets its own question; nothing repeats unapproved.
-function ask(queue) {
-  const node = queue.find(item => item.status === 'blocked')
-  if (!node) return carryOn(queue)
+  // Resume walks the finished steps first. A step whose outcome is unknown is
+  // not repeated: the owner gets a question about each of them.
+  function resume() {
+    sfx('boot')
+    demo.phase = 'stale'
+    powerSwitch.setAttribute('aria-pressed', 'true')
+    consoleBox.dataset.power = 'boot'
+    setPower('boot')
+    later(1200, () => setPower('on'))
+    hint.innerHTML = 'Сверка: write закончился до сбоя, исход facts и review неизвестен'
 
-  demo.history += 2
-  demo.phase = 'ask'
-  demo.asking = { id: node.id, request: node.request }
-  demo.question = [
-    `${node.request}  "${node.id}"`,
-    `ap inspect --attempt 1:${node.id}:1 --run ${runId}`,
-    `ap logs --attempt 1:${node.id}:1 --run ${runId}`,
-    'stopped, external effects unknown',
-    `Разрешить один повтор ${node.id} ${node.uses}? Возможен повтор внешнего эффекта.`
-  ]
-  run.override = { state: '? Needs attention', step: `${node.id}  ${node.request}`, tone: 'ask' }
-  report()
-  sfx('ask')
-  hint.textContent = 'До повтора проверьте вывод и внешние последствия шага'
-  resumeButton.hidden = false
-  resumeButton.className = 'resume-run'
-  resumeButton.innerHTML = `<span>❯</span>answer ${node.request} --approve`
-  resumeButton.onclick = () => {
-    sfx('click')
-    resumeButton.hidden = true
-    demo.prompt = `: answer ${node.request} --approve`
-    setTimeout(() => {
-      node.status = 'waiting'
-      node.extra = 'retry approved'
-      demo.prompt = ''
-      ask(queue)
-    }, quiet.matches ? 0 : 650)
+    const finished = railItems.filter(item => item.classList.contains('done') || item.classList.contains('now'))
+    finished.forEach((item, i) => later(300 + i * 220, () => {
+      flash(item, 'flash', 260)
+      sfx('tick')
+      run.override = { state: '↻ resume', step: `сверка ${i + 1}/${finished.length}`, tone: '' }
+      report()
+    }))
+    later(900 + finished.length * 220, ask)
   }
-}
 
-function carryOn(queue) {
-  queue.forEach(node => {
-    node.status = 'running'
-    node.started = demo.clock
-    node.length = 3 + node.length * .25
-    node.extra = `1:${node.id}:2`
+  function ask() {
+    for (const step of STEPS) {
+      const st = demo.steps[step.id]
+      if (st.status === 'stale') st.status = 'asking'
+      else if (st.status === 'waiting') st.status = 'held'
+    }
+    demo.phase = 'ask'
+    sfx('ask')
+    hint.innerHTML = '<b>Повтор только с вашего согласия.</b> Шаг мог успеть изменить что-то снаружи'
+    openQuestion()
+  }
+
+  function openQuestion() {
+    const next = STEPS.find(step => demo.steps[step.id].status === 'asking')
+    demo.page = 'question'
+    demo.asking = next.id
+    demo.focus = next.id
+    run.override = { state: '? Needs attention', step: `${next.id}  ${REQUESTS[next.id]}`, tone: 'ask' }
+    report()
+    offer(`<span>a</span>Одобрить повтор ${next.id}`, () => approve(next.id))
+  }
+
+  // `a` puts the answer on the command line; Enter sends it.
+  function approve(id) {
+    demo.prompt = `answer ${request(id)} --approve`
+    later(700, () => {
+      demo.prompt = null
+      demo.page = 'graph'
+      demo.asking = null
+      demo.accepted = true
+      demo.steps[id].status = 'blocked'
+      for (const step of STEPS) {
+        if (demo.steps[step.id].status === 'held') demo.steps[step.id].status = 'waiting'
+      }
+      follow()
+      sfx('tick')
+
+      if (count('asking')) return later(900, openQuestion)
+      demo.phase = 'accepted'
+      demo.focus = 'facts'
+      run.override = { state: 'Ⅱ Paused', step: 'нужен resume', tone: 'ask' }
+      report()
+      hint.innerHTML = 'Повтор разрешён. Продолжит его <code>resume</code>'
+      offer('<span>❯</span>autopilot resume', carryOn)
+    })
+  }
+
+  function carryOn() {
+    for (const step of STEPS) {
+      const st = demo.steps[step.id]
+      if (st.status !== 'blocked') continue
+      st.status = 'running'
+      st.since = demo.clock
+      st.length = step.id === 'facts' ? 4 : 6
+    }
+    demo.phase = 'resumed'
+    demo.accepted = false
+    demo.recovered = true
+    follow()
+
+    run.override = null
+    report()
+    hint.innerHTML = 'Повторяются только прерванные проверки'
+  }
+
+  // ------------------------------------------------------------ the screen
+
+  class Line {
+    constructor(size) {
+      this.parts = []
+      this.left = size
+    }
+
+    push(style, text) {
+      const last = this.parts.at(-1)
+      if (last && last.s === style) last.t += text
+      else this.parts.push({ s: style, t: text })
+    }
+
+    spaces(n) {
+      const size = Math.max(0, Math.min(n, this.left))
+      if (size) this.push(PLAIN, ' '.repeat(size))
+      this.left -= size
+    }
+
+    put(style, text) {
+      if (this.left <= 0 || !text) return
+
+      let chars = [...text.replace(/\n/g, ' ')]
+      if (chars.length > this.left) chars = [...chars.slice(0, this.left - 1), '…']
+      this.push(style, chars.join(''))
+      this.left -= chars.length
+    }
+
+    cell(size, fill) {
+      const extra = Math.max(0, this.left - size)
+      this.left -= extra
+      fill(this)
+      this.spaces(this.left)
+      this.left = extra
+    }
+
+    column(size, style, text) {
+      this.cell(size, line => line.put(style, text))
+    }
+
+    right(style, text) {
+      this.spaces(this.left - width(text))
+      this.put(style, text)
+    }
+
+    sides(right, fill) {
+      const used = right.reduce((sum, [, text]) => sum + width(text), 0)
+      if (used + 12 > this.left) return fill(this)
+
+      this.cell(this.left - used, fill)
+      for (const [style, text] of right) this.put(style, text)
+    }
+  }
+
+  function wrap(text, size) {
+    const lines = []
+    for (const raw of text.split('\n')) {
+      let rest = [...raw]
+      while (rest.length > size) {
+        const head = rest.slice(0, size).join('')
+        const space = head.lastIndexOf(' ')
+        const split = space > size / 2 ? space : size
+        lines.push(rest.slice(0, split).join(''))
+        rest = rest.slice(split)
+        while (rest[0] === ' ') rest.shift()
+      }
+      lines.push(rest.join(''))
+    }
+    return lines
+  }
+
+  function progress() {
+    if (count('asking') || demo.accepted) return [GOLD, '◆', 'Нужно решение']
+    if (demo.phase === 'stale') return [GOLD, 'Ⅱ', 'Пауза']
+    return [ORANGE, '●', 'В работе']
+  }
+
+  function header(f) {
+    const [tone, icon, text] = progress()
+
+    const first = f.line()
+    first.spaces(2)
+    first.sides([[tone, `${icon} ${text}`], [BOLD, `   ${elapsed(demo.clock)}`]], line => {
+      line.put(BOLD, 'Autopilot')
+      if (f.cols >= 76) line.put(FAINT, `  v${version}`)
+      line.put(STRONG, demo.driver ? '   RUN' : '   WATCH')
+      line.spaces(4)
+      line.put(PLAIN, 'article')
+    })
+
+    const second = f.line()
+    second.spaces(2)
+    const busy = count('running') + count('stale')
+    second.sides([[MUTED, '   Исполнители  '], [PLAIN, `${busy} из 2`]], line => line.put(PLAIN, 'blog'))
+
+    const third = f.line()
+    third.spaces(2)
+    bar(third, f.tick)
+
+    return [first, second, third, f.line()]
+  }
+
+  // One segment per step in graph order, coloured by its state.
+  function bar(line, tick) {
+    const done = String(count('done'))
+    const total = ` из ${STEPS.length} шагов`
+    const size = Math.min(44, line.left - (width(done) + width(total) + 3))
+    const seg = Math.floor((size + 1) / STEPS.length)
+
+    STEPS.forEach((step, i) => {
+      if (i) line.spaces(1)
+      const tone = demo.steps[step.id].status === 'waiting' ? FAINT : look(step.id, tick)[0]
+      if (tone === ORANGE && !quiet.matches) {
+        const at = Math.floor(tick / 2) % (seg + 3)
+        for (let x = 0; x < seg - 1; x++) line.put(x === at ? SPARK : ORANGE, '━')
+      } else {
+        line.put(tone, '━'.repeat(seg - 1))
+      }
+    })
+    line.spaces(3)
+    line.put(BOLD, done)
+    line.put(MUTED, total)
+  }
+
+  function tabs(f) {
+    const names = f.line()
+    const under = f.line()
+    names.spaces(2)
+    under.spaces(2)
+
+    const asking = count('asking')
+    const list = [['g', 'Граф', demo.page === 'graph'], ['o', 'Сводка', false], ['f', 'План', false], ['d', 'Детали', false], ['?', 'Вопросы', demo.page === 'question']]
+    const badge = key => key === '?' && asking ? ` ${asking}` : ''
+    const size = (key, name) => 2 + width(name) + width(badge(key))
+
+    // The active tab stays visible on a narrow strip.
+    let visible = list
+    let used = 0
+    for (const [key, name, current] of list) {
+      used += size(key, name) + 4
+      if (current) {
+        while (used > names.left && !visible[0][2]) {
+          used -= size(visible[0][0], visible[0][1]) + 4
+          visible = visible.slice(1)
+        }
+        break
+      }
+    }
+
+    for (const [key, name, current] of visible) {
+      const span = size(key, name)
+      if (names.left < span && !current) break
+      names.put(current ? STRONG : FAINT, key)
+      names.put(PLAIN, ' ')
+      names.put(current ? BOLD : MUTED, name)
+      names.put(GOLD, badge(key))
+      names.spaces(4)
+      under.put(current ? ORANGE : FAINT, (current ? '━' : '─').repeat(span))
+      under.put(FAINT, '────')
+    }
+    under.put(FAINT, '─'.repeat(under.left))
+
+    return [names, under, f.line()]
+  }
+
+  function graph(f, height) {
+    const rails = 3
+    const columns = { name: 18, actor: 16, status: 12, time: 7 }
+    const total = () => 4 + rails + 2 + columns.name + ['actor', 'status', 'time'].reduce((sum, key) => sum + (columns[key] ? columns[key] + GAP : 0), 0)
+    while (total() > f.size) {
+      if (columns.actor > 12) columns.actor--
+      else if (columns.name > 12) columns.name--
+      else if (columns.time) columns.time = 0
+      else if (columns.status) columns.status = 0
+      else break
+    }
+
+    const titles = f.line()
+    titles.spaces(4 + rails + 2)
+    titles.column(columns.name, FAINT, 'ШАГ')
+    for (const [key, text] of [['actor', 'ИСПОЛНИТЕЛЬ'], ['status', 'СОСТОЯНИЕ']]) {
+      if (!columns[key]) continue
+      titles.spaces(GAP)
+      titles.column(columns[key], FAINT, text)
+    }
+    if (columns.time) {
+      titles.spaces(GAP)
+      titles.right(FAINT, 'ВРЕМЯ')
+    }
+
+    const connector = text => {
+      const line = f.line()
+      line.spaces(4)
+      line.column(rails, FAINT, text)
+      return line
+    }
+    const rows = []
+    STEPS.forEach((step, i) => {
+      if (step.before) {
+        if (/^[ │]*$/.test(STEPS[i - 1].after)) rows.pop()
+        rows.push(connector(step.before))
+      }
+      rows.push(node(f, step, rails, columns))
+      if (i + 1 < STEPS.length) rows.push(connector(step.after))
+    })
+
+    const lines = [titles, ...rows]
+    while (lines.length < height - 3) lines.push(f.line())
+
+    const rule = f.line()
+    rule.spaces(2)
+    rule.put(FAINT, '─'.repeat(rule.left))
+    return [...lines, rule, ...panel(f)]
+  }
+
+  function node(f, step, rails, columns) {
+    const id = step.id
+    const selected = id === demo.focus
+    const [tone, mark, status] = look(id, f.tick)
+    const muted = tone === MUTED
+    const busy = [ORANGE, GOLD].includes(tone)
+
+    const line = f.line()
+    line.spaces(2)
+    line.put(STRONG, selected ? '›' : ' ')
+    line.spaces(1)
+    const start = (step.lane ?? 0) * 2
+    const track = [...(step.rails ?? '   ')]
+    line.put(FAINT, track.slice(0, start).join(''))
+    line.put(tone, mark)
+    line.column(rails - start - 1, FAINT, track.slice(start + 1).join(''))
+    line.spaces(2)
+
+    line.cell(columns.name, cell => {
+      cell.put(selected ? BOLD : muted ? MUTED : PLAIN, id)
+      if (step.check) cell.put(BLUE, ' ◇')
+    })
+    if (columns.actor) {
+      line.spaces(GAP)
+      line.cell(columns.actor, cell => actor(cell, step, busy || selected && !muted, tone === ORANGE ? f.tick : null))
+    }
+    if (columns.status) {
+      line.spaces(GAP)
+      line.column(columns.status, tone, status)
+    }
+    if (columns.time) {
+      line.spaces(GAP)
+      line.right(tone === ORANGE ? PLAIN : selected && !muted ? BOLD : MUTED, stepTime(id))
+    }
+    return line
+  }
+
+  // Agents carry the mark of their own CLI.
+  function actor(line, step, focus, working) {
+    const mark = MARKS[step.who]
+    if (mark) {
+      const frame = working === null ? 0 : Math.floor(working / mark.pace) % mark.frames.length
+      line.cell(SLOT, cell => cell.put(mark.color ?? (focus ? BOLD : MUTED), mark.frames[frame]))
+    }
+    line.put(!focus ? MUTED : mark ? (mark.color ?? BOLD) : PLAIN, step.who)
+  }
+
+  function panel(f) {
+    const step = STEPS.find(item => item.id === demo.focus)
+    const st = demo.steps[step.id]
+    const [tone, mark, status] = look(step.id, f.tick)
+    const clock = stepTime(step.id)
+
+    const title = f.line()
+    title.spaces(2)
+    const right = [[tone, `${mark} ${status}`]]
+    if (clock !== '—') right.push([FAINT, '   '], [PLAIN, clock])
+    title.sides(right, line => {
+      line.put(BOLD, step.id)
+      if (step.check) line.put(BLUE, '   ◇ проверка')
+    })
+
+    const note = f.line()
+    note.spaces(2)
+    if (st.status === 'asking') note.put(GOLD, `?  ${question(step.id)}`)
+    else if (st.status === 'blocked') note.put(MUTED, 'repeat approved, reconciliation required')
+    else note.put(PLAIN, step.uses)
+
+    return [title, note]
+  }
+
+  function questionPage(f, height) {
+    const id = demo.asking
+    const step = STEPS.find(item => item.id === id)
+    const size = f.size - 2
+    const rows = []
+    const push = parts => {
+      const line = f.line()
+      line.spaces(2)
+      for (const [style, text] of parts) line.put(style, text)
+      rows.push(line)
+    }
+    const head = text => {
+      if (rows.length && rows.at(-1).parts.length) rows.push(f.line())
+      push([[BOLD, text]])
+    }
+    const field = (name, value) => {
+      const indent = Math.min(16, Math.floor(size / 3))
+      push([[MUTED, name], [PLAIN, ' '.repeat(indent - width(name))], [PLAIN, value]])
+    }
+
+    for (const text of wrap(question(id), size)) push([[BOLD, text]])
+    rows.push(f.line())
+    push([[PLAIN, 'Одобрение разрешит повтор действия.']])
+    field('Версия', `1:${id}:1:3`)
+    head('subject  ·  write.draft')
+    push([[PLAIN, 'draft.md']])
+    head('Подробности')
+    field('Предмет', `${id} ${step.uses}`)
+    field('Запрос', request(id))
+
+    const room = height - 2
+    const top = f.line()
+    top.spaces(2)
+    top.sides([[FAINT, rows.length > room ? `1–${room} из ${rows.length}` : '']], line => {
+      line.put(BOLD, 'Вопрос')
+      line.put(FAINT, '  ·  ')
+      line.put(MUTED, id)
+    })
+    return [top, f.line(), ...rows.slice(0, room)]
+  }
+
+  function notice() {
+    if (demo.phase === 'stale') return [GOLD, 'Исполнитель отключён  ·  ap resume']
+    if (demo.accepted) return [GOLD, 'Ответ принят · для продолжения выполните ap resume']
+    if (count('asking') && demo.page !== 'question') return [GOLD, 'Нужен ответ  ·  нажмите ?']
+    return null
+  }
+
+  function footer(f) {
+    const line = f.line()
+    line.spaces(2)
+
+    if (demo.prompt !== null) {
+      line.sides([[BOLD, 'Enter'], [MUTED, ' отправить   '], [BOLD, 'Esc'], [MUTED, ' отмена']], left => {
+        left.put(STRONG, ': ')
+        const tail = [...demo.prompt]
+        while (tail.length + 2 > left.left && tail.length) tail.shift()
+        left.put(PLAIN, tail.join(''))
+        left.put(ORANGE, '▏')
+      })
+      return [f.line(), line]
+    }
+
+    const keys = demo.page === 'question'
+      ? [['a', 'Одобрить'], ['r', 'Отклонить'], ['?', 'Следующий'], ['g', 'Граф'], ['←→', 'Вкладки']]
+      : [['↑↓', 'Выбор'], ['Enter', 'Сессия'], ['d', 'Детали'], ['←→', 'Вкладки'], ['p', 'Пауза'], ['h', 'Помощь'], [':', 'Команда']]
+    if (demo.driver) keys.push(['^C', 'Отмена'])
+    const quit = demo.driver ? 'Свернуть' : 'Выход'
+    const note = notice()
+    let room = Math.max(0, line.left - (note ? width(note[1]) + 4 : 0) - width(quit) - 2)
+
+    line.sides([note ?? [PLAIN, '']], left => {
+      for (const [key, text] of keys) {
+        const size = width(key) + width(text) + 4
+        if (size > room) continue
+        room -= size
+        left.put(BOLD, key)
+        left.put(MUTED, ` ${text}`)
+        left.spaces(3)
+      }
+      left.put(BOLD, 'q')
+      left.put(MUTED, ` ${quit}`)
+    })
+    return [f.line(), line]
+  }
+
+  // The terminal keeps a two-column margin on the right, as the real one does.
+  function frame(cols, tick) {
+    const f = { cols, size: cols - 2, tick, line: () => new Line(cols - 2) }
+    const top = [...header(f), ...tabs(f)]
+    const bottom = footer(f)
+    const space = ROWS - top.length - bottom.length
+
+    const body = demo.page === 'question' ? questionPage(f, space) : graph(f, space)
+    while (body.length < space) body.push(f.line())
+    return [...top, ...body.slice(0, space), ...bottom]
+  }
+
+  // Box lines are drawn in CSS and other symbols sit in one cell, because the
+  // web font has neither. The same rule paints the ap run screen.
+  const SAFE = /[ -~ -ÿЁ-џ–—…›↑↓]/
+  const BOX = { '━': 'b-h2', '─': 'b-h1', '│': 'b-v', '├': 'b-vr', '╮': 'b-ld', '╯': 'b-lu', '▏': 'b-bar' }
+
+  function glyphs(text) {
+    let html = ''
+    let plain = ''
+    const flush = () => {
+      html += escapeText(plain)
+      plain = ''
+    }
+
+    const chars = [...text]
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i]
+      if (BOX[ch]) {
+        flush()
+        let run = 1
+        while ((ch === '━' || ch === '─') && chars[i + run] === ch) run++
+        html += `<i class="bx ${BOX[ch]}"${run > 1 ? ` style="width:${run}ch"` : ''}></i>`
+        i += run - 1
+      } else if (SAFE.test(ch)) {
+        plain += ch
+      } else {
+        flush()
+        html += `<i class="gl">${escapeText(ch)}</i>`
+      }
+    }
+    flush()
+    return html
+  }
+
+  function paint(lines) {
+    tui.innerHTML = lines.map(line => {
+      const html = line.parts.map(part => part.s ? `<span class="${part.s}">${glyphs(part.t)}</span>` : glyphs(part.t)).join('')
+      return `<span class="ln">${html || ' '}</span>`
+    }).join('')
+  }
+
+  // Eighty columns while the type stays readable, the narrow layout otherwise.
+  function fit() {
+    const probe = document.createElement('span')
+    probe.textContent = '0'.repeat(100)
+    probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:100px var(--mono)'
+    document.body.append(probe)
+    const ratio = probe.getBoundingClientRect().width / 100 / 100
+    probe.remove()
+
+    const room = tui.clientWidth
+    const line = tui.clientHeight / ROWS
+    view.cols = room / (80 * ratio) >= 9.5 ? 80 : 56
+    const font = Math.min(room / (view.cols * ratio), line / 1.15)
+    tui.style.setProperty('--tui-font', font.toFixed(2) + 'px')
+    tui.style.setProperty('--lh', line.toFixed(2) + 'px')
+  }
+
+  island.addEventListener('click', () => {
+    if (document.body.dataset.power === 'off') consoleBox.scrollIntoView({ block: 'center', behavior: quiet.matches ? 'auto' : 'smooth' })
   })
-  demo.question = null
-  demo.asking = null
-  demo.history += 2
-  demo.phase = 'running'
-  demo.recovered = true
-  run.override = null
-  report()
-  hint.innerHTML = queue.length > 1 ? 'Повторяются только прерванные шаги' : 'Повторяется только прерванный шаг'
+
+  freshRun()
+  new ResizeObserver(fit).observe(tui)
+  document.fonts.ready.then(fit)
+  whileVisible(consoleBox, now => {
+    const delta = demo.last ? Math.min(.1, (now - demo.last) / 1000) : 0
+    demo.last = now
+    if (!paused || (quiet.matches && demo.recovered)) advance(delta)
+    paint(frame(view.cols, paused ? 0 : Math.floor(now / 80)))
+  })
 }
-
-island.addEventListener('click', () => {
-  if (document.body.dataset.power === 'off') consoleBox.scrollIntoView({ block: 'center', behavior: quiet.matches ? 'auto' : 'smooth' })
-})
-
-freshRun()
-whileVisible(consoleBox, now => {
-  const delta = demo.last ? Math.min(.1, (now - demo.last) / 1000) : 0
-  demo.last = now
-  if (!paused || (quiet.matches && demo.recovered)) advanceRun(delta)
-  renderConsole(paused ? 0 : now)
-})
 
 // The terminal replays one checked-in session. It never invokes a shell.
 const terminal = find('.terminal')
@@ -1079,6 +1595,27 @@ new IntersectionObserver(([entry], observer) => {
   observer.disconnect()
   play(0)
 }, { threshold: .35 }).observe(terminal)
+
+// The first message to an agent is copied as it reads on the page.
+const brief = find('#brief')
+const briefButton = find('.brief-copy')
+const briefLabel = find('span', briefButton)
+
+briefButton.addEventListener('click', async () => {
+  const text = brief.textContent.replace(/\s+/g, ' ').trim()
+  try {
+    await navigator.clipboard.writeText(text)
+    briefLabel.textContent = 'Скопировано'
+    find('use', briefButton).setAttribute('href', '#ok')
+  } catch {
+    getSelection().selectAllChildren(brief)
+    briefLabel.textContent = 'Текст выделен'
+  }
+  setTimeout(() => {
+    briefLabel.textContent = 'Скопировать сообщение'
+    find('use', briefButton).setAttribute('href', '#copy')
+  }, 2200)
+})
 
 // The last conveyor of the shaft carries finished work out of the page.
 const dock = find('.dock')

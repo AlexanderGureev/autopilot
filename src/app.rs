@@ -22,10 +22,11 @@ pub(crate) trait Storage {
         plan: &Plan,
         version: usize,
         record: &Record,
+        closed: bool,
     ) -> Result<(), String>;
 }
 
-pub(crate) const FORMAT: u32 = 4;
+pub(crate) const FORMAT: u32 = 5;
 
 pub(crate) type Channel = fn(&str) -> Result<(), String>;
 
@@ -86,7 +87,14 @@ pub(crate) struct Question {
     generation: Option<usize>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Build {
+    pub version: String,
+    pub sha256: String,
+}
+
 pub(crate) struct Session {
+    pub build: Option<Build>,
     pub plan: Plan,
     pub state: State,
     pub history: Vec<Record>,
@@ -99,6 +107,7 @@ pub(crate) struct Session {
 impl Session {
     pub fn new(plan: Plan) -> Self {
         Self {
+            build: None,
             plan,
             state: State::default(),
             history: Vec::new(),
@@ -113,7 +122,7 @@ impl Session {
         let mut session = Self::new(plan);
 
         for record in records {
-            session.commit(record.time, record.event.clone(), |_, _, actual| {
+            session.commit(record.time, record.event.clone(), |_, _, actual, _| {
                 if *actual != record {
                     return Err(format!("replay mismatch at {}", record.time));
                 }
@@ -165,7 +174,7 @@ impl Session {
         &mut self,
         time: u64,
         event: Event,
-        save: impl FnOnce(&Plan, usize, &Record) -> Result<(), String>,
+        save: impl FnOnce(&Plan, usize, &Record, bool) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.history.last().is_some_and(|r| r.time > time) {
             return Err("non-monotonic time".into());
@@ -177,7 +186,7 @@ impl Session {
         record.notifications = self.notices(&state, &record, &durations, busy_ms);
 
         self.history.try_reserve(1).map_err(|e| e.to_string())?;
-        save(&self.plan, self.history.len(), &record)?;
+        save(&self.plan, self.history.len(), &record, state.closed())?;
 
         self.active_ms = durations;
         self.busy_ms = busy_ms;
@@ -246,8 +255,8 @@ impl Session {
             }
 
             let time = self.time().max(now);
-            match self.commit(time, event.clone(), |plan, v, record| {
-                db.storage.append(id, plan, v, record)
+            match self.commit(time, event.clone(), |plan, v, record, closed| {
+                db.storage.append(id, plan, v, record, closed)
             }) {
                 Err(e)
                     if e == "version conflict"
@@ -420,4 +429,27 @@ impl Session {
             }
         }
     }
+}
+
+// All persistent paths are below HOME. Never follow a link introduced in
+// the local state or version hierarchy.
+pub(crate) fn local(relative: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Error;
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::other("HOME required"))?;
+    let home = std::path::PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err(Error::other("expected absolute HOME"));
+    }
+
+    let mut path = home.canonicalize()?;
+    for name in std::iter::once(".local").chain(relative.split('/')) {
+        path.push(name);
+        if path.is_symlink() {
+            return Err(Error::other(format!(
+                "unexpected symlink {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
 }

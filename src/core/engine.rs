@@ -1108,6 +1108,7 @@ pub(crate) fn decide(
         } if *revision as u64 == previous.version => {
             state.revise(plan, new)?;
         }
+        Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(&mut actions),
         _ if !previous.begun() => return Err("queue has not started, use run".into()),
         Event::Answer { request_id, answer } if state.mode != Mode::Abandon => {
             state.answer(plan, request_id, answer)?
@@ -1135,7 +1136,6 @@ pub(crate) fn decide(
         } => {
             state.accept(plan, attempt_id, outcome, diagnostics)?;
         }
-        Event::Cancel => state.cancel(&mut actions),
         _ => return Err(format!("event {event:?} not allowed in {:?}", state.result)),
     }
 
@@ -1143,12 +1143,12 @@ pub(crate) fn decide(
         Event::Revise { plan, .. } => plan.as_ref(),
         _ => plan,
     };
-    if !state.begun() {
-        state.result = Status::Waiting;
-    } else if state.mode == Mode::Abandon {
+    if state.mode == Mode::Abandon {
         if state.finished() {
             state.result = Status::Cancelled;
         }
+    } else if !state.begun() {
+        state.result = Status::Waiting;
     } else {
         state.reviews(plan);
         if !state.paused()

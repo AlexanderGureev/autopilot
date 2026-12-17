@@ -1,46 +1,147 @@
-use super::{Event, Journal, Plan, Recovery, Runtime, Session, Storage, Target};
+use super::{Build, Event, Journal, Plan, Recovery, Runtime, Session, Target};
 
-pub(crate) trait RunIndex: Storage {
-    fn latest(
-        &mut self,
-        root: &str,
-        workflow: Option<&str>,
-    ) -> Result<Option<(String, Session)>, String>;
-    fn workflows(&self, root: &str) -> Result<Vec<String>, String>;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Address {
+    pub id: String,
+    pub workspace: String,
+    pub queue: bool,
+    pub root: String,
+    pub workflow: String,
+    pub build: Build,
 }
 
-pub(crate) fn locate(
-    db: &mut impl RunIndex,
-    root: &str,
-    workflow: Option<&str>,
-    discover: impl FnOnce(&str) -> Result<Option<Target>, String>,
-) -> Result<Option<(String, Session)>, String> {
-    if workflow.is_some() {
-        return db.latest(root, workflow);
+impl Address {
+    pub fn matches(&self, plan: &Plan) -> bool {
+        self.workspace == plan.workspace
+            && self.queue == plan.queue.is_some()
+            && self.root == plan.scope()
+            && self.workflow == plan.scope_key()
     }
-    if let Some(target) = discover(root).map_err(|e| format!("{e}. Select --run ID"))? {
-        return db.latest(&target.repository, Some(&target.branch));
-    }
+}
 
-    let mut options = Vec::new();
-    for name in db.workflows(root)? {
-        if let Some((id, session)) = db.latest(root, Some(&name))?
-            && !session.closed()
-        {
-            options.push((id, session));
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Entry {
+    pub address: Address,
+    pub version: usize,
+    pub closed: bool,
+    pub created: i64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum Destination {
+    Saved(Entry),
+    New {
+        previous: Option<String>,
+        build: Build,
+        request: Selection,
+    },
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Selection {
+    Id(String),
+    Direct(String, String),
+    Queue(String, Target),
+    Project(String, Option<Target>),
+}
+
+// The index is in reverse creation order. Selection never opens a private plan.
+fn locate(entries: &[Entry], request: &Selection) -> Result<Option<Entry>, String> {
+    let (root, name, queue) = match request {
+        Selection::Id(id) => {
+            return entries
+                .iter()
+                .find(|e| e.address.id == *id)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("unknown run {id}"));
         }
+        Selection::Direct(root, name) => (root.as_str(), Some(name.as_str()), false),
+        Selection::Queue(_, target) | Selection::Project(_, Some(target)) => (
+            target.repository.as_str(),
+            Some(target.branch.as_str()),
+            true,
+        ),
+        Selection::Project(root, None) => (root.as_str(), None, false),
+    };
+
+    let mut matching = entries.iter().filter(|e| {
+        let a = &e.address;
+        a.queue == queue && a.root == root && name.is_none_or(|n| a.workflow == n)
+    });
+
+    if name.is_some() {
+        return Ok(matching.next().cloned());
     }
 
-    match options.len() {
-        0 => db.latest(root, None),
-        1 => Ok(options.pop()),
+    let open: Vec<_> = matching.clone().filter(|e| !e.closed).collect();
+    match open.as_slice() {
+        [] => Ok(matching.next().cloned()),
+        [one] => Ok(Some((*one).clone())),
         _ => Err(format!(
             "select --run from {:?}",
-            options
-                .iter()
-                .map(|(id, s)| (id, &s.plan.workflow))
+            open.iter()
+                .map(|e| (&e.address.id, &e.address.workflow))
                 .collect::<Vec<_>>()
         )),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Use {
+    Read,
+    Control,
+    Preview,
+    Edit,
+    Create,
+    Start,
+}
+
+pub(crate) enum Route {
+    Saved(Entry),
+    Vacant { previous: Option<String> },
+}
+
+impl Destination {
+    // Check only the address chosen before exec. Never look up a new "latest"
+    // when a branch, job list or queue changed during the transfer.
+    pub fn confirm(self, request: &Selection, usage: Use) -> Result<Route, String> {
+        match self {
+            Self::Saved(entry) => locate(std::slice::from_ref(&entry), request)?
+                .map(Route::Saved)
+                .ok_or_else(|| "run scope changed during transfer".into()),
+            Self::New {
+                previous,
+                request: selected,
+                ..
+            } if usage == Use::Create && &selected == request => Ok(Route::Vacant { previous }),
+            Self::New { .. } => Err("creation scope changed during transfer".into()),
+        }
+    }
+}
+
+pub(crate) fn select(entries: &[Entry], request: &Selection, usage: Use) -> Result<Route, String> {
+    let entry = locate(entries, request)?;
+    if let Some(entry) = entry {
+        if !entry.closed || matches!(usage, Use::Read | Use::Control) {
+            return Ok(Route::Saved(entry));
+        }
+        return Ok(Route::Vacant {
+            previous: Some(entry.address.id),
+        });
+    }
+
+    Ok(Route::Vacant { previous: None })
+}
+
+impl Entry {
+    pub fn validate(&self, usage: Use, session: &Session) -> Result<(), String> {
+        if matches!(usage, Use::Create | Use::Edit | Use::Start)
+            && (session.closed() || (self.address.queue && self.version != session.history.len()))
+        {
+            return Err("version conflict: selected run changed".into());
+        }
+        Ok(())
     }
 }
 
@@ -58,7 +159,7 @@ impl Session {
         id: &str,
         mut observe: impl FnMut(&Session) -> bool,
     ) -> Result<(), StartError> {
-        if self.state.begun() {
+        if self.closed() || self.state.begun() {
             return Ok(());
         }
         if self.plan.queue.as_ref().is_some_and(|q| q.jobs.is_empty()) {

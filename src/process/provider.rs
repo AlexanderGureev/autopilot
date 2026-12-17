@@ -220,12 +220,12 @@ impl Provider {
     // the final structured response enters the application protocol.
     pub(super) fn parse(
         self,
-        path: &Path,
+        stdout: &File,
         limit: usize,
         expected: Option<&str>,
         exit_code: i32,
     ) -> Result<Reply, String> {
-        let mut stream = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+        let mut stream = BufReader::new(stdout);
         let mut line = String::new();
         let mut id = Value::Null;
         let mut message = Value::Null;

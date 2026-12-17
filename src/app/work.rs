@@ -6,7 +6,7 @@ use super::{
 use std::collections::VecDeque;
 
 pub(crate) trait Workspace {
-    fn path(&self, plan: &Plan, action: &Action) -> String;
+    fn path(&self, plan: &Plan, action: &Action) -> Result<String, String>;
     fn perform(&self, plan: &Plan, action: &Action) -> Result<Outcome, String>;
     fn recover(&self, plan: &Plan, action: &Action) -> Result<Option<Outcome>, String>;
 }
@@ -74,7 +74,7 @@ impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
         let Some(w) = &a.work else {
             return self.processes.submit(plan, intent);
         };
-        let path = self.git.path(plan, a);
+        let path = self.git.path(plan, a)?;
         let target = executor(plan, &a.node_id, Some(w.phase));
         if matches!(target, Executor::Git) {
             let outcome = self
@@ -153,7 +153,7 @@ impl<R: Recovery, G: Workspace> Recovery for Environment<R, G> {
         let Some(w) = &action.work else {
             return self.processes.reconcile(plan, action);
         };
-        let path = self.git.path(plan, action);
+        let path = self.git.path(plan, action)?;
         if !matches!(
             executor(plan, &action.node_id, Some(w.phase)),
             Executor::Git

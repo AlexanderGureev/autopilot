@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
 use sha2::{Digest, Sha256};
 
 use crate::app::{Action, Map, Material};
@@ -21,14 +21,11 @@ pub(super) fn key(value: &str) -> String {
     crate::app::receipt::digest(value.as_bytes())
 }
 
-pub(super) fn directory(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(path)
+pub(super) fn new_attempt(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-fn copy(mut source: File, mut dest: File) -> io::Result<String> {
+fn copy(mut source: File, mut dest: impl Write) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
 
@@ -42,8 +39,13 @@ fn copy(mut source: File, mut dest: File) -> io::Result<String> {
         dest.write_all(&buffer[..size])?;
     }
 
-    dest.sync_all()?;
     Ok(hex(&hash.finalize()))
+}
+
+fn artifacts(store: &Path) -> io::Result<File> {
+    let flags = FLAGS | OFlags::DIRECTORY;
+    let root = open(store.parent().unwrap(), flags, Mode::empty())?;
+    Ok(File::from(openat(root, "artifacts", flags, Mode::empty())?))
 }
 
 pub(super) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result<String> {
@@ -73,8 +75,10 @@ pub(super) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result
         return Err(invalid());
     }
 
+    let dir = artifacts(store)?;
     let temp = tempfile::NamedTempFile::new_in(store)?;
-    let version = copy(source, temp.reopen()?)?;
+    let version = copy(source, temp.as_file())?;
+    temp.as_file().sync_all()?;
     let after = open()?.metadata()?;
 
     if before.ino() != after.ino()
@@ -88,8 +92,18 @@ pub(super) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result
         return Err(invalid());
     }
 
-    temp.persist(store.join(&version))?;
-    File::open(store)?.sync_all()?;
+    if let Err(e) = temp.persist_noclobber(store.join(&version)) {
+        if e.error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e.error);
+        }
+
+        let (existing, _) = regular(&dir, &version)?;
+        if copy(existing, io::sink())? != version {
+            return Err(io::Error::other(format!("artifact {version} changed")));
+        }
+    }
+
+    dir.sync_all()?;
     Ok(version)
 }
 
@@ -110,6 +124,7 @@ impl Copies {
         let receipt = store
             .parent()
             .unwrap()
+            .join("attempts")
             .join(key(&action.attempt_id))
             .join("copies");
         if let crate::app::Turn::Repair {
@@ -154,10 +169,7 @@ impl Copies {
                 key(&format!("{port}/{hash}"))
             );
             let path = workspace.join(&relative);
-            let src = File::options()
-                .read(true)
-                .custom_flags(nix::libc::O_NOFOLLOW)
-                .open(store.join(hash))
+            let (src, _) = regular(&artifacts(store)?, hash)
                 .map_err(|e| io::Error::other(format!("artifact {hash} unavailable: {e}")))?;
             // Register inode and both names before publishing the stable
             // input path. An interrupted copy can never occupy that path.
@@ -175,9 +187,10 @@ impl Copies {
             file.persist(receipt)?;
             File::open(parent)?.sync_all()?;
 
-            if copy(src, temp.reopen()?)? != *hash {
+            if copy(src, temp.as_file())? != *hash {
                 return Err(io::Error::other(format!("artifact {hash} changed")));
             }
+            temp.as_file().sync_all()?;
             temp.persist_noclobber(path)?;
             material.value = relative.into();
         }
@@ -206,7 +219,8 @@ pub(super) fn recover_copies(dir: &Path, workspace: &Path) -> io::Result<()> {
     let file = dir.join("copies");
     if file.try_exists()? {
         let mut copies = Copies::default();
-        let paths: Vec<(PathBuf, u64, u64)> = serde_json::from_reader(File::open(file)?)?;
+        let paths: Vec<(PathBuf, u64, u64)> =
+            serde_json::from_reader(regular(&attempt(dir)?, "copies")?.0)?;
         for (path, dev, ino) in paths {
             if path.parent() != Some(workspace)
                 || !path
@@ -223,10 +237,23 @@ pub(super) fn recover_copies(dir: &Path, workspace: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) const FLAGS: OFlags = OFlags::RDONLY
+const FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
+
+pub(super) fn attempt(path: &Path) -> io::Result<File> {
+    let flags = FLAGS | OFlags::DIRECTORY;
+    let parent = path.parent().unwrap();
+    let root = open(parent.parent().unwrap(), flags, Mode::empty())?;
+    let attempts = openat(root, "attempts", flags, Mode::empty())?;
+    Ok(File::from(openat(
+        attempts,
+        path.file_name().unwrap(),
+        flags,
+        Mode::empty(),
+    )?))
+}
 
 // Reject special files before opening them. Recheck the opened
 // descriptor as the entry can change between statat and openat.

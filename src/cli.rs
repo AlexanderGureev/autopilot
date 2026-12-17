@@ -27,6 +27,11 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Обновить установленный CLI или выбрать канал
+    Update {
+        #[arg(value_parser = ["stable", "nightly"])]
+        channel: Option<String>,
+    },
     /// Руководство, справка и каталог
     Get {
         topic: Option<String>,
@@ -357,6 +362,17 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
     }
 
     match command {
+        "update" => {
+            let version = data["version"].as_str().unwrap();
+            if data["changed"] == true {
+                println!(
+                    "Autopilot {} → {version}",
+                    data["previousVersion"].as_str().unwrap()
+                );
+            } else {
+                println!("Autopilot {version} уже установлен. Обновлений нет.");
+            }
+        }
         "status" if data["state"] == "absent" => println!("Сохранённых запусков нет."),
         "run" | "resume" | "stop" | "status" | "queue" | "wait" | "pause" => {
             let status = data.get("status").unwrap_or(data);
@@ -465,6 +481,9 @@ fn summary(data: &Value, full: bool) -> String {
         String::new()
     };
     text.push_str(&summary_title(data));
+    if let Some(version) = data["build"]["version"].as_str() {
+        write!(text, "  ·  v{version}").unwrap();
+    }
 
     if !data["target"].is_null() {
         for job in ["jobs", "audits"]

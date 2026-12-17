@@ -243,7 +243,7 @@ impl Frame<'_> {
     }
 
     pub(super) fn kind(&self) -> &str {
-        if !self.s.state.begun() {
+        if self.status["state"] == "queued" {
             return "queued";
         }
         self.status["progress"]["kind"].as_str().unwrap_or_default()

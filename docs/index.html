@@ -22,7 +22,11 @@
     <style>
       .stage { position: relative; height: var(--height); }
       .hero { margin-top: calc(-1 * var(--height)); }
-      .stage canvas, .rooms, .controls, .slide-nav, .focus, .dial, #clipboard, .bench-bar, .bench-status, .graph, .console, .resume-hint, .hud, .dock, .screenful, #replay, .tour, .handoff { display: none; }
+      .stage canvas, .rooms, .controls, .slide-nav, .focus, .dial, #clipboard, .bench-bar, .bench-status, .graph, .console, .resume-hint, .hud, .dock, .screenful, #replay, .tour, .handoff, .brief-copy { display: none; }
+      .tty { width: auto; height: auto; padding-block: 6px; overflow-x: auto; }
+      .talk { height: auto; }
+      .thread { overflow: visible; }
+      .request { position: static; }
       .script[hidden] { display: block !important; white-space: pre-wrap; overflow-wrap: anywhere; }
       .session { height: auto; }
       .process, .glue, .anatomy { height: auto; }
@@ -168,14 +172,14 @@
 
             <div class="flow" aria-hidden="true">
               <svg class="wires"></svg>
-              <div class="op" data-key="code"><svg><use href="#kind-agent"/></svg><b>Код</b><small>impl · codex</small></div>
+              <div class="op" data-key="code"><svg><use href="#kind-agent"/></svg><b>Код</b><small>impl&nbsp;· codex</small></div>
               <div class="ops-pair">
                 <span class="pair-label">параллельно</span>
-                <div class="op" data-key="arch"><svg><use href="#kind-agent"/></svg><b>Архитектура</b><small>architecture · codex</small></div>
-                <div class="op" data-key="review"><svg><use href="#kind-agent"/></svg><b>Ревью</b><small>review · claude</small></div>
+                <div class="op" data-key="arch"><svg><use href="#kind-agent"/></svg><b>Архитектура</b><small>architecture&nbsp;· codex</small></div>
+                <div class="op" data-key="review"><svg><use href="#kind-agent"/></svg><b>Ревью</b><small>review&nbsp;· claude</small></div>
               </div>
-              <div class="op" data-key="tests"><svg><use href="#kind-command"/></svg><b>Тесты</b><small>verify · npm test</small></div>
-              <div class="op" data-key="commit"><svg><use href="#branch"/></svg><b>Коммит</b><small>deliver · git</small></div>
+              <div class="op" data-key="tests"><svg><use href="#kind-command"/></svg><b>Тесты</b><small>verify&nbsp;· npm&nbsp;test</small></div>
+              <div class="op" data-key="commit"><svg><use href="#branch"/></svg><b>Коммит</b><small>deliver&nbsp;· git</small></div>
             </div>
 
             <ol class="jobs" aria-hidden="true">
@@ -247,7 +251,7 @@
             <time>сейчас</time>
           </div>
         </div>
-        <p class="footnote">Иллюстрация экрана <code>ap run</code>: раскладка, цвета и&nbsp;надписи как в&nbsp;терминале. Задачи из&nbsp;разговора выше, время ускорено, модели не&nbsp;вызываются.</p>
+        <p class="footnote">Иллюстрация экрана <code>ap run</code>: раскладка, цвета и&nbsp;надписи как в&nbsp;терминале. Задачи из&nbsp;разговора выше. У&nbsp;каждой восемь шагов: пять из&nbsp;графа и&nbsp;три служебных шага Git&nbsp;— подготовка дерева, проверка кандидата и&nbsp;очистка. Время ускорено, модели не&nbsp;вызываются.</p>
       </section>
 
       <section id="process" class="process" aria-label="Как работает Autopilot на примере разработки">
@@ -264,7 +268,7 @@
               <article>
                 <h2>Агент пишет код<i>.</i></h2>
                 <p>Задача&nbsp;— спека в&nbsp;Markdown. Codex реализует её в&nbsp;отдельной копии репозитория. Если в&nbsp;спеке пробел, агент не гадает, а&nbsp;спрашивает вас, и&nbsp;ответ записывается в&nbsp;спеку.</p>
-                <div class="source">workflows/implement-heavy.toml</div>
+                <div class="source">workflows/develop.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"impl"</em>
 <mark>uses = <em>"implementation@1"</em></mark>
@@ -273,35 +277,31 @@ maxRepairs = <strong>1</strong></code></pre>
               </article>
               <article hidden>
                 <h2>Два ревью сразу<i>.</i></h2>
-                <p>Codex проверяет архитектуру, Claude Code&nbsp;— производительность. Замечания уходят обратно агенту, который писал код, и&nbsp;он дорабатывает его без вашего участия.</p>
-                <div class="source">workflows/implement-heavy.toml</div>
+                <p>Codex проверяет архитектуру, Claude Code&nbsp;— код и&nbsp;тесты. Замечания уходят обратно агенту, который писал код, и&nbsp;он дорабатывает его без вашего участия.</p>
+                <div class="source">workflows/develop.toml</div>
                 <pre><code><b>[[nodes]]</b>
-id = <em>"performance"</em>
-uses = <em>"project.perf-review@1"</em>
+id = <em>"review"</em>
+uses = <em>"project.review@1"</em>
 inputs.subject = { from = <em>"impl.tree"</em> }
 <mark>check = <strong>true</strong></mark></code></pre>
               </article>
               <article hidden>
                 <h2>Тесты после «да»<i>.</i></h2>
                 <p>Пока оба рецензента не согласны, тесты не запустятся. Они проверят ровно ту версию кода, которую одобрили. Порядок задаёт одна строка.</p>
-                <div class="source">workflows/implement-heavy.toml</div>
+                <div class="source">workflows/develop.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"verify"</em>
 uses = <em>"verification@1"</em>
 inputs.subject = { from = <em>"impl.tree"</em> }
-<mark>after = [<em>"architecture"</em>, <em>"performance"</em>]</mark></code></pre>
+<mark>after = [<em>"architecture"</em>, <em>"review"</em>]</mark></code></pre>
               </article>
               <article hidden>
                 <h2>Коммит в вашу ветку<i>.</i></h2>
-                <p>После финального аудита Autopilot добавит коммит в&nbsp;локальную ветку. Без push и&nbsp;без сюрпризов. Хотите нажимать кнопку сами — выключите <code>autoMerge</code>.</p>
+                <p>Когда тесты пройдут, Autopilot проверит кандидата и&nbsp;добавит коммит в&nbsp;локальную ветку. Без push и&nbsp;без сюрпризов. Хотите подтверждать каждый коммит сами&nbsp;— выключите <code>autoMerge</code>.</p>
                 <div class="source">autopilot.toml</div>
                 <pre><code><b>[git]</b>
 target = <em>"current"</em>
-<mark>autoMerge = <strong>true</strong></mark>
-
-<b>[[milestones]]</b>
-every = <strong>4</strong>
-workflow = <em>"audit"</em></code></pre>
+<mark>autoMerge = <strong>true</strong></mark></code></pre>
               </article>
             </div>
             <div class="slide-nav">
@@ -317,10 +317,10 @@ workflow = <em>"audit"</em></code></pre>
     <section id="glue" class="glue" aria-labelledby="glue-title">
       <div class="glue-pin frame">
         <div class="glue-copy">
-          <p class="eyebrow" id="glue-title">Зачем это нужно</p>
+          <p class="eyebrow" id="glue-title">Что меняется</p>
           <p class="glue-text">Без Autopilot клей между программами&nbsp;— это вы. Запускаете <b class="chip"><svg><use href="#kind-command"/></svg>скрипт</b>, ждёте, копируете результат <b class="chip"><svg><use href="#kind-agent"/></svg>агенту</b>, носите код <b class="chip"><svg><use href="#kind-agent"/></svg>рецензенту</b> и&nbsp;обратно, а&nbsp;каждое решение, даже мелкое, ждёт <b class="chip"><svg><use href="#kind-approval"/></svg>вас</b>. После сбоя всё начинается сначала.</p>
           <p class="glue-answer">Autopilot берёт это на&nbsp;себя<i>.</i></p>
-          <p class="glue-after">Агенты и&nbsp;скрипты работают по&nbsp;описанному конвейеру: передают результаты, дорабатывают по&nbsp;замечаниям, продолжают после сбоя. Вы нужны, только когда есть блокирующий вопрос или решение, которое меняет подход.</p>
+          <p class="glue-after">Агенты и&nbsp;скрипты работают по&nbsp;описанному конвейеру: передают результаты, дорабатывают по&nbsp;замечаниям, продолжают после сбоя. Вам остаются решения, которые меняют подход.</p>
         </div>
         <ol class="glue-flow" aria-hidden="true">
           <li class="stop"><svg><use href="#kind-command"/></svg><b>скрипт</b><small>command</small></li>
@@ -342,7 +342,7 @@ workflow = <em>"audit"</em></code></pre>
           <div class="anatomy-copy">
             <p class="eyebrow">Язык процесса</p>
             <h2 id="anatomy-title"><span class="sr-only">Восемь </span>полей у&nbsp;шага<i>.</i></h2>
-            <p class="lead">Больше в языке ничего нет. Обязательны два: <code>id</code> и&nbsp;<code>uses</code>. Остальные добавляйте, когда понадобятся.</p>
+            <p class="lead">Других полей у&nbsp;шага нет. Обязательны два: <code>id</code> и&nbsp;<code>uses</code>. Остальные добавляйте, когда понадобятся.</p>
           </div>
         </div>
 
@@ -486,7 +486,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
           <p class="sr-only" role="status"></p>
         </div>
       </div>
-      <p class="footnote">Браузер проверяет часть правил и&nbsp;не запускает команды и&nbsp;агентов. Для полной проверки используйте <code>autopilot plan</code>. В&nbsp;примере разработки проверьте задачу без записи в&nbsp;очередь командой <code>autopilot add 010 --workflow implement-heavy --dry-run</code>.</p>
+      <p class="footnote">Браузер проверяет часть правил и&nbsp;не запускает команды и&nbsp;агентов. Полную проверку сделает <code>autopilot plan</code>, прогон без моделей и&nbsp;расходов&nbsp;— <code>autopilot simulate</code>.</p>
     </section>
 
     <section id="resume" class="resume frame" aria-labelledby="resume-title">
@@ -494,12 +494,6 @@ inputs.document = { from = "approve.subject" }</code></pre>
         <p class="eyebrow">Надёжность</p>
         <h2 id="resume-title">Можно выдернуть шнур<i>.</i></h2>
         <p class="lead">Autopilot записывает каждое решение в&nbsp;локальную базу до того, как действовать. После сбоя <code>resume</code> сверит, что успело завершиться, и&nbsp;продолжит с&nbsp;того же места. Если исход шага неизвестен, Autopilot не станет повторять его вслепую, а&nbsp;спросит вас.</p>
-        <dl class="extras">
-          <div><dt>watch</dt><dd>Следите за очередью, открывайте графы задач и отвечайте на вопросы из второго терминала.</dd></div>
-          <div><dt>notifications</dt><dd>Сигнал в терминал и на рабочий стол, когда нужно ваше решение.</dd></div>
-          <div><dt>queue</dt><dd>Очередь задач из Markdown, которая превращается в коммиты.</dd></div>
-          <div><dt>simulate</dt><dd>Прогон графа с виртуальным временем, без моделей и расходов.</dd></div>
-        </dl>
       </div>
 
       <div class="console" data-power="on">
@@ -521,7 +515,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
       <div class="lesson">
         <p class="eyebrow">Быстрый старт</p>
         <h2 id="quick-start">Первый запуск<i>.</i></h2>
-        <p class="lead">Скопируйте команды в Bash или Zsh. Пример запустится в новой временной папке. Понадобятся <code>curl</code> и <code>tar</code>.</p>
+        <p class="lead">Скопируйте команды в Bash или Zsh: CLI установится, а&nbsp;пример запустится в&nbsp;новой временной папке. Понадобятся <code>curl</code> и&nbsp;<code>tar</code>. Затем поручите агенту свой процесс.</p>
         <div class="training">
           <div class="chapters">
             <ol>
@@ -593,6 +587,17 @@ inputs = {}
           </div>
           <p class="footnote">Если после примера команда <code>autopilot</code> не&nbsp;найдена, выполните подсказку установщика для своей оболочки. В&nbsp;текущем терминале поможет команда<code class="whole">export PATH="$HOME/.local/bin:$PATH"</code></p>
         </div>
+
+        <div class="next">
+          <div class="next-copy">
+            <h3><span>04</span>Поручите свой процесс</h3>
+            <p>Откройте свой репозиторий и&nbsp;отправьте агенту одно сообщение, как в&nbsp;шаге&nbsp;1. Он прочитает справку, соберёт конвейер и&nbsp;поставит спеки в&nbsp;очередь. Потом запустите <code>ap run</code>.</p>
+          </div>
+          <figure class="brief">
+            <blockquote id="brief">Прочитай <code>autopilot get</code> и&nbsp;собери конвейер Autopilot для этого репозитория: Codex пишет код, Claude Code его проверяет, потом тесты и&nbsp;коммит в&nbsp;мою ветку. Проверь план и&nbsp;поставь в&nbsp;очередь спеки из&nbsp;<code>spec/actual</code>.</blockquote>
+            <figcaption><button type="button" class="brief-copy"><svg><use href="#copy"/></svg><span>Скопировать сообщение</span></button></figcaption>
+          </figure>
+        </div>
       </div>
     </section>
 
@@ -642,6 +647,7 @@ inputs = {}
             <a href="#chat">Как это работает</a>
             <a href="#run">Экран ap run</a>
             <a href="#process">Пример конвейера</a>
+            <a href="#glue">Что меняется</a>
             <a href="#anatomy">Язык процесса</a>
             <a href="#workbench">Песочница</a>
             <a href="#resume">Надёжность</a>
@@ -668,7 +674,7 @@ inputs = {}
       <li><a href="#chat"><i></i><span>Сообщение</span></a></li>
       <li><a href="#run"><i></i><span>ap run</span></a></li>
       <li><a href="#process"><i></i><span>Пример</span></a></li>
-      <li><a href="#glue"><i></i><span>Зачем</span></a></li>
+      <li><a href="#glue"><i></i><span>Что меняется</span></a></li>
       <li><a href="#anatomy"><i></i><span>Язык</span></a></li>
       <li><a href="#workbench"><i></i><span>Песочница</span></a></li>
       <li><a href="#resume"><i></i><span>Надёжность</span></a></li>

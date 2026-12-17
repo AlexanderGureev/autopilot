@@ -31,6 +31,12 @@ pub(crate) fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    if path.is_symlink() {
+        return Err(io::Error::other(format!(
+            "unsafe receipt {}",
+            path.display()
+        )));
+    }
     let data = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

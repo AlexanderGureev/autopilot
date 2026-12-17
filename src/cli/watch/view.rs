@@ -852,7 +852,7 @@ impl Browser {
             };
             return Some((GOLD, text.into()));
         }
-        if !frame.live && !s.state.begun() {
+        if !frame.live && frame.kind() == "queued" {
             return Some((GOLD, "В очереди  ·  ap run для запуска".into()));
         }
         None

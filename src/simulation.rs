@@ -229,7 +229,7 @@ impl Storage for Memory {
         Ok(())
     }
 
-    fn append(&mut self, _: &str, _: &Plan, v: usize, r: &Record) -> Result<(), String> {
+    fn append(&mut self, _: &str, _: &Plan, v: usize, r: &Record, _: bool) -> Result<(), String> {
         if self.reject {
             return Err("write refused".into());
         }

@@ -5,8 +5,6 @@ use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
-use rustix::fs::{Mode, OFlags, open, openat};
-
 use super::{Provider, files};
 use crate::app::Map;
 use crate::app::activity::{Activity, Batch, Entry, Range, Read};
@@ -22,7 +20,9 @@ pub(crate) fn reader(
     providers: &Map<Provider>,
     range: Range,
 ) -> Result<Read, String> {
-    let path = root.join(files::key(&attempt.action.attempt_id));
+    let path = root
+        .join("attempts")
+        .join(files::key(&attempt.action.attempt_id));
     let format = match attempt.source {
         Source::Git => return Err("Git не имеет потоков процесса".into()),
         Source::Command(_) => Format::Text,
@@ -219,14 +219,7 @@ impl Reader {
         done: bool,
         batch: &mut Batch,
     ) -> io::Result<Cut> {
-        let flags = files::FLAGS | OFlags::DIRECTORY;
-        let root = open(path.parent().unwrap(), flags, Mode::empty())?;
-        let dir = File::from(openat(
-            root,
-            path.file_name().unwrap(),
-            flags,
-            Mode::empty(),
-        )?);
+        let dir = files::attempt(path)?;
         let marks = match super::marks::Snapshot::open(&dir) {
             Ok(file) => Some(file),
             Err(e) => {

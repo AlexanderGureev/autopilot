@@ -19,11 +19,14 @@ fn guide() {
     );
 
     for _ in 0..2 {
-        for topic in ["commands", "get", "plan", "run", "events", "simulate"] {
+        for topic in [
+            "commands", "get", "update", "plan", "run", "events", "simulate",
+        ] {
             dir.cli(&["get", topic], 0);
         }
 
         let guide = dir.start(&["get"]).wait(0);
+        assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
         assert!(guide.contains("plan --workflow checks") && guide.contains("after"));
         dir.cli(&["get"], 0);
 
@@ -74,6 +77,8 @@ fn guide() {
 
     let missing = dir.cli(&["run", "--workflow", "checks"], 1);
     assert_eq!(missing["error"]["code"], "missing_tool");
+    assert!(missing.get("runId").is_none());
+    assert_eq!(dir.cli(&["status"], 0)["data"]["state"], "absent");
     assert_eq!(fs::read_dir(dir.root.path()).unwrap().count(), 2);
 
     for args in [
@@ -93,6 +98,7 @@ fn examples() {
     for name in ["report", "implement-heavy", "conditions"] {
         let dir = Sandbox::new();
         let guide = dir.start(&["get"]).wait(0);
+        assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
         assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name}")));
 
         let sample = dir.cli(&["get", "examples", name], 0);
@@ -904,11 +910,18 @@ elsif($args!~/diff|ls-files/){die $args}
     let added = dir.cli(&["add", "--all"], 0);
     let id = added["runId"].as_str().unwrap();
     let status = dir.cli(&["status"], 0);
+    assert_eq!(
+        status["data"]["build"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(dir.cli(&["get", "status"], 0)["data"]["storageVersion"], 5);
+    assert_eq!(status["data"]["storageVersion"], 5);
     let cursor = status["data"]["cursor"].to_string();
     assert_eq!(dir.cli(&["watch"], 0)["data"], status["data"]);
     assert_eq!(dir.cli(&["queue"], 0)["data"], status["data"]);
     let text = dir.start(&["status"]).wait(0);
     assert!(text.contains("○ Waiting") && text.contains("J4"));
+    assert!(text.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
     for command in ["watch", "queue"] {
         assert_eq!(dir.start(&[command]).wait(0), text);
     }

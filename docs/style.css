@@ -594,7 +594,7 @@ pre strong { color: #fff3db; font-weight: 500; }
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr);
-  column-gap: 26px;
+  column-gap: 22px;
   align-items: center;
   min-height: 0;
   padding: 18px 22px;
@@ -623,7 +623,8 @@ pre strong { color: #fff3db; font-weight: 500; }
 }
 .op > svg { width: 17px; height: 17px; color: var(--honey); }
 .op b { grid-column: 2 / -1; overflow: hidden; font-size: 14.5px; font-weight: 550; letter-spacing: -.015em; white-space: nowrap; text-overflow: ellipsis; }
-.op small { grid-row: 2; grid-column: 1 / -1; overflow: hidden; font: 10.5px var(--mono); color: var(--dim); white-space: nowrap; text-overflow: ellipsis; }
+/* A narrow node moves the executor to a second line instead of cutting it. */
+.op small { grid-row: 2; grid-column: 1 / -1; font: 10.5px/1.45 var(--mono); color: var(--dim); }
 .live .op[data-on=false], .live .ops-pair[data-on=false] { opacity: .28; border-style: dashed; background: transparent; box-shadow: none; }
 .live .op[data-on=false] > *, .live .ops-pair[data-on=false] > .pair-label { visibility: hidden; }
 .op[data-on=true] { animation: landed .9s var(--out); }
@@ -819,29 +820,29 @@ pre strong { color: #fff3db; font-weight: 500; }
 }
 .window:has(.tty:focus-visible), .window:has(.tty-input:focus) { box-shadow: 0 0 0 1px #ff602e8c, inset 0 1px #ffffff14, 0 50px 140px #000, 0 30px 120px #ff4a0a1c; }
 .ln { display: block; height: var(--lh); overflow: hidden; }
-.tty i { font-style: normal; }
-.tty .b { font-weight: 700; color: #fff; }
-.tty .m { color: #8a8a8a; }
-.tty .f { color: #585858; }
-.tty .o { color: #ff5f00; }
-.tty .s { font-weight: 700; color: #ff5f00; }
-.tty .y { color: #ffaf00; }
-.tty .g { color: #00af87; }
-.tty .r { color: #ff5f5f; }
-.tty .u { color: #5fafff; }
-.tty .v { color: #af87ff; }
-.tty .c { color: #d7875f; }
-.tty .k { color: #ffd75f; }
-.tty .gl { display: inline-block; width: 1ch; text-align: center; }
+:is(.tty, .tui) i { font-style: normal; }
+:is(.tty, .tui) .b { font-weight: 700; color: #fff; }
+:is(.tty, .tui) .m { color: #8a8a8a; }
+:is(.tty, .tui) .f { color: #585858; }
+:is(.tty, .tui) .o { color: #ff5f00; }
+:is(.tty, .tui) .s { font-weight: 700; color: #ff5f00; }
+:is(.tty, .tui) .y { color: #ffaf00; }
+:is(.tty, .tui) .g { color: #00af87; }
+:is(.tty, .tui) .r { color: #ff5f5f; }
+:is(.tty, .tui) .u { color: #5fafff; }
+:is(.tty, .tui) .v { color: #af87ff; }
+:is(.tty, .tui) .c { color: #d7875f; }
+:is(.tty, .tui) .k { color: #ffd75f; }
+:is(.tty, .tui) .gl { display: inline-block; width: 1ch; text-align: center; }
 .tty .px { display: inline-block; width: 1ch; height: var(--lh); vertical-align: top; background: linear-gradient(var(--t) 50%, var(--b) 50%); }
-.tty .bx { display: inline-block; width: 1ch; height: var(--lh); vertical-align: top; background-repeat: no-repeat; --line: linear-gradient(currentColor, currentColor); }
-.tty .bx.b-h1 { background-image: var(--line); background-size: 100% 1px; background-position: 0 50%; }
-.tty .bx.b-h2 { background-image: var(--line); background-size: 100% max(2px, .16em); background-position: 0 50%; }
-.tty .bx.b-v { background-image: var(--line); background-size: 1px 100%; background-position: 50% 0; }
-.tty .bx.b-vr { background-image: var(--line), var(--line); background-size: 1px 100%, 50% 1px; background-position: 50% 0, 100% 50%; }
-.tty .bx.b-ld { background-image: var(--line), var(--line); background-size: 50% 1px, 1px 50%; background-position: 0 50%, 50% 100%; }
-.tty .bx.b-lu { background-image: var(--line), var(--line); background-size: 50% 1px, 1px 50%; background-position: 0 50%, 50% 0; }
-.tty .bx.b-bar { background-image: var(--line); background-size: max(2px, .12em) 72%; background-position: 15% 50%; }
+:is(.tty, .tui) .bx { display: inline-block; width: 1ch; height: var(--lh); vertical-align: top; background-repeat: no-repeat; --line: linear-gradient(currentColor, currentColor); }
+:is(.tty, .tui) .bx.b-h1 { background-image: var(--line); background-size: 100% 1px; background-position: 0 50%; }
+:is(.tty, .tui) .bx.b-h2 { background-image: var(--line); background-size: 100% max(2px, .16em); background-position: 0 50%; }
+:is(.tty, .tui) .bx.b-v { background-image: var(--line); background-size: 1px 100%; background-position: 50% 0; }
+:is(.tty, .tui) .bx.b-vr { background-image: var(--line), var(--line); background-size: 1px 100%, 50% 1px; background-position: 50% 0, 100% 50%; }
+:is(.tty, .tui) .bx.b-ld { background-image: var(--line), var(--line); background-size: 50% 1px, 1px 50%; background-position: 0 50%, 50% 100%; }
+:is(.tty, .tui) .bx.b-lu { background-image: var(--line), var(--line); background-size: 50% 1px, 1px 50%; background-position: 0 50%, 50% 0; }
+:is(.tty, .tui) .bx.b-bar { background-image: var(--line); background-size: max(2px, .12em) 72%; background-position: 15% 50%; }
 .tty .row { cursor: pointer; }
 .tty .row.hot { background: #ffffff09; }
 .tty [data-act]:not(.row) { cursor: pointer; }
@@ -1012,7 +1013,7 @@ pre strong { color: #fff3db; font-weight: 500; }
   padding: 0 10px;
   transform: translateY(-50%);
 }
-.blueprint::before { left: 24px; content: "workflows/article.toml"; }
+.blueprint::before { left: 24px; content: "пример workflow"; }
 .blueprint::after { right: 24px; content: "ЛИСТ 1 / 1"; }
 .specimen { font-size: clamp(13px, 1.06vw, 17px); line-height: 2.05; color: #8f847b; white-space: normal; }
 .specimen code { display: block; }
@@ -1341,15 +1342,12 @@ pre strong { color: #fff3db; font-weight: 500; }
 .log .ask { color: var(--ask); }
 .log .go { color: var(--orange); }
 @keyframes logline { from { opacity: 0; transform: translateY(10px); } }
-.footnote { margin-top: 18px; font-size: 13px; color: var(--mute); letter-spacing: -.005em; }
+.footnote { margin-top: 18px; font-size: 13px; color: var(--dim); letter-spacing: -.005em; }
 
 /* Recovery */
 .resume > * { min-width: 0; }
 .resume { display: grid; grid-template-columns: minmax(0, 42%) minmax(0, 1fr); gap: 6%; align-items: center; padding-block: clamp(80px, 12svh, 160px); }
 .resume h2 { margin-block: .35em .45em; font-size: clamp(40px, 4.3vw, 78px); }
-.extras { display: grid; grid-template-columns: 1fr 1fr; gap: 26px 32px; margin-top: clamp(34px, 5svh, 56px); padding-top: 30px; border-top: 1px solid var(--edge); }
-.extras dt { font: 500 13px var(--mono); color: var(--orange); }
-.extras dd { margin-top: 8px; font-size: 15px; line-height: 1.5; color: var(--dim); letter-spacing: -.01em; }
 
 .console {
   position: relative;
@@ -1403,20 +1401,8 @@ pre strong { color: #fff3db; font-weight: 500; }
   pointer-events: none;
   background: radial-gradient(ellipse at 30% 0%, #ffffff0d, transparent 55%);
 }
-.tui { display: flex; flex-direction: column; height: 100%; margin: 0; font: 12.5px/1.72 var(--mono); color: #cdbfb0; white-space: pre; overflow: hidden; }
-.tui > span { display: block; }
-.tui-main { overflow: hidden; text-overflow: ellipsis; }
-.tui .ask { white-space: pre-wrap; }
-.tui-keys { margin-top: auto; color: #6d655e; }
-.tui .title { color: var(--paper); }
-.tui .sel { color: var(--paper); background: #ffffff0d; box-shadow: -20px 0 0 #ffffff0d, 20px 0 0 #ffffff0d; }
-.tui .running { color: var(--orange); }
-.tui .succeeded { color: var(--ok); }
-.tui .waiting { color: #7c736c; }
-.tui .blocked, .tui .ask { color: var(--ask); }
-.tui .dim { color: #6d655e; }
-.tui .prompt { color: var(--paper); }
-.tui .caret { display: inline-block; width: .6em; height: 1.1em; vertical-align: -.2em; background: var(--orange); animation: blink 1.1s steps(1) infinite; }
+/* The monitor shows the same terminal screen as ap run, in whole cells. */
+.tui { display: block; height: 100%; margin: 0; font: 400 var(--tui-font, 12px) / var(--lh, 18px) var(--mono); font-variant-ligatures: none; color: #ecebe6; white-space: pre; overflow: hidden; }
 @keyframes blink { 50% { opacity: 0; } }
 .console[data-power=off] .screen { animation: crt-off .55s cubic-bezier(.7, 0, .84, 0) forwards; }
 .console[data-power=boot] .screen { animation: crt-on .7s var(--out); }
@@ -1513,6 +1499,18 @@ pre strong { color: #fff3db; font-weight: 500; }
 /* The PATH hint scrolls away under the run output, so it is repeated under the terminal. */
 .training .footnote { grid-column: -2; max-width: 46em; line-height: 1.6; }
 .training .footnote .whole { display: block; width: fit-content; max-width: 100%; margin-top: 6px; user-select: all; overflow-wrap: anywhere; }
+
+/* The fourth step leaves the example: one message to an agent in your own repository. */
+.next { display: grid; grid-template-columns: 36% 58%; justify-content: space-between; align-items: start; margin-top: clamp(56px, 8svh, 96px); padding-top: 30px; border-top: 1px solid var(--edge); }
+.next h3 { display: flex; align-items: baseline; gap: 22px; font-size: clamp(18px, 1.6vw, 26px); font-weight: 480; letter-spacing: -.04em; color: var(--paper); }
+.next h3 span { font: 14px var(--mono); letter-spacing: 0; color: var(--orange); }
+.next-copy p { margin: 12px 0 0 44px; max-width: 26em; font-size: clamp(14px, 1.05vw, 17px); line-height: 1.55; color: var(--dim); letter-spacing: -.01em; }
+.next-copy code, .brief code { font-size: .88em; color: var(--paper); }
+.brief { display: grid; justify-items: end; gap: 14px; margin: 0; }
+.brief blockquote { max-width: 40em; margin: 0; padding: 16px 20px; border-radius: 16px 16px 4px 16px; font-size: clamp(16px, 1.22vw, 18.5px); line-height: 1.52; letter-spacing: -.012em; color: var(--paper); background: linear-gradient(160deg, #2a1a12, #1b120d); box-shadow: inset 0 0 0 1px #ff602e38; text-wrap: pretty; }
+.brief-copy { display: inline-flex; align-items: center; gap: 9px; font-weight: 500; color: var(--paper); }
+.brief-copy svg { width: 17px; height: 17px; color: var(--orange); }
+.brief-copy:hover { color: var(--orange); }
 
 .terminal {
   display: flex;
@@ -1726,7 +1724,7 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
   .actions { gap: 10px; }
   .primary, .secondary { padding-inline: 1.24em; }
   .process-pin { grid-template-columns: 46% 49%; gap: 5%; }
-  .training { grid-template-columns: 40% 56%; }
+  .training, .next { grid-template-columns: 40% 56%; }
   .deck { max-width: 38vw; }
   .slide-nav { gap: 9px; }
   .note { left: 12%; grid-template-columns: 1fr; gap: 2px; }
@@ -1852,11 +1850,13 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
   .window-body { padding: 8px 6px; }
   .toast { top: 44px; right: 6px; width: calc(100% - 12px); }
   .talk { gap: 12px; margin-inline: -2vw; }
-  .dialog { height: 430px; border-radius: 12px; }
+  /* On a phone the whole conversation stays on the page: nothing scrolls under the request. */
+  .dialog { height: auto; border-radius: 12px; }
+  .thread { min-height: 420px; padding: 0 14px 8px; gap: 11px; overflow: visible; }
+  .request { position: static; padding-top: 16px; }
+  .request::after { content: none; }
   .board { height: auto; border-radius: 12px; }
   .dialog-top, .board-top { height: 50px; padding-inline: 14px; }
-  .thread { padding: 0 14px 8px; gap: 11px; }
-  .request { padding-top: 16px; }
   .msg p { font-size: 14.5px; }
   .request .said { font-size: 15.5px; }
   .steps li, .steps p { font-size: 12.5px; padding-left: 34px; }
@@ -1896,16 +1896,18 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
   .log li { grid-template-columns: 4em 7em 1fr; }
 
   .resume { gap: 48px; }
-  .extras { grid-template-columns: 1fr; }
   .console { padding: 10px; border-radius: 16px; }
   .screen { padding: 12px 14px; height: 330px; }
-  .tui { font-size: 9.6px; }
   .console-foot { flex-wrap: wrap; gap: 12px; }
   .resume-run { margin-left: 0; }
 
   .start h2 { font-size: clamp(37px, 9vw, 58px); margin-top: .42em; }
   .training { grid-template-columns: minmax(0, 1fr); gap: 32px; margin-top: 36px; }
   .training .footnote { margin-top: -14px; }
+  .next { grid-template-columns: minmax(0, 1fr); gap: 22px; margin-top: 44px; }
+  .next h3 { gap: 16px; }
+  .next-copy p { margin-left: 33px; font-size: 14px; }
+  .brief blockquote { justify-self: stretch; }
   .chapters li { padding-block: 16px; }
   .chapters button { gap: 16px; }
   .chapters p { margin-left: 33px; font-size: 14px; }

@@ -1,6 +1,7 @@
 mod activity;
 mod command;
 pub(crate) mod output;
+pub(crate) mod transfer;
 use command::isolate;
 mod files;
 mod marks;
@@ -9,7 +10,7 @@ pub(crate) use provider::Provider;
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,8 @@ struct Running {
     started: Instant,
     directory: PathBuf,
     pipes: Vec<Pipe>,
+    stdout: File,
+    stderr: File,
     external: bool,
     stopping: bool,
     provider: Option<Provider>,
@@ -72,11 +75,9 @@ fn drain(
     })
 }
 
-fn read(path: &Path, limit: usize, strict: bool) -> io::Result<String> {
+fn read(file: &File, limit: usize, strict: bool) -> io::Result<String> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
 
     if strict {
         if bytes.len() > limit {
@@ -96,26 +97,28 @@ fn read(path: &Path, limit: usize, strict: bool) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn tail(path: &Path) -> io::Result<Option<String>> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = File::open(path)?;
-    if file.metadata()?.len() <= PREVIEW as u64 {
+fn tail(file: &File) -> io::Result<Option<String>> {
+    use std::os::unix::fs::FileExt;
+    let size = file.metadata()?.len();
+    if size <= PREVIEW as u64 {
         return Ok(None);
     }
 
-    file.seek(SeekFrom::End(-(PREVIEW as i64)))?;
-    let mut bytes = Vec::new();
-    file.take(PREVIEW as u64).read_to_end(&mut bytes)?;
+    let mut bytes = vec![0; PREVIEW];
+    file.read_exact_at(&mut bytes, size - PREVIEW as u64)?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 impl Running {
-    fn spawn(plan: &Plan, action: &Action, runtime: &Processes) -> io::Result<Self> {
+    fn spawn(
+        plan: &Plan,
+        action: &Action,
+        runtime: &Processes,
+        directory: PathBuf,
+    ) -> io::Result<Self> {
         let started = Instant::now();
-        let directory = runtime.root.join(files::key(&action.attempt_id));
-        files::directory(&directory)?;
         let store = runtime.root.join("artifacts");
-        files::directory(&store)?;
+
         let workspace = PathBuf::from(&plan.workspace);
         let mut copies = files::Copies::default();
         let mut prepared = action.clone();
@@ -130,8 +133,14 @@ impl Running {
             .filter(|(_, s)| s["format"] == "artifact")
             .map(|(k, _)| k.clone())
             .collect();
-        let stdout = File::create(directory.join("stdout"))?;
-        let stderr = File::create(directory.join("stderr"))?;
+
+        // Keep both original files through completion, even if the program
+        // moves or replaces a name in AUTOPILOT_OUTPUT_DIR.
+        let stdout = File::create_new(directory.join("stdout"))?;
+        let stderr = File::create_new(directory.join("stderr"))?;
+        let out = stdout.try_clone()?;
+        let err = stderr.try_clone()?;
+
         let mut provider = None;
         let command = if let Operation::Agent { executor, .. } = &def.operation {
             let selected = *runtime
@@ -148,7 +157,7 @@ impl Running {
         };
 
         // Register the process group before allowing either probes or exec.
-        let mut gate = Command::new(std::env::current_exe()?);
+        let mut gate = Command::new((runtime.executable)()?);
         gate.arg0(LAUNCHER)
             .arg(if provider.is_some() { "agent" } else { "argv" })
             .arg(command.get_program())
@@ -178,6 +187,8 @@ impl Running {
             expected: action.session.clone(),
             _copies: copies,
             pipes: Vec::new(),
+            stdout,
+            stderr,
             external: request.is_some(),
             stopping: false,
         };
@@ -185,16 +196,13 @@ impl Running {
         let marks = marks::create(&running.directory);
         running.pipes.push(drain(
             running.child.stdout.take().unwrap(),
-            stdout,
+            out,
             marks.clone(),
             0,
         )?);
-        running.pipes.push(drain(
-            running.child.stderr.take().unwrap(),
-            stderr,
-            marks,
-            1,
-        )?);
+        running
+            .pipes
+            .push(drain(running.child.stderr.take().unwrap(), err, marks, 1)?);
 
         // A pipe owned only by this driver closes even on SIGKILL. The
         // guardian can then stop its own attempt without trusting a saved PID.
@@ -216,7 +224,7 @@ impl Running {
         );
 
         let mut stdin = running.child.stdin.take().unwrap();
-        let mut pid = File::create(running.directory.join("pid"))?;
+        let mut pid = File::create_new(running.directory.join("pid"))?;
         writeln!(pid, "{}", running.child.id())?;
         pid.sync_all()?;
         File::open(&running.directory)?.sync_all()?;
@@ -267,21 +275,24 @@ impl Running {
             }
         }
 
+        self.stdout.rewind()?;
+        self.stderr.rewind()?;
+
         let mut diagnostics = Diagnostics {
             duration_ms: self.started.elapsed().as_millis() as u64,
             exit_code: status.code(),
             workspace: Some(self.workspace.display().to_string()),
             directory: Some(self.directory.display().to_string()),
-            stderr_tail: tail(&self.directory.join("stderr"))?,
+            stderr_tail: tail(&self.stderr)?,
             stdout_tail: if self.external {
                 None
             } else {
-                tail(&self.directory.join("stdout"))?
+                tail(&self.stdout)?
             },
             ..Default::default()
         };
 
-        match read(&self.directory.join("stderr"), PREVIEW, false) {
+        match read(&self.stderr, PREVIEW, false) {
             Ok(text) => diagnostics.stderr = text,
             Err(e) => errors.push(e.to_string()),
         }
@@ -304,9 +315,8 @@ impl Running {
             });
         };
 
-        let stdout = self.directory.join("stdout");
         if let Some(provider) = self.provider {
-            match provider.parse(&stdout, RESPONSE, self.expected.as_deref(), exit_code) {
+            match provider.parse(&self.stdout, RESPONSE, self.expected.as_deref(), exit_code) {
                 Ok(provider::Reply::Lost) => {
                     return Ok(Event::Finished {
                         attempt_id: attempt,
@@ -324,7 +334,7 @@ impl Running {
             }
         } else {
             let limit = if self.external { RESPONSE } else { PREVIEW };
-            match read(&stdout, limit, self.external) {
+            match read(&self.stdout, limit, self.external) {
                 Ok(text) => diagnostics.stdout = text,
                 Err(e) => errors.push(e.to_string()),
             }
@@ -383,7 +393,8 @@ impl Drop for Running {
     }
 }
 
-pub(crate) struct Processes {
+pub(crate) struct Processes<'a> {
+    executable: Box<dyn Fn() -> io::Result<&'a Path> + 'a>,
     run_id: String,
     root: PathBuf,
     providers: Map<Provider>,
@@ -393,11 +404,17 @@ pub(crate) struct Processes {
     cancelling: bool,
 }
 
-impl Processes {
-    pub fn new(run_id: String, root: PathBuf, providers: Map<Provider>) -> io::Result<Self> {
+impl<'a> Processes<'a> {
+    pub fn new(
+        run_id: String,
+        root: PathBuf,
+        executable: impl Fn() -> io::Result<&'a Path> + 'a,
+        providers: Map<Provider>,
+    ) -> io::Result<Self> {
         Ok(Self {
             run_id,
             root,
+            executable: Box::new(executable),
             providers,
             signals: Signals::new([SIGINT, SIGTERM, SIGHUP, SIGCHLD])?,
             running: Map::new(),
@@ -443,29 +460,41 @@ impl Processes {
     }
 }
 
-impl Runtime for Processes {
+impl Runtime for Processes<'_> {
     fn now(&self) -> Result<u64, String> {
         crate::app::now()
     }
 
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
         match intent {
-            Intent::Start(action) => match Running::spawn(plan, action, self) {
-                Ok(running) => {
-                    self.running.insert(action.attempt_id.clone(), running);
+            Intent::Start(action) => {
+                let directory = self
+                    .root
+                    .join("attempts")
+                    .join(files::key(&action.attempt_id));
+                if self.root.join("attempts").is_symlink()
+                    || self.root.join("artifacts").is_symlink()
+                {
+                    return Err("unsafe process storage".into());
                 }
-                Err(e) => self.ready.push_back(Event::Finished {
-                    attempt_id: action.attempt_id.clone(),
-                    outcome: Outcome::Unstarted {
-                        message: format!("start {}: {e}", action.node_id),
-                        temporary: matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ),
-                    },
-                    diagnostics: Diagnostics::default(),
-                }),
-            },
+                files::new_attempt(&directory).map_err(|e| e.to_string())?;
+                match Running::spawn(plan, action, self, directory) {
+                    Ok(running) => {
+                        self.running.insert(action.attempt_id.clone(), running);
+                    }
+                    Err(e) => self.ready.push_back(Event::Finished {
+                        attempt_id: action.attempt_id.clone(),
+                        outcome: Outcome::Unstarted {
+                            message: format!("start {}: {e}", action.node_id),
+                            temporary: matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ),
+                        },
+                        diagnostics: Diagnostics::default(),
+                    }),
+                }
+            }
             Intent::Stop { attempt_id } => {
                 if let Some(process) = self.running.get_mut(attempt_id) {
                     process.stopping = true;
@@ -491,8 +520,10 @@ impl Runtime for Processes {
             return Ok(Poll::Pending);
         };
         if let Event::Finished { attempt_id, .. } = &event {
-            let directory = self.root.join(files::key(attempt_id));
-            files::directory(&directory).map_err(|e| e.to_string())?;
+            let directory = self.root.join("attempts").join(files::key(attempt_id));
+            if self.root.join("attempts").is_symlink() || directory.is_symlink() {
+                return Err("unsafe attempt directory".into());
+            }
             receipt::publish(&directory.join("result"), &(&self.run_id, &event))
                 .map_err(|e| e.to_string())?;
         }
@@ -501,12 +532,19 @@ impl Runtime for Processes {
     }
 }
 
-impl crate::app::Recovery for Processes {
+impl crate::app::Recovery for Processes<'_> {
     fn reconcile(&self, plan: &Plan, action: &Action) -> Result<Option<Event>, String> {
         let workspace = &plan.workspace;
         let attempt = action.attempt_id.as_str();
-        let directory = self.root.join(files::key(attempt));
+        let directory = self.root.join("attempts").join(files::key(attempt));
         let error = |e: io::Error| format!("reconcile {attempt}: {e}");
+        if directory.is_symlink()
+            || ["pid", "result", "copies", "unstarted"]
+                .iter()
+                .any(|name| directory.join(name).is_symlink())
+        {
+            return Err("unsafe process materials".into());
+        }
         let pid = directory.join("pid");
 
         if pid.try_exists().map_err(error)? {
@@ -578,7 +616,8 @@ fn launch_failure(directory: &Path) -> io::Result<Option<Outcome>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let (message, temporary): (String, bool) = serde_json::from_reader(File::open(path)?)?;
+    let file = files::regular(&files::attempt(directory)?, "unstarted")?.0;
+    let (message, temporary): (String, bool) = serde_json::from_reader(file)?;
     Ok(Some(Outcome::Unstarted { message, temporary }))
 }
 
@@ -618,7 +657,7 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
 
         if let Some(dir) = std::env::var_os("AUTOPILOT_OUTPUT_DIR") {
             let path = PathBuf::from(dir).join("unstarted");
-            let result = File::create(path).and_then(|file| {
+            let result = File::create_new(path).and_then(|file| {
                 serde_json::to_writer(&file, &(message, temporary))?;
                 file.sync_all()
             });

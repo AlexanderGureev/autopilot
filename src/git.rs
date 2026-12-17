@@ -355,8 +355,22 @@ impl Git {
 }
 
 impl Workspace for Git {
-    fn path(&self, plan: &Plan, action: &Action) -> String {
-        self.attempt(plan, action).dir.display().to_string()
+    fn path(&self, plan: &Plan, action: &Action) -> Result<String, String> {
+        let ctx = self.attempt(plan, action);
+        for path in [
+            self.root.join("work"),
+            self.root.join("git"),
+            ctx.folder.clone(),
+            ctx.folder.join("refs"),
+            ctx.dir.clone(),
+            ctx.dir.with_extension("owned"),
+            ctx.reservation(),
+        ] {
+            if path.is_symlink() {
+                return Err(format!("unsafe Git materials {}", path.display()));
+            }
+        }
+        Ok(ctx.dir.display().to_string())
     }
 
     fn perform(&self, plan: &Plan, a: &Action) -> Result<Outcome, String> {
@@ -492,6 +506,9 @@ impl Attempt<'_> {
         let dir = self.folder.join("refs");
         fs::create_dir_all(&dir).map_err(error)?;
         let file = dir.join(key(&self.action.attempt_id));
+        if file.is_symlink() {
+            return Err("unsafe reference marker".into());
+        }
         if file.try_exists().map_err(error)? {
             if fs::read_to_string(file).map_err(error)? != id {
                 return Err("changed owned reference".into());
@@ -1128,6 +1145,9 @@ impl Attempt<'_> {
                 continue;
             }
             let dir = marker.with_extension("");
+            if marker.is_symlink() {
+                return Err("unsafe worktree marker".into());
+            }
             let data = fs::read_to_string(&marker).map_err(error)?;
             let (owner, expected) = data.split_once('\n').ok_or("missing ownership")?;
             if !dir.try_exists().map_err(error)? {
@@ -1178,6 +1198,9 @@ impl Attempt<'_> {
         if preserved.is_empty() && references.try_exists().map_err(error)? {
             for item in fs::read_dir(references).map_err(error)? {
                 let marker = item.map_err(error)?.path();
+                if marker.is_symlink() {
+                    return Err("unsafe reference marker".into());
+                }
                 let id = fs::read_to_string(&marker).map_err(error)?;
                 let name = marker
                     .file_name()

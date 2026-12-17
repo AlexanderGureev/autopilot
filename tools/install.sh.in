@@ -1,7 +1,16 @@
 #!/bin/sh
 set -eu
 
-install_autopilot() {
+download_autopilot() {
+    effective=$(env -i PATH="$PATH" curl -qfsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 10 --max-time 120 --output "$2" --write-out '%{url_effective}' "$1")
+    case "$effective" in
+        "$1"|https://release-assets.githubusercontent.com/*|https://objects.githubusercontent.com/*) ;;
+        *) echo 'Недопустимый адрес загрузки Autopilot' >&2; exit 1 ;;
+    esac
+}
+
+prepare_autopilot() {
     host="$(uname -s)-$(uname -m)"
     case "$host" in
         Darwin-arm64) platform=macos-arm64 ;;
@@ -16,21 +25,7 @@ install_autopilot() {
 
     archive="autopilot-$platform.tar.gz"
     url="https://github.com/@REPOSITORY@/releases/download/@TAG@/$archive"
-    dir="${HOME:?}/.local/bin"
-    dest="$dir/autopilot"
-
-    if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
-        echo "Нельзя заменить $dest. Ожидался обычный файл." >&2
-        exit 1
-    fi
-
-    mkdir -p "$dir"
-    tmp=$(mktemp -d "$dir/.autopilot.XXXXXXXX")
-    trap 'rm -rf "$tmp"' EXIT
-    trap 'exit 1' HUP INT TERM
-
-    curl -qfsSL --proto '=https' --proto-redir '=https' \
-        --connect-timeout 10 --max-time 120 "$url" > "$tmp/$archive"
+    download_autopilot "$url" "$tmp/$archive"
 
     expected=$(awk -v name="$archive" '$2 == name {print $1}' <<'SUMS'
 @SHA256SUMS@
@@ -50,14 +45,27 @@ SUMS
     tar -xOzf "$tmp/$archive" autopilot > "$tmp/autopilot"
     chmod 755 "$tmp/autopilot"
     tag=@TAG@
-    "$tmp/autopilot" --version > "$tmp/version"
+    (cd "$tmp" && env -i PATH="$PATH" ./autopilot --version > version)
     if ! printf 'autopilot %s\n' "${tag#v}" | cmp -s - "$tmp/version"; then
         echo "Версия CLI не совпадает с тегом $tag" >&2
         exit 1
     fi
+}
 
-    cat "$tmp/version"
-    mv -f "$tmp/autopilot" "$dest"
+install_autopilot() {
+    if [ "${AUTOPILOT_ROLE+x}" = x ]; then
+        echo 'Исполнитель AUTOPILOT_ROLE не может устанавливать Autopilot' >&2
+        exit 1
+    fi
+    dir="${HOME:?}/.local/bin"
+    dest="$dir/autopilot"
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/autopilot.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    prepare_autopilot
+    (cd "$tmp" && env -i HOME="$HOME" PATH="$PATH" AUTOPILOT_INSTALL="$tag" ./autopilot)
+    (cd / && env -i PATH="$PATH" "$dest" --version)
     printf 'Установлено в %s\n' "$dest"
 
     short="$dir/ap"

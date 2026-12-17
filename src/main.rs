@@ -4,6 +4,7 @@ mod app;
 mod cli;
 mod core;
 mod git;
+mod installation;
 mod notify;
 mod process;
 mod project;
@@ -16,14 +17,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use serde_json::{Value, json};
 
-use app::runs::{RunIndex, StartError};
+use app::runs::{Destination, Route, Selection, Use};
 use app::{Event, Storage};
 use cli::{Args, Command, Control, Failure};
+use installation::{Binary, Invocation};
 
 fn execute(
     args: Args,
     run_id: &mut Option<String>,
-    watched: Option<(&str, usize)>,
+    context: &Context,
 ) -> Result<(u8, Value), Failure> {
     if args.json && matches!(args.command, Command::Plan { graph: true, .. }) {
         return Err(Failure::request(
@@ -44,7 +46,7 @@ fn execute(
     }
 
     match args.command {
-        Command::Saved(cmd) => saved(cmd, args.json, run_id, watched.is_some()),
+        Command::Saved(cmd) => saved(cmd, args.json, run_id, context),
         Command::Get { topic, name } => {
             let catalog = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
                 Some(catalog()?)
@@ -96,10 +98,40 @@ fn execute(
                     input,
                     ..
                 } => (workflow, input),
-                _ => return queue(command, args.json, run_id, watched),
+                _ => return queue(command, args.json, run_id, context),
             };
 
             let workspace = workspace()?;
+            if matches!(command, Command::Run { .. }) {
+                let (mut db, incoming) = context.open(Use::Create)?;
+                let selected = context.route(
+                    &mut db,
+                    incoming,
+                    Selection::Direct(workspace.clone(), name.clone()),
+                    Use::Create,
+                    run_id,
+                )?;
+                let plan = catalog()?.plan(workspace, name, input.as_deref())?;
+                if let Some((id, active)) = selected.current {
+                    return existing(&plan, &id, &active, run_id);
+                }
+
+                let id = new_id()?;
+                let mut session = app::Session::new(plan);
+                context.create(&mut db, &id, &mut session, selected.previous)?;
+
+                let lease = storage::driver(&id)
+                    .map_err(storage_error)?
+                    .ok_or_else(|| Failure::request("driver conflict"))?;
+                let started = context.start(&mut session, &mut db, &id, args.json);
+                if !session.history.is_empty() {
+                    *run_id = Some(id.clone());
+                }
+                started?;
+                drop(lease);
+                return report(&session, &id, false);
+            }
+
             let plan = catalog()?.plan(workspace, name, input.as_deref())?;
 
             match command {
@@ -115,43 +147,23 @@ fn execute(
                     simulation::preview(plan, "preview".into())
                         .map_err(|e| Failure::execution("simulation", e))
                 }
-                Command::Run { .. } => {
-                    let mut db = storage::Database::open(true).map_err(storage_error)?;
-                    if let Some((id, active)) = db
-                        .latest(&plan.workspace, Some(name))
-                        .map_err(storage_error)?
-                        && !active.closed()
-                    {
-                        return existing(&plan, &id, &active, run_id);
-                    }
-
-                    let id = new_id()?;
-                    *run_id = Some(id.clone());
-
-                    let lease = storage::driver(&id)
-                        .map_err(storage_error)?
-                        .ok_or_else(|| Failure::request("driver conflict"))?;
-                    let mut session = app::Session::new(plan);
-
-                    if let Err(e) = start(&mut session, &mut db, &id, &mut runtime(&id)?, args.json)
-                    {
-                        if matches!(&e, StartError::Execution(message) if message == "version conflict")
-                            && let Some((other, active)) = db
-                                .latest(&session.plan.workspace, Some(name))
-                                .map_err(storage_error)?
-                        {
-                            return existing(&session.plan, &other, &active, run_id);
-                        }
-                        return Err(e.into());
-                    }
-
-                    drop(lease);
-                    report(&session, &id, false)
-                }
                 _ => unreachable!(),
             }
         }
     }
+}
+
+fn update(channel: Option<String>) -> Result<(u8, Value), Failure> {
+    let current = installation::managed().map_err(Failure::request)?;
+    let data = installation::update(current, channel.as_deref())
+        .map_err(|e| Failure::execution("update", e.to_string()))?;
+    if let Err(e) = installation::collect(|| {
+        let entries = storage::Database::open(Use::Read)?.index()?;
+        Ok(entries.into_iter().map(|e| e.address.build).collect())
+    }) {
+        eprintln!("Очистка сборок пропущена: {e}");
+    }
+    Ok((0, data))
 }
 
 fn main() -> ExitCode {
@@ -161,6 +173,18 @@ fn main() -> ExitCode {
         && std::env::var("AUTOPILOT_ROLE").as_deref() == Ok("executor")
     {
         return process::launch(&providers());
+    }
+
+    if std::env::args_os().len() == 1
+        && let Ok(tag) = std::env::var("AUTOPILOT_INSTALL")
+    {
+        return match installation::bootstrap(&tag) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
@@ -176,7 +200,22 @@ fn main() -> ExitCode {
     let mut run_id = None;
 
     let result = match Args::try_parse() {
-        Ok(args) => execute(args, &mut run_id, None),
+        Ok(Args {
+            command: Command::Update { channel },
+            ..
+        }) => update(channel),
+        Ok(args) => installation::running()
+            .map_err(build_error)
+            .and_then(|invocation| {
+                execute(
+                    args,
+                    &mut run_id,
+                    &Context {
+                        invocation: &invocation,
+                        watched: None,
+                    },
+                )
+            }),
         // Clap and print_human both terminate the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
             Ok((0, Value::String(e.to_string().trim_end().into())))
@@ -196,45 +235,209 @@ fn workspace() -> Result<String, Failure> {
         .map_err(|_| Failure::request("expected UTF-8 workspace"))
 }
 
-fn runtime(id: &str) -> Result<app::work::Environment<process::Processes, git::Git>, Failure> {
-    let root = storage::directory().map_err(storage_error)?.join(id);
-    let processes = process::Processes::new(id.into(), root.clone(), providers())
-        .map_err(|e| Failure::execution("runtime", e.to_string()))?;
-    Ok(app::work::Environment::new(
-        processes,
-        git::Git {
-            run: id.into(),
-            root,
-        },
+fn build_error(e: std::io::Error) -> Failure {
+    Failure::execution("build", e.to_string())
+}
+
+fn owner_error(id: &str, build: &app::Build, e: std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!(
+        "Запуск {id} требует Autopilot {} SHA-256 {}. Восстановите точный бинарник из проверенного архива выпуска или оригинала локальной сборки по инструкции get update. {e}",
+        build.version, build.sha256
     ))
+}
+
+struct Context<'a> {
+    invocation: &'a Invocation,
+    watched: Option<(&'a str, usize)>,
+}
+
+struct Selected {
+    current: Option<(String, app::Session)>,
+    previous: Option<String>,
+}
+
+impl Context<'_> {
+    // Acquire the replacement lease and close the inherited descriptor
+    // before spawning Git for scope discovery.
+    fn open(&self, usage: Use) -> Result<(storage::Database, Option<Destination>), Failure> {
+        let mut db = storage::Database::open(usage).map_err(storage_error)?;
+        if self.watched.is_some() {
+            return Ok((db, None));
+        }
+        let Some((target, fd)) = process::transfer::receive().map_err(build_error)? else {
+            return Ok((db, None));
+        };
+
+        let binary = self.pinned()?;
+        let (build, lease) = match &target {
+            Destination::New { build, .. } => (build, &binary.file),
+            Destination::Saved(entry) => {
+                (&entry.address.build, db.bind(entry).map_err(storage_error)?)
+            }
+        };
+        if build != &binary.build {
+            return Err(Failure::request("wrong owner after transfer"));
+        }
+        process::transfer::accept(fd, lease).map_err(build_error)?;
+
+        Ok((db, Some(target)))
+    }
+
+    fn route(
+        &self,
+        db: &mut storage::Database,
+        incoming: Option<Destination>,
+        request: Selection,
+        usage: Use,
+        run_id: &mut Option<String>,
+    ) -> Result<Selected, Failure> {
+        let transferred = incoming.is_some();
+        let route = match incoming {
+            Some(target) => target.confirm(&request, usage),
+            None => app::runs::select(&db.index().map_err(storage_error)?, &request, usage),
+        }
+        .map_err(Failure::request)?;
+
+        match route {
+            Route::Vacant { previous } => {
+                if self.watched.is_some() {
+                    return Err(Failure::request("version conflict: queue changed"));
+                }
+                if usage == Use::Create
+                    && let Invocation::Local(file) = self.invocation
+                {
+                    let copy = installation::pin(file).map_err(build_error)?;
+                    let target = Destination::New {
+                        previous,
+                        build: copy.build,
+                        request,
+                    };
+                    return Err(build_error(process::transfer::send(
+                        &copy.path, target, &copy.file,
+                    )));
+                }
+                Ok(Selected {
+                    current: None,
+                    previous,
+                })
+            }
+            Route::Saved(entry) => {
+                let a = &entry.address;
+                if self.watched.is_some_and(|(id, _)| id != a.id) {
+                    return Err(Failure::request("version conflict: queue changed"));
+                }
+                *run_id = Some(a.id.clone());
+                if !matches!(usage, Use::Read | Use::Preview) && workspace()? != a.workspace {
+                    return Err(Failure::request("run belongs to another project"));
+                }
+
+                if !transferred {
+                    let access = db.bind(&entry).map_err(storage_error)?;
+                    if self.invocation.binary().is_none_or(|b| b.build != a.build) {
+                        let failure = |e| build_error(owner_error(&a.id, &a.build, e));
+                        let binary = installation::open(&a.build).map_err(failure)?;
+                        let target = Destination::Saved(entry.clone());
+                        return Err(failure(process::transfer::send(
+                            &binary.path,
+                            target,
+                            access,
+                        )));
+                    }
+                }
+
+                let session = db.load(&a.id).map_err(storage_error)?;
+                entry.validate(usage, &session).map_err(Failure::request)?;
+                Ok(Selected {
+                    current: Some((a.id.clone(), session)),
+                    previous: None,
+                })
+            }
+        }
+    }
+
+    fn pinned(&self) -> Result<&Binary, Failure> {
+        self.invocation
+            .binary()
+            .ok_or_else(|| Failure::execution("build", "missing pinned CLI".into()))
+    }
+
+    fn create(
+        &self,
+        db: &mut storage::Database,
+        id: &str,
+        session: &mut app::Session,
+        previous: Option<String>,
+    ) -> Result<(), Failure> {
+        let build = self.pinned()?.build.clone();
+        db.create(id, &session.plan, build.clone(), previous)
+            .map_err(storage_error)?;
+        session.build = Some(build);
+        Ok(())
+    }
+
+    fn runtime<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Result<app::work::Environment<process::Processes<'a>, git::Git>, Failure> {
+        let root = storage::directory().map_err(storage_error)?.join(id);
+        let binary = self.pinned()?;
+        let processes = process::Processes::new(
+            id.into(),
+            root.clone(),
+            move || {
+                binary
+                    .executable()
+                    .map_err(|e| owner_error(id, &binary.build, e))
+            },
+            providers(),
+        )
+        .map_err(|e| Failure::execution("runtime", e.to_string()))?;
+        Ok(app::work::Environment::new(
+            processes,
+            git::Git {
+                run: id.into(),
+                root,
+            },
+        ))
+    }
 }
 
 fn storage_error(message: String) -> Failure {
     Failure::execution("storage", message)
 }
 
-fn start(
-    session: &mut app::Session,
-    db: &mut storage::Database,
-    id: &str,
-    runtime: &mut (impl app::Runtime + app::Recovery),
-    machine: bool,
-) -> Result<(), StartError> {
-    session.start(
-        runtime,
-        &mut journal(db),
-        id,
-        cli::watch::launch(id, machine, controls(id), read_output),
-    )
-}
+impl Context<'_> {
+    fn start(
+        &self,
+        session: &mut app::Session,
+        db: &mut storage::Database,
+        id: &str,
+        machine: bool,
+    ) -> Result<(), Failure> {
+        session.start(
+            &mut self.runtime(id)?,
+            &mut journal(db),
+            id,
+            cli::watch::launch(id, machine, self.controls(id), read_output),
+        )?;
+        Ok(())
+    }
 
-fn controls(id: &str) -> impl FnMut(Command, usize) -> Result<Value, Failure> + '_ {
-    move |command, revision| {
-        let args = Args {
-            command,
-            json: true,
-        };
-        execute(args, &mut None, Some((id, revision))).map(|(_, data)| data)
+    fn controls<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl FnMut(Command, usize) -> Result<Value, Failure> + 'a {
+        move |command, revision| {
+            let args = Args {
+                command,
+                json: true,
+            };
+            let context = Context {
+                invocation: self.invocation,
+                watched: Some((id, revision)),
+            };
+            execute(args, &mut None, &context).map(|(_, data)| data)
+        }
     }
 }
 
@@ -261,26 +464,31 @@ fn saved(
     command: Control,
     machine: bool,
     run_id: &mut Option<String>,
-    from_screen: bool,
+    context: &Context,
 ) -> Result<(u8, Value), Failure> {
     let (address, workflow) = command.address();
-    let mut db = storage::Database::open(command.write()).map_err(storage_error)?;
     *run_id = address.map(str::to_owned);
-    let (id, mut session) = if let Some(id) = address {
-        let session = db.read(id).map_err(|e| {
-            if e == "unknown run" {
-                Failure::request(format!("{e} {id}"))
-            } else {
-                storage_error(e)
-            }
-        })?;
-        if command.write() && workspace()? != session.plan.workspace {
-            return Err(Failure::request("run belongs to another project"));
+    let usage = if command.write() {
+        Use::Control
+    } else {
+        Use::Read
+    };
+    let (mut db, incoming) = context.open(usage)?;
+    let request = if let Some(id) = address {
+        Selection::Id(id.into())
+    } else {
+        let root = workspace()?;
+        if let Some(name) = workflow {
+            Selection::Direct(root, name.into())
+        } else {
+            let git = git::discover(&root)
+                .map_err(|e| Failure::request(format!("{e}. Select --run ID")))?;
+            Selection::Project(root, git)
         }
-        (id.to_owned(), session)
-    } else if let Some(pair) = app::runs::locate(&mut db, &workspace()?, workflow, git::discover)
-        .map_err(Failure::request)?
-    {
+    };
+
+    let selected = context.route(&mut db, incoming, request, usage, run_id)?;
+    let (id, mut session) = if let Some(pair) = selected.current {
         pair
     } else if matches!(command, Control::Status { .. }) {
         return Ok((
@@ -296,7 +504,7 @@ fn saved(
     let data = match command {
         Control::Watch { since, .. } => {
             let writable = workspace().is_ok_and(|root| root == session.plan.workspace);
-            let mut apply = controls(&id);
+            let mut apply = context.controls(&id);
             cli::watch::watch(
                 &id,
                 &mut session,
@@ -463,7 +671,7 @@ fn saved(
                     .apply(&mut journal(&mut db), &id, event, app::now()?)
                     .map_err(Failure::request)?;
             } else if let Some(lease) = storage::driver(&id).map_err(storage_error)? {
-                if from_screen {
+                if context.watched.is_some() {
                     return Err(Failure::request(
                         "Исполнитель отключился. Используйте ap resume.",
                     ));
@@ -471,7 +679,7 @@ fn saved(
                 session = db.load(&id).map_err(storage_error)?;
                 session
                     .execute(
-                        &mut runtime(&id)?,
+                        &mut context.runtime(&id)?,
                         &mut journal(&mut db),
                         &id,
                         event.clone(),
@@ -590,23 +798,28 @@ fn queue(
     command: Command,
     json: bool,
     run_id: &mut Option<String>,
-    watched: Option<(&str, usize)>,
+    context: &Context,
 ) -> Result<(u8, Value), Failure> {
     let root = workspace()?;
+    let usage = match command {
+        Command::Run { .. } => Use::Start,
+        Command::Add { dry_run: false, .. } => Use::Create,
+        Command::Move { .. } | Command::Remove { .. } => Use::Edit,
+        Command::Queue => Use::Read,
+        _ => Use::Preview,
+    };
+    let write = !matches!(usage, Use::Read | Use::Preview);
+    let (mut db, incoming) = context.open(usage)?;
     let target = git::scope(&root)?;
-    let write = matches!(
-        command,
-        Command::Run { .. }
-            | Command::Move { .. }
-            | Command::Remove { .. }
-            | Command::Add { dry_run: false, .. }
-    );
-    let mut db = storage::Database::open(write).map_err(storage_error)?;
-    let current = db
-        .latest(&target.repository, Some(&target.branch))
-        .map_err(storage_error)?
-        .filter(|(_, s)| !s.closed() || matches!(command, Command::Queue));
-    app::queue::check_revision(current.as_ref(), watched).map_err(Failure::request)?;
+    let selected = context.route(
+        &mut db,
+        incoming,
+        Selection::Queue(root.clone(), target.clone()),
+        usage,
+        run_id,
+    )?;
+    let current = selected.current;
+    app::queue::check_revision(current.as_ref(), context.watched).map_err(Failure::request)?;
 
     let (id, mut session, catalog) = if let Some((id, s)) = current {
         *run_id = Some(id.clone());
@@ -676,8 +889,9 @@ fn queue(
             let Some(_lease) = storage::driver(&id).map_err(storage_error)? else {
                 return report(&db.load(&id).map_err(storage_error)?, &id, true);
             };
-            session = db.load(&id).map_err(storage_error)?;
-            start(&mut session, &mut db, &id, &mut runtime(&id)?, json)?;
+            // Begin must commit against the revision selected before reading
+            // the catalog. A concurrent edit or cancellation invalidates it.
+            context.start(&mut session, &mut db, &id, json)?;
             return report(&session, &id, false);
         }
         _ => {}
@@ -726,6 +940,9 @@ fn queue(
             app::runs::preflight(&plan).map_err(|e| Failure::execution("missing_tool", e))?;
         }
 
+        if session.history.is_empty() {
+            context.create(&mut db, &id, &mut session, selected.previous)?;
+        }
         let now = session.observed_time(storage::live(&id).map_err(storage_error)?, app::now()?);
         session.revise(&mut journal(&mut db), &id, plan, now)?;
         *run_id = Some(id);

@@ -18,9 +18,12 @@ mkdir "$package/bin" "$package/home"
 cat > "$package/bin/curl" <<'CURL'
 #!/bin/sh
 set -eu
-test "$*" = "-qfsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 120 $EXPECTED_URL"
-cat "$ARCHIVE"
-case "$FAILURE" in
+dir=$(dirname "$0")
+test -z "${HOME-}${TEST_SECRET-}"
+test "$*" = "-qfsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 120 --output ${11} --write-out %{url_effective} $(cat "$dir/url")"
+cat "$(cat "$dir/file")" > "${11}"
+printf '%s' "${14}"
+case "$(cat "$dir/fail")" in
     timeout) exit 28 ;;
     interrupt) kill -TERM "$PPID" ;;
 esac
@@ -33,8 +36,11 @@ short="$bin/ap"
 
 check_install() {
     code=0
+    printf '%s' "$base_url/$archive" > "$package/bin/url"
+    printf '%s' "$1" > "$package/bin/file"
+    printf '%s' "${2:-}" > "$package/bin/fail"
     env -i HOME="$package/home" PATH="$package/bin:$bin:/usr/bin:/bin" \
-        EXPECTED_URL="$base_url/$archive" ARCHIVE="$1" FAILURE="${2:-}" VERSION="${RELEASE_TAG#v}" \
+        TEST_SECRET=private VERSION="${RELEASE_TAG#v}" \
         /bin/sh < "${3:-$dist/install.sh}" 2>"$package/error" || code=$?
 
     cat "$package/error" >&2
@@ -45,10 +51,13 @@ check_install "$dist/$archive"
 cmp "$package/autopilot" "$cli"
 test "$(readlink "$short")" = autopilot
 
-# Replacing the binary must keep ap working without a name conflict.
-printf 'old' > "$cli"
+test -L "$cli"
+before=$(readlink "$cli")
+case "$before" in */.local/share/autopilot/versions/*/autopilot) ;; *) exit 1 ;; esac
+# Reinstallation reuses the immutable file and preserves both names.
 check_install "$dist/$archive"
 test ! -s "$package/error"
+test "$(readlink "$cli")" = "$before"
 test "$(readlink "$short")" = autopilot
 cmp "$package/autopilot" "$short"
 
@@ -58,13 +67,13 @@ reject_update() {
         echo "Installer accepted a bad update: $*" >&2
         exit 1
     fi
-    cmp "$package/old" "$cli"
+    cmp "$package/autopilot" "$cli"
+    test "$(readlink "$cli")" = "$before"
     test "$(readlink "$short")" = autopilot
     test -z "$(find "$bin" -name '.autopilot.*')"
 }
 
-printf 'old' > "$package/old"
-cp "$package/old" "$cli"
+python3 -I tests/update.py "$package/autopilot" "$1"
 reject_update "$dist/$archive" timeout
 reject_update "$dist/$archive" interrupt
 printf 'corrupt' > "$package/bad"
@@ -75,7 +84,7 @@ grep -Fq "SHA-256" "$package/error"
 mkdir "$package/wrong"
 printf '%s\n' '#!/bin/sh' 'echo autopilot 0.0.0-wrong' > "$package/wrong/autopilot"
 tar -czf "$package/wrong.tar.gz" -C "$package/wrong" autopilot
-printf '%s\n' '#!/bin/sh' 'echo "autopilot $VERSION"' 'echo' > "$package/wrong/autopilot"
+printf '%s\n' '#!/bin/sh' "echo 'autopilot ${RELEASE_TAG#v}'" 'echo' > "$package/wrong/autopilot"
 tar -czf "$package/blank.tar.gz" -C "$package/wrong" autopilot
 
 for file in "$package/bad" "$package/wrong.tar.gz" "$package/blank.tar.gz"; do
@@ -144,7 +153,8 @@ EOF
 #!/bin/sh
 set -eu
 /usr/bin/tar "$@" > /dev/null
-printf '%s\n' '#!/bin/sh' 'test "$1" = --version && echo "autopilot $VERSION"'
+printf '%s\n' '#!/bin/sh' 'set -e' "version=$VERSION" 'test -z "${TEST_SECRET-}"' 'test -f version' \
+    'if [ "$1" = --version ]; then echo "autopilot $version"; else test "$AUTOPILOT_INSTALL" = "v$version"; fi'
 TAR
     chmod +x "$package/bin/uname" "$package/bin/tar"
     check_install "$path"
