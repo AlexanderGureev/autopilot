@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Autopilot — баннер README</title>
+  <style>
+    @font-face {
+      font-family: Onest;
+      src: url("../docs/assets/fonts/onest-latin-wght-normal.woff2") format("woff2");
+      font-weight: 100 900;
+    }
+    @font-face {
+      font-family: Onest;
+      src: url("../docs/assets/fonts/onest-cyrillic-wght-normal.woff2") format("woff2");
+      font-weight: 100 900;
+      unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+    }
+    @font-face {
+      font-family: JetBrains;
+      src: url("../docs/assets/fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+      font-weight: 100 800;
+    }
+    @font-face {
+      font-family: JetBrains;
+      src: url("../docs/assets/fonts/jetbrains-mono-cyrillic-wght-normal.woff2") format("woff2");
+      font-weight: 100 800;
+      unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+    }
+
+    :root {
+      --paper: #f7f3ec;
+      --ash: #b5b3b0;
+      --orange: #ff602e;
+      --mono: JetBrains, ui-monospace, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; }
+    html, body { background: transparent; }
+    body { font-family: Onest, sans-serif; color: var(--paper); -webkit-font-smoothing: antialiased; }
+
+    .banner {
+      position: relative;
+      width: 1280px;
+      height: 480px;
+      overflow: hidden;
+      border-radius: 18px;
+      background: radial-gradient(120% 90% at 78% 40%, #140806 0, #050404 58%, #040404 100%);
+      isolation: isolate;
+    }
+
+    /* Grain and the hairline frame sit above everything, as on the landing. */
+    .banner::after {
+      position: absolute;
+      z-index: 5;
+      inset: 0;
+      content: "";
+      pointer-events: none;
+      border-radius: inherit;
+      box-shadow: inset 0 0 0 1px #ffffff14;
+      background: url("data:image/svg+xml,%3Csvg width='168' height='168' viewBox='0 0 168 168' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.91' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Cpath fill='%23000' filter='url(%23n)' opacity='.97' d='M0 0h168v168H0z'/%3E%3C/svg%3E");
+      opacity: .07;
+    }
+
+    .scene {
+      position: absolute;
+      z-index: 1;
+      top: 0;
+      right: 0;
+      width: 760px;
+      height: 100%;
+      mix-blend-mode: screen;
+      mask-image: linear-gradient(90deg, transparent 0, #000 16%), linear-gradient(transparent 0, #000 9%);
+      mask-composite: intersect;
+    }
+    .scene canvas { width: 100%; height: 100%; display: block; }
+
+    .copy {
+      position: absolute;
+      z-index: 3;
+      inset: 0 auto 0 0;
+      width: 600px;
+      padding: 50px 0 0 64px;
+    }
+
+    .brand { display: flex; align-items: center; gap: 9px; font-size: 25px; font-weight: 650; letter-spacing: -.052em; }
+    .brand img { width: 38px; height: 38px; margin-left: -.12em; }
+
+    .eyebrow {
+      display: flex;
+      align-items: center;
+      gap: 13px;
+      margin-top: 62px;
+      font: 550 13px var(--mono);
+      color: var(--orange);
+      text-transform: uppercase;
+      letter-spacing: .12em;
+    }
+    .eyebrow::before {
+      content: "";
+      width: 22px;
+      height: 12px;
+      margin-left: 3px;
+      transform: skew(-27deg);
+      background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 8px);
+    }
+
+    h1 {
+      margin: 22px 0 0 -.05em;
+      font-size: 80px;
+      font-weight: 540;
+      line-height: .95;
+      letter-spacing: -.046em;
+      white-space: nowrap;
+    }
+    h1 i { font-style: normal; color: var(--orange); }
+
+    .deck {
+      max-width: 520px;
+      margin-top: 24px;
+      font-size: 18px;
+      line-height: 1.5;
+      letter-spacing: -.02em;
+      color: var(--ash);
+      text-wrap: pretty;
+    }
+    .deck b {
+      font-weight: inherit;
+      color: var(--paper);
+      background: linear-gradient(90deg, var(--orange), #ff9a66) 0 100% / 100% 1.5px no-repeat;
+    }
+  </style>
+  <script src="../docs/factory.js"></script>
+</head>
+<body>
+  <div class="banner">
+    <div class="scene"><canvas></canvas></div>
+
+    <div class="copy">
+      <div class="brand"><img src="../docs/assets/logo.svg" alt="">Autopilot</div>
+      <p class="eyebrow">Локальный CLI для процессов</p>
+      <h1>Один файл.<br>Весь процесс<i>.</i></h1>
+      <p class="deck"><b>Скажите агенту словами</b>, какой нужен процесс. Агенты и&nbsp;скрипты сделают работу, а&nbsp;вас позовут только с&nbsp;блокирующим вопросом.</p>
+    </div>
+  </div>
+
+  <script>
+    // One still frame of the landing scene. ?t= picks the moment of the cycle in seconds.
+    const moment = Number(new URLSearchParams(location.search).get('t') ?? 3.1)
+
+    const host = document.querySelector('.scene')
+    const canvas = host.querySelector('canvas')
+    const scene = factory(canvas)
+    scene.wall.src = '../docs/assets/shaft.webp'
+
+    // The painted shaft ends at x = 1200, so the right edge cuts the last conveyor as on the landing.
+    const crop = { right: 1200, y: 62, height: 828 }
+    const width = crop.height * host.clientWidth / host.clientHeight
+    const view = { x: crop.right - width, y: crop.y, width, radius: 4000, center: { x: 600, y: 450 }, changed: true }
+    const still = { x: 0, y: 0, lightX: -300, lightY: 0 }
+
+    canvas.width = host.clientWidth * devicePixelRatio
+    canvas.height = host.clientHeight * devicePixelRatio
+
+    function render() {
+      scene.draw(moment, view, still, 1)
+      document.body.dataset.ready = 'true'
+    }
+
+    Promise.all([document.fonts.ready, scene.wall.decode()]).then(render)
+  </script>
+</body>
+</html>

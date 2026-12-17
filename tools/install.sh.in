@@ -52,9 +52,33 @@ SUMS
     mv -f "$tmp/autopilot" "$dest"
     printf 'Установлено в %s\n' "$dest"
 
-    if ! current=$(command -v autopilot) || [ "$current" != "$dest" ]; then
-        echo 'Чтобы использовать эту версию, выполните export PATH="$HOME/.local/bin:$PATH"'
+    if current=$(command -v autopilot) && [ "$current" = "$dest" ]; then
+        return
     fi
+
+    # The script never edits shell files. It prints the lines for the login shell to run.
+    case "${SHELL:-}" in
+        */zsh) rc='~/.zshrc' ;;
+        */bash)
+            case "$host" in
+                Darwin-*) rc='~/.bash_profile' ;;
+                *) rc='~/.bashrc' ;;
+            esac
+            ;;
+        */fish)
+            echo 'Чтобы команда autopilot запускала эту версию, выполните'
+            echo '  fish_add_path ~/.local/bin'
+            return
+            ;;
+        *)
+            printf 'Чтобы команда autopilot запускала эту версию, добавьте %s в начало PATH\n' "$dir"
+            return
+            ;;
+    esac
+
+    echo 'Чтобы команда autopilot запускала эту версию, выполните'
+    printf "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> %s\n" "$rc"
+    echo '  export PATH="$HOME/.local/bin:$PATH"'
 }
 
 install_autopilot

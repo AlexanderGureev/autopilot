@@ -30,8 +30,9 @@ out="$bin-$platform.tar.gz"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-cp "$bin" README.md Cargo.lock "$stage/"
-for path in docs/guide.md skills/autopilot/SKILL.md scenarios/answers.toml scenarios/autopilot.toml \
+cp "$bin" LICENSE README.md Cargo.lock "$stage/"
+for path in docs/guide.md docs/assets/banner.webp skills/autopilot/SKILL.md \
+    scenarios/answers.toml scenarios/autopilot.toml \
     scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
     scenarios/workflows/pair.toml scenarios/workflows/review.toml \
     examples/checks/autopilot.toml examples/checks/workflows/checks.toml \
@@ -47,5 +48,5 @@ do
 done
 
 COPYFILE_DISABLE=1 tar --format ustar --numeric-owner -czf "$out" -C "$stage" \
-    autopilot README.md Cargo.lock docs skills examples scenarios
+    autopilot LICENSE README.md Cargo.lock docs skills examples scenarios
 printf '%s\n' "$out"

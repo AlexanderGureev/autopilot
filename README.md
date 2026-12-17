@@ -1,3 +1,5 @@
+![Autopilot — один файл, весь процесс. Скажите агенту словами, какой нужен процесс: агенты и скрипты сделают работу, а вас позовут только с блокирующим вопросом.](docs/assets/banner.webp)
+
 # Autopilot
 
 **Autopilot — универсальный инструмент для описания и автоматизации процессов.**
@@ -16,24 +18,25 @@ Autopilot проверяет план, следит за порядком шаг
 
 ## Установка
 
-Готовые сборки для macOS и Linux с glibc (ARM64 и x86-64) работают без Rust и Cargo. На Windows выполните эти же команды в терминале Linux внутри [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
+Готовые сборки для macOS и Linux с glibc (ARM64 и x86-64) работают без Rust и Cargo. Запустите команды в Bash или Zsh. На Windows используйте терминал Linux внутри [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
 
 ```sh
-curl -fsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+installer=$(curl -qfsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh) &&
+printf '%s\n' "$installer" | sh &&
+export PATH="$HOME/.local/bin:$PATH" &&
 autopilot get
 ```
 
-Установщик проверит SHA-256 архива и положит CLI в `~/.local/bin`. Повторите команду с `curl` для обновления. [Установка вручную и сборка из исходников](docs/guide.md#установка-и-первый-запуск).
+Установщик проверит SHA-256 архива и положит CLI в `~/.local/bin`. Если этого каталога нет в `PATH`, он покажет команду для настройки оболочки. Для обновления повторите весь блок. [Установка вручную и сборка из исходников](docs/guide.md#установка-и-первый-запуск).
 
 ## Первый запуск без Git и ИИ
 
 Примеры входят в [архив выпуска](https://github.com/AlexanderGureev/autopilot/releases/latest) и исходники. Из корня распакованного архива или репозитория выполните следующие команды.
 
 ```sh
-cd examples/checks
-autopilot plan --workflow checks
-autopilot run --workflow checks
+cd ./examples/checks &&
+autopilot plan --workflow checks &&
+autopilot run --workflow checks &&
 autopilot status --workflow checks
 ```
 
@@ -54,4 +57,4 @@ inputs.document = { from = "approve.subject" }
 
 Посмотреть весь план без вызова моделей можно командой `autopilot plan --workflow report` в папке `examples/article`.
 
-[Руководство](docs/guide.md) · [Готовые примеры](examples) · Справка в терминале — `autopilot get`
+[Руководство](docs/guide.md) · [Готовые примеры](examples) · [Лицензия MIT](LICENSE) · Справка в терминале — `autopilot get`

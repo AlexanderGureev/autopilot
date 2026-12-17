@@ -246,6 +246,7 @@ fn main() {
 }
 
 fn processes() {
+    quickstart(&Sandbox::new());
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
     stalled_terminal(&Sandbox::new());
@@ -258,6 +259,42 @@ fn processes() {
     invalid_provider(&Sandbox::new());
     probe_stop(&Sandbox::new());
     vanished(&Sandbox::new());
+}
+
+// The engine cannot observe a shell continuing in the caller's project after a
+// failed download. Exercise the same plain text that the landing page copies.
+fn quickstart(dir: &Sandbox) {
+    let (_, html) = include_str!("../docs/index.html")
+        .split_once("<kbd id=\"quickstart\">")
+        .unwrap();
+    let (commands, _) = html.split_once("</kbd>").unwrap();
+
+    assert!(commands.contains(concat!("version=", env!("CARGO_PKG_VERSION"), "\n")));
+
+    dir.copy("examples/checks");
+    let offline = r#"
+curl() {
+    case "$*" in
+        */install.sh) : > install.sh ;;
+        *) return 22 ;;
+    esac
+}
+autopilot() { echo "$@" >> "$HOME/unexpected"; }
+"#;
+
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{offline}\n{commands}")])
+        .current_dir(dir.root.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.home.path())
+        .env("TMPDIR", dir.home.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(22), "{output:?}");
+    assert!(!dir.home.path().join("unexpected").exists());
+    assert!(!dir.root.path().join("install.sh").exists());
 }
 
 // Provider flags, provider envelopes, pipe EOF and persistence of actual

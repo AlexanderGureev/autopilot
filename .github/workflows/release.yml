@@ -22,16 +22,30 @@ jobs:
       - run: cargo fetch --locked
       - run: ./tools/check
 
-      - name: Package and check the version in the archive
+      - name: Check the packaged CLI and run the bundled example
         run: |
           archive=$(./tools/release)
-          tar -xzf "$archive" -C "$RUNNER_TEMP" autopilot
-          version=$("$RUNNER_TEMP/autopilot" --version)
+          package=$(mktemp -d "$RUNNER_TEMP/package.XXXXXXXX")
+          trap 'rm -rf "$package"' EXIT
+          tar -xzf "$archive" -C "$package"
+          cmp LICENSE "$package/LICENSE"
+          cmp docs/assets/banner.webp "$package/docs/assets/banner.webp"
+          test -x "$package/examples/article/bin/export-report"
+
+          export HOME="$package/home"
+          mkdir "$HOME"
+          version=$("$package/autopilot" --version)
 
           if [ "$version" != "autopilot ${GITHUB_REF_NAME#v}" ]; then
             echo "Tag $GITHUB_REF_NAME does not match $version" >&2
             exit 1
           fi
+
+          cd "$package/examples/checks"
+          "$package/autopilot" plan --workflow checks
+          "$package/autopilot" run --workflow checks --json > "$package/run.json"
+          status=$("$package/autopilot" status --workflow checks)
+          grep -F '✓ Completed' <<< "$status"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

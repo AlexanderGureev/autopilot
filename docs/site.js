@@ -132,6 +132,7 @@ const hero = find('.hero')
 const viewport = find('.stage')
 const focusFrame = find('.focus')
 const focusLabel = find('.focus-label')
+const chatSection = find('.chat')
 const processSection = find('.process')
 const pin = find('.process-pin')
 const slides = findAll('.slides article')
@@ -215,11 +216,13 @@ function layout() {
   const size = compact.matches ? Math.min(width * 1.09, heroHeight - textBottom - 38) : Math.min(width * .64, height)
   const scale = Math.min(Math.max(1.25, window.devicePixelRatio), 2, 2900 / Math.max(width, height))
   const processTop = processSection.getBoundingClientRect().top + scrollY
+  const chatTop = chatSection.getBoundingClientRect().top + scrollY
 
   canvas.width = Math.round(width * scale)
   canvas.height = Math.round(height * scale)
   geometry = {
     width, height, heroHeight, size, processTop,
+    chatTop, chatBottom: chatTop + chatSection.offsetHeight,
     span: processSection.offsetHeight - pin.offsetHeight,
     pinHeight: pin.offsetHeight,
     x: compact.matches ? width * .505 : width * .713,
@@ -267,8 +270,19 @@ function draw(now) {
   frame = 0
   if (dirty) layout()
 
-  const { width, height, heroHeight, size, x, y, targetX, targetY, targetSize, processTop, span, pinHeight } = geometry
-  const t = (scrollY + height - heroHeight) / height
+  const { width, height, heroHeight, size, x, y, targetX, targetY, targetSize, processTop, span, pinHeight, chatTop, chatBottom } = geometry
+
+  // The conversation slides over the shaft like a sheet; while it covers the
+  // whole screen there is nothing to draw. Scrolling wakes the scene up again.
+  if (scrollY >= chatTop && scrollY + height <= chatBottom) {
+    previousTime = null
+    lastScroll = null
+    return
+  }
+
+  // The hero leaves first; the camera flies into the rooms only when the example comes in.
+  const leave = (scrollY + height - heroHeight) / height
+  const t = (scrollY + height - processTop) / height
   const progress = quiet.matches ? Number(t > .5) : ease(t, .14, .96)
   const delta = previousTime ? Math.min(.06, (now - previousTime) / 1000) : 0
   previousTime = now
@@ -319,12 +333,12 @@ function draw(now) {
 
     viewport.style.maskImage = [close ? vignette : '', top > 0 || bottom < height ? fade : ''].filter(Boolean).join(',')
     // The scene stays pinned while the hero copy starts to scroll away.
-    roomMap.inert = t > .14
-    roomMap.style.translate = '0 ' + Math.min(.14, Math.max(0, t)) * height + 'px'
-    find('.controls').inert = t > (compact.matches ? .16 : .38)
-    find('.intro').inert = t > .445
-    hero.style.setProperty('--show', 1 - ease(t, .21, .445))
-    hero.style.setProperty('--player', 1 - ease(t, .02, compact.matches ? .16 : .38))
+    roomMap.inert = leave > .14
+    roomMap.style.translate = '0 ' + Math.min(.14, Math.max(0, leave)) * height + 'px'
+    find('.controls').inert = leave > (compact.matches ? .16 : .38)
+    find('.intro').inert = leave > .445
+    hero.style.setProperty('--show', 1 - ease(leave, .21, .445))
+    hero.style.setProperty('--player', 1 - ease(leave, .02, compact.matches ? .16 : .38))
     processSection.style.setProperty('--show', ease(t, .572, .776))
     lastScroll = moving ? null : scrollY
   }
@@ -382,7 +396,7 @@ findAll('.primary').forEach(button => {
 // Section titles rise out of a mask the first time they are seen, and the mono
 // captions decode like a terminal catching up.
 const glyphs = '▮▯░▒/\\|<>_=+01'
-const reveals = findAll('.anatomy-head h2, .bench-head h2, .resume h2, .start h2')
+const reveals = findAll('.chat-head h2, .anatomy-head h2, .bench-head h2, .resume h2, .start h2')
 const captions = findAll('main .eyebrow').filter(caption => !caption.closest('.hero'))
 
 for (const title of reveals) {
@@ -599,7 +613,7 @@ const hud = find('.hud')
 const rail = find('.rail')
 const railItems = findAll('.rail li')
 const sections = railItems.map(item => find(find('a', item).getAttribute('href')))
-const titles = ['Пример: от задачи до коммита', 'Зачем это нужно', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
+const titles = ['Одно сообщение агенту', 'Пример: от задачи до коммита', 'Зачем это нужно', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
 const island = find('.island')
 const islandState = find('.island-state')
 const islandStep = find('.island-step')
@@ -915,7 +929,7 @@ freshRun()
 whileVisible(consoleBox, now => {
   const delta = demo.last ? Math.min(.1, (now - demo.last) / 1000) : 0
   demo.last = now
-  if (!paused) advanceRun(delta)
+  if (!paused || (quiet.matches && demo.recovered)) advanceRun(delta)
   renderConsole(paused ? 0 : now)
 })
 
@@ -927,22 +941,16 @@ const chapters = findAll('.chapters li')
 const directory = find('#directory')
 const copied = find('#copied')
 const clipboardButton = find('#clipboard')
-const script = []
+const commands = find('#quickstart').textContent
+const output = findAll('.script samp')
+
+// Only the replay interleaves output with the three paragraphs of the shell block.
+const script = commands.split('\n\n').flatMap((text, chapter) => [
+  { chapter },
+  { kind: 'kbd', text, html: escapeText(text).replace(/^(\s*)(curl|cd|export|sh|tar|autopilot|set|printf) /gm, '$1<b>$2</b> ') },
+  { kind: 'samp', html: output[chapter].innerHTML, cwd: output[chapter].dataset.cwd }
+])
 let player = 0
-
-for (const node of find('.script').children) {
-  if (node.dataset.chapter !== undefined) script.push({ chapter: +node.dataset.chapter, cwd: node.dataset.cwd })
-  else script.push({ kind: node.tagName.toLowerCase(), html: node.innerHTML })
-}
-
-const commands = script.filter(item => item.kind === 'kbd').map(item => item.html.replace(/<[^>]+>/g, ''))
-const chapterSize = chapters.map(() => 0)
-let counting = 0
-
-for (const item of script) {
-  if (item.chapter !== undefined) counting = item.chapter
-  else chapterSize[counting]++
-}
 
 // Plays the script from a position; jumping renders everything before it at once.
 function play(from = 0) {
@@ -959,7 +967,7 @@ function play(from = 0) {
   function mark() {
     chapters.forEach((item, i) => {
       item.classList.toggle('on', i === chapter)
-      item.style.setProperty('--done', i < chapter ? 1 : i === chapter ? clamp(doneInChapter / chapterSize[i]) : 0)
+      item.style.setProperty('--done', i < chapter ? 1 : i === chapter ? doneInChapter / 2 : 0)
     })
   }
 
@@ -967,14 +975,21 @@ function play(from = 0) {
     if (item.chapter !== undefined) {
       chapter = item.chapter
       doneInChapter = 0
-      if (item.cwd) directory.textContent = item.cwd
+      if (chapter === 0) directory.textContent = '~'
       return
     }
 
     shown.push(item.kind === 'kbd' ? `<kbd>${item.html}</kbd>` : `<samp>${item.html}</samp>`)
     doneInChapter++
-    const cd = /^<b>cd<\/b> (.+)$/.exec(item.html)
-    if (cd) directory.textContent = '~/autopilot/' + cd[1]
+    if (item.cwd) directory.textContent = item.cwd
+  }
+
+  if (quiet.matches) {
+    const end = from + 3
+    script.slice(0, end).forEach(render)
+    mark()
+    paint()
+    return
   }
 
   script.slice(0, from).forEach(render)
@@ -982,7 +997,7 @@ function play(from = 0) {
   paint('<span class="caret"></span>')
 
   let index = from
-  const wait = (ms, next) => setTimeout(() => take === player && next(), quiet.matches ? 0 : ms)
+  const wait = (ms, next) => setTimeout(() => take === player && next(), ms)
 
   function step() {
     if (index >= script.length) {
@@ -1012,20 +1027,22 @@ function play(from = 0) {
       return next()
     }
 
-    // Commands are typed with a slightly human rhythm; tags are copied whole.
+    // Commands are typed with a slightly human rhythm; tags and entities are copied whole.
+    // Long commands, like the install line, speed up to fit about two seconds.
     let typed = ''
     let char = 0
     const source = item.html
+    const pace = Math.min(1, 40 / item.text.length)
     const type = () => {
-      if (source[char] === '<') {
-        const close = source.indexOf('>', char)
+      if (source[char] === '<' || source[char] === '&') {
+        const close = source.indexOf(source[char] === '<' ? '>' : ';', char)
         typed += source.slice(char, close + 1)
         char = close + 1
       } else {
         typed += source[char++]
       }
       paint(`<kbd class="typing">${typed}<span class="caret"></span></kbd>`)
-      if (char < source.length) return wait(24 + Math.random() * 50, type)
+      if (char < source.length) return wait((24 + Math.random() * 50) * pace, type)
       render(item)
       mark()
       wait(380, step)
@@ -1039,10 +1056,13 @@ chapters.forEach((item, c) => find('button', item).addEventListener('click', () 
 find('#replay').addEventListener('click', () => play(0))
 clipboardButton.addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText(commands.join('\n'))
+    await navigator.clipboard.writeText(commands)
     copied.textContent = 'Скопировано'
     find('use', clipboardButton).setAttribute('href', '#ok')
   } catch {
+    player++
+    screen.textContent = commands
+    session.scrollTop = 0
     getSelection().selectAllChildren(screen)
     copied.textContent = 'Текст выделен'
   }

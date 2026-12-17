@@ -12,31 +12,35 @@
 
 ## Установка и первый запуск
 
-Готовые сборки доступны для macOS (Apple Silicon и Intel) и Linux с glibc (ARM64 и x86-64). На Windows используйте терминал Linux в [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install). Для установки и обновления CLI выполните одну и ту же команду.
+Готовые сборки доступны для macOS (Apple Silicon и Intel) и Linux с glibc (ARM64 и x86-64). На Windows используйте терминал Linux в [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install). Для установки и обновления CLI выполните в Bash или Zsh один и тот же блок.
 
 ```sh
-curl -fsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh | sh
+installer=$(curl -qfsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh) &&
+printf '%s\n' "$installer" | sh
 ```
 
-Команда запускает скрипт из [последнего выпуска](https://github.com/AlexanderGureev/autopilot/releases/latest). Можно сначала скачать `install.sh`, прочитать его и запустить через `sh install.sh`. Для конкретной версии возьмите скрипт из её выпуска. В нём указаны тег и контрольные суммы архивов.
+После успешной загрузки запустится скрипт из [последнего выпуска](https://github.com/AlexanderGureev/autopilot/releases/latest). Можно сначала скачать `install.sh`, прочитать его и запустить через `sh install.sh`. Для конкретной версии возьмите скрипт из её выпуска. В нём указаны тег и контрольные суммы архивов.
 
-Установщик определит платформу, проверит SHA-256 архива и запустит `--version` перед заменой `~/.local/bin/autopilot`. Права администратора не нужны. Скрипт не меняет настройки оболочки. Если каталог ещё не входит в `PATH`, добавьте первую строку и в файл запуска своей оболочки, например `~/.zshrc`.
+Установщик определит платформу, проверит SHA-256 архива и запустит `--version` перед заменой `~/.local/bin/autopilot`. Права администратора не нужны. Скрипт не меняет настройки оболочки. Если команда `autopilot` запускает не эту версию, он напечатает команды для оболочки из `$SHELL`. Для zsh это строки ниже. В bash вместо `~/.zshrc` будет `~/.bashrc`, а на macOS — `~/.bash_profile`. В fish это одна команда `fish_add_path ~/.local/bin`.
 
 ```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 export PATH="$HOME/.local/bin:$PATH"
 autopilot get
 ```
 
+Первая строка добавит каталог в `PATH` для новых окон терминала, вторая — для текущего.
+
 Скрипт устанавливает только CLI со встроенной SQLite. Для примеров, навыка или ручной установки скачайте архив своей платформы и `SHA256SUMS` из одного выпуска. Сверьте контрольную сумму с записью в файле. Ниже команды для Apple Silicon. На Linux используйте `sha256sum` и имя Linux-архива.
 
 ```sh
-shasum -a 256 autopilot-macos-arm64.tar.gz
-mkdir autopilot-release
-tar -xzf autopilot-macos-arm64.tar.gz -C autopilot-release
-cd autopilot-release
-mkdir -p "$HOME/.local/bin"
-install -m 755 autopilot "$HOME/.local/bin/autopilot"
-export PATH="$HOME/.local/bin:$PATH"
+awk '$2 == "autopilot-macos-arm64.tar.gz"' SHA256SUMS | shasum -a 256 -c - &&
+mkdir autopilot-release &&
+tar -xzf autopilot-macos-arm64.tar.gz -C autopilot-release &&
+cd ./autopilot-release &&
+mkdir -p "$HOME/.local/bin" &&
+install -m 755 autopilot "$HOME/.local/bin/autopilot" &&
+export PATH="$HOME/.local/bin:$PATH" &&
 autopilot get
 ```
 
@@ -53,27 +57,34 @@ autopilot get
 
 ### Публикация выпуска
 
-В репозитории на GitHub включите Actions. В коммите выпуска укажите версию в `Cargo.toml` и обновите `Cargo.lock`. На чистой ветке `main` создайте тег с префиксом `v`. Например, для версии `0.1.0` выполните следующие команды.
+Включите Actions и в Settings → Pages выберите источник GitHub Actions. Сверьте версию в `Cargo.toml`, `Cargo.lock` и `docs/index.html`. В чистой ветке `main` запустите `./tools/check` и `./tools/release`. Для новой версии создайте аннотированный тег на проверенном коммите. Если тег уже подготовлен, достаточно сверить коммит. Не переносите опубликованные теги.
 
 ```sh
-git tag -a v0.1.0 -m "Autopilot 0.1.0"
-git push origin main v0.1.0
+tag=v0.1.0
+if ! git show-ref --verify --quiet "refs/tags/$tag"; then
+  git tag -a "$tag" -m "Autopilot ${tag#v}"
+fi
+test "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse main)" &&
+git push origin main &&
+git push origin "refs/tags/$tag"
 ```
 
-При отправке тега вида `vX.Y.Z` workflow `.github/workflows/release.yml` выполняет `./tools/check`, собирает четыре архива и сверяет версию каждого CLI с тегом. После успешных проверок GitHub Actions публикует архивы, `SHA256SUMS` и `install.sh` в одном выпуске с помощью встроенного `GITHUB_TOKEN`. Ссылка на установку остаётся прежней.
+Отправка тега `vX.Y.Z` запускает Release. На каждой из четырёх платформ GitHub Actions выполняет `./tools/check`, собирает архив, сверяет версию и запускает упакованный пример checks. После успешных проверок публикуются четыре архива, `SHA256SUMS` и `install.sh`.
+
+При первом обновлении `main` сайт ждёт выпуска. После успешного Release workflow Deploy landing page проверяет наличие всех шести файлов нужной версии и публикует сайт из `main`. Для последующих изменений сайта достаточно отправить изменения в `main`. При необходимости запустите Deploy landing page вручную. Проверьте команды с опубликованного лендинга в чистом окружении.
 
 ### Первый запуск
 
 Скопируйте [пример checks](../examples/checks) в пустую папку или перейдите в него из корня репозитория. В примере используются две команды /bin/echo.
 
 ```sh
-cd examples/checks
-autopilot get workflows
-autopilot get workflows checks
-autopilot get operations project.format@1
-autopilot plan --workflow checks
-autopilot plan --workflow checks --graph
-autopilot plan --workflow checks --json
+cd ./examples/checks &&
+autopilot get workflows &&
+autopilot get workflows checks &&
+autopilot get operations project.format@1 &&
+autopilot plan --workflow checks &&
+autopilot plan --workflow checks --graph &&
+autopilot plan --workflow checks --json &&
 autopilot simulate --workflow checks
 ```
 

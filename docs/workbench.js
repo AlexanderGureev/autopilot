@@ -1,7 +1,6 @@
-// The workbench is a browser model of `autopilot plan` and a run. It never calls
-// a shell or a model: operations come from the shipped examples, and the
-// diagnostics repeat the CLI wording for the same mistakes.
+// Simulate the shipped examples in the browser. The CLI owns full validation.
 function workbench(root) {
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const svgNS = 'http://www.w3.org/2000/svg'
   const find = selector => root.querySelector(selector)
   const textarea = find('textarea')
@@ -148,7 +147,7 @@ inputs.document = { from = "approve.subject" }
       directory: 'examples/development',
       maxParallel: 2,
       resources: { gpu: 1 },
-      graphInputs: { base: 'main', spec: 'spec/actual/010-inventory.md' },
+      spec: '010',
       operations: {
         'project.arch-review@1': { kind: 'agent', executor: 'codex', instruction: 'Проверь архитектуру и границы модулей без правок. Верни outputs.accepted и замечания в message.', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
         'project.perf-review@1': { kind: 'agent', executor: 'claude', instruction: 'Проверь производительность и расход памяти без правок. Верни outputs.accepted и замечания в message.', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
@@ -440,7 +439,8 @@ commit = { from = "deliver.commit" }
   }
 
   // Mirrors the compiler's order: shape, identity, operations, ports, links, cycles.
-  function compile(text, preset, file) {
+  function compile(text, preset, name) {
+    const file = `workflows/${name}.toml`
     const { doc, nodes: blocks } = parse(text)
     const catalog = { ...builtins, ...preset.operations }
     const at = (i, name) => blocks[i] ? blocks[i].keys[name] ?? blocks[i].start : 0
@@ -449,6 +449,11 @@ commit = { from = "deliver.commit" }
     }
 
     if (doc.version === undefined) throw { message: `${file}  missing field \`version\``, line: 0 }
+    if (doc.version !== 1) {
+      const line = text.split('\n').findIndex(row => /^\s*version\s*=/.test(row))
+      throw { message: `${file}: expected workflow name and version 1, got ${name}@${doc.version}`, line }
+    }
+
     for (const name of Object.keys(doc)) {
       if (!['version', 'description', 'inputs', 'outputs', 'nodes'].includes(name)) {
         throw { message: `${file}: unknown field \`${name}\`, expected one of \`version\`, \`description\`, \`inputs\`, \`outputs\`, \`nodes\``, line: 0 }
@@ -629,10 +634,10 @@ commit = { from = "deliver.commit" }
       }
     }
 
-    return { doc, nodes, byId, edges, order, checksOf, inputs: declared }
+    return { nodes, byId, edges, order, checksOf }
   }
 
-  // The same text `autopilot plan` prints for this workflow.
+  // Queue examples show only the assigned workflow, without the surrounding jobs.
   function planText(plan, preset, name) {
     const json = op => op.json ?? JSON.stringify(Object.fromEntries(Object.entries({
       argv: op.argv, executor: op.executor, instruction: op.instruction, kind: op.kind, workflow: op.workflow
@@ -643,11 +648,10 @@ commit = { from = "deliver.commit" }
       return node?.op.kind === 'workflow' ? `${id}/${node.op.inner}.${output}` : ref
     }
     const quote = set => '{' + [...set].sort().map(v => JSON.stringify(v)).join(', ') + '}'
-    const inputs = preset.graphInputs ? JSON.stringify(Object.fromEntries(plan.inputs.map(i => [i, preset.graphInputs[i] ?? '']))) : '{}'
     const out = [
-      `<i>~/autopilot/${preset.directory}  •  ${name}@1  •  job 1</i>`,
+      `<i>~/autopilot/${preset.directory}  •  ${name}@1</i>`,
+      preset.spec ? `<b>${assignment()} --dry-run</b>\n<i>Шаги задачи ${preset.spec} в очереди</i>` : `<b>autopilot plan --workflow ${name}</b>`,
       `<i>maxParallel = ${preset.maxParallel}   resources = ${JSON.stringify(preset.resources ?? {}).replace(/":/g, '": ')}</i>`,
-      `<i>inputs = ${inputs}</i>`,
       '<i>Программы могут изменять файлы проекта и обращаться к доступным системе ресурсам.</i>',
       ''
     ]
@@ -666,7 +670,7 @@ commit = { from = "deliver.commit" }
         for (const output of Object.keys(node.op.outputs)) lines.push(`  ${node.id}/${node.op.inner}.${output} → ${node.id}.${output}`)
         const inner = preset.operations[node.op.innerUses]
         entries.push([`${node.id}/${node.op.inner}`, [`<b>${node.id}/${node.op.inner}</b>  [${node.op.innerUses}]`, `  ${escape(json(inner))}`,
-          ...Object.entries(node.inputs).sort().map(([port, b]) => `  ${b.from ?? JSON.stringify(b.value)} → ${node.id}/${node.op.inner}.${port}`)]])
+          ...Object.entries(node.inputs).sort().map(([port, b]) => `  ${escape(b.from ?? JSON.stringify(b.value))} → ${node.id}/${node.op.inner}.${port}`)]])
       }
       entries.push([node.id, lines])
     }
@@ -775,10 +779,14 @@ commit = { from = "deliver.commit" }
     return fileName().replace(/^workflows\/|\.toml$/g, '')
   }
 
+  function assignment() {
+    return `autopilot add ${preset.spec} --workflow ${workflowName()}`
+  }
+
   function refresh() {
     const text = textarea.value
     try {
-      plan = compile(text, preset, fileName())
+      plan = compile(text, preset, workflowName())
       error = null
     } catch (problem) {
       error = { message: problem.message ?? String(problem), line: problem.line ?? 0 }
@@ -807,12 +815,9 @@ commit = { from = "deliver.commit" }
     gutter.scrollTop = textarea.scrollTop
   }
 
-  let timer
   textarea.addEventListener('input', () => {
     stop()
-    clearTimeout(timer)
-    paint.innerHTML = highlight(textarea.value, null, null)
-    timer = setTimeout(refresh, 160)
+    refresh()
   })
   textarea.addEventListener('scroll', syncScroll)
   textarea.addEventListener('keydown', event => {
@@ -1077,7 +1082,12 @@ commit = { from = "deliver.commit" }
     if (!plan || error) return
     reset()
     sim.phase = 'running'
-    note('—', 'autopilot run --workflow ' + workflowName(), '', 'go')
+    if (preset.spec) {
+      note('—', assignment(), '', 'go')
+      note('—', 'autopilot run', '', 'go')
+    } else {
+      note('—', 'autopilot run --workflow ' + workflowName(), '', 'go')
+    }
     loop()
     status()
   }
@@ -1233,8 +1243,10 @@ commit = { from = "deliver.commit" }
   function step(dt) {
     sim.time += dt
 
+    const animate = !reducedMotion.matches && !document.body.classList.contains('paused')
     for (const packet of sim.packets) {
-      packet.progress = Math.min(1, packet.progress + dt * packet.speed)
+      packet.progress = animate ? Math.min(1, packet.progress + dt * packet.speed) : 1
+      if (packet.progress === 1) continue
       const point = packet.path.getPointAtLength(packet.total * (1 - (1 - packet.progress) ** 2))
       if (packet.kind === 'signal') {
         packet.shape.setAttribute('cx', point.x)
@@ -1272,7 +1284,7 @@ commit = { from = "deliver.commit" }
     last = performance.now()
     const tick = now => {
       frame = 0
-      const dt = document.body.classList.contains('paused') ? 0 : Math.min(.1, (now - last) / 1000)
+      const dt = Math.min(.1, (now - last) / 1000)
       last = now
       if (plan && !error) step(dt)
       paintState()
@@ -1436,7 +1448,7 @@ commit = { from = "deliver.commit" }
   new IntersectionObserver(([entry], observer) => {
     if (!entry.isIntersecting) return
     observer.disconnect()
-    if (sim.phase === 'idle' && !error && !matchMedia('(prefers-reduced-motion: reduce)').matches) setTimeout(start, 700)
+    if (sim.phase === 'idle' && !error && !reducedMotion.matches) start()
   }, { threshold: .45 }).observe(viewer)
 }
 
