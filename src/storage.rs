@@ -1,3 +1,6 @@
+mod cleanup;
+mod materials;
+
 use std::fs::{self, DirBuilder, File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -35,7 +38,7 @@ pub(crate) struct Database {
     binding: Option<Binding>,
 }
 
-struct Binding {
+pub(crate) struct Binding {
     address: Address,
     access: File,
     previous: Option<String>,
@@ -155,6 +158,25 @@ fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
     .collect()
 }
 
+fn has_cleanups(db: &Connection) -> Result<bool, String> {
+    db.table_exists(None, "cleanups").map_err(error)
+}
+
+fn available(db: &Connection, id: &str) -> Result<(), String> {
+    if has_cleanups(db)?
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cleanups WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(error)?
+    {
+        return Err(error("Незавершённое удаление этого ID"));
+    }
+    Ok(())
+}
+
 fn valid_id(id: &str) -> bool {
     id.split_once('-').is_some_and(|(time, pid)| {
         [time, pid]
@@ -201,12 +223,15 @@ fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), String> {
 
         let empty = empty_materials(&item.path()).map_err(error)?;
         // Recheck the ID and sequence together in case another process
-        // committed its first event after our snapshot.
+        // committed its first event after our snapshot. Each accepted
+        // deletion increments the cleanups sequence in the same transaction
+        // that removes the run. Finished receipts themselves are discarded.
         let missing: bool = db
             .query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE id=?1)
              AND (NOT ?2 OR EXISTS(SELECT 1 FROM sqlite_sequence
-                 WHERE name='runs' AND seq > (SELECT count(*) FROM runs)))",
+                 WHERE name='runs' AND seq > (SELECT count(*) FROM runs)
+                    + coalesce((SELECT seq FROM sqlite_sequence WHERE name='cleanups'),0)))",
                 params![id, empty],
                 |r| r.get(0),
             )
@@ -237,6 +262,16 @@ fn file(path: &Path, new: bool) -> Result<File, String> {
 // The access file is never replaced. Its shared flock spans selection,
 // exec and observation, independent of the driver lease and SQLite.
 fn acquire(address: Address, creating: bool, previous: Option<String>) -> Result<Binding, String> {
+    let dir = directory()?.join(&address.id);
+    acquire_at(address, creating, previous, dir)
+}
+
+fn acquire_at(
+    address: Address,
+    creating: bool,
+    previous: Option<String>,
+    dir: PathBuf,
+) -> Result<Binding, String> {
     let state = directory()?;
     let id = &address.id;
     if !valid_id(id) {
@@ -251,13 +286,18 @@ fn acquire(address: Address, creating: bool, previous: Option<String>) -> Result
     };
     lock.try_lock_shared().map_err(error)?;
 
-    let dir = state.join(id);
     for path in std::iter::once(dir.clone()).chain(MATERIALS.map(|part| dir.join(part))) {
         if creating {
             DirBuilder::new().mode(0o700).create(&path).map_err(error)?;
         }
 
-        let meta = path.symlink_metadata().map_err(error)?;
+        let meta = path.symlink_metadata().map_err(|e| {
+            if path == dir && e.kind() == std::io::ErrorKind::NotFound {
+                error("Каталог материалов отсутствует")
+            } else {
+                error(e)
+            }
+        })?;
         if !meta.is_dir() {
             return Err(error(format!("unsafe materials {}", path.display())));
         }
@@ -366,10 +406,6 @@ impl Database {
         let damaged: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
-             OR EXISTS(SELECT 1 FROM runs r WHERE
-               (SELECT count(*) FROM history WHERE run=r.id) != r.version
-               OR (SELECT min(seq) FROM history WHERE run=r.id) != 1
-               OR (SELECT max(seq) FROM history WHERE run=r.id) != r.version)
              OR EXISTS(SELECT 1 FROM deliveries WHERE run IS NULL)",
                 [],
                 |r| r.get(0),
@@ -385,7 +421,28 @@ impl Database {
         })
     }
 
+    // Listing individual runs tolerates a gap in one private history.
+    // Creation and collection still require a complete database.
     pub fn index(&self) -> Result<Vec<Entry>, String> {
+        if let Some(db) = &self.connection {
+            let incomplete: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs r WHERE
+                   (SELECT count(*) FROM history WHERE run=r.id) != r.version
+                   OR (SELECT min(seq) FROM history WHERE run=r.id) != 1
+                   OR (SELECT max(seq) FROM history WHERE run=r.id) != r.version)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(error)?;
+            if incomplete {
+                return Err(error("incomplete history"));
+            }
+        }
+        self.catalog()
+    }
+
+    pub fn catalog(&self) -> Result<Vec<Entry>, String> {
         let Some(db) = &self.connection else {
             return Ok(Vec::new());
         };
@@ -393,6 +450,10 @@ impl Database {
         let index = entries(db, None)?;
         check_materials(db, &index)?;
         Ok(index)
+    }
+
+    pub fn release(&mut self) {
+        self.binding = None;
     }
 
     pub fn bind(&mut self, entry: &Entry) -> Result<&File, String> {
@@ -422,6 +483,8 @@ impl Database {
             workflow: plan.scope_key().into(),
             build,
         };
+        let db = self.connection.as_ref().ok_or("no runs")?;
+        available(db, id)?;
         self.binding = Some(acquire(address, true, previous)?);
         Ok(())
     }
@@ -563,6 +626,7 @@ impl Storage for Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
         let created = if version == 0 {
+            available(&tx, id)?;
             let last: Option<String> = tx.query_row(
                 "SELECT id FROM runs WHERE queue=?1 AND root=?2 AND workflow=?3 ORDER BY created DESC LIMIT 1",
                 params![a.queue,a.root,a.workflow], |r| r.get(0)

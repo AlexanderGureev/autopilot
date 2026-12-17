@@ -43,7 +43,11 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         Err(e) => return Err(e),
     };
 
-    let (checksum, text): (String, String) = serde_json::from_slice(&data)?;
+    decode(path, &data).map(Some)
+}
+
+fn decode<T: DeserializeOwned>(path: &Path, data: &[u8]) -> io::Result<T> {
+    let (checksum, text): (String, String) = serde_json::from_slice(data)?;
     if digest(text.as_bytes()) != checksum {
         return Err(io::Error::other(format!(
             "damaged receipt {}",
@@ -51,5 +55,23 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         )));
     }
 
-    Ok(Some(serde_json::from_str(&text)?))
+    Ok(serde_json::from_str(&text)?)
+}
+
+// Read just the material's address. Event types, outcomes and diagnostics
+// are private to the owner and are not needed to identify a foreign receipt.
+pub(crate) fn verify_attempt(data: &[u8], run: &str, key: &str) -> io::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Address {
+        #[serde(rename = "attemptId")]
+        attempt: String,
+    }
+
+    let invalid = || io::Error::other("Не подтверждена принадлежность квитанции попытки");
+    let (owner, address): (String, Address) =
+        decode(Path::new("result"), data).map_err(|_| invalid())?;
+    if owner != run || digest(address.attempt.as_bytes()) != key {
+        return Err(invalid());
+    }
+    Ok(())
 }

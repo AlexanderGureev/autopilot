@@ -1,5 +1,7 @@
 pub(crate) mod activity;
+pub(crate) mod cleanup;
 pub(crate) mod events;
+pub(crate) mod history;
 mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;

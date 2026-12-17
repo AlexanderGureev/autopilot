@@ -1,11 +1,13 @@
+mod cleanup;
 mod help;
+pub(crate) use cleanup::confirm;
 mod observation;
 mod terminal;
 pub(crate) mod watch;
 pub(crate) use help::get;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use observation::label;
+use observation::{label, single_line, size};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -27,6 +29,15 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Показать все сохранённые запуски этой рабочей папки
+    History,
+    /// Удалить закрытый запуск или подтвердить очистку рабочей папки
+    Clean {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Обновить установленный CLI или выбрать канал
     Update {
         #[arg(value_parser = ["stable", "nightly"])]
@@ -330,7 +341,11 @@ pub(crate) fn print_result(
     let exit = match result {
         Ok((code, data)) => {
             if !machine {
-                print_human(command, &data, run_id.as_deref());
+                if command == "clean" && code == 4 {
+                    println!("Очистка отменена.");
+                } else {
+                    print_human(command, &data, run_id.as_deref());
+                }
             }
 
             envelope["data"] = data;
@@ -362,6 +377,29 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
     }
 
     match command {
+        "clean" => print!("{}", cleanup::render(data, data["dryRun"] == true)),
+        "history" => {
+            let runs = data["runs"].as_array().unwrap();
+            if runs.is_empty() {
+                println!("Сохранённых запусков нет.");
+            }
+            for row in runs {
+                let what = row["workflow"].as_str().or(row["branch"].as_str()).unwrap();
+                let state = row["state"].as_str().unwrap_or("состояние неизвестно");
+                let mut line = format!(
+                    "{}  {}  v{}  {}  {}",
+                    row["runId"].as_str().unwrap(),
+                    what,
+                    row["build"]["version"].as_str().unwrap(),
+                    state,
+                    size(row)
+                );
+                if let Some(reason) = row["reason"].as_str() {
+                    write!(line, "  ·  {reason}").unwrap();
+                }
+                println!("{}", single_line(&line));
+            }
+        }
         "update" => {
             let version = data["version"].as_str().unwrap();
             if data["changed"] == true {

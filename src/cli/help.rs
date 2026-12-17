@@ -26,7 +26,7 @@ const GUIDE: &str = r#"В папке с autopilot.toml команда autopilot 
 В терминале run открывает очередь или граф одной задачи. Клавиши — autopilot get watch. Список команд — autopilot get commands.
 Справка — autopilot get ИМЯ_КОМАНДЫ. Для машинного ответа добавьте --json.
 
-Для checks возьмите runId из autopilot status --workflow checks --json.
+Найдите ID в autopilot history или возьмите runId из autopilot status --workflow checks --json.
 Из любого каталога с тем же хранилищем выполните autopilot status --run ID.
 Для конкретной выдачи скопируйте attemptId вместо A.
   autopilot inspect --run ID --attempt A
@@ -62,12 +62,26 @@ pub(crate) fn get(
                 "available":"источник ветки","queue":"задачи текущей ветки","add":"поставить без запуска","move":"изменить приоритет","remove":"снять задачу",
                 "get":"руководство и каталог","update":"обновить CLI или выбрать канал","plan":"проверить и показать план",
                 "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте",
+                "history":"все запуски этой рабочей папки","clean":"просмотр и необратимое удаление закрытых запусков",
                 "status":"сводка","watch":"наблюдение и управление","inspect":"детали задачи, шага или попытки и причины ожидания",
                 "wait":"дождаться события","events":"журнал решений и --timeline с активностью","logs":"хвост диагностики или вывод попытки с --follow",
                 "pause":"пауза","stop":"остановка","resume":"сверка и продолжение",
                 "inbox":"ожидающие запросы","show":"раунд","answer":"ответ владельца"
             }));
         }
+        "history" => json!({
+            "usage":"autopilot history [--json]",
+            "result":"Из корня проекта покажет прямые графы и очереди всех веток этой рабочей папки, от новых к старым. ID, workflow или ветка, версия CLI, состояние из status и байты материалов без перехода по ссылкам.",
+            "read":"Скопируйте ID для status, watch, inspect, logs или events с --run ID. При недоступной сборке см. get update. Неизвестные state и sizeBytes в JSON равны null, причину показывает reason.",
+            "cleanup":"Для предварительной проверки удаления используйте autopilot clean --run ID --dry-run."
+        }),
+        "clean" => json!({
+            "usage":"autopilot clean [--run ID] [--dry-run] [--json]",
+            "preview":"Начните с autopilot history и autopilot clean --dry-run из корня проекта. План охватывает только эту рабочую папку. Размер материалов в байтах не гарантирует прироста свободного места.",
+            "result":"Необратимо удаляет историю и материалы свободных закрытых запусков. С --run ID удаление без вопроса. Для общего плана в терминале введите yes, по умолчанию отказ. Вне терминала используйте --dry-run или --run ID.",
+            "protection":"remove снимает задачу. stop --abandon --run ID окончательно отменяет запуск и сохраняет историю. Закройте watch, проверьте git worktree list и оставленные изменения. Очистка сама не меняет Git и не закрывает запуски.",
+            "recovery":"После сбоя повторите просмотр. При сохранённой записи проверьте status --run ID. Для остатков с recovery=true повторите clean --run ID. Освобождаются только свободные сборки без ссылок во всех проектах. Повторная проверка сборок — ap update."
+        }),
         "update" => json!({
             "usage":"autopilot update [stable | nightly] [--json]",
             "install":"Первую установку выполните по README через официальный install.sh. Нужен управляемый ~/.local/bin/autopilot или его ссылка ap. Cargo, отдельная копия и исполнитель AUTOPILOT_ROLE не могут обновлять установку.",
@@ -120,7 +134,7 @@ pub(crate) fn get(
         "workflows" => return workflows(catalog.unwrap(), name),
         "operations" => return operations(catalog.unwrap(), name),
         "get" => json!({
-            "usage":"autopilot get [commands|get|update|plan|simulate|run|watch|events|examples [имя]|operations [uses]|workflows [имя]] [--json]",
+            "usage":"autopilot get [commands|get|history|clean|update|plan|simulate|run|watch|events|examples [имя]|operations [uses]|workflows [имя]] [--json]",
             "example":"autopilot get workflows checks",
             "errors":"Проверьте точное имя через get operations или get workflows. Каталог требует корректный TOML."
         }),

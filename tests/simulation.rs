@@ -20,7 +20,7 @@ fn guide() {
 
     for _ in 0..2 {
         for topic in [
-            "commands", "get", "update", "plan", "run", "events", "simulate",
+            "commands", "get", "update", "history", "clean", "plan", "run", "events", "simulate",
         ] {
             dir.cli(&["get", topic], 0);
         }

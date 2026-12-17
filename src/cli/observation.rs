@@ -56,6 +56,18 @@ pub(super) fn hint(args: &[Value]) -> String {
     format!("autopilot {}", shlex::try_join(words).unwrap())
 }
 
+pub(super) fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+pub(super) fn size(row: &Value) -> String {
+    row["sizeBytes"]
+        .as_u64()
+        .map_or_else(|| "размер неизвестен".into(), |n| format!("{n} Б"))
+}
+
 pub(super) fn safe(text: &str) -> String {
     text.chars()
         .filter(|c| *c == '\n' || !c.is_control())

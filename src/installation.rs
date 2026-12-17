@@ -89,7 +89,6 @@ fn folder(build: &Build) -> io::Result<PathBuf> {
 
 fn publication() -> io::Result<File> {
     let dir = versions()?;
-    fs::create_dir_all(&dir)?;
     let lock = File::open(dir)?;
     lock.lock()?;
     Ok(lock)
@@ -184,6 +183,7 @@ fn save(mut source: &File, release: &str) -> io::Result<Binary> {
         sha256: hash(&mut source.try_clone()?)?,
     };
     let dir = folder(&build)?;
+    fs::create_dir_all(versions()?)?;
     let _guard = publication()?;
 
     if !dir.try_exists()? {
@@ -449,9 +449,9 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Val
     )
 }
 
-fn idle(dir: &Path, active: &Build) -> io::Result<Option<Binary>> {
+fn idle(dir: &Path, active: Option<&Build>) -> io::Result<Option<Binary>> {
     let build = owner(dir)?;
-    if &build == active {
+    if Some(&build) == active {
         return Ok(None);
     }
 
@@ -466,7 +466,7 @@ fn idle(dir: &Path, active: &Build) -> io::Result<Option<Binary>> {
     Binary::verify(build, path, file).map(Some)
 }
 
-fn retire(binary: &Binary, versions: &Path) -> io::Result<()> {
+fn retire(binary: &Binary, versions: &Path, preview: bool) -> io::Result<()> {
     let check = |dir: &Path| -> io::Result<()> {
         if marker(dir)? != binary.build
             || identity(&dir.join("autopilot").symlink_metadata()?) != binary.verified
@@ -487,6 +487,10 @@ fn retire(binary: &Binary, versions: &Path) -> io::Result<()> {
     // withdraw the directory atomically and never delete it recursively.
     let dir = binary.path.parent().unwrap();
     check(dir)?;
+    if preview {
+        return Ok(());
+    }
+
     let trash = tempfile::Builder::new()
         .prefix(".retire-")
         .tempdir_in(versions)?;
@@ -500,30 +504,46 @@ fn retire(binary: &Binary, versions: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn collect(
+    preview: bool,
     references: impl FnOnce() -> Result<std::collections::BTreeSet<Build>, String>,
-) -> io::Result<()> {
-    let _guard = publication()?;
+) -> io::Result<Vec<Build>> {
     let versions = versions()?;
-    let active = selected()?;
+    if !versions.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let _guard = publication()?;
+    let active = match destination()?.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+        Ok(_) => Some(selected()?),
+    };
     let mut candidates = Vec::new();
     for item in fs::read_dir(&versions)? {
         let dir = item?.path();
-        match idle(&dir, &active.build) {
+        match idle(&dir, active.as_ref().map(|b| &b.build)) {
             Ok(Some(binary)) => candidates.push(binary),
             Ok(None) => {}
-            Err(e) => eprintln!("Сохранён {}: {e}", dir.display()),
+            Err(e) => eprintln!("Сохранён {}: {e}. Повторите ap update", dir.display()),
         }
     }
 
     // A first append holds a shared lock until after commit. Take our
     // exclusive locks BEFORE reading the index so that no pin can be missed.
     let retained = references().map_err(Error::other)?;
+    let mut freed = Vec::new();
     for candidate in candidates {
-        if !retained.contains(&candidate.build)
-            && let Err(e) = retire(&candidate, &versions)
-        {
-            eprintln!("Ошибка очистки {}: {e}", candidate.path.display());
+        if retained.contains(&candidate.build) {
+            continue;
+        }
+        match retire(&candidate, &versions, preview) {
+            Ok(()) => freed.push(candidate.build),
+            Err(e) => eprintln!(
+                "Ошибка очистки {}: {e}. Повторите ap update",
+                candidate.path.display()
+            ),
         }
     }
-    Ok(())
+
+    freed.sort();
+    Ok(freed)
 }

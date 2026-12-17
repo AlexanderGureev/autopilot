@@ -1,3 +1,4 @@
+pub(crate) mod cleanup;
 mod index;
 
 use std::path::Path;

@@ -33,10 +33,15 @@ fn execute(
         ));
     }
 
+    if let Command::Clean { run, .. } = &args.command {
+        run_id.clone_from(run);
+    }
+
     if std::env::var_os("AUTOPILOT_ROLE").is_some()
         && (matches!(
             args.command,
             Command::Run { .. }
+                | Command::Clean { dry_run: false, .. }
                 | Command::Add { .. }
                 | Command::Move { .. }
                 | Command::Remove { .. }
@@ -46,6 +51,45 @@ fn execute(
     }
 
     match args.command {
+        Command::Clean { run, dry_run } => {
+            use app::cleanup::{Error, Request, clean};
+            let usage = if dry_run { Use::Read } else { Use::Control };
+            let mut db = storage::Database::open(usage).map_err(storage_error)?;
+            let request = Request {
+                workspace: &workspace()?,
+                run: run.as_deref(),
+                dry_run,
+            };
+            clean(
+                &mut db,
+                request,
+                |db, entry| {
+                    let result = context.owner_status(db, entry);
+                    db.release();
+                    result
+                },
+                git::cleanup::check,
+                collect,
+                cli::confirm,
+            )
+            .map_err(|e| match e {
+                Error::Request(message) => Failure::request(message),
+                Error::Storage(message) => storage_error(message),
+            })
+        }
+        Command::History => {
+            let workspace = workspace()?;
+            let mut db = storage::Database::open(Use::Read).map_err(storage_error)?;
+            let entries = db.catalog().map_err(storage_error)?;
+            let data = app::history::list(&workspace, &entries, |entry| {
+                let id = &entry.address.id;
+                let status = context.owner_status(&mut db, entry);
+                let size = db.size(id);
+                app::history::Reading { status, size }
+            });
+
+            Ok((0, data))
+        }
         Command::Saved(cmd) => saved(cmd, args.json, run_id, context),
         Command::Get { topic, name } => {
             let catalog = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
@@ -157,13 +201,23 @@ fn update(channel: Option<String>) -> Result<(u8, Value), Failure> {
     let current = installation::managed().map_err(Failure::request)?;
     let data = installation::update(current, channel.as_deref())
         .map_err(|e| Failure::execution("update", e.to_string()))?;
-    if let Err(e) = installation::collect(|| {
-        let entries = storage::Database::open(Use::Read)?.index()?;
-        Ok(entries.into_iter().map(|e| e.address.build).collect())
-    }) {
-        eprintln!("Очистка сборок пропущена: {e}");
-    }
+    collect(None);
     Ok((0, data))
+}
+
+fn collect(preview: Option<&[&str]>) -> Vec<app::Build> {
+    installation::collect(preview.is_some(), || {
+        let entries = storage::Database::open(Use::Read)?.index()?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| !preview.is_some_and(|ids| ids.contains(&e.address.id.as_str())))
+            .map(|e| e.address.build)
+            .collect())
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("Очистка сборок пропущена: {e}. Повторите ap update");
+        Vec::new()
+    })
 }
 
 fn main() -> ExitCode {
@@ -257,6 +311,29 @@ struct Selected {
 }
 
 impl Context<'_> {
+    fn owner_status(
+        &self,
+        db: &mut storage::Database,
+        entry: &app::runs::Entry,
+    ) -> Result<Value, String> {
+        let a = &entry.address;
+        let access = db.bind(entry)?;
+        if self.invocation.binary().is_some_and(|b| b.build == a.build) {
+            let session = db
+                .load(&a.id)
+                .map_err(|_| "Владелец не смог восстановить историю")?;
+            return Ok(session.summary(&a.id, storage::live(&a.id)?, app::now()?));
+        }
+
+        let binary = installation::open(&a.build)
+            .map_err(|e| owner_error(&a.id, &a.build, e).to_string())?;
+        process::transfer::status(
+            binary.executable().map_err(|e| e.to_string())?,
+            entry,
+            access,
+        )
+    }
+
     // Acquire the replacement lease and close the inherited descriptor
     // before spawning Git for scope discovery.
     fn open(&self, usage: Use) -> Result<(storage::Database, Option<Destination>), Failure> {
@@ -294,7 +371,14 @@ impl Context<'_> {
         let transferred = incoming.is_some();
         let route = match incoming {
             Some(target) => target.confirm(&request, usage),
-            None => app::runs::select(&db.index().map_err(storage_error)?, &request, usage),
+            None => {
+                let entries = if usage == Use::Read {
+                    db.catalog()
+                } else {
+                    db.index()
+                };
+                app::runs::select(&entries.map_err(storage_error)?, &request, usage)
+            }
         }
         .map_err(Failure::request)?;
 
@@ -332,6 +416,10 @@ impl Context<'_> {
                 }
 
                 if !transferred {
+                    if usage == Use::Read {
+                        app::cleanup::reopen(db, &entry, git::cleanup::check)
+                            .map_err(storage_error)?;
+                    }
                     let access = db.bind(&entry).map_err(storage_error)?;
                     if self.invocation.binary().is_none_or(|b| b.build != a.build) {
                         let failure = |e| build_error(owner_error(&a.id, &a.build, e));

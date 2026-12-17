@@ -130,6 +130,13 @@ impl Imports<'_> {
             if self.modules.contains(&target) {
                 if target != self.module {
                     let layer = base[0];
+                    if self.module == "app::cleanup" || self.module == "app::history" {
+                        assert_eq!(
+                            layer, "app",
+                            "{}: use the owner summary and index, not engine internals",
+                            self.module
+                        );
+                    }
                     assert!(
                         owner == "main"
                             || owner == layer

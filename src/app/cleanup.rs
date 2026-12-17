@@ -1,0 +1,222 @@
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::{Build, history, runs::Entry};
+
+pub(crate) struct Target {
+    pub entry: Entry,
+    pub receipt: Option<Vec<u8>>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Snapshot {
+    pub bytes: u64,
+    pub digest: Vec<u8>,
+}
+
+pub(crate) struct Checked<G> {
+    pub snapshot: Snapshot,
+    pub path: PathBuf,
+    pub guard: G,
+}
+
+pub(crate) enum Error {
+    Request(String),
+    Storage(String),
+}
+
+impl From<String> for Error {
+    fn from(reason: String) -> Self {
+        Self::Storage(reason)
+    }
+}
+
+impl Error {
+    fn reason(self) -> String {
+        match self {
+            Self::Request(reason) | Self::Storage(reason) => reason,
+        }
+    }
+}
+
+pub(crate) trait Store {
+    type Guard;
+    type Staged;
+
+    fn interrupted(&self, entry: &Entry) -> Result<Option<(PathBuf, Self::Staged)>, String>;
+    fn restore(&self, staged: Self::Staged) -> Result<(), String>;
+
+    fn targets(&self) -> Result<Vec<Target>, String>;
+    fn lock(&mut self, target: &Target) -> Result<Checked<Self::Guard>, Error>;
+    fn commit(&mut self, guard: &Self::Guard) -> Result<PathBuf, String>;
+    fn finish(&mut self, guard: &Self::Guard) -> Result<(), String>;
+}
+
+pub(crate) struct Request<'a> {
+    pub workspace: &'a str,
+    pub run: Option<&'a str>,
+    pub dry_run: bool,
+}
+
+pub(crate) type CheckGit = fn(&Entry, &Path, bool) -> Result<(), String>;
+
+pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result<(), String> {
+    if let Some((path, staged)) = store.interrupted(entry)? {
+        git(entry, &path, false)?;
+        store.restore(staged)?;
+    }
+    Ok(())
+}
+
+struct Candidate {
+    target: Target,
+    snapshot: Snapshot,
+}
+
+impl Candidate {
+    fn row(&self) -> Value {
+        let a = &self.target.entry.address;
+        json!({"runId":a.id, "build":a.build, "sizeBytes":self.snapshot.bytes,
+            "recovery": self.target.receipt.is_some()})
+    }
+}
+
+pub(crate) fn clean<S: Store>(
+    store: &mut S,
+    request: Request<'_>,
+    status: impl Fn(&mut S, &Entry) -> Result<Value, String>,
+    git: CheckGit,
+    builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
+    confirm: impl FnOnce(&Value) -> Result<bool, Error>,
+) -> Result<(u8, Value), Error> {
+    let Request {
+        workspace,
+        run,
+        dry_run,
+    } = request;
+    let check = |store: &mut S, target: &Target| {
+        let entry = &target.entry;
+        if target.receipt.is_none() {
+            if !entry.closed {
+                return Err(Error::Request("Запуск не закрыт".into()));
+            }
+
+            let summary = status(store, entry)?;
+            history::state(entry, &summary)?;
+        }
+
+        let checked = store.lock(target)?;
+        git(entry, &checked.path, target.receipt.is_some()).map_err(Error::Request)?;
+        Ok(checked)
+    };
+
+    let mut plan = Vec::new();
+    let mut skipped = Vec::new();
+    for target in store.targets()? {
+        let a = &target.entry.address;
+        if a.workspace != workspace || run.is_some_and(|id| id != a.id) {
+            continue;
+        }
+
+        match check(store, &target) {
+            Ok(checked) => plan.push(Candidate {
+                target,
+                snapshot: checked.snapshot,
+            }),
+            Err(e) if run.is_some() => return Err(e),
+            Err(e) => skipped.push(json!({"runId":a.id, "reason":e.reason()})),
+        }
+    }
+
+    if run.is_some() && plan.is_empty() {
+        return Err(Error::Request(
+            "Неизвестный ID запуска в этой рабочей папке".into(),
+        ));
+    }
+    let mut result = json!({"workspace":workspace, "dryRun":dry_run,
+        "runs":[], "skipped":skipped, "builds":[]});
+    if plan.is_empty() {
+        return Ok((0, result));
+    }
+
+    if dry_run || run.is_none() {
+        let ids: Vec<_> = plan
+            .iter()
+            .map(|p| p.target.entry.address.id.as_str())
+            .collect();
+        let mut preview = result.clone();
+        preview["runs"] = Value::Array(plan.iter().map(Candidate::row).collect());
+        preview["builds"] = json!(builds(Some(&ids)));
+        if dry_run {
+            return Ok((0, preview));
+        }
+
+        if !confirm(&preview)? {
+            return Ok((4, result));
+        }
+    }
+
+    let mut removed = Vec::new();
+    let mut failures = Vec::new();
+    let mut changed = false;
+    for candidate in &plan {
+        let target = &candidate.target;
+        let entry = &target.entry;
+        let id = &entry.address.id;
+        let checked = match check(store, target) {
+            Ok(c) if c.snapshot == candidate.snapshot => c,
+            outcome => {
+                let reason = outcome
+                    .err()
+                    .unwrap_or_else(|| Error::Request("Материалы изменились".into()));
+                if run.is_some() {
+                    return Err(reason);
+                }
+                skipped.push(json!({"runId":id,"reason":reason.reason()}));
+                continue;
+            }
+        };
+
+        let mut delete = || -> Result<(), String> {
+            if target.receipt.is_none() {
+                let path = store.commit(&checked.guard)?;
+                changed = true;
+                git(entry, &path, true)?;
+            }
+            store.finish(&checked.guard)
+        };
+        match delete() {
+            Ok(()) => removed.push(candidate.row()),
+            Err(reason) => failures.push(format!("{id} — {reason}")),
+        }
+    }
+
+    if changed || !removed.is_empty() {
+        result["builds"] = json!(builds(None));
+    }
+    if !failures.is_empty() {
+        let completed: Vec<_> = removed
+            .iter()
+            .map(|r| r["runId"].as_str().unwrap())
+            .collect();
+        let skipped: Vec<_> = skipped
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} — {}",
+                    r["runId"].as_str().unwrap(),
+                    r["reason"].as_str().unwrap()
+                )
+            })
+            .collect();
+        return Err(Error::Storage(format!(
+            "Завершены {completed:?}. Не завершены {}. Пропущены {skipped:?}. Проверьте ap clean --dry-run",
+            failures.join(", ")
+        )));
+    }
+
+    result["runs"] = Value::Array(removed);
+    result["skipped"] = Value::Array(skipped);
+    Ok((0, result))
+}
