@@ -55,7 +55,7 @@ function runScreen(root) {
 
   const STEPS = [
     { id: 'prepare', label: 'Подготовка', who: 'git', after: '│' },
-    { id: 'impl', who: 'codex', uses: 'implementation@1', after: '├─╮', about: 'Назначение spec и base обязательно. Собственное дерево, prepare, $impl autopilot/v1, проверка архива и снимок до коммита.' },
+    { id: 'impl', who: 'codex', uses: 'implementation@1', after: '├─╮', about: 'Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок до коммита.' },
     { id: 'architecture', who: 'codex', uses: 'project.architecture@1', check: true, rails: '  │', after: '│ │', about: 'Проверить архитектуру изменения' },
     { id: 'review', who: 'claude', uses: 'project.review@1', check: true, lane: 1, rails: '│  ', after: '│ │', about: 'Проверить код и тесты' },
     { id: 'verify', who: 'git', command: 'npm test', uses: 'verification@1', before: '├─╯', after: '│', about: 'Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный коммит. Без check и maxRepairs.' },

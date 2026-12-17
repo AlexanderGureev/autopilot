@@ -11,17 +11,25 @@ impl super::Catalog {
     }
 }
 
-const INSTRUCTION: &str = "autopilot/v1. Выполни $impl для точного inputs.spec на inputs.base. \
-    Одна спека, без индекса, коммитов, управления очередью и доставки. \
-    Обязателен свежий независимый подагент без контекста автора. Если недоступен, верни blocked. \
-    Выполни предпроверку, ревью и исправления, итоговые проверки, запиши доказательства и перенеси пару в архив. \
-    Решения по ответам запиши в спеку под ## Решения в виде - **дословный ответ одной строкой** (владелец, ГГГГ-ММ-ДД) — обоснование. \
-    В ## Готовность лога заполни таблицу | Критерий | Итог | Доказательство |. \
-    Для каждого пункта нужен номер с точкой и текст. Укажи OK только для подтверждённых проверок. \
-    Обязательна строка | Общая проверка проекта | OK | команда и результат |. \
-    Для [владелец] укажи OWNER вместо OK и опиши предмет приёмки. \
-    Согласие запросит Autopilot для конкретного коммита, не утверждай его от имени владельца. \
-    Продолжай с первого незавершённого пункта. При доработке перепроверь критерии и обнови лог. Дерево зафиксирует Autopilot.";
+const INSTRUCTION: &str = r#"Выполни $impl в request.workspace для request.inputs.spec на базе request.inputs.base.
+Для этой задачи условия ниже имеют приоритет над ручными правилами $impl. Индекс, коммиты, очередь и доставку оставь Autopilot.
+Архив — папка archive рядом с каталогом исходной спеки.
+
+Если нужен ответ владельца, не хватает прав или недоступен независимый ревьюер, сохрани прогресс в логе и заверши ход с blocked.
+В message собери вопросы раунда с вариантами и рекомендациями. Повторяй только нерешённые вопросы. При окончательной ошибке верни failed с причиной.
+Для каждого request.requestId запиши request.answer один раз в «## Решения». При необходимости добавь этот заголовок.
+Формат — «- **дословный ответ целиком** (владелец, ГГГГ-ММ-ДД) — обоснование». Раздели слова одним пробелом, сохрани номера вопросов.
+
+При продолжении сверь файлы, лог и историю recovery. Уже перенесённую пару дорабатывай в архиве.
+Разбери все замечания request.repair, даже если request.previousOutputs пуст. Не приписывай их владельцу.
+В выданной спеке допустимы лишь добавление решений и обновление путей к выполненным спекам. В соседних активных спеках заменяй только полный путь к этой спеке на архивный. Чужие логи и архивы не трогай.
+
+Поручи ревью свежему подагенту без контекста автора. В «## Ревью» укажи «независимое ревью» и итог («находок нет», «исправлено» или «отклонено» с причиной).
+После доработки перепроверь затронутые критерии. Общую проверку выполни последней.
+В «## Готовность» заполни | Критерий | Итог | Доказательство |. На каждый пункт нужна строка с номером и текстом. В ячейках замени переносы строк пробелами, а символ | на &#124;.
+Укажи OK только для пройденных проверок с конкретным результатом. В проверке отказа явно отметь совпадение с ожиданием, например «Пустой файл отклонён с кодом 1, как ожидалось».
+Добавь | Общая проверка проекта | OK | команда и результат |. Для [владелец] укажи OWNER вместо OK и предмет приёмки. Не запрашивай согласие сам, его получит Autopilot для конкретного коммита.
+Верни completed только после успешных проверок агента и закрытия вопросов. К этому моменту перенеси спеку и лог в архив с исходными именами и записью «Состояние — выполнена», даже если осталась приёмка OWNER."#;
 
 pub(crate) fn archive(directory: &str) -> String {
     directory
@@ -462,9 +470,7 @@ fn compatible(
     original.next().is_none() && !inserted
 }
 
-// Only the dedicated verdict column establishes success. Explicit contrary
-// results in the accompanying evidence invalidate that row.
-fn consistent_evidence(text: &str) -> bool {
+fn consistent_evidence(text: &str, project_check: bool) -> bool {
     if text.is_empty() || text == "-" {
         return false;
     }
@@ -499,15 +505,32 @@ fn consistent_evidence(text: &str) -> bool {
     {
         return false;
     }
+
+    // A criterion may test rejection. A project check or a statement with
+    // a negation cannot establish an expected nonzero result.
+    let can_expect_nonzero = !project_check
+        && !words
+            .iter()
+            .any(|w| matches!(*w, "не" | "not" | "вместо" | "instead"));
+
     !words.iter().enumerate().any(|(i, _)| match &words[i..] {
         ["not", "ok" | "passed", ..] => true,
         ["не", word, ..] => ["пройд", "выполн", "успеш", "провер", "одобр", "приня"]
             .iter()
             .any(|p| word.starts_with(p)),
-        ["exit", "code" | "status", value, ..]
-        | ["код" | "кодом", "возврата" | "выхода", value, ..]
-        | ["exit" | "код" | "кодом", value, ..] => {
-            value.bytes().all(|b| b.is_ascii_digit()) && *value != "0"
+        ["exit", "code" | "status", value, rest @ ..]
+        | ["код" | "кодом", "возврата" | "выхода", value, rest @ ..]
+        | ["exit" | "код" | "кодом", value, rest @ ..] => {
+            // The qualification applies only to the adjacent final status.
+            let expected = match rest {
+                ["как", "ожидалось"] | ["as", "expected"] => i > 0,
+                [] if i > 1 => matches!(words[i - 1], "ожидаемый" | "ожидаемым" | "expected"),
+                _ => false,
+            };
+
+            value.bytes().all(|b| b.is_ascii_digit())
+                && *value != "0"
+                && !(can_expect_nonzero && expected)
         }
         _ => false,
     })
@@ -682,7 +705,7 @@ pub(crate) fn validate(
         let [_, verdict, evidence] = row.as_slice() else {
             return Err(format!("expected | {key} | OK or OWNER | evidence |"));
         };
-        if !matches!(*verdict, "OK" | "OWNER") || !consistent_evidence(evidence) {
+        if !matches!(*verdict, "OK" | "OWNER") || !consistent_evidence(evidence, number.is_none()) {
             return Err(format!("missing or negative evidence for {key}"));
         }
 

@@ -36,6 +36,7 @@ for path in docs/guide.md docs/assets/banner.webp skills/autopilot/SKILL.md \
     scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
     scenarios/workflows/pair.toml scenarios/workflows/review.toml \
     examples/checks/autopilot.toml examples/checks/workflows/checks.toml \
+    examples/implement/autopilot.toml \
     examples/article/autopilot.toml examples/article/bin/export-report \
     examples/article/workflows/article.toml examples/article/workflows/report.toml \
     examples/article/workflows/submission.toml examples/development/autopilot.toml \

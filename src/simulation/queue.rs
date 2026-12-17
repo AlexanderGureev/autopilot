@@ -1193,6 +1193,20 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
         files.insert(log.clone(), proof.replace(bad, "отложена"));
         ensure(query(&files).is_err(), bad)?;
     }
+
+    let rejection = "Пустой файл отклонён с кодом 1, как ожидалось";
+    for evidence in [
+        rejection,
+        "Проверка отклонила ввод с ожидаемым кодом 2",
+        "Invalid input rejected with exit status 2 as expected",
+    ] {
+        let scenario = proof
+            .replace("1. Код", "1. Проверить ввод &#124; обработчик")
+            .replace("smoke", evidence);
+        files.insert(log.clone(), scenario);
+        query(&files)?;
+    }
+
     let mut bypass = vec![];
     for invalid in [
         proof.replace(
@@ -1205,6 +1219,23 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
         proof.replace("OK | verify", "OK | NOT OK"),
         proof.replace("OK | verify", "OK | ./tools/check завершилась с кодом 1"),
         proof.replace("OK | verify", "OK | exit status 1"),
+        proof.replace("verify", rejection),
+        proof.replace("smoke", "exit code 1"),
+        proof.replace("smoke", "код возврата 1"),
+        proof.replace("smoke", "cargo test exit status 1"),
+        proof.replace("smoke", "Проверка завершилась с кодом 1"),
+        proof.replace("smoke", "Команда вернула код 1 вместо 0"),
+        proof.replace("smoke", "Команда не вернула ожидаемый код 1"),
+        proof.replace("smoke", "Did not get expected exit code 2"),
+        proof.replace("smoke", "exit 1. Rejected with exit 2 as expected"),
+        proof.replace("smoke", "cargo test exit status 1. See logs"),
+        proof.replace(
+            "smoke",
+            "Проверка завершилась с кодом 1, как ожидалось. FAIL",
+        ),
+        proof.replace("smoke", "exit 1. Подробности в логе"),
+        proof.replace("smoke", "Проверка не пройдена, код 1"),
+        proof.replace("1. Код", "1. Проверить ввод | обработчик"),
         proof.replace("OK | smoke", "OK | ERROR"),
         proof.replace("OK | smoke", "OK | SKIPPED"),
         proof.replace("OK | smoke", "OK | PENDING"),
@@ -1289,6 +1320,19 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
     files.insert(file.clone(), item.text.clone());
     ensure(bypass.is_empty(), &format!("formal acceptance: {bypass:?}"))?;
     query(&files)?;
+
+    let answers = Map::from([("Q1".into(), " В1 да\nВ2  нет ".into())]);
+    let decision = "- **В1 да В2 нет** (владелец, 2026-12-17) — выбор формата";
+    let updated = format!("{}## Решения\n{decision}\n", item.text);
+    files.insert(file.clone(), updated.clone());
+    specs::validate(q, "J1", &files, &Names::new(), true, &answers, &Map::new())?;
+
+    files.insert(file.clone(), format!("{updated}{decision}\n"));
+    ensure(
+        specs::validate(q, "J1", &files, &Names::new(), true, &answers, &Map::new()).is_err(),
+        "duplicate decision on resume",
+    )?;
+    files.insert(file.clone(), item.text.clone());
 
     let sibling = "spec/actual/020-other.md";
     let original = Map::from([

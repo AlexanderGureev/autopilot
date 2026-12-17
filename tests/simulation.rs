@@ -95,16 +95,33 @@ fn guide() {
 }
 
 fn examples() {
-    for name in ["report", "implement-heavy", "conditions"] {
+    let list = Sandbox::new().cli(&["get", "examples"], 0);
+
+    for name in ["report", "implement", "implement-heavy", "conditions"] {
         let dir = Sandbox::new();
         let guide = dir.start(&["get"]).wait(0);
         assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
-        assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name}")));
+        assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name} ")));
+        assert!(list["data"].as_array().unwrap().contains(&json!(name)));
 
         let sample = dir.cli(&["get", "examples", name], 0);
-        for (path, text) in sample["data"]["files"].as_object().unwrap() {
+        let files = sample["data"]["files"].as_object().unwrap();
+
+        if name == "implement" {
+            assert_eq!(files.len(), 1);
+            let source = files["autopilot.toml"].as_str().unwrap();
+            let text = dir.start(&["get", "examples", name]).wait(0);
+            assert!(text.contains(&format!("\n{source}")));
+
+            let config: toml::Value = toml::from_str(source).unwrap();
+            assert_eq!(config["execution"]["workflow"].as_str(), Some(name));
+            assert_eq!(config["git"]["autoMerge"].as_bool(), Some(false));
+        }
+
+        for (path, text) in files {
             dir.write(path, text.as_str().unwrap());
         }
+
         let entry = dir.cli(&["get", "workflows", name], 0);
         assert_eq!(entry["data"]["name"], name);
         if entry["data"]["direct"] == true {

@@ -23,7 +23,10 @@ sub write_file{
 }
 die if abs_path($q->{workspace}) ne getcwd();
 if ($q->{nodeId}=~m{/impl$}) {
-    die unless $payload->{assignment}->{instruction}=~/autopilot.v1.*\$impl/;
+    my $instruction=$payload->{assignment}->{instruction};
+    die unless $instruction=~/\$impl\b/ && $instruction=~/request\.inputs\.spec\b/;
+    die unless $q->{inputs}->{base} && -f $q->{inputs}->{spec};
+
     my $spec=$q->{inputs}->{spec};
     my ($num)=$spec=~m{/([0-9]+)-};
     write_file("$ENV{HOME}/$id",getcwd());

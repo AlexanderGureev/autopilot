@@ -87,7 +87,7 @@ pub(super) fn register(
     let mut author = builtin(
         &["spec", "base"],
         &["tree"],
-        "Назначение spec и base обязательно. Собственное дерево, prepare, $impl autopilot/v1, проверка архива и снимок до коммита.",
+        "Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок до коммита.",
     );
     author.operation = Operation::Agent {
         executor: p

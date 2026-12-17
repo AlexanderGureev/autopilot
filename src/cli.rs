@@ -578,7 +578,8 @@ fn print_text(data: &Value, depth: usize) {
                     println!("{indent}{name}");
                     print_text(value, depth + 1);
                 } else if let Some(text) = value.as_str() {
-                    println!("{indent}{name}  {}", observation::safe(text));
+                    let separator = if text.contains('\n') { "\n" } else { "  " };
+                    println!("{indent}{name}{separator}{}", observation::safe(text));
                 } else {
                     println!("{indent}{name}  {value}");
                 }

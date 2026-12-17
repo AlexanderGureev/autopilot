@@ -17,6 +17,7 @@ const GUIDE: &str = r#"В папке с autopilot.toml команда autopilot 
   autopilot get operations                Доступные операции проекта
   autopilot get examples conditions       Условия when и порядок after
   autopilot get examples report           Вложенный процесс и согласование
+  autopilot get examples implement        Минимальный autopilot.toml для разработки по спекам
   autopilot get examples implement-heavy  Рецензии и аудит
 Для проверки без запуска программ откройте autopilot get simulate.
 Для очереди в ветке Git начните с autopilot available и autopilot get add.
@@ -226,7 +227,12 @@ pub(crate) fn get(
 
 fn examples(name: Option<&str>) -> Result<Value, String> {
     match name {
-        None => Ok(json!(["report", "implement-heavy", "conditions"])),
+        None => Ok(json!([
+            "report",
+            "implement",
+            "implement-heavy",
+            "conditions"
+        ])),
         Some("report") => Ok(json!({
             "purpose":"Вне Git. У project.collect@1 inputs.topic определяет тип, у left и right тот же порт получает литерал. Ссылки на notes ведут к двум входам submission. Выход draft вложенного автора получают обе проверки. Один возврат всех замечаний автору. Только согласие владельца открывает экспорт.",
             "preview":"autopilot plan --workflow report",
@@ -234,6 +240,13 @@ fn examples(name: Option<&str>) -> Result<Value, String> {
                 "autopilot.toml":include_str!("../../examples/article/autopilot.toml"),
                 "workflows/report.toml":include_str!("../../examples/article/workflows/report.toml"),
                 "workflows/submission.toml":include_str!("../../examples/article/workflows/submission.toml")
+            }
+        })),
+        Some("implement") => Ok(json!({
+            "purpose":"Для встроенного implement достаточно одного autopilot.toml в корне Git-репозитория. Укажите в verify команду проверки проекта. Зафиксируйте готовую спеку из spec/actual в Git и выберите её ID через autopilot available. Для запуска нужен Codex с навыком impl и независимым ревью. Обновление текущей ветки требует подтверждения.",
+            "preview":"autopilot add <спека> --dry-run",
+            "files":{
+                "autopilot.toml":include_str!("../../examples/implement/autopilot.toml")
             }
         })),
         Some("implement-heavy") => Ok(json!({

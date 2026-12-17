@@ -17,7 +17,7 @@ function workbench(root) {
   const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'implementation@1': { kind: 'agent', executor: 'codex', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' }, json: '{"executor":"codex","instruction":"autopilot/v1. Выполни $impl для точного inputs.spec на inputs.base. …","kind":"agent"}' },
+    'implementation@1': { kind: 'agent', executor: 'codex', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' }, json: '{"executor":"codex","instruction":"Выполни $impl в request.workspace для request.inputs.spec на базе request.inputs.base. …","kind":"agent"}' },
     'verification@1': { kind: 'local', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
     'git.candidate@1': { kind: 'local', inputs: { source: 'string' }, outputs: { commit: 'string' } },
     'git.deliver@1': { kind: 'local', inputs: { candidate: 'string' }, outputs: { commit: 'string' } }

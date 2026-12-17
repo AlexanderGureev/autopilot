@@ -1,0 +1,16 @@
+version = 1
+
+[source]
+adapter = "specs"
+directory = "spec/actual"
+
+[execution]
+workflow = "implement"
+
+[git]
+target = "current"
+autoMerge = false
+
+[implementation]
+executor = "codex"
+verify = ["./tools/check"]
