@@ -1,5 +1,6 @@
 mod common;
 mod delivery;
+mod terminal;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +17,24 @@ use common::{Sandbox, validate};
 
 fn checks(dir: &Sandbox) {
     dir.copy("examples/checks");
+
+    // Only the real CLI writes the preflight plan to stderr and the result to
+    // stdout. Both streams appear together in a first-time user's terminal.
+    let (result, plan) = dir.start(&["run", "--workflow", "checks"]).streams(0);
+    assert!(plan.contains("/bin/echo format") && plan.contains("/bin/echo test"));
+    assert!(plan.contains("format → test") && plan.contains("изменять файлы"));
+    assert!(result.contains("checks") && result.contains("✓ Completed"));
+    assert!(result.contains("2 из 2"));
+    assert!(plan.lines().count() + result.lines().count() <= 10);
+
+    for field in ["history", "attemptId", "diagnostics", "storageVersion"] {
+        assert!(!result.contains(field), "{field}");
+    }
+
+    let status = dir.start(&["status", "--workflow", "checks"]).wait(0);
+    assert_eq!(status.matches("✓ Completed").count(), 1);
+    assert!(status.contains("checks") && status.contains("2 из 2"));
+
     let real = dir.cli(&["run", "--workflow", "checks"], 0);
     let simulated = dir.cli(&["simulate", "--scenario", "checks"], 0);
 
@@ -73,6 +92,10 @@ n = {{ from = "001.size" }}
     );
 
     dir.write("runner.pl", include_str!("runner.pl"));
+
+    let text = dir.start(&["run", "--workflow", "foreign"]).wait(0);
+    assert!(text.contains(&format!("n = {}", payload.len())));
+    assert!(!text.contains("last diagnostic") && !text.contains("attemptId"));
 
     let run = dir.cli(&["run", "--workflow", "foreign"], 0);
     let result = &run["data"]["state"]["result"];
@@ -246,6 +269,7 @@ fn main() {
 }
 
 fn processes() {
+    terminal::interactive(&Sandbox::new());
     quickstart(&Sandbox::new());
     release(&Sandbox::new());
     checks(&Sandbox::new());
@@ -366,6 +390,10 @@ uses="b@1"
 
     let run = dir.cli(&["run", "--workflow", "two"], 3);
     let id = run["runId"].as_str().unwrap();
+    let pending = dir.start(&["run", "--workflow", "two"]).wait(3);
+    assert!(pending.contains("? Needs attention") && pending.contains("autopilot show"));
+    assert!(pending.contains(id) && !pending.contains("history"));
+
     let inbox = dir.cli(&["inbox", "--run", id], 0);
     let requests = inbox["data"].as_array().unwrap();
     assert_eq!(requests.len(), 2);
@@ -675,6 +703,12 @@ until (-f "finish") {select undef,undef,undef,0.01}
     let fresh = dir.cli(&["run", "--workflow", "control"], 1);
     assert_ne!(fresh["runId"], id);
     assert_eq!(fresh["data"]["state"]["nodes"]["B"]["status"], "succeeded");
+
+    let failure = dir.start(&["run", "--workflow", "control"]).wait(1);
+    let reason = fresh["data"]["status"]["reason"].as_str().unwrap();
+    assert!(failure.contains("✗ Failed") && failure.contains(reason));
+    assert!(failure.contains("autopilot why A --run") && !failure.contains("history"));
+
     assert_eq!(
         dir.cli(&["wait", "--for", "attention"], 1)["data"]["nodeId"],
         "A"

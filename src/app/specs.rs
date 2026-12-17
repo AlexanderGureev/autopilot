@@ -84,6 +84,12 @@ fn title<'a>(text: &'a str, id: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+impl Edition {
+    pub(crate) fn title(&self) -> Option<&str> {
+        title(&self.text, &self.id)
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Item {
     pub id: String,

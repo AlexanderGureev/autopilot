@@ -27,6 +27,15 @@ fn guide() {
         assert!(guide.contains("plan --workflow checks") && guide.contains("after"));
         dir.cli(&["get"], 0);
 
+        for topic in ["run", "plan"] {
+            let help = dir.start(&["get", topic]).wait(0);
+            assert!(help.contains(&format!("autopilot get {topic} --json")));
+            assert!(help.lines().count() < 15 && !help.contains("$defs"));
+            if topic == "run" {
+                assert!(help.contains("Ctrl+C") && help.contains("get watch"));
+            }
+        }
+
         dir.write("autopilot.toml", "invalid TOML");
     }
 
@@ -40,6 +49,23 @@ fn guide() {
         preview["data"]["state"]["nodes"]["test"]["status"],
         "waiting"
     );
+
+    let text = dir.start(&["plan", "--workflow", "checks"]).wait(0);
+    assert!(text.contains("/bin/echo format") && text.contains("format → test"));
+    assert!(!text.contains("{}") && !text.contains("waits for"));
+
+    let preview = dir.start(&["simulate", "--workflow", "checks"]).wait(3);
+    assert!(preview.contains("format") && preview.contains("stdout"));
+    assert!(preview.contains("не запускались") && !preview.contains("history"));
+
+    let scenario = dir
+        .start(&["simulate", "--scenario", "checks", "--seed", "42"])
+        .wait(0);
+    assert!(scenario.contains("checks") && scenario.contains("seed 42"));
+    assert!(!scenario.contains("history"));
+
+    let status = dir.start(&["status", "--workflow", "checks"]).wait(0);
+    assert!(status.contains("Сохранённых запусков нет"));
 
     let project = include_str!("../examples/checks/autopilot.toml")
         .replace("/bin/echo", "tool-not-installed");
@@ -587,6 +613,13 @@ fn scenarios() {
                     );
                 }
                 "nested-join" | "nested-failure" | "parallel-failure" => {
+                    if name == "nested-failure" {
+                        let reason = report["data"]["state"]["nodes"]["A/verify"]["reason"]
+                            .as_str()
+                            .unwrap();
+                        assert!(reason.contains("кодом 1") && !reason.contains("Some("));
+                    }
+
                     scenario(name, 43, 0);
                     scenario(name, 44, 0);
                 }

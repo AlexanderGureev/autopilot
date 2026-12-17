@@ -64,7 +64,7 @@ impl Session {
         runtime: &mut (impl Runtime + Recovery),
         db: &mut Journal,
         id: &str,
-        show: impl FnOnce(&Plan),
+        mut observe: impl FnMut(&Session) -> bool,
     ) -> Result<(), StartError> {
         if self.state.begun() {
             return Ok(());
@@ -74,9 +74,9 @@ impl Session {
         }
 
         preflight(&self.plan).map_err(StartError::MissingTool)?;
-        show(&self.plan);
+        observe(self);
 
-        self.execute(runtime, db, id, Event::Begin { run_id: id.into() })
+        self.execute_observed(runtime, db, id, Event::Begin { run_id: id.into() }, observe)
             .map_err(StartError::Execution)
     }
 }

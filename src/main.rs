@@ -44,7 +44,7 @@ fn execute(
     }
 
     match args.command {
-        Command::Saved(cmd) => saved(cmd, args.json, run_id),
+        Command::Saved(cmd) => saved(cmd, args.json, run_id, watched.is_some()),
         Command::Get { topic, name } => {
             let catalog = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
                 Some(catalog()?)
@@ -57,6 +57,7 @@ fn execute(
                 name.as_deref(),
                 catalog.as_ref(),
                 simulation::scenarios::NAMES,
+                args.json,
             )?;
 
             Ok((0, data))
@@ -132,7 +133,8 @@ fn execute(
                         .ok_or_else(|| Failure::request("driver conflict"))?;
                     let mut session = app::Session::new(plan);
 
-                    if let Err(e) = start(&mut session, &mut db, &id, &mut runtime(&id)?) {
+                    if let Err(e) = start(&mut session, &mut db, &id, &mut runtime(&id)?, args.json)
+                    {
                         if matches!(&e, StartError::Execution(message) if message == "version conflict")
                             && let Some((other, active)) = db
                                 .latest(&session.plan.workspace, Some(name))
@@ -209,10 +211,24 @@ fn start(
     db: &mut storage::Database,
     id: &str,
     runtime: &mut (impl app::Runtime + app::Recovery),
+    machine: bool,
 ) -> Result<(), StartError> {
-    session.start(runtime, &mut journal(db), id, |plan| {
-        eprintln!("{}", cli::render(plan, false));
-    })
+    session.start(
+        runtime,
+        &mut journal(db),
+        id,
+        cli::watch::launch(id, machine, controls(id)),
+    )
+}
+
+fn controls(id: &str) -> impl FnMut(Command, usize) -> Result<Value, Failure> + '_ {
+    move |command, revision| {
+        let args = Args {
+            command,
+            json: true,
+        };
+        execute(args, &mut None, Some((id, revision))).map(|(_, data)| data)
+    }
 }
 
 fn report(session: &app::Session, id: &str, live: bool) -> Result<(u8, Value), Failure> {
@@ -238,6 +254,7 @@ fn saved(
     command: Control,
     machine: bool,
     run_id: &mut Option<String>,
+    from_screen: bool,
 ) -> Result<(u8, Value), Failure> {
     let (address, workflow) = command.address();
     let mut db = storage::Database::open(command.write()).map_err(storage_error)?;
@@ -267,13 +284,7 @@ fn saved(
                 machine,
                 since,
                 |s| db.refresh(&id, s).map_err(storage_error),
-                |command, revision| {
-                    let args = Args {
-                        command,
-                        json: true,
-                    };
-                    execute(args, &mut None, Some((&id, revision))).map(|(_, data)| data)
-                },
+                controls(&id),
             )?;
             Value::Null
         }
@@ -361,6 +372,11 @@ fn saved(
                     .apply(&mut journal(&mut db), &id, event, app::now()?)
                     .map_err(Failure::request)?;
             } else if let Some(lease) = storage::driver(&id).map_err(storage_error)? {
+                if from_screen {
+                    return Err(Failure::request(
+                        "Исполнитель отключился. Используйте ap resume.",
+                    ));
+                }
                 session = db.load(&id).map_err(storage_error)?;
                 session
                     .execute(
@@ -554,7 +570,7 @@ fn queue(
                 return report(&db.load(&id).map_err(storage_error)?, &id, true);
             };
             session = db.load(&id).map_err(storage_error)?;
-            start(&mut session, &mut db, &id, &mut runtime(&id)?)?;
+            start(&mut session, &mut db, &id, &mut runtime(&id)?, json)?;
             return report(&session, &id, false);
         }
         _ => {}

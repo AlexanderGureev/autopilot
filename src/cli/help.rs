@@ -5,46 +5,31 @@ use serde_json::{Value, json};
 
 use crate::app::{Catalog, InputSchema, Map, Operation, Plan, Project, Workflow, protocol};
 
-const GUIDE: &str = r#"Выберите режим. Прямой граф работает и без Git. Укажите --workflow для plan, simulate, run и status.
-Для очереди откройте корень локальной ветки. Выполните autopilot available, затем autopilot get add.
-Предпросмотр назначения — autopilot add <спека> --workflow implement --dry-run. Запись — add без --dry-run.
-Проверьте autopilot queue и autopilot plan. Только отдельный autopilot run начинает исполнение очереди.
+const GUIDE: &str = r#"В папке с autopilot.toml команда autopilot get workflows покажет доступные процессы.
 
-Сначала найдите операции и процессы своего проекта через autopilot get operations и autopilot get workflows.
-Адресная справка — autopilot get workflows implement и autopilot get operations git.deliver@1 --json.
-Готовые файлы для изучения — autopilot get examples report (отчёт вне Git), autopilot get examples implement-heavy
-(рецензии и аудит кандидата), autopilot get examples conditions (when и after).
-Составление TOML, plan и add --dry-run не добавляют работу и не дают разрешения на исполнение.
+Первый запуск в examples/checks из архива выпуска или репозитория
+  autopilot plan --workflow checks     Показать команды без запуска
+  autopilot run --workflow checks      Выполнить format, затем test
+  autopilot status --workflow checks   Посмотреть итог ещё раз
+Оба шага просто печатают свои имена. ✓ Completed означает успешное завершение.
 
-Прямой граф
-1. В корне проекта вызовите autopilot get workflows и autopilot get workflows checks.
-2. Если checks нет, посмотрите autopilot get operations и autopilot get operations project.format@1.
-   Программы объявлены в autopilot.toml. Используйте только доступные версии.
-   Пример workflows/checks.toml при наличии двух операций
+Свой процесс
+  autopilot get operations                Доступные операции проекта
+  autopilot get examples conditions       Условия when и порядок after
+  autopilot get examples report           Вложенный процесс и согласование
+  autopilot get examples implement-heavy  Рецензии и аудит
+Для проверки без запуска программ откройте autopilot get simulate.
+Для очереди в ветке Git начните с autopilot available и autopilot get add.
+Проверьте autopilot queue и autopilot plan. Очередь запускает autopilot run.
 
-version = 1
-[[nodes]]
-id = "format"
-uses = "project.format@1"
-[[nodes]]
-id = "test"
-uses = "project.test@1"
-after = ["format"]
+Запускайте доверенные команды только по поручению владельца.
+В терминале run открывает очередь или граф одной задачи. Клавиши — autopilot get watch. Список команд — autopilot get commands.
+Справка — autopilot get ИМЯ_КОМАНДЫ. Для машинного ответа добавьте --json.
 
-3. Проверьте autopilot plan --workflow checks. Если after ссылается на fmt, замените его на format.
-   after задаёт порядок. inputs.doc = { from = "draft.text" } передаёт результат и задаёт зависимость.
-   { from = "input.topic" } читает вход графа, { value = "ru" } даёт литерал.
-   when = { from = "audit.count", eq = 0 } проверяет результат. Схемы — autopilot get plan.
-4. autopilot simulate --workflow checks остановится перед ответом (autopilot get simulate).
-   При поручении на исполнение запустите autopilot run --workflow checks (autopilot get run).
-5. Прочитайте autopilot status --workflow checks --json. Возьмите runId и выполните
-   autopilot wait --run ID --for attention,completed --json. Причины — autopilot why 1 --run ID.
-   Для запроса из attention вызовите autopilot show Q17 --run ID. Передайте решение человека
-   дословно через autopilot answer Q17 --run ID --file - --json или по его решению --approve / --reject.
-   При needsResume выполните autopilot resume --run ID и снова проверьте status.
-   Оператор сам согласия не даёт. Для примеров подставьте свои ID и requestId.
-Наблюдение во втором терминале — autopilot get watch. События — autopilot get events.
-При ошибке откройте autopilot get ИМЯ_КОМАНДЫ. Список — autopilot get commands. Для машинного ответа добавьте --json."#;
+Для checks возьмите runId из autopilot status --workflow checks --json.
+Дождитесь события через autopilot wait --run ID.
+Причины покажет why, запрос — show. Через answer передайте дословный ответ владельца.
+Оператор сам согласия не даёт. При needsResume выполните autopilot resume --run ID."#;
 
 const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужен ответ, 4 отмена";
 
@@ -53,6 +38,7 @@ pub(crate) fn get(
     name: Option<&str>,
     catalog: Option<&Catalog>,
     scenarios: &[&str],
+    machine: bool,
 ) -> Result<Value, String> {
     if name.is_some() && !matches!(topic, Some("workflows" | "operations" | "examples")) {
         return Err("unexpected detail name. See autopilot get commands".into());
@@ -68,32 +54,32 @@ pub(crate) fn get(
     let mut data = match topic {
         "commands" => {
             return Ok(json!({
-                "available":"источник ветки","queue":"задания текущей ветки","add":"поставить без запуска","move":"изменить приоритет","remove":"снять назначение",
+                "available":"источник ветки","queue":"задачи текущей ветки","add":"поставить без запуска","move":"изменить приоритет","remove":"снять задачу",
                 "get":"руководство и каталог","plan":"проверить и показать план",
                 "simulate":"проверить сценарий или дойти до первого ответа","run":"исполнить в текущем проекте",
-                "status":"сводка","watch":"наблюдение и управление","inspect":"детали задания или узла","why":"причины ожидания",
+                "status":"сводка","watch":"наблюдение и управление","inspect":"детали задачи или шага","why":"причины ожидания",
                 "wait":"дождаться события","events":"экспорт JSONL","logs":"хвост диагностики",
                 "pause":"пауза","stop":"остановка","resume":"сверка и продолжение",
                 "inbox":"ожидающие запросы","show":"раунд","answer":"ответ владельца"
             }));
         }
         "available" | "queue" => {
-            json!({"usage":format!("autopilot {topic} [--json]"),"result":"available показывает спеки, расхождения, препятствия и ручную работу. queue показывает задания, приоритет, связи, барьеры и состояние."})
+            json!({"usage":format!("autopilot {topic} [--json]"),"result":"available показывает спеки, расхождения, препятствия и ручную работу. queue показывает задачи, приоритет, связи, барьеры и состояние."})
         }
         "add" => {
             json!({"usage":"autopilot add <спеки...> [--workflow ИМЯ] [--with-deps] | add --all | add <спека> --replace | add --workflow ИМЯ [--input СТРОКА]","options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. add изменяет очередь, для запуска используйте отдельный run.","example":"autopilot add <спека> --workflow implement --dry-run"})
         }
         "move" => {
-            json!({"usage":"autopilot move jobId (--first | --before jobId)","result":"Меняет приоритет ожидающего задания с сохранением зависимостей и барьеров."})
+            json!({"usage":"autopilot move jobId (--first | --before jobId)","result":"Меняет приоритет ожидающей задачи с сохранением зависимостей и барьеров."})
         }
         "remove" => {
-            json!({"usage":"autopilot remove jobId [--abandon]","result":"Снять ожидающее задание или сверенное остановленное без потребителей. Материалы сохраняются."})
+            json!({"usage":"autopilot remove jobId [--abandon]","result":"Снять ожидающую задачу или сверенную остановленную задачу без потребителей. Материалы сохраняются."})
         }
         "examples" => return examples(name),
         "watch" => json!({
             "usage":"autopilot watch [--workflow ИМЯ | --run ID] [--json [--since N]]",
-            "keys":"j/k выбор или прокрутка, Enter раскрывает и сворачивает, g граф, o сводка и очередь, f план, d детали, ? следующий полный запрос, p пауза. q отсоединяет без отмены.",
-            "owner":"Откройте запрос через ?. Для текста нажмите t и введите ответ дословно. Для файла введите :answer ID --file ПУТЬ. Для решения владельца :answer ID --approve либо :answer ID --reject. Enter передаёт команду, Esc отменяет ввод. При needsResume см. autopilot get resume.",
+            "keys":"В run и watch несколько задач открываются списком, одна — графом. ↑↓ или j/k выбирают задачу, шаг или прокручивают текст. Enter открывает граф задачи, детали шага или сворачивает группу. ←→ переключают вкладки по кругу. Esc назад, o очередь или сводка прямого запуска, g граф и слежение, f полный план, d детали, ? вопросы, p пауза или продолжение, h помощь. В watch клавиши q и Ctrl+C закрывают просмотр.",
+            "owner":"Откройте запрос через ?. Для текста нажмите t и введите ответ дословно. Для файла введите :answer ID --file ПУТЬ. Для решения владельца a подставляет :answer ID --approve, r подставляет :answer ID --reject. Enter передаёт команду, Esc отменяет ввод. При needsResume см. autopilot get resume.",
             "queue":"В очереди введите :add 010, :move J2 --first или :remove J2. Аргументы с пробелами берите в кавычки. При конфликте проверьте обновлённый состав перед повтором.",
             "stream":"Вне TTY — текст. --json всегда выдаёт JSONL со сводками status без ввода. Первое чтение и изменения cursor до закрытия или выхода обслуживающего процесса. --since N пропускает курсоры до N включительно. Все промежуточные события доступны через get events.",
             "notifications":"В autopilot.toml укажите [notifications]\nchannels = [\"terminal\", \"desktop\"]\nlongRunningAfter = \"45m\"\nПорог необязателен, целое число s, m или h. Доставка и диагностика в status."
@@ -124,8 +110,9 @@ pub(crate) fn get(
         }),
         "plan" => json!({
             "usage":"autopilot plan [--workflow ИМЯ [--input СТРОКА]] [--graph | --json]",
+            "result":"Проверяет проект и показывает команды и связи без запуска программ.",
             "example":"autopilot plan --workflow checks --graph",
-            "errors":"Исправьте порт по get operations, укажите доступную версию, уберите циклы. --graph выдаёт Markdown со сворачиваемыми группами.",
+            "errors":"При ошибке проверьте имена и версии через autopilot get operations. Для просмотра вложенных шагов в Markdown добавьте --graph.",
             "schemas":{"version":1,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)}
         }),
         "status" => {
@@ -133,11 +120,11 @@ pub(crate) fn get(
             "result":"state, active, mode, progress, counts, jobs, executors, notifications, planVersion, cursor, attention, nextRead. В detached HEAD укажите --run ID. При ошибке неизменяемого входа графа смотрите resolution."})
         }
         "inspect" | "why" => {
-            json!({"usage":format!("autopilot {topic} УЗЕЛ_ИЛИ_ЗАДАНИЕ [--run ID] [--json]"),
+            json!({"usage":format!("autopilot {topic} ШАГ_ИЛИ_ЗАДАЧА [--run ID] [--json]"),
             "example":"autopilot why article/write --run ID"})
         }
         "logs" => {
-            json!({"usage":"autopilot logs УЗЕЛ_ИЛИ_ЗАДАНИЕ --tail N [--run ID]","result":"Общий хвост попыток задания (J1) или одного узла (J1/impl). Полный вывод в directory."})
+            json!({"usage":"autopilot logs ШАГ_ИЛИ_ЗАДАЧА --tail N [--run ID]","result":"Общий хвост попыток задачи (J1) или одного шага (J1/impl). Полный вывод в directory."})
         }
         "wait" => json!({"usage":"autopilot wait --for attention,completed [--run ID] [--json]",
             "result":"Запрос, отказ или пауза при attention, любой терминальный исход при любом выборе."}),
@@ -156,21 +143,50 @@ pub(crate) fn get(
             "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
             "usage":"autopilot run [--workflow ИМЯ [--input СТРОКА]] [--json]",
-            "queue":"Без --workflow отдельно начать исполнение очереди после add. План с целью выводится до выдачи. Для активного запуска вернётся runId, для продолжения используйте resume.",
+            "result":"В терминале открывает очередь с прогрессом всех задач или граф одной задачи. Вне TTY выводит текст. С --json пишет план в stderr и один итоговый документ в stdout.",
+            "queue":"Без --workflow запускает очередь после add. Для просмотра до запуска используйте autopilot plan.",
+            "keys":"↑↓ выбор, Enter открыть, ←→ переключить вкладку, Esc назад, o очередь или сводка, h помощь, ? вопросы, p пауза или продолжение, Ctrl+C отмена запуска. q скрывает экран, команда остаётся на переднем плане до завершения или ожидания ввода. Подробнее — autopilot get watch.",
             "example":"autopilot run --workflow checks",
-            "errors":"Проверьте PATH и права запуска. external требует exit 0 и один UTF-8 JSON без пояснений в stdout. Диагностика в stderr. При blocked читайте inbox и show. Для продолжения см. get resume.",
+            "errors":"Проверьте PATH и права запуска. При остановке откройте запрос через show или причину через why. Для продолжения см. autopilot get resume.",
             "schemas":{"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)}
         }),
         "simulate" => json!({
             "usage":"autopilot simulate [--workflow ИМЯ [--input СТРОКА] | --scenario ИМЯ [--seed N]] [--json]",
+            "result":"Без запуска программ показывает, какой ответ нужен для продолжения. Код 3 означает ожидание ответа.",
             "example":"autopilot simulate --scenario parallel-join --seed 42 --json",
-            "errors":"Для workflow ожидаемый ответ указан в waitingFor. Для сценария совпадение даёт 0 даже при ожидаемой ошибке графа. Для повтора используйте тот же seed (по умолчанию 0). Пробы missing-response, foreign-attempt и deadline намеренно дают 1.",
+            "errors":"В --json поле waitingFor описывает ожидаемый ответ. Для сценария код 0 означает совпадение с ожиданиями. Для повтора укажите тот же seed (по умолчанию 0).",
             "scenarios":scenarios
         }),
         _ => return Err(format!("unknown topic {topic}. See autopilot get commands")),
     };
 
     data["exitCodes"] = json!(EXITS);
+
+    if !machine && matches!(topic, "plan" | "run" | "simulate") {
+        let details = if topic == "simulate" {
+            "Список сценариев"
+        } else {
+            "Схемы JSON"
+        };
+
+        let mut text = format!(
+            "{}\n{}\n\n  {}\n\n",
+            data["usage"].as_str().unwrap(),
+            data["result"].as_str().unwrap(),
+            data["example"].as_str().unwrap()
+        );
+        for field in ["queue", "keys"] {
+            if let Some(line) = data[field].as_str() {
+                writeln!(text, "{line}").unwrap();
+            }
+        }
+
+        writeln!(text, "{}", data["errors"].as_str().unwrap()).unwrap();
+        writeln!(text, "Коды выхода — {EXITS}").unwrap();
+        write!(text, "{details} — autopilot get {topic} --json").unwrap();
+        return Ok(Value::String(text));
+    }
+
     Ok(data)
 }
 

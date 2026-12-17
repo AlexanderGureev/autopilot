@@ -18,7 +18,7 @@ use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use signal_hook::{
-    consts::{SIGCHLD, SIGINT, SIGTERM},
+    consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
 };
 
@@ -380,7 +380,7 @@ impl Processes {
             run_id,
             root,
             providers,
-            signals: Signals::new([SIGINT, SIGTERM, SIGCHLD])?,
+            signals: Signals::new([SIGINT, SIGTERM, SIGHUP, SIGCHLD])?,
             running: Map::new(),
             ready: VecDeque::new(),
             cancelling: false,
@@ -395,7 +395,7 @@ impl Processes {
                 && self
                     .signals
                     .pending()
-                    .any(|s| matches!(s, SIGINT | SIGTERM))
+                    .any(|s| matches!(s, SIGINT | SIGTERM | SIGHUP))
             {
                 self.cancelling = true;
                 return Ok(Some(Event::Cancel));

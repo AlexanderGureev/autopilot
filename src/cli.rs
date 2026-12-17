@@ -6,7 +6,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
-use crate::app::{Plan, Resolved};
+use crate::app::{Operation, Plan, Resolved};
 
 #[derive(Parser)]
 #[command(
@@ -29,11 +29,11 @@ pub(crate) enum Command {
         topic: Option<String>,
         name: Option<String>,
     },
-    /// Доступные назначения в текущей ветке
+    /// Показать доступные спеки текущей ветки
     Available,
     /// Показать очередь
     Queue,
-    /// Включить поручения в план без запуска
+    /// Добавить задачи в очередь без запуска
     Add {
         specs: Vec<String>,
         #[arg(long)]
@@ -72,7 +72,7 @@ pub(crate) enum Command {
         #[arg(long)]
         graph: bool,
     },
-    /// Выполнить доверенные команды проекта
+    /// Запустить задачи и открыть очередь или граф в терминале
     Run {
         #[arg(long)]
         workflow: Option<String>,
@@ -102,7 +102,7 @@ pub(crate) enum Control {
         #[arg(long)]
         run: Option<String>,
     },
-    /// Наблюдать за графом и очередью из второго терминала
+    /// Наблюдать за очередью и графом задачи из второго терминала
     Watch {
         #[arg(long, conflicts_with = "run")]
         workflow: Option<String>,
@@ -305,7 +305,7 @@ pub(crate) fn print_result(
 ) -> u8 {
     let mut envelope = json!({"version":1,"command":command});
 
-    if let Some(id) = run_id {
+    if let Some(id) = &run_id {
         envelope["runId"] = json!(id);
     }
 
@@ -326,15 +326,7 @@ pub(crate) fn print_result(
     let exit = match result {
         Ok((code, data)) => {
             if !machine {
-                if data["progress"].is_object()
-                    && matches!(command, "status" | "queue" | "wait" | "pause" | "stop")
-                {
-                    println!("{}", summary(&data));
-                } else if let Some(text) = data.as_str() {
-                    println!("{text}");
-                } else {
-                    print_text(&data, 0);
-                }
+                print_human(command, &data, run_id.as_deref());
             }
 
             envelope["data"] = data;
@@ -357,6 +349,73 @@ pub(crate) fn print_result(
         println!("{envelope}");
     }
     exit
+}
+
+fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
+    if let Some(text) = data.as_str() {
+        println!("{text}");
+        return;
+    }
+
+    match command {
+        "status" if data["state"] == "absent" => println!("Сохранённых запусков нет."),
+        "run" | "resume" | "stop" | "status" | "queue" | "wait" | "pause" => {
+            let status = data.get("status").unwrap_or(data);
+            println!("{}", summary(status));
+
+            if let Some(id) = run_id
+                && let Some(outputs) = data["state"]["result"]["outputs"].as_object()
+            {
+                let job = data["plan"]["jobId"].as_str().unwrap();
+                print_outputs(outputs, job, id);
+            }
+        }
+        "simulate" => print_simulation(data),
+        _ => print_text(data, 0),
+    }
+}
+
+fn print_outputs(outputs: &serde_json::Map<String, Value>, job: &str, run_id: &str) {
+    let mut shortened = false;
+    for (name, material) in outputs {
+        let value = material["value"].to_string();
+        if let Some((end, _)) = value.char_indices().nth(80) {
+            println!("  {name} = {}…", &value[..end]);
+            shortened = true;
+        } else {
+            println!("  {name} = {value}");
+        }
+    }
+
+    if shortened {
+        println!("Полный результат → autopilot inspect {job} --run {run_id} --json");
+    }
+}
+
+fn print_simulation(data: &Value) {
+    if let Some(name) = data["scenario"].as_str() {
+        println!("✓ Сценарий {name} пройден  ·  seed {}", data["seed"]);
+        return;
+    }
+
+    println!(
+        "Симуляция {}  ·  программы не запускались",
+        data["plan"]["workflow"].as_str().unwrap()
+    );
+
+    let waiting = &data["waitingFor"];
+    if let Some(node) = waiting["action"]["nodeId"].as_str() {
+        println!(
+            "Шаг {node} ждёт результата программы ({})",
+            waiting["expected"].as_str().unwrap()
+        );
+    } else {
+        let result = &data["state"]["result"];
+        let outcome = result["reason"]
+            .as_str()
+            .or_else(|| result["status"].as_str());
+        println!("{}", outcome.unwrap());
+    }
 }
 
 fn label(progress: &Value) -> String {
@@ -384,17 +443,30 @@ fn label(progress: &Value) -> String {
 }
 
 fn summary_title(data: &Value) -> String {
-    format!(
-        "{}  ·  исполнителей {}",
-        label(&data["progress"]),
-        data["counts"]["active"]
-    )
+    let mut title = label(&data["progress"]);
+    let counts = &data["counts"];
+
+    if data["target"].is_null() {
+        write!(title, "  ·  {}", data["workflow"].as_str().unwrap()).unwrap();
+        if data["progress"]["kind"] == "completed" {
+            return format!(
+                "{title}  ·  выполнено шагов {} из {}",
+                counts["succeeded"], counts["nodes"]
+            );
+        }
+    }
+
+    format!("{title}  ·  исполнителей {}", counts["active"])
 }
 
 fn summary(data: &Value) -> String {
     let mut text = summary_title(data);
-    for key in ["jobs", "audits"] {
-        for job in data[key].as_array().into_iter().flatten() {
+
+    if !data["target"].is_null() {
+        for job in ["jobs", "audits"]
+            .into_iter()
+            .flat_map(|key| data[key].as_array().into_iter().flatten())
+        {
             write!(
                 text,
                 "\n{}  {}  {}",
@@ -404,12 +476,18 @@ fn summary(data: &Value) -> String {
             )
             .unwrap();
             for field in ["priority", "spec", "input", "dependencies", "group"] {
-                if !job[field].is_null() {
-                    write!(text, "  {field}={}", job[field]).unwrap();
+                if job[field].is_null()
+                    || job[field].as_array().is_some_and(Vec::is_empty)
+                    || field == "priority"
+                        && data["jobs"].as_array().is_some_and(|jobs| jobs.len() == 1)
+                {
+                    continue;
                 }
+                write!(text, "  {field}={}", job[field]).unwrap();
             }
         }
     }
+
     for action in data["executors"].as_array().unwrap() {
         write!(
             text,
@@ -419,6 +497,7 @@ fn summary(data: &Value) -> String {
         )
         .unwrap();
     }
+
     for item in data["notifications"].as_array().into_iter().flatten() {
         if item["delivery"]["status"] != "delivered" {
             write!(
@@ -429,6 +508,7 @@ fn summary(data: &Value) -> String {
             .unwrap();
         }
     }
+
     if let Some(reason) = data["resolution"].as_str() {
         write!(text, "\n{reason}").unwrap();
     }
@@ -442,6 +522,7 @@ fn summary(data: &Value) -> String {
             .filter(|s| *s != "--json");
         write!(text, "\n→ autopilot {}", shlex::try_join(fields).unwrap()).unwrap();
     }
+
     text
 }
 
@@ -471,26 +552,56 @@ fn print_text(data: &Value, depth: usize) {
     }
 }
 
-pub(crate) fn render(plan: &Plan, graph: bool) -> String {
-    let mut text = format!(
-        "{}  •  {}@{}  •  job {}\nmaxParallel = {}   resources = {:?}\n",
-        plan.workspace,
-        plan.workflow,
-        plan.version,
-        plan.job_id,
-        plan.execution.max_parallel,
-        plan.resources
-    );
+#[derive(Clone, Copy, PartialEq)]
+enum PlanView {
+    Text,
+    Graph,
+    Launch,
+}
 
-    writeln!(text, "inputs = {}", json!(plan.inputs)).unwrap();
-    text.push_str(
-        "Программы могут изменять файлы проекта и обращаться к доступным системе ресурсам.\n",
-    );
+pub(crate) fn render(plan: &Plan, graph: bool) -> String {
+    render_plan(
+        plan,
+        if graph {
+            PlanView::Graph
+        } else {
+            PlanView::Text
+        },
+    )
+}
+
+pub(crate) fn launch_plan(plan: &Plan) -> String {
+    render_plan(plan, PlanView::Launch)
+}
+
+fn render_plan(plan: &Plan, view: PlanView) -> String {
+    let mut text = if view == PlanView::Launch {
+        format!("Запуск {}\n", plan.workflow)
+    } else {
+        let title = match &plan.queue {
+            Some(q) => format!("План очереди  ·  задач {}", q.jobs.len() + q.audits.len()),
+            None => format!(
+                "План {}@{}  ·  задача {}",
+                plan.workflow, plan.version, plan.job_id
+            ),
+        };
+        format!(
+            "{title}  ·  лимит параллельных шагов {}\nКаталог  {}\n",
+            plan.execution.max_parallel, plan.workspace
+        )
+    };
+
+    if !plan.resources.is_empty() {
+        writeln!(text, "resources = {:?}", plan.resources).unwrap();
+    }
+    if !plan.inputs.is_empty() {
+        writeln!(text, "inputs = {}", json!(plan.inputs)).unwrap();
+    }
 
     if let Some(q) = &plan.queue {
         writeln!(text,"target = {}  revision = {}  autoMerge = {}  order = {:?}\naudits = {}  implementation = {}  resolve = {:?}",q.target.branch,q.revision,q.auto_merge,q.order,json!(q.audits),json!(q.implementation),q.resolve).unwrap();
     }
-    render_group(&mut text, plan, None, graph);
+    render_group(&mut text, plan, None, view);
 
     for (author, review) in &plan.reviews {
         writeln!(
@@ -507,27 +618,60 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
         writeln!(text, "{source} → outputs.{port}").unwrap();
     }
 
+    text.push_str("Программы могут изменять файлы проекта и использовать ресурсы системы.\n");
+
     text
 }
 
-fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, graph: bool) {
-    for (id, step) in &plan.nodes {
-        if step.parent.as_deref() != parent {
-            continue;
-        }
+fn command_line(argv: &[String]) -> String {
+    if argv.iter().any(|arg| arg.contains(char::is_control)) {
+        return format!("{argv:?}");
+    }
 
+    shlex::try_join(argv.iter().map(String::as_str)).unwrap()
+}
+
+fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, view: PlanView) {
+    let graph = view == PlanView::Graph;
+    let steps = plan
+        .nodes
+        .iter()
+        .filter(|(_, step)| step.parent.as_deref() == parent);
+    let width = steps
+        .clone()
+        .map(|(id, _)| id.len())
+        .max()
+        .unwrap_or(0)
+        .min(24);
+
+    for (id, step) in steps {
         let def = &plan.definitions[&step.uses];
-        let group = matches!(def.operation, crate::app::Operation::Workflow { .. });
-        let label = format!("{id}  [{}]", step.uses);
-
-        if graph && group {
-            writeln!(text, "\n<details><summary>{label}</summary>\n").unwrap();
-        } else {
-            writeln!(text, "\n{label}").unwrap();
-        }
-
+        let group = matches!(def.operation, Operation::Workflow { .. });
         let mut lines = String::new();
-        writeln!(lines, "  {}", json!(def.operation)).unwrap();
+
+        if graph {
+            let label = format!("{id}  [{}]", step.uses);
+            if group {
+                writeln!(text, "\n<details><summary>{label}</summary>\n").unwrap();
+            } else {
+                writeln!(text, "\n{label}").unwrap();
+            }
+            writeln!(lines, "  {}", json!(def.operation)).unwrap();
+        } else {
+            let action = match &def.operation {
+                Operation::Command { argv } => command_line(argv),
+                Operation::External { argv } => format!("external  {}", command_line(argv)),
+                Operation::Approval => "согласование".into(),
+                Operation::Workflow { workflow } => format!("процесс {workflow}"),
+                Operation::Local | Operation::Agent { .. } => json!(def.operation).to_string(),
+            };
+
+            write!(text, "  {id:width$}  {action}").unwrap();
+            if view == PlanView::Text || def.operation.argv().is_none() {
+                write!(text, "  [{}]", step.uses).unwrap();
+            }
+            text.push('\n');
+        }
 
         if let Some(q) = &plan.queue
             && let Some(route) = q.routes.get(id)
@@ -557,13 +701,17 @@ fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, graph: boo
         }
 
         for after in &step.after {
-            writeln!(lines, "  {after} → {id} (after)").unwrap();
+            if view == PlanView::Launch {
+                writeln!(lines, "  Порядок  {after} → {id}").unwrap();
+            } else {
+                writeln!(lines, "  {after} → {id} (after)").unwrap();
+            }
         }
         if let Some(w) = &step.when {
             writeln!(lines, "  {} → {id} (when == {})", w.from, w.eq).unwrap();
         }
-        if !step.needs.is_empty() {
-            writeln!(lines, "  waits for {:?}", step.needs).unwrap();
+        for required in step.needs.difference(&step.after) {
+            writeln!(lines, "  {id} ждёт {required}").unwrap();
         }
 
         for (port, source) in &step.exports {
@@ -585,7 +733,7 @@ fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, graph: boo
         }
 
         if group {
-            render_group(text, plan, Some(id), graph);
+            render_group(text, plan, Some(id), view);
             if graph {
                 text.push_str("\n</details>\n");
             }

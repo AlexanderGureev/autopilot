@@ -274,6 +274,8 @@ pub(super) fn route(s: &Sandbox) {
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 2);
     assert!(git(s, &["branch", "--list", "autopilot/*"]).is_empty());
     assert_eq!(s.cli(&["status"], 0)["data"]["state"], "succeeded");
+
+    super::terminal::completed_queue(s);
 }
 
 pub(super) fn preflight(s: &Sandbox) {

@@ -7,7 +7,7 @@ pub(crate) mod specs;
 mod view;
 pub(crate) mod work;
 
-use crate::core::{State, decide};
+use crate::core::{Mode, State, decide};
 
 pub(crate) trait Storage {
     fn read(&self, id: &str) -> Result<Session, String>;
@@ -131,7 +131,7 @@ impl Session {
         }
     }
 
-    fn durations(&self, now: u64) -> Map<u64> {
+    pub(crate) fn durations(&self, now: u64) -> Map<u64> {
         let mut durations = self.active_ms.clone();
         let delta = self.active_delta(now);
         if delta != 0 {
@@ -302,8 +302,19 @@ impl Session {
         id: &str,
         command: Event,
     ) -> Result<(), String> {
+        self.execute_observed(runtime, db, id, command, |_| false)
+    }
+
+    fn execute_observed(
+        &mut self,
+        runtime: &mut (impl Runtime + Recovery),
+        db: &mut Journal,
+        id: &str,
+        command: Event,
+        observe: impl FnMut(&Session) -> bool,
+    ) -> Result<(), String> {
         db.pending = Some(Vec::new());
-        let result = self.drive(runtime, db, id, command);
+        let result = self.drive(runtime, db, id, command, observe);
         self.collect(db, id, true);
         result
     }
@@ -314,6 +325,7 @@ impl Session {
         db: &mut Journal,
         id: &str,
         command: Event,
+        mut observe: impl FnMut(&Session) -> bool,
     ) -> Result<(), String> {
         let mut cursor = self.history.len();
         let old: Vec<_> = self.state.running().cloned().collect();
@@ -342,6 +354,7 @@ impl Session {
             self.dispatch(runtime, cursor)?;
             cursor = self.history.len();
 
+            let interactive = observe(self);
             if self.closed() {
                 return Ok(());
             }
@@ -359,13 +372,22 @@ impl Session {
             }
 
             let idle = self.state.running().all(|attempt| old.contains(attempt));
-            if idle && db.pending.as_ref().is_none_or(Vec::is_empty) {
+            // An attached operator can answer or resume in this session. Keep
+            // processing committed commands and cancellation even with no child.
+            let listening = interactive
+                && (self.state.mode == Mode::Paused
+                    || self.state.mode == Mode::Running && !self.state.requests.is_empty());
+            if idle && !listening && db.pending.as_ref().is_none_or(Vec::is_empty) {
                 return Ok(());
             }
 
             // While a channel is finishing, the lease still promises that
             // answers from another terminal will be picked up by this driver.
-            let poll = if idle { Poll::Pending } else { runtime.next()? };
+            let poll = if idle && !listening {
+                Poll::Pending
+            } else {
+                runtime.next()?
+            };
             match poll {
                 Poll::Ready(event) => self.apply(db, id, *event, runtime.now()?)?,
                 Poll::Pending => {

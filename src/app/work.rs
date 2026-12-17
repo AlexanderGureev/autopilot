@@ -29,18 +29,37 @@ impl<R, G> Environment<R, G> {
     }
 }
 
-fn program(w: &Work) -> bool {
-    matches!(
-        w.phase,
-        Phase::Prepare
-            | Phase::PrepareResolve
-            | Phase::PrepareBase
-            | Phase::Author
-            | Phase::Execute
-            | Phase::Verify
-            | Phase::Resolve
-            | Phase::Recheck
-    )
+pub(crate) enum Executor<'a> {
+    Git,
+    Command(&'a [String]),
+    Operation(&'a str),
+}
+
+// The live view and dispatch must agree even when a single step switches
+// between preparing a checkout, running a program and recording a snapshot.
+pub(crate) fn executor<'a>(plan: &'a Plan, id: &str, phase: Option<Phase>) -> Executor<'a> {
+    let Some(phase) = phase else {
+        return Executor::Operation(&plan.nodes[id].uses);
+    };
+
+    let queue = plan.queue.as_ref().unwrap();
+    match phase {
+        Phase::Prepare | Phase::PrepareBase | Phase::PrepareResolve => Executor::Command(
+            queue
+                .implementation
+                .as_ref()
+                .unwrap()
+                .prepare
+                .as_ref()
+                .unwrap(),
+        ),
+        Phase::Verify | Phase::Recheck => {
+            Executor::Command(&queue.implementation.as_ref().unwrap().verify)
+        }
+        Phase::Resolve => Executor::Operation(queue.resolve.as_deref().unwrap()),
+        Phase::Author | Phase::Execute => Executor::Operation(&plan.nodes[id].uses),
+        _ => Executor::Git,
+    }
 }
 
 impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
@@ -56,7 +75,8 @@ impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
             return self.processes.submit(plan, intent);
         };
         let path = self.git.path(plan, a);
-        if !program(w) {
+        let target = executor(plan, &a.node_id, Some(w.phase));
+        if matches!(target, Executor::Git) {
             let outcome = self
                 .git
                 .perform(plan, a)
@@ -74,35 +94,30 @@ impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
 
         let mut local = plan.clone();
         local.workspace = path;
-        let q = plan.queue.as_ref().unwrap();
         let node = local.nodes.get_mut(&a.node_id).unwrap();
-        if w.phase == Phase::Resolve {
-            node.uses = q.resolve.clone().unwrap();
-        }
-        let def = local.definitions.get_mut(&node.uses).unwrap();
-        match w.phase {
-            Phase::Prepare
-            | Phase::PrepareResolve
-            | Phase::PrepareBase
-            | Phase::Verify
-            | Phase::Recheck => {
-                let cfg = q.implementation.as_ref().unwrap();
-                let argv = if matches!(
-                    w.phase,
-                    Phase::Prepare | Phase::PrepareBase | Phase::PrepareResolve
-                ) {
-                    cfg.prepare.clone().unwrap()
-                } else {
-                    cfg.verify.clone()
+        match target {
+            Executor::Operation(uses) => {
+                node.uses = uses.into();
+                if w.phase == Phase::Author {
+                    local
+                        .definitions
+                        .get_mut(uses)
+                        .unwrap()
+                        .contract
+                        .outputs
+                        .clear();
+                }
+            }
+            Executor::Command(argv) => {
+                let def = local.definitions.get_mut(&node.uses).unwrap();
+                def.operation = Operation::Command {
+                    argv: argv.to_vec(),
                 };
-                def.operation = Operation::Command { argv };
                 def.contract.outputs.clear();
             }
-            Phase::Author => {
-                def.contract.outputs.clear();
-            }
-            _ => {}
+            Executor::Git => unreachable!(),
         }
+
         self.processes.submit(&local, intent)?;
         if let Some(tools) = PreparedTools::for_action(plan, a, local.workspace) {
             self.preparing.insert(a.attempt_id.clone(), tools);
@@ -139,7 +154,10 @@ impl<R: Recovery, G: Workspace> Recovery for Environment<R, G> {
             return self.processes.reconcile(plan, action);
         };
         let path = self.git.path(plan, action);
-        if program(w) {
+        if !matches!(
+            executor(plan, &action.node_id, Some(w.phase)),
+            Executor::Git
+        ) {
             let mut local = plan.clone();
             local.workspace = path;
             let mut event = self.processes.reconcile(&local, action)?;

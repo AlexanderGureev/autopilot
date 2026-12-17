@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::compiler::{Catalog, approvals, predecessors, reviews};
+use super::compiler::{Catalog, approvals, reviews};
 use super::development::{assignment, builtin, standalone};
 use super::engine::State;
 use super::model::*;
@@ -34,7 +34,7 @@ impl Queue {
         self.jobs
             .iter()
             .position(|j| j.job_id == key || j.spec_id() == Some(key))
-            .ok_or_else(|| format!("unknown job {key}"))
+            .ok_or_else(|| format!("Неизвестная задача {key}"))
     }
 
     fn edit(&mut self, catalog: &Catalog, state: &State, edit: Edit) -> Result<(), String> {
@@ -79,7 +79,7 @@ impl Queue {
                     }
                 }
                 if specs.is_empty() {
-                    let name = workflow.ok_or("standalone job needs --workflow")?;
+                    let name = workflow.ok_or("Для задачи без спеки укажите --workflow")?;
                     let direct = catalog.plan(String::new(), &name, input.as_deref())?;
                     if !self.jobs.iter().any(|j| {
                         j.spec.is_none()
@@ -323,7 +323,7 @@ impl Plan {
             }
             plan.instance(catalog, id, &j.workflow, inputs, q.dependencies(j)?)?;
         }
-        let before = predecessors(&plan)?;
+        let before = plan.predecessors()?;
         for j in &q.jobs {
             let id = &j.job_id;
             if j.spec.is_some() {
@@ -380,7 +380,7 @@ impl Plan {
         }
         approvals(&plan)?;
         reviews(&mut plan)?;
-        predecessors(&plan)?;
+        plan.predecessors()?;
         super::development::routes(&plan, &mut q);
         plan.queue = Some(q);
         Ok(plan)

@@ -198,7 +198,10 @@ pub(crate) fn finished(
         Outcome::Failed { message }
     } else if diagnostics.exit_code != Some(0) {
         Outcome::Failed {
-            message: format!("process exited with {:?}", diagnostics.exit_code),
+            message: match diagnostics.exit_code {
+                Some(code) => format!("процесс завершился с кодом {code}"),
+                None => "процесс завершился без кода выхода".into(),
+            },
         }
     } else if external {
         parse(&diagnostics.stdout).unwrap_or_else(|message| Outcome::Failed { message })

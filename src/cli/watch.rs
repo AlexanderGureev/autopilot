@@ -1,16 +1,86 @@
+mod frame;
+mod graph;
+mod marks;
+mod pages;
+mod paint;
+mod queue;
+mod view;
+
 use std::io::{self, IsTerminal, Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use serde_json::{Value, json};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
-use super::{Args, Command, Control, Decision, Failure, render, summary};
+use super::{Args, Command, Control, Decision, Failure, summary};
 use crate::app::{Names, Session};
+use graph::Graph;
+use paint::Canvas;
 
 fn io_error(e: impl std::fmt::Display) -> Failure {
     Failure::execution("watch", e.to_string())
+}
+
+fn interactive(machine: bool) -> bool {
+    !machine
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
+}
+
+// Called once after preflight and then between driver polls. Closing the
+// display never drops the driver or changes the result of the workflow.
+pub(crate) fn launch<'a>(
+    id: &'a str,
+    machine: bool,
+    mut apply: impl FnMut(Command, usize) -> Result<Value, Failure> + 'a,
+) -> impl FnMut(&Session) -> bool + 'a {
+    let mut screen = None;
+
+    move |s| {
+        if !s.state.begun() {
+            if interactive(machine) {
+                match Screen::open(true) {
+                    Ok(view) => screen = Some(view),
+                    Err(e) => eprintln!("Autopilot · {}", e.message),
+                }
+            }
+            if screen.is_none() {
+                eprint!("{}", super::launch_plan(&s.plan));
+            }
+        }
+
+        let Some(view) = screen.as_mut() else {
+            return false;
+        };
+        if s.closed() {
+            let rows = view.ui.result_rows(s, view.canvas());
+            drop(screen.take());
+            for row in rows {
+                println!("{row}");
+            }
+            return false;
+        }
+
+        match view.update(s, id, true, &mut apply) {
+            Ok(true) => return true,
+            Ok(false) => {
+                drop(screen.take());
+                if !s.state.finished() {
+                    eprintln!(
+                        "Выполнение продолжается. Для просмотра откройте ap watch --run {id}"
+                    );
+                }
+            }
+            Err(e) => {
+                drop(screen.take());
+                eprintln!("Autopilot · {}", e.message);
+            }
+        }
+        false
+    }
 }
 
 pub(crate) fn watch(
@@ -21,7 +91,7 @@ pub(crate) fn watch(
     mut refresh: impl FnMut(&mut Session) -> Result<bool, Failure>,
     mut apply: impl FnMut(Command, usize) -> Result<Value, Failure>,
 ) -> Result<(), Failure> {
-    if machine || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !interactive(machine) {
         let mut cursor = since;
         loop {
             let live = refresh(s)?;
@@ -50,58 +120,158 @@ pub(crate) fn watch(
     }
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
-    let terminal = Terminal::open().map_err(io_error)?;
-    let mut ui = Browser::default();
-    let mut last = String::new();
-    let mut input = io::stdin().lock();
+    let mut screen = Screen::open(false)?;
 
     while signals.pending().next().is_none() {
         let live = refresh(s)?;
-        let frame = ui.draw(s, id, live)?;
-        if frame != last {
-            write!(io::stdout(), "\x1b[H\x1b[2J{frame}").map_err(io_error)?;
-            io::stdout().flush().map_err(io_error)?;
-            last = frame;
-        }
-
-        let mut keys = [0; 512];
-        let n = input.read(&mut keys).map_err(io_error)?;
-        for &key in &keys[..n] {
-            if !ui.key(key, s, id, &mut apply) {
-                return Ok(());
-            }
+        if !screen.update(s, id, live, &mut apply)? {
+            break;
         }
     }
-    drop(terminal);
     Ok(())
 }
 
-struct Terminal(Termios);
+struct Screen {
+    saved: Termios,
+    ui: Browser,
+    previous: Vec<String>,
+    size: (u16, u16),
+    start: Instant,
+    receipts: usize,
+    last: Option<(usize, usize, bool)>,
+    color: bool,
+}
 
-impl Terminal {
-    fn open() -> io::Result<Self> {
-        let saved = termios::tcgetattr(io::stdin())?;
+impl Screen {
+    fn open(driver: bool) -> Result<Self, Failure> {
+        let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
         let mut mode = saved.clone();
         mode.make_raw();
         mode.special_codes[SpecialCodeIndex::VMIN] = 0;
-        mode.special_codes[SpecialCodeIndex::VTIME] = 2;
-        termios::tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
+        mode.special_codes[SpecialCodeIndex::VTIME] = u8::from(!driver);
+        termios::tcsetattr(io::stdin(), OptionalActions::Now, &mode).map_err(io_error)?;
 
-        let terminal = Self(saved);
-        write!(io::stdout(), "\x1b[?1049h\x1b[?25l")?;
-        Ok(terminal)
+        let screen = Self {
+            saved,
+            ui: Browser {
+                driver,
+                follow: true,
+                ..Browser::default()
+            },
+            previous: Vec::new(),
+            size: (0, 0),
+            start: Instant::now(),
+            receipts: 0,
+            last: None,
+            color: std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
+        };
+        write!(io::stdout(), "\x1b[?1049h\x1b[?25l").map_err(io_error)?;
+        Ok(screen)
+    }
+
+    // Two free columns on the right mirror the left margin. The last one
+    // also keeps a full line from wrapping in terminals with automatic margins.
+    fn canvas(&self) -> Canvas {
+        let (cols, rows) = self.size;
+        Canvas {
+            width: if cols == 0 {
+                78
+            } else {
+                usize::from(cols).saturating_sub(2).max(1)
+            },
+            height: if rows == 0 { 24 } else { usize::from(rows) },
+            color: self.color,
+        }
+    }
+
+    fn update(
+        &mut self,
+        s: &Session,
+        id: &str,
+        live: bool,
+        apply: &mut impl FnMut(Command, usize) -> Result<Value, Failure>,
+    ) -> Result<bool, Failure> {
+        let size = termios::tcgetwinsize(io::stdout()).map_err(io_error)?;
+        // A terminal notification can write to the same display via stderr.
+        // Repaint once the channel has returned its delivery receipt.
+        let reset = (size.ws_col, size.ws_row) != self.size || self.receipts != s.receipts.len();
+        // The intro plays once per screen. Later frames only matter while a
+        // driver works: the clock, spinners and the signal in the logo move.
+        let tick = (self.start.elapsed().as_millis() / paint::FRAME_MS) as usize;
+        let moving = live || tick < paint::INTRO;
+        let stamp = (
+            s.history.len(),
+            if moving { tick } else { paint::INTRO },
+            live,
+        );
+
+        if reset || self.last != Some(stamp) {
+            let mut output = Vec::new();
+            if reset {
+                output.extend_from_slice(b"\x1b[2J");
+                self.previous.clear();
+                self.size = (size.ws_col, size.ws_row);
+                self.receipts = s.receipts.len();
+            }
+            let rows = self.ui.draw(s, id, live, self.canvas(), tick)?;
+            for (i, line) in rows.iter().enumerate() {
+                if self.previous.get(i) != Some(line) {
+                    write!(output, "\x1b[{};1H{line}\x1b[K", i + 1).map_err(io_error)?;
+                }
+            }
+
+            if !output.is_empty() {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(&output)
+                    .and_then(|_| stdout.flush())
+                    .map_err(io_error)?;
+            }
+            self.previous = rows;
+            self.last = Some(stamp);
+        }
+
+        if self.ui.driver && !s.state.begun() {
+            return Ok(true);
+        }
+
+        let mut keys = [0; 512];
+        let n = match io::stdin().read(&mut keys) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(true),
+            result => result.map_err(io_error)?,
+        };
+        if n != 0 {
+            self.last = None;
+        } else if self.ui.escape != Escape::None {
+            if self.ui.escape == Escape::Start {
+                self.ui.back();
+                self.last = None;
+            }
+            self.ui.escape = Escape::None;
+        }
+        for &key in &keys[..n] {
+            if key == 3 && self.ui.driver {
+                // Raw mode disables VINTR. Use the usual process cancellation path.
+                nix::sys::signal::raise(nix::sys::signal::Signal::SIGINT).map_err(io_error)?;
+                break;
+            }
+            if !self.ui.key(key, s, id, live, apply) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
-impl Drop for Terminal {
+impl Drop for Screen {
     fn drop(&mut self) {
-        if let Err(e) = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.0) {
-            eprintln!("watch: {e}");
+        if let Err(e) = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.saved) {
+            eprintln!("Autopilot: {e}");
         }
         if let Err(e) =
-            write!(io::stdout(), "\x1b[?25h\x1b[?1049l").and_then(|_| io::stdout().flush())
+            write!(io::stdout(), "\x1b[0m\x1b[?25h\x1b[?1049l").and_then(|_| io::stdout().flush())
         {
-            eprintln!("watch: {e}");
+            eprintln!("Autopilot: {e}");
         }
     }
 }
@@ -110,10 +280,12 @@ impl Drop for Terminal {
 enum Page {
     #[default]
     Graph,
+    Queue,
     Overview,
     Plan,
     Details,
-    Question(String),
+    Help,
+    Question(Option<String>),
     Error(String),
 }
 
@@ -122,250 +294,188 @@ enum Prompt {
     Text(String),
 }
 
+#[derive(Default, PartialEq)]
+enum Escape {
+    #[default]
+    None,
+    Start,
+    Sequence,
+}
+
 #[derive(Default)]
 struct Browser {
+    driver: bool,
+    follow: bool,
+    graphs: Vec<Graph>,
+    revision: Option<usize>,
+    task: usize,
+    queue_scroll: usize,
+    return_to_queue: bool,
     page: Page,
     selected: String,
-    expanded: Names,
+    folded: Names,
     scroll: usize,
     prompt: Option<Prompt>,
     line: Vec<u8>,
     message: String,
-}
-
-fn safe(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
-        .collect()
-}
-
-fn lines(text: &str, width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    for line in safe(text).split('\n') {
-        let chars: Vec<_> = line.chars().collect();
-        rows.extend(chars.chunks(width).map(|s| s.iter().collect::<String>()));
-        if chars.is_empty() {
-            rows.push(String::new());
-        }
-    }
-    rows
-}
-
-fn details(view: &Value, node: &str) -> String {
-    let info = &view["nodes"][node];
-    let mut lines = vec![
-        format!(
-            "{}  {}  {}",
-            node, info["operation"], info["state"]["status"]
-        ),
-        format!("Ожидание {}  запрос {}", info["waits"], info["requestId"]),
-    ];
-    if let Some(reason) = info["state"]["reason"].as_str() {
-        lines.push(reason.into());
-    }
-    let review = &info["review"];
-    if let Some(author) = review["author"].as_str() {
-        lines.push(format!(
-            "Автор {author}  осталось доработок {} из {}",
-            review["remaining"], review["maxRepairs"]
-        ));
-        lines.push(format!(
-            "{}  ждём {}",
-            if review["current"] == true {
-                "Сдача"
-            } else {
-                "Прошлая сдача"
-            },
-            review["pending"]
-        ));
-        for (id, check) in review["verdicts"].as_object().unwrap() {
-            lines.push(format!(
-                "  {id}  {} v{}  accepted={}",
-                check["output"], check["version"], check["accepted"]
-            ));
-        }
-    }
-    lines.push(format!("План  {}  {}", info["executor"], info["planned"]));
-    lines.push(format!("Последняя попытка  {}", info["lastAttempt"]));
-    lines.push(format!("Состояние  {}", info["state"]));
-    if let Some(message) = info["message"].as_str() {
-        lines.push(message.into());
-    }
-    lines.join("\n")
+    escape: Escape,
 }
 
 impl Browser {
-    fn visible<'a>(&self, s: &'a Session) -> Vec<&'a String> {
-        let mut visit: Vec<_> = match &s.plan.queue {
-            Some(q) => q
-                .jobs
-                .iter()
-                .map(|job| &job.job_id)
-                .chain(q.audits.keys())
-                .collect(),
-            None => s
-                .plan
-                .nodes
-                .iter()
-                .filter_map(|(id, n)| n.parent.is_none().then_some(id))
-                .collect(),
+    // Draw and navigate the same set of tabs, including the different
+    // starting pages for a queue and a direct workflow.
+    fn tabs(&self) -> Vec<(u8, &'static str, bool)> {
+        let graph = (b'g', "Граф", matches!(self.page, Page::Graph));
+        let mut tabs = if self.revision.is_some() {
+            vec![(b'o', "Очередь", matches!(self.page, Page::Queue)), graph]
+        } else {
+            vec![graph, (b'o', "Сводка", matches!(self.page, Page::Overview))]
         };
-        visit.reverse();
-        let mut nodes = Vec::new();
-        while let Some(id) = visit.pop() {
-            nodes.push(id);
-            if self.expanded.contains(id) {
-                visit.extend(s.plan.nodes.iter().rev().filter_map(|(child, step)| {
-                    let parent = step
-                        .parent
-                        .as_deref()
-                        .or_else(|| s.plan.queue.as_ref().map(|_| s.plan.job(child)));
-                    (child != id && parent == Some(id)).then_some(child)
-                }));
-            }
+        tabs.extend([
+            (b'f', "План", matches!(self.page, Page::Plan)),
+            (b'd', "Детали", matches!(self.page, Page::Details)),
+            (b'?', "Вопросы", matches!(self.page, Page::Question(_))),
+        ]);
+
+        tabs.retain(|&(key, _, _)| self.available(key));
+        match self.page {
+            Page::Help => tabs.push((b'h', "Помощь", true)),
+            Page::Error(_) => tabs.push((b'!', "Ошибка", true)),
+            _ => {}
         }
-        nodes
+
+        tabs
     }
 
-    fn draw(&mut self, s: &Session, id: &str, live: bool) -> Result<String, Failure> {
-        let size = termios::tcgetwinsize(io::stdout()).map_err(io_error)?;
-        let width = usize::from(size.ws_col).max(20) - 1;
-        let height = usize::from(size.ws_row).saturating_sub(5).max(1);
-        let nodes = self.visible(s);
-        let index = nodes.iter().position(|n| **n == self.selected).unwrap_or(0);
-        self.selected = nodes.get(index).map(|n| n.to_string()).unwrap_or_default();
+    fn available(&self, key: u8) -> bool {
+        match key {
+            b'g' => !self.graphs.is_empty(),
+            b'd' => self
+                .graphs
+                .get(self.task)
+                .is_some_and(|g| !g.rows.is_empty()),
+            _ => true,
+        }
+    }
 
-        let status = s.summary(id, live, crate::app::now()?);
-        let content = match &self.page {
-            Page::Graph => {
-                self.scroll = self
-                    .scroll
-                    .min(index)
-                    .max((index + 1).saturating_sub(height));
-                nodes
-                    .iter()
-                    .map(|&node| {
-                        let step = &s.plan.nodes[node];
-                        let marker = if s
-                            .plan
-                            .nodes
-                            .values()
-                            .any(|n| n.parent.as_ref() == Some(node))
-                        {
-                            if self.expanded.contains(node) {
-                                "−"
-                            } else {
-                                "+"
-                            }
-                        } else {
-                            " "
-                        };
-                        let focus = if node == &self.selected { ">" } else { " " };
-                        let state = json!(s.state.nodes[node]);
-                        let extra = s
-                            .state
-                            .waits
-                            .get(node)
-                            .map(String::as_str)
-                            .or_else(|| state["reason"].as_str())
-                            .unwrap_or("");
-                        let check = if step.check { " check" } else { "" };
-                        format!(
-                            "{focus}{marker} {node}  {}{check}  {}  {extra}",
-                            step.uses,
-                            state["status"].as_str().unwrap()
-                        )
-                        .replace('\n', " ")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+    fn adjacent_tab(&self, next: bool) -> u8 {
+        let tabs = self.tabs();
+        let at = tabs.iter().position(|(_, _, active)| *active).unwrap();
+        let offset = if next { 1 } else { tabs.len() - 1 };
+
+        tabs[(at + offset) % tabs.len()].0
+    }
+
+    fn layout(&mut self, s: &Session) -> Result<(), Failure> {
+        let revision = s.plan.queue.as_ref().map(|q| q.revision);
+        let first = self.graphs.is_empty() && self.revision.is_none();
+        if !first && self.revision == revision {
+            return Ok(());
+        }
+
+        let graphs = Graph::layout(&s.plan, &self.folded)?;
+        let current = self.graphs.get(self.task);
+        let index = current.and_then(|g| graphs.iter().position(|next| next.id == g.id));
+
+        if let Some(index) = index {
+            self.task = index;
+        } else {
+            self.select_task(self.task.min(graphs.len().saturating_sub(1)));
+            if revision.is_some() && (!first || graphs.len() != 1) {
+                self.page = Page::Queue;
             }
-            Page::Overview => summary(&status),
-            Page::Error(e) => e.clone(),
-            Page::Plan => render(&s.plan, false),
-            Page::Details => match s.inspect(&self.selected) {
-                Ok(view) => details(&view, &self.selected),
-                Err(e) => e,
-            },
-            Page::Question(key) => match s.show(key) {
-                Some(q) => format!(
-                    "{key}  {}\n{}\n{}",
-                    q["nodeId"],
-                    q["message"].as_str().unwrap(),
-                    serde_json::to_string_pretty(&q).map_err(io_error)?
-                ),
-                None => format!("{key} — запрос устарел"),
-            },
+        }
+
+        self.revision = revision;
+        self.graphs = graphs;
+        Ok(())
+    }
+
+    fn select_task(&mut self, index: usize) {
+        self.task = index;
+        self.follow = true;
+        self.selected.clear();
+        self.scroll = 0;
+    }
+
+    fn adjacent_task(&mut self, next: bool) {
+        let index = if next {
+            self.task + 1
+        } else {
+            self.task.saturating_sub(1)
         };
 
-        let rows = if matches!(self.page, Page::Graph) {
-            safe(&content)
-                .lines()
-                .map(|r| r.chars().take(width).collect())
-                .collect()
-        } else {
-            lines(&content, width)
-        };
-        self.scroll = self.scroll.min(rows.len().saturating_sub(height));
-        let mut frame = vec![format!(
-            "{}  #{}  watch {id}",
-            super::summary_title(&status),
-            s.history.len()
-        )];
-        frame.extend(rows.into_iter().skip(self.scroll).take(height));
-        frame.resize(height + 1, String::new());
+        if index != self.task && index < self.graphs.len() {
+            self.select_task(index);
+            self.message.clear();
+        }
+    }
 
-        frame.push(
-            "j/k выбор или прокрутка   Enter раскрыть   d детали/why   g граф   q выход".into(),
-        );
-        frame.push("o сводка   f план   ? вопрос/следующий   t текст   p пауза".into());
-        let edits = if s.plan.queue.is_some() {
-            "   add / move / remove"
+    fn back(&mut self) {
+        if self.prompt.take().is_some() {
+            self.line.clear();
         } else {
-            ""
-        };
-        frame.push(format!(": команда   answer ID --approve / --reject{edits}"));
-        frame.push(if let Some(prompt) = &self.prompt {
-            let prefix = match prompt {
-                Prompt::Text(_) => "Ответ> ",
-                Prompt::Command(_) => ":",
+            self.page = match self.page {
+                Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
+                Page::Details => Page::Graph,
+                _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
+                _ => Page::Graph,
             };
-            let line = format!("{prefix}{}_", String::from_utf8_lossy(&self.line));
-            line.chars()
-                .skip(line.chars().count().saturating_sub(width))
-                .collect()
-        } else {
-            self.message.clone()
-        });
-        Ok(frame
-            .iter()
-            .map(|r| {
-                safe(r)
-                    .replace('\n', " ")
-                    .chars()
-                    .take(width)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n"))
+            self.scroll = 0;
+            self.message.clear();
+        }
     }
 
     fn key(
         &mut self,
-        key: u8,
+        mut key: u8,
         s: &Session,
         id: &str,
+        live: bool,
         apply: &mut impl FnMut(Command, usize) -> Result<Value, Failure>,
     ) -> bool {
         if key == 3 || key == 4 {
             return false;
         }
+
+        if key == 27 {
+            if self.escape == Escape::Start {
+                self.back();
+            }
+            self.escape = Escape::Start;
+            return true;
+        }
+
+        let mut switching_tabs = false;
+        match self.escape {
+            Escape::Start if matches!(key, b'[' | b'O') => {
+                self.escape = Escape::Sequence;
+                return true;
+            }
+            Escape::Start => {
+                self.escape = Escape::None;
+                self.back();
+            }
+            Escape::Sequence => {
+                if !(0x40..=0x7e).contains(&key) {
+                    return true;
+                }
+                self.escape = Escape::None;
+                key = match key {
+                    b'A' if self.prompt.is_none() => b'k',
+                    b'B' if self.prompt.is_none() => b'j',
+                    b'C' | b'D' if self.prompt.is_none() => {
+                        switching_tabs = true;
+                        self.adjacent_tab(key == b'C')
+                    }
+                    _ => return true,
+                };
+            }
+            Escape::None => {}
+        }
+
         if self.prompt.is_some() {
             match key {
-                27 => {
-                    self.prompt = None;
-                    self.line.clear();
-                }
                 8 | 127 => {
                     self.line.pop();
                     while std::str::from_utf8(&self.line).is_err() {
@@ -387,60 +497,101 @@ impl Browser {
             return true;
         }
 
+        if matches!(self.page, Page::Queue | Page::Graph | Page::Details) {
+            self.return_to_queue = matches!(self.page, Page::Queue);
+        }
+
         match key {
             b'q' => return false,
+            b'j' | b'k' if matches!(self.page, Page::Queue) => self.adjacent_task(key == b'j'),
+            b'\r' | b'\n' if matches!(self.page, Page::Queue) && !self.graphs.is_empty() => {
+                self.page = Page::Graph;
+                self.follow = true;
+                self.scroll = 0;
+                self.message.clear();
+            }
             b'j' | b'k' if matches!(self.page, Page::Graph) => {
-                let nodes = self.visible(s);
-                let at = nodes.iter().position(|n| **n == self.selected).unwrap_or(0);
-                if let Some(node) = nodes.get(if key == b'j' {
+                let rows = &self.graphs[self.task].rows;
+                let at = rows.iter().position(|n| n.id == self.selected).unwrap_or(0);
+                if let Some(node) = rows.get(if key == b'j' {
                     at + 1
                 } else {
                     at.saturating_sub(1)
                 }) {
-                    self.selected = node.to_string();
+                    self.selected = node.id.clone();
+                    self.follow = false;
+                    self.message.clear();
                 }
             }
             b'j' => self.scroll += 1,
             b'k' => self.scroll = self.scroll.saturating_sub(1),
-            b'\r' | b'\n' if matches!(self.page, Page::Graph) => {
-                if !self.expanded.remove(&self.selected) {
-                    self.expanded.insert(self.selected.clone());
+            b'\r' | b'\n' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
+                self.follow = false;
+                if s.plan.is_call(&self.selected) {
+                    if !self.folded.remove(&self.selected) {
+                        self.folded.insert(self.selected.clone());
+                    }
+                    match Graph::layout(&s.plan, &self.folded) {
+                        Ok(graphs) => self.graphs = graphs,
+                        Err(message) => self.page = Page::Error(message),
+                    }
+                } else {
+                    self.page = Page::Details;
+                    self.scroll = 0;
                 }
             }
-            b'p' => self.result(apply(
-                Command::Saved(Control::Pause {
-                    run: Some(id.into()),
-                }),
-                0,
-            )),
+            b'p' if live && !s.closed() => {
+                let run = Some(id.into());
+                let cmd = if s.state.paused() {
+                    Control::Resume { run }
+                } else {
+                    Control::Pause { run }
+                };
+                self.result(apply(Command::Saved(cmd), 0));
+            }
             b':' => {
                 self.prompt = Some(Prompt::Command(
                     s.plan.queue.as_ref().map_or(0, |q| q.revision),
                 ))
             }
-            b't' => {
-                if let Page::Question(key) = &self.page {
-                    self.prompt = Some(Prompt::Text(key.clone()));
+            b't' | b'a' | b'r' => {
+                if let Page::Question(Some(request)) = &self.page
+                    && let Some(question) = s.show(request)
+                {
+                    if key == b't' && question["kind"] == "question" {
+                        self.prompt = Some(Prompt::Text(request.clone()));
+                    } else if key != b't' && question["kind"] == "approval" {
+                        let decision = if key == b'a' { "--approve" } else { "--reject" };
+                        self.line = format!("answer {request} {decision}").into_bytes();
+                        self.prompt = Some(Prompt::Command(0));
+                    }
                 }
             }
             _ => {
                 self.page = match key {
-                    b'g' => Page::Graph,
+                    b'g' if self.available(key) => {
+                        if !switching_tabs {
+                            self.follow = true;
+                        }
+                        Page::Graph
+                    }
                     b'f' => Page::Plan,
-                    b'd' => Page::Details,
+                    b'd' if self.available(key) => {
+                        self.follow = false;
+                        Page::Details
+                    }
+                    b'o' if self.revision.is_some() => Page::Queue,
                     b'o' => Page::Overview,
+                    b'h' => Page::Help,
                     b'?' => {
-                        let keys = &s.state.requests;
-                        let Some(first) = keys.keys().next().filter(|_| !s.closed()) else {
-                            self.message = "Нет открытых запросов".into();
-                            return true;
-                        };
-                        let next = if let Page::Question(last) = &self.page {
-                            keys.keys().find(|k| *k > last).unwrap_or(first)
+                        let mut keys = s.state.requests.keys().filter(|_| !s.closed());
+                        let next = if let Page::Question(Some(last)) = &self.page {
+                            keys.clone().find(|k| *k > last)
                         } else {
-                            first
+                            None
                         };
-                        Page::Question(next.clone())
+
+                        Page::Question(next.or_else(|| keys.next()).cloned())
                     }
                     _ => return true,
                 };
@@ -454,16 +605,22 @@ impl Browser {
     fn result(&mut self, result: Result<Value, Failure>) {
         self.message = match result {
             Ok(data) if data["accepted"] == true => {
-                format!("OK  needsResume={}", data["needsResume"])
+                self.back();
+                self.follow = true;
+                if data["needsResume"] == true {
+                    "Ответ принят · для продолжения выполните ap resume".into()
+                } else {
+                    "Ответ принят".into()
+                }
             }
             Ok(data) if data["queue"].is_object() => {
-                format!("OK  revision {}", data["queue"]["revision"])
+                format!("Очередь обновлена · версия {}", data["queue"]["revision"])
             }
-            Ok(data) => format!("OK  {}", data["mode"]),
+            Ok(_) => String::new(),
             Err(e) => {
                 self.scroll = 0;
                 self.page = Page::Error(e.message);
-                "Ошибка · g вернуться к графу".into()
+                "Ошибка · Esc назад".into()
             }
         };
     }
@@ -509,7 +666,7 @@ impl Browser {
                 run,
                 decision,
             }) => {
-                if !matches!(&self.page, Page::Question(key) if key == request)
+                if !matches!(&self.page, Page::Question(Some(key)) if key == request)
                     || run.as_deref().is_some_and(|r| r != id)
                     || s.show(request).is_none()
                 {

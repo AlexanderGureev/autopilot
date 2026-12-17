@@ -586,49 +586,51 @@ fn ports(inputs: Values, outputs: Values) -> Result<Contract, String> {
     })
 }
 
-// Waiting for a call waits for all its children. Entering a child, on the
-// other hand, only waits for the prerequisites of that call.
-pub(super) fn predecessors(plan: &Plan) -> Result<Map<Names>, String> {
-    let mut edges = Map::new();
+impl Plan {
+    // Waiting for a call waits for all its children. Entering a child, on the
+    // other hand, only waits for the prerequisites of that call.
+    pub(crate) fn predecessors(&self) -> Result<Map<Names>, String> {
+        let mut edges = Map::new();
 
-    for (id, step) in &plan.nodes {
-        let mut deps = step.needs.clone();
-        let mut parent = step.parent.as_ref();
+        for (id, step) in &self.nodes {
+            let mut deps = step.needs.clone();
+            let mut parent = step.parent.as_ref();
 
-        while let Some(p) = parent {
-            deps.extend(plan.nodes[p].needs.iter().cloned());
-            parent = plan.nodes[p].parent.as_ref();
+            while let Some(p) = parent {
+                deps.extend(self.nodes[p].needs.iter().cloned());
+                parent = self.nodes[p].parent.as_ref();
+            }
+
+            for dep in deps.clone() {
+                let prefix = format!("{dep}/");
+                deps.extend(
+                    self.nodes
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned(),
+                );
+            }
+            edges.insert(id.clone(), deps);
         }
 
-        for dep in deps.clone() {
-            let prefix = format!("{dep}/");
-            deps.extend(
-                plan.nodes
-                    .keys()
-                    .filter(|k| k.starts_with(&prefix))
-                    .cloned(),
-            );
+        let mut resolved: Map<Names> = Map::new();
+        while !edges.is_empty() {
+            let Some(id) = edges
+                .iter()
+                .find(|(_, deps)| deps.iter().all(|p| resolved.contains_key(p)))
+                .map(|(id, _)| id.clone())
+            else {
+                return Err(format!("cyclic review wait among {:?}", edges.keys()));
+            };
+
+            let mut deps = edges.remove(&id).unwrap();
+            for dep in deps.clone() {
+                deps.extend(resolved[&dep].iter().cloned());
+            }
+            resolved.insert(id, deps);
         }
-        edges.insert(id.clone(), deps);
+        Ok(resolved)
     }
-
-    let mut resolved: Map<Names> = Map::new();
-    while !edges.is_empty() {
-        let Some(id) = edges
-            .iter()
-            .find(|(_, deps)| deps.iter().all(|p| resolved.contains_key(p)))
-            .map(|(id, _)| id.clone())
-        else {
-            return Err(format!("cyclic review wait among {:?}", edges.keys()));
-        };
-
-        let mut deps = edges.remove(&id).unwrap();
-        for dep in deps.clone() {
-            deps.extend(resolved[&dep].iter().cloned());
-        }
-        resolved.insert(id, deps);
-    }
-    Ok(resolved)
 }
 
 pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
@@ -668,7 +670,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
     if by_author.is_empty() {
         return Ok(());
     }
-    let before = predecessors(plan)?;
+    let before = plan.predecessors()?;
 
     for (author, mut pending) in by_author {
         let checks: Names = pending.keys().cloned().collect();
@@ -732,7 +734,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
         );
     }
 
-    predecessors(plan)?;
+    plan.predecessors()?;
     Ok(())
 }
 

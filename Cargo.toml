@@ -28,8 +28,10 @@ signal-hook = "0.4"
 tempfile = "3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.11.3"
+unicode-width = { version = "0.2", default-features = false }
 
 [dev-dependencies]
+nix = { version = "0.31", features = ["term"] }
 proc-macro2 = "1"
 syn = { version = "2", features = ["full", "visit"] }
 

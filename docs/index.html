@@ -430,7 +430,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
           <p class="sr-only" role="status"></p>
         </div>
       </div>
-      <p class="footnote">Браузер проверяет часть правил и&nbsp;не запускает команды и&nbsp;агентов. Для полной проверки используйте <code>autopilot plan</code>. В&nbsp;примере разработки проверьте назначение без записи в&nbsp;очередь командой <code>autopilot add 010 --workflow implement-heavy --dry-run</code>.</p>
+      <p class="footnote">Браузер проверяет часть правил и&nbsp;не запускает команды и&nbsp;агентов. Для полной проверки используйте <code>autopilot plan</code>. В&nbsp;примере разработки проверьте задачу без записи в&nbsp;очередь командой <code>autopilot add 010 --workflow implement-heavy --dry-run</code>.</p>
     </section>
 
     <section id="resume" class="resume frame" aria-labelledby="resume-title">
@@ -439,7 +439,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
         <h2 id="resume-title">Можно выдернуть шнур<i>.</i></h2>
         <p class="lead">Autopilot записывает каждое решение в&nbsp;локальную базу до того, как действовать. После сбоя <code>resume</code> сверит, что успело завершиться, и&nbsp;продолжит с&nbsp;того же места. Если исход шага неизвестен, Autopilot не станет повторять его вслепую, а&nbsp;спросит вас.</p>
         <dl class="extras">
-          <div><dt>watch</dt><dd>Следите за запуском и отвечайте на вопросы из второго терминала.</dd></div>
+          <div><dt>watch</dt><dd>Следите за очередью, открывайте графы задач и отвечайте на вопросы из второго терминала.</dd></div>
           <div><dt>notifications</dt><dd>Сигнал в терминал и на рабочий стол, когда нужно ваше решение.</dd></div>
           <div><dt>queue</dt><dd>Очередь задач из Markdown, которая превращается в коммиты.</dd></div>
           <div><dt>simulate</dt><dd>Прогон графа с виртуальным временем, без моделей и расходов.</dd></div>
@@ -471,7 +471,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
             <ol>
               <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS и&nbsp;Linux с&nbsp;glibc 2.39+ на ARM64 и&nbsp;x86-64. В&nbsp;Windows используйте WSL&nbsp;2. Скрипт проверит SHA-256 и&nbsp;положит CLI в&nbsp;<code>~/.local/bin</code>.</p></li>
               <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p>Скачайте пример. <code>plan</code> покажет шаги и&nbsp;связи, ничего не&nbsp;запуская. <code>test</code> ждёт <code>format</code>.</p></li>
-              <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p><code>run</code> выполнит оба шага, <code>status</code> покажет итог. Дальше&nbsp;— <code>examples/article</code> с&nbsp;агентами.</p></li>
+              <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p>Оба шага просто печатают свои имена. <code>✓ Completed</code> означает, что оба прошли. Полный отчёт сохранится в&nbsp;<code>run.json</code>.</p></li>
             </ol>
             <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases/latest"><svg><use href="#download"/></svg>Архивы выпуска <small>GitHub</small></a>
           </div>
@@ -500,7 +500,8 @@ inputs.document = { from = "approve.subject" }</code></pre>
   cd "./autopilot-$version/examples/checks"
   autopilot plan --workflow checks
 
-  autopilot run --workflow checks
+  printf 'Полный отчёт — %s/run.json\n' "$work"
+  autopilot run --workflow checks --json > "$work/run.json"
   autopilot status --workflow checks
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
@@ -511,7 +512,7 @@ autopilot 0.1.2
 Чтобы команда autopilot запускала эту версию, выполните
   echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; ~/.zshrc
   export PATH="$HOME/.local/bin:$PATH"</samp>
-<samp data-cwd="…/examples/checks">/…/examples/checks  •  checks@1  •  job 1
+<samp data-cwd="…/examples/checks">/…/examples/checks  •  checks@1  •  задача 1
 maxParallel = 1   resources = {}
 inputs = {}
 Программы могут изменять файлы проекта и обращаться к доступным системе ресурсам.
@@ -523,8 +524,9 @@ inputs = {}
   {"argv":["/bin/echo","test"],"kind":"command"}
   format → test (after)
   waits for {"format"}</samp>
-<samp>/…/examples/checks  •  checks@1  •  job 1
-<em>… план и история запуска</em>
+<samp>Полный отчёт — /…/tmp.autopilot/run.json
+/…/examples/checks  •  checks@1  •  задача 1
+<em>… тот же план перед выполнением</em>
 <ins>✓ Completed</ins>  ·  исполнителей 0
 1  checks  <ins>✓ Completed</ins></samp></pre>
               <pre class="screenful"><code></code></pre>

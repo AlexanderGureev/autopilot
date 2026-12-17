@@ -117,12 +117,18 @@ impl Session {
             return json!({"kind":"running","nodeId":step["nodeId"],"durationMs":step["durationMs"]});
         }
 
+        // A call stays active until its children finish. Its consumers
+        // (including cleanup) cannot explain what is holding up the call.
         let waits = self.state.waits.iter().filter(|(id, _)| belongs(id));
         if let Some((node, reason)) = waits.min_by_key(|(_, reason)| {
             reason
                 .strip_prefix("dependency ")
                 .or_else(|| reason.strip_prefix("call "))
-                .is_some_and(|parent| belongs(parent) && self.state.waits.contains_key(parent))
+                .is_some_and(|parent| {
+                    belongs(parent)
+                        && (self.state.waits.contains_key(parent)
+                            || matches!(self.state.nodes.get(parent), Some(Status::Active)))
+                })
         }) {
             return json!({"kind":"waiting","nodeId":node,"reason":reason});
         }

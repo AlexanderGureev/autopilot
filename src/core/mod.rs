@@ -8,7 +8,7 @@ mod source;
 
 pub(crate) use compiler::Catalog;
 pub(crate) use development::example;
-pub(crate) use engine::{State, decide};
+pub(crate) use engine::{Mode, State, decide};
 pub(crate) use model::*;
 
 pub(crate) use source::{Project, Workflow};

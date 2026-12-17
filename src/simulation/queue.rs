@@ -1524,6 +1524,25 @@ fn report(input: &str) -> Add {
 }
 
 fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
+    // The second author finishes first. Its candidate is waiting for the
+    // first delivery, even though its cleanup is also waiting for the call.
+    let mut delivery = begin(c, add(&["010", "009a"]))?;
+    while let Some((node, _)) = delivery.state.nodes.iter().find(|(id, status)| {
+        delivery.plan.job(id) == "J2" && matches!(status, Status::Running { .. })
+    }) {
+        let action = delivery.state.latest[node].clone();
+        let outcome = automatic(&delivery, &action);
+
+        finish(&mut delivery, &action, outcome)?;
+    }
+
+    let waiting = delivery.summary("run", true, delivery.time());
+    let progress = &waiting["jobs"][1]["progress"];
+    ensure(
+        progress["nodeId"] == "J2/candidate" && progress["reason"] == "dependency J1/deliver",
+        &format!("delivery wait hidden by a local dependency: {progress}"),
+    )?;
+
     let mut s = empty(c);
     select(&mut s, c, report("A"))?;
     select(&mut s, c, report("B"))?;
