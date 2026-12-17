@@ -52,6 +52,18 @@ SUMS
     mv -f "$tmp/autopilot" "$dest"
     printf 'Установлено в %s\n' "$dest"
 
+    short="$dir/ap"
+    if current=$(command -v ap) || [ -e "$short" ] || [ -L "$short" ]; then
+        current=${current:-$short}
+        if [ ! "$current" -ef "$dest" ]; then
+            printf 'Имя ap уже занято (%s). Используйте autopilot.\n' "$current" >&2
+        fi
+    elif ln -s autopilot "$short"; then
+        printf 'Создана ссылка %s → autopilot\n' "$short"
+    else
+        echo 'Не удалось создать ссылку ap. Используйте autopilot.' >&2
+    fi
+
     if current=$(command -v autopilot) && [ "$current" = "$dest" ]; then
         return
     fi

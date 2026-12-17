@@ -4,11 +4,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 archive="autopilot-$1.tar.gz"
+dist="$PWD/dist"
 url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive"
 package=$(mktemp -d "${TMPDIR:-/tmp}/autopilot-test.XXXXXXXX")
 trap 'rm -rf "$package"' EXIT
 
-tar -xzf "dist/$archive" -C "$package"
+tar -xzf "$dist/$archive" -C "$package"
 cmp LICENSE "$package/LICENSE"
 cmp docs/assets/banner.webp "$package/docs/assets/banner.webp"
 test -x "$package/examples/article/bin/export-report"
@@ -26,37 +27,64 @@ cat "$ARCHIVE"
 CURL
 chmod +x "$package/bin/curl"
 
+bin="$package/home/.local/bin"
+cli="$bin/autopilot"
+short="$bin/ap"
+
 check_install() {
-    env -i HOME="$package/home" PATH="$package/bin:/usr/bin:/bin" \
-        EXPECTED_URL="$url" ARCHIVE="$1" /bin/sh < dist/install.sh
+    code=0
+    env -i HOME="$package/home" PATH="$package/bin:$bin:/usr/bin:/bin" \
+        EXPECTED_URL="$url" ARCHIVE="$1" /bin/sh < "$dist/install.sh" 2>"$package/error" || code=$?
+
+    cat "$package/error" >&2
+    return "$code"
 }
 
-check_install "$PWD/dist/$archive"
-cli="$package/home/.local/bin/autopilot"
+check_install "$dist/$archive"
 cmp "$package/autopilot" "$cli"
+test "$(readlink "$short")" = autopilot
+
+# Replacing the binary must keep ap working without a name conflict.
+printf 'old' > "$cli"
+check_install "$dist/$archive"
+test ! -s "$package/error"
+test "$(readlink "$short")" = autopilot
+cmp "$package/autopilot" "$short"
 
 # A bad update must fail before replacing the installed executable.
 printf 'corrupt' > "$package/bad"
-if check_install "$package/bad" 2>"$package/error"; then
+if check_install "$package/bad"; then
     echo "Installer accepted a corrupt archive" >&2
     exit 1
 fi
-if ! grep -Fq "SHA-256" "$package/error"; then
-    cat "$package/error" >&2
-    exit 1
-fi
+grep -Fq "SHA-256" "$package/error"
 cmp "$package/autopilot" "$cli"
 echo "Corrupt update rejected, installed CLI preserved"
 
 cd "$package/examples/checks"
-export HOME="$package/home" PATH="/usr/bin:/bin"
+export HOME="$package/home" PATH="$bin:/usr/bin:/bin"
 version=$("$cli" --version)
 if [ "$version" != "autopilot ${GITHUB_REF_NAME#v}" ]; then
     echo "Tag $GITHUB_REF_NAME does not match $version" >&2
     exit 1
 fi
 
-"$cli" plan --workflow checks
+ap plan --workflow checks
 "$cli" run --workflow checks --json > "$package/run.json"
 status=$("$cli" status --workflow checks)
 printf '%s\n' "$status" | grep -F '✓ Completed'
+
+# Preserve even a dangling symlink, and never shadow an unrelated command.
+unlink "$short"
+ln -s missing "$short"
+check_install "$dist/$archive"
+test "$(readlink "$short")" = missing
+grep -Fq "$short" "$package/error"
+
+unlink "$short"
+ln -s /bin/sh "$package/bin/ap"
+check_install "$dist/$archive"
+test ! -e "$short"
+test ! -L "$short"
+test "$(readlink "$package/bin/ap")" = /bin/sh
+grep -Fq "$package/bin/ap" "$package/error"
