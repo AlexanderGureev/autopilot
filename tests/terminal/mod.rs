@@ -20,6 +20,10 @@ struct Terminal {
 
 impl Terminal {
     fn open(dir: &Sandbox, args: &[&str]) -> Self {
+        Self::at(dir, args, dir.root.path())
+    }
+
+    fn at(dir: &Sandbox, args: &[&str], root: &std::path::Path) -> Self {
         let size = Winsize {
             ws_col: 90,
             ws_row: 30,
@@ -30,7 +34,7 @@ impl Terminal {
         let output = File::from(pair.slave);
         let child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
             .args(args)
-            .current_dir(dir.root.path())
+            .current_dir(root)
             .env_clear()
             .env("HOME", dir.home.path())
             .env("PATH", "/usr/bin:/bin")
@@ -87,6 +91,19 @@ impl Drop for Terminal {
             self.child.wait().unwrap();
         }
     }
+}
+
+pub(super) fn outside(dir: &Sandbox, id: &str) {
+    let mut screen = Terminal::at(
+        dir,
+        &["watch", "--run", id],
+        &dir.home.path().join("observer"),
+    );
+    screen.expect("Сессия");
+    screen.input.write_all(b"p").unwrap();
+    screen.expect("Только чтение");
+    screen.input.write_all(b"q").unwrap();
+    screen.finish(0);
 }
 
 pub(super) fn interactive(dir: &Sandbox) {
@@ -232,9 +249,35 @@ pub(super) fn agents(dir: &Sandbox) {
     let beginning = watch.expect("progress 100");
     assert!(beginning.contains("session-one-1") && !beginning.contains("never-record-901487"));
 
+    let status = dir.cli(&["status", "--workflow", "two"], 0);
+    let id = status["runId"].as_str().unwrap();
+    for (key, call) in [("1:one:1", "tool-one"), ("1:two:1", "tool-two")] {
+        let a = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
+        assert_eq!(a["data"]["current"]["callId"], call);
+        let logs = dir.cli(&["logs", "--run", id, "--attempt", key, "--tail", "1"], 0);
+        let records: Vec<_> = logs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] != "notice" && r["kind"] != "gap")
+            .collect();
+        assert_eq!(records.len(), 1, "{logs}");
+        assert_eq!(records[0]["callId"], call, "{logs}");
+        assert!(!logs.to_string().contains("never-record-901487"));
+    }
     dir.write("finish-line", "");
     watch.input.write_all(b"G").unwrap();
     watch.expect("piece complete");
+    let after = dir.cli(&["status", "--run", id], 0);
+    assert_eq!(after["data"]["cursor"], status["data"]["cursor"]);
+    assert_eq!(
+        after["data"]["executors"][0]["lastActivity"]["success"],
+        true
+    );
+    assert_eq!(
+        after["data"]["executors"][0]["current"]["status"],
+        "unknown"
+    );
     watch.input.write_all(b"\x1b").unwrap();
     watch.expect("ИСПОЛНИТЕЛЬ");
 
@@ -426,6 +469,20 @@ if(!exists $req->{answer}){
     }
     watch.input.write_all(b"g\r").unwrap();
     let external = watch.expect("stderr  external-live");
+    let state = dir.cli(&["status", "--workflow", "streams"], 0);
+    let run_id = state["runId"].as_str().unwrap();
+    let logs = dir.cli(&["logs", "--run", run_id, "--attempt", "1:external:1"], 0);
+    assert_eq!(logs["data"][0]["line"], "external-live");
+    assert!(!logs.to_string().contains("Continue?"));
+    let first_turn = dir.start(&[
+        "logs",
+        "--run",
+        run_id,
+        "--attempt",
+        "1:external:1",
+        "--follow",
+        "--json",
+    ]);
     assert!(!external.contains("blocked") && !external.contains("Continue?"));
     dir.write("answer", "");
     watch.expect("Continue?");
@@ -433,6 +490,8 @@ if(!exists $req->{answer}){
     watch.expect("Ответ принят");
     watch.input.write_all(b"g\r").unwrap();
     let retry = watch.expect("external-retry");
+    let seen = first_turn.wait(0);
+    assert!(seen.contains("external-live") && !seen.contains("external-retry"));
     assert!(retry.contains("2/2") && !retry.contains("hidden-json-value"));
     watch.input.write_all(b"[k").unwrap();
     let previous = watch.expect("external-live");
@@ -457,7 +516,14 @@ if(!exists $req->{answer}){
             _ => dir.cli(&[cmd, "--workflow", "streams"], 0),
         })
     };
-    let before = facts();
+    let mut before = facts();
+    // The failed run is still open, so its wall clock includes this wait.
+    let elapsed = before[0]["data"]["durationMs"].take().as_u64().unwrap();
+    let unchanged = || {
+        let mut after = facts();
+        assert!(after[0]["data"]["durationMs"].take().as_u64().unwrap() >= elapsed);
+        assert_eq!(after, before);
+    };
     let log = dir.cli(&["logs", "script", "--tail", "1"], 0);
     let path = std::path::Path::new(log["data"][0]["directory"].as_str().unwrap());
     assert!(
@@ -472,7 +538,7 @@ if(!exists $req->{answer}){
     saved.input.write_all(b"k\r").unwrap();
     let unmarked = saved.expect("last-no-newline");
     assert!(unmarked.contains("??:??") && unmarked.contains("exit 0"));
-    assert_eq!(facts(), before);
+    unchanged();
 
     fs::write(path.join("stdout"), "replacement\n").unwrap();
     saved.expect("сокращён");
@@ -518,7 +584,7 @@ if(!exists $req->{answer}){
     }
     saved.input.write_all(b"\x03").unwrap();
     saved.finish(0);
-    assert_eq!(facts(), before);
+    unchanged();
 
     dir.write(
         "workflows/failed.toml",

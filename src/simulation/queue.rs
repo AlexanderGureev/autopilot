@@ -693,6 +693,15 @@ fn barriers(seed: u64) -> Result<Session, String> {
                 "duplicate after delivery during audit",
             )?;
             ensure(!s.state.issued("J5"), "early next group")?;
+            let waits = s.summary("run", true, s.time());
+            ensure(
+                waits["waits"]["J5/@base"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["kind"] == "barrier"),
+                "missing audit barrier",
+            )?;
             change(
                 &mut s,
                 &c,
@@ -712,7 +721,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
         } else {
             send(&mut s, Event::Cancel)?;
             ensure(
-                s.wait("run", false, false, 0).unwrap().0 == 4
+                s.wait("run", false, false, 0, None).unwrap().0 == 4
                     && matches!(s.state.nodes["M1-1/audit"], Status::Failed { .. }),
                 "abandon lost audit",
             )?;
@@ -859,6 +868,14 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
             }
             "question" => {
+                let key = actions(&s, Resolve)[0].attempt_id.clone();
+                let a = s.inspect_attempt(&s.attempt(&key)?, "run", false, s.time());
+                ensure(
+                    a["phase"] == "resolve"
+                        && a["operation"] == "project.resolve@1"
+                        && a["executor"]["kind"] == "agent",
+                    "wrong conflict executor",
+                )?;
                 answer(&mut s, Answer::Text("only integration".into()))?;
                 settle(&mut s, seed)?;
                 ensure(
@@ -901,6 +918,12 @@ fn candidates(seed: u64) -> Result<Session, String> {
                             "checkout inherited question",
                         );
                     };
+                    let old = s.inspect_attempt(&s.attempt(prior)?, "run", false, s.time());
+                    ensure(
+                        old["generation"] != s.plan.queue.as_ref().unwrap().jobs[0].generation
+                            && old["inputs"] == json!(s.attempt(prior)?.action.inputs),
+                        "lost prior assignment",
+                    )?;
                     ensure(
                         s.step("J1/impl").questions.is_empty()
                             && s.step("J1/impl")
@@ -1395,6 +1418,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
         })
     })?;
     ensure(actions(&s, FastForward).is_empty(), "bypass delivery order")?;
+    let removed = s.state.latest["J1/impl"].clone();
     change(
         &mut s,
         c,
@@ -1412,6 +1436,29 @@ fn edits(c: &Catalog) -> Result<(), String> {
         "abandon failed or reopened closed run",
     )?;
     s.replay()?;
+    let restored = Session::restore(s.plan.clone(), s.history.clone())?;
+    let past = restored.inspect_attempt(
+        &restored.attempt(&removed.attempt_id)?,
+        "run",
+        false,
+        s.time(),
+    );
+    let mut issued = false;
+    restored.events(Some(&removed.attempt_id), 0, None, |v| {
+        issued |= v["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["attemptId"] == removed.attempt_id);
+        true
+    });
+    ensure(
+        issued
+            && past["inputs"] == json!(removed.inputs)
+            && past["decision"]["status"] == "failed"
+            && restored.inspect("J1", "run", false).is_err(),
+        "lost removed job",
+    )?;
 
     let mut s = begin(c, add(&["010"]))?;
     select(
@@ -1562,7 +1609,9 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
         })?;
         ensure(
             actions(&s, FastForward).is_empty()
-                && s.inspect("J1")?.to_string().contains(obstruction),
+                && s.inspect("J1", "simulation", true)?
+                    .to_string()
+                    .contains(obstruction),
             "unsafe checkout",
         )?;
         restart(&mut s)?;
@@ -1603,7 +1652,36 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         &format!("delivery wait hidden by a local dependency: {progress}"),
     )?;
 
+    let mut retired = empty(c);
+    ensure(
+        retired.summary("unused", false, 0)["runId"].is_null(),
+        "unsaved run id",
+    )?;
+    select(&mut retired, c, report("unused"))?;
+    change(
+        &mut retired,
+        c,
+        Edit::Remove {
+            key: "J1".into(),
+            abandon: false,
+        },
+    )?;
+    let snapshot = retired.summary("run", false, 0);
+    ensure(
+        snapshot["state"] == "queued"
+            && snapshot["runId"] == "run"
+            && snapshot["nextRead"] == json!(["get", "add", "--json"])
+            && snapshot["nextStep"].is_null(),
+        "removed last job",
+    )?;
     let mut s = empty(c);
+    ensure(
+        s.summary("run", false, 0)["resolution"]
+            .as_str()
+            .unwrap()
+            .contains("add --workflow"),
+        "empty queue",
+    )?;
     select(&mut s, c, report("A"))?;
     select(&mut s, c, report("B"))?;
     select(
@@ -1642,6 +1720,15 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
     let paused = s.summary("run", true, 5000);
     ensure(
+        paused["jobs"][2]["waitingFor"].is_null()
+            && paused["waits"]["J3/@base"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["kind"] == "pause"),
+        "stale job hint while paused",
+    )?;
+    ensure(
         paused["progress"]["kind"] == "paused" && paused["running"] == running["running"],
         "pause lost issued attempt",
     )?;
@@ -1665,7 +1752,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut failed_run = Memory::snapshot(&s).read("run")?;
     finish(&mut failed_run, &first, failed())?;
     let failure = failed_run
-        .wait("run", true, true, 0)
+        .wait("run", true, true, 0, None)
         .ok_or("missing failure")?;
     ensure(
         failure.0 == 1
@@ -1685,7 +1772,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     let cursor = s.history.len();
     let question = s.summary("run", true, s.time() + 5000);
     ensure(
-        s.wait("run", true, true, s.time() + 5000)
+        s.wait("run", true, true, s.time() + 5000, None)
             .ok_or("expected attention")?
             .1
             == question
@@ -1695,7 +1782,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     let request = question["attention"][0]["requestId"]
         .as_str()
         .ok_or("missing request")?;
-    let detail = s.inspect("J1/report")?;
+    let detail = s.inspect("J1/report", "simulation", true)?;
     ensure(
         question["progress"]["kind"] == "needsAttention"
             && question["jobs"][0]["progress"]["requestId"] == request
@@ -1802,7 +1889,9 @@ fn notifications(seed: u64) -> Result<Session, String> {
         },
     );
     at(&mut s, 10, ask)?;
-    let question = s.wait("run", true, true, 0).ok_or("wait for question")?;
+    let question = s
+        .wait("run", true, true, 0, None)
+        .ok_or("wait for question")?;
     let key = question.1["attention"][0]["requestId"]
         .as_str()
         .ok_or("request")?;
@@ -1832,7 +1921,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     );
     at(&mut failure, 95, refusal)?;
     let refusal = failure
-        .wait("run", true, true, 0)
+        .wait("run", true, true, 0, None)
         .ok_or("wait for failure")?;
     ensure(
         refusal.0 == 1 && refusal.1["notifications"][2]["notice"]["kind"] == "failed",
@@ -1848,7 +1937,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     let stopped = result(&failure, "J2/report", Outcome::Cancelled);
     send(&mut failure, stopped)?;
     let cancelled = failure
-        .wait("run", false, false, 0)
+        .wait("run", false, false, 0, None)
         .ok_or("wait for terminal cancellation")?;
     ensure(
         cancelled.0 == 4 && cancelled.1["notifications"][6]["notice"]["kind"] == "cancelled",
@@ -1913,7 +2002,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     s.replay()?;
     let done = Memory::snapshot(&s)
         .read("run")?
-        .wait("run", false, true, 0)
+        .wait("run", false, true, 0, None)
         .ok_or("wait for success")?;
     let notices = done.1["notifications"]
         .as_array()

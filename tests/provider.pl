@@ -29,12 +29,19 @@ die unless $input->{assignment} && $q->{version} == 1;
 my $node = $q->{nodeId};
 my $id = "session-$node-1";
 my $answer = exists $q->{answer};
+my $restoring = @{$input->{recovery}} > 0;
 my $schema;
 if ($codex) {
     die unless join(" ",@ARGV[0..2]) eq "exec --json --output-schema";
     open(my $file,"<",$ARGV[3]) or die;
     $schema = decode_json(do {local $/; <$file>});
-    die unless join(" ", @ARGV[4..$#ARGV]) eq ($answer ? "resume $id -" : "-");
+    die unless join(" ", @ARGV[4..$#ARGV]) eq ($answer && !$restoring ? "resume $id -" : "-");
+    if ($answer && !$restoring) {
+        print STDERR "hidden-after-lost\n";
+        print encode_json({type=>"turn.failed",error=>{code=>"session_not_found"}}),"\n";
+        exit 1;
+    }
+    $id="second-session" if $restoring;
 } else {
     die unless join(" ",@ARGV[0..4]) eq "-p --output-format stream-json --verbose --json-schema";
     $schema = decode_json($ARGV[5]);
@@ -56,8 +63,8 @@ if ($codex) {
         print encode_json({type=>"item.completed",item=>{type=>"reasoning",text=>"never-record-901487" x 8000}}),"\n";
         print encode_json({type=>"item.completed",item=>{type=>"agent_message",text=>"progress $_"}}),"\n"
             for 100..124;
-        print encode_json({type=>"item.started",item=>{type=>"command_execution",command=>"cargo check --offline"}}),"\n";
-        print '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"piece';
+        print encode_json({type=>"item.started",item=>{type=>"command_execution",id=>"tool-one",command=>"cargo check --offline"}}),"\n";
+        print '{"type":"item.completed","item":{"type":"command_execution","id":"tool-one","aggregated_output":"piece';
         open(my $ready,">","partial-ready") or die;
         close($ready) or die;
         until (-e "finish-line"){select undef,undef,undef,0.01}
@@ -69,7 +76,7 @@ if ($codex) {
         {type=>"assistant",message=>{content=>[
             {type=>"thinking",thinking=>"never-record-901487"},
             {type=>"text",text=>"[1/3] Checking \e[2Jproject"},
-            {type=>"tool_use",name=>"Read",input=>{file_path=>"src/second.rs"}}
+            {type=>"tool_use",id=>"tool-two",name=>"Read",input=>{file_path=>"src/second.rs"}}
         ]}};
 }
 until (-e "finish-turn"){select undef,undef,undef,0.01}

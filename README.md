@@ -51,6 +51,20 @@ autopilot run --workflow checks
 
 Краткий итог можно посмотреть через `autopilot status --workflow checks`. Повторный `run` после успеха запустит команды заново.
 
+## Как передать запуск
+
+Скопируйте `runId` из `autopilot status --workflow checks --json`. С тем же локальным хранилищем можно начать в любом каталоге. Замените `ID` и `1:format:1` значениями из сводки или истории.
+
+```sh
+autopilot status --run ID
+autopilot inspect format --run ID
+autopilot inspect --run ID --attempt 1:format:1
+autopilot logs --run ID --attempt 1:format:1 --tail 20 --follow
+autopilot events --run ID --timeline --json
+```
+
+Слежение заканчивается вместе с попыткой или при потере ведущего процесса. Ctrl+C останавливает просмотр. Файлы вывода и метки времени остаются локально до удаления материалов. Без них [хронология](docs/guide.md#команды-оператора) может быть неполной. Проверьте команды, сообщения и диагностику на секреты перед передачей.
+
 ## Как связать шаги
 
 В [autopilot.toml](examples/article/autopilot.toml) вы описываете доступные действия, а в `workflows/<имя>.toml` задаёте связи и условия. Вот последний шаг [подготовки отчёта](examples/article/workflows/report.toml).

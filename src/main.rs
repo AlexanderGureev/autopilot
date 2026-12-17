@@ -164,7 +164,10 @@ fn main() -> ExitCode {
     }
 
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    let json_mode = argv.iter().any(|arg| arg == "--json");
+    let json_mode = argv
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
     let command = argv
         .iter()
         .find(|s| !s.to_string_lossy().starts_with('-'))
@@ -233,7 +236,7 @@ fn controls(id: &str) -> impl FnMut(Command, usize) -> Result<Value, Failure> + 
 
 fn report(session: &app::Session, id: &str, live: bool) -> Result<(u8, Value), Failure> {
     let mut data = session.report();
-    data["status"] = session.summary(id, live, app::now()?);
+    data["status"] = session.snapshot(id, live, app::now()?, Some(read_output));
     Ok((session.exit_code(), data))
 }
 
@@ -258,11 +261,21 @@ fn saved(
 ) -> Result<(u8, Value), Failure> {
     let (address, workflow) = command.address();
     let mut db = storage::Database::open(command.write()).map_err(storage_error)?;
-    let root = workspace()?;
     *run_id = address.map(str::to_owned);
-    let (id, mut session) = if let Some(pair) =
-        app::runs::locate(&mut db, &root, address, workflow, git::discover)
-            .map_err(Failure::request)?
+    let (id, mut session) = if let Some(id) = address {
+        let session = db.read(id).map_err(|e| {
+            if e == "unknown run" {
+                Failure::request(format!("{e} {id}"))
+            } else {
+                storage_error(e)
+            }
+        })?;
+        if command.write() && workspace()? != session.plan.workspace {
+            return Err(Failure::request("run belongs to another project"));
+        }
+        (id.to_owned(), session)
+    } else if let Some(pair) = app::runs::locate(&mut db, &workspace()?, workflow, git::discover)
+        .map_err(Failure::request)?
     {
         pair
     } else if matches!(command, Control::Status { .. }) {
@@ -278,41 +291,113 @@ fn saved(
     let live = || storage::live(&id).map_err(storage_error);
     let data = match command {
         Control::Watch { since, .. } => {
+            let writable = workspace().is_ok_and(|root| root == session.plan.workspace);
+            let mut apply = controls(&id);
             cli::watch::watch(
                 &id,
                 &mut session,
                 machine,
                 since,
                 |s| db.refresh(&id, s).map_err(storage_error),
-                controls(&id),
+                |command, revision| {
+                    if !writable {
+                        return Err(Failure::request("Только чтение вне каталога проекта"));
+                    }
+                    apply(command, revision)
+                },
                 read_output,
             )?;
             Value::Null
         }
         Control::Status { .. } => {
             let active = db.refresh(&id, &mut session).map_err(storage_error)?;
-            session.summary(&id, active, app::now()?)
+            session.snapshot(&id, active, app::now()?, Some(read_output))
         }
-        Control::Inspect { id, .. } | Control::Why { id, .. } => {
-            session.inspect(&id).map_err(Failure::request)?
+        Control::Inspect {
+            id: node, attempt, ..
+        } => {
+            let live = db.refresh(&id, &mut session).map_err(storage_error)?;
+            if let Some(key) = attempt {
+                let a = session.attempt(&key).map_err(Failure::request)?;
+                let mut data = session.inspect_attempt(&a, &id, live, app::now()?);
+                a.observe(&id, live, read_output, &mut data);
+                data
+            } else {
+                session
+                    .inspect(node.as_deref().unwrap(), &id, live)
+                    .map_err(Failure::request)?
+            }
         }
-        Control::Logs { id, tail, .. } => session.logs(&id, tail).map_err(Failure::request)?,
-        Control::Events { since, .. } => Value::Array(
-            session
-                .history
-                .iter()
-                .enumerate()
-                .skip(since)
-                .map(|(i, r)| {
-                    let mut value = json!(r);
-                    value["cursor"] = json!(i + 1);
-                    if r.event == Event::Cancel {
-                        value["reason"] = json!("run abandoned");
+        Control::Logs {
+            id: node,
+            attempt,
+            tail,
+            follow,
+            ..
+        } => {
+            if let Some(key) = attempt {
+                let mut live = db.refresh(&id, &mut session).map_err(storage_error)?;
+                let a = session.attempt(&key).map_err(Failure::request)?;
+                let mut reader = app::activity::Output::new(
+                    &id,
+                    &a,
+                    app::activity::Range::Tail(tail),
+                    read_output,
+                );
+                let rows = reader.tail(&a, live, tail);
+                if !follow {
+                    return Ok((0, Value::Array(rows)));
+                }
+                let mut done = a.output_done(live);
+                cli::stream("logs", &id, machine, |emit| {
+                    for row in rows {
+                        if !emit(row) {
+                            return Ok(());
+                        }
                     }
-                    value
-                })
-                .collect(),
-        ),
+                    while !done {
+                        if !reader.more && !cli::connected()? {
+                            break;
+                        }
+                        live = db.refresh(&id, &mut session).map_err(storage_error)?;
+                        let a = session.attempt(&key).map_err(storage_error)?;
+                        for row in reader.batch(&a, live) {
+                            if !emit(row) {
+                                return Ok(());
+                            }
+                        }
+                        done = !reader.more && a.output_done(live);
+                    }
+                    Ok(())
+                })?;
+                Value::Null
+            } else {
+                session
+                    .logs(node.as_deref().unwrap(), tail)
+                    .map_err(Failure::request)?
+            }
+        }
+        Control::Events {
+            since,
+            attempt,
+            timeline,
+            ..
+        } => {
+            let live = db.refresh(&id, &mut session).map_err(storage_error)?;
+            if let Some(key) = &attempt {
+                session.attempt(key).map_err(Failure::request)?;
+            }
+            let cut = timeline.then_some(app::events::Timeline {
+                run: &id,
+                live,
+                open: read_output,
+            });
+            cli::stream("events", &id, machine || !timeline, |emit| {
+                session.events(attempt.as_deref(), since.unwrap_or_default(), cut, emit);
+                Ok(())
+            })?;
+            Value::Null
+        }
         Control::Wait { conditions, .. } => loop {
             let active = db.refresh(&id, &mut session).map_err(storage_error)?;
 
@@ -321,6 +406,7 @@ fn saved(
                 active,
                 conditions.iter().any(|c| c == "attention"),
                 app::now()?,
+                Some(read_output),
             ) {
                 return Ok(result);
             }
@@ -409,14 +495,23 @@ fn saved(
                 }
             }
 
-            session.summary(&id, live()?, app::now()?)
+            session.snapshot(&id, live()?, app::now()?, Some(read_output))
         }
     };
     Ok((0, data))
 }
 
-fn read_output(run: &str, attempt: &app::steps::Attempt) -> Result<app::activity::Read, String> {
-    process::output::reader(&storage::directory()?.join(run), attempt, &providers())
+fn read_output(
+    run: &str,
+    attempt: &app::steps::Attempt,
+    range: app::activity::Range,
+) -> Result<app::activity::Read, String> {
+    process::output::reader(
+        &storage::directory()?.join(run),
+        attempt,
+        &providers(),
+        range,
+    )
 }
 
 fn providers() -> app::Map<process::Provider> {
@@ -542,7 +637,10 @@ fn queue(
         }
         Command::Queue => {
             let live = !session.history.is_empty() && storage::live(&id).map_err(storage_error)?;
-            return Ok((0, session.summary(&id, live, app::now()?)));
+            return Ok((
+                0,
+                session.snapshot(&id, live, app::now()?, Some(read_output)),
+            ));
         }
         Command::Plan { input: Some(_), .. }
         | Command::Run { input: Some(_), .. }

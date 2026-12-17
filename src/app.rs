@@ -1,4 +1,5 @@
 pub(crate) mod activity;
+pub(crate) mod events;
 mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;
@@ -78,7 +79,9 @@ pub(crate) struct Question {
     pub message: String,
     pub attempt: Option<String>,
     pub approval: Option<(String, String)>,
+    pub retry: bool,
     pub opened: u64,
+    pub index: usize,
     pub closed: Option<usize>,
     generation: Option<usize>,
 }

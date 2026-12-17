@@ -318,11 +318,112 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         ));
     }
 
+    if matches!(
+        name,
+        "resources" | "parallel-join" | "nested-join" | "skip-call"
+    ) {
+        let live = Session::restore(session.plan.clone(), session.history[..1].to_vec())?;
+        let summary = live.summary("r", true, 3);
+        let pending = &summary["waits"];
+        if name == "resources" {
+            let limits = &pending["B"];
+            if limits[0]["kind"] != "maxParallel"
+                || limits[0]["attemptIds"].as_array().map(Vec::len) != Some(2)
+                || limits[1]["name"] != "gpu"
+                || limits[1]["attemptIds"] != json!(["1:A:1"])
+            {
+                return Err(format!("missing capacity holders: {limits}"));
+            }
+        }
+        if name == "nested-join"
+            && !pending["C"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["state"] == "active")
+        {
+            return Err(format!("missing active call: {pending}"));
+        }
+        if name == "parallel-join" {
+            let details = live.inspect("C", "r", true)?;
+            if details["nodes"]["C"]["waits"] != pending["C"]
+                || pending["C"][0]["attemptId"] != "1:A:1"
+                || pending["C"][1]["attemptId"] != "1:B:1"
+                || details["nodes"]["C"]["attemptIds"] != json!([])
+            {
+                return Err(format!("incomplete join: {details}"));
+            }
+            let (index, c) = starts["C"];
+            let Event::Finished {
+                attempt_id: previous,
+                ..
+            } = &session.history[index].event
+            else {
+                return Err("join not triggered by predecessor".into());
+            };
+            for a in [previous, &c.attempt_id] {
+                let mut rows = Vec::new();
+                session.events(Some(a), 0, None, |v| {
+                    rows.push(v);
+                    true
+                });
+                if rows.len() != 2
+                    || !rows.iter().any(|v| {
+                        v["cursor"] == index + 1
+                            && v["actions"][0]["attemptId"] == c.attempt_id
+                            && v["event"]["attemptId"] == *previous
+                    })
+                {
+                    return Err(format!("split engine record: {rows:?}"));
+                }
+            }
+            let mut timeline = Vec::new();
+            session.events(
+                None,
+                0,
+                Some(crate::app::events::Timeline {
+                    run: "r",
+                    live: false,
+                    open: |_, a, _| {
+                        let time = a.start;
+                        Ok(Box::new(move |_| crate::app::activity::Batch {
+                            entries: vec![crate::app::activity::Entry {
+                                time: Some(time),
+                                activity: crate::app::activity::Activity::Stdout("issued".into()),
+                            }],
+                            ..Default::default()
+                        }))
+                    },
+                }),
+                |v| {
+                    timeline.push(v);
+                    true
+                },
+            );
+            if timeline[1]["attemptId"] != "1:A:1"
+                || timeline[2]["attemptId"] != "1:B:1"
+                || timeline[index + 2]["cursor"] != index + 1
+                || timeline[index + 3]["attemptId"] != c.attempt_id
+                || timeline[index + 4]["cursor"] != index + 2
+            {
+                return Err(format!("unexpected timeline {timeline:?}"));
+            }
+            let attempt = session.attempt(&c.attempt_id)?;
+            let view = session.inspect_attempt(&attempt, "r", false, 100);
+            if view["inputs"] != json!(c.inputs)
+                || view["decision"]["status"] != "succeeded"
+                || view["needs"]["A"]["status"] != "succeeded"
+            {
+                return Err(format!("unknown join version: {view}"));
+            }
+        }
+    }
     if name == "conditions" {
-        let nodes = session.inspect("A")?;
+        let nodes = session.inspect("A", "simulation", true)?;
         let state = &nodes["nodes"]["A"]["state"];
         if state["status"] != "skipped"
             || state["reason"] != "gate.text != \"yes\""
+            || nodes["nodes"]["A"]["attemptIds"] != json!([])
             || !nodes["nodes"]["A"]["lastAttempt"].is_null()
         {
             return Err("missing skipped condition".into());

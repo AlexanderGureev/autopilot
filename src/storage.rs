@@ -185,7 +185,7 @@ impl Database {
     }
 
     pub fn load(&self, id: &str) -> Result<Session, String> {
-        let db = self.connection.as_ref().ok_or("no saved runs")?;
+        let db = self.connection.as_ref().ok_or("unknown run")?;
         let tx = db.unchecked_transaction().map_err(error)?;
         let (text, checksum, version): (String, Vec<u8>, i64) = tx
             .query_row(
@@ -193,7 +193,9 @@ impl Database {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .map_err(error)?;
+            .optional()
+            .map_err(error)?
+            .ok_or("unknown run")?;
 
         let plan = decode(text, checksum)?;
         let mut records = Vec::new();

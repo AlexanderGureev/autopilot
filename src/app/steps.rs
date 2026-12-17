@@ -1,10 +1,11 @@
 // A read model over committed records. Questions aren't actions and can
 // disappear without an Answer, so retain their public fields during replay.
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use super::{
     Action, Answer, Diagnostics, Event, Intent, Map, Operation, Outcome, Plan, Question, Record,
-    Session, State, Status, work,
+    Session, State, Status, Turn, work,
 };
 use crate::core::RequestKind;
 
@@ -37,6 +38,15 @@ pub(crate) enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
+    pub fn executor(self) -> Value {
+        match self {
+            Self::Git => json!({"kind":"git"}),
+            Self::Command(argv) => json!({"kind":"command","argv":argv}),
+            Self::External(argv) => json!({"kind":"external","argv":argv}),
+            Self::Agent(executor) => json!({"kind":"agent","executor":executor}),
+        }
+    }
+
     fn issued(plan: &'a Plan, action: &Action) -> Self {
         let phase = action.work.as_ref().map(|w| w.phase);
         match work::executor(plan, &action.node_id, phase) {
@@ -53,6 +63,8 @@ impl<'a> Source<'a> {
 }
 
 pub(crate) struct Attempt<'a> {
+    pub plan: &'a Plan,
+    pub issued: usize,
     pub action: &'a Action,
     pub source: Source<'a>,
     pub start: u64,
@@ -62,7 +74,7 @@ pub(crate) struct Attempt<'a> {
 
 impl Attempt<'_> {
     pub fn end(&self) -> Option<u64> {
-        self.result.map(|r| r.finished)
+        self.result.and_then(|r| r.finished)
     }
 }
 
@@ -70,7 +82,7 @@ impl Attempt<'_> {
 pub(crate) struct Completion<'a> {
     pub id: &'a str,
     pub record: &'a Record,
-    pub finished: u64,
+    pub finished: Option<u64>,
     pub outcome: &'a Outcome,
     pub diagnostics: &'a Diagnostics,
 }
@@ -92,7 +104,11 @@ impl Step<'_> {
 impl Session {
     pub(super) fn track_questions(&mut self, next: &State, record: &Record) {
         for (id, q) in &self.state.requests {
-            if !next.requests.contains_key(id) || next.closed() {
+            if self.answerable()
+                && (!next.requests.contains_key(id)
+                    || next.closed()
+                    || next.mode == super::Mode::Abandon)
+            {
                 let history = self.questions.get_mut(&q.node_id).unwrap();
                 history.last_mut().unwrap().closed = Some(self.history.len());
             }
@@ -116,27 +132,32 @@ impl Session {
                     message: q.message.clone(),
                     attempt: q.attempt_id.clone(),
                     approval,
+                    retry: matches!(q.kind, RequestKind::Approval { retry: true, .. }),
                     opened: record.time,
+                    index: self.history.len(),
                     closed: None,
                     generation: generation(&self.plan, &q.node_id),
                 });
         }
     }
 
-    pub(super) fn issues(&self) -> impl Iterator<Item = (&Plan, u64, &Action)> {
+    pub(super) fn issues(&self) -> impl Iterator<Item = (&Plan, usize, &Action)> {
         let mut plan = &self.plan;
-        self.history.iter().flat_map(move |record| {
-            if let Event::Revise { plan: revision, .. } = &record.event {
-                plan = revision;
-            }
-            record
-                .actions
-                .iter()
-                .filter_map(move |intent| match intent {
-                    Intent::Start(action) => Some((plan, record.time, action.as_ref())),
-                    Intent::Stop { .. } => None,
-                })
-        })
+        self.history
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, record)| {
+                if let Event::Revise { plan: revision, .. } = &record.event {
+                    plan = revision;
+                }
+                record
+                    .actions
+                    .iter()
+                    .filter_map(move |intent| match intent {
+                        Intent::Start(action) => Some((plan, index, action.as_ref())),
+                        Intent::Stop { .. } => None,
+                    })
+            })
     }
 
     pub(super) fn completions(&self) -> impl DoubleEndedIterator<Item = Completion<'_>> {
@@ -154,7 +175,7 @@ impl Session {
                     diagnostics,
                 } => Some(Completion {
                     id: attempt_id,
-                    finished: record.time,
+                    finished: matches!(record.event, Event::Finished { .. }).then_some(record.time),
                     record,
                     outcome,
                     diagnostics,
@@ -173,35 +194,60 @@ impl Session {
             .filter(|q| q.generation == current)
             .collect();
 
-        let mut attempts = Vec::new();
-        let mut issued = BTreeMap::new();
-        for (plan, start, action) in self.issues() {
-            if action.node_id != node || generation(plan, node) != current {
-                continue;
-            }
-            issued.insert(action.attempt_id.as_str(), attempts.len());
-            attempts.push(Attempt {
-                action,
-                source: Source::issued(plan, action),
-                start,
-                result: None,
-                unknown: self.state.unknown.get(node) == Some(&action.attempt_id),
-            });
-        }
-
-        for mut result in self.completions() {
-            if let Some(&index) = issued.get(result.id) {
-                // Reconciliation updates the verdict, not the execution interval.
-                if let Some(end) = attempts[index].end() {
-                    result.finished = end;
-                }
-                attempts[index].result = Some(result);
-            }
-        }
+        let attempts = self
+            .current_attempts()
+            .filter(|a| a.action.node_id == node)
+            .collect();
         Step {
             attempts,
             questions,
         }
+    }
+
+    pub(super) fn current_attempts(&self) -> impl Iterator<Item = Attempt<'_>> {
+        self.attempts().into_iter().filter(|a| {
+            let id = &a.action.node_id;
+            self.plan.nodes.contains_key(id) && generation(a.plan, id) == generation(&self.plan, id)
+        })
+    }
+
+    pub fn attempts(&self) -> Vec<Attempt<'_>> {
+        let mut issued = BTreeMap::new();
+        let mut attempts = Vec::new();
+        for (plan, index, action) in self.issues() {
+            issued.insert(action.attempt_id.as_str(), attempts.len());
+            attempts.push(Attempt {
+                action,
+                plan,
+                issued: index,
+                source: Source::issued(plan, action),
+                start: self.history[index].time,
+                result: None,
+                unknown: self.state.unknown.get(&action.node_id) == Some(&action.attempt_id),
+            });
+        }
+
+        for mut result in self.completions() {
+            let attempt = &mut attempts[issued[result.id]];
+            // A later reconciliation cannot extend an observed interval.
+            if let Some(prior) = attempt.result {
+                result.finished = prior.finished;
+            } else if matches!(result.record.event, Event::Reconciled { .. }) {
+                let d = result.diagnostics;
+                if d.duration_ms > 0 || d.exit_code.is_some() {
+                    result.finished = attempt.start.checked_add(d.duration_ms);
+                }
+            }
+            attempt.result = Some(result);
+        }
+        attempts
+    }
+
+    pub fn attempt(&self, key: &str) -> Result<Attempt<'_>, String> {
+        self.attempts()
+            .into_iter()
+            .find(|a| a.action.attempt_id == key)
+            .ok_or_else(|| format!("unknown attempt {key}"))
     }
 
     pub fn ports(&self, node: &str) -> (Map<String>, Map<String>) {
@@ -242,5 +288,250 @@ impl Session {
             })
             .collect();
         (inputs, outputs)
+    }
+}
+
+pub(crate) const HIDDEN: &str = "Служебная диагностика агента скрыта";
+
+pub(super) fn redact_recovery(action: &mut Value) -> bool {
+    let mut hidden = false;
+    if let Some(items) = action.get_mut("recovery").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(fields) = item.as_object_mut() {
+                hidden |= fields.remove("stderr").is_some();
+            }
+        }
+    }
+    hidden
+}
+
+impl Attempt<'_> {
+    pub fn hidden(&self) -> bool {
+        matches!(self.source, Source::Agent(_))
+            && (self
+                .action
+                .recovery
+                .iter()
+                .any(|r| r.get("stderr").is_some())
+                || self.result.is_some_and(|r| {
+                    !r.diagnostics.stderr.is_empty() || r.diagnostics.stderr_tail.is_some()
+                }))
+    }
+
+    pub fn output_done(&self, live: bool) -> bool {
+        self.result.is_some() || !live || matches!(self.source, Source::Git)
+    }
+
+    pub fn duration(&self, live: bool, now: u64) -> Option<u64> {
+        self.end()
+            .or_else(|| (self.result.is_none() && live).then_some(now))
+            .map(|end| end.saturating_sub(self.start))
+    }
+
+    pub(super) fn address(&self, live: bool, now: u64) -> Value {
+        let action = self.action;
+        let node = &action.node_id;
+        let job = self.plan.job(node);
+        let phase = action.work.as_ref().map(|w| w.phase);
+        let operation = match work::executor(self.plan, node, phase) {
+            work::Executor::Operation(uses) => uses,
+            _ => &self.plan.nodes[node].uses,
+        };
+        let state = if self.result.is_some() {
+            "finished"
+        } else if live {
+            "issued"
+        } else {
+            "needsReconciliation"
+        };
+        let unknown = json!({"status":"unknown","reason":"Время окончания не подтверждено"});
+        let mut data = json!({
+            "jobId":job,"nodeId":node,"attemptId":action.attempt_id,
+            "operation":operation, "executor":self.source.executor(),"state":state,
+            "issuedAt":self.start,
+            "finishedAt":self.end().map_or_else(||if state=="issued" {json!({"status":"pending"})}else{unknown.clone()},|t|json!(t)),
+            "attemptDurationMs":self.duration(live,now).map_or(unknown, |ms|json!(ms)),
+        });
+        if self.result.is_none() {
+            data["observedAt"] = json!(now);
+        }
+        if let Some(phase) = phase {
+            data["phase"] = json!(phase);
+        }
+        data
+    }
+}
+
+impl Session {
+    pub fn inspect_attempt(&self, a: &Attempt, run: &str, live: bool, now: u64) -> Value {
+        let action = a.action;
+        let node = &action.node_id;
+        let plan = a.plan;
+        let job = plan.job(node);
+        let step = &plan.nodes[node];
+        let mut data = a.address(live, now);
+        data["durationMs"] = data
+            .as_object_mut()
+            .unwrap()
+            .remove("attemptDurationMs")
+            .unwrap();
+        data["workflow"] = json!(plan.queue.as_ref().map_or(&plan.workflow, |q| {
+            q.jobs
+                .iter()
+                .find(|j| j.job_id == job)
+                .map_or_else(|| &q.audits[job].workflow, |j| &j.workflow)
+        }));
+        if let Some(n) = generation(plan, node) {
+            data["generation"] = json!(n);
+        }
+
+        let mut needs = Map::new();
+        for id in &step.needs {
+            let state = self.history[..=a.issued]
+                .iter()
+                .rev()
+                .find_map(|r| r.changes.get(id));
+            needs.insert(id.clone(), json!(state));
+        }
+        data["needs"] = json!(needs);
+        data["when"] = step.when.as_ref().map_or_else(
+            || json!({"status":"notApplicable"}),
+            |w| json!({"from":w.from,"eq":w.eq,"matched":true}),
+        );
+        data["resources"] = json!(step.resources);
+        data["inputs"] = json!(action.inputs);
+        data["turn"] = json!(action.turn);
+        if let Some(w) = &action.work {
+            data["work"] = json!(w);
+        }
+        if matches!(a.source, Source::Agent(_)) {
+            let operation = data["operation"].as_str().unwrap();
+            data["executor"] = json!(plan.definitions[operation].operation);
+        }
+        if !action.recovery.is_empty() {
+            data["recovery"] = json!(action.recovery);
+            redact_recovery(&mut data);
+        }
+        if a.hidden() {
+            data["notice"] = json!(HIDDEN);
+        }
+
+        let prior = self
+            .issues()
+            .take_while(|(_, _, x)| x.attempt_id != action.attempt_id)
+            .filter(|(p, _, x)| x.node_id == *node && generation(p, node) == generation(plan, node))
+            .last();
+        let response = self
+            .questions
+            .get(node)
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|q| {
+                q.closed.is_some_and(|index| {
+                    index <= a.issued && prior.is_some_and(|(_, i, _)| i < index)
+                })
+            });
+        if let Some(q) = response
+            && let Some((_, Some(answer))) = q.resolution(self)
+        {
+            data["response"] = json!({"requestId":q.id,"message":q.message,"answer":answer});
+            if let Some((subject, revision)) = &q.approval {
+                data["response"]["subject"] = json!(subject);
+                data["response"]["revision"] = json!(revision);
+            }
+        }
+        let changed = prior.is_none_or(|(_, _, p)| p.turn != action.turn);
+        let cause = match &action.turn {
+            _ if response.is_some_and(|q| q.retry) => "разрешение повтора владельцем",
+            _ if !action.recovery.is_empty() => "восстановление сессии",
+            Turn::Answer { .. } if changed => "ответ на вопрос",
+            Turn::Repair { .. } if changed => "доработка по замечаниям",
+            _ if prior.is_some_and(|(_, _, p)| {
+                p.work.as_ref().map(|w| w.phase) != action.work.as_ref().map(|w| w.phase)
+            }) =>
+            {
+                "переход к следующей фазе"
+            }
+            _ if response.is_some() => "решение владельца",
+            _ if prior.is_some() => "повторная выдача",
+            _ => "первая выдача",
+        };
+        data["reason"] = json!(format!("{cause} · {}", action.reason));
+        if let Some((_, _, p)) = prior {
+            data["previousAttemptId"] = json!(p.attempt_id);
+            if let Some(r) = self.completions().rev().find(|r| r.id == p.attempt_id) {
+                data["previousOutcome"] = json!(r.outcome);
+                if let Some(state) = r.record.changes.get(node) {
+                    data["previousDecision"] = json!(state);
+                }
+            }
+        }
+
+        if let Some((_, _, next)) = self.issues().find(|(p, i, x)| {
+            *i > a.issued && x.node_id == *node && generation(p, node) == generation(plan, node)
+        }) {
+            data["nextAttemptId"] = json!(next.attempt_id);
+        }
+
+        let pending = if live {
+            json!({"status":"pending"})
+        } else {
+            json!({"status":"unknown","reason":"Нужна сверка"})
+        };
+        let na = json!({"status":"notApplicable"});
+        data["session"] = match a.source {
+            Source::Agent(_) => a
+                .result
+                .and_then(|r| r.diagnostics.session.as_deref())
+                .or(action.session.as_deref())
+                .map_or_else(
+                    || {
+                        if a.result.is_none() {
+                            pending.clone()
+                        } else {
+                            json!({"status":"unknown","reason":"Нет подтверждения провайдера"})
+                        }
+                    },
+                    |id| json!(id),
+                ),
+            _ => na.clone(),
+        };
+        if let Some(result) = a.result {
+            data["outcome"] = json!(result.outcome);
+            data["decision"] = result
+                .record
+                .changes
+                .get(node)
+                .map_or_else(|| json!({"status":"empty"}), |s| json!(s));
+            data["recordedAt"] = json!(result.record.time);
+            data["diagnostics"] = json!(result.diagnostics);
+            if matches!(a.source, Source::Agent(_)) {
+                let d = data["diagnostics"].as_object_mut().unwrap();
+                d.remove("stderr");
+                d.remove("stderrTail");
+            }
+            data["exitCode"] = result.diagnostics.exit_code.map_or_else(
+                || json!({"status":"unknown","reason":"Код выхода не получен"}),
+                |code| json!(code),
+            );
+        } else {
+            data["outcome"] = pending.clone();
+            data["decision"] = pending.clone();
+            data["exitCode"] = pending;
+        }
+        if matches!(a.source, Source::Git) {
+            data["exitCode"] = na;
+        }
+
+        let attention = self.attention(live);
+        let current = self.plan.nodes.contains_key(node)
+            && generation(&self.plan, node) == generation(plan, node);
+        let issue = attention
+            .iter()
+            .find(|v| current && v["nodeId"] == *node)
+            .or_else(|| attention.first());
+        self.advise(&mut data, run, live, issue, None);
+        data
     }
 }

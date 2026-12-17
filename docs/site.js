@@ -721,9 +721,9 @@ const hint = find('.resume-hint')
 const resumeButton = find('.resume-run')
 const runId = '1797459601835728000-17993'
 const keys = [
-  'j/k выбор или прокрутка   Enter раскрыть   d детали/why   g граф   q выход',
-  'o сводка   f план   ? вопрос/следующий   t текст   p пауза',
-  ': команда   answer ID --approve / --reject'
+  'j/k выбор   Enter сессия   d детали   g граф   q выход',
+  `ap status --run ${runId}`,
+  `ap events --run ${runId} --timeline`
 ]
 const demo = { nodes: [], clock: 0, phase: 'running', last: 0, history: 0, question: null, prompt: '' }
 
@@ -738,9 +738,9 @@ function freshRun() {
   demo.asking = null
   demo.nodes = [
     { id: 'write', uses: 'project.write@1', status: 'succeeded' },
-    { id: 'review', uses: 'project.review@1', check: true, status: 'running', started: 52, length: 9 },
-    { id: 'facts', uses: 'project.facts@1', check: true, status: 'running', started: 52, length: 15 },
-    { id: 'approve', uses: 'project.approve@1', status: 'waiting', extra: 'dependency review' },
+    { id: 'review', uses: 'project.review@1', check: true, status: 'running', started: 52, length: 9, extra: '1:review:1' },
+    { id: 'facts', uses: 'project.facts@1', check: true, status: 'running', started: 52, length: 15, extra: '1:facts:1' },
+    { id: 'approve', uses: 'project.approve@1', status: 'waiting', extra: 'ждёт review, facts' },
     { id: 'export', uses: 'project.export@1', status: 'waiting', extra: 'dependency approve' }
   ]
   consoleBox.dataset.power = 'on'
@@ -754,7 +754,7 @@ function escapeText(text) {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 }
 
-// Same lines `autopilot watch` draws: title, one row per node, key hints, prompt.
+// The demo pairs each watch state with read-only commands for that run.
 function renderConsole(now) {
   const running = demo.nodes.filter(node => node.status === 'running')
   const label = {
@@ -763,7 +763,8 @@ function renderConsole(now) {
     ask: `? Needs attention  ${demo.asking?.id}  ${demo.asking?.request}`,
     approval: `? Needs attention  approve  Q${demo.request}`
   }[demo.phase]
-  const title = `${label}  ·  исполнителей ${running.length}  #${demo.history}  watch ${runId}`
+  const compact = tui.clientWidth < 500
+  const title = `${label}  ·  ${running.length} в работе  #${demo.history}`
   const focus = demo.phase === 'ask' ? demo.asking.id : demo.phase === 'approval' ? 'approve' : 'write'
 
   let body
@@ -771,14 +772,14 @@ function renderConsole(now) {
     body = demo.question.map(line => `<span class="ask">${escapeText(line)}</span>`).join('\n')
   } else {
     body = demo.nodes.map(node => {
-      const row = `${node.id === focus ? '>' : ' '}  ${node.id}  ${node.uses}${node.check ? ' check' : ''}  <span class="${node.status}">${node.status}</span>  <span class="dim">${node.extra ?? ''}</span>`
+      const row = `${node.id === focus ? '>' : ' '}  ${node.id}  ${compact ? '' : node.uses + (node.check ? ' check  ' : '  ')}<span class="${node.status}">${node.status}</span>  <span class="dim">${node.extra ?? ''}</span>`
       return node.id === focus ? `<span class="sel">${row}</span>` : row
     }).join('\n')
   }
 
   const caret = Math.floor(now / 550) % 2 ? '' : '<span class="caret"></span>'
   const prompt = demo.prompt ? `<span class="prompt">${escapeText(demo.prompt)}</span>${caret}` : ''
-  tui.innerHTML = `<span class="tui-main"><span class="title">${escapeText(title)}</span>\n${body}</span><span class="tui-keys">${keys.join('\n')}\n${prompt}</span>`
+  tui.innerHTML = `<span class="tui-main"><span class="title">${escapeText(title)}</span>\n${body}</span><span class="tui-keys">${(compact ? keys.slice(1) : keys).join('\n')}\n${prompt}</span>`
 }
 
 function advanceRun(seconds) {
@@ -797,7 +798,7 @@ function advanceRun(seconds) {
   const checks = demo.nodes.filter(node => node.check)
   const pending = checks.find(node => node.status !== 'succeeded')
   if (pending) {
-    demo.nodes[3].extra = 'dependency ' + pending.id
+    demo.nodes[3].extra = 'ждёт ' + checks.filter(node => node.status !== 'succeeded').map(node => node.id).join(', ')
     return
   }
 
@@ -835,7 +836,7 @@ powerSwitch.addEventListener('click', () => {
   setPower('off')
   run.override = { state: '✗ Interrupted', step: 'питание отключено', tone: 'bad' }
   report()
-  hint.innerHTML = '<b>Процесс убит.</b> Всё, что успело случиться, уже записано в&nbsp;базу.'
+  hint.innerHTML = `<b>Ведущий процесс отключён.</b> Нужна сверка. Проверьте <code>ap status --run ${runId}</code>`
   resumeButton.hidden = false
   resumeButton.className = 'resume-run'
   resumeButton.innerHTML = '<span>❯</span>autopilot resume'
@@ -879,15 +880,15 @@ function ask(queue) {
   demo.asking = { id: node.id, request: node.request }
   demo.question = [
     `${node.request}  "${node.id}"`,
+    `ap inspect --attempt 1:${node.id}:1 --run ${runId}`,
+    `ap logs --attempt 1:${node.id}:1 --run ${runId}`,
     'stopped, external effects unknown',
     `Разрешить один повтор ${node.id} ${node.uses}? Возможен повтор внешнего эффекта.`
   ]
   run.override = { state: '? Needs attention', step: `${node.id}  ${node.request}`, tone: 'ask' }
   report()
   sfx('ask')
-  hint.innerHTML = queue.length > 1
-    ? 'Autopilot не повторяет шаги вслепую: про каждый прерванный спросит отдельно'
-    : 'Autopilot не повторяет шаг вслепую и&nbsp;спрашивает вас'
+  hint.textContent = 'До повтора проверьте вывод и внешние последствия шага'
   resumeButton.hidden = false
   resumeButton.className = 'resume-run'
   resumeButton.innerHTML = `<span>❯</span>answer ${node.request} --approve`
@@ -909,7 +910,7 @@ function carryOn(queue) {
     node.status = 'running'
     node.started = demo.clock
     node.length = 3 + node.length * .25
-    node.extra = 'attempt 2'
+    node.extra = `1:${node.id}:2`
   })
   demo.question = null
   demo.asking = null

@@ -160,7 +160,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
     let late = finish(&mut s, order[0], json!({"accepted":yes(order[0])}))?;
     require!(s.state.requests.is_empty() && s.state.running().count() == 1);
     require!(action(&s, order[1])?.inputs["subject"] == old);
-    let why = s.inspect(AUTHOR)?;
+    let why = s.inspect(AUTHOR, "simulation", true)?;
     require!(why["nodes"][AUTHOR]["review"]["verdicts"][order[1]]["accepted"] == "pending");
     let view = &why["nodes"][AUTHOR]["review"];
     require!(
@@ -203,7 +203,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
         require!(send(&mut s, late).is_err());
         let new = action(&s, "facts")?.inputs["subject"].clone();
         require!(new.artifact != accepted.artifact && new.version > accepted.version);
-        let view = &s.inspect("facts")?["nodes"]["facts"]["review"];
+        let view = &s.inspect("facts", "simulation", true)?["nodes"]["facts"]["review"];
         require!(
             view["remaining"] == 0
                 && view["current"] == true
@@ -226,6 +226,10 @@ fn reviews(seed: u64) -> Result<Session, String> {
     require!(
         question.message == "Разрешить экспорт этой редакции?"
             && question.inputs["subject"] == accepted
+    );
+    let details = s.inspect("approve", "r", true)?;
+    require!(
+        details["nodes"]["approve"]["attemptIds"] == json!([]) && details["nextRead"][0] == "show"
     );
     let approval = s.step("approve");
     require!(
@@ -262,6 +266,12 @@ fn reviews(seed: u64) -> Result<Session, String> {
 
     decide(&mut s, "approve", Answer::Approve)?;
     resume(&mut s)?;
+    let details = s.inspect("approve", "r", true)?;
+    require!(
+        details["nodes"]["approve"]["attemptIds"] == json!([])
+            && details["nextRead"][0] == "wait"
+            && details["nodes"]["approve"]["requestId"].is_null()
+    );
     let approval = s.step("approve");
     require!(
         approval.attempts.is_empty()
@@ -344,7 +354,7 @@ fn blocked() -> Result<Session, String> {
     resume(&mut s)?;
     finish(&mut s, "export", json!({}))?;
     require!(
-        s.wait("r", false, true, 0)
+        s.wait("r", false, true, 0, None)
             .is_some_and(|(code, _)| code == 0)
     );
     Ok(s)
@@ -392,7 +402,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     respond(&mut s, "right", temporary())?;
     require!(
-        s.wait("r", true, true, 0)
+        s.wait("r", true, true, 0, None)
             .is_some_and(|(code, data)| code == 1 && data["nodeId"] == "right")
     );
     let attempt_id = action(&s, "left")?.attempt_id.clone();
@@ -408,7 +418,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
         },
     )?;
     require!(
-        s.wait("r", false, true, 0)
+        s.wait("r", false, true, 0, None)
             .is_some_and(|(code, _)| code == 1)
     );
     restart(&mut s)?;
@@ -533,7 +543,7 @@ fn interruptions(seed: u64) -> Result<Session, String> {
     resume(&mut s)?;
     finish(&mut s, "review", json!({"accepted":true}))?;
     require!(s.exit_code() == 1 && s.state.attempts[AUTHOR] == 1);
-    let view = s.inspect("review")?;
+    let view = s.inspect("review", "simulation", true)?;
     let review = &view["nodes"]["review"];
     require!(
         review["lastAttempt"].is_object()
@@ -759,7 +769,7 @@ text={from="optional.text"}
     finish(&mut s, "call/gate", json!({"text":"no"}))?;
 
     let (code, status) = s
-        .wait("simulation", true, true, 0)
+        .wait("simulation", true, true, 0, None)
         .ok_or("silent nested failure")?;
     require!(
         code == 1
@@ -770,7 +780,7 @@ text={from="optional.text"}
     );
     finish(&mut s, "other", json!({"text":"done"}))?;
     resume(&mut s)?;
-    require!(s.summary("simulation", false, s.time())["nextStep"][0] == "stop");
+    require!(s.summary("simulation", false, s.time())["nextStep"].is_null());
     require!(
         s.exit_code() == 1
             && s.summary("simulation", false, s.time())["notifications"]
@@ -834,7 +844,11 @@ inputs.arg={from="start.text"}
         let summary = session.summary("simulation", false, session.time());
         require!(
             summary["nodeId"] == "call"
-                && summary["nextStep"] == json!(["stop", "--abandon", "--run", "simulation"])
+                && summary["nextStep"].is_null()
+                && summary["resolution"]
+                    .as_str()
+                    .unwrap()
+                    .contains("исправленный план")
                 && summary["counts"]["attempts"] == 1
                 && summary["counts"]["requests"] == 0
                 && session.exit_code() == 1
@@ -888,6 +902,14 @@ argv=["ask"]
     let before = retry.report();
     let step = retry.step("ask");
     require!(retry.exit_code() == 0 && step.attempts.len() == 2 && step.preferred() == Some(1));
+    let refusal = retry.inspect_attempt(&step.attempts[0], "r", false, 0);
+    require!(
+        refusal["exitCode"] == 0
+            && refusal["outcome"]["status"] == "completed"
+            && refusal["decision"]["status"] == "failed"
+            && retry.inspect_attempt(&step.attempts[1], "r", false, 0)["decision"]["status"]
+                == "succeeded"
+    );
     let first = step.attempts[0].result.ok_or("missing refusal")?;
     require!(
         matches!(first.outcome, Outcome::Completed { .. })
@@ -924,7 +946,34 @@ argv=["ask"]
 
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: "r".into() })?;
-    require!(s.wait("r", true, true, 0).is_none());
+    let mut cancelling = Session::restore(s.plan.clone(), s.history.clone())?;
+    respond(
+        &mut cancelling,
+        "right",
+        Outcome::Blocked {
+            message: "pending?".into(),
+        },
+    )?;
+    let key = cancelling.state.requests.keys().next().unwrap().clone();
+    send(&mut cancelling, Event::Cancel)?;
+    let status = cancelling.summary("r", true, cancelling.time());
+    require!(
+        !cancelling.closed()
+            && !cancelling.answerable()
+            && cancelling.show(&key).is_none()
+            && status["counts"]["requests"] == 0
+            && status["counts"]["active"] == 1
+            && status["nextRead"][0] == "wait"
+            && status["nextStep"].is_null()
+            && cancelling.summary("r", false, 0)["nextStep"][0] == "resume"
+    );
+    let mut rows = Vec::new();
+    cancelling.events(Some("1:right:1"), 0, None, |v| {
+        rows.push(v);
+        true
+    });
+    require!(rows.last().unwrap()["event"]["type"] == "cancel");
+    require!(s.wait("r", true, true, 0, None).is_none());
     let attempt_id = action(&s, "left")?.attempt_id.clone();
     send(
         &mut s,
@@ -940,9 +989,10 @@ argv=["ask"]
             },
         },
     )?;
-    let failure = s.wait("r", true, true, 0).ok_or("no attention")?;
+    let failure = s.wait("r", true, true, 0, None).ok_or("no attention")?;
     require!(
-        failure.0 == 1 && failure.1["nextRead"] == json!(["why", "left", "--run", "r", "--json"])
+        failure.0 == 1
+            && failure.1["nextRead"] == json!(["inspect", "left", "--run", "r", "--json"])
     );
     let cursor = s.history.len();
     require!(s.logs("left", 1)?[0]["line"] == "last" && s.history.len() == cursor);
@@ -953,13 +1003,13 @@ argv=["ask"]
             message: "What next?".into(),
         },
     )?;
-    let request = s.wait("r", false, true, 0).ok_or("no question")?;
+    let request = s.wait("r", false, true, 0, None).ok_or("no question")?;
     require!(request.0 == 3 && request.1["nextRead"][0] == "show");
     decide(&mut s, "right", Answer::Text("go".into()))?;
     resume(&mut s)?;
     let attempt = action(&s, "right")?.attempt_id.clone();
     send(&mut s, Event::Stop)?;
-    require!(s.wait("r", false, false, 0).is_none());
+    require!(s.wait("r", false, false, 0, None).is_none());
     let late = finish(&mut s, "right", json!({"notes":"late"}))?;
     require!(s.state.unknown["right"] == attempt && send(&mut s, late).is_err());
     let stopped_at = s.time();
@@ -999,6 +1049,14 @@ argv=["ask"]
     s.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
     require!(s.state.attempts["right"] == 3);
     let history = s.step("right");
+    let repeated = s.inspect_attempt(&history.attempts[2], "r", true, s.time());
+    require!(
+        repeated["reason"]
+            .as_str()
+            .unwrap()
+            .contains("разрешение повтора")
+            && repeated["response"]["revision"].is_string()
+    );
     require!(
         history.attempts.len() == 3
             && history.attempts[1].end() == Some(stopped_at)
@@ -1011,7 +1069,7 @@ argv=["ask"]
     require!(!s.closed());
     respond(&mut s, "right", Outcome::Cancelled)?;
     require!(
-        s.wait("r", false, true, 0)
+        s.wait("r", false, true, 0, None)
             .is_some_and(|(code, v)| code == 4
                 && v["reason"].is_string()
                 && v["progress"]["kind"] == "cancelled"

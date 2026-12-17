@@ -81,8 +81,8 @@ impl Transcript {
         }
     }
 
-    fn output(&mut self, c: Canvas, attempt: &Attempt) {
-        self.feed.poll(attempt.result.is_some());
+    fn output(&mut self, c: Canvas, attempt: &Attempt, live: bool) {
+        self.feed.poll(attempt.output_done(live));
         let first = self.feed.dropped + 1;
         if self.width != c.width {
             self.width = c.width;
@@ -110,16 +110,20 @@ fn activity(entry: &Entry, start: u64) -> Item {
         Activity::Stdout(text) => (PLAIN, format!("stdout  {text}")),
         Activity::Stderr(text) => (GOLD, format!("stderr  {text}")),
         Activity::Message(text) => (PLAIN, format!("Сообщение  {text}")),
-        Activity::Tool { name, target } => (BLUE, format!("Инструмент  {name} {target}")),
+        Activity::Tool { name, target, .. } => (BLUE, format!("Инструмент  {name} {target}")),
         Activity::Damage(text) => (RED, format!("! {text}")),
-        Activity::Result { success, output } => {
+        Activity::Result {
+            success, output, ..
+        } => {
             let text = output.trim_end();
             let cut = text
                 .rmatch_indices('\n')
                 .nth(4)
                 .map_or(0, |(i, _)| i + 1)
                 .max(text.ceil_char_boundary(text.len().saturating_sub(1024)));
-            let (color, label) = if *success {
+            let (color, label) = if success.is_none() {
+                (MUTED, "Результат")
+            } else if *success == Some(true) {
                 (MUTED, "✓ Результат")
             } else {
                 (RED, "× Ошибка")
@@ -340,7 +344,7 @@ impl Transcript {
         if let Some(index) = index {
             self.select(&step, index, run, open);
             let a = &step.attempts[index];
-            self.output(c, a);
+            self.output(c, a, frame.live);
             start = a.start;
             let count = step.attempts.len();
             let mode = if index + 1 < count {
@@ -371,27 +375,19 @@ impl Transcript {
             } else {
                 (ORANGE, "в работе")
             };
-            let end = a
-                .end()
-                .unwrap_or_else(|| s.observed_time(frame.live, frame.now));
-            let ms = end.saturating_sub(start);
-            let duration = if ms < 1000 && a.result.is_some() {
-                format!("{ms} мс")
-            } else {
-                elapsed(ms)
+            let duration = match a.duration(frame.live, frame.now) {
+                Some(ms) if ms < 1000 && a.result.is_some() => format!("{ms} мс"),
+                Some(ms) => elapsed(ms),
+                None => "длительность неизвестна".into(),
             };
-            let latest = a.result.map(|r| r.record.time).or_else(|| {
-                self.feed
-                    .entries
-                    .back()
-                    .into_iter()
-                    .chain(self.feed.partial.iter().map(|(_, e)| e))
-                    .filter_map(|e| e.time)
-                    .max()
-            });
+            let latest = self.feed.last_output;
             let age = match latest {
                 Some(time) => format!("{} назад", elapsed(frame.now.saturating_sub(time))),
-                None if self.feed.entries.is_empty() && self.feed.partial.is_empty() => {
+                None if self.feed.entries.is_empty()
+                    && self.feed.partial.is_empty()
+                    && self.feed.gap.is_none()
+                    && self.feed.error.is_none() =>
+                {
                     "нет вывода".into()
                 }
                 None => "время неизвестно".into(),
@@ -427,23 +423,13 @@ impl Transcript {
 
             if let Some(error) = &self.feed.error {
                 tail.push(Item::Text(RED, format!("! Вывод недоступен · {error}")));
-                if let Some(result) = a.result {
-                    let d = result.diagnostics;
-                    for (name, text) in [
-                        ("stdout", d.stdout_tail.as_ref().unwrap_or(&d.stdout)),
-                        ("stderr", d.stderr_tail.as_ref().unwrap_or(&d.stderr)),
-                    ] {
-                        if !text.is_empty()
-                            && !matches!(a.source, Source::Agent(_))
-                            && (name == "stderr" || matches!(a.source, Source::Command(_)))
-                        {
-                            let last = text.trim_end().lines().next_back().unwrap_or_default();
-                            tail.push(Item::Text(
-                                MUTED,
-                                format!("Из диагностики · {name}  {}", preview(last)),
-                            ));
-                        }
-                    }
+                for row in a.fallback(self.feed.missing).iter().rev().take(2) {
+                    let name = row["kind"].as_str().unwrap();
+                    let line = row["line"].as_str().unwrap();
+                    tail.push(Item::Text(
+                        MUTED,
+                        format!("Из диагностики · {name}  {}", preview(line)),
+                    ));
                 }
             } else if self.feed.entries.is_empty()
                 && self.feed.partial.is_empty()
@@ -458,7 +444,11 @@ impl Transcript {
         } else if step.questions.is_empty() {
             let why = reason(s, node)
                 .map(str::to_owned)
-                .or_else(|| s.state.waits.get(node).map(|why| frame.wait_text(why)))
+                .or_else(|| {
+                    frame.status["waits"][node][0]["reason"]
+                        .as_str()
+                        .map(|reason| frame.wait_text(reason))
+                })
                 .unwrap_or_else(|| {
                     if !s.state.begun() {
                         "Ожидает запуска"

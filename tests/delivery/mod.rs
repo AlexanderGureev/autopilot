@@ -122,6 +122,10 @@ pub(super) fn route(s: &Sandbox) {
         &["worktree", "add", "-b", "other", foreign.to_str().unwrap()],
     );
     fs::write(foreign.join("note"), "preserve").unwrap();
+    let empty = s.cli(&["queue"], 0);
+    assert!(
+        empty["data"]["runId"].is_null() && !s.start(&["queue"]).wait(0).contains("events --run")
+    );
     let available = s.cli(&["available"], 0);
     assert_eq!(available["data"]["specs"].as_array().unwrap().len(), 2);
     let preview = s.cli(&["add", "one", "--dry-run"], 0);
@@ -148,6 +152,7 @@ pub(super) fn route(s: &Sandbox) {
             .all(|id| s.home.path().join(id).exists())
     });
 
+    super::observation::queue(s, id);
     s.write(
         "spec/actual/030-three.md",
         "# 030. three\n## Зависимости\n- 010: first\n- 020: second\n",
@@ -172,7 +177,7 @@ pub(super) fn route(s: &Sandbox) {
     assert!(stderr.contains("refs/heads/AIS-20"));
     let held: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(held["runId"], id);
-    let why = s.cli(&["why", "J1/deliver"], 0);
+    let why = s.cli(&["inspect", "J1/deliver"], 0);
     assert!(why.to_string().contains("J1.txt"), "{why}");
     assert_eq!(git(s, &["rev-parse", "HEAD"]), owner);
     let candidate = &held["data"]["state"]["nodes"]["J1/candidate"]["outputs"]["commit"]["value"];

@@ -30,6 +30,7 @@ fn message(value: &Value) -> Option<&str> {
 fn codex(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {
     let item = &event["item"];
     let kind = event["type"].as_str();
+    let call = || item["id"].as_str().map(str::to_owned);
 
     match (kind, item["type"].as_str()) {
         (Some("thread.started"), _) => {
@@ -43,16 +44,23 @@ fn codex(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity
         (Some("item.started"), Some("command_execution")) => {
             if let Some(command) = item["command"].as_str() {
                 entries.push(Activity::Tool {
+                    id: call(),
                     name: "$".into(),
                     target: command.into(),
                 });
             }
         }
-        (Some("item.completed"), Some("command_execution")) => {
+        (Some("item.completed"), Some("command_execution" | "mcp_tool_call")) => {
             entries.push(Activity::Result {
+                id: call(),
                 success: item["exit_code"]
                     .as_i64()
-                    .map_or_else(|| item["status"] == "completed", |code| code == 0),
+                    .map(|code| code == 0)
+                    .or_else(|| match item["status"].as_str() {
+                        Some("completed") => Some(true),
+                        Some("failed") => Some(false),
+                        _ => None,
+                    }),
                 output: item["aggregated_output"]
                     .as_str()
                     .unwrap_or_default()
@@ -63,6 +71,7 @@ fn codex(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity
             for change in item["changes"].as_array().into_iter().flatten() {
                 if let Some(path) = change["path"].as_str() {
                     entries.push(Activity::Tool {
+                        id: None,
                         name: change["kind"].as_str().unwrap_or("file").into(),
                         target: path.into(),
                     });
@@ -72,6 +81,7 @@ fn codex(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity
         (Some("item.started"), Some("mcp_tool_call")) => {
             if let Some(tool) = item["tool"].as_str() {
                 entries.push(Activity::Tool {
+                    id: call(),
                     name: item["server"].as_str().unwrap_or("MCP").into(),
                     target: tool.into(),
                 });
@@ -120,13 +130,15 @@ fn claude(event: &Value, session: &mut Option<String>, entries: &mut Vec<Activit
                 .unwrap_or_default();
 
                 entries.push(Activity::Tool {
+                    id: block["id"].as_str().map(str::to_owned),
                     name: name.into(),
                     target: target.into(),
                 });
             }
             (Some("user"), Some("tool_result")) => {
                 entries.push(Activity::Result {
-                    success: block["is_error"] != true,
+                    id: block["tool_use_id"].as_str().map(str::to_owned),
+                    success: block["is_error"].as_bool().map(|error| !error),
                     output: block["content"].as_str().unwrap_or_default().into(),
                 });
             }

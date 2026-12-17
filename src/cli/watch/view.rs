@@ -7,7 +7,7 @@ use super::graph::{Graph, Row};
 use super::pages::{self, Item};
 use super::paint::*;
 use super::{Browser, Failure, Open, Page, Prompt};
-use crate::app::{Event, Operation, Session, Status};
+use crate::app::{Operation, Session, Status};
 
 impl Frame<'_> {
     // The dot in the mark repeats the run state in the colours of the table.
@@ -545,17 +545,13 @@ impl Browser {
         tick: usize,
         open: Open,
     ) -> Result<Vec<String>, Failure> {
-        if matches!(self.page, Page::Question(None)) && !s.closed() {
+        if matches!(self.page, Page::Question(None)) && s.answerable() {
             self.page = Page::Question(s.state.requests.keys().next().cloned());
         }
 
         let now = crate::app::now()?;
         let time = s.observed_time(live, now);
-        let start = s
-            .history
-            .iter()
-            .find(|r| matches!(r.event, Event::Begin { .. }));
-        let end = if live && !s.closed() { time } else { s.time() };
+        let status = s.summary(id, live, now);
         let heading = self
             .graphs
             .get(self.task)
@@ -567,8 +563,8 @@ impl Browser {
             live,
             tick,
             now,
-            status: s.summary(id, live, now),
-            elapsed: elapsed(start.map_or(0, |r| end.saturating_sub(r.time))),
+            elapsed: elapsed(status["durationMs"].as_u64().unwrap_or_default()),
+            status,
             durations: s.durations(time),
             heading: heading.as_deref(),
         };
@@ -757,10 +753,10 @@ impl Browser {
             .state
             .requests
             .values()
-            .find(|q| q.node_id == id && !s.closed())
+            .find(|q| q.node_id == id && s.answerable())
         {
             note.put(GOLD, &format!("?  {}", q.message));
-        } else if let Some(wait) = s.state.waits.get(id) {
+        } else if let Some(wait) = frame.status["waits"][id][0]["reason"].as_str() {
             note.put(MUTED, &frame.wait_text(wait));
         } else if let Some(reason) = reason(s, id) {
             note.put(tone, reason);
@@ -770,7 +766,10 @@ impl Browser {
             // Git reports service details that stay on the details page.
             let local = matches!(def.operation, Operation::Local);
             let message = (s.state.latest.contains_key(id) && !local)
-                .then(|| s.inspect(id).ok())
+                .then(|| {
+                    s.inspect(id, frame.status["runId"].as_str().unwrap(), frame.live)
+                        .ok()
+                })
                 .flatten()
                 .and_then(|data| data["nodes"][id]["message"].as_str().map(str::to_owned));
             match (def.description.as_deref(), message.as_deref()) {
@@ -946,7 +945,7 @@ impl Browser {
                 _ => vec![("↑↓", "Прокрутка"), ("Esc", "Назад")],
             };
             keys.push(("←→", "Вкладки"));
-            if frame.live && !s.closed() {
+            if frame.live && s.answerable() {
                 keys.push((
                     "p",
                     if s.state.paused() {

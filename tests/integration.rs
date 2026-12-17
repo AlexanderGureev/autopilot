@@ -1,5 +1,6 @@
 mod common;
 mod delivery;
+mod observation;
 mod terminal;
 
 use std::fs;
@@ -274,6 +275,8 @@ fn main() {
 }
 
 fn terminals() {
+    observation::flags(&Sandbox::new());
+    observation::streams(&Sandbox::new());
     terminal::interactive(&Sandbox::new());
     terminal::backpressure(&Sandbox::new());
     terminal::streams(&Sandbox::new());
@@ -434,7 +437,37 @@ uses="b@1"
     }
 
     let restored = dir.cli(&["resume", "--run", id], 0);
-    assert_eq!(restored["data"]["status"]["counts"]["attempts"], 4);
+    assert_eq!(restored["data"]["status"]["counts"]["attempts"], 5);
+    let raw = dir.start(&["events", "--run", id, "--json"]).wait(0);
+    assert!(raw.matches("hidden-after-lost").count() >= 2);
+    for key in ["1:one:2", "1:one:3"] {
+        let inspect = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
+        let path = inspect["data"]["diagnostics"]["directory"]
+            .as_str()
+            .unwrap();
+        for delete in [false, true] {
+            if delete {
+                fs::remove_dir_all(path).unwrap();
+            }
+            for cmd in ["inspect", "logs", "events"] {
+                let mut args = vec![cmd, "--run", id, "--attempt", key];
+                if cmd == "events" {
+                    args.push("--timeline");
+                }
+                for json in [false, true] {
+                    if json {
+                        args.push("--json");
+                    }
+                    let v = dir.start(&args).wait(0);
+                    assert!(
+                        v.contains("Служебная диагностика агента скрыта")
+                            && !v.contains("hidden-after-lost"),
+                        "{cmd} {key} {v}"
+                    );
+                }
+            }
+        }
+    }
     assert_eq!(
         dir.cli(&["wait", "--for", "completed"], 0)["data"]["state"],
         "succeeded"
@@ -635,7 +668,7 @@ until (-f "finish") {select undef,undef,undef,0.02}
         .wait(0)
         .is_empty()
     );
-    dir.cli(&["why", "second"], 0);
+    dir.cli(&["inspect", "second"], 0);
     dir.cli(&["inspect", "1"], 0);
     dir.cli(&["logs", "first", "--tail", "1"], 0);
     assert_eq!(dir.cli(&["status", "--run", id], 0), done);
@@ -722,7 +755,7 @@ until (-f "finish") {select undef,undef,undef,0.01}
     let failure = dir.start(&["run", "--workflow", "control"]).wait(1);
     let reason = fresh["data"]["status"]["reason"].as_str().unwrap();
     assert!(failure.contains("✗ Failed") && failure.contains(reason));
-    assert!(failure.contains("autopilot why A --run") && !failure.contains("history"));
+    assert!(failure.contains("autopilot inspect A --run") && !failure.contains("history"));
 
     assert_eq!(
         dir.cli(&["wait", "--for", "attention"], 1)["data"]["nodeId"],
@@ -833,6 +866,8 @@ argv=["/usr/bin/perl","orphan.pl"]
     dir.write(
         "orphan.pl",
         r#"
+$|=1;
+print "before crash\n";
 open(my $file,">>","times") or die;
 print $file "$$\n";
 close $file;
@@ -843,6 +878,9 @@ sleep 120 unless -e "ok";
     let mut running = dir.start(&["run", "--workflow", "orphan"]);
     let trace = dir.root.path().join("times");
     until(|| fs::read_to_string(&trace).is_ok_and(|s| s.contains('\n')));
+    until(|| {
+        dir.cli(&["status"], 0)["data"]["executors"][0]["lastActivity"]["line"] == "before crash"
+    });
     let pid = Pid::from_raw(fs::read_to_string(&trace).unwrap().trim().parse().unwrap());
     running.child.kill().unwrap();
     running.child.wait().unwrap();
@@ -850,10 +888,37 @@ sleep 120 unless -e "ok";
     // The actual driver lease disappears on SIGKILL. An operator write
     // before recovery must not charge the time spent without a driver.
     let idle = dir.cli(&["status"], 0);
+    let id = idle["runId"].as_str().unwrap();
+    let view = || dir.cli(&["inspect", "--run", id, "--attempt", "1:one:1"], 0)["data"].clone();
+    let lost = view();
+    assert_eq!(lost["state"], "needsReconciliation");
+    assert_eq!(lost["durationMs"]["status"], "unknown");
+    let trail = dir
+        .start(&[
+            "logs",
+            "--run",
+            id,
+            "--attempt",
+            "1:one:1",
+            "--follow",
+            "--json",
+        ])
+        .wait(0);
+    assert!(trail.contains("before crash") && trail.contains("сверка"));
     let paused = dir.cli(&["pause"], 0);
     assert_eq!(idle["data"]["executors"][0]["durationMs"], 0);
     assert!(paused["data"]["executors"].as_array().unwrap().is_empty());
     assert_eq!(paused["data"]["unknown"]["one"], "1:one:1");
+    let recovered = view();
+    assert_eq!(recovered["state"], "finished");
+    assert_eq!(recovered["durationMs"]["status"], "unknown");
+    assert_eq!(recovered["finishedAt"]["status"], "unknown");
+    assert_eq!(recovered["lastOutputAt"], lost["lastOutputAt"]);
+    assert_eq!(recovered["nextRead"][0], "show");
+    let timeline = dir
+        .start(&["events", "--timeline", "--run", id, "--json"])
+        .wait(0);
+    assert!(timeline.find("before crash").unwrap() < timeline.find("reconciled").unwrap());
     let held = dir.cli(&["resume"], 3);
     let q = held["data"]["status"]["attention"][0]["requestId"]
         .as_str()
@@ -932,7 +997,7 @@ uses="provider@1"
             "{reason}"
         );
         assert!(
-            dir.cli(&["why", node, "--run", id], 0)
+            dir.cli(&["inspect", node, "--run", id], 0)
                 .to_string()
                 .contains(reason)
         );

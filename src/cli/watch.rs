@@ -91,11 +91,11 @@ pub(crate) fn watch(
         loop {
             let live = refresh(s)?;
             if cursor.is_none_or(|n| n < s.history.len()) {
-                let data = s.summary(id, live, crate::app::now()?);
+                let data = s.snapshot(id, live, crate::app::now()?, Some(open));
                 let line = if machine {
                     json!({"version":1,"command":"watch","runId":id,"data":data}).to_string()
                 } else {
-                    summary(&data)
+                    summary(&data, true)
                 };
                 if let Err(e) = writeln!(io::stdout(), "{line}") {
                     return if e.kind() == io::ErrorKind::BrokenPipe {
@@ -605,7 +605,7 @@ impl Browser {
                     self.scroll = 0;
                 }
             }
-            b'p' if live && !s.closed() => {
+            b'p' if live && s.answerable() => {
                 let run = Some(id.into());
                 let cmd = if s.state.paused() {
                     Control::Resume { run }
@@ -649,7 +649,7 @@ impl Browser {
                     b'o' => Page::Overview,
                     b'h' => Page::Help,
                     b'?' => {
-                        let mut keys = s.state.requests.keys().filter(|_| !s.closed());
+                        let mut keys = s.state.requests.keys().filter(|_| s.answerable());
                         let next = if let Page::Question(Some(last)) = &self.page {
                             keys.clone().find(|k| *k > last)
                         } else {

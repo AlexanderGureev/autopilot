@@ -12,17 +12,9 @@ pub(crate) trait RunIndex: Storage {
 pub(crate) fn locate(
     db: &mut impl RunIndex,
     root: &str,
-    address: Option<&str>,
     workflow: Option<&str>,
     discover: impl FnOnce(&str) -> Result<Option<Target>, String>,
 ) -> Result<Option<(String, Session)>, String> {
-    if let Some(id) = address {
-        let session = db.read(id)?;
-        if session.plan.workspace != root {
-            return Err("run belongs to another project".into());
-        }
-        return Ok(Some((id.into(), session)));
-    }
     if workflow.is_some() {
         return db.latest(root, workflow);
     }

@@ -361,7 +361,14 @@ impl Browser {
             };
             line.cell(name.saturating_sub(1), |cell| {
                 cell.put(style, &graph.title);
-                if let Some(input) = job["input"].as_str().and_then(|s| s.lines().next())
+                if let Some(input) = frame
+                    .s
+                    .plan
+                    .queue
+                    .as_ref()
+                    .and_then(|q| q.jobs.iter().find(|j| j.job_id == graph.id))
+                    .and_then(|j| j.input.as_deref())
+                    .and_then(|s| s.lines().next())
                     && cell.left > 4
                 {
                     cell.put(FAINT, " · ");

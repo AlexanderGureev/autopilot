@@ -62,7 +62,7 @@ pub(super) fn state(
     live: bool,
     tick: usize,
 ) -> (&'static str, &'static str, &'static str) {
-    if !s.closed() && s.state.requests.values().any(|q| q.node_id == id) {
+    if s.answerable() && s.state.requests.values().any(|q| q.node_id == id) {
         return (GOLD, "?", "Ждёт ответа");
     }
     match s.state.nodes.get(id).unwrap_or(&Status::Waiting) {

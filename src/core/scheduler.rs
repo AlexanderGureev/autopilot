@@ -1,3 +1,5 @@
+use serde_json::{Value, json};
+
 use super::model::{Map, Plan, Status, Step};
 
 pub(super) enum Readiness {
@@ -7,45 +9,78 @@ pub(super) enum Readiness {
     Ready,
 }
 
-pub(super) fn dependencies(step: &Step, nodes: &Map<Status>) -> Readiness {
-    if let Some(parent) = &step.parent {
-        match &nodes[parent] {
-            Status::Active => {}
-            Status::Skipped { reason } => return Readiness::Skipped(format!("{parent}: {reason}")),
-            Status::Waiting => return Readiness::Waiting(format!("call {parent}")),
-            other => return Readiness::Held(other.cause(parent)),
-        }
-    }
+fn blockers<'a>(
+    step: &'a Step,
+    nodes: &'a Map<Status>,
+) -> impl Iterator<Item = (&'static str, &'a str, Readiness)> {
+    let parent = step.parent.iter().filter_map(|id| {
+        let reason = match &nodes[id] {
+            Status::Active => return None,
+            Status::Skipped { reason } => Readiness::Skipped(format!("{id}: {reason}")),
+            Status::Waiting => Readiness::Waiting(format!("call {id}")),
+            other => Readiness::Held(other.cause(id)),
+        };
+        Some(("call", id.as_str(), reason))
+    });
 
-    for id in &step.needs {
-        match &nodes[id] {
-            Status::Succeeded { .. } | Status::Skipped { .. } => {}
+    parent.chain(step.needs.iter().filter_map(|id| {
+        let reason = match &nodes[id] {
+            Status::Succeeded { .. } | Status::Skipped { .. } => return None,
             Status::Waiting | Status::Running { .. } | Status::Active => {
-                return Readiness::Waiting(format!("dependency {id}"));
+                Readiness::Waiting(format!("dependency {id}"))
             }
-            other => return Readiness::Held(other.cause(id)),
+            other => Readiness::Held(other.cause(id)),
+        };
+        Some(("dependency", id.as_str(), reason))
+    }))
+}
+
+pub(super) fn dependencies(step: &Step, nodes: &Map<Status>) -> Readiness {
+    blockers(step, nodes)
+        .next()
+        .map_or(Readiness::Ready, |(_, _, r)| r)
+}
+
+struct Capacity {
+    slots: usize,
+    resources: Map<usize>,
+}
+
+impl Capacity {
+    fn available(nodes: &Map<Status>, plan: &Plan) -> Self {
+        let mut capacity = Self {
+            slots: plan.execution.max_parallel,
+            resources: plan.resources.clone(),
+        };
+        for (id, status) in nodes {
+            if matches!(status, Status::Running { .. }) {
+                capacity.reserve(&plan.nodes[id]);
+            }
+        }
+        capacity
+    }
+
+    fn reserve(&mut self, step: &Step) {
+        self.slots -= 1;
+        for r in &step.resources {
+            *self.resources.get_mut(r).unwrap() -= 1;
         }
     }
 
-    Readiness::Ready
+    fn exhausted<'a>(&'a self, step: &'a Step) -> impl Iterator<Item = Option<&'a String>> {
+        (self.slots == 0).then_some(None).into_iter().chain(
+            step.resources
+                .iter()
+                .filter(|r| self.resources[*r] == 0)
+                .map(Some),
+        )
+    }
 }
 
 pub(super) fn candidates<'a>(nodes: &'a Map<Status>, plan: &Plan) -> (Vec<&'a str>, Map<String>) {
     let mut ready = Vec::new();
     let mut waits = Map::new();
-    let mut capacity = plan.resources.clone();
-    let mut slots = plan.execution.max_parallel;
-
-    // Running attempts are the only authoritative resource leases.
-    for (id, status) in nodes {
-        if matches!(status, Status::Running { .. }) {
-            slots -= 1;
-
-            for r in &plan.nodes[id].resources {
-                *capacity.get_mut(r).unwrap() -= 1;
-            }
-        }
-    }
+    let mut capacity = Capacity::available(nodes, plan);
 
     // Stable sort retains the full path order within a job.
     let mut ordered: Vec<_> = nodes.iter().collect();
@@ -58,21 +93,82 @@ pub(super) fn candidates<'a>(nodes: &'a Map<Status>, plan: &Plan) -> (Vec<&'a st
         }
 
         let step = &plan.nodes[id];
-
         if let Readiness::Waiting(reason) = dependencies(step, nodes) {
             waits.insert(id.clone(), reason);
-        } else if slots == 0 {
-            waits.insert(id.clone(), "maxParallel".into());
-        } else if let Some(r) = step.resources.iter().find(|r| capacity[*r] == 0) {
-            waits.insert(id.clone(), format!("resource {r}"));
+            continue;
+        }
+
+        let limit = capacity.exhausted(step).next();
+        if let Some(r) = limit {
+            waits.insert(
+                id.clone(),
+                r.map_or_else(|| "maxParallel".into(), |r| format!("resource {r}")),
+            );
         } else {
-            slots -= 1;
-            for r in &step.resources {
-                *capacity.get_mut(r).unwrap() -= 1;
-            }
+            capacity.reserve(step);
             ready.push(id.as_str());
         }
     }
-
     (ready, waits)
+}
+
+// Describe committed leases only. Provisional reservations in candidates
+// disappear if an input fails validation before dispatch.
+pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>) -> Map<Vec<Value>> {
+    let mut waits = Map::new();
+    let capacity = Capacity::available(nodes, plan);
+    for (id, status) in nodes {
+        if !matches!(status, Status::Waiting | Status::Held { .. }) {
+            continue;
+        }
+
+        let step = &plan.nodes[id];
+        let mut reasons = Vec::new();
+        for (kind, other, cause) in blockers(step, nodes) {
+            let reason = match cause {
+                Readiness::Waiting(reason)
+                | Readiness::Held(reason)
+                | Readiness::Skipped(reason) => reason,
+                Readiness::Ready => unreachable!(),
+            };
+            let mut wait = json!({"kind":kind, "nodeId":other, "state":json!(nodes[other])["status"], "reason":reason});
+            if let Status::Running { attempt_id } = &nodes[other] {
+                wait["attemptId"] = json!(attempt_id);
+            }
+            if plan
+                .queue
+                .as_ref()
+                .is_some_and(|q| q.audits.contains_key(other))
+            {
+                wait["kind"] = json!("barrier");
+            }
+            reasons.push(wait);
+        }
+
+        if let Status::Held { reason } = status {
+            reasons.push(json!({"kind":"held","reason":reason}));
+        } else if reasons.is_empty() {
+            for resource in capacity.exhausted(step) {
+                let mut wait = match resource {
+                    None => json!({"kind":"maxParallel","reason":"maxParallel"}),
+                    Some(r) => json!({"kind":"resource","name":r,"reason":format!("resource {r}")}),
+                };
+                let leases: Vec<_> = nodes
+                    .iter()
+                    .filter_map(|(node, state)| match state {
+                        Status::Running { attempt_id }
+                            if resource.is_none_or(|r| plan.nodes[node].resources.contains(r)) =>
+                        {
+                            Some(attempt_id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                wait["attemptIds"] = json!(leases);
+                reasons.push(wait);
+            }
+        }
+        waits.insert(id.clone(), reasons);
+    }
+    waits
 }

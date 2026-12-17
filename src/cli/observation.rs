@@ -1,0 +1,383 @@
+use serde_json::Value;
+use std::fmt::Write;
+
+pub(super) fn label(progress: &Value) -> String {
+    let mut line = match progress["kind"].as_str().unwrap() {
+        "running" => "▶ Running",
+        "waiting" => "○ Waiting",
+        "paused" => "Ⅱ Paused",
+        "needsAttention" => "? Needs attention",
+        "failed" => "✗ Failed",
+        "completed" => "✓ Completed",
+        "cancelled" => "cancelled",
+        _ => unreachable!(),
+    }
+    .to_string();
+
+    for key in ["nodeId", "requestId", "reason"] {
+        if let Some(s) = progress[key].as_str() {
+            write!(line, "  {}", s.lines().next().unwrap_or("")).unwrap();
+        }
+    }
+    if let Some(ms) = progress["durationMs"].as_u64() {
+        write!(line, "  {}s", ms / 1000).unwrap();
+    }
+    line
+}
+
+pub(super) fn wait_line(wait: &Value) -> String {
+    let mut line = wait["reason"].as_str().unwrap().to_owned();
+    if let Some(state) = wait["state"].as_str() {
+        write!(line, "  {}", state.to_uppercase()).unwrap();
+    }
+    if let Some(id) = wait["attemptId"].as_str() {
+        write!(line, "  {id}").unwrap();
+    }
+    if let Some(ids) = wait["attemptIds"].as_array() {
+        write!(
+            line,
+            "  {}",
+            ids.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+    }
+    line
+}
+
+pub(super) fn hint(args: &[Value]) -> String {
+    let mut options = true;
+    let words = args.iter().filter_map(Value::as_str).filter(|&arg| {
+        options &= arg != "--";
+        !options || arg != "--json"
+    });
+    format!("autopilot {}", shlex::try_join(words).unwrap())
+}
+
+pub(super) fn safe(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+fn value(v: &Value) -> String {
+    match v["status"].as_str() {
+        Some("pending") => "ожидается".into(),
+        Some("unknown") if v.get("message").is_none() => {
+            format!("неизвестно · {}", v["reason"].as_str().unwrap_or_default())
+        }
+        Some("notApplicable") => "неприменимо".into(),
+        Some("empty") => "нет".into(),
+        _ => v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+    }
+}
+
+fn duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} мс")
+    } else {
+        format!("{} с", ms / 1000)
+    }
+}
+
+fn executor(v: &Value) -> String {
+    if let Some(argv) = v["argv"].as_array() {
+        return shlex::try_join(argv.iter().filter_map(Value::as_str))
+            .unwrap_or_else(|_| v.to_string());
+    }
+    v["executor"]
+        .as_str()
+        .or_else(|| v["workflow"].as_str())
+        .or_else(|| v["kind"].as_str())
+        .unwrap_or_default()
+        .into()
+}
+
+fn observation(text: &mut String, a: &Value) {
+    let age = |time: &Value| {
+        a["observedAt"].as_u64().zip(time.as_u64()).map_or_else(
+            || value(time),
+            |(now, t)| format!("{} назад", duration(now.saturating_sub(t))),
+        )
+    };
+    let last = &a["lastActivity"];
+    if let Some(line) = last["line"].as_str() {
+        write!(
+            text,
+            "\n    {}  {}  {}",
+            value(&last["kind"]),
+            age(&last["time"]),
+            line
+        )
+        .unwrap();
+    } else if last.is_object() {
+        write!(text, "\n    Сообщения  {}", value(last)).unwrap();
+    }
+
+    let output = &a["lastOutputAt"];
+    if output["status"] == "pending" {
+        write!(
+            text,
+            "\n    Вывода ещё нет · с выдачи {}",
+            duration(
+                a["attemptDurationMs"]
+                    .as_u64()
+                    .or(a["durationMs"].as_u64())
+                    .unwrap_or(0)
+            )
+        )
+        .unwrap();
+    } else if !output.is_null() && (*output != last["time"] || !output.is_number()) {
+        write!(text, "\n    Последний вывод  {}", age(output)).unwrap();
+    }
+    if a["current"].is_object() && a["current"]["status"] != "notApplicable" {
+        let current = &a["current"];
+        let label = current["line"]
+            .as_str()
+            .map_or_else(|| value(current), str::to_owned);
+        write!(text, "\n    Текущая операция  {label}").unwrap();
+    }
+    for key in ["notice", "gap"] {
+        if let Some(s) = a[key].as_str() {
+            write!(text, "\n    {s}").unwrap();
+        }
+    }
+}
+
+pub(super) fn next(text: &mut String, data: &Value) {
+    if let Some(message) = data["resolution"].as_str() {
+        write!(text, "\n{message}").unwrap();
+    }
+    for key in ["nextRead", "nextStep"] {
+        if let Some(args) = data[key].as_array() {
+            if key == "nextStep" {
+                write!(text, "\nВ каталоге {}", value(&data["workspace"])).unwrap();
+                if let Some(branch) = data["target"]["branch"].as_str() {
+                    write!(text, " · ветка {branch}").unwrap();
+                }
+            }
+            write!(text, "\n→ {}", hint(args)).unwrap();
+        }
+    }
+}
+
+pub(super) fn header(data: &Value) -> String {
+    let elapsed = data["durationMs"]
+        .as_u64()
+        .map_or_else(|| value(&data["durationMs"]), duration);
+    let live = if data["live"] == true {
+        "активен"
+    } else {
+        "отсутствует"
+    };
+    let mut text = format!(
+        "RUN {}  {}  {elapsed}  ведущий процесс {live}  {}",
+        data["runId"].as_str().unwrap_or("—"),
+        value(&data["state"]),
+        value(&data["workspace"])
+    );
+    if let Some(branch) = data["target"]["branch"].as_str() {
+        write!(text, "  {branch}").unwrap();
+    }
+    let counts = &data["counts"];
+    write!(
+        text,
+        "\nВыдано {}  Ожидание {}  Вопросы {}  Завершено {}/{}\n",
+        counts["active"],
+        counts["waiting"],
+        counts["requests"],
+        counts["succeeded"],
+        counts["nodes"]
+    )
+    .unwrap();
+    text
+}
+
+pub(super) fn activity(text: &mut String, data: &Value) {
+    for a in data["executors"].as_array().unwrap() {
+        write!(
+            text,
+            "\n  {}  {}  {}  {}  {}",
+            value(&a["jobId"]),
+            value(&a["nodeId"]),
+            value(&a["attemptId"]),
+            executor(&a["executor"]),
+            value(&a["state"])
+        )
+        .unwrap();
+        if let Some(phase) = a["phase"].as_str() {
+            write!(text, " · {phase}").unwrap();
+        }
+        observation(text, a);
+    }
+    for (id, reasons) in data["waits"].as_object().unwrap() {
+        write!(text, "\n  {id}  waiting").unwrap();
+        for reason in reasons.as_array().unwrap() {
+            write!(text, "\n    {}", wait_line(reason)).unwrap();
+        }
+    }
+    for item in data["attention"].as_array().unwrap() {
+        write!(text, "\n  ! {}", label(item)).unwrap();
+    }
+    if let Some(run) = data["runId"].as_str() {
+        if let Some(id) = data["executors"][0]["attemptId"].as_str() {
+            write!(
+                text,
+                "\nДетали → autopilot inspect --run {run} --attempt {id}"
+            )
+            .unwrap();
+        }
+        write!(text, "\nИстория → autopilot events --run {run} --timeline").unwrap();
+    }
+}
+
+pub(super) fn inspect(data: &Value) -> String {
+    let mut text = String::new();
+    if let Some(nodes) = data["nodes"].as_object() {
+        for (id, node) in nodes {
+            let state = &node["state"];
+            let ids = node["attemptIds"].as_array().unwrap();
+            write!(
+                text,
+                "{id}   {}\nOperation   {}\nExecutor    {}\nAttempts    {}",
+                value(&state["status"]).to_uppercase(),
+                value(&node["operation"]),
+                executor(&node["executor"]),
+                ids.len()
+            )
+            .unwrap();
+            for id in ids {
+                write!(text, "  {}", value(id)).unwrap();
+            }
+            if let Some(m) = state["reason"]
+                .as_str()
+                .or_else(|| node["message"].as_str())
+            {
+                write!(text, "\n  {m}").unwrap();
+            }
+            if let Some(waits) = node["waits"].as_array().filter(|w| !w.is_empty()) {
+                text.push_str("\n\nWaiting for");
+                for wait in waits {
+                    write!(text, "\n  {}", wait_line(wait)).unwrap();
+                }
+            }
+            text.push('\n');
+        }
+    } else {
+        writeln!(
+            text,
+            "{}  {}  {}   {}",
+            value(&data["jobId"]),
+            value(&data["nodeId"]),
+            value(&data["attemptId"]),
+            value(&data["state"]).to_uppercase()
+        )
+        .unwrap();
+        writeln!(text, "Executor    {}", executor(&data["executor"])).unwrap();
+        for key in ["instruction", "skill"] {
+            if let Some(v) = data["executor"][key].as_str() {
+                writeln!(text, "{key}  {v}").unwrap();
+            }
+        }
+        for key in [
+            "workflow",
+            "generation",
+            "operation",
+            "phase",
+            "session",
+            "issuedAt",
+            "finishedAt",
+            "durationMs",
+            "reason",
+            "previousAttemptId",
+            "previousOutcome",
+            "previousDecision",
+            "response",
+            "needs",
+            "when",
+            "resources",
+            "inputs",
+            "turn",
+            "work",
+            "recovery",
+            "outcome",
+            "exitCode",
+            "decision",
+            "recordedAt",
+            "nextAttemptId",
+        ] {
+            let v = &data[key];
+            if v.is_null()
+                || v.as_array().is_some_and(Vec::is_empty)
+                || v.as_object().is_some_and(serde_json::Map::is_empty)
+                || v["status"] == "notApplicable"
+            {
+                continue;
+            }
+            writeln!(text, "{key}  {}", value(v)).unwrap();
+        }
+        observation(&mut text, data);
+    }
+    text.push_str("\nNext");
+    next(&mut text, data);
+    safe(&text)
+}
+
+pub(super) fn line(v: &Value) -> String {
+    let mut text = String::new();
+    if let Some(cursor) = v["cursor"].as_u64() {
+        write!(
+            text,
+            "#{cursor}  {}  {}",
+            v["time"],
+            value(&v["event"]["type"])
+        )
+        .unwrap();
+        if let Some(id) = v["event"]["attemptId"].as_str() {
+            write!(text, "  {id}  {}", value(&v["event"]["outcome"]["status"])).unwrap();
+        }
+        for action in v["actions"].as_array().unwrap() {
+            write!(
+                text,
+                "  {} {}",
+                value(&action["type"]),
+                value(&action["attemptId"])
+            )
+            .unwrap();
+        }
+        for q in v["questions"].as_array().into_iter().flatten() {
+            write!(
+                text,
+                "  {} {} {}",
+                value(&q["requestId"]),
+                value(&q["status"]),
+                q["message"].as_str().unwrap_or_default()
+            )
+            .unwrap();
+        }
+        if let Some(msg) = v["notice"].as_str() {
+            write!(text, "  {msg}").unwrap();
+        }
+    } else {
+        if let Some(t) = v.get("time") {
+            write!(text, "{}  ", value(t)).unwrap();
+        }
+        write!(text, "{}  {}", value(&v["attemptId"]), value(&v["kind"])).unwrap();
+        if let Some(call) = v["callId"].as_str() {
+            write!(text, "  {call}").unwrap();
+        }
+        if let Some(ok) = v["success"].as_bool() {
+            write!(text, "  success={ok}").unwrap();
+        }
+        if v["clockSkew"] == true {
+            text.push_str("  расхождение часов");
+        }
+        if v["source"] == "diagnostics" {
+            text.push_str("  из диагностики");
+        }
+        write!(text, "  {}", value(&v["line"])).unwrap();
+    }
+    safe(&text)
+}

@@ -1,9 +1,11 @@
 mod help;
+mod observation;
 mod terminal;
 pub(crate) mod watch;
 pub(crate) use help::get;
 
 use clap::{CommandFactory, Parser, Subcommand};
+use observation::label;
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -16,7 +18,7 @@ use crate::app::{Operation, Plan, Resolved};
     about = "Локальное исполнение графов TOML"
 )]
 pub(crate) struct Args {
-    /// Один машинный документ в stdout
+    /// JSON в stdout, JSONL для events, watch и logs --follow
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -112,29 +114,36 @@ pub(crate) enum Control {
         #[arg(long, requires = "json")]
         since: Option<usize>,
     },
+    /// Показать шаг, задачу или попытку и причины ожидания
     Inspect {
-        #[arg(allow_hyphen_values = true)]
-        id: String,
+        #[arg(required_unless_present = "attempt", conflicts_with = "attempt")]
+        id: Option<String>,
+        #[arg(long, requires = "run")]
+        attempt: Option<String>,
         #[arg(long)]
         run: Option<String>,
     },
-    Why {
-        #[arg(allow_hyphen_values = true)]
-        id: String,
-        #[arg(long)]
-        run: Option<String>,
-    },
+    /// Хвост диагностики или вывод конкретной попытки
     Logs {
-        #[arg(allow_hyphen_values = true)]
-        id: String,
+        #[arg(required_unless_present = "attempt", conflicts_with = "attempt")]
+        id: Option<String>,
+        #[arg(long, requires = "run")]
+        attempt: Option<String>,
+        #[arg(long, requires = "attempt")]
+        follow: bool,
         #[arg(long, default_value_t = 20)]
         tail: usize,
         #[arg(long)]
         run: Option<String>,
     },
+    /// Журнал движка или хронология с выводом исполнителей
     Events {
-        #[arg(long, default_value_t = 0)]
-        since: usize,
+        #[arg(long, requires = "run")]
+        attempt: Option<String>,
+        #[arg(long, conflicts_with = "since")]
+        timeline: bool,
+        #[arg(long)]
+        since: Option<usize>,
         #[arg(long)]
         run: Option<String>,
     },
@@ -223,7 +232,6 @@ impl Control {
                 return (run.as_deref(), workflow.as_deref());
             }
             Self::Inspect { run, .. }
-            | Self::Why { run, .. }
             | Self::Logs { run, .. }
             | Self::Events { run, .. }
             | Self::Wait { run, .. }
@@ -310,18 +318,8 @@ pub(crate) fn print_result(
         envelope["runId"] = json!(id);
     }
 
-    if command == "watch" && matches!(result, Ok((_, Value::Null))) {
+    if matches!(command, "watch" | "events" | "logs") && matches!(result, Ok((_, Value::Null))) {
         return 0;
-    }
-
-    if command == "events"
-        && let Ok((code, Value::Array(records))) = &result
-    {
-        for record in records {
-            envelope["data"] = record.clone();
-            println!("{envelope}");
-        }
-        return *code;
     }
 
     let exit = match result {
@@ -362,7 +360,10 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
         "status" if data["state"] == "absent" => println!("Сохранённых запусков нет."),
         "run" | "resume" | "stop" | "status" | "queue" | "wait" | "pause" => {
             let status = data.get("status").unwrap_or(data);
-            let mut text = format!("{}\n", summary(status));
+            let mut text = format!(
+                "{}\n",
+                summary(status, matches!(command, "status" | "queue" | "wait"))
+            );
 
             if let Some(id) = run_id
                 && let Some(outputs) = data["state"]["result"]["outputs"].as_object()
@@ -377,6 +378,12 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
                 print!("{text}");
             }
         }
+        "logs" if data[0]["kind"].is_string() => {
+            for row in data.as_array().unwrap() {
+                println!("{}", observation::line(row));
+            }
+        }
+        "inspect" => println!("{}", observation::inspect(data)),
         "simulate" => print_simulation(data),
         _ => print_text(data, 0),
     }
@@ -434,30 +441,6 @@ fn print_simulation(data: &Value) {
     }
 }
 
-fn label(progress: &Value) -> String {
-    let mut line = match progress["kind"].as_str().unwrap() {
-        "running" => "▶ Running",
-        "waiting" => "○ Waiting",
-        "paused" => "Ⅱ Paused",
-        "needsAttention" => "? Needs attention",
-        "failed" => "✗ Failed",
-        "completed" => "✓ Completed",
-        "cancelled" => "cancelled",
-        _ => unreachable!(),
-    }
-    .to_string();
-
-    for key in ["nodeId", "requestId", "reason"] {
-        if let Some(s) = progress[key].as_str() {
-            write!(line, "  {}", s.lines().next().unwrap_or("")).unwrap();
-        }
-    }
-    if let Some(ms) = progress["durationMs"].as_u64() {
-        write!(line, "  {}s", ms / 1000).unwrap();
-    }
-    line
-}
-
 fn summary_title(data: &Value) -> String {
     let mut title = label(&data["progress"]);
     let counts = &data["counts"];
@@ -475,8 +458,13 @@ fn summary_title(data: &Value) -> String {
     format!("{title}  ·  исполнителей {}", counts["active"])
 }
 
-fn summary(data: &Value) -> String {
-    let mut text = summary_title(data);
+fn summary(data: &Value, full: bool) -> String {
+    let mut text = if full {
+        observation::header(data)
+    } else {
+        String::new()
+    };
+    text.push_str(&summary_title(data));
 
     if !data["target"].is_null() {
         for job in ["jobs", "audits"]
@@ -491,7 +479,7 @@ fn summary(data: &Value) -> String {
                 label(&job["progress"])
             )
             .unwrap();
-            for field in ["priority", "spec", "input", "dependencies", "group"] {
+            for field in ["priority", "spec", "dependencies", "group"] {
                 if job[field].is_null()
                     || job[field].as_array().is_some_and(Vec::is_empty)
                     || field == "priority"
@@ -504,14 +492,8 @@ fn summary(data: &Value) -> String {
         }
     }
 
-    for action in data["executors"].as_array().unwrap() {
-        write!(
-            text,
-            "\n  {}  {}s",
-            action["attemptId"].as_str().unwrap(),
-            action["durationMs"].as_u64().unwrap() / 1000
-        )
-        .unwrap();
+    if full {
+        observation::activity(&mut text, data);
     }
 
     for item in data["notifications"].as_array().into_iter().flatten() {
@@ -525,21 +507,8 @@ fn summary(data: &Value) -> String {
         }
     }
 
-    if let Some(reason) = data["resolution"].as_str() {
-        write!(text, "\n{reason}").unwrap();
-    }
-    if let Some(args) = data["nextRead"]
-        .as_array()
-        .or_else(|| data["nextStep"].as_array())
-    {
-        let fields = args
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|s| *s != "--json");
-        write!(text, "\n→ autopilot {}", shlex::try_join(fields).unwrap()).unwrap();
-    }
-
-    text
+    observation::next(&mut text, data);
+    observation::safe(&text)
 }
 
 fn print_text(data: &Value, depth: usize) {
@@ -552,7 +521,7 @@ fn print_text(data: &Value, depth: usize) {
                     println!("{indent}{name}");
                     print_text(value, depth + 1);
                 } else if let Some(text) = value.as_str() {
-                    println!("{indent}{name}  {text}");
+                    println!("{indent}{name}  {}", observation::safe(text));
                 } else {
                     println!("{indent}{name}  {value}");
                 }
@@ -755,4 +724,46 @@ fn render_group(text: &mut String, plan: &Plan, parent: Option<&str>, view: Plan
             }
         }
     }
+}
+
+pub(crate) fn connected() -> Result<bool, Failure> {
+    use nix::poll::{PollFd, PollFlags, poll};
+    use std::os::fd::AsFd;
+    let out = std::io::stdout();
+    let mut fds = [PollFd::new(
+        out.as_fd(),
+        PollFlags::POLLHUP | PollFlags::POLLERR,
+    )];
+    poll(&mut fds, 50u16)
+        .map(|n| n == 0)
+        .map_err(|e| Failure::execution("output", e.to_string()))
+}
+
+pub(crate) fn stream(
+    command: &str,
+    run: &str,
+    machine: bool,
+    write: impl FnOnce(&mut dyn FnMut(Value) -> bool) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    use std::io::{self, Write};
+
+    let mut out = io::stdout().lock();
+    let mut error = None;
+    write(&mut |data| {
+        let line = if machine {
+            json!({"version":1,"command":command,"runId":run,"data":data}).to_string()
+        } else {
+            observation::line(&data)
+        };
+        match writeln!(out, "{line}") {
+            Ok(()) => true,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    error = Some(Failure::execution("output", e.to_string()));
+                }
+                false
+            }
+        }
+    })?;
+    error.map_or(Ok(()), Err)
 }

@@ -1,4 +1,3 @@
-use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use super::frame::*;
@@ -106,14 +105,10 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
         items.push(field("Решение", text));
     }
     if let Some(args) = st["nextRead"].as_array().or(st["nextStep"].as_array()) {
-        let words = args
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|s| *s != "--json");
         items.push(Item::Field(
             "Дальше".into(),
             BLUE,
-            format!("autopilot {}", shlex::try_join(words).unwrap()),
+            crate::cli::observation::hint(args),
         ));
     }
 
@@ -335,7 +330,7 @@ pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) 
 
 pub(super) fn details(frame: &Frame, id: &str) -> Result<Vec<Item>, String> {
     let s = frame.s;
-    let data = s.inspect(id)?;
+    let data = s.inspect(id, frame.status["runId"].as_str().unwrap(), frame.live)?;
     let info = &data["nodes"][id];
     let step = &s.plan.nodes[id];
     let (tone, mark, status) = state(s, id, frame.live, frame.tick);
@@ -379,13 +374,12 @@ pub(super) fn details(frame: &Frame, id: &str) -> Result<Vec<Item>, String> {
             step.needs.iter().cloned().collect::<Vec<_>>().join(", "),
         ));
     }
-    for wait in info["waits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        items.push(Item::Field("Ожидание".into(), MUTED, wait.into()));
+    for wait in info["waits"].as_array().into_iter().flatten() {
+        items.push(Item::Field(
+            "Ожидание".into(),
+            MUTED,
+            crate::cli::observation::wait_line(wait),
+        ));
     }
 
     let (inputs, outputs) = s.ports(id);

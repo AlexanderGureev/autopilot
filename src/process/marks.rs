@@ -1,22 +1,19 @@
 // The two drain workers share only this writer. A record publishes the
 // complete byte ranges available in both files after one read from a pipe.
-// Readers take no lock. Rotation replaces the index, never the output.
+// Readers only consume complete records, without locking the writer.
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use tempfile::NamedTempFile;
-
+pub(super) const WINDOW: u64 = 128 * 1024;
 const NAME: &str = "activity";
 const SIZE: usize = 32;
-const LIMIT: usize = 2048 * SIZE;
+const MARKS_PER_READ: u64 = 2048;
 
 pub(super) struct Writer {
-    path: PathBuf,
     file: File,
-    bytes: usize,
     ends: [u64; 2],
 }
 
@@ -24,12 +21,9 @@ pub(super) type Shared = Arc<Mutex<Option<Writer>>>;
 
 pub(super) fn create(dir: &Path) -> Shared {
     let path = dir.join(NAME);
-    let writer = File::create_new(&path).ok().map(|file| Writer {
-        path,
-        file,
-        bytes: 0,
-        ends: [0; 2],
-    });
+    let writer = File::create_new(&path)
+        .ok()
+        .map(|file| Writer { file, ends: [0; 2] });
     Arc::new(Mutex::new(writer))
 }
 
@@ -47,16 +41,7 @@ impl Writer {
         for (chunk, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
-        if self.bytes == LIMIT {
-            let mut file = NamedTempFile::new_in(self.path.parent().unwrap())?;
-            file.write_all(&bytes)?;
-            self.file = file.persist(&self.path)?;
-            self.bytes = SIZE;
-        } else {
-            self.file.write_all(&bytes)?;
-            self.bytes += SIZE;
-        }
-        Ok(())
+        self.file.write_all(&bytes)
     }
 }
 
@@ -65,9 +50,7 @@ pub(super) fn received(writer: &Shared, index: usize, n: usize) {
     if let Some(w) = guard.as_mut()
         && w.append(index, n).is_err()
     {
-        // Losing observation is not a pipe error. Without the index readers
-        // fall back to un-timed ranges in the two full output files.
-        let _ = std::fs::remove_file(&w.path);
+        // Preserve the complete prefix even if the last write was partial.
         *guard = None;
     }
 }
@@ -76,7 +59,9 @@ pub(super) fn received(writer: &Shared, index: usize, n: usize) {
 pub(super) struct Index {
     identity: Option<(u64, u64)>,
     offset: u64,
-    pub ends: [u64; 2],
+    ends: [u64; 2],
+    last: Option<u64>,
+    broken: bool,
 }
 
 pub(super) struct Mark {
@@ -86,49 +71,138 @@ pub(super) struct Mark {
     pub end: u64,
 }
 
-impl Index {
-    pub fn read(&mut self, dir: &File) -> io::Result<Vec<Mark>> {
-        let (file, metadata) = super::files::regular(dir, NAME)?;
-        let damaged = || io::Error::other("повреждены метки вывода");
-        if metadata.len() > LIMIT as u64 {
-            return Err(damaged());
+use crate::app::activity::{Batch, Range};
+
+pub(super) struct Snapshot {
+    file: File,
+    size: u64,
+    identity: (u64, u64),
+}
+
+impl Snapshot {
+    pub fn open(dir: &File) -> io::Result<Self> {
+        let (file, meta) = super::files::regular(dir, NAME)?;
+        Ok(Self {
+            file,
+            size: meta.len(),
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    fn ends(&self, index: u64) -> io::Result<[u64; 2]> {
+        let mut buf = [0; 16];
+        self.file.read_exact_at(&mut buf, index * SIZE as u64 + 8)?;
+        Ok([field(&buf, 0), field(&buf, 8)])
+    }
+
+    fn start(&self, range: Range, offsets: [u64; 2]) -> io::Result<u64> {
+        let mut high = self.size / SIZE as u64;
+        match range {
+            Range::All => Ok(0),
+            Range::Window => Ok(high.saturating_sub(MARKS_PER_READ)),
+            Range::Tail(_) => {
+                let mut low = 0;
+                while low < high {
+                    let i = (low + high) / 2;
+                    let ends = self.ends(i)?;
+                    if ends[0] <= offsets[0] && ends[1] <= offsets[1] {
+                        low = i + 1;
+                    } else {
+                        high = i;
+                    }
+                }
+                Ok(low.saturating_sub(1))
+            }
         }
-        let identity = (metadata.dev(), metadata.ino());
-        let size = metadata.len() / SIZE as u64 * SIZE as u64;
-        if self.identity != Some(identity) || size < self.offset {
-            *self = Self {
-                identity: Some(identity),
-                ..Default::default()
-            };
+    }
+}
+
+fn field(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+impl Index {
+    pub fn read(
+        &mut self,
+        file: &Snapshot,
+        range: Range,
+        offsets: [u64; 2],
+        sizes: [u64; 2],
+        batch: &mut Batch,
+    ) -> io::Result<Vec<Mark>> {
+        let size = file.size / SIZE as u64;
+        if self.identity.is_none() {
+            self.identity = Some(file.identity);
+            self.offset = file.start(range, offsets)?;
+            if self.offset > 0 {
+                self.ends = file.ends(self.offset - 1)?;
+                if matches!(range, Range::Window) {
+                    batch.gap = Some(format!(
+                        "Метки до порции {} за окном наблюдения",
+                        self.offset + 1
+                    ));
+                }
+            }
         }
 
-        let mut bytes = vec![0; (size - self.offset) as usize];
-        file.read_exact_at(&mut bytes, self.offset)?;
+        if self.identity != Some(file.identity) || size < self.offset {
+            self.broken = true;
+        }
+        if self.broken {
+            return Err(io::Error::other("Метки заменены, сокращены или повреждены"));
+        }
+
         let mut marks = Vec::new();
-        let mut previous = self.ends;
+        let count = (size - self.offset).min(MARKS_PER_READ) as usize;
+        let mut bytes = vec![0; count * SIZE];
+        file.file
+            .read_exact_at(&mut bytes, self.offset * SIZE as u64)?;
         for record in bytes.as_chunks::<SIZE>().0 {
-            let value = |i: usize| u64::from_le_bytes(record[i..i + 8].try_into().unwrap());
-            let ends = [value(8), value(16)];
-            let stream = (value(24) & 1) as usize;
-            let len = value(24) >> 1;
+            let ends = [field(record, 8), field(record, 16)];
+            let stream = (field(record, 24) & 1) as usize;
+            let len = field(record, 24) >> 1;
+            let start = self.ends[stream];
             let end = ends[stream];
-            let start = end.checked_sub(len).ok_or_else(damaged)?;
+
             if len == 0
-                || (self.offset != 0 || !marks.is_empty())
-                    && (start != previous[stream] || ends[1 - stream] != previous[1 - stream])
+                || start.checked_add(len) != Some(end)
+                || ends[1 - stream] != self.ends[1 - stream]
+                || end > sizes[stream]
             {
-                return Err(damaged());
+                self.broken = true;
+                batch.gap = Some(format!(
+                    "Повреждена метка {} · поток {stream}, байты {start}..{end}",
+                    self.offset + 1
+                ));
+                break;
             }
+            if !marks.is_empty() && end.saturating_sub(offsets[stream]) > WINDOW {
+                break;
+            }
+
+            let time = field(record, 0);
             marks.push(Mark {
-                time: value(0),
+                time,
                 stream,
                 start,
                 end,
             });
-            previous = ends;
+            self.ends = ends;
+            self.last = Some(time);
+            self.offset += 1;
         }
-        self.ends = previous;
-        self.offset = size;
+        batch.more = !self.broken && self.offset < size;
+        if !batch.more && !self.broken {
+            if self.ends != sizes || !file.size.is_multiple_of(SIZE as u64) {
+                batch.gap = Some(format!(
+                    "Неполные метки · границы {:?}..{sizes:?}, общий порядок неизвестен",
+                    self.ends
+                ));
+            }
+            if self.ends == sizes {
+                batch.last_output = self.last;
+            }
+        }
         Ok(marks)
     }
 }

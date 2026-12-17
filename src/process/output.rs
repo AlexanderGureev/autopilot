@@ -9,16 +9,18 @@ use rustix::fs::{Mode, OFlags, open, openat};
 
 use super::{Provider, files};
 use crate::app::Map;
-use crate::app::activity::{Activity, Batch, Entry, Read};
+use crate::app::activity::{Activity, Batch, Entry, Range, Read};
 use crate::app::steps::{Attempt, Source};
 
-const WINDOW: u64 = 128 * 1024;
+use super::marks::WINDOW;
+
 const RECORD: usize = 32 * 1024;
 
 pub(crate) fn reader(
     root: &Path,
     attempt: &Attempt,
     providers: &Map<Provider>,
+    range: Range,
 ) -> Result<Read, String> {
     let path = root.join(files::key(&attempt.action.attempt_id));
     let format = match attempt.source {
@@ -32,10 +34,21 @@ pub(crate) fn reader(
         ),
     };
     let mut reader = Reader::default();
+    let mut first = true;
     Ok(Box::new(move |done| {
+        // The attachment boundary exists even before the process creates
+        // its directory. A file first seen on a later poll is all new.
+        let range = if !first && matches!(range, Range::Tail(_)) {
+            Range::All
+        } else {
+            range
+        };
+        first = false;
         let mut batch = Batch::default();
-        if let Err(e) = reader.read(&path, format, done, &mut batch) {
+        if let Err(e) = reader.read(&path, format, range, done, &mut batch) {
             batch.error = Some(e.to_string());
+            batch.missing = [true, true];
+            batch.more = false;
         }
         batch
     }))
@@ -54,62 +67,55 @@ struct Cursor {
     offset: u64,
 }
 
-#[derive(Default)]
-struct Chunk {
-    start: u64,
-    bytes: Vec<u8>,
-}
-
-impl Cursor {
-    fn read(
-        &mut self,
-        dir: &File,
-        name: &str,
-        published: Option<u64>,
-        kind: Format,
-        batch: &mut Batch,
-    ) -> io::Result<Chunk> {
-        let (file, meta) = files::regular(dir, name)?;
-
-        let identity = (meta.dev(), meta.ino());
-        // An index may be lost or rewound independently. Only the
-        // material itself can tell us that this stream was truncated.
-        let end = published
-            .filter(|&n| n >= self.offset && n != 0)
-            .map_or(meta.len(), |n| n.min(meta.len()));
-        if self.identity.is_some_and(|old| old != identity) || end < self.offset {
-            batch.reset = true;
-            let change = if end < self.offset && self.identity == Some(identity) {
-                "сокращён"
-            } else {
-                "заменён"
-            };
-            batch.gap = Some(format!("{name} {change} · пропуск"));
-            self.offset = end;
-        }
-        self.identity = Some(identity);
-
-        let start = self.offset.max(end.saturating_sub(WINDOW + 1));
-        // A late observer may have missed the provider's initial session ID.
-        // Read only the first packet header once, never replay its content.
-        if self.offset == 0
-            && start != 0
-            && let Format::Provider(provider) = kind
-        {
-            let mut prefix = [0; 4096];
-            file.read_exact_at(&mut prefix, 0)?;
-            if let Some(end) = prefix.iter().position(|&b| b == b'\n') {
-                let mut initial = Batch::default();
-                provider.activity(&prefix[..end], None, &mut initial);
-                batch.session = initial.session;
-            }
-        }
-
-        let mut bytes = vec![0; (end - start) as usize];
-        file.read_exact_at(&mut bytes, start)?;
-        self.offset = end;
-        Ok(Chunk { start, bytes })
+// Find enough complete visible records from the end of each stream.
+// An unfinished line is retained even for --tail 0, but is never counted.
+fn tail_start(file: &File, size: u64, format: Format, mut n: usize, done: bool) -> io::Result<u64> {
+    if n == 0 && done {
+        return Ok(size);
     }
+    let mut end = size;
+    let mut pos = size;
+    let mut buf = [0; 8192];
+    let mut line = Vec::new();
+    while pos > 0 {
+        let len = pos.min(buf.len() as u64) as usize;
+        pos -= len as u64;
+        file.read_exact_at(&mut buf[..len], pos)?;
+        for (index, &b) in buf[..len].iter().enumerate().rev() {
+            if b != b'\n' {
+                if line.len() <= RECORD {
+                    line.push(b);
+                }
+                continue;
+            }
+            let start = pos + index as u64 + 1;
+            if n == 0 {
+                return Ok(start);
+            }
+            if (end < size || done && start < end) && line.len() <= RECORD {
+                line.reverse();
+                let count = match format {
+                    Format::Provider(p) => {
+                        let mut batch = Batch::default();
+                        p.activity(&line, None, &mut batch);
+                        batch
+                            .entries
+                            .iter()
+                            .filter(|e| !matches!(e.activity, Activity::Damage(_)))
+                            .count()
+                    }
+                    _ => usize::from(std::str::from_utf8(&line).is_ok() && !line.contains(&0)),
+                };
+                n = n.saturating_sub(count);
+                if n == 0 {
+                    return Ok(start);
+                }
+            }
+            end = start - 1;
+            line.clear();
+        }
+    }
+    Ok(0)
 }
 
 #[derive(Default)]
@@ -188,22 +194,31 @@ impl Stream {
     }
 }
 
+struct Cut {
+    done: bool,
+    files: [Option<File>; 2],
+    sizes: [u64; 2],
+    marks: Option<super::marks::Snapshot>,
+}
+
 #[derive(Default)]
 struct Reader {
     emitted: usize,
     last: usize,
     streams: [Stream; 2],
     index: super::marks::Index,
+    cut: Option<Cut>,
 }
 
 impl Reader {
-    fn read(
+    fn snapshot(
         &mut self,
         path: &Path,
-        format: Format,
+        kinds: [Format; 2],
+        range: Range,
         done: bool,
         batch: &mut Batch,
-    ) -> io::Result<()> {
+    ) -> io::Result<Cut> {
         let flags = files::FLAGS | OFlags::DIRECTORY;
         let root = open(path.parent().unwrap(), flags, Mode::empty())?;
         let dir = File::from(openat(
@@ -212,17 +227,91 @@ impl Reader {
             flags,
             Mode::empty(),
         )?);
-        let marks = match self.index.read(&dir) {
-            Ok(marks) => Some(marks),
+        let marks = match super::marks::Snapshot::open(&dir) {
+            Ok(file) => Some(file),
             Err(e) => {
-                self.index = Default::default();
-                if e.kind() != io::ErrorKind::NotFound {
-                    batch.gap = Some("Повреждены метки вывода".into());
-                }
+                batch.gap = Some(format!("Метки недоступны · {e}, общий порядок неизвестен"));
                 None
             }
         };
+        let mut cut = Cut {
+            done,
+            files: [None, None],
+            sizes: [0, 0],
+            marks,
+        };
 
+        for (i, name) in ["stdout", "stderr"].into_iter().enumerate() {
+            let (file, meta) = match files::regular(&dir, name) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    batch.error = Some(format!("{name} · {e}"));
+                    batch.missing[i] = true;
+                    continue;
+                }
+            };
+            let size = meta.len();
+            cut.sizes[i] = size;
+            let stream = &mut self.streams[i];
+            let id = (meta.dev(), meta.ino());
+            if stream.cursor.identity.is_some_and(|old| old != id) || size < stream.cursor.offset {
+                let change = if stream.cursor.identity == Some(id) {
+                    "сокращён"
+                } else {
+                    "заменён"
+                };
+                batch.gap = Some(format!("{name} {change} · пропуск до байта {size}"));
+                batch.reset = true;
+                stream.line.clear();
+                stream.skip = false;
+                stream.cursor.offset = size;
+            } else if stream.cursor.identity.is_none() && !matches!(kinds[i], Format::Hidden) {
+                let offset = match range {
+                    Range::Window if size > WINDOW => {
+                        let start = size - WINDOW;
+                        let mut prev = [0];
+                        file.read_exact_at(&mut prev, start - 1)?;
+                        stream.skip = prev[0] != b'\n';
+                        batch.gap = Some(format!(
+                            "Вывод усечён · {name} до байта {start} за окном наблюдения"
+                        ));
+                        start
+                    }
+                    Range::Tail(n) => tail_start(&file, size, kinds[i], n, done)?,
+                    _ => 0,
+                };
+                stream.cursor.offset = offset;
+
+                if offset > 0
+                    && let Format::Provider(provider) = kinds[i]
+                {
+                    let mut prefix = vec![0; size.min(4096) as usize];
+                    file.read_exact_at(&mut prefix, 0)?;
+                    if let Some(end) = prefix.iter().position(|&b| b == b'\n') {
+                        let mut initial = Batch::default();
+                        provider.activity(&prefix[..end], None, &mut initial);
+                        batch.session = initial.session;
+                    }
+                }
+            }
+            stream.cursor.identity = Some(id);
+            if matches!(kinds[i], Format::Hidden) {
+                stream.cursor.offset = size;
+            } else {
+                cut.files[i] = Some(file);
+            }
+        }
+        Ok(cut)
+    }
+
+    fn read(
+        &mut self,
+        path: &Path,
+        format: Format,
+        range: Range,
+        done: bool,
+        batch: &mut Batch,
+    ) -> io::Result<()> {
         let kinds = [
             format,
             if matches!(format, Format::Provider(_)) {
@@ -231,61 +320,58 @@ impl Reader {
                 Format::Text
             },
         ];
-        let mut chunks = [Chunk::default(), Chunk::default()];
-        for (i, name) in ["stdout", "stderr"].into_iter().enumerate() {
-            if matches!(kinds[i], Format::Hidden) {
-                continue;
+        let cut = match self.cut.take() {
+            Some(cut) => cut,
+            None => self.snapshot(path, kinds, range, done, batch)?,
+        };
+        batch.sizes = cut.sizes;
+        batch.hidden = matches!(format, Format::Provider(_)) && cut.sizes[1] > 0;
+
+        let offsets = self.streams.each_ref().map(|s| s.cursor.offset);
+        let mut marks = Vec::new();
+        if let Some(file) = &cut.marks {
+            match self.index.read(file, range, offsets, cut.sizes, batch) {
+                Ok(m) => marks = m,
+                Err(e) if !batch.reset => batch.gap = Some(e.to_string()),
+                Err(e) => batch.gap = Some(format!("{} · {e}", batch.gap.take().unwrap())),
             }
-            let stream = &mut self.streams[i];
-            let old = stream.cursor.offset;
-            let published = marks.as_ref().filter(|_| !done).map(|_| self.index.ends[i]);
-            let chunk = match stream.cursor.read(&dir, name, published, kinds[i], batch) {
-                Ok(chunk) => chunk,
-                Err(e) => {
-                    batch.error = Some(format!("{name} · {e}"));
-                    continue;
-                }
-            };
-            if chunk.start != old {
-                stream.line.clear();
-                stream.skip = true;
-                if !batch.reset {
-                    batch.gap = Some(if old == 0 {
-                        "Вывод усечён".into()
-                    } else {
-                        "Пропуск вывода".into()
-                    });
-                }
-            }
-            chunks[i] = chunk;
         }
-        if batch.reset {
-            for stream in &mut self.streams {
-                stream.line.clear();
-                stream.skip = false;
+        let mut chunks = [Vec::new(), Vec::new()];
+        let mut ends = offsets;
+        if batch.more {
+            for m in &marks {
+                ends[m.stream] = ends[m.stream].max(m.end);
             }
-            return Ok(());
+        } else {
+            ends = cut.sizes;
         }
 
-        // Use the receipt order in the index. Before its first retained
-        // range, and without an index, only per-stream order is known.
-        let mut consume = |i: usize, end: u64, time: Option<u64>| {
-            let chunk = &chunks[i];
-            let stream = &mut self.streams[i];
-            let start = stream
-                .cursor
-                .offset
-                .saturating_sub(chunk.bytes.len() as u64);
-            let n = end.saturating_sub(start).min(chunk.bytes.len() as u64) as usize;
-            let at = chunk.start.saturating_sub(start) as usize;
-            if n > at {
-                stream.consume(kinds[i], i == 1, &chunk.bytes[at..n], time, batch);
-                stream.after = self.emitted + batch.entries.len();
-                self.last = i;
-                chunks[i].start = start + n as u64;
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            let Some(file) = &cut.files[i] else { continue };
+            let len = ends[i].saturating_sub(offsets[i]);
+            if len > WINDOW {
+                batch.more = true;
             }
+            chunk.resize(len.min(WINDOW) as usize, 0);
+            file.read_exact_at(chunk, offsets[i])?;
+        }
+
+        let mut consume = |i: usize, end: u64, time: Option<u64>| {
+            let stream = &mut self.streams[i];
+            let start = (stream.cursor.offset - offsets[i]) as usize;
+            let n = end.saturating_sub(offsets[i]).min(chunks[i].len() as u64) as usize;
+            if start >= n {
+                return;
+            }
+            stream.consume(kinds[i], i == 1, &chunks[i][start..n], time, batch);
+            stream.cursor.offset = offsets[i] + n as u64;
+            if cut.done && stream.cursor.offset == cut.sizes[i] && !stream.line.is_empty() {
+                stream.emit(kinds[i], i == 1, batch);
+            }
+            stream.after = self.emitted + batch.entries.len();
+            self.last = i;
         };
-        for mark in marks.into_iter().flatten() {
+        for mark in marks {
             consume(mark.stream, mark.start, None);
             consume(mark.stream, mark.end, Some(mark.time));
         }
@@ -293,26 +379,28 @@ impl Reader {
             consume(i, u64::MAX, None);
         }
 
-        // Unterminated text stays at its receipt position, including at
-        // EOF. A partial JSON packet is never exposed as an event.
         for i in [1 - self.last, self.last] {
             let stream = &mut self.streams[i];
             if stream.line.is_empty() {
                 continue;
             }
-
-            if matches!(kinds[i], Format::Text)
+            if cut.done && !batch.more && cut.files[i].is_some() {
+                stream.emit(kinds[i], i == 1, batch);
+            } else if matches!(kinds[i], Format::Text)
                 && let Some(entry) = stream.text(i == 1)
             {
                 batch.partial.push((stream.after, entry));
-                continue;
-            }
-
-            if done {
-                stream.emit(kinds[i], i == 1, batch);
             }
         }
+
         self.emitted += batch.entries.len();
+        if batch.more {
+            self.cut = Some(cut);
+        } else if done && !cut.done {
+            // Completion arrived between chunks. Take a final snapshot
+            // before treating any unfinished packet as EOF.
+            batch.more = true;
+        }
         Ok(())
     }
 }
