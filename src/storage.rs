@@ -151,13 +151,18 @@ impl crate::app::runs::RunIndex for Database {
 }
 
 impl Database {
-    pub fn refresh(&self, id: &str, session: &mut Session) -> Result<(), String> {
+    pub fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
+        // The driver commits its last event before releasing the lease.
+        // Observe the lease first so a stopped driver cannot leave us one event behind.
+        let active = live(id)?;
+
         if self.version(id)? != session.history.len() {
             *session = self.load(id)?;
         } else if session.pending_receipts() {
             session.receipts = self.receipts(id)?;
         }
-        Ok(())
+
+        Ok(active)
     }
 
     fn receipts(&self, id: &str) -> Result<Map<Delivery>, String> {

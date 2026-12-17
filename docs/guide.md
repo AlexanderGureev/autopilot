@@ -72,7 +72,7 @@ autopilot get
 Включите Actions и в Settings → Pages выберите источник GitHub Actions. Сверьте версию в `Cargo.toml`, `Cargo.lock` и `docs/index.html`. В чистой ветке `main` запустите `./tools/check` и `./tools/release`. Для новой версии создайте аннотированный тег на проверенном коммите. Если тег уже подготовлен, достаточно сверить коммит. Не переносите опубликованные теги.
 
 ```sh
-tag=v0.1.1
+tag=v0.1.2
 if ! git show-ref --verify --quiet "refs/tags/$tag"; then
   git tag -a "$tag" -m "Autopilot ${tag#v}"
 fi

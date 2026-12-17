@@ -266,11 +266,7 @@ fn saved(
                 &mut session,
                 machine,
                 since,
-                |s| {
-                    let active = live()?;
-                    db.refresh(&id, s).map_err(storage_error)?;
-                    Ok(active)
-                },
+                |s| db.refresh(&id, s).map_err(storage_error),
                 |command, revision| {
                     let args = Args {
                         command,
@@ -281,7 +277,10 @@ fn saved(
             )?;
             Value::Null
         }
-        Control::Status { .. } => session.summary(&id, live()?, app::now()?),
+        Control::Status { .. } => {
+            let active = db.refresh(&id, &mut session).map_err(storage_error)?;
+            session.summary(&id, active, app::now()?)
+        }
         Control::Inspect { id, .. } | Control::Why { id, .. } => {
             session.inspect(&id).map_err(Failure::request)?
         }
@@ -303,9 +302,11 @@ fn saved(
                 .collect(),
         ),
         Control::Wait { conditions, .. } => loop {
+            let active = db.refresh(&id, &mut session).map_err(storage_error)?;
+
             if let Some(result) = session.wait(
                 &id,
-                live()?,
+                active,
                 conditions.iter().any(|c| c == "attention"),
                 app::now()?,
             ) {
@@ -313,7 +314,6 @@ fn saved(
             }
 
             std::thread::sleep(std::time::Duration::from_millis(50));
-            db.refresh(&id, &mut session).map_err(storage_error)?;
         },
         Control::Inbox { .. } => json!(
             session
@@ -378,11 +378,14 @@ fn saved(
                 session
                     .apply(&mut journal(&mut db), &id, event.clone(), app::now()?)
                     .map_err(storage_error)?;
+
                 if matches!(event, Event::Stop | Event::Cancel) {
-                    while !session.state.finished() && live()? {
+                    while db.refresh(&id, &mut session).map_err(storage_error)?
+                        && !session.state.finished()
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(20));
-                        session = db.load(&id).map_err(storage_error)?;
                     }
+
                     if event == Event::Cancel {
                         return report(&session, &id, live()?);
                     }

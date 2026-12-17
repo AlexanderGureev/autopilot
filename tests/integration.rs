@@ -258,7 +258,11 @@ fn processes() {
     control(&Sandbox::new());
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
-    probe_stop(&Sandbox::new());
+
+    for abandon in [false, true] {
+        probe_stop(&Sandbox::new(), abandon);
+    }
+
     vanished(&Sandbox::new());
 }
 
@@ -948,7 +952,9 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"one"},
     assert_eq!(bad["data"]["state"]["nodes"]["bad"]["status"], "failed");
 }
 
-fn probe_stop(dir: &Sandbox) {
+// Only concurrent CLI processes can release the driver lease between the
+// stop request and the caller's next read of the SQLite journal.
+fn probe_stop(dir: &Sandbox, abandon: bool) {
     fs::create_dir(dir.root.path().join("no-tools")).unwrap();
     dir.write(
         "no-tools/claude",
@@ -977,15 +983,32 @@ if ($ARGV[0] eq "--help") {
         "workflows/w.toml",
         "version=1\n[[nodes]]\nid='a'\nuses='a@1'",
     );
+
     let running = dir.start(&["run", "--workflow", "w"]);
     let probe = dir.root.path().join("probe");
     until(|| fs::read_to_string(&probe).is_ok_and(|s| !s.is_empty()));
     let pid = Pid::from_raw(fs::read_to_string(probe).unwrap().parse().unwrap());
-    let stop = dir.cli(&["stop"], 0);
-    assert_eq!(stop["data"]["running"], json!([]));
-    running.wait(3);
+
+    let stopped = if abandon {
+        let status = dir.cli(&["status", "--workflow", "w"], 0);
+        let id = status["runId"].as_str().unwrap();
+        dir.cli(&["stop", "--abandon", "--run", id], 4)["data"]["status"].take()
+    } else {
+        dir.cli(&["stop"], 0)["data"].take()
+    };
+
+    running.wait(if abandon { 4 } else { 3 });
     until(|| kill(pid, None) == Err(Errno::ESRCH));
     assert!(!dir.root.path().join("forbidden").exists());
+
+    let saved = dir.cli(&["status", "--workflow", "w"], 0);
+    assert_eq!(stopped["running"], json!([]));
+    assert_eq!(
+        stopped["state"],
+        if abandon { "cancelled" } else { "paused" }
+    );
+    assert_eq!(stopped["cursor"], saved["data"]["cursor"]);
+    assert_eq!(stopped["unknown"], saved["data"]["unknown"]);
 }
 
 fn vanished(dir: &Sandbox) {

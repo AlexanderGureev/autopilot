@@ -490,7 +490,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   cd "$work"
   printf 'Каталог примера — %s\n' "$work"
   repo=https://github.com/AlexanderGureev/autopilot
-  version=0.1.1
+  version=0.1.2
   curl -qfsSL --proto '=https' -o install.sh "$repo/releases/download/v$version/install.sh"
   sh install.sh
   export PATH="$HOME/.local/bin:$PATH"
@@ -504,7 +504,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   autopilot status --workflow checks
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
-autopilot 0.1.1
+autopilot 0.1.2
 
 Установлено в /Users/you/.local/bin/autopilot
 Создана ссылка /Users/you/.local/bin/ap → autopilot
@@ -593,7 +593,7 @@ inputs = {}
         </nav>
       </div>
       <div class="colophon">
-        <span>Autopilot 0.1.1</span>
+        <span>Autopilot 0.1.2</span>
         <span>Rust · SQLite · Git · работает локально</span>
         <a class="top" href="#home">Наверх <svg><use href="#arrow"/></svg></a>
       </div>
