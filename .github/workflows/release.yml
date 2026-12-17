@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: cargo fetch --locked
+      - run: ./tools/check
+
+      - name: Package and check the version in the archive
+        run: |
+          archive=$(./tools/release)
+          tar -xzf "$archive" -C "$RUNNER_TEMP" autopilot
+          version=$("$RUNNER_TEMP/autopilot" --version)
+
+          if [ "$version" != "autopilot ${GITHUB_REF_NAME#v}" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match $version" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autopilot-${{ matrix.runner }}
+          path: target/release/autopilot-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: autopilot-*
+          path: dist
+          merge-multiple: true
+
+      - name: Pin the installer to this release
+        working-directory: dist
+        run: |
+          sha256sum autopilot-{macos,linux}-{arm64,x86_64}.tar.gz > SHA256SUMS
+          sed -e "s|@REPOSITORY@|$GITHUB_REPOSITORY|" \
+              -e "s|@TAG@|$GITHUB_REF_NAME|" \
+              -e '/^@SHA256SUMS@$/r SHA256SUMS' \
+              -e '/^@SHA256SUMS@$/d' ../tools/install.sh.in > install.sh
+          sh -n install.sh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            dist/install.sh dist/SHA256SUMS dist/autopilot-*.tar.gz

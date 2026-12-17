@@ -14,11 +14,21 @@ Autopilot проверяет план, следит за порядком шаг
 | [Подготовка отчёта](examples/article/workflows/report.toml) | Агенты собирают материалы, пишут текст и проверяют факты. Программа экспортирует отчёт только с вашего согласия. |
 | [Разработка](examples/development/workflows/implement-heavy.toml) | Агент пишет код. Два рецензента параллельно проверяют изменения. После успешных проверок Autopilot обновляет локальную ветку Git. |
 
+## Установка
+
+Готовые сборки для macOS и Linux с glibc (ARM64 и x86-64) работают без Rust и Cargo. На Windows выполните эти же команды в терминале Linux внутри [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install).
+
+```sh
+curl -fsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+autopilot get
+```
+
+Установщик проверит SHA-256 архива и положит CLI в `~/.local/bin`. Повторите команду с `curl` для обновления. [Установка вручную и сборка из исходников](docs/guide.md#установка-и-первый-запуск).
+
 ## Первый запуск без Git и ИИ
 
-Для установки из исходников на Unix нужны Rust stable и Cargo. Выполните `cargo install --path . --locked` из корня репозитория. На macOS arm64 можно [установить готовый выпуск](docs/guide.md#установка-и-первый-запуск).
-
-Запустите пример из корня репозитория или распакованного архива.
+Примеры входят в [архив выпуска](https://github.com/AlexanderGureev/autopilot/releases/latest) и исходники. Из корня распакованного архива или репозитория выполните следующие команды.
 
 ```sh
 cd examples/checks

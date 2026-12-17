@@ -12,10 +12,28 @@
 
 ## Установка и первый запуск
 
-Готовый выпуск для macOS arm64 содержит бинарник со встроенной SQLite, примеры и короткий навык. Распакуйте архив в отдельной папке.
+Готовые сборки доступны для macOS (Apple Silicon и Intel) и Linux с glibc (ARM64 и x86-64). На Windows используйте терминал Linux в [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install). Для установки и обновления CLI выполните одну и ту же команду.
 
 ```sh
-tar -xzf autopilot-macos-arm64.tar.gz
+curl -fsSL --proto '=https' https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh | sh
+```
+
+Команда запускает скрипт из [последнего выпуска](https://github.com/AlexanderGureev/autopilot/releases/latest). Можно сначала скачать `install.sh`, прочитать его и запустить через `sh install.sh`. Для конкретной версии возьмите скрипт из её выпуска. В нём указаны тег и контрольные суммы архивов.
+
+Установщик определит платформу, проверит SHA-256 архива и запустит `--version` перед заменой `~/.local/bin/autopilot`. Права администратора не нужны. Скрипт не меняет настройки оболочки. Если каталог ещё не входит в `PATH`, добавьте первую строку и в файл запуска своей оболочки, например `~/.zshrc`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+autopilot get
+```
+
+Скрипт устанавливает только CLI со встроенной SQLite. Для примеров, навыка или ручной установки скачайте архив своей платформы и `SHA256SUMS` из одного выпуска. Сверьте контрольную сумму с записью в файле. Ниже команды для Apple Silicon. На Linux используйте `sha256sum` и имя Linux-архива.
+
+```sh
+shasum -a 256 autopilot-macos-arm64.tar.gz
+mkdir autopilot-release
+tar -xzf autopilot-macos-arm64.tar.gz -C autopilot-release
+cd autopilot-release
 mkdir -p "$HOME/.local/bin"
 install -m 755 autopilot "$HOME/.local/bin/autopilot"
 export PATH="$HOME/.local/bin:$PATH"
@@ -24,7 +42,7 @@ autopilot get
 
 По желанию установите навык для своего агента. Например, для Codex скопируйте `skills/autopilot/SKILL.md` в `~/.agents/skills/autopilot/SKILL.md`. Убедитесь, что по этому пути нет вашего собственного навыка. Справка доступна и без установки, она не меняет настройки агента. После обновления бинарника повторите `autopilot get`.
 
-Для сборки из исходников нужны Unix, Rust stable и Cargo. Подготовьте зависимости через `cargo fetch --locked`. В чистой копии с подготовленным кешем можно работать офлайн. На macOS arm64 `./tools/release` собирает архив в target/release. Для установки из исходников выполните следующие команды.
+Для сборки из исходников нужны Unix, Rust stable и Cargo. Подготовьте зависимости через `cargo fetch --locked`. В чистой копии с подготовленным кешем можно работать офлайн. Команда `./tools/release` собирает архив текущей платформы в `target/release`. Для установки из исходников выполните следующие команды.
 
 ```sh
 cargo build --release --locked --offline
@@ -32,6 +50,19 @@ cargo install --path . --locked --offline
 autopilot --help
 autopilot get
 ```
+
+### Публикация выпуска
+
+В репозитории на GitHub включите Actions. В коммите выпуска укажите версию в `Cargo.toml` и обновите `Cargo.lock`. На чистой ветке `main` создайте тег с префиксом `v`. Например, для версии `0.1.0` выполните следующие команды.
+
+```sh
+git tag -a v0.1.0 -m "Autopilot 0.1.0"
+git push origin main v0.1.0
+```
+
+При отправке тега вида `vX.Y.Z` workflow `.github/workflows/release.yml` выполняет `./tools/check`, собирает четыре архива и сверяет версию каждого CLI с тегом. После успешных проверок GitHub Actions публикует архивы, `SHA256SUMS` и `install.sh` в одном выпуске с помощью встроенного `GITHUB_TOKEN`. Ссылка на установку остаётся прежней.
+
+### Первый запуск
 
 Скопируйте [пример checks](../examples/checks) в пустую папку или перейдите в него из корня репозитория. В примере используются две команды /bin/echo.
 

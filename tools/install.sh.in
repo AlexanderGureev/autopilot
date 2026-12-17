@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+install_autopilot() {
+    host="$(uname -s)-$(uname -m)"
+    case "$host" in
+        Darwin-arm64) platform=macos-arm64 ;;
+        Darwin-x86_64) platform=macos-x86_64 ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
+        Linux-x86_64) platform=linux-x86_64 ;;
+        *)
+            echo "Нет сборки Autopilot для $host. В Windows запустите установку внутри WSL 2." >&2
+            exit 1
+            ;;
+    esac
+
+    archive="autopilot-$platform.tar.gz"
+    url="https://github.com/@REPOSITORY@/releases/download/@TAG@/$archive"
+    dir="${HOME:?}/.local/bin"
+    dest="$dir/autopilot"
+
+    if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+        echo "Нельзя заменить $dest. Ожидался обычный файл." >&2
+        exit 1
+    fi
+
+    mkdir -p "$dir"
+    tmp=$(mktemp -d "$dir/.autopilot.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    curl -qfsSL --proto '=https' "$url" > "$tmp/$archive"
+
+    expected=$(awk -v name="$archive" '$2 == name {print $1}' <<'SUMS'
+@SHA256SUMS@
+SUMS
+    )
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$tmp/$archive")
+    else
+        actual=$(shasum -a 256 < "$tmp/$archive")
+    fi
+
+    if [ -z "$expected" ] || [ "${actual%% *}" != "$expected" ]; then
+        echo "Ошибка проверки SHA-256 для $archive" >&2
+        exit 1
+    fi
+
+    tar -xOzf "$tmp/$archive" autopilot > "$tmp/autopilot"
+    chmod 755 "$tmp/autopilot"
+    "$tmp/autopilot" --version
+    mv -f "$tmp/autopilot" "$dest"
+    printf 'Установлено в %s\n' "$dest"
+
+    if ! current=$(command -v autopilot) || [ "$current" != "$dest" ]; then
+        echo 'Чтобы использовать эту версию, выполните export PATH="$HOME/.local/bin:$PATH"'
+    fi
+}
+
+install_autopilot

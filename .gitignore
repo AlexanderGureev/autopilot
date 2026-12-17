@@ -1,1 +1,42 @@
 /target/
+/dist/
+
+# Local runs and generated files
+.autopilot/
+.autopilot-*
+.local/state/autopilot/
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.log
+/examples/article/report.md
+__pycache__/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.envrc
+.ssh/
+.netrc
+.npmrc
+credentials
+credentials.json
+.cargo/credentials.toml
+.claude/settings.local.json
+.codex/auth.json
+id_rsa
+id_ed25519
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+
+# Editors, macOS and Blender
+.idea/
+*.swp
+.DS_Store
+._*
+*.blend[0-9]*
