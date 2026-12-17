@@ -1,0 +1,62 @@
+#!/bin/sh
+# Test the final installer in a fresh HOME. Only the HTTPS transport is local.
+set -eu
+cd "$(dirname "$0")/.."
+
+archive="autopilot-$1.tar.gz"
+url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive"
+package=$(mktemp -d "${TMPDIR:-/tmp}/autopilot-test.XXXXXXXX")
+trap 'rm -rf "$package"' EXIT
+
+tar -xzf "dist/$archive" -C "$package"
+cmp LICENSE "$package/LICENSE"
+cmp docs/assets/banner.webp "$package/docs/assets/banner.webp"
+test -x "$package/examples/article/bin/export-report"
+
+mkdir "$package/bin" "$package/home"
+cat > "$package/bin/curl" <<'CURL'
+#!/bin/sh
+set -eu
+for argument do url=$argument; done
+if [ "$url" != "$EXPECTED_URL" ]; then
+    echo "Unexpected download URL: $url" >&2
+    exit 1
+fi
+cat "$ARCHIVE"
+CURL
+chmod +x "$package/bin/curl"
+
+check_install() {
+    env -i HOME="$package/home" PATH="$package/bin:/usr/bin:/bin" \
+        EXPECTED_URL="$url" ARCHIVE="$1" /bin/sh < dist/install.sh
+}
+
+check_install "$PWD/dist/$archive"
+cli="$package/home/.local/bin/autopilot"
+cmp "$package/autopilot" "$cli"
+
+# A bad update must fail before replacing the installed executable.
+printf 'corrupt' > "$package/bad"
+if check_install "$package/bad" 2>"$package/error"; then
+    echo "Installer accepted a corrupt archive" >&2
+    exit 1
+fi
+if ! grep -Fq "SHA-256" "$package/error"; then
+    cat "$package/error" >&2
+    exit 1
+fi
+cmp "$package/autopilot" "$cli"
+echo "Corrupt update rejected, installed CLI preserved"
+
+cd "$package/examples/checks"
+export HOME="$package/home" PATH="/usr/bin:/bin"
+version=$("$cli" --version)
+if [ "$version" != "autopilot ${GITHUB_REF_NAME#v}" ]; then
+    echo "Tag $GITHUB_REF_NAME does not match $version" >&2
+    exit 1
+fi
+
+"$cli" plan --workflow checks
+"$cli" run --workflow checks --json > "$package/run.json"
+status=$("$cli" status --workflow checks)
+printf '%s\n' "$status" | grep -F '✓ Completed'

@@ -247,6 +247,7 @@ fn main() {
 
 fn processes() {
     quickstart(&Sandbox::new());
+    release(&Sandbox::new());
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
     stalled_terminal(&Sandbox::new());
@@ -259,6 +260,23 @@ fn processes() {
     invalid_provider(&Sandbox::new());
     probe_stop(&Sandbox::new());
     vanished(&Sandbox::new());
+}
+
+// A real publisher can lose the CLI response after GitHub accepted a write.
+// The engine never sees these operations. Exercise retries against a local gh.
+fn release(dir: &Sandbox) {
+    let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let status = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(project.join("tests/release.py"))
+        .current_dir(dir.root.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.home.path())
+        .status()
+        .unwrap();
+
+    assert!(status.success(), "release publication scenario: {status}");
 }
 
 // The engine cannot observe a shell continuing in the caller's project after a

@@ -58,11 +58,11 @@ SUMS
 
     # The script never edits shell files. It prints the lines for the login shell to run.
     case "${SHELL:-}" in
-        */zsh) rc='~/.zshrc' ;;
+        */zsh) rc=.zshrc ;;
         */bash)
             case "$host" in
-                Darwin-*) rc='~/.bash_profile' ;;
-                *) rc='~/.bashrc' ;;
+                Darwin-*) rc=.bash_profile ;;
+                *) rc=.bashrc ;;
             esac
             ;;
         */fish)
@@ -77,8 +77,8 @@ SUMS
     esac
 
     echo 'Чтобы команда autopilot запускала эту версию, выполните'
-    printf "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> %s\n" "$rc"
-    echo '  export PATH="$HOME/.local/bin:$PATH"'
+    line="export PATH=\"\$HOME/.local/bin:\$PATH\""
+    printf "  echo '%s' >> ~/%s\n  %s\n" "$line" "$rc" "$line"
 }
 
 install_autopilot

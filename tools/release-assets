@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Prepare the six release files or publish the exact candidate tested by CI."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+dist = Path("dist")
+archives = [
+    f"autopilot-{system}-{arch}.tar.gz"
+    for system in ("macos", "linux")
+    for arch in ("arm64", "x86_64")
+]
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit(message)
+
+
+def candidate(repo, tag, prepare):
+    names = archives + ["SHA256SUMS", "install.sh"]
+    expected = set(archives if prepare else names)
+    files = {path.name for path in dist.iterdir()}
+    require(files == expected, f"Unexpected or missing files: {sorted(files ^ expected)}")
+
+    digests = {}
+    for name in expected:
+        path = dist / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size, f"Invalid {path}")
+        digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    sums = "".join(f"{digests[name]}  {name}\n" for name in archives)
+    installer = (
+        Path("tools/install.sh.in").read_text()
+        .replace("@REPOSITORY@", repo)
+        .replace("@TAG@", tag)
+        .replace("@SHA256SUMS@", sums.rstrip())
+    )
+
+    for name, content in (("SHA256SUMS", sums), ("install.sh", installer)):
+        path = dist / name
+        if prepare:
+            path.write_bytes(content.encode())
+        else:
+            require(path.read_bytes() == content.encode(), f"Candidate differs from expected {name}")
+
+    if prepare:
+        subprocess.run(["sh", "-n", dist / "install.sh"], check=True)
+        return
+
+    return {name: ((dist / name).stat().st_size, "sha256:" + digests[name]) for name in names}
+
+
+def api(endpoint, *args):
+    return json.loads(subprocess.check_output(["gh", "api", endpoint, *args]))
+
+
+def check_tag(repo, tag, source):
+    git = f"repos/{repo}/git"
+    target = api(f"{git}/ref/tags/{tag}")["object"]
+    if target["type"] == "tag":
+        target = api(f"{git}/tags/{target['sha']}")["object"]
+
+    require(
+        target["type"] == "commit" and target["sha"] == source,
+        f"Remote tag {tag} does not point to {source}",
+    )
+
+
+def missing_assets(release, tag, source, expected):
+    require(
+        release["tag_name"] == tag and release["target_commitish"] == source and not release["prerelease"],
+        f"Release does not match {tag} at {source}",
+    )
+
+    missing = set(expected)
+    for asset in release["assets"]:
+        name = asset["name"]
+        require(name in missing, f"Unexpected or duplicate remote asset: {name}")
+        require(
+            asset["state"] == "uploaded" and (asset["size"], asset.get("digest")) == expected[name],
+            f"Remote asset {name} has a conflicting state, size or SHA-256. Refusing to replace it.",
+        )
+        missing.remove(name)
+
+    return missing
+
+
+def publish(repo, tag, source, expected):
+    check_tag(repo, tag, source)
+    endpoint = f"repos/{repo}/releases"
+    pages = api(endpoint, "--paginate", "--slurp")
+    matches = [r for page in pages for r in page if r["tag_name"] == tag]
+    require(len(matches) <= 1, f"Ambiguous release for {tag}")
+
+    if matches:
+        release = matches[0]
+    else:
+        release = api(
+            endpoint, "-X", "POST",
+            "-f", f"tag_name={tag}", "-f", f"target_commitish={source}",
+            "-F", "draft=true", "-F", "generate_release_notes=true",
+        )
+
+    missing = missing_assets(release, tag, source, expected)
+    if not release["draft"]:
+        require(not missing, f"Published release is missing {sorted(missing)}")
+        print(f"{tag} already published and verified")
+        return
+
+    if missing:
+        paths = [dist / name for name in sorted(missing)]
+        subprocess.run(["gh", "release", "upload", tag, *paths, "--repo", repo], check=True)
+
+    # Re-read the complete inventory after any uploads. Only this PATCH makes it public.
+    url = f"{endpoint}/{release['id']}"
+    remote = api(url)
+    missing = missing_assets(remote, tag, source, expected)
+    require(not missing, f"Incomplete release: {sorted(missing)}")
+    check_tag(repo, tag, source)
+
+    if remote["draft"]:
+        remote = api(url, "-X", "PATCH", "-F", "draft=false")
+        require(not remote["draft"], "Release is still a draft")
+        require(not missing_assets(remote, tag, source, expected), "Published release is incomplete")
+
+    print(f"Verified release {tag} at {source}")
+
+
+if __name__ == "__main__":
+    require(sys.argv[1:] in (["prepare"], ["publish"]), "Usage: tools/release-assets prepare|publish")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    tag = os.environ["GITHUB_REF_NAME"]
+    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), f"Invalid release tag: {tag}")
+
+    preparing = sys.argv[1] == "prepare"
+    assets = candidate(repo, tag, preparing)
+    if not preparing:
+        publish(repo, tag, os.environ["GITHUB_SHA"], assets)

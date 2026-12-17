@@ -7,82 +7,111 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    strategy:
+    strategy: &platforms
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-26-intel, ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - {runner: macos-26, platform: macos-arm64}
+          - {runner: macos-26-intel, platform: macos-x86_64}
+          - {runner: ubuntu-24.04, platform: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, platform: linux-arm64}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - run: cargo fetch --locked
       - run: ./tools/check
-
-      - name: Check the packaged CLI and run the bundled example
-        run: |
-          archive=$(./tools/release)
-          package=$(mktemp -d "$RUNNER_TEMP/package.XXXXXXXX")
-          trap 'rm -rf "$package"' EXIT
-          tar -xzf "$archive" -C "$package"
-          cmp LICENSE "$package/LICENSE"
-          cmp docs/assets/banner.webp "$package/docs/assets/banner.webp"
-          test -x "$package/examples/article/bin/export-report"
-
-          export HOME="$package/home"
-          mkdir "$HOME"
-          version=$("$package/autopilot" --version)
-
-          if [ "$version" != "autopilot ${GITHUB_REF_NAME#v}" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match $version" >&2
-            exit 1
-          fi
-
-          cd "$package/examples/checks"
-          "$package/autopilot" plan --workflow checks
-          "$package/autopilot" run --workflow checks --json > "$package/run.json"
-          status=$("$package/autopilot" status --workflow checks)
-          grep -F '✓ Completed' <<< "$status"
+      - run: ./tools/release
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: autopilot-${{ matrix.runner }}
-          path: target/release/autopilot-*.tar.gz
+          name: build-${{ matrix.platform }}
+          path: target/release/autopilot-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
           compression-level: 0
 
-  publish:
+  prepare:
     needs: build
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
+      actions: read
+    outputs:
+      candidate: ${{ steps.previous.outputs.id || steps.save.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: autopilot-*
-          path: dist
-          merge-multiple: true
-
-      - name: Pin the installer to this release
-        working-directory: dist
-        run: |
-          sha256sum autopilot-{macos,linux}-{arm64,x86_64}.tar.gz > SHA256SUMS
-          sed -e "s|@REPOSITORY@|$GITHUB_REPOSITORY|" \
-              -e "s|@TAG@|$GITHUB_REF_NAME|" \
-              -e '/^@SHA256SUMS@$/r SHA256SUMS' \
-              -e '/^@SHA256SUMS@$/d' ../tools/install.sh.in > install.sh
-          sh -n install.sh
-
-      - name: Publish GitHub Release
+      # Tarballs contain timestamps. Reuse the original bytes on a full re-run.
+      - name: Find this run's original release candidate
+        id: previous
+        if: github.run_attempt != '1'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            dist/install.sh dist/SHA256SUMS dist/autopilot-*.tar.gz
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=release-candidate" \
+            --jq '.artifacts[].id')
+          [[ -z "$id" || "$id" =~ ^[0-9]+$ ]] || exit 1
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.previous.outputs.id == ''
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and pin the installer
+        if: steps.previous.outputs.id == ''
+        run: ./tools/release-assets prepare
+
+      - id: save
+        if: steps.previous.outputs.id == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  install:
+    needs: prepare
+    strategy: *platforms
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - *checkout
+      - &candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.candidate }}
+          github-token: ${{ github.token }}
+          path: dist
+          digest-mismatch: error
+
+      - name: Test installation and run the bundled example offline
+        run: ./tools/check-install ${{ matrix.platform }}
+
+  publish:
+    needs: [prepare, install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - *checkout
+      - *candidate
+      - name: Reconcile the draft and publish only matching assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release-assets publish
