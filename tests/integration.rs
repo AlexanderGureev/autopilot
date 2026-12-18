@@ -149,6 +149,10 @@ n = {{ from = "001.size" }}
 }
 
 fn cancel(dir: &Sandbox) {
+    use std::os::unix::process::CommandExt;
+
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+
     dir.write(
         "autopilot.toml",
         r#"
@@ -177,7 +181,7 @@ sleep 120;
 "#,
     );
 
-    let running = dir.start(&["run", "--workflow", "stop", "--json"]);
+    let mut running = dir.start(&["run", "--workflow", "stop", "--json"]);
     let start = Instant::now();
     let ready = dir.root.path().join("ready");
 
@@ -190,14 +194,33 @@ sleep 120;
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    // Only a real process group can reproduce macOS returning EPERM when
+    // a second SIGKILL finds only zombies. Keep one member unreaped until exit.
+    let ids = fs::read_to_string(ready).unwrap();
+    let leader = ids.split_whitespace().next().unwrap().parse().unwrap();
+    let mut member = std::process::Command::new("/usr/bin/true")
+        .env_clear()
+        .process_group(leader)
+        .spawn()
+        .unwrap();
+
+    waitid(
+        WaitId::Pid(rustix::process::Pid::from_child(&member)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap()
+    .unwrap();
+
     kill(Pid::from_raw(running.child.id() as i32), Signal::SIGINT).unwrap();
+    running.wait_for_exit();
+    assert!(member.wait().unwrap().success());
+
     let output: Value = serde_json::from_str(&running.wait(4)).unwrap();
     assert_eq!(
         output["data"]["state"]["nodes"]["long"]["status"],
         "cancelled"
     );
 
-    let ids = fs::read_to_string(ready).unwrap();
     assert_eq!(ids.split_whitespace().count(), 2);
 
     for id in ids.split_whitespace() {

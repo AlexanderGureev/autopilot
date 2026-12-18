@@ -38,6 +38,7 @@ type Pipe = JoinHandle<io::Result<()>>;
 
 struct Running {
     child: Child,
+    group_to_kill: Option<Pid>,
     guard: Option<Child>,
     started: Instant,
     directory: PathBuf,
@@ -175,8 +176,10 @@ impl Running {
             .env("AUTOPILOT_OUTPUT_DIR", &directory);
 
         let child = gate.spawn()?;
+        let group = Pid::from_raw(child.id() as i32);
         let mut running = Self {
             child,
+            group_to_kill: Some(group),
             guard: None,
             started,
             directory,
@@ -215,7 +218,7 @@ impl Running {
                     r#"IFS= read -r done || kill -KILL -"$1""#,
                     "autopilot-guard",
                 ])
-                .arg(running.child.id().to_string())
+                .arg(group.to_string())
                 .process_group(0)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -225,7 +228,7 @@ impl Running {
 
         let mut stdin = running.child.stdin.take().unwrap();
         let mut pid = File::create_new(running.directory.join("pid"))?;
-        writeln!(pid, "{}", running.child.id())?;
+        writeln!(pid, "{group}")?;
         pid.sync_all()?;
         File::open(&running.directory)?.sync_all()?;
 
@@ -252,11 +255,18 @@ impl Running {
         Ok(())
     }
 
-    fn kill_group(&self) -> io::Result<()> {
-        let group = Pid::from_raw(self.child.id() as i32);
+    fn kill_group(&mut self) -> io::Result<()> {
+        // Stop, finish and drop share one cleanup obligation. On macOS a
+        // second SIGKILL can fail with EPERM when only zombies remain.
+        let Some(group) = self.group_to_kill else {
+            return Ok(());
+        };
 
         match killpg(group, Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            Ok(()) | Err(Errno::ESRCH) => {
+                self.group_to_kill = None;
+                Ok(())
+            }
             Err(e) => Err(e.into()),
         }
     }
