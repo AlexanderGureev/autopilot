@@ -200,8 +200,16 @@ fi
 
     site.publish(None, "0.0.1", 4)
     error, stderr = check(site.update("stable"), 1)
-    assert error["error"]["code"] == "update" and b"stable" in stderr and b"5" in stderr
+    assert error["error"]["code"] == "update" and not stderr
+    message = error["error"]["message"]
+    assert "stable" in message and "5" in message
     assert site.cli.resolve() == held
+
+    result = subprocess.run([site.ap, "update", "stable"], cwd=root, env=site.env, capture_output=True)
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr.decode().strip() == message
+    assert site.cli.resolve() == held
+
     (root / "nightly").unlink(missing_ok=True)
     assert check(site.update("nightly"), 1)[0]["error"]["code"] == "update"
 
