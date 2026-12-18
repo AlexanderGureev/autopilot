@@ -1,8 +1,30 @@
+// One painted shaft serves every scene. Its black is lifted to the page colour
+// once, so the canvases sit on the page without a blend mode, which Safari
+// would recomposite on every frame.
+const shaft = new Promise((resolve, reject) => {
+  const image = new Image()
+  image.src = 'assets/shaft.webp'
+  image.decode().then(() => {
+    const art = document.createElement('canvas')
+    art.width = image.naturalWidth
+    art.height = image.naturalHeight
+
+    const ctx = art.getContext('2d', { alpha: false })
+    ctx.fillStyle = '#040404'
+    ctx.fillRect(0, 0, art.width, art.height)
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.drawImage(image, 0, 0)
+    resolve(art)
+  }, reject)
+})
+
 // Coordinates match the 1200 × 900 orthographic camera in art/Autopilot.blend.
 function factory(canvas) {
   const ctx = canvas.getContext('2d', { alpha: false })
-  const wall = new Image()
-  wall.src = 'assets/shaft.webp'
+  let wall = null
+  const ready = shaft.then(art => {
+    wall = art
+  })
 
   const { sin, cos, PI } = Math
   const tau = 2 * PI
@@ -16,7 +38,7 @@ function factory(canvas) {
   const white = '#fffbe3'
   const routes = new Map()
   const workshop = 'M431 -220V99L365 137V187L137 283L98 319L88 461L103 506H270L251 584L218 621V702L247 731H424L539 833L551 859H1350V749H786L775 673L690 619V508H738L778 475V345L748 301H614L535 187V137L469 99V-220Z M401 205L215 283H291L324 319V487L308 508L287 584H401L441 625V695L539 782V673L651 619V508H577L547 475V344L579 307L499 205L488 217H411Z'
-  const shaft = new Path2D(workshop)
+  const outline = new Path2D(workshop)
   let cursor
   let time = 0
   let cycle = 0
@@ -485,7 +507,7 @@ function factory(canvas) {
   }
 
   function draw(seconds, view, pointer, power = 1) {
-    if (!wall.complete || !wall.naturalWidth) return
+    if (!wall) return
     cursor = pointer
     time = seconds
     cycle = (time / 1.94) % 1
@@ -494,7 +516,10 @@ function factory(canvas) {
     ctx.setTransform(scale, 0, 0, scale, -view.x * scale, -view.y * scale)
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
-    if (view.changed) ctx.clearRect(view.x - 1, view.y - 1, view.width + 2, canvas.height / scale + 2)
+    if (view.changed) {
+      ctx.fillStyle = '#040404'
+      ctx.fillRect(view.x - 1, view.y - 1, view.width + 2, canvas.height / scale + 2)
+    }
 
     // At rest only repaint the lit part of the canvas visible through the aperture.
     const { x, y } = view.center
@@ -509,7 +534,7 @@ function factory(canvas) {
     ctx.drawImage(wall, 0, 0, 1200, 900)
 
     ctx.save()
-    ctx.clip(shaft, 'evenodd')
+    ctx.clip(outline, 'evenodd')
     ctx.translate(pointer.x * 1.25, pointer.y * 1.25)
     if (pointer.lightX > 0) glow(pointer.lightX, pointer.lightY, 112, .22)
 
@@ -521,10 +546,10 @@ function factory(canvas) {
     if (bottom > 580 && left < 443) verify()
     if (bottom > 650 && right > 530) assemble()
     ctx.restore()
-    paint(shaft, '#ffebd3ce', 1.35)
+    paint(outline, '#ffebd3ce', 1.35)
     blackout(power, left, top, right, bottom)
     ctx.restore()
   }
 
-  return { draw, wall }
+  return { draw, ready }
 }

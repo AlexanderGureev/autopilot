@@ -362,7 +362,7 @@ new ResizeObserver(resize).observe(find('main'))
 addEventListener('resize', resize)
 addEventListener('scroll', requestDraw, { passive: true })
 document.fonts.ready.then(resize)
-scene.wall.addEventListener('load', requestDraw)
+scene.ready.then(requestDraw, () => {})
 document.addEventListener('visibilitychange', () => {
   syncAudio()
   requestDraw()
@@ -377,7 +377,7 @@ toggleMotion(paused)
 
 // The lights come on once the scene and the type are ready, never later than a second.
 Promise.race([
-  Promise.all([document.fonts.ready, scene.wall.decode().catch(() => {})]),
+  Promise.all([document.fonts.ready, scene.ready.catch(() => {})]),
   new Promise(done => setTimeout(done, 1100))
 ]).then(() => {
   intro = elapsed
@@ -397,7 +397,7 @@ findAll('.primary').forEach(button => {
 // Section titles rise out of a mask the first time they are seen, and the mono
 // captions decode like a terminal catching up.
 const glyphs = '▮▯░▒/\\|<>_=+01'
-const reveals = findAll('.chat-head h2, .watch-head h2, .anatomy-head h2, .bench-head h2, .resume h2, .start h2')
+const reveals = findAll('.chat-head h2, .watch-head h2, .bench-head h2, .resume h2, .start h2')
 const captions = findAll('main .eyebrow').filter(caption => !caption.closest('.hero'))
 
 for (const title of reveals) {
@@ -513,108 +513,13 @@ whileVisible(glue, () => {
   glue.style.setProperty('--reveal', done)
 })
 
-// Anatomy: leaders run from each field to its meaning; pointing at either lights both.
-const blueprint = find('.blueprint')
-const leaders = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-const fieldRows = findAll('.specimen .row[data-field]')
-const notes = findAll('.note')
-leaders.classList.add('leaders')
-leaders.setAttribute('aria-hidden', 'true')
-blueprint.append(leaders)
-
-function annotate() {
-  if (getComputedStyle(leaders).display === 'none') return
-
-  const origin = blueprint.getBoundingClientRect()
-  const list = find('.notes').getBoundingClientRect()
-  const placed = []
-  let floor = 0
-
-  for (const note of notes) {
-    const row = fieldRows.find(r => r.dataset.field === note.dataset.field)
-    const box = row.getBoundingClientRect()
-    const anchorY = box.top - list.top + box.height / 2
-    const top = Math.max(anchorY - 16, floor)
-    note.style.top = top + 'px'
-    floor = top + note.offsetHeight + 10
-    placed.push({ note, row, from: { x: box.right - origin.left + 15, y: box.top - origin.top + box.height / 2 }, to: { x: list.left - origin.left + note.offsetLeft - 12, y: list.top - origin.top + top + 16 } })
-  }
-  find('.notes').style.height = floor + 'px'
-  drawing = -1
-
-  leaders.innerHTML = ''
-  for (const item of placed) {
-    const { from, to } = item
-    const bend = to.x - 26 - Math.abs(to.y - from.y) * .4
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-    path.setAttribute('d', `M${from.x} ${from.y}H${Math.max(from.x + 8, bend)}L${to.x - 26} ${to.y}H${to.x}`)
-    leaders.append(path)
-    item.path = path
-    item.length = path.getTotalLength()
-    path.style.strokeDasharray = item.length
-  }
-  annotate.placed = placed
-}
-
-new ResizeObserver(annotate).observe(blueprint)
-document.fonts.ready.then(annotate)
-
-let drawing = -1
-
-whileVisible(blueprint, () => {
-  const box = blueprint.getBoundingClientRect()
-  const p = quiet.matches ? 1 : clamp((innerHeight * .82 - box.top) / (box.height * .8))
-  if (p === drawing && annotate.placed) return
-  drawing = p
-
-  ;(annotate.placed || []).forEach(({ note, row, path, length }, i, all) => {
-    const lit = clamp(p * (all.length + 1.5) - i)
-    note.style.setProperty('--lit', lit)
-    row.style.setProperty('--lit', lit)
-    path.style.strokeDashoffset = length * (1 - lit)
-  })
-  if (!annotate.placed) notes.forEach(note => note.style.setProperty('--lit', 1))
-})
-
-function highlight(field, on) {
-  findAll(`[data-field="${field}"]`).forEach(element => element.classList.toggle('hot', on))
-  const item = (annotate.placed || []).find(entry => entry.note.dataset.field === field)
-  item?.path.classList.toggle('hot', on)
-}
-
-for (const element of [...fieldRows, ...notes]) {
-  element.addEventListener('pointerenter', () => highlight(element.dataset.field, true))
-  element.addEventListener('pointerleave', () => highlight(element.dataset.field, false))
-}
-
-// The numeral gains weight as it comes into view; crates ride in along the belt.
-const eight = find('.eight')
-const belt = find('.belt')
-const crates = findAll('li', belt)
-
-whileVisible(eight, () => {
-  const box = eight.getBoundingClientRect()
-  const p = quiet.matches ? 1 : clamp((innerHeight * .92 - box.top) / (innerHeight * .62))
-
-  eight.style.setProperty('--weight', Math.round(120 + 560 * ease(p, 0, 1)))
-  eight.style.setProperty('--fill', ease(p, .45, 1).toFixed(3))
-})
-
-whileVisible(belt, () => {
-  const box = belt.getBoundingClientRect()
-  const p = quiet.matches ? 1 : clamp((innerHeight * .96 - box.top) / (innerHeight * .5))
-
-  belt.style.setProperty('--roll', (scrollY * .5).toFixed(1))
-  crates.forEach((crate, i) => crate.style.setProperty('--in', ease(p * 1.5 - i * .12, 0, 1).toFixed(3)))
-})
-
 // The page is a run: every section is a step on the rail, and the status line
 // on top reports it the way `autopilot watch` would.
 const hud = find('.hud')
 const rail = find('.rail')
 const railItems = findAll('.rail li')
 const sections = railItems.map(item => find(find('a', item).getAttribute('href')))
-const titles = ['Одно сообщение агенту', 'Один экран, все блокеры', 'Пример: от задачи до коммита', 'Что меняется', 'Язык процесса', 'Песочница', 'Надёжность', 'Быстрый старт']
+const titles = ['Одно сообщение агенту', 'Один экран, все блокеры', 'Пример: от задачи до коммита', 'Что меняется', 'Песочница', 'Надёжность', 'Быстрый старт']
 const island = find('.island')
 const islandState = find('.island-state')
 const islandStep = find('.island-step')
@@ -728,7 +633,7 @@ function escapeText(text) {
   const hint = find('.resume-hint')
   const resumeButton = find('.resume-run')
   const runId = '1797459601835728000-17993'
-  const version = find('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '0.1.2'
+  const version = find('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '1.3.0'
 
   const PLAIN = ''
   const BOLD = 'b'
@@ -1412,11 +1317,18 @@ function escapeText(text) {
     return html
   }
 
+  // The screen changes a few times a second; the page only re-renders those frames.
+  let painted = ''
+
   function paint(lines) {
-    tui.innerHTML = lines.map(line => {
-      const html = line.parts.map(part => part.s ? `<span class="${part.s}">${glyphs(part.t)}</span>` : glyphs(part.t)).join('')
-      return `<span class="ln">${html || ' '}</span>`
+    const html = lines.map(line => {
+      const row = line.parts.map(part => part.s ? `<span class="${part.s}">${glyphs(part.t)}</span>` : glyphs(part.t)).join('')
+      return `<span class="ln">${row || ' '}</span>`
     }).join('')
+
+    if (html === painted) return
+    painted = html
+    tui.innerHTML = html
   }
 
   // Eighty columns while the type stays readable, the narrow layout otherwise.

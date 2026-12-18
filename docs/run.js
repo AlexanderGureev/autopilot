@@ -26,7 +26,7 @@ function runScreen(root) {
   const BRANCH = 'main'
   const FLOW = 'develop'
   // The release stamps the stable version into the footer; the screen follows it.
-  const VERSION = document.querySelector('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '0.1.2'
+  const VERSION = document.querySelector('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '1.3.0'
   const SPEED = 20
   const SLOTS = 3
   const FRAME = 80
@@ -69,6 +69,245 @@ function runScreen(root) {
     verify: ['architecture', 'review'], candidate: ['verify'], deliver: ['candidate'], cleanup: ['deliver']
   }
   const NEXT = Object.fromEntries(STEPS.map(step => [step.id, STEPS.filter(other => NEEDS[other.id].includes(step.id)).map(other => other.id)]))
+
+  // `ap plan` captured from the real CLI for the same project: specs 010–014
+  // added to main, workflows/develop.toml as on the page, maxParallel = 3 and
+  // npm test as the verification. Only the directory is replaced.
+  const PLAN = `План очереди  ·  refs/heads/main  ·  задач 5  ·  редакция 1  ·  autoMerge = true  ·  maxParallel = 3  ·  maxRetries = 0
+Каталог  /Users/you/work/shop
+Задача J1  ·  010  Экспорт в CSV  ·  develop  ·  приоритет 1  ·  зависимости нет
+Задача J2  ·  011  Фильтр по дате  ·  develop  ·  приоритет 2  ·  зависимости нет
+Задача J3  ·  012  Импорт клиентов  ·  develop  ·  приоритет 3  ·  зависимости нет
+Задача J4  ·  013  Тёмная тема  ·  develop  ·  приоритет 4  ·  зависимости нет
+Задача J5  ·  014  Поиск по заказам  ·  develop  ·  приоритет 5  ·  зависимости нет
+Доставка автоматически  ·  J1 → J2 → J3 → J4 → J5
+Проверка  npm test  ·  предел доработок проекта 1
+Вход J1/spec = «spec/actual/010-export-csv.md»
+Вход J2/spec = «spec/actual/011-date-filter.md»
+Вход J3/spec = «spec/actual/012-import-clients.md»
+Вход J4/spec = «spec/actual/013-dark-theme.md»
+Вход J5/spec = «spec/actual/014-order-search.md»
+∥ Независимые ветки могут идти параллельно в пределах лимитов и ресурсов.
+  J1/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево  ·  ∥ J2/@base, J3/@base, J4/@base, J5/@base
+  J2/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
+  J3/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
+  J4/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
+  J5/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
+  J1  процесс develop  [@workflow/develop]  ·  Код, два параллельных ревью, тесты и коммит в ветку  ·  ∥ J2, J3, J4, J5
+    J1/@base.base → J1.base
+    input.J1/spec → J1.spec
+    J1/deliver.commit → J1.commit
+  J1/impl  codex  [implementation@1]  ·  Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…  ·  ∥ J2/impl, J3/impl, J4/impl, J5/impl
+    J1/@base.base → J1/impl.base
+    input.J1/spec → J1/impl.spec
+    Проверки одной редакции  J1/architecture ∥ J1/review
+    Замечания и предыдущий результат ↩ J1/impl  ·  maxRepairs = 1
+    После доработки заново  J1/architecture, J1/review
+  J1/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка  ·  ∥ J1/review, J2/architecture, J2/review, J3/architecture, J3/review, J4/architecture, J4/review, J5/architecture, J5/review
+    J1/impl.tree → J1/architecture.subject
+  J1/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    J1/impl.tree → J1/review.subject
+  J1/verify  локально  [verification@1]  ·  Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …  ·  ∥ J2/verify, J3/verify, J4/verify, J5/verify  ·  объединение
+    J1/impl.tree → J1/verify.subject
+    J1/architecture → J1/verify (after)
+    J1/review → J1/verify (after)
+  J1/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…
+    J1/verify.commit → J1/candidate.source
+    J1/candidate ждёт J1/architecture
+    J1/candidate ждёт J1/review
+  J1/deliver  локально  [git.deliver@1]  ·  Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…
+    J1/candidate.commit → J1/deliver.candidate
+    J1/deliver ждёт J1/architecture
+    J1/deliver ждёт J1/review
+  J2  процесс develop  [@workflow/develop]  ·  Код, два параллельных ревью, тесты и коммит в ветку
+    J2/@base.base → J2.base
+    input.J2/spec → J2.spec
+    J2/deliver.commit → J2.commit
+  J2/impl  codex  [implementation@1]  ·  Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…
+    J2/@base.base → J2/impl.base
+    input.J2/spec → J2/impl.spec
+    Проверки одной редакции  J2/architecture ∥ J2/review
+    Замечания и предыдущий результат ↩ J2/impl  ·  maxRepairs = 1
+    После доработки заново  J2/architecture, J2/review
+  J2/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    J2/impl.tree → J2/architecture.subject
+  J2/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    J2/impl.tree → J2/review.subject
+  J2/verify  локально  [verification@1]  ·  Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …  ·  объединение
+    J2/impl.tree → J2/verify.subject
+    J2/architecture → J2/verify (after)
+    J2/review → J2/verify (after)
+  J2/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J1  ·  объединение
+    J2/verify.commit → J2/candidate.source
+    J2/candidate ждёт J1/architecture
+    J2/candidate ждёт J1/deliver
+    J2/candidate ждёт J1/review
+    J2/candidate ждёт J2/architecture
+    J2/candidate ждёт J2/review
+  J2/deliver  локально  [git.deliver@1]  ·  Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…
+    J2/candidate.commit → J2/deliver.candidate
+    J2/deliver ждёт J1/architecture
+    J2/deliver ждёт J1/review
+    J2/deliver ждёт J2/architecture
+    J2/deliver ждёт J2/review
+  J3  процесс develop  [@workflow/develop]  ·  Код, два параллельных ревью, тесты и коммит в ветку
+    J3/@base.base → J3.base
+    input.J3/spec → J3.spec
+    J3/deliver.commit → J3.commit
+  J3/impl  codex  [implementation@1]  ·  Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…
+    J3/@base.base → J3/impl.base
+    input.J3/spec → J3/impl.spec
+    Проверки одной редакции  J3/architecture ∥ J3/review
+    Замечания и предыдущий результат ↩ J3/impl  ·  maxRepairs = 1
+    После доработки заново  J3/architecture, J3/review
+  J3/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    J3/impl.tree → J3/architecture.subject
+  J3/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    J3/impl.tree → J3/review.subject
+  J3/verify  локально  [verification@1]  ·  Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …  ·  объединение
+    J3/impl.tree → J3/verify.subject
+    J3/architecture → J3/verify (after)
+    J3/review → J3/verify (after)
+  J3/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J2  ·  объединение
+    J3/verify.commit → J3/candidate.source
+    J3/candidate ждёт J1/architecture
+    J3/candidate ждёт J1/review
+    J3/candidate ждёт J2/architecture
+    J3/candidate ждёт J2/deliver
+    J3/candidate ждёт J2/review
+    J3/candidate ждёт J3/architecture
+    J3/candidate ждёт J3/review
+  J3/deliver  локально  [git.deliver@1]  ·  Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…
+    J3/candidate.commit → J3/deliver.candidate
+    J3/deliver ждёт J1/architecture
+    J3/deliver ждёт J1/review
+    J3/deliver ждёт J2/architecture
+    J3/deliver ждёт J2/review
+    J3/deliver ждёт J3/architecture
+    J3/deliver ждёт J3/review
+  J4  процесс develop  [@workflow/develop]  ·  Код, два параллельных ревью, тесты и коммит в ветку
+    J4/@base.base → J4.base
+    input.J4/spec → J4.spec
+    J4/deliver.commit → J4.commit
+  J4/impl  codex  [implementation@1]  ·  Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…
+    J4/@base.base → J4/impl.base
+    input.J4/spec → J4/impl.spec
+    Проверки одной редакции  J4/architecture ∥ J4/review
+    Замечания и предыдущий результат ↩ J4/impl  ·  maxRepairs = 1
+    После доработки заново  J4/architecture, J4/review
+  J4/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    J4/impl.tree → J4/architecture.subject
+  J4/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    J4/impl.tree → J4/review.subject
+  J4/verify  локально  [verification@1]  ·  Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …  ·  объединение
+    J4/impl.tree → J4/verify.subject
+    J4/architecture → J4/verify (after)
+    J4/review → J4/verify (after)
+  J4/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J3  ·  объединение
+    J4/verify.commit → J4/candidate.source
+    J4/candidate ждёт J1/architecture
+    J4/candidate ждёт J1/review
+    J4/candidate ждёт J2/architecture
+    J4/candidate ждёт J2/review
+    J4/candidate ждёт J3/architecture
+    J4/candidate ждёт J3/deliver
+    J4/candidate ждёт J3/review
+    J4/candidate ждёт J4/architecture
+    J4/candidate ждёт J4/review
+  J4/deliver  локально  [git.deliver@1]  ·  Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…
+    J4/candidate.commit → J4/deliver.candidate
+    J4/deliver ждёт J1/architecture
+    J4/deliver ждёт J1/review
+    J4/deliver ждёт J2/architecture
+    J4/deliver ждёт J2/review
+    J4/deliver ждёт J3/architecture
+    J4/deliver ждёт J3/review
+    J4/deliver ждёт J4/architecture
+    J4/deliver ждёт J4/review
+  J5  процесс develop  [@workflow/develop]  ·  Код, два параллельных ревью, тесты и коммит в ветку
+    J5/@base.base → J5.base
+    input.J5/spec → J5.spec
+    J5/deliver.commit → J5.commit
+  J5/impl  codex  [implementation@1]  ·  Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…
+    J5/@base.base → J5/impl.base
+    input.J5/spec → J5/impl.spec
+    Проверки одной редакции  J5/architecture ∥ J5/review
+    Замечания и предыдущий результат ↩ J5/impl  ·  maxRepairs = 1
+    После доработки заново  J5/architecture, J5/review
+  J5/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    J5/impl.tree → J5/architecture.subject
+  J5/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    J5/impl.tree → J5/review.subject
+  J5/verify  локально  [verification@1]  ·  Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …  ·  объединение
+    J5/impl.tree → J5/verify.subject
+    J5/architecture → J5/verify (after)
+    J5/review → J5/verify (after)
+  J5/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J4  ·  объединение
+    J5/verify.commit → J5/candidate.source
+    J5/candidate ждёт J1/architecture
+    J5/candidate ждёт J1/review
+    J5/candidate ждёт J2/architecture
+    J5/candidate ждёт J2/review
+    J5/candidate ждёт J3/architecture
+    J5/candidate ждёт J3/review
+    J5/candidate ждёт J4/architecture
+    J5/candidate ждёт J4/deliver
+    J5/candidate ждёт J4/review
+    J5/candidate ждёт J5/architecture
+    J5/candidate ждёт J5/review
+  J5/deliver  локально  [git.deliver@1]  ·  Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…
+    J5/candidate.commit → J5/deliver.candidate
+    J5/deliver ждёт J1/architecture
+    J5/deliver ждёт J1/review
+    J5/deliver ждёт J2/architecture
+    J5/deliver ждёт J2/review
+    J5/deliver ждёт J3/architecture
+    J5/deliver ждёт J3/review
+    J5/deliver ждёт J4/architecture
+    J5/deliver ждёт J4/review
+    J5/deliver ждёт J5/architecture
+    J5/deliver ждёт J5/review
+  @cleanup/J1  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
+    @cleanup/J1 ждёт J1
+    @cleanup/J1 ждёт J1/architecture
+    @cleanup/J1 ждёт J1/review
+  @cleanup/J2  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
+    @cleanup/J2 ждёт J1/architecture
+    @cleanup/J2 ждёт J1/review
+    @cleanup/J2 ждёт J2
+    @cleanup/J2 ждёт J2/architecture
+    @cleanup/J2 ждёт J2/review
+  @cleanup/J3  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
+    @cleanup/J3 ждёт J1/architecture
+    @cleanup/J3 ждёт J1/review
+    @cleanup/J3 ждёт J2/architecture
+    @cleanup/J3 ждёт J2/review
+    @cleanup/J3 ждёт J3
+    @cleanup/J3 ждёт J3/architecture
+    @cleanup/J3 ждёт J3/review
+  @cleanup/J4  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
+    @cleanup/J4 ждёт J1/architecture
+    @cleanup/J4 ждёт J1/review
+    @cleanup/J4 ждёт J2/architecture
+    @cleanup/J4 ждёт J2/review
+    @cleanup/J4 ждёт J3/architecture
+    @cleanup/J4 ждёт J3/review
+    @cleanup/J4 ждёт J4
+    @cleanup/J4 ждёт J4/architecture
+    @cleanup/J4 ждёт J4/review
+  @cleanup/J5  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
+    @cleanup/J5 ждёт J1/architecture
+    @cleanup/J5 ждёт J1/review
+    @cleanup/J5 ждёт J2/architecture
+    @cleanup/J5 ждёт J2/review
+    @cleanup/J5 ждёт J3/architecture
+    @cleanup/J5 ждёт J3/review
+    @cleanup/J5 ждёт J4/architecture
+    @cleanup/J5 ждёт J4/review
+    @cleanup/J5 ждёт J5
+    @cleanup/J5 ждёт J5/architecture
+    @cleanup/J5 ждёт J5/review
+Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan --json`
 
   const QUESTION = {
     task: 2,
@@ -1141,8 +1380,13 @@ function runScreen(root) {
       ['field', 'Версия очереди', PLAIN, '1'],
       ['field', 'Исполнители', PLAIN, `${running()} из ${SLOTS}  ·  попыток ${sim.attempts}`]
     ]
-    if (sim.question) items.push(['field', 'Дальше', BLUE, `autopilot show ${QUESTION.id} --run ${RUN}`])
-    else if (runKind() !== 'completed') items.push(['field', 'Дальше', BLUE, `autopilot wait --run ${RUN} --for 'attention,completed'`])
+    if (sim.question) {
+      items.push(['field', 'Решение', PLAIN, 'Требуется ответ владельца.'])
+      items.push(['field', 'Дальше', BLUE, `autopilot show ${QUESTION.id} --run ${RUN}`])
+    } else if (runKind() !== 'completed') {
+      if (!sim.paused) items.push(['field', 'Решение', PLAIN, 'Участие владельца не требуется.'])
+      items.push(['field', 'Дальше', BLUE, `autopilot wait --run ${RUN} --for 'attention,completed'`])
+    }
 
     const now = sim.tasks.flatMap(task => active(task).map(id => [task, id]))
     if (now.length) {
@@ -1154,29 +1398,16 @@ function runScreen(root) {
     return items
   }
 
+  // The plan page shows the run overview and then `ap plan` of this queue,
+  // styled the way src/cli/watch/pages.rs styles it: the title bold, step lines
+  // plain, links and settings muted.
   function planItems() {
     const items = overview()
     items.push(['head', 'Связи всех задач'])
-    items.push(['text', BOLD, `План очереди  ·  refs/heads/${BRANCH}  ·  задач ${sim.tasks.length}  ·  редакция 1  ·  autoMerge = true  ·  maxParallel = ${SLOTS}  ·  maxRetries = 0`])
-    items.push(['text', MUTED, `Каталог  /Users/you/work/${PROJECT}`])
-    for (const task of sim.tasks) {
-      items.push(['text', MUTED, `Задача ${task.id}  ·  ${task.title}  ·  ${FLOW}  ·  приоритет ${task.index + 1}  ·  зависимости нет`])
-    }
-    items.push(['text', MUTED, `Доставка автоматически  ·  ${sim.tasks.map(task => task.id).join(' → ')}`])
-    items.push(['text', MUTED, 'Проверка  npm test  ·  предел доработок проекта 1'])
-    for (const task of sim.tasks) {
-      items.push(['text', PLAIN, `  ${task.id}/@base  локально  [@base]`])
-      items.push(['text', PLAIN, `  ${task.id}           процесс ${FLOW}  [@workflow/${FLOW}]`])
-      items.push(['text', MUTED, `  ${task.id}/@base.base → ${task.id}.base`])
-      items.push(['text', MUTED, `  input.${task.id}/spec → ${task.id}.spec`])
-      for (const step of STEPS.slice(1, -1)) {
-        const kind = step.who === 'git' ? 'локально' : step.who
-        items.push(['text', PLAIN, `  ${task.id}/${step.id}  ${kind}  [${step.uses}]`])
-        items.push(['text', MUTED, `  ${step.about}`])
-        if (step.id === 'impl') items.push(['text', MUTED, `    Проверки одной редакции  ${task.id}/architecture ∥ ${task.id}/review  ·  maxRepairs = 1`])
-        for (const need of NEEDS[step.id]) items.push(['text', MUTED, `  ${task.id}/${step.id} ждёт ${task.id}/${need === 'prepare' ? '@base' : need}`])
-      }
-    }
+    PLAN.split('\n').forEach((line, i) => {
+      const step = line.startsWith('  ') && !line.startsWith('   ') && !line.includes(' → ') && !line.includes(' ждёт ')
+      items.push(['text', i === 0 ? BOLD : step ? PLAIN : MUTED, line])
+    })
     return items
   }
 
@@ -1912,16 +2143,20 @@ function runScreen(root) {
 
     // About 124 columns at the largest size the width allows, while the
     // window with its bars still fits the viewport. Extra width adds columns.
+    // A phone gets a narrow terminal with readable type and airy rows instead
+    // of many tiny columns: the screen already adapts to 40 columns.
     const clamp = (value, low, high) => Math.min(high, Math.max(low, value))
     const narrow = room < 640
     const fitHeight = (innerHeight - 220) / (30 * 1.28)
-    const font = narrow ? clamp(room / (52 * ratio), 9.5, 11) : clamp(Math.min(room / (124 * ratio), fitHeight), 12, 17)
+    const font = narrow ? clamp(room / (44 * ratio), 11.5, 13.5) : clamp(Math.min(room / (124 * ratio), fitHeight), 12, 17)
     const cols = clamp(Math.floor(room / (font * ratio)), 40, 140)
-    const rows = cols >= 70 ? 30 : 28
+    const rows = cols >= 70 ? 30 : 24
+    const lead = narrow ? 1.55 : 1.28
 
     view.cols = cols
     view.rows = rows
     root.style.setProperty('--tty-font', font.toFixed(2) + 'px')
+    root.style.setProperty('--tty-lead', lead)
     root.style.setProperty('--tty-cols', cols)
     root.style.setProperty('--tty-rows', rows)
     windowSize.textContent = `${cols}×${rows}`
@@ -2037,7 +2272,16 @@ function runScreen(root) {
     }
   }, { threshold: [0, .45] }).observe(tty)
 
-  new ResizeObserver(fit).observe(tty.parentElement)
+  // Fitting changes the height of the observed box, so it runs on the next
+  // frame and only when the width changed.
+  let fitted = 0
+  new ResizeObserver(([entry]) => {
+    const width = entry.contentRect.width
+    if (width !== fitted) requestAnimationFrame(() => {
+      fitted = width
+      fit()
+    })
+  }).observe(tty.parentElement)
   addEventListener('resize', fit)
   document.fonts.ready.then(fit)
 

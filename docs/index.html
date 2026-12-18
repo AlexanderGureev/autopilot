@@ -29,14 +29,13 @@
       .request { position: static; }
       .script[hidden] { display: block !important; white-space: pre-wrap; overflow-wrap: anywhere; }
       .session { height: auto; }
-      .process, .glue, .anatomy { height: auto; }
+      .process, .glue { height: auto; }
       .process-pin, .glue-pin { position: static; height: auto; min-height: 0; padding-block: 80px; }
       .process-pin { display: block; }
       .slides { display: block; }
       .slides article, .slides article[hidden] { display: block !important; margin-bottom: 64px; }
-      .glue-text span, .glue-answer, .glue-after, .note, .stop { opacity: 1 !important; --lit: 1 !important; }
-      .chapters p, .belt li { opacity: 1 !important; transform: none !important; }
-      .chapters p { max-height: none; margin-top: 12px; }
+      .glue-text span, .glue-answer, .glue-after, .stop { opacity: 1 !important; --lit: 1 !important; }
+      .chapters p { max-height: none; margin-top: 12px; opacity: 1 !important; transform: none !important; }
       .chapters button { cursor: default; }
       .bench-body { grid-template-columns: 1fr; }
       .editor textarea { display: none; }
@@ -54,12 +53,6 @@
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
-    <defs>
-      <linearGradient id="crate-face" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#5c2817"/>
-        <stop offset="1" stop-color="#1d0d08"/>
-      </linearGradient>
-    </defs>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7.5-7.5L20 12l-7.5 7.5"/></symbol>
     <symbol id="play" viewBox="0 0 24 24"><path d="M6.8 4.7Q6.8 3.7 7.7 4.2L20 11.5Q20.8 12 20 12.5L7.7 19.8Q6.8 20.3 6.8 19.3Z"/></symbol>
     <symbol id="pause" viewBox="0 0 24 24"><path d="M8.2 5v14m7.6-14v14" stroke-width="2.8"/></symbol>
@@ -149,7 +142,7 @@
                 <ol class="steps">
                   <li><i class="tick"></i><code>autopilot get</code><span>прочитал руководство</span></li>
                   <li><i class="tick"></i><code>✎ autopilot.toml, workflows/develop.toml</code><span>граф, лимит и&nbsp;уведомления</span></li>
-                  <li><i class="tick"></i><code>autopilot add 010 011 012 013 014 <span>--dry-run</span></code><span>план проверен, ошибок нет</span></li>
+                  <li><i class="tick"></i><code>autopilot add 010 011 012 013 014 <span>--dry-run</span></code><span>план проверен, задач 0&nbsp;→&nbsp;5, ничего не&nbsp;записано</span></li>
                   <li><i class="tick"></i><code>autopilot add 010 011 012 013 014</code><span>5 задач в&nbsp;очереди</span></li>
                 </ol>
               </li>
@@ -197,7 +190,7 @@
             </div>
           </div>
         </div>
-        <p class="footnote">Иллюстрация разговора: команды, файлы и&nbsp;подсказка <code>autopilot queue</code> как в&nbsp;настоящей сессии. Время ускорено, модели не&nbsp;вызываются.</p>
+        <p class="footnote">Иллюстрация: команды и&nbsp;файлы как в&nbsp;настоящей сессии, время ускорено.</p>
       </section>
 
       <section id="run" class="watch frame" aria-labelledby="run-title">
@@ -251,7 +244,7 @@
             <time>сейчас</time>
           </div>
         </div>
-        <p class="footnote">Иллюстрация экрана <code>ap run</code>: раскладка, цвета и&nbsp;надписи как в&nbsp;терминале. Задачи из&nbsp;разговора выше. У&nbsp;каждой восемь шагов: пять из&nbsp;графа и&nbsp;три служебных шага Git&nbsp;— подготовка дерева, проверка кандидата и&nbsp;очистка. Время ускорено, модели не&nbsp;вызываются.</p>
+        <p class="footnote">Иллюстрация экрана <code>ap run</code>, время ускорено. К&nbsp;пяти шагам графа Autopilot добавляет три служебных шага Git.</p>
       </section>
 
       <section id="process" class="process" aria-label="Как работает Autopilot на примере разработки">
@@ -335,77 +328,6 @@ target = <em>"current"</em>
       </div>
     </section>
 
-    <section id="anatomy" class="anatomy" aria-labelledby="anatomy-title">
-      <div class="drawing frame">
-        <div class="anatomy-head">
-          <p class="eight" aria-hidden="true">8</p>
-          <div class="anatomy-copy">
-            <p class="eyebrow">Язык процесса</p>
-            <h2 id="anatomy-title"><span class="sr-only">Восемь </span>полей у&nbsp;шага<i>.</i></h2>
-            <p class="lead">Других полей у&nbsp;шага нет. Обязательны два: <code>id</code> и&nbsp;<code>uses</code>. Остальные добавляйте, когда понадобятся.</p>
-          </div>
-        </div>
-
-        <div class="blueprint">
-          <pre class="specimen" aria-label="Пример workflow с тремя шагами"><code><span class="row"><b>[[nodes]]</b></span>
-<span class="row" data-field="id">id = <em>"write"</em></span>
-<span class="row" data-field="uses">uses = <em>"project.write@1"</em></span>
-<span class="row" data-field="maxRepairs">maxRepairs = <strong>2</strong></span>
-<span class="row gap"> </span>
-<span class="row"><b>[[nodes]]</b></span>
-<span class="row">id = <em>"review"</em></span>
-<span class="row">uses = <em>"project.review@1"</em></span>
-<span class="row" data-field="inputs">inputs.subject = { from = <em>"write.draft"</em> }</span>
-<span class="row" data-field="check">check = <strong>true</strong></span>
-<span class="row gap"> </span>
-<span class="row"><b>[[nodes]]</b></span>
-<span class="row">id = <em>"translate"</em></span>
-<span class="row">uses = <em>"project.translate@1"</em></span>
-<span class="row">inputs.text = { from = <em>"write.draft"</em> }</span>
-<span class="row" data-field="after">after = [<em>"review"</em>]</span>
-<span class="row" data-field="when">when = { from = <em>"write.lang"</em>, eq = <em>"ru"</em> }</span>
-<span class="row" data-field="resources">resources = [<em>"gpu"</em>]</span></code></pre>
-
-          <ol class="notes">
-            <li class="note" data-field="id"><code>id</code><span>Имя шага. По нему другие шаги к нему обращаются.</span></li>
-            <li class="note" data-field="uses"><code>uses</code><span>Что выполнить: команду, программу, агента, вопрос человеку или целый процесс.</span></li>
-            <li class="note" data-field="maxRepairs"><code>maxRepairs</code><span>Сколько раз исполнитель доработает результат по&nbsp;замечаниям, прежде чем спросить вас.</span></li>
-            <li class="note" data-field="inputs"><code>inputs</code><span>Что взять и у кого. Заодно задаёт порядок: review начнётся после write.</span></li>
-            <li class="note" data-field="check"><code>check</code><span>Обязательная проверка. Если рецензент против, работа с&nbsp;замечаниями вернётся исполнителю.</span></li>
-            <li class="note" data-field="after"><code>after</code><span>Кого ещё дождаться, ничего у него не забирая.</span></li>
-            <li class="note" data-field="when"><code>when</code><span>Условие. Если не выполнено, шаг пропускается.</span></li>
-            <li class="note" data-field="resources"><code>resources</code><span>Что занять на время работы. Шаги с одной видеокартой не столкнутся.</span></li>
-          </ol>
-        </div>
-
-        <div class="kinds">
-          <p class="kinds-title"><code>uses</code> выбирает одно из пяти действий</p>
-          <ul class="belt">
-            <li style="--i:0">
-              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-command"/></svg></div>
-              <p><b>command</b><span>Команда с&nbsp;аргументами. Успех&nbsp;— код&nbsp;0.</span></p>
-            </li>
-            <li style="--i:1">
-              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-external"/></svg></div>
-              <p><b>external</b><span>Ваша программа. JSON на входе и&nbsp;на&nbsp;выходе.</span></p>
-            </li>
-            <li style="--i:2">
-              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-agent"/></svg></div>
-              <p><b>agent</b><span>Codex или Claude Code с&nbsp;инструкцией.</span></p>
-            </li>
-            <li style="--i:3">
-              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-approval"/></svg></div>
-              <p><b>approval</b><span>Решение человека о&nbsp;конкретной версии.</span></p>
-            </li>
-            <li style="--i:4">
-              <div class="crate"><svg class="box" viewBox="0 0 140 120" aria-hidden="true"><path class="side" d="M118 22L138 2V98L118 118Z"/><path class="lid" d="M2 22L22 2H138L118 22Z"/><path class="face" d="M2 22H118V118H2Z"/><path class="edge" d="M2 22L22 2H138V98L118 118H2ZM2 22H118L138 2M118 22V118"/></svg><svg class="mark"><use href="#kind-workflow"/></svg></div>
-              <p><b>workflow</b><span>Другой процесс целиком как один шаг.</span></p>
-            </li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
     <section id="workbench" class="workbench frame" aria-labelledby="bench-title">
       <div class="bench-head">
         <div>
@@ -486,7 +408,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
           <p class="sr-only" role="status"></p>
         </div>
       </div>
-      <p class="footnote">Браузер проверяет часть правил и&nbsp;не запускает команды и&nbsp;агентов. Полную проверку сделает <code>autopilot plan</code>, прогон без моделей и&nbsp;расходов&nbsp;— <code>autopilot simulate</code>.</p>
+      <p class="footnote">Браузер проверяет часть правил и&nbsp;ничего не&nbsp;запускает. Полную проверку сделает <code>ap plan</code>, прогон без моделей&nbsp;— <code>ap simulate</code>.</p>
     </section>
 
     <section id="resume" class="resume frame" aria-labelledby="resume-title">
@@ -515,7 +437,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
       <div class="lesson">
         <p class="eyebrow">Быстрый старт</p>
         <h2 id="quick-start">Первый запуск<i>.</i></h2>
-        <p class="lead">Выполните команды в Bash или Zsh. Для установки и запуска примера во временной папке нужны <code>curl</code> и&nbsp;<code>tar</code>. Если у вас есть запуски формата 4, сначала пройдите <a href="https://github.com/AlexanderGureev/autopilot/blob/main/docs/guide.md#переход-на-формат-5">переход на формат&nbsp;5</a>.</p>
+        <p class="lead">Выполните команды в&nbsp;Bash или Zsh. Пример запустится во&nbsp;временной папке, нужны только <code>curl</code> и&nbsp;<code>tar</code>.</p>
         <div class="training">
           <div class="chapters">
             <ol>
@@ -540,7 +462,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   cd "$work"
   printf 'Каталог примера — %s\n' "$work"
   repo=https://github.com/AlexanderGureev/autopilot
-  version=0.1.2
+  version=1.3.0
   download() {
     curl -qfsSL --proto '=https' --proto-redir '=https' \
       --connect-timeout 10 --max-time 120 -o "$1" "$repo/$2"
@@ -559,7 +481,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   autopilot status --workflow checks
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
-autopilot 0.1.2
+autopilot 1.3.0
 Установлено в /Users/you/.local/bin/autopilot
 Создана ссылка /Users/you/.local/bin/ap → autopilot
 Чтобы команда autopilot запускала эту версию, выполните
@@ -584,8 +506,8 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
           <p class="footnote">Если после примера команда <code>autopilot</code> не&nbsp;найдена, выполните подсказку установщика для своей оболочки. В&nbsp;текущем терминале поможет команда<code class="whole">export PATH="$HOME/.local/bin:$PATH"</code></p>
         </div>
 
-        <div class="next">
-          <div class="next-copy">
+        <div class="handover">
+          <div class="handover-copy">
             <h3><span>04</span>Поручите свой процесс</h3>
             <p>Откройте свой репозиторий и&nbsp;отправьте агенту одно сообщение, как в&nbsp;шаге&nbsp;1. Он прочитает справку, соберёт конвейер и&nbsp;поставит спеки в&nbsp;очередь. Потом запустите <code>ap run</code>.</p>
           </div>
@@ -644,7 +566,6 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
             <a href="#run">Экран ap run</a>
             <a href="#process">Пример конвейера</a>
             <a href="#glue">Что меняется</a>
-            <a href="#anatomy">Язык процесса</a>
             <a href="#workbench">Песочница</a>
             <a href="#resume">Надёжность</a>
           </div>
@@ -657,7 +578,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
         </nav>
       </div>
       <div class="colophon">
-        <span>Autopilot 0.1.2</span>
+        <span>Autopilot 1.3.0</span>
         <span>Rust · SQLite · Git · работает локально</span>
         <a class="top" href="#home">Наверх <svg><use href="#arrow"/></svg></a>
       </div>
@@ -671,7 +592,6 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
       <li><a href="#run"><i></i><span>ap run</span></a></li>
       <li><a href="#process"><i></i><span>Пример</span></a></li>
       <li><a href="#glue"><i></i><span>Что меняется</span></a></li>
-      <li><a href="#anatomy"><i></i><span>Язык</span></a></li>
       <li><a href="#workbench"><i></i><span>Песочница</span></a></li>
       <li><a href="#resume"><i></i><span>Надёжность</span></a></li>
       <li><a href="#start"><i></i><span>Старт</span></a></li>

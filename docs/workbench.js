@@ -17,15 +17,15 @@ function workbench(root) {
   const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'implementation@1': { kind: 'agent', executor: 'codex', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' } },
-    'verification@1': { kind: 'local', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
-    'git.candidate@1': { kind: 'local', inputs: { source: 'string' }, outputs: { commit: 'string' } },
-    'git.deliver@1': { kind: 'local', inputs: { candidate: 'string' }, outputs: { commit: 'string' } }
+    'implementation@1': { kind: 'agent', executor: 'codex', description: 'Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' } },
+    'verification@1': { kind: 'local', description: 'Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
+    'git.candidate@1': { kind: 'local', description: 'Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…', inputs: { source: 'string' }, outputs: { commit: 'string' } },
+    'git.deliver@1': { kind: 'local', description: 'Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…', inputs: { candidate: 'string' }, outputs: { commit: 'string' } }
   }
 
   const article = {
     'project.write@1': { kind: 'agent', executor: 'codex', outputs: { draft: 'artifact' } },
-    'project.review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
+    'project.review@1': { kind: 'agent', executor: 'claude', description: 'Проверяет статью и сообщает вердикт и замечания', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
     'project.facts@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
     'project.approve@1': { kind: 'approval', inputs: { question: 'string', subject: 'artifact' }, outputs: { subject: 'artifact' } },
     'project.export@1': { kind: 'external', argv: ['export-report'], inputs: { document: 'artifact' } },
@@ -39,8 +39,8 @@ function workbench(root) {
       directory: 'examples/checks',
       maxParallel: 1,
       operations: {
-        'project.format@1': { kind: 'command', argv: ['/bin/echo', 'format'] },
-        'project.test@1': { kind: 'command', argv: ['/bin/echo', 'test'] }
+        'project.format@1': { kind: 'command', description: 'Print the format step', argv: ['/bin/echo', 'format'] },
+        'project.test@1': { kind: 'command', description: 'Print the test step', argv: ['/bin/echo', 'test'] }
       },
       source: `version = 1
 description = "Run format, then test"
@@ -148,6 +148,7 @@ inputs.document = { from = "approve.subject" }
       maxParallel: 2,
       resources: { gpu: 1 },
       spec: '010',
+      title: 'inventory',
       operations: {
         'project.arch-review@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
         'project.perf-review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
@@ -634,59 +635,244 @@ commit = { from = "deliver.commit" }
       }
     }
 
-    return { nodes, byId, edges, order, checksOf }
+    return { nodes, byId, edges, order, checksOf, outputs: doc.outputs ?? {}, description: doc.description }
   }
 
-  // Queue examples show only the assigned workflow, without the surrounding jobs.
+  // ------------------------------------------------------------- ap plan
+
+  // The text of `ap plan` (src/cli/plan.rs) for the checked graph. A direct
+  // workflow is planned as is. The development example is planned as the queue
+  // after `ap add`: one job J1 with the Git steps around its graph.
   function planText(plan, preset, name) {
-    const action = op => {
-      if (op.kind === 'workflow') return 'процесс ' + op.workflow
-      if (op.kind === 'approval') return 'согласование версии владельцем'
-      if (op.argv) return (op.kind === 'external' ? 'external  ' : '') + op.argv.join(' ')
-      return op.executor ?? 'локально'
+    const queue = Boolean(preset.spec)
+    const steps = queue ? jobSteps(plan, preset, name) : workflowSteps(plan, preset)
+    const header = queue ? queueHeader(plan, preset, name) : [`<i>План ${name}@1  ·  задача 1  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0</i>`, `<i>Каталог  ~/autopilot/${preset.directory}</i>`]
+    const tail = []
+
+    if (!queue) {
+      for (const [port, ref] of Object.entries(plan.outputs).sort()) tail.push(`${escape(resolve(plan, ref.from))} → outputs.${port}`)
     }
-    const literal = value => {
-      const text = typeof value === 'string' ? value : JSON.stringify(value)
-      return escape(text.length > 96 ? text.slice(0, 96) + '…' : text)
-    }
-    const label = ref => {
-      const [id, output] = ref.split('.')
-      const node = plan.byId.get(id)
-      return node?.op.kind === 'workflow' ? `${id}/${node.op.inner}.${output}` : ref
-    }
-    const out = [
-      preset.spec ? `<b>${assignment()} --dry-run --json</b>\n<i>Шаги задачи ${preset.spec} из data.plan</i>` : `<b>autopilot plan --workflow ${name}</b>`,
-      `<i>План ${name}@1  ·  maxParallel = ${preset.maxParallel}</i>`,
-      `<i>Каталог  ~/autopilot/${preset.directory}</i>`,
-      ''
+    tail.push(`<i>Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan${queue ? '' : ' --workflow=' + name} --json</i>`)
+
+    const out = queue ? [...addition(preset, name), '', '<b>ap plan</b>'] : [`<b>ap plan --workflow ${name}</b>`]
+    return [...out, ...header, ...planLines(steps), ...tail].join('\n')
+  }
+
+  function addition(preset, name) {
+    return [
+      `<b>ap add ${preset.spec} --workflow ${name}</b>`,
+      'Ветка refs/heads/main  ·  задач 0 → 1',
+      `Добавление  ${job(preset, name)}`,
+      'Доставка до     —',
+      'Доставка после  J1',
+      'Изменения записаны.',
+      'Полный план — ap plan.'
     ]
+  }
 
-    for (const id of plan.order) {
-      const node = plan.byId.get(id)
-      const lines = [`<b>${id}</b>  ${escape(action(node.op))}  [${node.uses}]${node.check ? '  ·  обязательная проверка' : ''}`]
-      for (const [port, binding] of Object.entries(node.inputs).sort()) {
-        lines.push('from' in binding ? `  ${label(binding.from)} → ${id}.${port}` : `  <em>«${literal(binding.value)}»</em> → ${id}.${port}`)
-      }
-      for (const prev of [...node.after].sort()) lines.push(`  ${prev} → ${id} (after)`)
-      if (node.when) lines.push(`  ${label(node.when.from)} → ${id} (when == «${literal(node.when.eq)}»)`)
-      if (node.resources.length) lines.push(`  Ресурсы ${node.resources.join(', ')}`)
-      for (const dep of node.waits) if (!node.deps.has(dep)) lines.push(`  ${id} ждёт ${dep}`)
+  const job = (preset, name) => `J1  ·  ${preset.spec}  ${preset.title}  ·  ${name}  ·  приоритет 1  ·  зависимости нет`
 
-      if (node.op.kind === 'workflow') {
-        const inner = id + '/' + node.op.inner
-        for (const output of Object.keys(node.op.outputs)) lines.push(`  ${inner}.${output} → ${id}.${output}`)
-        lines.push(`<b>${inner}</b>  ${action(preset.operations[node.op.innerUses])}  [${node.op.innerUses}]`)
-        for (const [port, b] of Object.entries(node.inputs).sort()) lines.push(`  ${literal(b.from ?? b.value)} → ${inner}.${port}`)
-      }
-      if (plan.checksOf.has(id)) {
-        const author = node.op.kind === 'workflow' ? `${id}/${node.op.inner}` : id
-        lines.push(`  Проверки одной редакции  ${plan.checksOf.get(id).join(', ')}`)
-        lines.push(`  Замечания и предыдущий результат ↩ ${author}  ·  maxRepairs = ${node.budget}`)
-      }
-      out.push(...lines, '')
+  function queueHeader(plan, preset, name) {
+    const lines = [
+      `План очереди  ·  refs/heads/main  ·  задач 1  ·  редакция 1  ·  autoMerge = true  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0`,
+      `Каталог  ~/autopilot/${preset.directory}`,
+      ...Object.entries(preset.resources ?? {}).map(([resource, limit]) => `Ресурс ${resource}  ·  лимит ${limit}`),
+      `Задача ${job(preset, name)}`,
+      'Доставка автоматически  ·  J1',
+      'Подготовка  npm ci'
+    ]
+    if (plan.nodes.some(node => node.uses === 'implementation@1')) lines.push('Проверка  vp run verify  ·  предел доработок проекта 2')
+    lines.push('Разрешение конфликтов  project.resolve@1  ·  codex', `Вход J1/spec = «spec/actual/${preset.spec}-${preset.title}.md»`)
+    return lines.map(line => `<i>${escape(line)}</i>`)
+  }
+
+  function action(op) {
+    if (op.kind === 'workflow') return 'процесс ' + op.workflow
+    if (op.kind === 'approval') return 'согласование версии владельцем'
+    if (op.argv) return (op.kind === 'external' ? 'external  ' : '') + op.argv.join(' ')
+    return op.executor ?? 'локально'
+  }
+
+  function brief(text) {
+    const chars = [...text]
+    return chars.length > 96 ? chars.slice(0, 96).join('') + '…' : text
+  }
+
+  function literal(value) {
+    if (Array.isArray(value)) return `список из ${value.length} элементов`
+    if (value && typeof value === 'object') return `объект из ${Object.keys(value).length} полей`
+    return typeof value === 'string' ? `«${brief(value)}»` : JSON.stringify(value)
+  }
+
+  // A reference to a nested workflow reads from the step inside it.
+  function resolve(plan, ref, prefix = '') {
+    const dot = ref.indexOf('.')
+    const node = plan.byId.get(ref.slice(0, dot))
+    const local = node?.op.kind === 'workflow' ? `${node.id}/${node.op.inner}${ref.slice(dot)}` : ref
+    return prefix + local
+  }
+
+  // Inputs are [port, text, reference]: a reference names the step it reads from.
+  function planStep(plan, node, prefix, input) {
+    const source = from => from.startsWith('input.') && input ? input(from) : resolve(plan, from, prefix)
+    return {
+      id: prefix + node.id,
+      uses: node.uses,
+      op: node.op,
+      check: node.check,
+      resources: node.resources,
+      inputs: Object.entries(node.inputs).sort().map(([port, binding]) => 'from' in binding ? [port, source(binding.from), true] : [port, literal(binding.value), false]),
+      after: [...node.after].sort().map(id => prefix + id),
+      when: node.when && { from: source(node.when.from), eq: literal(node.when.eq) },
+      needs: new Set([...node.waits].map(id => prefix + id)),
+      exports: []
     }
-    out.push('<i>Программы могут изменять файлы проекта и использовать ресурсы системы.</i>')
-    return out.join('\n')
+  }
+
+  function review(plan, node, author, prefix) {
+    const checks = plan.checksOf.get(node.id)
+    return checks && { checks: checks.map(id => prefix + id).sort(), author, max: node.budget }
+  }
+
+  function workflowSteps(plan, preset, prefix = '', input) {
+    const steps = []
+    for (const node of plan.nodes) {
+      const own = planStep(plan, node, prefix, input)
+      if (node.op.kind !== 'workflow') {
+        own.review = review(plan, node, own.id, prefix)
+        steps.push(own)
+        continue
+      }
+
+      // The call exports what its inner step produces; the inner step gets the call's inputs.
+      const inner = own.id + '/' + node.op.inner
+      own.exports = Object.keys(node.op.outputs).sort().map(port => [port, `${inner}.${port}`])
+      own.children = [inner]
+      steps.push(own, {
+        id: inner,
+        uses: node.op.innerUses,
+        op: preset.operations[node.op.innerUses],
+        inputs: own.inputs,
+        after: [],
+        needs: new Set(own.needs),
+        exports: [],
+        parent: own.id,
+        review: review(plan, node, inner, prefix)
+      })
+    }
+    return steps
+  }
+
+  // `ap add` puts the graph inside J1: a base step before it, cleanup after it.
+  function jobSteps(plan, preset, name) {
+    const input = from => from === 'input.base' ? 'J1/@base.base' : from.replace('input.', 'input.J1/')
+    const inside = workflowSteps(plan, preset, 'J1/', input)
+    for (const item of inside) {
+      item.parent ??= 'J1'
+      if (item.inputs.some(([, from, ref]) => ref && from.startsWith('J1/@base.'))) item.needs.add('J1/@base')
+      item.prepare = item.uses !== 'git.deliver@1'
+    }
+
+    const base = { id: 'J1/@base', uses: '@base', op: { kind: 'local', description: 'Зафиксировать принятую базу, создать отдельное рабочее дерево' }, inputs: [], after: [], needs: new Set(), exports: [] }
+    const call = {
+      id: 'J1',
+      uses: '@workflow/' + name,
+      op: { kind: 'workflow', workflow: name, description: plan.description },
+      inputs: [['base', 'J1/@base.base', true], ['spec', 'input.J1/spec', true]],
+      after: [],
+      needs: new Set(['J1/@base']),
+      exports: Object.entries(plan.outputs).sort().map(([port, ref]) => [port, resolve(plan, ref.from, 'J1/')]),
+      children: inside.map(item => item.id)
+    }
+    const checks = inside.filter(item => item.check).map(item => item.id)
+    const cleanup = { id: '@cleanup/J1', uses: '@cleanup', op: { kind: 'local', description: 'Освободить собственные чистые деревья после приёмки' }, inputs: [], after: [], needs: new Set(['J1', ...checks]), exports: [] }
+    return [base, call, ...inside, cleanup]
+  }
+
+  function planLines(steps) {
+    const byId = new Map(steps.map(item => [item.id, item]))
+    const ancestors = new Map()
+    const depth = item => item.parent ? 1 + depth(byId.get(item.parent)) : 0
+
+    // Waiting for a call waits for everything inside it; a nested step also
+    // follows its enclosing call.
+    const reach = item => {
+      if (ancestors.has(item.id)) return ancestors.get(item.id)
+      const set = new Set()
+      ancestors.set(item.id, set)
+      const add = (id, inside) => {
+        set.add(id)
+        for (const far of reach(byId.get(id))) set.add(far)
+        if (inside) for (const child of byId.get(id).children ?? []) add(child, true)
+      }
+      for (const id of item.needs) add(id, true)
+      for (let parent = item.parent; parent; parent = byId.get(parent).parent) add(parent, false)
+      return set
+    }
+    steps.forEach(reach)
+
+    // The deepest ready group first, then fewer predecessors, then by name.
+    const order = []
+    const pending = steps.map(item => item.id).sort()
+    while (pending.length) {
+      const ready = pending.filter(id => [...ancestors.get(id)].every(a => order.includes(a)))
+      const next = ready.reduce((best, id) => {
+        const a = [-depth(byId.get(id)), ancestors.get(id).size]
+        const b = [-depth(byId.get(best)), ancestors.get(best).size]
+        return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]) ? id : best
+      })
+      pending.splice(pending.indexOf(next), 1)
+      order.push(next)
+    }
+
+    const levels = new Map()
+    const branches = []
+    for (const id of order) {
+      const level = Math.max(-1, ...[...ancestors.get(id)].map(a => levels.get(a))) + 1
+      levels.set(id, level)
+      ;(branches[level] ??= []).push(id)
+    }
+
+    const lines = []
+    if (branches.some(group => group.length > 1)) lines.push('∥ Независимые ветки могут идти параллельно в пределах лимитов и ресурсов.')
+
+    order.forEach((id, index) => {
+      const item = byId.get(id)
+      let head = `<b>${escape(id)}</b>  ${escape(action(item.op))}  [${escape(item.uses)}]`
+      if (item.op.description) head += `  ·  ${escape(brief(item.op.description))}`
+      if (item.check) head += '  ·  обязательная проверка'
+      if (item.resources?.length) head += `  ·  ресурсы ${item.resources.join(', ')}`
+      const peers = branches[levels.get(id)]
+      if (peers.length > 1 && peers[0] === id) head += `  ·  ∥ ${peers.slice(1).join(', ')}`
+
+      const before = order.slice(0, index)
+      const nearest = before.filter(prev => ancestors.get(id).has(prev) && !before.some(other => other !== prev && ancestors.get(id).has(other) && ancestors.get(other).has(prev)))
+      if (nearest.length > 1) head += '  ·  объединение'
+      lines.push('  ' + head)
+
+      const implicit = new Set(item.needs)
+      for (const [port, text, ref] of item.inputs) {
+        if (ref) implicit.delete(text.slice(0, text.indexOf('.')))
+        lines.push(`    ${ref ? escape(text) : `<em>${escape(text)}</em>`} → ${escape(id)}.${port}`)
+      }
+      for (const after of item.after) {
+        implicit.delete(after)
+        lines.push(`    ${escape(after)} → ${escape(id)} (after)`)
+      }
+      if (item.when) {
+        implicit.delete(item.when.from.slice(0, item.when.from.indexOf('.')))
+        lines.push(`    ${escape(item.when.from)} → ${escape(id)} (when == ${escape(item.when.eq)})`)
+      }
+      for (const need of [...implicit].sort()) lines.push(`    ${escape(id)} ждёт ${escape(need)}`)
+      for (const [port, source] of item.exports) lines.push(`    ${escape(source)} → ${escape(id)}.${port}`)
+      if (item.prepare) lines.push('    С подготовкой рабочего дерева')
+      if (item.review) {
+        lines.push(`    Проверки одной редакции  ${item.review.checks.join(' ∥ ')}`)
+        lines.push(`    Замечания и предыдущий результат ↩ ${escape(item.review.author)}  ·  maxRepairs = ${item.review.max}`)
+        lines.push(`    После доработки заново  ${item.review.checks.join(', ')}`)
+      }
+    })
+    return lines
   }
 
   function count(n, one, few, many) {
