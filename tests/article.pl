@@ -48,6 +48,7 @@ if ($id eq "write") {
     print $f "changed";
     close $f;
     die unless $rev eq "A" || $rev eq "B";
+    print STDERR "$id version $rev\n";
     $result->{outputs}={accepted=>($rev eq "B" ? JSON::PP::true : JSON::PP::false)};
     $result->{message}="$id\nfix";
 }

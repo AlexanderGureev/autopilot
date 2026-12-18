@@ -24,7 +24,7 @@ sub write_file{
 die if abs_path($q->{workspace}) ne getcwd();
 if ($q->{nodeId}=~m{/impl$}) {
     my $instruction=$payload->{assignment}->{instruction};
-    die unless $instruction=~/\$impl\b/ && $instruction=~/request\.inputs\.spec\b/;
+    die unless $instruction=~/request\.inputs\.base\b/ && $instruction=~/request\.inputs\.spec\b/;
     die unless $q->{inputs}->{base} && -f $q->{inputs}->{spec};
 
     my $spec=$q->{inputs}->{spec};
@@ -40,7 +40,7 @@ if ($q->{nodeId}=~m{/impl$}) {
     close $source or die;
     rename($spec,$archive) or die;
     $archive=~s/.md$/-log.md/;
-    write_file($archive,"# $num. task: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | $verdict | smoke |\n| Общая проверка проекта | OK | verify |\n");
+    write_file($archive,"# $num. task: лог\nСостояние — выполнена\n## Готовность\n| 1. Код | $verdict | smoke |\n| Общая проверка проекта | OK | verify |\n");
     write_file("$id.txt",$session);
 }elsif ($q->{nodeId}=~/architecture|performance/){
     die unless -f "$id.txt" && $q->{inputs}->{subject};

@@ -392,6 +392,9 @@ impl Output {
             }
 
             for row in &mut lines {
+                if a.historical && matches!(row["kind"].as_str(), Some("notice" | "gap")) {
+                    row["historical"] = json!(true);
+                }
                 if row["time"]["status"] == "unknown" {
                     row["order"] = json!("unknown");
                 }
@@ -407,7 +410,9 @@ impl Output {
         let notice = |line: &str, status: &str| json!({"kind":"notice","attemptId":id,"line":line,"status":status});
         let Some(read) = &mut self.read else {
             self.more = false;
-            lines.push_back(notice("У Git нет потока вывода", "notApplicable"));
+            let mut row = notice("У Git нет потока вывода", "notApplicable");
+            row["source"] = json!("git");
+            lines.push_back(row);
             return lines;
         };
 
@@ -481,15 +486,43 @@ impl Output {
 }
 
 impl Attempt<'_> {
-    fn problem(&self) -> Option<Value> {
+    pub fn problem(&self) -> Option<Value> {
         let r = self.result?;
         let id = &self.action.attempt_id;
+        let node = &self.action.node_id;
+        let decision = r.record.changes.get(node);
+        let checks_copy = self
+            .plan
+            .queue
+            .as_ref()
+            .is_some_and(|q| q.routes[node].contains(&super::Phase::AcceptCopy));
+        let confirmed = if checks_copy {
+            self.confirmation
+        } else {
+            Some(r)
+        };
         let (status, label, reason) = match r.outcome {
             Outcome::Unknown { message } => ("unknown", "Исход неизвестен, нужна сверка", message),
             Outcome::Unstarted { message, .. } => ("unstarted", "Не удалось запустить", message),
             Outcome::Lost { message } => ("lost", "Сессия потеряна", message),
             Outcome::Failed { message } => ("failed", "Ошибка исполнителя", message),
-            _ => match r.record.changes.get(&self.action.node_id) {
+            Outcome::Fact {
+                fact: super::Fact::Defect(message),
+            } => ("rejected", "Дефект сдачи", message),
+            Outcome::Completed { outputs, message }
+                if self.plan.nodes[node].check
+                    && outputs.get("accepted") == Some(&Value::Bool(false))
+                    && confirmed.is_some_and(|c| {
+                        matches!(c.outcome, Outcome::Completed { .. })
+                            && !matches!(
+                                c.record.changes.get(node),
+                                Some(Status::Failed { .. } | Status::Cancelled)
+                            )
+                    }) =>
+            {
+                ("rejected", "Проверка вернула accepted=false", message)
+            }
+            _ => match decision {
                 Some(Status::Failed { reason }) => {
                     ("rejected", "Движок отклонил результат", reason)
                 }
@@ -500,7 +533,18 @@ impl Attempt<'_> {
             .diagnostics
             .exit_code
             .map_or(String::new(), |n| format!(" · exit {n}"));
-        let line = format!("{label}{code} · {reason}");
+        let version = self
+            .action
+            .inputs
+            .get("subject")
+            .map_or(String::new(), |m| format!(" · {} v{}", m.source, m.version));
+        let mut line = format!("{label}{code}{version} · {reason}");
+
+        if let Some(Status::Failed { reason: why }) = decision
+            && why != reason
+        {
+            line.push_str(&format!(" · {why}"));
+        }
         Some(json!({"kind":"notice","attemptId":id,"status":status,"line":line}))
     }
 }
@@ -510,7 +554,8 @@ impl Attempt<'_> {
 pub(super) struct Tail {
     limit: usize,
     entries: VecDeque<Value>,
-    notes: Vec<Value>,
+    notes: Vec<(usize, Value)>,
+    dropped: usize,
     gaps: std::collections::BTreeSet<(String, String)>,
 }
 
@@ -520,31 +565,44 @@ impl Tail {
             limit,
             entries: VecDeque::new(),
             notes: Vec::new(),
+            dropped: 0,
             gaps: Default::default(),
         }
     }
 
     pub fn push(&mut self, row: Value) {
-        match row["kind"].as_str() {
-            Some("gap") => {
-                if self.gaps.insert((
-                    row["attemptId"].as_str().unwrap().into(),
-                    row["line"].as_str().unwrap().into(),
-                )) {
-                    self.notes.push(row);
-                }
-            }
-            Some("notice") => self.notes.push(row),
-            _ => {
-                self.entries.push_back(row);
-                if self.entries.len() > self.limit {
-                    self.entries.pop_front();
-                }
+        if row["kind"] == "gap"
+            && !self.gaps.insert((
+                row["attemptId"].as_str().unwrap().into(),
+                row["line"].as_str().unwrap().into(),
+            ))
+        {
+            return;
+        }
+
+        if matches!(row["kind"].as_str(), Some("gap" | "notice")) {
+            self.notes.push((self.dropped + self.entries.len(), row));
+        } else {
+            self.entries.push_back(row);
+            if self.entries.len() > self.limit {
+                self.entries.pop_front();
+                self.dropped += 1;
             }
         }
     }
 
     pub fn rows(self) -> Vec<Value> {
-        self.entries.into_iter().chain(self.notes).collect()
+        // Positions count activity, including evicted rows. Keep the merge
+        // order even when timestamps are unavailable or the clock moved.
+        let mut notes = self.notes.into_iter().peekable();
+        let mut rows = Vec::with_capacity(self.entries.len() + notes.len());
+        for (i, entry) in self.entries.into_iter().enumerate() {
+            while let Some((_, note)) = notes.next_if(|(at, _)| *at <= i + self.dropped) {
+                rows.push(note);
+            }
+            rows.push(entry);
+        }
+        rows.extend(notes.map(|(_, row)| row));
+        rows
     }
 }

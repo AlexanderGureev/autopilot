@@ -50,6 +50,8 @@ after = ["format"]
 
 `autopilot get commands` перечислит команды. Для любой из них доступны `autopilot КОМАНДА --help` и `autopilot get КОМАНДА`. Файлы примеров можно получить через `autopilot get examples` без Git и моделей.
 
+- [Разработка без обязательных навыков](examples/implement/autopilot.toml) — как назначить спеку встроенному автору. Чистый TOML выдаёт `ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]'`.
+- [Собственная проверка](examples/page/workflows/page.toml) — как подключить локальный скрипт с `check = true` к снимку автора. Все файлы и условия запуска есть в `ap get examples page`.
 - [Разработка с ревью](examples/development/workflows/implement-heavy.toml) — как проверить код перед обновлением локальной ветки Git.
 - [Составление графа](docs/guide.md#составление-графа) — как передавать данные между шагами и вкладывать один процесс в другой.
 - [Наблюдение и продолжение](docs/guide.md#наблюдение-и-продолжение) — как посмотреть ход работы, ответить на вопрос и продолжить запуск после сбоя.

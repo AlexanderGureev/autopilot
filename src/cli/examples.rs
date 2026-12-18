@@ -39,12 +39,12 @@ const EXAMPLES: &[Example] = &[
         "examples/article",
         "Два исследования, вложенный автор, проверка и экспорт статьи",
         "ap plan --workflow report",
-        r#"Сохраните файлы в отдельной папке с каталогами workflows и bin. План доступен сразу, без Git и моделей. В поставке рядом есть другой процесс article с одним автором без двух исследований.
+        r#"Сохраните все файлы в отдельной папке с каталогами workflows и bin. Даже для ap get operations нужен workflows/submission.toml из этого примера. План доступен без Git и моделей. В поставке рядом есть другой процесс article с одним автором без двух исследований.
 Для запуска нужны настроенные CLI codex и claude, /usr/bin/perl с JSON::PP и Fcntl. Проверьте скрипт и настройте окружение в этой папке
   chmod +x bin/export-report
   export PATH="$PWD/bin:$PATH"
 По поручению выполните ap run --workflow report. Ветви left и right передают notes вложенному автору. facts и review проверяют одну редакцию article/write.draft. После обеих проверок автор получает все замечания и предыдущий результат. Допускается один возврат. Новую редакцию оба рецензента проверяют независимо, без предыдущих сессий.
-При двух положительных вердиктах проверьте ap inbox и ap show Q. Только согласие владельца на эту редакцию открывает выход approve.subject для экспорта. Передайте решение через ap answer и при needsResume продолжите через ap resume. Скрипт создаёт report.md и отказывается перезаписывать его."#,
+При двух положительных вердиктах проверьте ap inbox и ap show Q. Только согласие владельца на эту редакцию открывает выход approve.subject для экспорта. Передайте решение через ap answer и при needsResume продолжите через ap resume. При отказе в approval запуск остаётся в attention без экспорта. Для пересмотра потребуется resume. Скрипт создаёт report.md и отказывается перезаписывать его."#,
         "autopilot.toml",
         "workflows/report.toml",
         "workflows/submission.toml",
@@ -55,15 +55,29 @@ const EXAMPLES: &[Example] = &[
         "examples/implement",
         "Разработка по спеке со встроенным процессом implement",
         "ap add СПЕКА --workflow implement --dry-run",
-        "Сохраните autopilot.toml в корне Git на локальной ветке. По поручению зафиксируйте готовую спеку в spec/actual. Замените СПЕКА на ID из ap available. Предпросмотр обходится без агента. До добавления замените verify на команду полной проверки проекта. Для запуска нужны Codex CLI, правила AGENTS.md, навык impl и независимое ревью. autoMerge = false требует отдельного согласия на обновление ветки, true разрешает автоматическую доставку. См. ap get add.",
+        r#"В пустой папке с jq сохраните чистый TOML
+  ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]' > autopilot.toml
+Работайте в корне Git на локальной ветке. По поручению зафиксируйте готовую спеку в spec/actual. Замените СПЕКА на ID из ap available. Предпросмотр обходится без агента. До добавления замените verify на команду полной проверки проекта. Для запуска нужен Codex CLI. Навыки необязательны. Задание автора и правила проекта определяете вы. Пример проверки качества — ap get examples page. autoMerge = false требует отдельного согласия на обновление ветки, true разрешает автоматическую доставку. См. ap get add."#,
         "autopilot.toml",
+    ),
+    example!(
+        "page",
+        "examples/page",
+        "Разработка без навыков с локальной проверкой языка index.html",
+        "ap add 010 --workflow page --dry-run",
+        r#"Сохраните все четыре файла из data.files в корне пустого Git с их путями. Нужны Git на локальной ветке, /usr/bin/perl с JSON::PP и Cwd, /bin/test и для запуска доверенный codex в PATH. Скрипт запускается через Perl, chmod не нужен.
+По поручению зафиксируйте файлы в Git. Сверьте ap available и предпросмотр. Для записи и проверки плана выполните ap add 010 --workflow page и ap plan. По отдельному поручению начните ap run. Проверка language читает копию author.tree. После accepted = false автору доступна одна доработка. Только true открывает verify. Команда verify также проверит кандидата. Решение deliver принимает владелец по паре SHA через ap inbox, ap show и ap answer. При needsResume выполните ap resume."#,
+        "autopilot.toml",
+        "workflows/page.toml",
+        "bin/check-page",
+        "spec/actual/010-page.md",
     ),
     example!(
         "implement-heavy",
         "examples/development",
         "Разработка с двумя дополнительными рецензиями и аудитом",
         "ap add 009a 010 --workflow implement-heavy --dry-run",
-        "Для предпросмотра сохраните файлы на отдельной локальной ветке Git, по поручению зафиксируйте их и проверьте обе спеки через ap available. Модели для этого не нужны. Рецензенты проверяют impl.tree, один общий возврат предшествует verification. Аудит читает candidate.commit. git.deliver может обновить ветку автоматически (autoMerge = true). Для согласования поставьте false. До добавления настройте Codex CLI с навыком impl и независимым ревью, Claude Code и команды проекта prepare (npm ci) и verify (vp run verify). Эти команды требуют своего проекта и зависимостей, замените их подходящими для вашего репозитория. См. ap get add.",
+        "Для предпросмотра сохраните файлы на отдельной локальной ветке Git, по поручению зафиксируйте их и проверьте обе спеки через ap available. Модели для этого не нужны. Рецензенты проверяют impl.tree, один общий возврат предшествует verification. Аудит читает candidate.commit. git.deliver может обновить ветку автоматически (autoMerge = true). Для согласования поставьте false. До добавления настройте Codex CLI, Claude Code и команды проекта prepare (npm ci) и verify (vp run verify). Эти команды требуют своего проекта и зависимостей, замените их подходящими для вашего репозитория. См. ap get add.",
         "autopilot.toml",
         "workflows/implement-heavy.toml",
         "workflows/audit.toml",

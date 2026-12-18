@@ -273,6 +273,14 @@ fn conclusion(attempt: &Attempt, result: Completion) -> Vec<Item> {
         "Итог"
     };
     let mut items = vec![Item::Text(tone, format!("{t}  {label}  {code}{text}"))];
+    if matches!(result.outcome, Outcome::Completed { .. })
+        && let Some(problem) = attempt.problem()
+    {
+        items.push(Item::Text(
+            RED,
+            preview(problem["line"].as_str().unwrap()).into_owned(),
+        ));
+    }
     let (tone, decision, why) = verdict(result, &attempt.action.node_id);
     let detail = match result.record.changes.get(&attempt.action.node_id) {
         Some(Status::Running{attempt_id})=>format!(" · {attempt_id}"),

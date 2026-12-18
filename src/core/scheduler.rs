@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::model::{Map, Plan, Status, Step};
+use super::model::{Map, Names, Plan, Status, Step};
 
 pub(super) enum Readiness {
     Waiting(String),
@@ -114,7 +114,7 @@ pub(super) fn candidates<'a>(nodes: &'a Map<Status>, plan: &Plan) -> (Vec<&'a st
 
 // Describe committed leases only. Provisional reservations in candidates
 // disappear if an input fails validation before dispatch.
-pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>) -> Map<Vec<Value>> {
+pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>, ancestors: &Map<Names>) -> Map<Vec<Value>> {
     let mut waits = Map::new();
     let capacity = Capacity::available(nodes, plan);
     for (id, status) in nodes {
@@ -124,11 +124,18 @@ pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>) -> Map<Vec<Value>> {
 
         let step = &plan.nodes[id];
         let mut reasons = Vec::new();
-        for (kind, other, cause) in blockers(step, nodes) {
+        let blocked = blockers(step, nodes).collect::<Vec<_>>();
+        let mut indirect = Names::new();
+        for (_, other, _) in &blocked {
+            indirect.extend(ancestors[*other].iter().cloned());
+        }
+        for (kind, other, cause) in blocked {
+            if indirect.contains(other) {
+                continue;
+            }
             let reason = match cause {
-                Readiness::Waiting(reason)
-                | Readiness::Held(reason)
-                | Readiness::Skipped(reason) => reason,
+                Readiness::Waiting(reason) => reason,
+                Readiness::Held(_) | Readiness::Skipped(_) => format!("{kind} {other}"),
                 Readiness::Ready => unreachable!(),
             };
             let mut wait = json!({"kind":kind, "nodeId":other, "state":json!(nodes[other])["status"], "reason":reason});
@@ -145,7 +152,9 @@ pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>) -> Map<Vec<Value>> {
             reasons.push(wait);
         }
 
-        if let Status::Held { reason } = status {
+        if let Status::Held { reason } = status
+            && reasons.is_empty()
+        {
             reasons.push(json!({"kind":"held","reason":reason}));
         } else if reasons.is_empty() {
             for resource in capacity.exhausted(step) {

@@ -362,10 +362,16 @@ pub(super) fn details(
     if let Some(text) = &s.plan.definitions[&step.uses].description {
         items.push(field("Описание", text));
     }
-    if let Some(text) = reason(s, id).or_else(|| info["message"].as_str()) {
+    if let Some(text) = reason(s, id)
+        .or_else(|| info["problem"]["line"].as_str())
+        .or_else(|| info["message"].as_str())
+    {
         items.push(Item::Field("Сообщение".into(), tone, text.into()));
     }
-    if let Some(attempt) = info["lastAttempt"]["attemptId"].as_str() {
+    if let Some(attempt) = info["problem"]["attemptId"]
+        .as_str()
+        .or_else(|| info["lastAttempt"]["attemptId"].as_str())
+    {
         items.push(field("Попытка", attempt));
     }
     if let Some(key) = info["requestId"].as_str() {

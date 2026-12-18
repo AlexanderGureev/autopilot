@@ -53,7 +53,12 @@ pub(super) fn hint(args: &[Value]) -> String {
         options &= arg != "--";
         !options || arg != "--json"
     });
-    format!("autopilot {}", shlex::try_join(words).unwrap())
+    let bin = if args.first().is_some_and(|cmd| cmd == "inbox") {
+        "ap"
+    } else {
+        "autopilot"
+    };
+    format!("{bin} {}", shlex::try_join(words).unwrap())
 }
 
 pub(super) fn single_line(text: &str) -> String {
@@ -196,7 +201,8 @@ pub(super) fn header(data: &Value) -> String {
     let counts = &data["counts"];
     write!(
         text,
-        "\nВыдано {}  Ожидание {}  Вопросы {}  Завершено {}/{}\n",
+        "\nЗадач {}  ·  Шагов в работе {}  Ожидают {}  Вопросов {}  Завершено шагов {}/{}\n",
+        counts["jobs"],
         counts["active"],
         counts["waiting"],
         counts["requests"],
@@ -224,13 +230,26 @@ pub(super) fn activity(text: &mut String, data: &Value) {
         }
         observation(text, a);
     }
-    for (id, reasons) in data["waits"].as_object().unwrap() {
+    let mut shared = std::collections::BTreeSet::new();
+    for id in data["waitOrder"].as_array().unwrap() {
+        let id = id.as_str().unwrap();
+        let reasons = &data["waits"][id];
         write!(text, "\n  {id}  waiting").unwrap();
         for reason in reasons.as_array().unwrap() {
+            if let Some(kind @ ("queued" | "pause" | "noDriver")) = reason["kind"].as_str()
+                && !shared.insert(kind)
+            {
+                continue;
+            }
             write!(text, "\n    {}", wait_line(reason)).unwrap();
         }
     }
-    for item in data["attention"].as_array().unwrap() {
+    for item in data["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| *v != &data["progress"])
+    {
         write!(text, "\n  ! {}", label(item)).unwrap();
     }
     if let Some(run) = data["runId"].as_str() {
@@ -265,9 +284,14 @@ pub(super) fn inspect(data: &Value) -> String {
             }
             if let Some(m) = state["reason"]
                 .as_str()
+                .or_else(|| node["problem"]["line"].as_str())
                 .or_else(|| node["message"].as_str())
             {
-                write!(text, "\n  {m}").unwrap();
+                if let Some(attempt) = node["problem"]["attemptId"].as_str() {
+                    write!(text, "\n  {attempt}  {m}").unwrap();
+                } else {
+                    write!(text, "\n  {m}").unwrap();
+                }
             }
             if let Some(waits) = node["waits"].as_array().filter(|w| !w.is_empty()) {
                 text.push_str("\n\nWaiting for");
@@ -315,6 +339,7 @@ pub(super) fn inspect(data: &Value) -> String {
             "work",
             "recovery",
             "outcome",
+            "problem",
             "exitCode",
             "decision",
             "recordedAt",
@@ -389,6 +414,9 @@ pub(super) fn line(v: &Value) -> String {
             write!(text, "  {msg}").unwrap();
         }
     } else {
+        if v["historical"] == true {
+            text.push_str("История попытки  ");
+        }
         if let Some(t) = v.get("time") {
             write!(text, "{}  ", value(t)).unwrap();
         }
@@ -409,6 +437,18 @@ pub(super) fn line(v: &Value) -> String {
             text.push_str("  из диагностики");
         }
         write!(text, "  {}", value(&v["line"])).unwrap();
+        if let Some(ids) = v["attemptIds"].as_array() {
+            write!(
+                text,
+                "  ·  {}",
+                ids.iter()
+                    .skip(1)
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .unwrap();
+        }
     }
     safe(&text)
 }

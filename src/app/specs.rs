@@ -11,12 +11,9 @@ impl super::Catalog {
     }
 }
 
-const INSTRUCTION: &str = r#"Выполни $impl в request.workspace для request.inputs.spec на базе request.inputs.base.
-Для этой задачи условия ниже имеют приоритет над ручными правилами $impl. Индекс, коммиты, очередь и доставку оставь Autopilot.
-Архив — папка archive рядом с каталогом исходной спеки.
+const INSTRUCTION: &str = r#"Выполни задание из request.inputs.spec на базе request.inputs.base в request.workspace. Следуй инструкциям проекта для этой задачи. Индекс, коммиты, очередь и доставку оставь Autopilot. Не создавай выход tree самостоятельно.
 
-Если нужен ответ владельца, не хватает прав или недоступен независимый ревьюер, сохрани прогресс в логе и заверши ход с blocked.
-В message собери вопросы раунда с вариантами и рекомендациями. Повторяй только нерешённые вопросы. При окончательной ошибке верни failed с причиной.
+При необходимости ответа владельца или дополнительных прав сохрани прогресс в логе и верни blocked с вопросами в message. При окончательной ошибке верни failed с причиной.
 Для каждого request.requestId запиши request.answer один раз в «## Решения». При необходимости добавь этот заголовок.
 Формат — «- **дословный ответ целиком** (владелец, ГГГГ-ММ-ДД) — обоснование». Раздели слова одним пробелом, сохрани номера вопросов.
 
@@ -24,12 +21,9 @@ const INSTRUCTION: &str = r#"Выполни $impl в request.workspace для re
 Разбери все замечания request.repair, даже если request.previousOutputs пуст. Не приписывай их владельцу.
 В выданной спеке допустимы лишь добавление решений и обновление путей к выполненным спекам. В соседних активных спеках заменяй только полный путь к этой спеке на архивный. Чужие логи и архивы не трогай.
 
-Поручи ревью свежему подагенту без контекста автора. В «## Ревью» укажи «независимое ревью» и итог («находок нет», «исправлено» или «отклонено» с причиной).
-После доработки перепроверь затронутые критерии. Общую проверку выполни последней.
-В «## Готовность» заполни | Критерий | Итог | Доказательство |. На каждый пункт нужна строка с номером и текстом. В ячейках замени переносы строк пробелами, а символ | на &#124;.
-Укажи OK только для пройденных проверок с конкретным результатом. В проверке отказа явно отметь совпадение с ожиданием, например «Пустой файл отклонён с кодом 1, как ожидалось».
-Добавь | Общая проверка проекта | OK | команда и результат |. Для [владелец] укажи OWNER вместо OK и предмет приёмки. Не запрашивай согласие сам, его получит Autopilot для конкретного коммита.
-Верни completed только после успешных проверок агента и закрытия вопросов. К этому моменту перенеси спеку и лог в архив с исходными именами и записью «Состояние — выполнена», даже если осталась приёмка OWNER."#;
+Перед completed перенеси спеку и лог <имя-спеки>-log.md в archive рядом с каталогом исходной спеки. Сохрани имена. Заголовок лога «# ID. Название: лог», отдельная строка «Состояние — выполнена». Закрой вопросы, убери раздел «## Открытые вопросы» и нерешённые пункты из «## Не сделано, риски, вопросы владельцу».
+В единственном разделе «## Готовность» заполни таблицу | Критерий | Итог | Доказательство |. По одной строке | 1. Текст | OK | результат | на каждый номер критерия. Нужен хотя бы один номер, дополнительные допустимы только с OK. Отдельно добавь одну строку | Общая проверка проекта | OK | команда и результат |. Доказательства не оставляй пустыми или с одним дефисом. В ячейках замени переносы строк пробелами, а символ | на &#124;.
+Для критериев с маркером [владелец] укажи OWNER вместо OK и предмет приёмки. Согласие на конкретный коммит получит Autopilot."#;
 
 pub(crate) fn archive(directory: &str) -> String {
     directory
@@ -69,11 +63,14 @@ fn owner_marker(line: &str) -> bool {
 }
 
 fn section<'a>(text: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
-    text.lines()
-        .map(str::trim)
-        .skip_while(move |s| heading(s) != Some(name))
-        .skip(1)
-        .take_while(|s| heading(s).is_none())
+    let mut active = false;
+    text.lines().map(str::trim).filter(move |line| {
+        if let Some(title) = heading(line) {
+            active = title == name;
+            return false;
+        }
+        active
+    })
 }
 
 fn state(text: &str) -> Option<&str> {
@@ -164,7 +161,7 @@ impl Inventory {
                 {
                     dependencies.insert(name.into());
                 } else {
-                    problem = Some(format!("invalid dependency {line}"));
+                    problem = Some(format!("{path}: Зависимости — expected - ID: reason"));
                 }
             }
 
@@ -185,16 +182,20 @@ impl Inventory {
                 .count()
                 > 1
             {
-                problem = Some("duplicate criteria section".into());
-            } else if path.starts_with(&format!("{dir}/"))
-                && source.lines().filter(|line| owner_marker(line)).count() != owner_criteria.len()
+                problem = Some(format!(
+                    "{path}: expected a single Критерии готовности section"
+                ));
+            } else if source.lines().filter(|line| owner_marker(line)).count()
+                != owner_criteria.len()
             {
-                problem = Some("owner marker outside criteria section".into());
+                problem = Some(format!(
+                    "{path}: {OWNER} permitted only in Критерии готовности"
+                ));
             } else if source
                 .lines()
                 .any(|l| heading(l) == Some("Открытые вопросы"))
             {
-                problem = Some("Открытые вопросы".into());
+                problem = Some(format!("{path}: remove Открытые вопросы after resolution"));
             } else if paths.contains(&pair)
                 && !title(text(&pair), &id).is_some_and(|s| s.ends_with(": лог"))
             {
@@ -210,7 +211,7 @@ impl Inventory {
                     );
                     continue;
                 }
-                problem = Some(format!("archive not completed: {:?}", state(text(&pair))));
+                problem = Some(format!("{pair}: expected one Состояние — выполнена"));
             } else if paths.contains(&pair) {
                 problem = Some(format!("manual work started {pair}"));
             }
@@ -442,7 +443,13 @@ fn compatible(
         }
         if !remaining.is_empty()
             && line == "## Решения"
-            && !before.contains("## Решения")
+            && !before
+                .lines()
+                .any(|s| heading(s).is_some_and(|h| h.starts_with("Решения")))
+            && original
+                .clone()
+                .find(|l| !l.trim().is_empty())
+                .is_none_or(|l| heading(l).is_some())
             && !inserted
         {
             inserted = true;
@@ -468,72 +475,6 @@ fn compatible(
         inserted = false;
     }
     original.next().is_none() && !inserted
-}
-
-fn consistent_evidence(text: &str, project_check: bool) -> bool {
-    if text.is_empty() || text == "-" {
-        return false;
-    }
-
-    let lower = text.to_lowercase();
-    let words = lower
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>();
-    if words.is_empty()
-        || words.iter().any(|word| {
-            matches!(
-                *word,
-                "fail"
-                    | "failed"
-                    | "failure"
-                    | "error"
-                    | "skipped"
-                    | "pending"
-                    | "blocked"
-                    | "aborted"
-                    | "cancelled"
-                    | "timeout"
-                    | "упал"
-                    | "провал"
-                    | "ошибка"
-                    | "пропущено"
-                    | "ожидает"
-                    | "ждёт"
-            )
-        })
-    {
-        return false;
-    }
-
-    // A criterion may test rejection. A project check or a statement with
-    // a negation cannot establish an expected nonzero result.
-    let can_expect_nonzero = !project_check
-        && !words
-            .iter()
-            .any(|w| matches!(*w, "не" | "not" | "вместо" | "instead"));
-
-    !words.iter().enumerate().any(|(i, _)| match &words[i..] {
-        ["not", "ok" | "passed", ..] => true,
-        ["не", word, ..] => ["пройд", "выполн", "успеш", "провер", "одобр", "приня"]
-            .iter()
-            .any(|p| word.starts_with(p)),
-        ["exit", "code" | "status", value, rest @ ..]
-        | ["код" | "кодом", "возврата" | "выхода", value, rest @ ..]
-        | ["exit" | "код" | "кодом", value, rest @ ..] => {
-            // The qualification applies only to the adjacent final status.
-            let expected = match rest {
-                ["как", "ожидалось"] | ["as", "expected"] => i > 0,
-                [] if i > 1 => matches!(words[i - 1], "ожидаемый" | "ожидаемым" | "expected"),
-                _ => false,
-            };
-
-            value.bytes().all(|b| b.is_ascii_digit())
-                && *value != "0"
-                && !(can_expect_nonzero && expected)
-        }
-        _ => false,
-    })
 }
 
 // Compare each submission to its own base (or the integration target).
@@ -629,15 +570,8 @@ pub(crate) fn validate(
         files,
         if submitted { answers } else { &empty },
     ) {
-        let delta = spec
-            .text
-            .lines()
-            .zip(contents.lines())
-            .find(|(a, b)| a != b);
         return Err(format!(
-            "{path}: edition changed: {delta:?} ({} → {} bytes)",
-            spec.text.len(),
-            contents.len()
+            "{path}: edition changed, preserve the assigned text except for confirmed decisions in Решения and links to completed specs"
         ));
     }
     if !submitted {
@@ -645,112 +579,99 @@ pub(crate) fn validate(
         return active.problem.clone().map_or(Ok(()), Err);
     }
 
-    if inventory.items.contains_key(&spec.id) || !inventory.accepted.contains_key(&spec.id) {
+    let proof_path = log(&path);
+    if let Some(item) = inventory.items.get(&spec.id) {
         return Err(format!(
-            "{}: expected completed archive pair without active duplicate or open questions",
-            spec.id
+            "{path}: expected completed archive pair with {proof_path}, {}",
+            item.problem.as_deref().unwrap_or("remove active duplicate")
         ));
     }
-    let proof = &files[&log(&path)];
-    let review = section(proof, "Ревью")
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
-    if !(review.contains("независим") || review.contains("подагент"))
-        || [
-            "недоступ",
-            "не провед",
-            "не исправ",
-            "не выполн",
-            "без ревью",
-            "не было",
-            "не провер",
-            "не заверш",
-            "вопросы владельцу",
-        ]
-        .iter()
-        .any(|word| review.contains(word))
-        || !(review.contains("находок нет")
-            || review.contains("исправлен")
-            || review.contains("отклонен")
-            || review.contains("отклонён")
-            || review.contains("замечаний нет"))
+    let proof = &inventory
+        .accepted
+        .get(&spec.id)
+        .ok_or_else(|| format!("{path}: missing completed pair with {proof_path}"))?
+        .log;
+
+    if proof
+        .lines()
+        .any(|l| heading(l) == Some("Открытые вопросы"))
     {
-        return Err("expected independent review and disposition of findings".into());
+        return Err(format!(
+            "{proof_path}: remove Открытые вопросы after resolution"
+        ));
+    }
+    let pending = "Не сделано, риски, вопросы владельцу";
+    if section(proof, pending).any(|l| !l.is_empty()) {
+        return Err(format!("{proof_path}: expected empty section «{pending}»"));
     }
 
-    for name in ["Готовность", "Ревью"] {
-        if proof
-            .lines()
-            .filter(|line| heading(line) == Some(name))
-            .count()
-            != 1
-        {
-            return Err(format!("expected a single {name} section"));
+    readiness(&spec.text, proof).map_err(|why| format!("{proof_path}: Готовность — {why}"))
+}
+
+fn readiness(contents: &str, proof: &str) -> Result<(), String> {
+    if proof
+        .lines()
+        .filter(|l| heading(l) == Some("Готовность"))
+        .count()
+        != 1
+    {
+        return Err("expected exactly one ## Готовность section".into());
+    }
+
+    let number = |s: &str| {
+        s.split_once(". ")
+            .and_then(|(n, _)| n.parse::<usize>().ok())
+    };
+    let mut required = std::collections::BTreeMap::new();
+    for line in section(contents, "Критерии готовности") {
+        if let Some(n) = number(line) {
+            let verdict = if owner_marker(line) { "OWNER" } else { "OK" };
+            if required.insert(n, verdict).is_some() {
+                return Err(format!("duplicate criterion {n} in Критерии готовности"));
+            }
         }
     }
 
-    let mut criteria = Map::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut general = false;
     for line in section(proof, "Готовность") {
         let row: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
-        let key = row[0];
-        let number = key
-            .split_once(". ")
-            .and_then(|(n, _)| n.parse::<usize>().ok());
-        if key != "Общая проверка проекта" && number.is_none() {
-            continue;
-        }
-
-        let [_, verdict, evidence] = row.as_slice() else {
-            return Err(format!("expected | {key} | OK or OWNER | evidence |"));
-        };
-        if !matches!(*verdict, "OK" | "OWNER") || !consistent_evidence(evidence, number.is_none()) {
-            return Err(format!("missing or negative evidence for {key}"));
-        }
-
-        if let Some(n) = number {
-            if criteria
-                .insert(n.to_string(), (*verdict).to_owned())
-                .is_some()
-            {
+        let (key, expected) = if let Some(n) = number(row[0]) {
+            if !seen.insert(n) {
                 return Err(format!("duplicate criterion {n}"));
             }
-        } else if general || *verdict != "OK" {
-            return Err("expected one successful general project check".into());
-        } else {
+            (
+                format!("{n}. Критерий"),
+                required.remove(&n).unwrap_or("OK"),
+            )
+        } else if row[0] == "Общая проверка проекта" {
+            if general {
+                return Err("duplicate Общая проверка проекта".into());
+            }
             general = true;
-        }
-    }
-
-    let mut required = Names::new();
-    for line in section(contents, "Критерии готовности") {
-        let Some((n, _)) = line
-            .split_once(". ")
-            .filter(|(n, _)| n.parse::<usize>().is_ok())
-        else {
+            (row[0].into(), "OK")
+        } else {
             continue;
         };
-        let expected = if owner_marker(line) { "OWNER" } else { "OK" };
-        if !required.insert(n.into()) || criteria.get(n).map(String::as_str) != Some(expected) {
-            return Err(format!("criterion {n} requires one {expected} row"));
+
+        if !matches!(row.as_slice(), [_, verdict, evidence] if *verdict == expected && !matches!(*evidence, "" | "-"))
+        {
+            return Err(format!(
+                "expected | {key} | {expected} | непустое доказательство (не дефис) |"
+            ));
         }
     }
 
-    if !general
-        || criteria.is_empty()
-        || criteria
-            .iter()
-            .any(|(n, result)| result == "OWNER" && !required.contains(n))
-        || proof
-            .lines()
-            .any(|l| heading(l) == Some("Открытые вопросы"))
-        || section(proof, "Не сделано, риски, вопросы владельцу").any(|l| !l.is_empty())
-    {
-        return Err(
-            "expected evidence for all criteria, general project check and no pending decisions"
-                .into(),
-        );
+    if let Some((n, verdict)) = required.first_key_value() {
+        return Err(format!(
+            "missing | {n}. Критерий | {verdict} | доказательство |"
+        ));
+    }
+    if seen.is_empty() {
+        return Err("expected at least one | 1. Критерий | OK | доказательство |".into());
+    }
+    if !general {
+        return Err("missing | Общая проверка проекта | OK | доказательство |".into());
     }
     Ok(())
 }

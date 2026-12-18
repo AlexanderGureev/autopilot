@@ -5,62 +5,6 @@ use serde_json::Value;
 use super::{command_line, observation::single_line};
 use crate::app::{AgentTask, Map, Names, Operation, Phase, Plan, Queue, Resolved};
 
-pub(super) fn order(plan: &Plan) -> Result<(Vec<&String>, Map<Names>), String> {
-    let mut ancestors = plan.predecessors()?;
-    let mut depths = Map::new();
-
-    for (id, step) in &plan.nodes {
-        let mut depth = 0;
-        let mut parent = step.parent.as_ref();
-        while let Some(p) = parent {
-            ancestors.get_mut(id).unwrap().insert(p.clone());
-            parent = plan.nodes[p].parent.as_ref();
-            depth += 1;
-        }
-        depths.insert(id.clone(), depth);
-    }
-    // Prefer the deepest ready group so its children stay together.
-    let mut pending = plan.nodes.keys().collect::<Vec<_>>();
-    let mut blocked = Map::<usize>::new();
-    let mut dependents = Map::<Vec<&String>>::new();
-    for &id in &pending {
-        for a in &ancestors[id] {
-            *blocked.entry(id.clone()).or_default() += 1;
-            dependents.entry(a.clone()).or_default().push(id);
-        }
-    }
-
-    // Candidate steps cross job boundaries. Present their enclosing groups
-    // in delivery order without adding dependencies to the graph.
-    if let Some(queue) = &plan.queue {
-        for pair in queue.order.windows(2) {
-            *blocked.entry(pair[1].clone()).or_default() += 1;
-            dependents
-                .entry(pair[0].clone())
-                .or_default()
-                .push(&pair[1]);
-        }
-    }
-
-    let mut order = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let next = pending
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| blocked.get(**id).is_none_or(|n| *n == 0))
-            .min_by_key(|(_, id)| (std::cmp::Reverse(depths[**id]), ancestors[**id].len()))
-            .expect("acyclic plan")
-            .0;
-
-        let id = pending.remove(next);
-        for d in dependents.get(id).into_iter().flatten() {
-            *blocked.get_mut(*d).unwrap() -= 1;
-        }
-        order.push(id);
-    }
-    Ok((order, ancestors))
-}
-
 // Skip predecessors already reached through another visible predecessor.
 pub(super) fn nearest(id: &str, before: &[&String], ancestors: &Map<Names>) -> Vec<String> {
     let mut deps = Vec::new();
@@ -292,7 +236,7 @@ fn escape(s: &str) -> String {
 }
 
 pub(crate) fn render(plan: &Plan, graph: bool) -> String {
-    let (ordered, ancestors) = order(plan).expect("checked plan");
+    let (ordered, ancestors) = plan.display_order().expect("checked plan");
     let mut text = header(plan);
     let mut levels = Map::<usize>::new();
     let mut branches = Vec::<Vec<&str>>::new();

@@ -23,7 +23,7 @@ impl Graph {
     // A queue shares one checked plan. Only local edges belong on the
     // individual graphs. The full plan retains all cross-task dependencies.
     pub fn layout(plan: &Plan, folded: &Names) -> Result<Vec<Self>, String> {
-        let (order, ancestors) = crate::cli::plan::order(plan)?;
+        let (order, ancestors) = plan.display_order()?;
         let mut tasks = Map::<Vec<&String>>::new();
         for id in order {
             if plan.queue.is_none() || plan.job(id) != id {

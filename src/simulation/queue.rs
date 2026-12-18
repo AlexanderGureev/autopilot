@@ -150,6 +150,26 @@ fn composition(c: &Catalog) -> Result<Session, String> {
             ..add(&["010"])
         },
     )?;
+    let view = s.summary("run", false, 0);
+    let order = view["waitOrder"].as_array().unwrap();
+    let position = |id: &str| order.iter().position(|n| n == id).unwrap();
+    let needs = view["waits"]["J1/verify"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["nodeId"].as_str())
+        .collect::<Vec<_>>();
+    ensure(
+        view["counts"]["jobs"] == 1
+            && view["counts"]["nodes"].as_u64().unwrap() > 1
+            && position("J1/@base") < position("J1/impl")
+            && position("J1/impl") < position("J1/architecture")
+            && position("J1/performance") < position("J1/verify")
+            && position("J1/deliver") < position("@cleanup/J1")
+            && needs == ["J1/architecture", "J1/performance"],
+        &format!("queue waits {order:?}, {needs:?}"),
+    )?;
+
     let before = s.history.clone();
     ensure(
         select(&mut s, c, add(&["012"])).is_err()
@@ -307,6 +327,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     artifact()?;
     invalid_graphs()?;
     acceptance(&c)?;
+    project_check(seed)?;
     owner_criteria(&c, seed)?;
     edits(&c)?;
     editions(&c)?;
@@ -531,6 +552,30 @@ fn reviews(seed: u64) -> Result<Session, String> {
         })
     })?;
     let authors = actions(&s, Author);
+    let crate::app::Operation::Agent {
+        task: crate::app::AgentTask::Instruction(task),
+        ..
+    } = &s.plan.definitions[&s.plan.nodes[&authors[0].node_id].uses].operation
+    else {
+        return Err("missing author instruction".into());
+    };
+    ensure(
+        [
+            "request.inputs.spec",
+            "request.inputs.base",
+            "request.workspace",
+            "request.repair",
+            "request.previousOutputs",
+        ]
+        .iter()
+        .all(|part| task.contains(part))
+            && !task.contains('$')
+            && !task.contains("подагент")
+            && !task.contains("Ревью")
+            && authors[0].inputs["spec"].value == "spec/actual/010-inventory.md"
+            && authors[0].inputs["base"].value == "initial",
+        "author assignment",
+    )?;
     ensure(
         authors.len() == 3
             && authors[1].session.is_some()
@@ -1093,7 +1138,7 @@ fn invalid_graphs() -> Result<(), String> {
 fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
     let mut session = empty(c);
     let path = "spec/actual/010-task.md";
-    let text = "# 010. task\n## Критерии готовности ##\n1. [владелец] Проверить результат";
+    let text = "# 010. task\n## Критерии готовности ##\n1. Проверить результат [ВлАДЕЛец] в окне";
     let source = Map::from([(path.into(), text.into())]);
     let items = Inventory::read("spec/actual", &source, &Names::new());
     let edit = session.select(&items, add(&["010"]))?;
@@ -1164,6 +1209,165 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
     )
 }
 
+fn project_check(seed: u64) -> Result<(), String> {
+    let files = Map::from([(
+        "page".into(),
+        include_str!("../../examples/page/workflows/page.toml").into(),
+    )]);
+    let c = Catalog::read(include_str!("../../examples/page/autopilot.toml"), &files)?;
+    let start = || {
+        let mut s = begin(&c, add(&["010"]))?;
+        drive(&mut s, seed, |s, a, p| {
+            (p != Execute).then(|| automatic(s, a))
+        })?;
+        ensure(
+            actions(&s, Execute).len() == 1 && actions(&s, Verify).is_empty(),
+            "check bypass",
+        )?;
+        Ok::<_, String>(s)
+    };
+    let reply = |s: &mut Session, code, raw: &str| {
+        let action = actions(s, Execute).last().unwrap().attempt_id.clone();
+        let event = crate::app::protocol::finished(
+            action,
+            true,
+            Diagnostics {
+                exit_code: Some(code),
+                stdout: raw.into(),
+                ..Default::default()
+            },
+            None,
+        );
+        send(s, event)?;
+        drive(s, seed, |s, a, p| (p != Execute).then(|| automatic(s, a)))
+    };
+    let yes = r#"{"status":"completed","message":"exit 1","outputs":{"accepted":true}}"#;
+    let no = r#"{"status":"completed","message":"Отлично","outputs":{"accepted":false}}"#;
+    for (code, raw) in [
+        (1, yes),
+        (
+            0,
+            r#"{"status":"completed","message":"OK","outputs":{"accepted":"true"}}"#,
+        ),
+        (0, r#"{"status":"completed","message":"OK"}"#),
+        (0, r#"{"status":"approval","message":"OK"}"#),
+        (0, "{}{}"),
+    ] {
+        let mut s = start()?;
+        reply(&mut s, code, raw)?;
+        ensure(
+            s.exit_code() == 1
+                && actions(&s, Author).len() == 1
+                && actions(&s, Verify).is_empty()
+                && actions(&s, FastForward).is_empty(),
+            "invalid script result",
+        )?;
+    }
+
+    let mut s = start()?;
+    reply(&mut s, 0, r#"{"status":"blocked","message":"OK?"}"#)?;
+    ensure(
+        s.exit_code() == 3 && actions(&s, Verify).is_empty(),
+        "script question",
+    )?;
+    answer(&mut s, Answer::Text("approve".into()))?;
+    restart(&mut s)?;
+    ensure(
+        matches!(&actions(&s, Execute).last().unwrap().turn,Turn::Answer{answer,..} if answer=="approve"),
+        "script continuation",
+    )?;
+    reply(&mut s, 0, no)?;
+    let checks = actions(&s, Execute);
+    let initial = &checks[0].inputs["subject"];
+    let revised = &checks.last().unwrap().inputs["subject"];
+    ensure(
+        initial != revised
+            && actions(&s, Verify).is_empty()
+            && checks.last().unwrap().session.is_none()
+            && matches!(&actions(&s,Author)[1].turn,Turn::Repair { previous_outputs, repair } if previous_outputs["tree"]==*initial && repair[0].message=="Отлично"),
+        "rejected tree or lost feedback",
+    )?;
+    let revision = revised.clone();
+    let mut exhausted = Session::restore(s.plan.clone(), s.history.clone())?;
+    reply(&mut s, 0, yes)?;
+    ensure(
+        actions(&s, Verify)[0].inputs["subject"] == revision
+            && actions(&s, Recheck).len() == 1
+            && actions(&s, FastForward).is_empty(),
+        "unverified delivery",
+    )?;
+    answer(&mut s, Answer::Approve)?;
+    settle(&mut s, seed)?;
+    ensure(
+        s.exit_code() == 0 && actions(&s, FastForward).len() == 1,
+        "script approval",
+    )?;
+
+    let mut invalid = start()?;
+    reply(
+        &mut invalid,
+        0,
+        r#"{"status":"completed","message":"bad","outputs":{"accepted":false,"extra":1}}"#,
+    )?;
+    let rows = invalid.logs("J1/language", 1, super::missing_output())?;
+    ensure(
+        invalid.exit_code() == 1
+            && rows
+                .iter()
+                .any(|v| v["line"].as_str().unwrap().contains("expected outputs"))
+            && !rows
+                .iter()
+                .any(|v| v["line"].as_str().unwrap().contains("accepted=false")),
+        "verdict before validation",
+    )?;
+
+    let rows = s.logs("J1", 1, super::missing_output())?;
+    let git = rows
+        .iter()
+        .filter(|v| v["source"] == "git")
+        .collect::<Vec<_>>();
+    ensure(
+        git.len() == 1
+            && git[0]["attemptIds"]
+                .as_array()
+                .is_some_and(|ids| ids.len() > 3)
+            && rows.iter().any(|v| {
+                v["historical"] == true && v["line"].as_str().unwrap().contains("accepted=false")
+            }),
+        "Git notices or missing historical verdict",
+    )?;
+
+    reply(&mut exhausted, 0, no)?;
+    let summary = exhausted.summary("run", false, exhausted.time());
+    let reason = summary["reason"].as_str().unwrap_or_default();
+    let check = actions(&exhausted, Execute)
+        .last()
+        .unwrap()
+        .attempt_id
+        .clone();
+    let detail = exhausted.inspect("J1/language", "run", false)?;
+    let logs = exhausted.logs("J1/language", 1, super::missing_output())?;
+    ensure(
+        logs.iter().any(|v| {
+            v["attemptId"] == check && v["status"] == "rejected" && v["historical"] != true
+        }),
+        "current check in history",
+    )?;
+    ensure(
+        reason.contains(&check) && detail["nodes"]["J1/language"]["problem"]["attemptId"] == check,
+        &format!("expected check {check}, got {reason}"),
+    )?;
+    ensure(
+        exhausted.exit_code() == 1
+            && actions(&exhausted, Verify).is_empty()
+            && actions(&exhausted, Author).len() == 2
+            && reason.contains("maxRepairs=1")
+            && reason.contains("Отлично")
+            && reason.contains("J1/language"),
+        &format!("missing rejection cause: {reason}"),
+    )
+}
+
 fn acceptance(c: &Catalog) -> Result<(), String> {
     let mut s = begin(c, add(&["010"]))?;
     let q = s.plan.queue.as_ref().unwrap();
@@ -1181,74 +1385,107 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
     let item = q.jobs[0].spec.as_ref().unwrap();
     let file = specs::archived(&item.path);
     let log = specs::log(&file);
-    let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Ревью\nНезависимый подагент, находок нет\n## Готовность\n| 1. Код | OK | smoke |\n| Общая проверка проекта | OK | verify |\n";
+    let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Готовность\n| 1. Код | OK | smoke |\n| Общая проверка проекта | OK | verify |\n";
     let mut files = Map::from([(file.clone(), item.text.clone())]);
     ensure(query(&files).is_err(), "missing archive log")?;
-    for bad in [
-        "выполнена",
-        "Независимый подагент",
-        "1. Код",
-        "Общая проверка проекта",
-    ] {
-        files.insert(log.clone(), proof.replace(bad, "отложена"));
-        ensure(query(&files).is_err(), bad)?;
-    }
 
-    let rejection = "Пустой файл отклонён с кодом 1, как ожидалось";
     for evidence in [
-        rejection,
-        "Проверка отклонила ввод с ожидаемым кодом 2",
-        "Invalid input rejected with exit status 2 as expected",
+        "Действия из примера не выполнялись",
+        "Проверка не выполнена",
+        "без запуска команд",
+        "error",
+        "exit 1",
+        "«владелец одобрил»",
+        "NOT OK &#124; SKIPPED",
     ] {
-        let scenario = proof
-            .replace("1. Код", "1. Проверить ввод &#124; обработчик")
-            .replace("smoke", evidence);
-        files.insert(log.clone(), scenario);
-        query(&files)?;
-    }
-
-    let mut bypass = vec![];
-    for invalid in [
-        proof.replace(
-            "Независимый подагент, находок нет",
-            "Независимое ревью не проведено. Находки не исправлены.",
-        ),
-        proof.replace("OK | verify", "./tools/check упал"),
-        proof.replace("OK | smoke", "FAIL | smoke"),
-        proof.replace("OK | verify", "NOT OK | verify"),
-        proof.replace("OK | verify", "OK | NOT OK"),
-        proof.replace("OK | verify", "OK | ./tools/check завершилась с кодом 1"),
-        proof.replace("OK | verify", "OK | exit status 1"),
-        proof.replace("verify", rejection),
-        proof.replace("smoke", "exit code 1"),
-        proof.replace("smoke", "код возврата 1"),
-        proof.replace("smoke", "cargo test exit status 1"),
-        proof.replace("smoke", "Проверка завершилась с кодом 1"),
-        proof.replace("smoke", "Команда вернула код 1 вместо 0"),
-        proof.replace("smoke", "Команда не вернула ожидаемый код 1"),
-        proof.replace("smoke", "Did not get expected exit code 2"),
-        proof.replace("smoke", "exit 1. Rejected with exit 2 as expected"),
-        proof.replace("smoke", "cargo test exit status 1. See logs"),
-        proof.replace(
-            "smoke",
-            "Проверка завершилась с кодом 1, как ожидалось. FAIL",
-        ),
-        proof.replace("smoke", "exit 1. Подробности в логе"),
-        proof.replace("smoke", "Проверка не пройдена, код 1"),
-        proof.replace("1. Код", "1. Проверить ввод | обработчик"),
-        proof.replace("OK | smoke", "OK | ERROR"),
-        proof.replace("OK | smoke", "OK | SKIPPED"),
-        proof.replace("OK | smoke", "OK | PENDING"),
-        proof.replace("OK | smoke", "OK | FAIL"),
-        proof.replace("OK | verify", "OK | ./tools/check упал"),
-        proof.replace("OK | verify", "OK | -"),
-        proof.replace("OK | verify", "2026-12-16 владелец не одобрил"),
-    ] {
-        files.insert(log.clone(), invalid.clone());
-        if query(&files).is_ok() {
-            bypass.push(invalid)
+        let scenario = proof.replace("smoke", evidence).replace("verify", evidence);
+        for review in [
+            "",
+            "## Ревью\nNo review\n",
+            "## Ревью\nНе проведено\n## Ревью\nБез проверки\n",
+        ] {
+            files.insert(log.clone(), format!("{scenario}{review}"));
+            query(&files)?;
         }
     }
+
+    files.insert(
+        log.clone(),
+        format!("{proof}| 9. Дополнение | OK | result |\n"),
+    );
+    query(&files)?;
+    for invalid in [
+        proof.replace("выполнена", "отложена"),
+        proof.replace("1. Код", "Код"),
+        proof.replace("Общая проверка проекта", "Другое"),
+        proof.replace("OK | verify", "OK |"),
+        proof.replace("OK | smoke", "FAIL | smoke"),
+        proof.replace("OK | smoke", "OWNER | smoke"),
+        proof.replace("OK | verify", "OWNER | verify"),
+        proof.replace("1. Код", "1. Проверить ввод | обработчик"),
+        proof.replace("smoke", "  "),
+        proof.replace("verify", " - "),
+        format!("{proof}| 1. Дубль | OK | result |"),
+        format!("{proof}| 2. Другой | OWNER | result |"),
+        format!("{proof}| Общая проверка проекта | OK | result |"),
+        format!("{proof}## Готовность\n"),
+        format!("{proof}## Открытые вопросы\n"),
+        format!("{proof}## Не сделано, риски, вопросы владельцу\n- нужно решение"),
+    ] {
+        files.insert(log.clone(), invalid);
+        let reason = query(&files).expect_err("invalid readiness table");
+        ensure(reason.contains(&log), &reason)?;
+    }
+
+    for (marker, rejected) in [
+        ("«[ВЛАДЕЛЕЦ]»", true),
+        ("владелец", false),
+        ("[владелец проекта]", false),
+    ] {
+        let source = Map::from([(item.path.clone(), format!("{}\n{marker}", item.text))]);
+        let inventory = Inventory::read("spec/actual", &source, &Names::new());
+        ensure(
+            inventory.find("010")?.problem.is_some() == rejected
+                && inventory.find("010")?.edition.owner_criteria.is_empty(),
+            "owner marker scope",
+        )?;
+    }
+
+    let pending = "## Не сделано, риски, вопросы владельцу";
+    files.insert(
+        log.clone(),
+        format!("{proof}{pending}\n{pending}\n- вопрос"),
+    );
+    let missed_question = query(&files).is_ok();
+
+    let mut split = q.clone();
+    let source = format!("{}## Критерии готовности\n1. Код\n2. Сдача\n", item.text);
+    split.jobs[0].spec.as_mut().unwrap().text = source.clone();
+    files.insert(
+        file.clone(),
+        source.replace(
+            "2. Сдача",
+            "## Решения\n- **да** (владелец, 2026-12-18) — формат\n2. Сдача",
+        ),
+    );
+    files.insert(log.clone(), proof.into());
+    let missed_criterion = specs::validate(
+        &split,
+        "J1",
+        &files,
+        &Names::new(),
+        true,
+        &Map::from([("Q1".into(), "да".into())]),
+        &Map::new(),
+    )
+    .is_ok();
+    ensure(
+        !missed_question && !missed_criterion,
+        &format!("missed question={missed_question}, criterion={missed_criterion}"),
+    )?;
+    files.insert(file.clone(), item.text.clone());
+
+    let mut bypass: Vec<String> = vec![];
     files.insert(log.clone(), proof.into());
     let mut owner = q.clone();
     let edited = owner.jobs[0].spec.as_mut().unwrap();
@@ -1301,6 +1538,21 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
         true,
         &Map::new(),
         &Map::new(),
+    )?;
+    files.insert(log.clone(), proof.replace("1. Код", "2. Код"));
+    let missing = specs::validate(
+        &owner,
+        "J1",
+        &files,
+        &Names::new(),
+        true,
+        &Map::new(),
+        &Map::new(),
+    )
+    .expect_err("missing owner criterion");
+    ensure(
+        missing.contains("1.") && missing.contains("OWNER") && missing.contains(&log),
+        &missing,
     )?;
     files.insert(log, proof.into());
     edited_text(&mut owner, &mut files, &file);

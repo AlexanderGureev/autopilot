@@ -61,7 +61,7 @@ pub(crate) enum Command {
         command: Option<String>,
     },
 
-    /// Открыть руководство установленной версии, справку или каталог
+    /// Открыть руководство установленной версии. Примеры доступны без проекта
     #[command(after_help = "ap get examples checks")]
     Get {
         /// commands, имя команды, examples, workflows или operations. Без темы — руководство
@@ -614,6 +614,22 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
                 println!("{}", observation::line(row));
             }
         }
+        "answer" => {
+            let mut text = format!("Ответ {} записан.", data["requestId"].as_str().unwrap());
+            if let Some(n) = data["remainingRequests"].as_u64() {
+                write!(text, " Осталось вопросов: {n}.").unwrap();
+            }
+            observation::next(&mut text, data);
+            if data["needsResume"] == true {
+                write!(
+                    text,
+                    "\nДля продолжения → ap resume --run {}",
+                    run_id.unwrap()
+                )
+                .unwrap();
+            }
+            println!("{}", observation::safe(&text));
+        }
         "inspect" => println!("{}", observation::inspect(data)),
         "simulate" => print_simulation(data),
         _ => print_text(data, 0),
@@ -710,7 +726,11 @@ fn summary(data: &Value, full: bool) -> String {
                 "\n{}  {}  {}",
                 job["jobId"].as_str().unwrap(),
                 job["workflow"].as_str().unwrap(),
-                label(&job["progress"])
+                if job["progress"] == data["progress"] {
+                    label(&json!({"kind":job["progress"]["kind"]}))
+                } else {
+                    label(&job["progress"])
+                }
             )
             .unwrap();
             for field in ["priority", "spec", "dependencies", "group"] {

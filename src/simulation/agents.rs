@@ -335,15 +335,32 @@ fn blocked() -> Result<Session, String> {
 
     decide(&mut s, "left", Answer::Text("2. plain".into()))?;
     resume(&mut s)?;
-    respond(
+    let attempt_id = action(&s, "left")?.attempt_id.clone();
+    send(
         &mut s,
-        "left",
-        Outcome::Lost {
-            message: "session lost".into(),
+        Event::Finished {
+            attempt_id,
+            outcome: Outcome::Lost {
+                message: "session lost".into(),
+            },
+            diagnostics: Diagnostics {
+                stderr: "hidden-recovery".into(),
+                ..Default::default()
+            },
         },
     )?;
     let restored = action(&s, "left")?;
     require!(restored.session.is_none() && !restored.recovery.is_empty());
+    require!(
+        json!(restored.recovery)
+            .to_string()
+            .contains("hidden-recovery")
+    );
+    require!(
+        !s.inspect("left", "r", true)?
+            .to_string()
+            .contains("hidden-recovery")
+    );
     finish(&mut s, "left", json!({"notes":"done"}))?;
     require!(action(&s, AUTHOR)?.inputs["right"].value == "independent");
     finish(&mut s, AUTHOR, json!({"draft":"report.md"}))?;
@@ -590,7 +607,81 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     Ok(report)
 }
 
+fn assignments() -> Result<(), String> {
+    use crate::app::{AgentTask, Operation};
+
+    for (id, field, text) in [
+        ("impl", "instruction", "Проверка не выполнена"),
+        ("work", "skill", "impl"),
+        ("review", "skill", "разбор"),
+        ("impl", "skill", "other"),
+    ] {
+        let project = format!(
+            r#"version=1
+[operations."work@1"]
+kind="agent"
+executor="codex"
+{field}="{text}"
+"#
+        );
+        let graph = format!(
+            r#"version=1
+[[nodes]]
+id="{id}"
+uses="work@1"
+"#
+        );
+        let plan = Catalog::read(&project, &Map::from([("work".into(), graph)]))?.plan(
+            "/simulation".into(),
+            "work",
+            None,
+        )?;
+
+        let Operation::Agent { task, .. } = &plan.definitions["work@1"].operation else {
+            return Err("missing agent".into());
+        };
+        require!(match task {
+            AgentTask::Skill(value) => field == "skill" && value == text,
+            AgentTask::Instruction(value) => field == "instruction" && value == text,
+        });
+
+        let mut s = Session::new(plan);
+        send(
+            &mut s,
+            Event::Begin {
+                run_id: "simulation".into(),
+            },
+        )?;
+        require!(action(&s, id)?.work.is_none() && s.state.running().count() == 1);
+        respond(
+            &mut s,
+            id,
+            Outcome::Blocked {
+                message: text.into(),
+            },
+        )?;
+        restart(&mut s)?;
+        require!(s.exit_code() == 3 && s.state.requests.len() == 1);
+
+        decide(&mut s, id, Answer::Text(text.into()))?;
+        resume(&mut s)?;
+        require!(matches!(&action(&s,id)?.turn, Turn::Answer{answer,..} if answer==text));
+        respond(
+            &mut s,
+            id,
+            Outcome::Completed {
+                message: text.into(),
+                outputs: Map::new(),
+            },
+        )?;
+        restart(&mut s)?;
+        require!(s.exit_code() == 0 && s.state.attempts[id] == 2 && s.state.attempts.len() == 1);
+    }
+    Ok(())
+}
+
 fn external(seed: u64) -> Result<Session, String> {
+    assignments()?;
     let project = r#"version=1
 [operations."write@1"]
 kind="external"
@@ -869,6 +960,33 @@ argv=["ask"]
 "#;
     let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
     let c = Catalog::read(config, &Map::from([("question".into(), graph.into())]))?;
+    let three =
+        format!("{graph}\n[[nodes]]\nid='b'\nuses='ask@1'\n[[nodes]]\nid='c'\nuses='ask@1'");
+    let catalog = Catalog::read(
+        &config.replace("version=1", "version=1\n[execution]\nmaxParallel=3"),
+        &Map::from([("three".into(), three)]),
+    )?;
+    let mut multi = Session::new(catalog.plan("/simulation".into(), "three", None)?);
+    send(&mut multi, Event::Begin { run_id: "r".into() })?;
+    for id in ["ask", "b", "c"] {
+        respond(&mut multi, id, Outcome::Blocked { message: id.into() })?;
+    }
+    restart(&mut multi)?;
+    resume(&mut multi)?;
+    for (id, count) in [("b", 3), ("ask", 2), ("c", 1)] {
+        let summary = multi.summary("r", false, multi.time());
+        require!(
+            summary["counts"]["requests"] == count
+                && summary["attention"].as_array().unwrap().len() == count
+        );
+        if count > 1 {
+            require!(summary["nextRead"] == json!(["inbox", "--run", "r"]));
+        } else {
+            require!(summary["nextRead"][0] == "show" && summary["attention"][0]["nodeId"] == "c");
+        }
+        decide(&mut multi, id, Answer::Text("done".into()))?;
+    }
+
     let schema = config.to_owned() + "outputs.value={type='string'}\n";
     let schema = Catalog::read(&schema, &Map::from([("question".into(), graph.into())]))?;
     let mut retry = Session::new(schema.plan("/simulation".into(), "question", None)?);
@@ -913,6 +1031,10 @@ argv=["ask"]
     let logs = retry.logs("ask", 1, super::missing_output())?;
     require!(logs.iter().any(|row| row["status"] == "rejected"
         && row["line"].as_str().unwrap().contains("outputs.value")));
+    require!(
+        logs.iter()
+            .any(|row| row["status"] == "rejected" && row["historical"] == true)
+    );
     let first = step.attempts[0].result.ok_or("missing refusal")?;
     require!(
         matches!(first.outcome, Outcome::Completed { .. })

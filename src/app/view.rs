@@ -1,7 +1,65 @@
 use serde_json::{Value, json};
 
-use super::{Event, Map, Mode, Session, Status, Turn};
+use super::{Event, Map, Mode, Names, Plan, Session, Status, Turn};
 use crate::core::Operation;
+
+impl Plan {
+    pub fn display_order(&self) -> Result<(Vec<&String>, Map<Names>), String> {
+        let mut ancestors = self.predecessors()?;
+        let mut depths = Map::new();
+
+        for (id, step) in &self.nodes {
+            let mut depth = 0;
+            let mut parent = step.parent.as_ref();
+            while let Some(p) = parent {
+                ancestors.get_mut(id).unwrap().insert(p.clone());
+                parent = self.nodes[p].parent.as_ref();
+                depth += 1;
+            }
+            depths.insert(id.clone(), depth);
+        }
+        // Prefer the deepest ready group so its children stay together.
+        let mut pending = self.nodes.keys().collect::<Vec<_>>();
+        let mut blocked = Map::<usize>::new();
+        let mut dependents = Map::<Vec<&String>>::new();
+        for &id in &pending {
+            for a in &ancestors[id] {
+                *blocked.entry(id.clone()).or_default() += 1;
+                dependents.entry(a.clone()).or_default().push(id);
+            }
+        }
+
+        // Candidate steps cross job boundaries. Present their enclosing groups
+        // in delivery order without adding dependencies to the graph.
+        if let Some(queue) = &self.queue {
+            for pair in queue.order.windows(2) {
+                *blocked.entry(pair[1].clone()).or_default() += 1;
+                dependents
+                    .entry(pair[0].clone())
+                    .or_default()
+                    .push(&pair[1]);
+            }
+        }
+
+        let mut order = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let next = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| blocked.get(**id).is_none_or(|n| *n == 0))
+                .min_by_key(|(_, id)| (std::cmp::Reverse(depths[**id]), ancestors[**id].len()))
+                .expect("acyclic plan")
+                .0;
+
+            let id = pending.remove(next);
+            for d in dependents.get(id).into_iter().flatten() {
+                *blocked.get_mut(*d).unwrap() -= 1;
+            }
+            order.push(id);
+        }
+        Ok((order, ancestors))
+    }
+}
 
 fn inspect_args(run: &str, key: &str) -> Value {
     if key.starts_with('-') {
@@ -68,7 +126,8 @@ impl Session {
                     );
                 }
                 Status::Failed { reason } if self.primary_failure(&self.state, id) => {
-                    failures.push(json!({"kind":"failed","jobId":job,"nodeId":id,"reason":reason}))
+                    let attempt = self.state.latest.get(id).map(|a| &a.attempt_id);
+                    failures.push(json!({"kind":"failed","jobId":job,"nodeId":id,"attemptId":attempt,"reason":reason}))
                 }
                 _ => {}
             }
@@ -96,6 +155,7 @@ impl Session {
         attention: &[Value],
         active: &[Value],
         waits: &Map<Vec<Value>>,
+        order: &[&String],
         live: bool,
     ) -> Value {
         let belongs = |node: &str| job.is_none_or(|j| self.plan.job(node) == j);
@@ -134,29 +194,24 @@ impl Session {
             return json!({"kind":"running","nodeId":step["nodeId"],"durationMs":step["durationMs"]});
         }
 
-        // A call stays active until its children finish. Its consumers
-        // (including cleanup) cannot explain what is holding up the call.
-        let pending = waits.iter().filter(|(id, _)| belongs(id));
-        if let Some((node, reasons)) = pending.min_by_key(|(_, reasons)| {
-            reasons[0]["nodeId"].as_str().is_some_and(|parent| {
-                belongs(parent)
-                    && (waits.contains_key(parent)
-                        || matches!(self.state.nodes.get(parent), Some(Status::Active)))
-            })
-        }) {
-            return json!({"kind":"waiting","nodeId":node,"reason":reasons[0]["reason"]});
+        if let Some(node) = order.iter().copied().find(|id| belongs(id)) {
+            return json!({"kind":"waiting","nodeId":node,"reason":waits[node][0]["reason"]});
         }
         json!({"kind":"waiting","reason":if live {"scheduler"} else {"resume"}})
     }
 
-    fn waits(&self, live: bool) -> Map<Vec<Value>> {
+    fn waits(&self, live: bool) -> (Map<Vec<Value>>, Vec<&String>) {
         if self.closed() {
-            return Map::new();
+            return (Map::new(), Vec::new());
         }
-        let mut waits = crate::core::waits(&self.plan, &self.state.nodes);
+        let (mut order, ancestors) = self.plan.display_order().expect("checked plan");
+        let mut waits = crate::core::waits(&self.plan, &self.state.nodes, &ancestors);
+        order.retain(|id| waits.contains_key(*id));
         for reasons in waits.values_mut() {
             if !self.state.begun() {
-                reasons.push(json!({"kind":"queued","reason":"Запуск ещё не начат"}));
+                if reasons.is_empty() {
+                    reasons.push(json!({"kind":"queued","reason":"Запуск ещё не начат"}));
+                }
                 continue;
             }
             if self.state.paused() {
@@ -169,7 +224,7 @@ impl Session {
                 reasons.push(json!({"kind":"dispatch","reason":"Ожидается выдача"}));
             }
         }
-        waits
+        (waits, order)
     }
 
     pub fn summary(&self, id: &str, live: bool, now: u64) -> Value {
@@ -203,8 +258,8 @@ impl Session {
                 data
             })
             .collect();
-        let waits = self.waits(live);
-        let progress = self.progress(None, &attention, &active, &waits, live);
+        let (waits, order) = self.waits(live);
+        let progress = self.progress(None, &attention, &active, &waits, &order, live);
         let started = self
             .history
             .iter()
@@ -220,7 +275,7 @@ impl Session {
             _ => "running",
         };
         let mut summary = json!({
-            "waits":waits, "startedAt":started.map_or_else(||json!({"status":"pending"}),|t|json!(t)),
+            "waits":waits, "waitOrder":order, "startedAt":started.map_or_else(||json!({"status":"pending"}),|t|json!(t)),
             "finishedAt":finished.map_or_else(||json!({"status":"pending"}),|t|json!(t)),
             "durationMs":started.map_or_else(||json!({"status":"pending"}),|t|json!(finished.unwrap_or(now).saturating_sub(t))),
             "workspace":self.plan.workspace,"state":state,"active":!self.closed(),"workflow":self.plan.workflow,"progress":progress,
@@ -228,7 +283,7 @@ impl Session {
             "notifications":self.delivery_status(),
             "cursor":self.history.len(),"attention":attention,"running":running,"executors":active,
             "unknown":self.state.unknown,"live":live,
-            "counts":{"active":active.len(),"nodes":self.plan.nodes.len(),"attempts":self.state.attempts.values().sum::<u64>(),
+            "counts":{"jobs":self.plan.queue.as_ref().map_or(1, |q|q.jobs.len()),"active":active.len(),"nodes":self.plan.nodes.len(),"attempts":self.state.attempts.values().sum::<u64>(),
             "succeeded":self.state.nodes.values().filter(|s|matches!(s,Status::Succeeded{..})).count(),
             "waiting":waits.len(),"requests":if self.answerable(){self.state.requests.len()}else{0},"repairs":self.state.repairs,"retries":self.state.retries}
         });
@@ -247,7 +302,14 @@ impl Session {
                     fields.remove("waitingFor");
                     fields.remove("input");
                     fields.remove("inputs");
-                    let p = self.progress(job["jobId"].as_str(), &attention, &active, &waits, live);
+                    let p = self.progress(
+                        job["jobId"].as_str(),
+                        &attention,
+                        &active,
+                        &waits,
+                        &order,
+                        live,
+                    );
                     if p["kind"] == "waiting" {
                         job["waitingFor"] = p["reason"].clone();
                     }
@@ -348,7 +410,18 @@ impl Session {
             data["nextRead"] = inspect_args(run, key);
         }
 
-        let mut text = if let Some(request) = item["requestId"].as_str() {
+        let count = self.state.requests.len();
+        let mut text = if count > 1 && selected.is_none() && item["requestId"].is_string() {
+            data["nextRead"] = json!(["inbox", "--run", run]);
+            let resume = if !live || self.state.paused() {
+                " После ответов потребуется resume."
+            } else {
+                ""
+            };
+            format!(
+                "Открытых вопросов: {count}. Проверьте последствия и предмет каждого решения через show.{resume}"
+            )
+        } else if let Some(request) = item["requestId"].as_str() {
             data["nextRead"] = json!(["show", request, "--run", run, "--json"]);
             let question = &self.state.requests[request];
             let mut text = if let Some(a) = self.state.unknown.get(&question.node_id) {
@@ -489,7 +562,7 @@ impl Session {
         let (job, ids) = self.selection(name)?;
         let mut nodes = json!({});
 
-        let waits = self.waits(live);
+        let (waits, _) = self.waits(live);
         let attention = self.attention(live);
         let selected = if name != job && ids.len() == 1 {
             ids.first().unwrap().as_str()
@@ -516,11 +589,25 @@ impl Session {
                 "planned":step, "executor":self.plan.definitions[&step.uses].operation,
                 "requestId":self.state.requests.values().find(|q| q.node_id == *id && self.answerable()).map(|q| &q.request_id)
             });
+            if super::steps::redact_recovery(&mut info["lastAttempt"]) {
+                info["notice"] = json!(super::steps::HIDDEN);
+            }
             if let Some(a) = attempts.last() {
                 info["executor"] = a.source.executor();
                 if let Some(result) = a.result {
-                    info["diagnostics"] = json!(result.diagnostics);
-                    if let super::Outcome::Completed { message, .. } = result.outcome {
+                    info["diagnostics"] = a.diagnostics(result);
+                    let report = attempts
+                        .iter()
+                        .rev()
+                        .find(|prior| prior.confirmation.is_some_and(|r| r.id == result.id));
+                    if let Some(problem) = a.problem().or_else(|| report?.problem()) {
+                        info["problem"] = problem;
+                    }
+                    let outcome = report
+                        .and_then(|prior| prior.result)
+                        .unwrap_or(result)
+                        .outcome;
+                    if let super::Outcome::Completed { message, .. } = outcome {
                         info["message"] = json!(message);
                     }
                 }

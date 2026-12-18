@@ -87,7 +87,7 @@ pub(super) fn register(
     let mut author = builtin(
         &["spec", "base"],
         &["tree"],
-        "Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок до коммита.",
+        "Только назначение spec и base. Работа в отдельном дереве, проверка сдачи и снимок до коммита.",
     );
     author.operation = Operation::Agent {
         executor: p
@@ -105,7 +105,7 @@ pub(super) fn register(
             builtin(
                 &["subject"],
                 &["commit"],
-                "Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный коммит. Без check и maxRepairs.",
+                "Только назначение. После всех вердиктов проверить subject из выхода tree автора, затем создать локальный коммит. Без check и maxRepairs.",
             ),
         ),
         (
@@ -113,7 +113,7 @@ pub(super) fn register(
             builtin(
                 &["source"],
                 &["commit"],
-                "Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимости возможен объявленный resolve. Цель не меняется.",
+                "Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимости возможен объявленный resolve. Цель не меняется.",
             ),
         ),
         (
@@ -513,11 +513,11 @@ pub(super) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
             if matches!(phase, Verify | Recheck) && d.exit_code.is_some_and(|n| n != 0) =>
         {
             let reason = format!(
-                "{phase:?} {:?} {}{}: {message}, exit {:?}\nstdout: {}\nstderr: {}\nworkspace: {}",
-                q.implementation.as_ref().unwrap().verify,
+                "{phase:?} {} {}{}: {message}, exit {}\nstdout: {}\nstderr: {}\nworkspace: {}",
+                action.attempt_id,
                 w.tree,
                 w.candidate,
-                d.exit_code,
+                d.exit_code.unwrap(),
                 d.stdout,
                 d.stderr,
                 d.workspace.as_deref().unwrap_or("")

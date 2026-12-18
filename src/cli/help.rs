@@ -37,7 +37,7 @@ fn notes(topic: &str) -> Value {
             json!({"result":"available показывает спеки, расхождения, препятствия и ручную работу. queue показывает задачи, приоритет, связи, барьеры и состояние."})
         }
         "add" => {
-            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Первый сохраняющий add закрепляет сборку за очередью. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,})
+            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Первый сохраняющий add закрепляет сборку за очередью. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"Только source.adapter = specs задаёт формат спек и архива. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
         }
         "move" => {
             json!({"result":"Меняет приоритет ожидающей задачи с сохранением зависимостей и барьеров."})
@@ -71,7 +71,7 @@ fn notes(topic: &str) -> Value {
             })
         }
         "get" => json!({
-            "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations implementation@1\n  ap get examples → ap get examples checks\nДля workflows и operations нужен проверенный проект. Примеры доступны без него."
+            "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations implementation@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
             "result":"Проверяет проект и показывает команды и связи без запуска программ.",
@@ -79,14 +79,14 @@ fn notes(topic: &str) -> Value {
         }),
         "status" => {
             json!({"storageVersion":crate::app::FORMAT,"build":"У сохранённого запуска version и sha256 закреплённого CLI. Показан и после закрытия.",
-            "result":"Из любого каталога по --run ID. В workspace и target указана область управления. executors содержит выданные попытки, live означает присутствие ведущего процесса. Причины в waits, действия в attention, resolution, nextRead и nextStep. Скопируйте attemptId для inspect, logs и events --timeline."})
+            "result":"Из любого каталога по --run ID. В workspace и target указана область управления. executors содержит выданные попытки, live означает присутствие ведущего процесса. Число задач в counts.jobs, шагов в counts.nodes. Причины в waits по порядку waitOrder, действия в attention, resolution, nextRead и nextStep. Скопируйте attemptId для inspect, logs и events --timeline."})
         }
         "inspect" => {
             json!({
-            "result":"План, ожидания, attemptIds и следующий шаг. По attemptId доступны задание, входы, исход исполнителя и решение движка. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
+            "result":"План, ожидания, attemptIds и следующий шаг. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
         }
         "logs" => json!({
-            "result":"Команда — stdout и stderr, external — stderr, агент — сообщения, инструменты и результаты. У Git нет потока. В data массив, при --follow JSONL. kind=notice поясняет, gap отмечает пропуск. Они не расходуют --tail.",
+            "result":"Команда — stdout и stderr, external — stderr, агент — сообщения, инструменты и результаты. У Git нет потока. В data массив, при --follow JSONL. kind=notice поясняет, gap отмечает пропуск. Они не расходуют --tail и сохраняют место среди попыток. historical отмечает прошлые попытки, attemptIds перечисляет объединённые фазы Git.",
             "follow":"Ctrl+C и закрытие трубы прекращают только просмотр. Подписка завершается с попыткой или потерей ведущего процесса.",
             "storage":"При утрате файлов доступна часть диагностики без точного времени. Команды и сообщения могут содержать секреты. Причина в ap inspect --run ID --attempt A --json. Полные события могут содержать чувствительные данные и соседние действия.",
             "build":BUILD
@@ -95,7 +95,7 @@ fn notes(topic: &str) -> Value {
             "result":"Запрос, отказ или пауза при attention, любой терминальный исход при любом выборе."}),
         "inbox" | "show" | "answer" => {
             json!({
-            "decision":"question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. При needsResume выполните resume. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
+            "decision":"question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Оставшиеся вопросы перечисляет ap inbox --run ID, их число после частичного ответа — remainingRequests. При отказе в approval проверьте status. Узел остаётся blocked, зависимые шаги остановлены. Для пересмотра отказа или продолжения после согласия при needsResume выполните resume. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
         }
         "pause" => {
             json!({"result":"Запрет выдачи. Уже начатые действия могут завершиться."})
@@ -104,7 +104,7 @@ fn notes(topic: &str) -> Value {
             json!({"result":"Обычный stop останавливает исполнителей. Для окончательной отмены обязателен ID. До старта можно закрыть даже пустую очередь после remove без выдачи задач. После старта выполняется сверка. История и состоявшиеся эффекты сохраняются. Код отмены 4."})
         }
         "resume" => json!({
-            "result":"Закреплённая сборка сверяет исполнителей, материалы и результаты. Закрытый запуск возобновить нельзя. Снять паузу. Для повторяемого отказа открыть запрос в inbox. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
+            "result":"Закреплённая сборка сверяет исполнителей, материалы и результаты. Закрытый запуск возобновить нельзя. Снять паузу. При нескольких запросах проверьте весь список через ap inbox --run ID и каждый предмет через ap show Q --run ID. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
             "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
             "result":"В терминале открывает очередь с прогрессом всех задач или граф одной задачи. Вне TTY выводит текст. С --json пишет план в stderr и один итоговый документ в stdout.",
@@ -513,21 +513,29 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         entry["description"] = json!(desc);
     }
 
-    if def.contract.inputs.contains_key("subject")
-        && def
-            .contract
-            .outputs
-            .get("accepted")
-            .is_some_and(|v| v["type"] == "boolean")
-    {
+    entry["usage"] = json!(
+        "example — пример узла. Фактические связи, имена выходов и пределы возврата смотрите в ap plan --workflow ИМЯ или ap plan для очереди."
+    );
+    if def.can_check() {
         entry["checks"] = json!(
-            "На авторе maxRepairs = 1 для одного возврата сразу всех замечаний. Дождитесь всех check этой версии, даже при первом отрицательном вердикте. На каждом рецензенте check = true, inputs.subject = { from = \"write.draft\" } и булев выход accepted. Вердикты обязательны, согласие человека даёт только approval."
+            r#"Для обязательной проверки укажите на узле check = true и inputs.subject = { from = "source.port" }. Замените source.port выходом автора. При completed верните булев outputs.accepted. Ложь возвращает замечания из message автору по его maxRepairs. Группа проверяет одну версию, после доработки проверки начинаются заново. Согласие человека запрашивается отдельно."#
         );
     }
 
-    if matches!(def.operation, Operation::External { .. }) && !def.contract.outputs.is_empty() {
+    if matches!(
+        def.operation,
+        Operation::External { .. } | Operation::Agent { .. }
+    ) {
         entry["continuation"] = json!(
-            "Автор обязан принимать previousOutputs и непустой repair рядом с inputs. Ответ человеку использует отдельную пару requestId и answer."
+            r#"Фрагменты разных запросов к исполнителю. Имена выходов и пути условны. У external эти поля в корне JSON stdin, у agent внутри request рядом с request.inputs. Верхние поля пакета агента включают assignment, outputs (схемы) и recovery.
+Первый ход  {"inputs":{"topic":"Тема"}}
+Доработка  {"inputs":{"topic":"Тема"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
+Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md","base":"abc"},"repair":[{"attemptId":"J1:J1/author:2","output":"tree","nodeId":"J1/author","message":"Отсутствует лог"}],"previousOutputs":{}}
+Ответ на blocked  {"inputs":{"topic":"Тема"},"requestId":"Q1-run","answer":"С примерами"}
+В repair указан attemptId автора проверенной редакции. Текущий attemptId новый. Для артефакта previousOutputs.draft.value — относительный путь к выданной копии. Ответ и доработка не совмещаются."#
+        );
+        entry["response"] = json!(
+            r#"external завершает процесс с кодом 0 и пишет один JSON в stdout. Пример для проверки с единственным выходом accepted — {"status":"completed","message":"Отклонён пустой ввод","outputs":{"accepted":true}}. Другие статусы — blocked с вопросом и failed с причиной, без outputs. approval — отдельный узел. Агент отвечает по схеме провайдера в поле response. У встроенного автора outputs пуст, дерево фиксирует Autopilot."#
         );
     }
 
@@ -537,13 +545,16 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
             writeln!(bindings, "inputs.{port} = {{ from = {from:?} }}").unwrap();
         }
         entry["permissions"] = json!(def.description);
+        entry["usage"] = json!(
+            "example — узел из встроенного implement. Для своей очереди смотрите связи, выходы и пределы возврата в ap plan."
+        );
         entry["example"] = json!(bindings);
         return Ok(entry);
     }
     if let Some(argv) = def.operation.argv() {
         entry["executor"] = json!(argv[0]);
         entry["permissions"] = json!(
-            "Фиксированный argv в корне проекта, права текущего пользователя. Все объявленные порты обязательны."
+            "Фиксированный argv в выданной рабочей папке, права текущего пользователя. Все объявленные порты обязательны."
         );
     } else if matches!(def.operation, Operation::Approval) {
         entry["example"] = json!(format!(
@@ -553,7 +564,9 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
             json!("Согласие владельца на конкретную версию. subject сохраняет исходный тип.");
     } else if let Operation::Agent { executor, .. } = &def.operation {
         entry["executor"] = json!(executor);
-        entry["permissions"] = json!("Отдельная сессия в папке проекта с защитой выбранного CLI.");
+        entry["permissions"] = json!(
+            "Отдельная сессия в выданной рабочей папке с защитой выбранного CLI. Обычный агент получает instruction или skill из проекта."
+        );
     } else if let Operation::Workflow { workflow } = &def.operation {
         entry["workflow"] = json!(workflow);
         entry["permissions"] =

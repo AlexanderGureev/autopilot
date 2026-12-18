@@ -17,9 +17,9 @@ function workbench(root) {
   const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'implementation@1': { kind: 'agent', executor: 'codex', description: 'Назначение spec и base обязательно. Собственное дерево, prepare, $impl, проверка архива и снимок…', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' } },
-    'verification@1': { kind: 'local', description: 'Только назначение. После всех вердиктов проверить subject из impl.tree, затем создать локальный …', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
-    'git.candidate@1': { kind: 'local', description: 'Только назначение. Сверить цель и verify.commit, собрать и проверить кандидата. При несовместимо…', inputs: { source: 'string' }, outputs: { commit: 'string' } },
+    'implementation@1': { kind: 'agent', executor: 'codex', description: 'Только назначение spec и base. Работа в отдельном дереве, проверка сдачи и снимок до коммита.', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' } },
+    'verification@1': { kind: 'local', description: 'Только назначение. После всех вердиктов проверить subject из выхода tree автора, затем создать локальный …', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
+    'git.candidate@1': { kind: 'local', description: 'Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…', inputs: { source: 'string' }, outputs: { commit: 'string' } },
     'git.deliver@1': { kind: 'local', description: 'Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…', inputs: { candidate: 'string' }, outputs: { commit: 'string' } }
   }
 

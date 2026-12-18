@@ -441,7 +441,11 @@ uses="b@1"
     let run: Value = serde_json::from_str(&driver.wait(3)).unwrap();
     let id = run["runId"].as_str().unwrap();
     let pending = dir.start(&["run", "--workflow", "two"]).wait(3);
-    assert!(pending.contains("? Needs attention") && pending.contains("autopilot show"));
+    assert!(
+        pending.contains("? Needs attention")
+            && pending.contains(&format!("ap inbox --run {id}"))
+            && pending.contains("Открытых вопросов: 2")
+    );
     assert!(pending.contains(id) && !pending.contains("history"));
 
     let inbox = dir.cli(&["inbox", "--run", id], 0);
@@ -457,10 +461,12 @@ uses="b@1"
         let text = format!("{node}\nline 2\n");
         let args = ["answer", request, "--run", id, "--text", &text];
         let answer = dir.cli(&args, 0);
-        assert_eq!(
-            answer["data"],
-            json!({"accepted":true,"requestId":request,"needsResume":true})
-        );
+        let mut expected = json!({"accepted":true,"requestId":request,"needsResume":true});
+        if q == &requests[0] {
+            expected["remainingRequests"] = json!(1);
+            expected["nextRead"] = json!(["inbox", "--run", id]);
+        }
+        assert_eq!(answer["data"], expected);
         assert_eq!(dir.cli(&args, 0), answer);
         assert_eq!(
             dir.cli(&["answer", request, "--text", "other"], 2)["error"]["code"],
@@ -476,9 +482,22 @@ uses="b@1"
         let args = [&["logs", "--run", id, "--tail", "1"][..], scope].concat();
         let doc = dir.cli(&args, 0);
         assert!(!doc.to_string().contains("private-packet"));
-        assert_eq!(doc["data"][0]["kind"], "message");
-        assert_eq!(doc["data"][0]["line"], "ok");
-        assert_eq!(doc["data"][0]["attemptId"], "1:one:3");
+        let rows = doc["data"].as_array().unwrap();
+        let (last, earlier) = rows.split_last().unwrap();
+        assert_eq!(last["kind"], "message");
+        assert_eq!(last["line"], "ok");
+        assert_eq!(last["attemptId"], "1:one:3");
+        assert!(
+            earlier
+                .iter()
+                .all(|r| matches!(r["kind"].as_str(), Some("notice" | "gap")))
+        );
+        if scope == ["one"] {
+            assert!(earlier.iter().any(|r| r["attemptId"] == "1:one:2"
+                && r["status"] == "lost"
+                && r["historical"] == true));
+        }
+        assert!(!doc.to_string().contains("hidden-after-lost"));
     }
     for key in ["1:one:2", "1:one:3"] {
         let inspect = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
@@ -570,6 +589,43 @@ inputs.summary={type="object"}
     let run = dir.cli(&["run", "--workflow", "article"], 3);
     let status = &run["data"]["status"];
     assert_eq!(status["counts"]["repairs"]["write"], 1);
+    // Only the real pipes and retained files can expose late or mixed
+    // stderr from a previous attempt after the next one has succeeded.
+    let logs = dir.cli(&["logs", "review", "--tail", "1"], 0);
+    let rows = logs["data"].as_array().unwrap();
+    let refusal = rows.iter().position(|r| r["status"] == "rejected").unwrap();
+    let old = dir.cli(
+        &[
+            "logs",
+            "--run",
+            run["runId"].as_str().unwrap(),
+            "--attempt",
+            "1:review:1",
+            "--tail",
+            "0",
+        ],
+        0,
+    );
+    assert!(
+        old["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["historical"] == true && r["status"] == "rejected")
+    );
+    assert_eq!(rows[refusal]["attemptId"], "1:review:1");
+    assert_eq!(rows[refusal]["historical"], true);
+    assert!(
+        rows[refusal]["line"]
+            .as_str()
+            .unwrap()
+            .contains("accepted=false")
+    );
+    assert_eq!(rows.last().unwrap()["line"], "review version B");
+    assert_eq!(rows.last().unwrap()["attemptId"], "1:review:2");
+    assert_eq!(rows.iter().filter(|r| r["kind"] == "stderr").count(), 1);
+    let text = dir.start(&["logs", "review", "--tail", "1"]).wait(0);
+    assert!(text.find("История попытки").unwrap() < text.find("review version B").unwrap());
     let q = status["attention"][0]["requestId"].as_str().unwrap();
     let request = dir.cli(&["show", q], 0);
     assert_eq!(request["data"]["kind"], "approval");

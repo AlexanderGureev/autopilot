@@ -48,6 +48,10 @@ pub(crate) struct State {
     pub repairs: Map<usize>,
     pub turns: Map<Turn>,
     messages: Map<String>,
+    // The check process and Git confirmation of its copy are separate
+    // attempts. Keep the origin of the verdict until the edition changes.
+    #[serde(skip)]
+    check_attempts: Map<String>,
     pub requests: Map<Request>,
     pub decisions: Map<Answer>,
     pub latest: Map<Action>,
@@ -656,6 +660,10 @@ impl State {
             }));
         }
 
+        if plan.nodes[&id].check && super::development::producer(self.latest[&id].work.as_ref()) {
+            self.check_attempts.insert(id.clone(), attempt.into());
+        }
+
         let next = super::development::transition(plan, &self.latest[&id], outcome, diagnostics);
         let Next::Finish(outcome) = next else {
             if self.mode == Mode::Abandon {
@@ -775,6 +783,7 @@ impl State {
         self.recover.remove(id);
         self.evidence.remove(id);
         self.messages.remove(id);
+        self.check_attempts.remove(id);
         self.charged.remove(id);
         self.started.remove(id);
     }
@@ -830,10 +839,47 @@ impl State {
     fn limit(&mut self, plan: &Plan, id: &str, owner: &str) {
         let max = plan.nodes[owner].max_repairs;
         if self.repairs.get(owner).copied().unwrap_or_default() >= max {
+            let cause = if id == owner {
+                let Turn::Repair {
+                    repair,
+                    previous_outputs,
+                } = &self.turns[id]
+                else {
+                    unreachable!("repair turn is recorded before checking its budget")
+                };
+                repair
+                    .iter()
+                    .map(|f| {
+                        let version = previous_outputs
+                            .get(&f.output)
+                            .map_or(String::new(), |m| format!(" v{}", m.version));
+                        let verdict = if plan.nodes[&f.node_id].check {
+                            " accepted=false"
+                        } else {
+                            ""
+                        };
+                        let attempt = self
+                            .check_attempts
+                            .get(&f.node_id)
+                            .unwrap_or(&self.latest[&f.node_id].attempt_id);
+                        let message = f.message.lines().next().unwrap_or_default();
+
+                        format!(
+                            "{attempt}{verdict} · {}.{}{version} · {message}",
+                            f.attempt_id, f.output
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            } else {
+                let detail = self.work[id].detail.lines().next().unwrap_or_default();
+                format!("{} · {detail}", self.latest[id].attempt_id)
+            };
+
             self.nodes.insert(
                 id.into(),
                 Status::Failed {
-                    reason: format!("maxRepairs={max} exhausted"),
+                    reason: format!("{cause} · maxRepairs={max} exhausted"),
                 },
             );
         }

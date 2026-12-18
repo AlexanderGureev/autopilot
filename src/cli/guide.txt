@@ -19,7 +19,14 @@
 • ap get examples → ap get examples checks
 • ap get workflows → ap get workflows implement
 • ap get operations → ap get operations implementation@1
-Примеры встроены. Два последних списка проверяют TOML в текущем проекте.
+До создания проекта доступны ap get, команды, их карточки и examples.
+Для workflows и operations проверяется весь проект даже ради одной карточки.
+Сначала сохраните autopilot.toml в текущей папке и все упомянутые в нём
+вложенные процессы. Для report нужен workflows/submission.toml. Проверяются
+все workflows/*.toml. Без своих процессов каталог workflows можно не создавать.
+Git и модели для каталога не нужны.
+Справка относится к установленной версии. Для старого запуска сверяйте
+data.build.sha256 в ap status --run ID --json. Его обслуживает закреплённый CLI.
 Далее ID, ЗАДАЧА, ШАГ, A, Q и СПЕКА — места подстановки, не вводите их буквально.
 
 Собрать граф · ap get plan
@@ -50,18 +57,29 @@ maxRepairs = 1 у автора разрешает один общий возвр
 Работайте в корне Git на локальной ветке. Изучите git status и правила AGENTS.md.
 Минимальный проект
   ap get examples implement
+Чистый TOML в пустой папке с jq можно извлечь без меток файлов
+  ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]' > autopilot.toml
+Собственная проверка на копии дерева без навыков
+  ap get examples page
 Подготовка, рецензии и аудит
   ap get examples implement-heavy
 Перенесите настройки одного примера. Укажите в verify команду полной проверки.
-Проверьте её отдельно, подготовьте доверенный Codex CLI и навык impl с независимым
-ревью. По поручению владельца зафиксируйте в Git согласованную спеку с критериями
+Проверьте её отдельно и подготовьте доверенный Codex CLI. Навыки необязательны.
+Встроенный автор получает задание, базу и отдельное дерево. Укажите нужный навык
+в инструкциях проекта к заданию. У обычного agent выберите instruction или skill.
+Только источник specs задаёт Markdown и архив. Качество проверяют узлы проекта.
+В page операция external читает копию author.tree через inputs.subject, check = true
+требует accepted = true до verify. Команда verify проверяет и кандидата.
+По поручению владельца зафиксируйте в Git согласованную спеку с критериями
 в spec/actual/ и нужные файлы проекта. Возьмите доступный ID из списка
   ap available
-  ap add СПЕКА --workflow implement --dry-run
-Сверьте ветку, зависимости и порядок. Для недостающих зависимостей проверьте
+  ap add СПЕКА --dry-run
+Без --workflow используется процесс из execution.workflow. Для implement-heavy
+добавьте --workflow implement-heavy при просмотре и записи. В page убедитесь,
+что перед verify есть language. Сверьте ветку, зависимости и порядок. Для недостающих зависимостей проверьте
 предпросмотр с --with-deps. В начатой очереди ведущий процесс может выдать задачи
 сразу после записи. Получите поручение на такую работу заранее.
-  ap add СПЕКА --workflow implement
+  ap add СПЕКА
   ap queue
   ap plan
 После проверки плана по отдельному поручению начните очередь командой ap run.
@@ -94,7 +112,8 @@ executors или attemptIds из inspect. Для прямого checks это з
   ap inspect --run ID --attempt A --json
   ap logs --run ID --attempt A --follow
   ap events --run ID --timeline
-Сопоставьте исход процесса и решение движка. Перед публикацией проверьте секреты.
+Сопоставьте outcome исполнителя и decision движка. При отказе проверьте также
+turn.repair и причину перед maxRepairs. В logs история помечена по попыткам. Перед публикацией проверьте секреты.
 
 Ответить и продолжить · ap get answer и ap get resume
 При ожидании проверьте все запросы. Подставьте requestId нужного раунда вместо Q.
@@ -106,7 +125,9 @@ executors или attemptIds из inspect. Для прямого checks это з
   ap answer Q --run ID --file - --json
   ap answer Q --run ID --approve --json
   ap answer Q --run ID --reject --json
-accepted подтверждает запись ответа. При needsResume=true по поручению выполните
+accepted подтверждает запись ответа. При отказе в approval зависимые шаги
+остановлены. Проверьте status. Для пересмотра решения понадобится resume.
+Для продолжения при needsResume=true по поручению выполните
   ap resume --run ID
 Повторите status и inbox. При устаревшем запросе заново проверьте show.
 

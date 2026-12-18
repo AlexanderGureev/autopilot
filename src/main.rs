@@ -774,7 +774,12 @@ fn saved(
                         Failure::request(e)
                     }
                 })?;
-            json!({"requestId":request,"accepted":true,"needsResume":!session.closed() && (!live()? || session.state.paused())})
+            let mut response = json!({"requestId":request,"accepted":true,"needsResume":!session.closed() && (!live()? || session.state.paused())});
+            if session.answerable() && !session.state.requests.is_empty() {
+                response["remainingRequests"] = json!(session.state.requests.len());
+                response["nextRead"] = json!(["inbox", "--run", id]);
+            }
+            response
         }
         cmd => {
             let event = match cmd {

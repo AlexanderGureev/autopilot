@@ -4,6 +4,20 @@ use super::model::*;
 use super::ports::{segment, validate_schema, validate_value};
 use super::source::{Binding, Condition, Declaration, Project, Workflow, parse};
 
+impl Definition {
+    pub fn can_check(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::External { .. } | Operation::Agent { .. }
+        ) && self.contract.inputs.contains_key("subject")
+            && self
+                .contract
+                .outputs
+                .get("accepted")
+                .is_some_and(|schema| schema["type"] == "boolean")
+    }
+}
+
 pub(crate) struct Catalog {
     pub config: Project,
     pub notifications: Notifications,
@@ -222,14 +236,9 @@ impl Catalog {
                 return Err(format!("{id}: maxRepairs belongs to the producer"));
             }
             if node.check
-                && (!external
+                && (!def.can_check()
                     || node.when.is_some()
-                    || !matches!(node.inputs.get("subject"), Some(Binding::From { .. }))
-                    || def
-                        .contract
-                        .outputs
-                        .get("accepted")
-                        .is_none_or(|s| s["type"] != "boolean"))
+                    || !matches!(node.inputs.get("subject"), Some(Binding::From { .. })))
             {
                 return Err(format!(
                     "{id}: unconditional check requires subject reference and boolean accepted"

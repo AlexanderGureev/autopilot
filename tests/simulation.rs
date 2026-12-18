@@ -182,8 +182,21 @@ fn guide() {
             .filter(|arg| !arg.starts_with("operations "))
         {
             let mut args = vec!["get"];
-            args.extend(line.split_whitespace());
-            dir.start(&args).wait(0);
+            let (command, pipe) = line.split_once(" | ").unzip();
+            args.extend(command.unwrap_or(line).split_whitespace());
+            let output = dir.start(&args).wait(0);
+
+            if let Some(filter) = pipe {
+                assert_eq!(
+                    filter,
+                    r#"jq -erj '.data.files["autopilot.toml"]' > autopilot.toml"#
+                );
+                let example: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(
+                    example["data"]["files"]["autopilot.toml"],
+                    include_str!("../examples/implement/autopilot.toml")
+                );
+            }
         }
 
         for topic in ["run", "plan"] {
@@ -260,13 +273,35 @@ fn examples() {
             .unwrap()
             .contains("ap get examples report")
     );
+    let report = dir.cli(&["get", "examples", "report"], 0);
+    let needed = "workflows/submission.toml";
+    assert!(
+        report["data"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(needed)
+    );
+    dir.write(
+        "autopilot.toml",
+        report["data"]["files"]["autopilot.toml"].as_str().unwrap(),
+    );
+    let missing = dir.cli(&["get", "operations", "project.collect@1"], 2);
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(needed)
+    );
+    dir.write(needed, report["data"]["files"][needed].as_str().unwrap());
+    dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 5);
+    assert_eq!(list["data"].as_array().unwrap().len(), 6);
     for name in [
         "checks",
         "report",
         "implement",
+        "page",
         "implement-heavy",
         "conditions",
     ] {
@@ -422,6 +457,35 @@ fn queue_guide() {
         get("workflows", "wrap")["example"],
         "autopilot add СПЕКА --workflow wrap --dry-run"
     );
+    let source = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
+    dir.write(
+        "autopilot.toml",
+        &format!("{source}\n[operations.'nested@1']\nkind='workflow'\nworkflow='nested'"),
+    );
+    dir.write("workflows/nested.toml","version=1\ninputs=['subject']\noutputs.accepted={from='inner.accepted'}\n[[nodes]]\nid='inner'\nuses='project.arch-review@1'\ninputs.subject={from='input.subject'}");
+    assert!(get("operations", "nested@1")["checks"].is_null());
+    let check = get("operations", "project.arch-review@1");
+    let rule = check["checks"].as_str().unwrap();
+    assert!(
+        rule.contains("check = true")
+            && !rule.contains("maxRepairs =")
+            && !rule.contains("write.draft")
+    );
+    assert!(check["usage"].as_str().unwrap().contains("ap plan"));
+
+    for operation in ["project.arch-review@1", "implementation@1"] {
+        let card = get("operations", operation);
+        let continuation = card["continuation"].as_str().unwrap();
+        for key in [
+            "request.inputs",
+            "repair",
+            "previousOutputs.draft.value",
+            "requestId",
+            "answer",
+        ] {
+            assert!(continuation.contains(key));
+        }
+    }
     let verify = get("operations", "verification@1");
     assert_eq!(verify["inputs"]["subject"]["type"], "string");
     assert!(verify["example"].as_str().unwrap().contains("impl.tree"));

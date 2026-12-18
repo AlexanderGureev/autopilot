@@ -167,8 +167,21 @@ impl Session {
         );
 
         let mut rows = tail.rows();
-        for row in &mut rows {
-            row["directory"] = json!(directories[row["attemptId"].as_str().unwrap()]);
+        let mut git = Vec::new();
+        rows.retain_mut(|row| {
+            let id = row["attemptId"].as_str().unwrap();
+            if row["source"] == "git" {
+                git.push(id.to_owned());
+                if git.len() > 1 {
+                    return false;
+                }
+            }
+            row["directory"] = json!(directories[id]);
+            true
+        });
+        if git.len() > 1 {
+            let note = rows.iter_mut().find(|v| v["source"] == "git").unwrap();
+            note["attemptIds"] = json!(git);
         }
         Ok(rows)
     }

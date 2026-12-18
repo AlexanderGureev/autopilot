@@ -69,10 +69,22 @@ pub(crate) struct Attempt<'a> {
     pub source: Source<'a>,
     pub start: u64,
     pub result: Option<Completion<'a>>,
+    pub(super) confirmation: Option<Completion<'a>>,
     pub unknown: bool,
+    pub(super) historical: bool,
 }
 
 impl Attempt<'_> {
+    pub(super) fn diagnostics(&self, result: Completion) -> Value {
+        let mut data = json!(result.diagnostics);
+        if matches!(self.source, Source::Agent(_)) {
+            let d = data.as_object_mut().unwrap();
+            d.remove("stderr");
+            d.remove("stderrTail");
+        }
+        data
+    }
+
     pub fn end(&self) -> Option<u64> {
         self.result.and_then(|r| r.finished)
     }
@@ -223,6 +235,8 @@ impl Session {
                 source: Source::issued(plan, action),
                 start: self.history[index].time,
                 result: None,
+                confirmation: None,
+                historical: false,
                 unknown: self.state.unknown.get(&action.node_id) == Some(&action.attempt_id),
             });
         }
@@ -239,6 +253,39 @@ impl Session {
                 }
             }
             attempt.result = Some(result);
+        }
+        // For a checked copy the verdict is validated only on confirmation.
+        // Link that record back to the process that produced the response.
+        let mut confirmations = BTreeMap::new();
+        for attempt in attempts.iter_mut().rev() {
+            let node = &attempt.action.node_id;
+            attempt.historical = self
+                .state
+                .latest
+                .get(node)
+                .is_none_or(|a| a.attempt_id != attempt.action.attempt_id);
+            if !attempt.plan.nodes[node].check {
+                continue;
+            }
+            if attempt
+                .action
+                .work
+                .as_ref()
+                .is_some_and(|w| w.report.is_some())
+            {
+                confirmations.entry(node).or_insert(attempt.result);
+            } else if !matches!(attempt.source, Source::Git) {
+                attempt.confirmation = confirmations.remove(node).flatten();
+                if let Some(result) = attempt.confirmation
+                    && self
+                        .state
+                        .latest
+                        .get(node)
+                        .is_some_and(|a| a.attempt_id == result.id)
+                {
+                    attempt.historical = false;
+                }
+            }
         }
         attempts
     }
@@ -505,11 +552,9 @@ impl Session {
                 .get(node)
                 .map_or_else(|| json!({"status":"empty"}), |s| json!(s));
             data["recordedAt"] = json!(result.record.time);
-            data["diagnostics"] = json!(result.diagnostics);
-            if matches!(a.source, Source::Agent(_)) {
-                let d = data["diagnostics"].as_object_mut().unwrap();
-                d.remove("stderr");
-                d.remove("stderrTail");
+            data["diagnostics"] = a.diagnostics(result);
+            if let Some(problem) = a.problem() {
+                data["problem"] = problem;
             }
             data["exitCode"] = result.diagnostics.exit_code.map_or_else(
                 || json!({"status":"unknown","reason":"Код выхода не получен"}),

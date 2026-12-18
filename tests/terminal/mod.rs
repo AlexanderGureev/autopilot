@@ -528,6 +528,15 @@ if(!exists $req->{answer}){
     watch.input.write_all(b"G").unwrap();
     let bad = watch.expect("expected one external response");
     assert!(!bad.contains("hidden-json-value"));
+    let tail = dir
+        .start(&["logs", "external", "--run", run_id, "--tail", "1"])
+        .wait(0);
+    assert!(
+        tail.contains("1:external:2")
+            && tail.contains("expected one external response")
+            && !tail.contains("hidden-json-value")
+            && !tail.contains("external-live")
+    );
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
     run.finish(1);
