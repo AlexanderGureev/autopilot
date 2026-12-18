@@ -910,6 +910,9 @@ argv=["ask"]
             && retry.inspect_attempt(&step.attempts[1], "r", false, 0)["decision"]["status"]
                 == "succeeded"
     );
+    let logs = retry.logs("ask", 1, super::missing_output())?;
+    require!(logs.iter().any(|row| row["status"] == "rejected"
+        && row["line"].as_str().unwrap().contains("outputs.value")));
     let first = step.attempts[0].result.ok_or("missing refusal")?;
     require!(
         matches!(first.outcome, Outcome::Completed { .. })
@@ -995,7 +998,14 @@ argv=["ask"]
             && failure.1["nextRead"] == json!(["inspect", "left", "--run", "r", "--json"])
     );
     let cursor = s.history.len();
-    require!(s.logs("left", 1)?[0]["line"] == "last" && s.history.len() == cursor);
+    for path in ["1", "left"] {
+        let logs = s.logs(path, 1, super::missing_output())?;
+        require!(!json!(logs).to_string().contains("last") && s.history.len() == cursor);
+        require!(
+            logs.iter()
+                .any(|row| row["status"] == "failed" && row["kind"] == "notice")
+        );
+    }
     respond(
         &mut s,
         "right",

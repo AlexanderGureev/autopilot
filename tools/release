@@ -33,7 +33,7 @@ trap 'rm -rf "$stage"' EXIT
 cp "$bin" LICENSE README.md Cargo.lock "$stage/"
 for path in docs/guide.md docs/assets/banner.webp skills/autopilot/SKILL.md \
     scenarios/answers.toml scenarios/autopilot.toml \
-    scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
+    scenarios/workflows/conditions.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
     scenarios/workflows/pair.toml scenarios/workflows/review.toml \
     examples/checks/autopilot.toml examples/checks/workflows/checks.toml \
     examples/implement/autopilot.toml \

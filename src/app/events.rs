@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use serde_json::{Value, json};
 
-use super::activity::{Open, Output, Range};
+use super::activity::{Open, Output, Range, Tail};
 use super::steps::{Attempt, HIDDEN, Source, redact_recovery};
 use super::{Event, Intent, Record, Session};
 
@@ -19,7 +19,23 @@ struct Stream<'a> {
     prior: u64,
 }
 
-impl Stream<'_> {
+impl<'a> Stream<'a> {
+    fn new(attempt: Attempt<'a>, timeline: &Timeline, range: Range) -> Self {
+        let output = Output::new(timeline.run, &attempt, range, timeline.open);
+        let mut stream = Self {
+            prior: attempt.start,
+            attempt,
+            output,
+            pending: VecDeque::new(),
+        };
+
+        // Freeze the boundary of live files before any potentially slow write.
+        if stream.attempt.result.is_none() {
+            stream.pending = stream.output.batch(&stream.attempt, timeline.live);
+        }
+        stream
+    }
+
     fn fill(&mut self, live: bool) {
         while self.pending.is_empty() && self.output.more {
             self.pending = self.output.batch(&self.attempt, live);
@@ -87,6 +103,76 @@ impl Session {
         events
     }
 
+    pub fn logs(&self, name: &str, limit: usize, timeline: Timeline) -> Result<Vec<Value>, String> {
+        let attempts = self.attempts();
+        let (job, ids) = match self.selection(name) {
+            Ok(selection) => selection,
+            // A revision may have removed the original job or step.
+            Err(_)
+                if attempts
+                    .iter()
+                    .any(|a| a.plan.job(&a.action.node_id) == name) =>
+            {
+                (name.into(), super::Names::new())
+            }
+            Err(_) if attempts.iter().any(|a| a.action.node_id == name) => (
+                self.plan.job(name).into(),
+                super::Names::from([name.into()]),
+            ),
+            Err(e) => return Err(e),
+        };
+
+        let mut directories = super::Map::new();
+        let mut streams = Vec::new();
+        for attempt in attempts {
+            let node = &attempt.action.node_id;
+            let selected = if name == job {
+                job == self.plan.job_id || attempt.plan.job(node) == job
+            } else {
+                ids.contains(node)
+            };
+            if selected {
+                directories.insert(
+                    attempt.action.attempt_id.clone(),
+                    attempt
+                        .result
+                        .and_then(|r| r.diagnostics.directory.as_deref()),
+                );
+                streams.push(Stream::new(attempt, &timeline, Range::Tail(limit)));
+            }
+        }
+
+        let mut tail = Tail::new(limit);
+        let mut collect = |row| {
+            tail.push(row);
+            true
+        };
+        for (index, record) in self.history.iter().enumerate() {
+            drain(
+                &mut streams,
+                index,
+                record.time,
+                result(record),
+                timeline.live,
+                &mut collect,
+            );
+        }
+        drain(
+            &mut streams,
+            self.history.len(),
+            u64::MAX,
+            None,
+            timeline.live,
+            &mut collect,
+        );
+
+        let mut rows = tail.rows();
+        for row in &mut rows {
+            row["directory"] = json!(directories[row["attemptId"].as_str().unwrap()]);
+        }
+        Ok(rows)
+    }
+
     pub fn events(
         &self,
         filter: Option<&str>,
@@ -106,18 +192,7 @@ impl Session {
                 if filter.is_some_and(|key| key != id) || matches!(attempt.source, Source::Git) {
                     continue;
                 }
-                let output = Output::new(t.run, &attempt, Range::All, t.open);
-                let mut stream = Stream {
-                    prior: attempt.start,
-                    attempt,
-                    output,
-                    pending: VecDeque::new(),
-                };
-                // Freeze the boundary of live files before any potentially slow write.
-                if stream.attempt.result.is_none() {
-                    stream.pending = stream.output.batch(&stream.attempt, t.live);
-                }
-                streams.push(stream);
+                streams.push(Stream::new(attempt, t, Range::All));
             }
         }
 

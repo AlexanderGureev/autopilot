@@ -17,20 +17,20 @@ function workbench(root) {
   const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'implementation@1': { kind: 'agent', executor: 'codex', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' }, json: '{"executor":"codex","instruction":"Выполни $impl в request.workspace для request.inputs.spec на базе request.inputs.base. …","kind":"agent"}' },
+    'implementation@1': { kind: 'agent', executor: 'codex', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' } },
     'verification@1': { kind: 'local', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
     'git.candidate@1': { kind: 'local', inputs: { source: 'string' }, outputs: { commit: 'string' } },
     'git.deliver@1': { kind: 'local', inputs: { candidate: 'string' }, outputs: { commit: 'string' } }
   }
 
   const article = {
-    'project.write@1': { kind: 'agent', executor: 'codex', instruction: 'Подготовь статью и верни путь к файлу черновика.', outputs: { draft: 'artifact' } },
-    'project.review@1': { kind: 'agent', executor: 'claude', instruction: 'Проверь статью. Верни вердикт в outputs.accepted и замечания в message.', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
-    'project.facts@1': { kind: 'agent', executor: 'codex', instruction: 'Проверь факты в статье. Верни вердикт в outputs.accepted и замечания в message.', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
+    'project.write@1': { kind: 'agent', executor: 'codex', outputs: { draft: 'artifact' } },
+    'project.review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
+    'project.facts@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
     'project.approve@1': { kind: 'approval', inputs: { question: 'string', subject: 'artifact' }, outputs: { subject: 'artifact' } },
     'project.export@1': { kind: 'external', argv: ['export-report'], inputs: { document: 'artifact' } },
-    'project.collect@1': { kind: 'agent', executor: 'codex', instruction: 'Собери материал по теме из inputs.topic и верни его в outputs.notes.', inputs: { topic: 'string' }, outputs: { notes: 'string' } },
-    'project.compose@1': { kind: 'agent', executor: 'codex', instruction: 'Подготовь статью по материалам inputs.left и inputs.right. Сохрани черновик и верни путь в outputs.draft.', inputs: { left: 'string', right: 'string' }, outputs: { draft: 'artifact' } },
+    'project.collect@1': { kind: 'agent', executor: 'codex', inputs: { topic: 'string' }, outputs: { notes: 'string' } },
+    'project.compose@1': { kind: 'agent', executor: 'codex', inputs: { left: 'string', right: 'string' }, outputs: { draft: 'artifact' } },
     'project.submission@1': { kind: 'workflow', workflow: 'submission', inner: 'write', innerUses: 'project.compose@1', repairs: 1, inputs: { left: 'string', right: 'string' }, outputs: { draft: 'artifact' } }
   }
 
@@ -149,10 +149,10 @@ inputs.document = { from = "approve.subject" }
       resources: { gpu: 1 },
       spec: '010',
       operations: {
-        'project.arch-review@1': { kind: 'agent', executor: 'codex', instruction: 'Проверь архитектуру и границы модулей без правок. Верни outputs.accepted и замечания в message.', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
-        'project.perf-review@1': { kind: 'agent', executor: 'claude', instruction: 'Проверь производительность и расход памяти без правок. Верни outputs.accepted и замечания в message.', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
-        'project.audit@1': { kind: 'agent', executor: 'codex', instruction: 'Проверь архитектуру указанного коммита без правок. При блокере верни вопрос владельцу.', inputs: { commit: 'string' } },
-        'project.report@1': { kind: 'agent', executor: 'codex', instruction: 'Подготовь отчёт по переданной теме без изменения файлов.', inputs: { topic: 'string' } }
+        'project.arch-review@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
+        'project.perf-review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
+        'project.audit@1': { kind: 'agent', executor: 'codex', inputs: { commit: 'string' } },
+        'project.report@1': { kind: 'agent', executor: 'codex', inputs: { topic: 'string' } }
       },
       critic: 'performance',
       note: 'Цикл выделяет память на каждой итерации.',
@@ -639,49 +639,53 @@ commit = { from = "deliver.commit" }
 
   // Queue examples show only the assigned workflow, without the surrounding jobs.
   function planText(plan, preset, name) {
-    const json = op => op.json ?? JSON.stringify(Object.fromEntries(Object.entries({
-      argv: op.argv, executor: op.executor, instruction: op.instruction, kind: op.kind, workflow: op.workflow
-    }).filter(([, v]) => v !== undefined)))
+    const action = op => {
+      if (op.kind === 'workflow') return 'процесс ' + op.workflow
+      if (op.kind === 'approval') return 'согласование версии владельцем'
+      if (op.argv) return (op.kind === 'external' ? 'external  ' : '') + op.argv.join(' ')
+      return op.executor ?? 'локально'
+    }
+    const literal = value => {
+      const text = typeof value === 'string' ? value : JSON.stringify(value)
+      return escape(text.length > 96 ? text.slice(0, 96) + '…' : text)
+    }
     const label = ref => {
       const [id, output] = ref.split('.')
       const node = plan.byId.get(id)
       return node?.op.kind === 'workflow' ? `${id}/${node.op.inner}.${output}` : ref
     }
-    const quote = set => '{' + [...set].sort().map(v => JSON.stringify(v)).join(', ') + '}'
     const out = [
-      `<i>~/autopilot/${preset.directory}  •  ${name}@1</i>`,
-      preset.spec ? `<b>${assignment()} --dry-run</b>\n<i>Шаги задачи ${preset.spec} в очереди</i>` : `<b>autopilot plan --workflow ${name}</b>`,
-      `<i>maxParallel = ${preset.maxParallel}   resources = ${JSON.stringify(preset.resources ?? {}).replace(/":/g, '": ')}</i>`,
-      '<i>Программы могут изменять файлы проекта и обращаться к доступным системе ресурсам.</i>',
+      preset.spec ? `<b>${assignment()} --dry-run --json</b>\n<i>Шаги задачи ${preset.spec} из data.plan</i>` : `<b>autopilot plan --workflow ${name}</b>`,
+      `<i>План ${name}@1  ·  maxParallel = ${preset.maxParallel}</i>`,
+      `<i>Каталог  ~/autopilot/${preset.directory}</i>`,
       ''
     ]
-    const entries = []
 
-    for (const node of plan.nodes) {
-      const lines = [`<b>${node.id}</b>  [${node.uses}]`, `  ${escape(json(node.op))}`]
+    for (const id of plan.order) {
+      const node = plan.byId.get(id)
+      const lines = [`<b>${id}</b>  ${escape(action(node.op))}  [${node.uses}]${node.check ? '  ·  обязательная проверка' : ''}`]
       for (const [port, binding] of Object.entries(node.inputs).sort()) {
-        lines.push('from' in binding ? `  ${label(binding.from)} → ${node.id}.${port}` : `  <em>${escape(JSON.stringify(binding.value))}</em> → ${node.id}.${port}`)
+        lines.push('from' in binding ? `  ${label(binding.from)} → ${id}.${port}` : `  <em>«${literal(binding.value)}»</em> → ${id}.${port}`)
       }
-      for (const name of [...node.after].sort()) lines.push(`  ${name} → ${node.id} (after)`)
-      if (node.when) lines.push(`  ${label(node.when.from)} → ${node.id} (when == ${escape(JSON.stringify(node.when.eq))})`)
-      if (node.resources.length) lines.push(`  resources ${list(node.resources)}`)
-      if (node.waits.size) lines.push(`  waits for ${escape(quote(node.waits))}`)
-      if (node.op.kind === 'workflow') {
-        for (const output of Object.keys(node.op.outputs)) lines.push(`  ${node.id}/${node.op.inner}.${output} → ${node.id}.${output}`)
-        const inner = preset.operations[node.op.innerUses]
-        entries.push([`${node.id}/${node.op.inner}`, [`<b>${node.id}/${node.op.inner}</b>  [${node.op.innerUses}]`, `  ${escape(json(inner))}`,
-          ...Object.entries(node.inputs).sort().map(([port, b]) => `  ${escape(b.from ?? JSON.stringify(b.value))} → ${node.id}/${node.op.inner}.${port}`)]])
-      }
-      entries.push([node.id, lines])
-    }
+      for (const prev of [...node.after].sort()) lines.push(`  ${prev} → ${id} (after)`)
+      if (node.when) lines.push(`  ${label(node.when.from)} → ${id} (when == «${literal(node.when.eq)}»)`)
+      if (node.resources.length) lines.push(`  Ресурсы ${node.resources.join(', ')}`)
+      for (const dep of node.waits) if (!node.deps.has(dep)) lines.push(`  ${id} ждёт ${dep}`)
 
-    entries.sort((a, b) => a[0] < b[0] ? -1 : 1).forEach(([, lines]) => out.push(...lines, ''))
-    for (const [producer, checks] of plan.checksOf) {
-      const node = plan.byId.get(producer)
-      const shown = node.op.kind === 'workflow' ? `${producer}/${node.op.inner}` : producer
-      const output = plan.byId.get(checks[0]).inputs.subject.from.split('.')[1]
-      out.push(`review ${shown} maxRepairs=${node.budget} groups=[${escape(JSON.stringify(Object.fromEntries([...checks].sort().map(c => [c, output]))))}] repeat=${escape(quote(checks))}`)
+      if (node.op.kind === 'workflow') {
+        const inner = id + '/' + node.op.inner
+        for (const output of Object.keys(node.op.outputs)) lines.push(`  ${inner}.${output} → ${id}.${output}`)
+        lines.push(`<b>${inner}</b>  ${action(preset.operations[node.op.innerUses])}  [${node.op.innerUses}]`)
+        for (const [port, b] of Object.entries(node.inputs).sort()) lines.push(`  ${literal(b.from ?? b.value)} → ${inner}.${port}`)
+      }
+      if (plan.checksOf.has(id)) {
+        const author = node.op.kind === 'workflow' ? `${id}/${node.op.inner}` : id
+        lines.push(`  Проверки одной редакции  ${plan.checksOf.get(id).join(', ')}`)
+        lines.push(`  Замечания и предыдущий результат ↩ ${author}  ·  maxRepairs = ${node.budget}`)
+      }
+      out.push(...lines, '')
     }
+    out.push('<i>Программы могут изменять файлы проекта и использовать ресурсы системы.</i>')
     return out.join('\n')
   }
 
@@ -806,7 +810,7 @@ commit = { from = "deliver.commit" }
     }
     graph.classList.toggle('stale', !!error)
     runButton.disabled = !!error
-    planOut.innerHTML = error ? `<span class="err">${escape(error.message)}</span>\n<i>Справка — autopilot get plan</i>` : planText(plan, preset, workflowName())
+    planOut.innerHTML = error ? `<span class="err">${escape(error.message)}</span>` : planText(plan, preset, workflowName())
     status()
   }
 
@@ -1324,7 +1328,7 @@ commit = { from = "deliver.commit" }
       announcer.dataset.phase = 'error'
       announcer.textContent = 'План не собран: ' + error.message
       stateLine.className = 'state bad'
-      stateLine.innerHTML = `<b>✗ План не собран</b><span>${escape(error.message)}\nСправка — autopilot get plan</span>`
+      stateLine.innerHTML = `<b>✗ План не собран</b><span>${escape(error.message)}</span>`
       runButton.querySelector('span').textContent = 'Запустить'
       return
     }

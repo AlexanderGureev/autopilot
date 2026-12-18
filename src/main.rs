@@ -14,7 +14,6 @@ mod storage;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::Parser;
 use serde_json::{Value, json};
 
 use app::runs::{Destination, Route, Selection, Use};
@@ -27,9 +26,15 @@ fn execute(
     run_id: &mut Option<String>,
     context: &Context,
 ) -> Result<(u8, Value), Failure> {
-    if args.json && matches!(args.command, Command::Plan { graph: true, .. }) {
+    if let Command::Add {
+        specs,
+        replace: true,
+        ..
+    } = &args.command
+        && specs.len() != 1
+    {
         return Err(Failure::request(
-            "--json and --graph are mutually exclusive",
+            "--replace требует ровно одну спеку. Используйте ap add СПЕКА --replace",
         ));
     }
 
@@ -90,6 +95,10 @@ fn execute(
 
             Ok((0, data))
         }
+        Command::Help { command } => {
+            let text = cli::help::local(command.as_deref()).map_err(Failure::request)?;
+            Ok((0, Value::String(text)))
+        }
         Command::Saved(cmd) => saved(cmd, args.json, run_id, context),
         Command::Get { topic, name } => {
             let catalog = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
@@ -98,13 +107,14 @@ fn execute(
                 None
             };
 
-            let data = cli::get(
+            let data = cli::help::get(
                 topic.as_deref(),
                 name.as_deref(),
                 catalog.as_ref(),
                 simulation::scenarios::NAMES,
                 args.json,
-            )?;
+            )
+            .map_err(Failure::request)?;
 
             Ok((0, data))
         }
@@ -115,7 +125,7 @@ fn execute(
         } => {
             if !simulation::scenarios::NAMES.contains(&name.as_str()) {
                 return Err(Failure::request(format!(
-                    "unknown scenario {name}. See autopilot get simulate"
+                    "unknown scenario {name}. See autopilot get simulate --json"
                 )));
             }
 
@@ -155,7 +165,7 @@ fn execute(
                     Use::Create,
                     run_id,
                 )?;
-                let plan = catalog()?.plan(workspace, name, input.as_deref())?;
+                let plan = direct(workspace, name, input.as_deref())?;
                 if let Some((id, active)) = selected.current {
                     return existing(&plan, &id, &active, run_id);
                 }
@@ -177,14 +187,14 @@ fn execute(
                 return report(&session, &id, false);
             }
 
-            let plan = catalog()?.plan(workspace, name, input.as_deref())?;
+            let plan = direct(workspace, name, input.as_deref())?;
 
             match command {
                 Command::Plan { graph, .. } => {
                     if args.json {
                         Ok((0, json!(plan)))
                     } else {
-                        Ok((0, Value::String(cli::render(&plan, graph))))
+                        Ok((0, Value::String(cli::plan::render(&plan, graph))))
                     }
                 }
                 Command::Simulate { .. } => {
@@ -196,6 +206,12 @@ fn execute(
             }
         }
     }
+}
+
+fn direct(workspace: String, name: &str, input: Option<&str>) -> Result<app::Plan, Failure> {
+    let catalog = catalog()?;
+    cli::help::workflow(&catalog, name)?;
+    Ok(catalog.plan(workspace, name, input)?)
 }
 
 fn update(channel: Option<String>) -> Result<(u8, Value), Failure> {
@@ -242,19 +258,19 @@ fn main() -> ExitCode {
         };
     }
 
-    let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    let json_mode = argv
+    let argv: Vec<_> = std::env::args_os().collect();
+    let json_mode = argv[1..]
         .iter()
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--json");
-    let command = argv
+    let command = argv[1..]
         .iter()
         .find(|s| !s.to_string_lossy().starts_with('-'))
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "autopilot".into());
     let mut run_id = None;
 
-    let result = match Args::try_parse() {
+    let result = match cli::help::parse(argv) {
         Ok(Args {
             command: Command::Update { channel },
             ..
@@ -275,8 +291,8 @@ fn main() -> ExitCode {
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
             Ok((0, Value::String(e.to_string().trim_end().into())))
         }
-        Err(e) if e.exit_code() == 0 => Ok((0, Value::String(e.to_string()))),
-        Err(e) => Err(Failure::request(e.to_string())),
+        Err(e) if e.exit_code() == 0 => Ok((0, Value::String(e.to_string().trim_end().into()))),
+        Err(e) => Err(Failure::syntax(&command, e)),
     };
 
     cli::print_result(&command, json_mode, run_id, result).into()
@@ -639,9 +655,13 @@ fn saved(
             follow,
             ..
         } => {
+            let mut live = db.refresh(&id, &mut session).map_err(storage_error)?;
             if let Some(key) = attempt {
-                let mut live = db.refresh(&id, &mut session).map_err(storage_error)?;
                 let a = session.attempt(&key).map_err(Failure::request)?;
+                if follow && tail == 0 && a.output_done(live) {
+                    return Ok((0, Value::Null));
+                }
+
                 let mut reader = app::activity::Output::new(
                     &id,
                     &a,
@@ -676,9 +696,16 @@ fn saved(
                 })?;
                 Value::Null
             } else {
-                session
-                    .logs(node.as_deref().unwrap(), tail)
-                    .map_err(Failure::request)?
+                let timeline = app::events::Timeline {
+                    run: &id,
+                    live,
+                    open: read_output,
+                };
+                Value::Array(
+                    session
+                        .logs(node.as_deref().unwrap(), tail, timeline)
+                        .map_err(Failure::request)?,
+                )
             }
         }
         Control::Events {
@@ -902,7 +929,19 @@ fn queue(
     };
     let write = !matches!(usage, Use::Read | Use::Preview);
     let (mut db, incoming) = context.open(usage)?;
-    let target = git::scope(&root)?;
+    let target = match git::scope(&root) {
+        Ok(target) => target,
+        Err(reason) => {
+            if let Command::Add {
+                workflow: Some(name),
+                ..
+            } = &command
+            {
+                cli::help::workflow(&catalog()?, name)?;
+            }
+            return Err(reason.into());
+        }
+    };
     let selected = context.route(
         &mut db,
         incoming,
@@ -919,7 +958,7 @@ fn queue(
             command,
             Command::Remove { .. } | Command::Queue | Command::Available
         );
-        let selected = s.queue_catalog(check, catalog).map_err(Failure::request)?;
+        let selected = s.queue_catalog(check, catalog)?;
         (id, s, selected)
     } else {
         let c = catalog()?;
@@ -951,18 +990,13 @@ fn queue(
                 session.snapshot(&id, live, app::now()?, Some(read_output)),
             ));
         }
-        Command::Plan { input: Some(_), .. }
-        | Command::Run { input: Some(_), .. }
-        | Command::Simulate { input: Some(_), .. } => {
-            return Err(Failure::request("--input requires --workflow"));
-        }
         Command::Plan { graph, .. } => {
             return Ok((
                 0,
                 if json {
                     json!(session.plan)
                 } else {
-                    json!(cli::render(&session.plan, graph))
+                    json!(cli::plan::render(&session.plan, graph))
                 },
             ));
         }
@@ -1001,6 +1035,10 @@ fn queue(
             input,
             ..
         } => {
+            if let Some(name) = &workflow {
+                cli::help::workflow(&catalog, name)?;
+            }
+
             let items = if specs.is_empty() && !all {
                 app::specs::Inventory::default()
             } else {
@@ -1023,12 +1061,30 @@ fn queue(
         Command::Remove { id, abandon } => app::Edit::Remove { key: id, abandon },
         _ => return Err(Failure::request("expected queue command")),
     };
-    let plan = session.plan.propose(&session.state, &catalog, edit)?;
-    let before = session.queue_view();
+    let plan = session
+        .plan
+        .propose(&session.state, &catalog, edit)
+        .map_err(|reason| {
+            if adding {
+                format!("Изменение отклонено, ничего не записано. {reason}")
+            } else {
+                reason
+            }
+        })?;
     let after = plan.queue.as_ref().unwrap();
-    let delta = json!({"before":before,"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":target});
+    let started = session.state.begun();
+    let summary = (adding && !json).then(|| cli::plan::addition(q, after, !write, started));
+    let delta = if summary.is_none() {
+        json!({"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":target})
+    } else {
+        Value::Null
+    };
+    if adding && started && json && context.watched.is_none() {
+        eprintln!("{}", cli::ACTIVE_QUEUE);
+    }
+
     if write {
-        if adding && session.state.begun() && plan != session.plan {
+        if adding && started && plan != session.plan {
             app::runs::preflight(&plan).map_err(|e| Failure::execution("missing_tool", e))?;
         }
 
@@ -1041,10 +1097,13 @@ fn queue(
             .revise(&mut journal(&mut db), &id, plan, now)
             .map_err(storage_error)?;
         *run_id = Some(id);
+        if let Some(text) = summary {
+            return Ok((0, Value::String(text)));
+        }
         Ok((0, json!({"change":delta,"queue":session.queue_view()})))
-    } else if json {
-        Ok((0, json!({"change":delta,"plan":plan})))
+    } else if let Some(text) = summary {
+        Ok((0, Value::String(text)))
     } else {
-        Ok((0, json!(format!("{delta}\n{}", cli::render(&plan, false)))))
+        Ok((0, json!({"change":delta,"plan":plan})))
     }
 }

@@ -377,29 +377,32 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                     return Err(format!("split engine record: {rows:?}"));
                 }
             }
-            let mut timeline = Vec::new();
-            session.events(
-                None,
-                0,
-                Some(crate::app::events::Timeline {
-                    run: "r",
-                    live: false,
-                    open: |_, a, _| {
-                        let time = a.start;
-                        Ok(Box::new(move |_| crate::app::activity::Batch {
-                            entries: vec![crate::app::activity::Entry {
-                                time: Some(time),
-                                activity: crate::app::activity::Activity::Stdout("issued".into()),
-                            }],
-                            ..Default::default()
-                        }))
-                    },
-                }),
-                |v| {
-                    timeline.push(v);
-                    true
+            let output = || crate::app::events::Timeline {
+                run: "r",
+                live: false,
+                open: |_, a, _| {
+                    let time = a.start;
+                    Ok(Box::new(move |_| crate::app::activity::Batch {
+                        entries: vec![crate::app::activity::Entry {
+                            time: Some(time),
+                            activity: crate::app::activity::Activity::Stdout("issued".into()),
+                        }],
+                        ..Default::default()
+                    }))
                 },
-            );
+            };
+            let logs = session.logs("1", 1, output())?;
+            if logs.len() != 1
+                || logs[0]["attemptId"] != c.attempt_id
+                || logs[0]["kind"] != "stdout"
+            {
+                return Err(format!("unexpected shared tail: {logs:?}"));
+            }
+            let mut timeline = Vec::new();
+            session.events(None, 0, Some(output()), |v| {
+                timeline.push(v);
+                true
+            });
             if timeline[1]["attemptId"] != "1:A:1"
                 || timeline[2]["attemptId"] != "1:B:1"
                 || timeline[index + 2]["cursor"] != index + 1

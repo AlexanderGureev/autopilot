@@ -465,7 +465,7 @@ impl Session {
         }
     }
 
-    fn selection(&self, name: &str) -> Result<(String, super::Names), String> {
+    pub(super) fn selection(&self, name: &str) -> Result<(String, super::Names), String> {
         let job = name == self.plan.job_id
             || self.plan.queue.is_some()
                 && self.plan.nodes.contains_key(name)
@@ -588,55 +588,5 @@ impl Session {
         let mut data = json!({"jobId":job,"result":result,"mode":self.state.mode,"nodes":nodes});
         self.advise(&mut data, run, live, issue, Some(selected));
         Ok(data)
-    }
-
-    pub fn logs(&self, name: &str, tail: usize) -> Result<Value, String> {
-        let (job, ids) = self.selection(name)?;
-        let selected = |node: &str| {
-            if name == job {
-                job == self.plan.job_id || self.plan.job(node) == job
-            } else {
-                ids.contains(node)
-            }
-        };
-        let attempts = self
-            .issues()
-            .filter(|(_, _, a)| selected(&a.node_id))
-            .map(|(_, _, a)| a.attempt_id.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-
-        let mut lines = Vec::new();
-        for result in self.completions().rev() {
-            let super::steps::Completion {
-                id: attempt_id,
-                outcome,
-                diagnostics,
-                ..
-            } = result;
-            if !attempts.contains(attempt_id) {
-                continue;
-            }
-            let result = json!(outcome);
-            for text in [
-                diagnostics
-                    .stderr_tail
-                    .as_deref()
-                    .unwrap_or(&diagnostics.stderr),
-                diagnostics
-                    .stdout_tail
-                    .as_deref()
-                    .unwrap_or(&diagnostics.stdout),
-                result["message"].as_str().unwrap_or(""),
-            ] {
-                for line in text.lines().rev().take(tail - lines.len()) {
-                    lines.push(json!({"attemptId":attempt_id,"line":line,"directory":diagnostics.directory}));
-                }
-            }
-            if lines.len() == tail {
-                break;
-            }
-        }
-        lines.reverse();
-        Ok(json!(lines))
     }
 }

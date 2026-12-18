@@ -85,6 +85,8 @@ if ($codex) {
     print encode_json($_),"\n" for
         {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($reply)}},
         {type=>"turn.completed"};
+    # A long service-only suffix must not consume the visible tail.
+    print qq({"type":"token_count","hidden":"private-packet"}\n) x 4000 if $restoring;
 } else {
     # The combined stream is larger than the limit for an individual response.
     if ($answer) {

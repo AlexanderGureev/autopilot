@@ -786,7 +786,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 Checkout if mode == "drift" => fact(Fact::Changed("spec changed".into())),
                 Capture if mode == "changed-author" => fact(Fact::Changed("spec changed".into())),
                 Author if mode == "changed-author" => Outcome::Completed {
-                    message: "previous workflow diagnostic".into(),
+                    message: "previous workflow diagnostic\nsecond line".into(),
                     outputs: Map::new(),
                 },
                 Prepare
@@ -930,9 +930,9 @@ fn candidates(seed: u64) -> Result<Session, String> {
                                 .attempts
                                 .iter()
                                 .all(|a| a.action.attempt_id != prior)
-                            && s.logs("J1", 100)?.as_array().unwrap().iter().any(|l| {
+                            && s.logs("J1", 100, super::missing_output())?.iter().any(|l| {
                                 l["attemptId"] == prior
-                                    && l["line"] == "previous workflow diagnostic"
+                                    && l["line"] == "previous workflow diagnostic\nsecond line"
                             }),
                         "replacement crossed generation or erased logs",
                     )
@@ -1415,9 +1415,14 @@ fn edits(c: &Catalog) -> Result<(), String> {
     change(&mut renamed, c, edit)?;
     ensure(
         renamed
-            .logs("J1", 100)?
-            .to_string()
-            .contains("J1/architecture"),
+            .logs("J1", 100, super::missing_output())?
+            .iter()
+            .any(|row| {
+                row["attemptId"]
+                    .as_str()
+                    .unwrap()
+                    .contains("J1/architecture")
+            }),
         "job logs lost prior workflow",
     )?;
 
@@ -1481,6 +1486,14 @@ fn edits(c: &Catalog) -> Result<(), String> {
     )?;
     s.replay()?;
     let restored = Session::restore(s.plan.clone(), s.history.clone())?;
+    for scope in ["J1", "J1/impl", "queue"] {
+        let old = restored.logs(scope, 20, super::missing_output())?;
+        ensure(
+            old.iter()
+                .any(|r| r["attemptId"] == removed.attempt_id && r["kind"] == "notice"),
+            "lost removed assignment in logs",
+        )?;
+    }
     let past = restored.inspect_attempt(
         &restored.attempt(&removed.attempt_id)?,
         "run",

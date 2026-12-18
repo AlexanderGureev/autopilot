@@ -223,6 +223,10 @@ def direct():
     a, ma = watch(path, owner, old)
     assert not free(owner)
     switch(new)
+    assert run(path, "get")["data"].startswith("Autopilot " + new + "\n")
+    build = run(path, "status", "--run", owner)["data"]["build"]
+    assert build["version"] == old
+    assert build["sha256"] == hashlib.sha256(old_path.read_bytes()).hexdigest()
     b, mb = watch(path, owner, old)
     assert run(path, "run", "--workflow", "block", code=3)["runId"] == owner
     assert run(path, "stop", "--abandon", code=2)["error"]["code"] == "invalid_request"

@@ -44,7 +44,7 @@ pub(crate) fn launch<'a>(
                     Err(e) => report(&format!("Autopilot · {}\n", e.message)),
                 }
             } else {
-                eprint!("{}", super::launch_plan(&s.plan));
+                eprint!("{}", super::plan::render(&s.plan, false));
             }
         }
 

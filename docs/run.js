@@ -1157,19 +1157,23 @@ function runScreen(root) {
   function planItems() {
     const items = overview()
     items.push(['head', 'Связи всех задач'])
-    items.push(['text', BOLD, `План очереди  ·  задач ${sim.tasks.length}  ·  лимит параллельных шагов ${SLOTS}`])
+    items.push(['text', BOLD, `План очереди  ·  refs/heads/${BRANCH}  ·  задач ${sim.tasks.length}  ·  редакция 1  ·  autoMerge = true  ·  maxParallel = ${SLOTS}  ·  maxRetries = 0`])
     items.push(['text', MUTED, `Каталог  /Users/you/work/${PROJECT}`])
-    items.push(['text', MUTED, `inputs = {${sim.tasks.map(task => `"${task.id}/spec":"spec/actual/${task.spec}-${task.file}.md"`).join(',')}}`])
-    items.push(['text', MUTED, `target = refs/heads/${BRANCH}  revision = 1  autoMerge = true  order = [${sim.tasks.map(task => `"${task.id}"`).join(', ')}]`])
-    items.push(['text', MUTED, 'audits = {}  implementation = {"executor":"codex","maxRepairs":1,"prepare":null,"verify":["npm test"]}  resolve = None'])
     for (const task of sim.tasks) {
+      items.push(['text', MUTED, `Задача ${task.id}  ·  ${task.title}  ·  ${FLOW}  ·  приоритет ${task.index + 1}  ·  зависимости нет`])
+    }
+    items.push(['text', MUTED, `Доставка автоматически  ·  ${sim.tasks.map(task => task.id).join(' → ')}`])
+    items.push(['text', MUTED, 'Проверка  npm test  ·  предел доработок проекта 1'])
+    for (const task of sim.tasks) {
+      items.push(['text', PLAIN, `  ${task.id}/@base  локально  [@base]`])
       items.push(['text', PLAIN, `  ${task.id}           процесс ${FLOW}  [@workflow/${FLOW}]`])
       items.push(['text', MUTED, `  ${task.id}/@base.base → ${task.id}.base`])
       items.push(['text', MUTED, `  input.${task.id}/spec → ${task.id}.spec`])
       for (const step of STEPS.slice(1, -1)) {
-        const kind = step.who === 'git' ? '{"kind":"local"}' : `{"executor":"${step.who}","kind":"agent"}`
+        const kind = step.who === 'git' ? 'локально' : step.who
         items.push(['text', PLAIN, `  ${task.id}/${step.id}  ${kind}  [${step.uses}]`])
         items.push(['text', MUTED, `  ${step.about}`])
+        if (step.id === 'impl') items.push(['text', MUTED, `    Проверки одной редакции  ${task.id}/architecture ∥ ${task.id}/review  ·  maxRepairs = 1`])
         for (const need of NEEDS[step.id]) items.push(['text', MUTED, `  ${task.id}/${step.id} ждёт ${task.id}/${need === 'prepare' ? '@base' : need}`])
       }
     }

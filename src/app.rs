@@ -51,7 +51,7 @@ pub(crate) enum Delivery {
 pub(crate) use crate::core::{
     Action, Answer, Archive, Catalog, Diagnostics, Edit, Edition, Event, Fact, InputSchema, Intent,
     Map, Material, Names, Operation, Outcome, Phase, Plan, Project, Queue, Record, Resolved,
-    Status, Target, Turn, Work, Workflow, example,
+    Status, Target, Task as AgentTask, Turn, Work, Workflow, example,
 };
 
 pub(crate) trait Recovery {

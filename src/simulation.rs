@@ -240,3 +240,11 @@ impl Storage for Memory {
         Ok(())
     }
 }
+
+fn missing_output() -> crate::app::events::Timeline<'static> {
+    crate::app::events::Timeline {
+        run: "run",
+        live: false,
+        open: |_, _, _| Err("нет материалов".into()),
+    }
+}

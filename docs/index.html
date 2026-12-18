@@ -565,23 +565,19 @@ autopilot 0.1.2
 Чтобы команда autopilot запускала эту версию, выполните
   echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; ~/.zshrc
   export PATH="$HOME/.local/bin:$PATH"</samp>
-<samp data-cwd="…/examples/checks">/…/examples/checks  •  checks@1  •  задача 1
-maxParallel = 1   resources = {}
-inputs = {}
-Программы могут изменять файлы проекта и обращаться к доступным системе ресурсам.
-
-<u>format</u>  [project.format@1]
-  {"argv":["/bin/echo","format"],"kind":"command"}
-
-<u>test</u>  [project.test@1]
-  {"argv":["/bin/echo","test"],"kind":"command"}
-  format → test (after)
-  waits for {"format"}</samp>
+<samp data-cwd="…/examples/checks">План checks@1  ·  задача 1  ·  maxParallel = 1  ·  maxRetries = 0
+Каталог  /…/examples/checks
+  <u>format</u>  /bin/echo format  [project.format@1]  ·  Print the format step
+  <u>test</u>  /bin/echo test  [project.test@1]  ·  Print the test step
+    format → test (after)
+Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan --workflow=checks --json</samp>
 <samp>Полный отчёт — /…/tmp.autopilot/run.json
-/…/examples/checks  •  checks@1  •  задача 1
-<em>… тот же план перед выполнением</em>
-<ins>✓ Completed</ins>  ·  исполнителей 0
-1  checks  <ins>✓ Completed</ins></samp></pre>
+<em>… тот же план в stderr перед выполнением</em>
+RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс отсутствует  /…/examples/checks
+Выдано 0  Ожидание 0  Вопросы 0  Завершено 2/2
+<ins>✓ Completed</ins>  ·  checks  ·  выполнено шагов 2 из 2  ·  v…
+История → autopilot events --run 1797459601835728000-17993 --timeline
+Запуск закрыт. Продолжение не требуется.</samp></pre>
               <pre class="screenful"><code></code></pre>
             </div>
           </div>

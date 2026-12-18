@@ -423,7 +423,7 @@ impl Transcript {
 
             if let Some(error) = &self.feed.error {
                 tail.push(Item::Text(RED, format!("! Вывод недоступен · {error}")));
-                for row in a.fallback(self.feed.missing).iter().rev().take(2) {
+                for row in a.log_fallback(self.feed.missing).iter().rev().take(2) {
                     let name = row["kind"].as_str().unwrap();
                     let line = row["line"].as_str().unwrap();
                     tail.push(Item::Text(

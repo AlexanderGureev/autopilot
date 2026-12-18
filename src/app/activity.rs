@@ -213,6 +213,7 @@ impl Feed {
 }
 
 use super::steps::{HIDDEN, Source};
+use super::{Outcome, Status};
 
 impl Attempt<'_> {
     fn absent(&self, live: bool) -> Value {
@@ -227,15 +228,22 @@ impl Attempt<'_> {
         }
     }
 
-    pub fn fallback(&self, missing: [bool; 2]) -> Vec<Value> {
+    pub fn log_fallback(&self, missing: [bool; 2]) -> Vec<Value> {
+        self.fallback(missing, true)
+    }
+
+    fn fallback(&self, missing: [bool; 2], log: bool) -> Vec<Value> {
         let mut lines = Vec::new();
         let Some(result) = self.result else {
             return lines;
         };
         let d = result.diagnostics;
         let mut add = |kind: &str, text: &str| {
-            for line in text.lines() {
-                lines.push(json!({"kind":kind,"attemptId":result.id,"time":unknown("Из диагностики, без времени приёма"),"line":line,"source":"diagnostics"}));
+            let row = |line: &str| json!({"kind":kind,"attemptId":result.id,"time":unknown("Из диагностики, без времени приёма"),"line":line,"source":"diagnostics"});
+            if log && kind == "message" {
+                lines.push(row(text));
+            } else {
+                lines.extend(text.lines().map(row));
             }
         };
         if missing[0] {
@@ -243,11 +251,14 @@ impl Attempt<'_> {
                 (Source::Command(_), _) => {
                     add("stdout", d.stdout_tail.as_deref().unwrap_or(&d.stdout))
                 }
+                // A failed response can be an adapter error, already shown
+                // as a notice even if the session was known before validation.
+                (Source::Agent(_), Outcome::Failed { .. }) if log => {}
                 (
                     Source::Agent(_),
-                    super::Outcome::Completed { message, .. }
-                    | super::Outcome::Blocked { message }
-                    | super::Outcome::Failed { message },
+                    Outcome::Completed { message, .. }
+                    | Outcome::Blocked { message }
+                    | Outcome::Failed { message },
                 ) if d.session.is_some() => add("message", message),
                 _ => {}
             }
@@ -319,7 +330,7 @@ impl Attempt<'_> {
         }
         if let Some(entry) = last {
             data["lastActivity"] = entry.data(id);
-        } else if let Some(entry) = self.fallback(batch.missing).pop() {
+        } else if let Some(entry) = self.fallback(batch.missing, false).pop() {
             data["lastActivity"] = entry;
         }
 
@@ -336,12 +347,14 @@ impl Attempt<'_> {
 // One reader stays attached to the original files even if a new action is
 // issued for the node. A batch never crosses its captured file boundaries.
 pub(crate) struct Output {
+    log: bool,
     read: Option<Read>,
     pub more: bool,
     gap: Option<String>,
     hidden: bool,
     received: [bool; 2],
     seen: bool,
+    waiting: bool,
 }
 
 impl Output {
@@ -358,16 +371,36 @@ impl Output {
             }))
         };
         Self {
+            log: matches!(range, Range::Tail(_)),
             read,
             more: true,
             gap: None,
             hidden: false,
-            received: [false; 2],
-            seen: false,
+            received: [matches!(range, Range::Tail(0)); 2],
+            seen: matches!(range, Range::Tail(0)),
+            waiting: false,
         }
     }
 
     pub fn batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
+        let mut lines = self.read_batch(a, live);
+        if self.log {
+            if !self.more
+                && let Some(problem) = a.problem()
+            {
+                lines.push_back(problem);
+            }
+
+            for row in &mut lines {
+                if row["time"]["status"] == "unknown" {
+                    row["order"] = json!("unknown");
+                }
+            }
+        }
+        lines
+    }
+
+    fn read_batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
         let mut lines = VecDeque::new();
         let id = &a.action.attempt_id;
         let done = a.output_done(live);
@@ -402,7 +435,7 @@ impl Output {
         }
         if a.result.is_some() && batch.missing.iter().any(|v| *v) {
             let missing = std::array::from_fn(|i| batch.missing[i] && !self.received[i]);
-            let extra = a.fallback(missing);
+            let extra = a.fallback(missing, self.log);
             self.seen |= !extra.is_empty();
             lines.extend(extra);
             for (seen, lost) in self.received.iter_mut().zip(missing) {
@@ -415,8 +448,14 @@ impl Output {
                     "Ведущий процесс отсутствует, нужна сверка",
                     "unknown",
                 ));
-            } else if !self.seen {
-                let (status, message) = if self.gap.is_some() {
+            } else if !self.seen && (!self.waiting || done) {
+                let (status, message) = if done && self.log && matches!(a.source, Source::Agent(_))
+                {
+                    (
+                        "empty",
+                        "Нет видимых событий агента. Процесс мог завершиться до первого сообщения.",
+                    )
+                } else if self.gap.is_some() {
                     ("unknown", "Часть вывода недоступна")
                 } else if done {
                     ("empty", "Доступных записей вывода нет")
@@ -424,36 +463,88 @@ impl Output {
                     ("pending", "Ожидание вывода")
                 };
                 lines.push_back(notice(message, status));
-                self.seen = true;
+                self.waiting = true;
             }
         }
         lines
     }
 
     pub fn tail(&mut self, a: &Attempt, live: bool, limit: usize) -> Vec<Value> {
-        let mut rows = Vec::new();
-        if limit == 0 {
-            self.seen = true;
-        }
-        loop {
-            rows.extend(self.batch(a, live));
-            if !self.more {
-                break;
+        let mut tail = Tail::new(limit);
+        while self.more {
+            for row in self.batch(a, live) {
+                tail.push(row);
             }
         }
-        let mut left = limit;
-        rows.reverse();
-        rows.retain(|v| {
-            if matches!(v["kind"].as_str(), Some("gap" | "notice")) {
-                return true;
+        tail.rows()
+    }
+}
+
+impl Attempt<'_> {
+    fn problem(&self) -> Option<Value> {
+        let r = self.result?;
+        let id = &self.action.attempt_id;
+        let (status, label, reason) = match r.outcome {
+            Outcome::Unknown { message } => ("unknown", "Исход неизвестен, нужна сверка", message),
+            Outcome::Unstarted { message, .. } => ("unstarted", "Не удалось запустить", message),
+            Outcome::Lost { message } => ("lost", "Сессия потеряна", message),
+            Outcome::Failed { message } => ("failed", "Ошибка исполнителя", message),
+            _ => match r.record.changes.get(&self.action.node_id) {
+                Some(Status::Failed { reason }) => {
+                    ("rejected", "Движок отклонил результат", reason)
+                }
+                _ => return None,
+            },
+        };
+        let code = r
+            .diagnostics
+            .exit_code
+            .map_or(String::new(), |n| format!(" · exit {n}"));
+        let line = format!("{label}{code} · {reason}");
+        Some(json!({"kind":"notice","attemptId":id,"status":status,"line":line}))
+    }
+}
+
+// Diagnostics never displace activity. A damaged stream can emit the same
+// gap for every line, so keep one copy per attempt and reason.
+pub(super) struct Tail {
+    limit: usize,
+    entries: VecDeque<Value>,
+    notes: Vec<Value>,
+    gaps: std::collections::BTreeSet<(String, String)>,
+}
+
+impl Tail {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: VecDeque::new(),
+            notes: Vec::new(),
+            gaps: Default::default(),
+        }
+    }
+
+    pub fn push(&mut self, row: Value) {
+        match row["kind"].as_str() {
+            Some("gap") => {
+                if self.gaps.insert((
+                    row["attemptId"].as_str().unwrap().into(),
+                    row["line"].as_str().unwrap().into(),
+                )) {
+                    self.notes.push(row);
+                }
             }
-            if left == 0 {
-                return false;
+            Some("notice") => self.notes.push(row),
+            _ => {
+                self.entries.push_back(row);
+                if self.entries.len() > self.limit {
+                    self.entries.pop_front();
+                }
             }
-            left -= 1;
-            true
-        });
-        rows.reverse();
-        rows
+        }
+    }
+
+    pub fn rows(self) -> Vec<Value> {
+        self.entries.into_iter().chain(self.notes).collect()
     }
 }

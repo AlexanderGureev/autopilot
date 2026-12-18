@@ -472,6 +472,14 @@ uses="b@1"
     assert_eq!(restored["data"]["status"]["counts"]["attempts"], 5);
     let raw = dir.start(&["events", "--run", id, "--json"]).wait(0);
     assert!(raw.matches("hidden-after-lost").count() >= 2);
+    for scope in [&["one"][..], &["--attempt", "1:one:3"]] {
+        let args = [&["logs", "--run", id, "--tail", "1"][..], scope].concat();
+        let doc = dir.cli(&args, 0);
+        assert!(!doc.to_string().contains("private-packet"));
+        assert_eq!(doc["data"][0]["kind"], "message");
+        assert_eq!(doc["data"][0]["line"], "ok");
+        assert_eq!(doc["data"][0]["attemptId"], "1:one:3");
+    }
     for key in ["1:one:2", "1:one:3"] {
         let inspect = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
         let path = inspect["data"]["diagnostics"]["directory"]
@@ -480,6 +488,17 @@ uses="b@1"
         for delete in [false, true] {
             if delete {
                 fs::remove_dir_all(path).unwrap();
+            }
+            for scope in ["one", "1"] {
+                let rows = dir.cli(&["logs", scope, "--run", id], 0);
+                assert!(
+                    rows["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["attemptId"] == key)
+                );
+                assert!(!rows.to_string().contains("hidden-after-lost"));
             }
             for cmd in ["inspect", "logs", "events"] {
                 let mut args = vec![cmd, "--run", id, "--attempt", key];
@@ -941,6 +960,9 @@ sleep 120 unless -e "ok";
     assert_eq!(idle["data"]["executors"][0]["durationMs"], 0);
     assert!(paused["data"]["executors"].as_array().unwrap().is_empty());
     assert_eq!(paused["data"]["unknown"]["one"], "1:one:1");
+    let unknown = dir.cli(&["logs", "one", "--run", id], 0);
+    assert!(unknown.to_string().contains("Исход неизвестен"));
+    assert!(!unknown.to_string().contains("Ошибка исполнителя"));
     let recovered = view();
     assert_eq!(recovered["state"], "finished");
     assert_eq!(recovered["durationMs"]["status"], "unknown");
@@ -982,6 +1004,14 @@ fn invalid_provider(dir: &Sandbox) {
 use JSON::PP;
 if ($ARGV[0] eq "--help") { print "--print --output-format stream-json --verbose --json-schema --resume";exit }
 my $q=decode_json(do {local $/;<STDIN>})->{request};
+if ($q->{nodeId} eq "malformed") {
+    print encode_json({type=>"result",session_id=>"bad-reply",structured_output=>{response=>{status=>"invalid",message=>"visible-marker"}}});
+    exit 0;
+}
+if ($q->{nodeId} eq "silent") {
+    print STDERR "hidden-agent-stderr\n";
+    exit 19;
+}
 if ($q->{nodeId} eq "login" || $q->{nodeId} eq "denied") {
     print encode_json({type=>"result",is_error=>JSON::PP::true,
         api_error=>"no_credential",result=>"Not logged in - never-record-901487"});
@@ -1009,6 +1039,89 @@ kind="command"
 argv=["/bin/echo","ok"]
 "#,
     );
+    dir.write(
+        "workflows/silent.toml",
+        "version=1\n[[nodes]]\nid='silent'\nuses='provider@1'",
+    );
+    let failed = dir.cli(&["run", "--workflow", "silent"], 1);
+    let id = failed["runId"].as_str().unwrap();
+    let key = "1:silent:1";
+    let raw = || {
+        dir.start(&["events", "--run", id, "--attempt", key, "--json"])
+            .wait(0)
+    };
+    let original = raw();
+    assert!(original.contains("hidden-agent-stderr"));
+    assert!(
+        dir.start(&[
+            "logs",
+            "--run",
+            id,
+            "--attempt",
+            key,
+            "--tail",
+            "0",
+            "--follow",
+            "--json"
+        ])
+        .wait(0)
+        .is_empty()
+    );
+    let detail = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
+    let folder = detail["data"]["diagnostics"]["directory"].as_str().unwrap();
+    let hint = format!("ap events --run {id} --attempt {key} --json");
+    for remove in [false, true] {
+        if remove {
+            fs::remove_dir_all(folder).unwrap();
+        }
+        for scope in [&["silent"][..], &["1"], &["--attempt", key]] {
+            let args = [&["logs", "--run", id][..], scope].concat();
+            let doc = dir.cli(&args, 0);
+            for text in [doc.to_string(), dir.start(&args).wait(0)] {
+                assert!(!text.contains("hidden-agent-stderr"));
+                assert!(
+                    text.contains("exit 19")
+                        && text.contains("до первого сообщения")
+                        && text.contains(&hint),
+                    "{text}"
+                );
+            }
+            let rows = doc["data"].as_array().unwrap();
+            assert!(
+                rows.iter().all(|v| v["attemptId"] == key
+                    && matches!(v["kind"].as_str(), Some("notice" | "gap")))
+            );
+            assert_eq!(rows.iter().filter(|v| v["status"] == "failed").count(), 1);
+        }
+        terminal::silent_agent(dir, id);
+        assert_eq!(raw(), original);
+    }
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
+    dir.write(
+        "workflows/malformed.toml",
+        "version=1\n[[nodes]]\nid='malformed'\nuses='provider@1'",
+    );
+    let malformed = dir.cli(&["run", "--workflow", "malformed"], 1);
+    let id = malformed["runId"].as_str().unwrap();
+    let logs = || dir.cli(&["logs", "malformed", "--run", id, "--tail", "1"], 0);
+    let visible = logs();
+    assert_eq!(visible["data"][0]["line"], "visible-marker");
+    fs::remove_file(
+        std::path::Path::new(visible["data"][0]["directory"].as_str().unwrap()).join("stdout"),
+    )
+    .unwrap();
+    let after = logs();
+    assert!(
+        after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r["kind"].as_str(), Some("notice" | "gap")))
+    );
+    assert_eq!(after.to_string().matches("unknown variant").count(), 1);
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
     dir.write(
         "workflows/errors.toml",
         r#"version=1

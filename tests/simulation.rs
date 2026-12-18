@@ -10,6 +10,120 @@ use common::{Sandbox, validate};
 
 const PLAN: &[&str] = &["plan", "--workflow", "graph"];
 
+fn requests() {
+    let dir = Sandbox::new();
+    let rejected = |args: &[&str], code: &str, hint: &str| {
+        let (stdout, stderr) = dir.start(args).streams(2);
+        assert!(
+            stdout.is_empty() && stderr.contains(hint),
+            "{args:?} {stderr}"
+        );
+
+        let (out, err) = dir.start(&[args, &["--json"]].concat()).streams(2);
+        assert!(err.is_empty(), "{err}");
+        let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["error"]["code"], code, "{args:?}");
+        assert_eq!(doc["error"]["message"], stderr.trim_end());
+    };
+
+    for _ in 0..2 {
+        for (args, hint) in [
+            (
+                &["get", "workflow", "implement"][..],
+                "ap get workflows implement",
+            ),
+            (
+                &["get", "operation", "implementation@1"],
+                "ap get operations implementation@1",
+            ),
+            (&["get", "plan", "extra"], "ap get plan"),
+            (&["get", "unknown"], "get commands"),
+            (&["unknown"], "get commands"),
+            (&["plan", "--wrong"], "--wrong"),
+            (&["show"], "autopilot show <REQUEST>"),
+            (&["plan", "--workflow"], "autopilot plan"),
+            (&["plan", "--input", "x"], "--workflow"),
+            (&["add", "--replace"], "add --replace"),
+            (&["add", "--replace", "a", "b"], "--replace"),
+            (
+                &["add", "--workflow", "checks", "--with-deps"],
+                "--with-deps",
+            ),
+            (
+                &["add", "one", "--workflow", "checks", "--input", "x"],
+                "--input",
+            ),
+            (&["simulate", "--seed", "42"], "--scenario"),
+            (&["simulate", "--input", "x", "--seed", "42"], "--input"),
+            (
+                &[
+                    "simulate",
+                    "--scenario",
+                    "blocked-and-resume",
+                    "--seed",
+                    "42",
+                    "--input",
+                    "x",
+                ],
+                "--input",
+            ),
+            (
+                &["simulate", "--workflow", "checks", "--seed", "42"],
+                "--seed",
+            ),
+            (&["logs", "--follow"], "--attempt"),
+            (&["get", "examples", "missing"], "get examples"),
+        ] {
+            rejected(args, "invalid_request", hint);
+        }
+
+        let (_, hint) = dir.start(&["logs", "--follow"]).streams(2);
+        assert!(!hint.contains("<ID>"));
+        let (text, error) = dir.start(&["get", "workflow", "--", "--json"]).streams(2);
+        assert!(text.is_empty() && error.contains("ap get workflows -- --json"));
+        let error = dir.start(&["--json", "plan", "--graph"]).wait(2);
+        assert!(error.contains("invalid_request") && error.contains("--graph"));
+        assert!(!dir.home.path().join(".local").exists());
+        dir.write("autopilot.toml", "invalid TOML");
+    }
+
+    rejected(
+        &["get", "workflows", "missing"],
+        "invalid_project",
+        "autopilot.toml",
+    );
+    dir.copy("examples/checks");
+    for topic in ["workflows", "operations"] {
+        rejected(
+            &["get", topic, "missing"],
+            "invalid_request",
+            &format!("get {topic}"),
+        );
+        let list = dir.start(&["get", topic]).wait(0);
+        let hint = list.split("Карточка → ap ").nth(1).unwrap();
+        dir.start(&hint.split_whitespace().collect::<Vec<_>>())
+            .wait(0);
+    }
+    for command in ["plan", "run", "simulate", "add"] {
+        rejected(
+            &[command, "--workflow", "missing"],
+            "invalid_request",
+            "get workflows",
+        );
+    }
+    assert_eq!(dir.cli(&["history"], 0)["data"]["runs"], json!([]));
+    dir.write(
+        "workflows/checks.toml",
+        &include_str!("../examples/checks/workflows/checks.toml")
+            .replace("project.test@1", "missing@1"),
+    );
+    rejected(
+        &["plan", "--workflow", "missing"],
+        "invalid_project",
+        "workflows/checks.toml",
+    );
+}
+
 fn guide() {
     let dir = Sandbox::new();
     assert!(
@@ -17,6 +131,39 @@ fn guide() {
             .wait(0)
             .starts_with("Агенту — сначала autopilot get")
     );
+
+    let commands = dir.cli(&["get", "commands"], 0);
+    let root = dir.start(&["--help"]).wait(0);
+    let mut listed = root
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect::<Vec<_>>();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        commands["data"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>()
+    );
+    for (name, about) in commands["data"].as_object().unwrap() {
+        let page = dir.start(&[name, "--help"]).wait(0);
+        assert_eq!(page, dir.start(&["get", name]).wait(0));
+        assert_eq!(page, dir.start(&["help", name]).wait(0));
+        let purpose = about.as_str().unwrap();
+        assert!(!purpose.is_empty() && root.contains(purpose) && page.contains(purpose));
+        assert!(!page.contains("$defs") && page.contains("Пример"));
+        let detail = dir.cli(&["get", name], 0);
+        let sample = detail["data"]["example"].as_str().unwrap();
+        assert!(page.contains(sample));
+        let mut args = sample.split_whitespace().skip(1).collect::<Vec<_>>();
+        args.push("--help");
+        dir.start(&args).wait(0);
+    }
 
     for _ in 0..2 {
         for topic in [
@@ -29,6 +176,15 @@ fn guide() {
         assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
         assert!(guide.contains("plan --workflow checks") && guide.contains("after"));
         dir.cli(&["get"], 0);
+        for line in guide
+            .lines()
+            .filter_map(|line| line.strip_prefix("  ap get "))
+            .filter(|arg| !arg.starts_with("operations "))
+        {
+            let mut args = vec!["get"];
+            args.extend(line.split_whitespace());
+            dir.start(&args).wait(0);
+        }
 
         for topic in ["run", "plan"] {
             let help = dir.start(&["get", topic]).wait(0);
@@ -95,13 +251,29 @@ fn guide() {
 }
 
 fn examples() {
-    let list = Sandbox::new().cli(&["get", "examples"], 0);
+    let dir = Sandbox::new();
+    let article = dir.cli(&["get", "examples", "article"], 2);
+    assert_eq!(article["error"]["code"], "invalid_request");
+    assert!(
+        article["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ap get examples report")
+    );
+    let list = dir.cli(&["get", "examples"], 0);
 
-    for name in ["report", "implement", "implement-heavy", "conditions"] {
+    assert_eq!(list["data"].as_array().unwrap().len(), 5);
+    for name in [
+        "checks",
+        "report",
+        "implement",
+        "implement-heavy",
+        "conditions",
+    ] {
         let dir = Sandbox::new();
         let guide = dir.start(&["get"]).wait(0);
         assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
-        assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name} ")));
+        assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name}")));
         assert!(list["data"].as_array().unwrap().contains(&json!(name)));
 
         let sample = dir.cli(&["get", "examples", name], 0);
@@ -118,14 +290,60 @@ fn examples() {
             assert_eq!(config["git"]["autoMerge"].as_bool(), Some(false));
         }
 
+        let directory = sample["data"]["directory"].as_str().unwrap();
+        let page = dir.start(&["get", "examples", name]).wait(0);
+        assert!(page.contains(directory));
         for (path, text) in files {
-            dir.write(path, text.as_str().unwrap());
+            let shipped = Path::new(directory).join(path);
+            let body = fs::read_to_string(shipped).unwrap();
+            assert_eq!(text, &body);
+            assert!(page.contains(&format!("--- Файл {path} ---\n{body}")));
+            fs::create_dir_all(dir.root.path().join(path).parent().unwrap()).unwrap();
+            dir.write(path, &body);
         }
 
         let entry = dir.cli(&["get", "workflows", name], 0);
         assert_eq!(entry["data"]["name"], name);
         if entry["data"]["direct"] == true {
             let plan = dir.cli(&["plan", "--workflow", name], 0);
+            for graph in [false, true] {
+                let mut args = vec!["plan", "--workflow", name];
+                if graph {
+                    args.push("--graph");
+                }
+                let text = dir.start(&args).wait(0);
+                assert!(text.contains("maxParallel") && !text.contains("instruction"));
+
+                if name == "report" {
+                    let pos = |key: &str| text.find(key).unwrap();
+                    assert!(pos("left  codex") < pos("article/write  codex"));
+                    assert!(pos("right  codex") < pos("article/write  codex"));
+                    assert!(pos("article/write  codex") < pos("facts  codex"));
+                    assert!(pos("review  claude") < pos("approve  согласование"));
+                    assert!(pos("approve  согласование") < pos("export  external"));
+                    for fact in [
+                        "∥ right",
+                        "объединение",
+                        "article/write.draft → facts.subject",
+                        "maxRepairs = 1",
+                        "↩ article/write",
+                        "facts ∥ review",
+                        "approve.subject → export.document",
+                    ] {
+                        assert!(text.contains(fact), "{text}");
+                    }
+                    assert_eq!(text.matches("объединение").count(), 2, "{text}");
+                    assert!(!text.contains("Собери материал"));
+                } else if name == "conditions" {
+                    assert!(
+                        text.find("gate  external").unwrap() < text.find("A  external").unwrap()
+                    );
+                    assert!(
+                        text.contains("gate.text → A (when == «yes»)")
+                            && text.contains("B → C (after)")
+                    );
+                }
+            }
             if name == "report" {
                 assert_eq!(plan["data"]["reviews"]["article/write"]["maxRepairs"], 1);
                 assert_eq!(
@@ -189,9 +407,21 @@ fn queue_guide() {
     let get = |topic: &str, name: &str| dir.cli(&["get", topic, name], 0)["data"].clone();
     assert_eq!(
         get("workflows", "implement")["example"],
-        "autopilot add <спека> --workflow implement --dry-run"
+        "autopilot add СПЕКА --workflow implement --dry-run"
     );
     assert_eq!(get("workflows", "audit")["example"], "autopilot plan");
+    dir.write(
+        "autopilot.toml",
+        &format!(
+            "{}\n[operations.'wrapped@1']\nkind='workflow'\nworkflow='implement'",
+            include_str!("../examples/development/autopilot.toml")
+        ),
+    );
+    dir.write("workflows/wrap.toml","version=1\ninputs=['spec','base']\noutputs.commit={from='inner.commit'}\n[[nodes]]\nid='inner'\nuses='wrapped@1'\ninputs.spec={from='input.spec'}\ninputs.base={from='input.base'}");
+    assert_eq!(
+        get("workflows", "wrap")["example"],
+        "autopilot add СПЕКА --workflow wrap --dry-run"
+    );
     let verify = get("operations", "verification@1");
     assert_eq!(verify["inputs"]["subject"]["type"], "string");
     assert!(verify["example"].as_str().unwrap().contains("impl.tree"));
@@ -474,7 +704,7 @@ fn generated_toml() {
     fs::remove_file(dir.root.path().join("workflows/-graph.toml")).unwrap();
     dir.write(
         "workflows/caller.toml",
-        "version=1\ninputs=['a','b']\nnodes=[]",
+        "version=1\ninputs=['spec','base']\nnodes=[]",
     );
     let help = dir.cli(&["get", "workflows", "caller"], 0);
     let data = &help["data"];
@@ -719,6 +949,7 @@ fn scenarios() {
 }
 
 fn main() {
+    requests();
     guide();
     schemas();
     examples();
@@ -735,6 +966,22 @@ fn main() {
 fn review_plans() {
     let dir = Sandbox::new();
     dir.copy("examples/article");
+    let source = include_str!("../examples/article/workflows/report.toml");
+    dir.write(
+        "workflows/report.toml",
+        &source.replace("after = [\"review\", \"facts\"]", ""),
+    );
+    for cmd in ["plan", "run", "simulate"] {
+        let error = dir.cli(&[cmd, "--workflow", "report"], 2);
+        assert_eq!(error["error"]["code"], "invalid_project");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("workflows/report.toml")
+        );
+    }
+    dir.write("workflows/report.toml", source);
     let project = include_str!("../examples/article/autopilot.toml");
     let graph = include_str!("../examples/article/workflows/article.toml");
     let plan = ["plan", "--workflow", "article"];
@@ -922,10 +1169,66 @@ elsif($args!~/diff|ls-files/){die $args}
     .unwrap();
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
+    let error = dir.cli(&["add", "--workflow", "missing", "--dry-run"], 2);
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("get workflows")
+    );
+    let text = dir.start(&["add", "--all", "--dry-run"]).wait(0);
+    for part in [
+        "refs/heads/main",
+        "0 → 4",
+        "J1",
+        "001",
+        "task",
+        "не записаны",
+        "--json",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("# 001") && !text.contains('{'));
     let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
     assert!(!dir.home.path().join(".local").exists());
     let added = dir.cli(&["add", "--all"], 0);
     let id = added["runId"].as_str().unwrap();
+    let before = dir.cli(&["queue"], 0);
+    let same = dir.start(&["add", "001"]).wait(0);
+    assert!(same.contains("Без изменений") && same.contains("ap plan"));
+    let replacement = dir
+        .start(&[
+            "add",
+            "001",
+            "--replace",
+            "--workflow",
+            "implement-heavy",
+            "--dry-run",
+        ])
+        .wait(0);
+    assert!(replacement.contains("Замена  J1") && replacement.contains("implement-heavy"));
+    let (_, refusal) = dir
+        .start(&["add", "001", "--replace", "--after", "J1"])
+        .streams(2);
+    assert!(refusal.contains("отклонено"));
+    let report = dir
+        .start(&[
+            "add",
+            "--workflow",
+            "report",
+            "--input",
+            "x",
+            "--after",
+            "J1",
+            "--dry-run",
+        ])
+        .wait(0);
+    assert!(report.contains("без спеки") && report.contains("зависимости J1"));
+    assert_eq!(dir.cli(&["queue"], 0), before);
+    let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);
+    assert_eq!(err["error"]["code"], "invalid_request");
+    assert_eq!(dir.cli(&["queue"], 0), before);
     let status = dir.cli(&["status"], 0);
     assert_eq!(
         status["data"]["build"]["version"],
@@ -963,11 +1266,24 @@ elsif($args!~/diff|ls-files/){die $args}
         json!(["J1", "J2", "J3", "J4"])
     );
     assert_eq!(dir.cli(&["simulate"], 3)["data"]["plan"], plan["data"]);
-    assert!(
-        dir.start(&["plan", "--graph"])
-            .wait(0)
-            .contains("M1-1/audit")
-    );
+    for args in [&["plan"][..], &["plan", "--graph"]] {
+        let view = dir.start(args).wait(0);
+        for fact in [
+            "M1-1/audit",
+            "Барьер аудита M1-1",
+            "приоритет 4",
+            "J1 → J2 → J3 → J4",
+            "npm ci",
+            "vp run verify",
+            "autoMerge = true",
+        ] {
+            assert!(view.contains(fact), "{fact}");
+        }
+        assert!(
+            view.find("J4/deliver  локально").unwrap() < view.find("M1-1/audit  codex").unwrap()
+        );
+        assert!(!view.contains("instruction") && !view.contains("## Критерии"));
+    }
     assert!(
         dir.cli(&["plan", "--workflow", "report", "--input", "text"], 0)["data"]["queue"].is_null()
     );
@@ -980,6 +1296,11 @@ elsif($args!~/diff|ls-files/){die $args}
             "refs/heads/main"
         );
     }
+    dir.write("branch", "priority");
+    dir.cli(&["add", "001", "002", "--workflow", "implement-heavy"], 0);
+    dir.cli(&["move", "J2", "--first"], 0);
+    let graph = dir.start(&["plan", "--graph"]).wait(0);
+    assert!(graph.find("J2/deliver  локально").unwrap() < graph.find("J1  процесс").unwrap());
     dir.write("branch", "detached");
     dir.cli(&["add", "001"], 2);
     for command in ["status", "pause", "resume", "stop"] {

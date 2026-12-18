@@ -1,0 +1,132 @@
+Первый запуск · checks
+В пустой папке нужны только Autopilot и /bin/echo. Если ссылка ap не установлена,
+везде замените ap на autopilot. Команды с отступом копируйте по одной.
+  ap get examples checks
+  mkdir workflows
+Сохраните текст между метками каждого файла по указанному пути, без самих меток.
+  ap plan --workflow checks
+  ap simulate --workflow checks
+Проверьте две команды и порядок format → test. Симуляция ждёт stdout первого шага
+и возвращает 3. Программы ещё не запускались. По отдельному поручению выполните
+  ap run --workflow checks
+  ap status --workflow checks
+Ожидайте ✓ Completed и 2 из 2. Повторный run после успеха начнёт новый запуск.
+
+Где взять имена
+  ap get commands
+  ap get get
+Список → карточка (подставьте имя из списка)
+• ap get examples → ap get examples checks
+• ap get workflows → ap get workflows implement
+• ap get operations → ap get operations implementation@1
+Примеры встроены. Два последних списка проверяют TOML в текущем проекте.
+Далее ID, ЗАДАЧА, ШАГ, A, Q и СПЕКА — места подстановки, не вводите их буквально.
+
+Собрать граф · ap get plan
+В копии checks опишите действие в autopilot.toml под [operations."project.test@1"].
+У command задайте argv, у external — фиксированный argv и схемы портов, у agent —
+executor и instruction или skill. Проверьте карточку операции, например
+  ap get operations project.test@1
+В workflows/checks.toml задайте version = 1 и по [[nodes]] с уникальным id и uses
+для каждого шага. after = ["format"] требует успеха без передачи данных.
+Чтобы собрать другой граф, сохраните файлы одного примера в отдельной папке.
+Условные шаги и порядок
+  ap get examples conditions
+Параллельные ветки, проверки и согласование
+  ap get examples report
+У операции inputs.topic = { type = "string" } задаёт схему. В узле порт получает
+{ value = "История" } или { from = "left.notes" }. В conditions условие
+when = { from = "gate.text", eq = "yes" } защищает и источник, и читателя.
+В report независимые left и right собирают notes. Вложенный submission принимает
+их через inputs = ["left", "right"] и отдаёт outputs.draft = { from = "write.draft" }.
+Оба рецензента с check = true проверяют один subject и возвращают булев accepted.
+maxRepairs = 1 у автора разрешает один общий возврат. После доработки обе проверки
+начинаются заново. approve ждёт обеих, экспорт читает одобренную версию approve.subject.
+В папке report проверьте связи и разрешения перед настройкой исполнителей
+  ap plan --workflow report --graph
+  ap get operations project.export@1
+
+Разработать по спеке · ap get add
+Работайте в корне Git на локальной ветке. Изучите git status и правила AGENTS.md.
+Минимальный проект
+  ap get examples implement
+Подготовка, рецензии и аудит
+  ap get examples implement-heavy
+Перенесите настройки одного примера. Укажите в verify команду полной проверки.
+Проверьте её отдельно, подготовьте доверенный Codex CLI и навык impl с независимым
+ревью. По поручению владельца зафиксируйте в Git согласованную спеку с критериями
+в spec/actual/ и нужные файлы проекта. Возьмите доступный ID из списка
+  ap available
+  ap add СПЕКА --workflow implement --dry-run
+Сверьте ветку, зависимости и порядок. Для недостающих зависимостей проверьте
+предпросмотр с --with-deps. В начатой очереди ведущий процесс может выдать задачи
+сразу после записи. Получите поручение на такую работу заранее.
+  ap add СПЕКА --workflow implement
+  ap queue
+  ap plan
+После проверки плана по отдельному поручению начните очередь командой ap run.
+При autoMerge = false обновление ветки требует решения deliver по конкретной паре
+SHA. При true оно автоматическое. Приёмка критериев владельцем остаётся отдельной.
+
+Проверить до запуска · ap get simulate
+В проекте --workflow выбирает прямой процесс (при одном строковом входе передайте
+--input). Без него plan, simulate и run относятся к очереди текущей ветки Git.
+  ap plan --workflow checks
+  ap plan --workflow checks --graph
+  ap plan --workflow checks --json
+Это сводка, раскрываемая схема Markdown и полный проверенный план. При ошибке
+исправьте TOML и повторите plan. simulate останавливается у первого нужного ответа.
+Отдельно, даже вне проекта, проверьте готовый сценарий с заданными ответами
+  ap simulate --scenario blocked-and-resume --seed 42
+Код 0 означает совпадение с ожиданиями. Другие имена — ap get simulate --json.
+
+Принять управление · ap get status и ap get watch
+Из исходной папки выполните ap history. Скопируйте ID запуска или возьмите runId
+из JSON запуска. Для чтения по ID достаточно того же хранилища из любой папки.
+  ap status --run ID --json
+  ap wait --run ID
+  ap watch --run ID
+Сверьте workspace и target. wait ждёт внимания или завершения. q закрывает watch.
+Управляйте из workspace. Возьмите jobId и путь шага из плана, attemptId из
+executors или attemptIds из inspect. Для прямого checks это задача 1 и шаг format.
+  ap inspect ЗАДАЧА --run ID
+  ap logs ШАГ --run ID
+  ap inspect --run ID --attempt A --json
+  ap logs --run ID --attempt A --follow
+  ap events --run ID --timeline
+Сопоставьте исход процесса и решение движка. Перед публикацией проверьте секреты.
+
+Ответить и продолжить · ap get answer и ap get resume
+При ожидании проверьте все запросы. Подставьте requestId нужного раунда вместо Q.
+  ap inbox --run ID
+  ap show Q --run ID
+Сверьте вопрос, subject и revision с владельцем. Выберите только его ответ.
+Для question передайте дословный текст через stdin до EOF, для approval — явное
+решение. Никогда не принимайте решение за владельца.
+  ap answer Q --run ID --file - --json
+  ap answer Q --run ID --approve --json
+  ap answer Q --run ID --reject --json
+accepted подтверждает запись ответа. При needsResume=true по поручению выполните
+  ap resume --run ID
+Повторите status и inbox. При устаревшем запросе заново проверьте show.
+
+Если работа остановилась
+• Нет autopilot.toml — перейдите в корень проекта или откройте ap get examples.
+• Неверный выход — сверьте id.port, outputs и версию uses через ap get operations.
+• Нет исполнителя — проверьте PATH, права файла и требования ap get run.
+• Сбой до сообщения — ap get logs объясняет, что скрыто. Откройте inspect попытки.
+• Нужен ответ — проверьте inbox и show, см. ap get inbox.
+• После обрыва при live=false у начатого незакрытого запуска проверьте status.
+Сохраните материалы. ap resume --run ID сверит исход и может продолжить работу.
+При unknown проверьте возможные изменения файлов, Git и внешних систем до запроса
+разрешения на повтор. Одобрение может повторить эффект. Снова проверьте inbox.
+
+Краткий указатель
+• Все команды и назначение → ap get commands
+• Схемы проекта, процесса и плана → ap get plan --json
+• Схемы обмена с внешней программой → ap get run --json
+• Хронология и чувствительные полные события → ap get events
+• Восстановление закреплённой сборки → ap get update
+• Предпросмотр удаления истории → ap get clean
+С --json в stdout один документ версии 1 с data или error. У запуска есть runId.
+events, watch и logs --follow в машинном режиме выдают JSONL, по документу на строку.

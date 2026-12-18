@@ -167,8 +167,11 @@ pub(super) fn route(s: &Sandbox) {
             .len(),
         2
     );
-    let more = s.cli(&["add", "three"], 0);
-    assert_eq!(more["runId"], id);
+    let preview = s.start(&["add", "three", "--dry-run"]).wait(0);
+    assert!(preview.contains("J1, J2") && preview.contains("сразу выдать"));
+    let more = s.start(&["add", "three"]).wait(0);
+    assert!(more.contains("Изменения записаны") && more.contains("сразу выдать"));
+    assert_eq!(s.cli(&["queue"], 0)["runId"], id);
     assert_eq!(s.cli(&["run"], 3)["runId"], id);
     s.write("J1.txt", "owner content");
     s.write("unrelated", "draft");
@@ -200,7 +203,16 @@ pub(super) fn route(s: &Sandbox) {
 
     let logs = s.cli(&["logs", "J1", "--tail", "2"], 0);
     let rows = logs["data"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| !matches!(r["kind"].as_str(), Some("gap" | "notice")))
+            .count(),
+        2
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["kind"] == "notice" && r["status"] == "notApplicable")
+    );
     assert!(
         rows.iter()
             .all(|r| r["attemptId"].as_str().unwrap().starts_with("J1:"))

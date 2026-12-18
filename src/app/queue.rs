@@ -20,14 +20,6 @@ impl Session {
             .iter()
             .filter_map(|j| j.spec_id().map(String::from))
             .collect();
-        if add.replace && add.specs.len() != 1
-            || add.input.is_some() && (!add.specs.is_empty() || add.all)
-            || add.with_deps && add.specs.is_empty() && !add.all
-        {
-            return Err(
-                "expected add <spec> [--replace] or standalone --workflow [--input]".into(),
-            );
-        }
 
         let mut specs = Vec::new();
         let mut selected = Names::new();

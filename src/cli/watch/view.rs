@@ -594,7 +594,7 @@ impl Browser {
         } else if let Page::Session(view) = &mut self.page {
             view.render(&frame, space, id, open, &self.selected, &mut self.scroll)
         } else {
-            let (title, note, items) = self.page_items(&frame, id);
+            let (title, note, items) = self.page_items(&frame, id, open);
             let rows = pages::paint(&items, c);
             let count = space.saturating_sub(2);
             self.scroll = self.scroll.min(rows.len().saturating_sub(count));
@@ -985,14 +985,25 @@ impl Browser {
             });
         }
 
-        if gap {
+        if matches!(self.prompt, Some(Prompt::Command(_)))
+            && s.state.begun()
+            && s.plan.queue.is_some()
+            && String::from_utf8_lossy(&self.line)
+                .split_whitespace()
+                .next()
+                == Some("add")
+        {
+            let mut warning = c.line();
+            warning.put(GOLD, "  :add может сразу выдать работу без run");
+            vec![warning.finish(), line.finish()]
+        } else if gap {
             vec![String::new(), line.finish()]
         } else {
             vec![line.finish()]
         }
     }
 
-    fn page_items(&self, frame: &Frame, run: &str) -> (String, String, Vec<Item>) {
+    fn page_items(&self, frame: &Frame, run: &str, open: Open) -> (String, String, Vec<Item>) {
         let s = frame.s;
         let node = &self.selected;
         match &self.page {
@@ -1015,7 +1026,7 @@ impl Browser {
             Page::Details => (
                 label(s, node, frame.heading),
                 String::new(),
-                pages::details(frame, node).unwrap_or_else(|e| vec![Item::Text(RED, e)]),
+                pages::details(frame, node, open).unwrap_or_else(|e| vec![Item::Text(RED, e)]),
             ),
             Page::Help => (
                 "Клавиши".into(),

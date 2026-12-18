@@ -266,6 +266,28 @@ pub(super) fn agents(dir: &Sandbox) {
         assert_eq!(records[0]["callId"], call, "{logs}");
         assert!(!logs.to_string().contains("never-record-901487"));
     }
+    let timeline = dir
+        .start(&["events", "--timeline", "--run", id, "--json"])
+        .wait(0);
+    let last = timeline
+        .lines()
+        .filter_map(|line| {
+            let mut doc: serde_json::Value = serde_json::from_str(line).unwrap();
+            let row = doc["data"].take();
+            matches!(row["kind"].as_str(), Some("message" | "tool" | "result")).then_some(row)
+        })
+        .next_back()
+        .unwrap();
+    let broad = dir.cli(&["logs", "1", "--run", id, "--tail", "1"], 0);
+    let mut visible = broad["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| !matches!(r["kind"].as_str(), Some("notice" | "gap")));
+    let row = visible.next().unwrap();
+    assert!(visible.next().is_none() && row.get("directory").unwrap().is_null());
+    assert_eq!(row["attemptId"], last["attemptId"]);
+    assert_eq!(row["callId"], last["callId"]);
     dir.write("finish-line", "");
     watch.input.write_all(b"G").unwrap();
     watch.expect("piece complete");
@@ -511,8 +533,8 @@ if(!exists $req->{answer}){
     run.finish(1);
 
     let facts = || {
-        ["status", "inspect", "events", "logs"].map(|cmd| match cmd {
-            "inspect" | "logs" => dir.cli(&[cmd, "script"], 0),
+        ["status", "inspect", "events"].map(|cmd| match cmd {
+            "inspect" => dir.cli(&[cmd, "script"], 0),
             "events" => serde_json::Value::String(dir.start(&["events", "--json"]).wait(0)),
             _ => dir.cli(&[cmd, "--workflow", "streams"], 0),
         })
@@ -533,6 +555,21 @@ if(!exists $req->{answer}){
             .ends_with(b"last-no-newline")
     );
     fs::remove_file(path.join("activity")).unwrap();
+    let unknown = dir.cli(&["logs", "script"], 0);
+    assert!(
+        unknown["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["line"] == "last-no-newline" && r["order"] == "unknown")
+    );
+    assert!(
+        unknown["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "gap")
+    );
 
     let mut saved = Terminal::open(dir, &["watch", "--workflow", "streams"]);
     saved.expect("Сессия");
@@ -609,4 +646,23 @@ if(!exists $req->{answer}){
     assert!(view.find("warning-without-newline").unwrap() < view.find("later-stdout").unwrap());
     failed.input.write_all(b"q").unwrap();
     failed.finish(0);
+}
+
+// Only a PTY exercises the actual details page, including wrapped notices.
+pub(super) fn silent_agent(dir: &Sandbox, run: &str) {
+    let mut view = Terminal::open(dir, &["watch", "--run", run]);
+    view.expect("Сессия");
+    view.input.write_all(b"d").unwrap();
+    let text = view.expect("exit 19");
+    assert!(!text.contains("hidden-agent-stderr"));
+    view.input.write_all(&[b'j'; 20]).unwrap();
+    let rest = if text.contains("ap events --run") {
+        text
+    } else {
+        view.expect("ap events --run")
+    };
+    assert!(!rest.contains("hidden-agent-stderr"));
+    view.input.write_all(b"q").unwrap();
+    view.expect("\x1b[?1049l");
+    view.finish(0);
 }

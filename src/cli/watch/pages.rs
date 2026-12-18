@@ -2,7 +2,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::frame::*;
 use super::paint::*;
-use crate::cli::render;
+use crate::cli::plan::render;
 
 // Text pages are lists of items, so labels, values and sections share one
 // rhythm and wrap with a hanging indent.
@@ -239,7 +239,10 @@ pub(super) fn help(driver: bool, queue: bool) -> Vec<Item> {
     if queue {
         items.extend([
             Item::Head("Команды очереди".into()),
-            Item::Key(":add 010", "Добавить задачу"),
+            Item::Key(
+                ":add 010",
+                "Добавить задачу. Возможна немедленная выдача без run",
+            ),
             Item::Key(":move J2 --first", "Поднять задачу в очереди"),
             Item::Key(":remove J2", "Снять задачу"),
         ]);
@@ -328,7 +331,11 @@ pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) 
     ("Вопрос".into(), label(frame.s, node, frame.heading), items)
 }
 
-pub(super) fn details(frame: &Frame, id: &str) -> Result<Vec<Item>, String> {
+pub(super) fn details(
+    frame: &Frame,
+    id: &str,
+    open: crate::app::activity::Open,
+) -> Result<Vec<Item>, String> {
     let s = frame.s;
     let data = s.inspect(id, frame.status["runId"].as_str().unwrap(), frame.live)?;
     let info = &data["nodes"][id];
@@ -427,15 +434,21 @@ pub(super) fn details(frame: &Frame, id: &str) -> Result<Vec<Item>, String> {
         }
     }
 
-    let logs = s.logs(id, 10)?;
-    if let Some(entries) = logs.as_array().filter(|entries| !entries.is_empty()) {
-        items.push(Item::Head("Журнал".into()));
-        items.extend(
-            entries
-                .iter()
-                .filter_map(|entry| entry["line"].as_str())
-                .map(|line| Item::Text(MUTED, line.to_owned())),
-        );
+    let timeline = crate::app::events::Timeline {
+        run: frame.status["runId"].as_str().unwrap(),
+        live: frame.live,
+        open,
+    };
+    let logs = s.logs(id, 10, timeline)?;
+    if !logs.is_empty() {
+        items.push(Item::Head(
+            "Журнал · команды и сообщения могут содержать секреты".into(),
+        ));
+        for mut entry in logs {
+            crate::cli::observation::log(frame.status["runId"].as_str().unwrap(), &mut entry);
+            let line = crate::cli::observation::line(&entry);
+            items.extend(line.lines().map(|line| Item::Text(MUTED, line.to_owned())));
+        }
     }
     Ok(items)
 }

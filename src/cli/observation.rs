@@ -337,6 +337,22 @@ pub(super) fn inspect(data: &Value) -> String {
     safe(&text)
 }
 
+pub(super) fn log(run: &str, row: &mut Value) {
+    if row["kind"] != "notice"
+        || !matches!(
+            row["status"].as_str(),
+            Some("unknown" | "lost" | "failed" | "unstarted" | "rejected")
+        )
+    {
+        return;
+    }
+    let id = row["attemptId"].as_str().unwrap();
+    let line = row["line"].as_str().unwrap();
+    row["line"] = Value::String(format!(
+        "{line}\nПричина в JSON — ap inspect --run {run} --attempt {id} --json\nПолные события могут содержать чувствительные данные и соседние действия.\nap events --run {run} --attempt {id} --json"
+    ));
+}
+
 pub(super) fn line(v: &Value) -> String {
     let mut text = String::new();
     if let Some(cursor) = v["cursor"].as_u64() {
@@ -385,6 +401,9 @@ pub(super) fn line(v: &Value) -> String {
         }
         if v["clockSkew"] == true {
             text.push_str("  расхождение часов");
+        }
+        if v["order"] == "unknown" {
+            text.push_str("  общий порядок неизвестен");
         }
         if v["source"] == "diagnostics" {
             text.push_str("  из диагностики");
