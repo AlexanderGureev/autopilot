@@ -92,12 +92,17 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
     items.push(field(
         "Исполнители",
         format!(
-            "{} из {}  ·  попыток {}",
+            "{} из {}",
             frame.count("active"),
-            plan.execution.max_parallel,
-            frame.count("attempts")
+            plan.execution.max_parallel
         ),
     ));
+    items.push(field("Шагов в плане", frame.count("nodes").to_string()));
+    items.push(field(
+        "Действия",
+        crate::cli::observation::issued(frame.count("attempts")),
+    ));
+
     if let Some(reason) = st["reason"].as_str() {
         items.push(Item::Field("Причина".into(), tone, reason.into()));
     }

@@ -355,6 +355,7 @@ pub(crate) struct Output {
     received: [bool; 2],
     seen: bool,
     waiting: bool,
+    shown: Shown,
 }
 
 impl Output {
@@ -379,14 +380,15 @@ impl Output {
             received: [matches!(range, Range::Tail(0)); 2],
             seen: matches!(range, Range::Tail(0)),
             waiting: false,
+            shown: Shown::default(),
         }
     }
 
-    pub fn batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
+    pub(super) fn batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
         let mut lines = self.read_batch(a, live);
         if self.log {
             if !self.more
-                && let Some(problem) = a.problem()
+                && let Some(problem) = a.notice()
             {
                 lines.push_back(problem);
             }
@@ -481,16 +483,58 @@ impl Output {
                 tail.push(row);
             }
         }
-        tail.rows()
+        let mut rows = tail.rows();
+        for row in &mut rows {
+            self.shown.present(row, a.rejection());
+        }
+        rows
+    }
+
+    pub fn follow(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
+        let mut rows = self.batch(a, live);
+        for row in &mut rows {
+            self.shown.present(row, a.rejection());
+        }
+        rows
     }
 }
 
-impl Attempt<'_> {
-    pub fn problem(&self) -> Option<Value> {
+// Keep just the last message actually delivered for this attempt. The
+// shared tail can evict it even after its own stream has finished.
+#[derive(Default)]
+pub(super) struct Shown {
+    message: Option<String>,
+}
+
+impl Shown {
+    pub fn present(&mut self, row: &mut Value, rejection: Option<&str>) {
+        if row["kind"] == "message" {
+            self.message = row["line"].as_str().map(str::to_owned);
+        } else if row["kind"] == "notice" && row["status"] == "rejected" {
+            include_feedback(row, rejection, self.message.as_deref());
+        }
+    }
+}
+
+fn include_feedback(row: &mut Value, rejection: Option<&str>, shown: Option<&str>) {
+    if let Some(message) = rejection
+        && Some(message) != shown
+    {
+        row["line"] = json!(format!("{} · {message}", row["line"].as_str().unwrap()));
+    }
+}
+
+impl<'a> Attempt<'a> {
+    pub fn rejection(&self) -> Option<&'a str> {
         let r = self.result?;
-        let id = &self.action.attempt_id;
         let node = &self.action.node_id;
-        let decision = r.record.changes.get(node);
+        let Outcome::Completed { outputs, message } = r.outcome else {
+            return None;
+        };
+        if !self.plan.nodes[node].check || outputs.get("accepted") != Some(&Value::Bool(false)) {
+            return None;
+        }
+
         let checks_copy = self
             .plan
             .queue
@@ -501,30 +545,47 @@ impl Attempt<'_> {
         } else {
             Some(r)
         };
+        confirmed
+            .filter(|c| {
+                !c.withdrawn
+                    && matches!(c.outcome, Outcome::Completed { .. })
+                    && !matches!(
+                        c.record.changes.get(node),
+                        Some(Status::Failed { .. } | Status::Cancelled)
+                    )
+            })
+            .map(|_| message.as_str())
+    }
+
+    pub fn problem(&self, shown: Option<&str>) -> Option<Value> {
+        let mut row = self.notice()?;
+        include_feedback(&mut row, self.rejection(), shown);
+        Some(row)
+    }
+
+    fn notice(&self) -> Option<Value> {
+        let r = self.result?;
+        let id = &self.action.attempt_id;
+        let node = &self.action.node_id;
+        let decision = r.record.changes.get(node);
         let (status, label, reason) = match r.outcome {
-            Outcome::Unknown { message } => ("unknown", "Исход неизвестен, нужна сверка", message),
-            Outcome::Unstarted { message, .. } => ("unstarted", "Не удалось запустить", message),
-            Outcome::Lost { message } => ("lost", "Сессия потеряна", message),
-            Outcome::Failed { message } => ("failed", "Ошибка исполнителя", message),
+            Outcome::Unknown { message } => {
+                ("unknown", "Исход неизвестен, нужна сверка", Some(message))
+            }
+            Outcome::Unstarted { message, .. } => {
+                ("unstarted", "Не удалось запустить", Some(message))
+            }
+            Outcome::Lost { message } => ("lost", "Сессия потеряна", Some(message)),
+            Outcome::Failed { message } => ("failed", "Ошибка исполнителя", Some(message)),
             Outcome::Fact {
                 fact: super::Fact::Defect(message),
-            } => ("rejected", "Дефект сдачи", message),
-            Outcome::Completed { outputs, message }
-                if self.plan.nodes[node].check
-                    && outputs.get("accepted") == Some(&Value::Bool(false))
-                    && confirmed.is_some_and(|c| {
-                        matches!(c.outcome, Outcome::Completed { .. })
-                            && !matches!(
-                                c.record.changes.get(node),
-                                Some(Status::Failed { .. } | Status::Cancelled)
-                            )
-                    }) =>
-            {
-                ("rejected", "Проверка вернула accepted=false", message)
+            } => ("rejected", "Дефект сдачи", Some(message)),
+            Outcome::Completed { .. } if self.rejection().is_some() => {
+                ("rejected", "Проверка вернула accepted=false", None)
             }
             _ => match decision {
                 Some(Status::Failed { reason }) => {
-                    ("rejected", "Движок отклонил результат", reason)
+                    ("rejected", "Движок отклонил результат", Some(reason))
                 }
                 _ => return None,
             },
@@ -538,10 +599,13 @@ impl Attempt<'_> {
             .inputs
             .get("subject")
             .map_or(String::new(), |m| format!(" · {} v{}", m.source, m.version));
-        let mut line = format!("{label}{code}{version} · {reason}");
+        let mut line = format!("{label}{code}{version}");
+        if let Some(reason) = reason {
+            line.push_str(&format!(" · {reason}"));
+        }
 
         if let Some(Status::Failed { reason: why }) = decision
-            && why != reason
+            && Some(why) != reason
         {
             line.push_str(&format!(" · {why}"));
         }

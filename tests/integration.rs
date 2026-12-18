@@ -25,7 +25,9 @@ fn checks(dir: &Sandbox) {
     assert!(plan.contains("/bin/echo format") && plan.contains("/bin/echo test"));
     assert!(plan.contains("format → test") && plan.contains("изменять файлы"));
     assert!(result.contains("checks") && result.contains("✓ Completed"));
-    assert!(result.contains("2 из 2"));
+    assert!(
+        result.contains("2 из 2") && result.contains("Выдано действий 2, включая служебные фазы")
+    );
     assert!(plan.lines().count() + result.lines().count() <= 10);
 
     for field in ["history", "attemptId", "diagnostics", "storageVersion"] {
@@ -41,6 +43,10 @@ fn checks(dir: &Sandbox) {
 
     assert!(real["runId"].is_string());
     assert_eq!(real["data"]["state"], simulated["data"]["state"]);
+    assert_eq!(real["data"]["state"]["mode"], "normal");
+    assert_eq!(real["data"]["status"]["mode"], "normal");
+    assert_eq!(real["data"]["status"]["state"], "succeeded");
+    assert_eq!(real["data"]["status"]["active"], false);
     let events = real["data"]["history"].as_array().unwrap();
     assert_eq!(events.len(), 3);
 
@@ -451,6 +457,7 @@ uses="b@1"
     let inbox = dir.cli(&["inbox", "--run", id], 0);
     let requests = inbox["data"].as_array().unwrap();
     assert_eq!(requests.len(), 2);
+    let mut prior_watch = None;
 
     for q in requests {
         let request = q["requestId"].as_str().unwrap();
@@ -460,6 +467,23 @@ uses="b@1"
         assert_eq!(dir.cli(&["show", request], 0)["data"], *q);
         let text = format!("{node}\nline 2\n");
         let args = ["answer", request, "--run", id, "--text", &text];
+        let partial = q == &requests[0];
+        let current = terminal::answer(dir, id, request, &text, partial);
+        if partial {
+            prior_watch = Some(current);
+        } else {
+            terminal::after_peer(prior_watch.take().unwrap(), id);
+        }
+        let confirmation = dir.start(&args).wait(0);
+        assert!(confirmation.contains(&format!("Ответ {request} записан.")));
+        assert_eq!(
+            confirmation.contains(&format!("ap inbox --run {id}")),
+            partial
+        );
+        assert_eq!(
+            confirmation.contains(&format!("ap resume --run {id}")),
+            !partial
+        );
         let answer = dir.cli(&args, 0);
         let mut expected = json!({"accepted":true,"requestId":request,"needsResume":true});
         if q == &requests[0] {
@@ -476,6 +500,14 @@ uses="b@1"
 
     let restored = dir.cli(&["resume", "--run", id], 0);
     assert_eq!(restored["data"]["status"]["counts"]["attempts"], 5);
+    for scope in ["one", "1"] {
+        let text = dir.start(&["inspect", scope, "--run", id]).wait(0);
+        assert!(text.contains("Исполнитель последней выдачи 1:one:3    codex"));
+        assert!(text.contains("Выдано действий 3"));
+        for n in 1..=3 {
+            assert!(text.contains(&format!("ap inspect --run {id} --attempt 1:one:{n}")));
+        }
+    }
     let raw = dir.start(&["events", "--run", id, "--json"]).wait(0);
     assert!(raw.matches("hidden-after-lost").count() >= 2);
     for scope in [&["one"][..], &["--attempt", "1:one:3"]] {
@@ -542,6 +574,7 @@ uses="b@1"
         dir.cli(&["wait", "--for", "completed"], 0)["data"]["state"],
         "succeeded"
     );
+    observation::verdict(dir);
 }
 
 fn article(dir: &Sandbox) {

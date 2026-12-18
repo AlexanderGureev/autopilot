@@ -327,6 +327,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     artifact()?;
     invalid_graphs()?;
     acceptance(&c)?;
+    direct_delivery(seed)?;
     project_check(seed)?;
     owner_criteria(&c, seed)?;
     edits(&c)?;
@@ -522,6 +523,59 @@ fn drive(
 
 fn settle(s: &mut Session, seed: u64) -> Result<(), String> {
     drive(s, seed, |s, a, _| Some(automatic(s, a)))
+}
+
+fn direct_delivery(seed: u64) -> Result<(), String> {
+    let project = include_str!("../../examples/implement/autopilot.toml")
+        .replace("autoMerge = false", "autoMerge = true");
+    let catalog = Catalog::read(&project, &Map::new())?;
+    let mut s = begin(&catalog, add(&["010"]))?;
+    settle(&mut s, seed)?;
+    s.replay()?;
+
+    let issued = s
+        .history
+        .iter()
+        .flat_map(|r| &r.actions)
+        .filter(|action| matches!(action, Intent::Start(_)))
+        .count();
+    let counts = &s.summary("run", false, s.time())["counts"];
+    ensure(
+        s.exit_code() == 0
+            && counts["jobs"] == 1
+            && counts["nodes"] == 7
+            && issued == 13
+            && counts["attempts"] == issued
+            && counts["repairs"] == json!({})
+            && counts["retries"] == json!({})
+            && actions(&s, Author).len() == 1
+            && actions(&s, Capture).len() == 1,
+        &format!("direct delivery counts {counts}"),
+    )?;
+
+    let author = &actions(&s, Author)[0].attempt_id;
+    let capture = &actions(&s, Capture)[0].attempt_id;
+    let detail = s.inspect("J1", "run", false)?;
+    let step = &detail["nodes"]["J1/impl"];
+    let first = s.inspect_attempt(&s.attempt(author)?, "run", false, s.time());
+    let next = s.inspect_attempt(&s.attempt(capture)?, "run", false, s.time());
+
+    ensure(
+        step["attemptIds"] == json!([author, capture])
+            && step["executor"]["kind"] == "git"
+            && first["executor"]["kind"] == "agent"
+            && first["phase"] == "author"
+            && first["nextAttemptId"] == *capture
+            && next["previousAttemptId"] == *author
+            && next["phase"] == "capture"
+            && next["executor"]["kind"] == "git"
+            && next["reason"]
+                .as_str()
+                .unwrap()
+                .contains("переход к следующей фазе")
+            && next["outcome"]["outputs"]["tree"] == "TJ1-1",
+        &format!("author and Git: {first}, {next}"),
+    )
 }
 
 fn heavy() -> Add {
@@ -945,7 +999,12 @@ fn candidates(seed: u64) -> Result<Session, String> {
                     Some(fact(Fact::Changed("again".into())))
                 })?;
                 answer(&mut s, Answer::Approve)?;
-                ensure(s.state.replaced.contains("J1"), "replacement not held")?;
+                ensure(
+                    s.state.replaced.contains("J1")
+                        && s.answer_result(false).next == crate::app::view::AfterAnswer::Status
+                        && s.answer_result(true).next == crate::app::view::AfterAnswer::Status,
+                    "replacement not held",
+                )?;
                 let prior = actions(&s, Author).first().map(|a| a.attempt_id.clone());
                 select(
                     &mut s,
@@ -966,7 +1025,18 @@ fn candidates(seed: u64) -> Result<Session, String> {
                     let old = s.inspect_attempt(&s.attempt(prior)?, "run", false, s.time());
                     ensure(
                         old["generation"] != s.plan.queue.as_ref().unwrap().jobs[0].generation
-                            && old["inputs"] == json!(s.attempt(prior)?.action.inputs),
+                            && old["inputs"] == json!(s.attempt(prior)?.action.inputs)
+                            && old["nextAttemptId"].as_str().is_none_or(|next| {
+                                s.attempt(next).is_ok_and(|a| {
+                                    s.inspect_attempt(&a, "run", false, s.time())["generation"]
+                                        == old["generation"]
+                                })
+                            })
+                            && s.step("J1/impl").attempts.first().is_none_or(|a| {
+                                let new = s.inspect_attempt(a, "run", false, s.time());
+                                new.get("previousAttemptId").is_none()
+                                    && new.get("response").is_none()
+                            }),
                         "lost prior assignment",
                     )?;
                     ensure(
@@ -1287,6 +1357,19 @@ fn project_check(seed: u64) -> Result<(), String> {
             && matches!(&actions(&s,Author)[1].turn,Turn::Repair { previous_outputs, repair } if previous_outputs["tree"]==*initial && repair[0].message=="Отлично"),
         "rejected tree or lost feedback",
     )?;
+    let copy = &actions(&s, Copy)
+        .last()
+        .ok_or("missing revised copy")?
+        .attempt_id;
+    let detail = s.inspect_attempt(&s.attempt(copy)?, "run", false, s.time());
+    ensure(
+        detail["reason"]
+            .as_str()
+            .unwrap()
+            .contains("новая редакция входа"),
+        "revision shown as phase",
+    )?;
+
     let revision = revised.clone();
     let mut exhausted = Session::restore(s.plan.clone(), s.history.clone())?;
     reply(&mut s, 0, yes)?;
@@ -1301,6 +1384,52 @@ fn project_check(seed: u64) -> Result<(), String> {
     ensure(
         s.exit_code() == 0 && actions(&s, FastForward).len() == 1,
         "script approval",
+    )?;
+
+    let mut pending = start()?;
+    let key = actions(&pending, Execute)[0].attempt_id.clone();
+    let event = crate::app::protocol::finished(
+        key.clone(),
+        true,
+        Diagnostics {
+            stdout: no.into(),
+            exit_code: Some(0),
+            ..Default::default()
+        },
+        None,
+    );
+    send(&mut pending, event)?;
+
+    let read = |s: &Session| -> Result<_, String> {
+        let a = s.attempt(&key)?;
+        ensure(a.output_done(true), "subscription continued on Git")?;
+        let mut output = crate::app::activity::Output::new(
+            "run",
+            &a,
+            crate::app::activity::Range::Tail(0),
+            super::missing_output().open,
+        );
+        Ok(output.tail(&a, true, 0))
+    };
+    ensure(
+        !read(&pending)?.iter().any(|v| v["status"] == "rejected"),
+        "premature verdict",
+    )?;
+    let git = actions(&pending, AcceptCopy)
+        .last()
+        .ok_or("no validation")?
+        .to_owned()
+        .clone();
+    let result = automatic(&pending, &git);
+    finish(&mut pending, &git, result)?;
+    ensure(
+        read(&pending)?.iter().any(|v| {
+            v["attemptId"] == key
+                && v["status"] == "rejected"
+                && v["line"].as_str().unwrap().contains("exit 0")
+                && v["line"].as_str().unwrap().contains("Отлично")
+        }),
+        "missing confirmed verdict",
     )?;
 
     let mut invalid = start()?;
@@ -1941,6 +2070,20 @@ fn report(input: &str) -> Add {
     }
 }
 
+fn check_mode(s: &Session, mode: &str) -> Result<(), String> {
+    let restored = Session::restore(s.plan.clone(), s.history.clone())?;
+    let full = restored.report();
+
+    ensure(
+        full == s.report()
+            && full["state"]["mode"] == mode
+            && restored.summary("run", false, s.time())["mode"] == mode
+            && restored.inspect("J1", "run", false)?["mode"] == mode
+            && restored.inspect("J1/report", "run", false)?["mode"] == mode,
+        &format!("expected mode {mode} after replay"),
+    )
+}
+
 fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     // The second author finishes first. Its candidate is waiting for the
     // first delivery, even though its cleanup is also waiting for the call.
@@ -2062,6 +2205,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             ..report("C")
         },
     )?;
+    check_mode(&s, "normal")?;
     let queued = s.summary("run", false, s.time());
     ensure(
         queued["state"] == "queued" && queued["progress"]["kind"] == "waiting",
@@ -2074,9 +2218,12 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         },
     )?;
 
+    check_mode(&s, "normal")?;
     let running = s.summary("run", true, s.time() + 7000);
     ensure(
-        running["progress"]["kind"] == "running"
+        running["state"] == "running"
+            && running["progress"]["kind"] == "running"
+            && s.inspect("J1", "run", true)?["nodes"]["J1/@base"]["state"]["status"] == "running"
             && running["counts"]["active"] == 2
             && running["progress"]["durationMs"] == 7000
             && running["jobs"][2]["progress"]["reason"] == "dependency J1",
@@ -2088,6 +2235,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         s.step("J1/@base").attempts.len() == 1 && s.step("J3/report").preferred().is_none(),
         "pause changed visible attempts",
     )?;
+    check_mode(&s, "paused")?;
     let paused = s.summary("run", true, 5000);
     ensure(
         paused["jobs"][2]["waitingFor"].is_null()
@@ -2102,8 +2250,14 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         paused["progress"]["kind"] == "paused" && paused["running"] == running["running"],
         "pause lost issued attempt",
     )?;
-    restart(&mut s)?;
+    let mut stopping = Memory::snapshot(&s).read("run")?;
+    send(&mut stopping, Event::Stop)?;
+    check_mode(&stopping, "stopped")?;
+    send(&mut stopping, Event::Cancel)?;
+    check_mode(&stopping, "abandon")?;
 
+    restart(&mut s)?;
+    check_mode(&s, "normal")?;
     prepare_reports(&mut s)?;
     let first = s.state.latest["J1/report"].clone();
     let before = s.report();
@@ -2136,10 +2290,11 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         &mut s,
         &first,
         Outcome::Blocked {
-            message: "first\nsecond".into(),
+            message: "first\nrunning".into(),
         },
     )?;
     let cursor = s.history.len();
+    check_mode(&s, "normal")?;
     let question = s.summary("run", true, s.time() + 5000);
     ensure(
         s.wait("run", true, true, s.time() + 5000, None)
@@ -2160,16 +2315,19 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && question["nextRead"][1] == request
             && detail["nodes"]["J1/report"]["state"]["status"] == "blocked"
             && detail["nodes"]["J1/report"]["lastAttempt"]["attemptId"] == first.attempt_id
-            && s.show(request).ok_or("show")?["message"] == "first\nsecond"
+            && s.show(request).ok_or("show")?["message"] == "first\nrunning"
             && s.history.len() == cursor,
         "inconsistent reads",
     )?;
 
     answer(&mut s, Answer::Text("  owner  ".into()))?;
     settle(&mut s, seed)?;
+    check_mode(&s, "normal")?;
     let done = s.summary("run", false, s.time());
     ensure(
-        done["progress"]["kind"] == "completed"
+        done["active"] == false
+            && s.report()["state"]["result"]["status"] == "succeeded"
+            && done["progress"]["kind"] == "completed"
             && done["state"] == "succeeded"
             && done["attention"] == json!([])
             && s.show(request).is_none(),

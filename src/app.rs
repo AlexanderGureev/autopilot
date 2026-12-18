@@ -9,7 +9,7 @@ pub(crate) mod receipt;
 pub(crate) mod runs;
 pub(crate) mod specs;
 pub(crate) mod steps;
-mod view;
+pub(crate) mod view;
 pub(crate) mod work;
 
 use crate::core::{Mode, State, decide};
@@ -405,7 +405,7 @@ impl Session {
             // processing committed commands and cancellation even with no child.
             let listening = interactive
                 && (self.state.mode == Mode::Paused
-                    || self.state.mode == Mode::Running && !self.state.requests.is_empty());
+                    || self.state.mode == Mode::Normal && !self.state.requests.is_empty());
             if idle && !listening && db.pending.as_ref().is_none_or(Vec::is_empty) {
                 return Ok(());
             }

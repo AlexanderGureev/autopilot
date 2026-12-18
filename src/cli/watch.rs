@@ -52,7 +52,14 @@ pub(crate) fn launch<'a>(
             return false;
         };
         if s.closed() {
-            let rows = view.ui.result_rows(s, view.canvas());
+            let mut rows = view.ui.result_rows(s, view.canvas());
+            // A final answer can close the graph before the next repaint.
+            if view.last.is_none()
+                && let Some(Message::Answer(request)) = &view.ui.message
+            {
+                rows.push(super::answer(request, id, s.answer_result(true), true));
+            }
+
             drop(screen.take());
             report(&format!("{}\n", rows.join("\n")));
             return false;
@@ -340,6 +347,11 @@ enum Escape {
     Sequence,
 }
 
+enum Message {
+    Answer(String),
+    Info(String),
+}
+
 #[derive(Default)]
 struct Browser {
     driver: bool,
@@ -355,7 +367,7 @@ struct Browser {
     scroll: usize,
     prompt: Option<Prompt>,
     line: Vec<u8>,
-    message: String,
+    message: Option<Message>,
     escape: Escape,
 }
 
@@ -431,7 +443,7 @@ impl Browser {
         } else {
             self.prompt = None;
             self.line.clear();
-            self.message.clear();
+            self.message = None;
             self.select_task(self.task.min(graphs.len().saturating_sub(1)));
             if revision.is_some() && (!first || graphs.len() != 1) {
                 self.page = Page::Queue;
@@ -459,7 +471,7 @@ impl Browser {
 
         if index != self.task && index < self.graphs.len() {
             self.select_task(index);
-            self.message.clear();
+            self.message = None;
         }
     }
 
@@ -474,7 +486,7 @@ impl Browser {
                 _ => Page::Graph,
             };
             self.scroll = 0;
-            self.message.clear();
+            self.message = None;
         }
     }
 
@@ -560,7 +572,7 @@ impl Browser {
                 self.page = Page::Graph;
                 self.follow = true;
                 self.scroll = 0;
-                self.message.clear();
+                self.message = None;
             }
             b'j' | b'k' if matches!(self.page, Page::Graph) => {
                 let rows = &self.graphs[self.task].rows;
@@ -572,7 +584,7 @@ impl Browser {
                 }) {
                     self.selected = node.id.clone();
                     self.follow = false;
-                    self.message.clear();
+                    self.message = None;
                 }
             }
             b'j' | b'k' => {
@@ -661,7 +673,7 @@ impl Browser {
                     _ => return true,
                 };
                 self.scroll = 0;
-                self.message.clear();
+                self.message = None;
             }
         }
         true
@@ -672,20 +684,17 @@ impl Browser {
             Ok(data) if data["accepted"] == true => {
                 self.back();
                 self.follow = true;
-                if data["needsResume"] == true {
-                    "Ответ принят · для продолжения выполните ap resume".into()
-                } else {
-                    "Ответ принят".into()
-                }
+                Some(Message::Answer(data["requestId"].as_str().unwrap().into()))
             }
-            Ok(data) if data["queue"].is_object() => {
-                format!("Очередь обновлена · версия {}", data["queue"]["revision"])
-            }
-            Ok(_) => String::new(),
+            Ok(data) if data["queue"].is_object() => Some(Message::Info(format!(
+                "Очередь обновлена · версия {}",
+                data["queue"]["revision"]
+            ))),
+            Ok(_) => None,
             Err(e) => {
                 self.scroll = 0;
                 self.page = Page::Error(e.message);
-                "Ошибка · Esc назад".into()
+                Some(Message::Info("Ошибка · Esc назад".into()))
             }
         };
     }

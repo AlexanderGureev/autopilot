@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Mode {
     #[default]
-    Running,
+    Normal,
     Paused,
     Stopped,
     Abandon,
@@ -133,6 +133,10 @@ impl State {
         })
     }
 
+    pub fn withdrawn(&self, attempt: &str) -> bool {
+        self.withdrawn.contains(attempt)
+    }
+
     pub fn finished(&self) -> bool {
         self.running().next().is_none()
     }
@@ -160,7 +164,7 @@ impl State {
     }
 
     pub fn paused(&self) -> bool {
-        self.mode != Mode::Running
+        self.mode != Mode::Normal
     }
 
     pub fn result(&self) -> &Status {
@@ -602,7 +606,7 @@ impl State {
             self.logs.insert(id.clone(), log.clone());
         }
         let id = id.clone();
-        if self.withdrawn.contains(attempt) && !super::development::protected(&self.latest[&id]) {
+        if self.withdrawn(attempt) && !super::development::protected(&self.latest[&id]) {
             self.unknown.insert(id.clone(), attempt.into());
             let status = if self.mode == Mode::Abandon {
                 Status::Cancelled
@@ -1036,7 +1040,7 @@ impl State {
     }
 
     fn resume(&mut self, plan: &Plan) -> Result<(), String> {
-        self.mode = Mode::Running;
+        self.mode = Mode::Normal;
 
         for (id, status) in self.nodes.clone() {
             if plan.is_call(&id)
@@ -1094,7 +1098,7 @@ impl State {
             self.unknown.remove(&id);
             self.reopen(plan, &id);
             self.release();
-            if self.withdrawn.contains(attempt) || matches!(outcome, Outcome::Unknown { .. }) {
+            if self.withdrawn(attempt) || matches!(outcome, Outcome::Unknown { .. }) {
                 return Ok(());
             }
             self.nodes.insert(
@@ -1159,7 +1163,7 @@ pub(crate) fn decide(
         Event::Answer { request_id, answer } if state.mode != Mode::Abandon => {
             state.answer(plan, request_id, answer)?
         }
-        Event::Pause if state.mode == Mode::Running => state.mode = Mode::Paused,
+        Event::Pause if state.mode == Mode::Normal => state.mode = Mode::Paused,
         Event::Stop if state.mode != Mode::Abandon => {
             state.mode = Mode::Stopped;
             actions.extend(state.running().map(|a| Intent::Stop {

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use serde_json::{Value, json};
 
-use super::activity::{Open, Output, Range, Tail};
+use super::activity::{Open, Output, Range, Shown, Tail};
 use super::steps::{Attempt, HIDDEN, Source, redact_recovery};
 use super::{Event, Intent, Record, Session};
 
@@ -122,7 +122,7 @@ impl Session {
             Err(e) => return Err(e),
         };
 
-        let mut directories = super::Map::new();
+        let mut logs = super::Map::new();
         let mut streams = Vec::new();
         for attempt in attempts {
             let node = &attempt.action.node_id;
@@ -132,11 +132,12 @@ impl Session {
                 ids.contains(node)
             };
             if selected {
-                directories.insert(
+                let directory = attempt
+                    .result
+                    .and_then(|r| r.diagnostics.directory.as_deref());
+                logs.insert(
                     attempt.action.attempt_id.clone(),
-                    attempt
-                        .result
-                        .and_then(|r| r.diagnostics.directory.as_deref()),
+                    (directory, attempt.rejection(), Shown::default()),
                 );
                 streams.push(Stream::new(attempt, &timeline, Range::Tail(limit)));
             }
@@ -176,7 +177,9 @@ impl Session {
                     return false;
                 }
             }
-            row["directory"] = json!(directories[id]);
+            let (directory, rejection, shown) = logs.get_mut(id).unwrap();
+            shown.present(row, *rejection);
+            row["directory"] = json!(directory);
             true
         });
         if git.len() > 1 {

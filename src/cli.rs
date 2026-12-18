@@ -614,26 +614,45 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
                 println!("{}", observation::line(row));
             }
         }
-        "answer" => {
-            let mut text = format!("Ответ {} записан.", data["requestId"].as_str().unwrap());
-            if let Some(n) = data["remainingRequests"].as_u64() {
-                write!(text, " Осталось вопросов: {n}.").unwrap();
-            }
-            observation::next(&mut text, data);
-            if data["needsResume"] == true {
-                write!(
-                    text,
-                    "\nДля продолжения → ap resume --run {}",
-                    run_id.unwrap()
-                )
-                .unwrap();
-            }
-            println!("{}", observation::safe(&text));
-        }
-        "inspect" => println!("{}", observation::inspect(data)),
+        "inspect" => println!("{}", observation::inspect(data, run_id.unwrap())),
         "simulate" => print_simulation(data),
         _ => print_text(data, 0),
     }
+}
+
+pub(crate) fn answer(
+    request: &str,
+    run: &str,
+    result: crate::app::view::AnswerResult,
+    watch: bool,
+) -> String {
+    use crate::app::view::AfterAnswer;
+
+    let mut text = format!("Ответ {request} записан.");
+    match result.next {
+        AfterAnswer::Questions(count) => {
+            write!(text, " Осталось вопросов: {count}.").unwrap();
+            if watch {
+                text.push_str(" Следующий вопрос → ?");
+            } else {
+                write!(text, "\nДальше → ap inbox --run {run}").unwrap();
+            }
+        }
+        AfterAnswer::Status => write!(
+            text,
+            "\nСначала проверьте препятствие → ap status --run {run}"
+        )
+        .unwrap(),
+        AfterAnswer::Resume { rejected } => {
+            if rejected {
+                text.push_str(" Для пересмотра отказа нужен resume. Он может запустить другие разрешённые действия.");
+            }
+            write!(text, "\nДля продолжения или сверки → ap resume --run {run}").unwrap();
+        }
+        AfterAnswer::None => {}
+    }
+
+    observation::safe(&text)
 }
 
 fn append_outputs(
@@ -688,33 +707,29 @@ fn print_simulation(data: &Value) {
     }
 }
 
-fn summary_title(data: &Value) -> String {
-    let mut title = label(&data["progress"]);
-    let counts = &data["counts"];
-
-    if data["target"].is_null() {
-        write!(title, "  ·  {}", data["workflow"].as_str().unwrap()).unwrap();
-        if data["progress"]["kind"] == "completed" {
-            return format!(
-                "{title}  ·  выполнено шагов {} из {}",
-                counts["succeeded"], counts["nodes"]
-            );
-        }
-    }
-
-    format!("{title}  ·  исполнителей {}", counts["active"])
-}
-
 fn summary(data: &Value, full: bool) -> String {
     let mut text = if full {
         observation::header(data)
     } else {
         String::new()
     };
-    text.push_str(&summary_title(data));
+    text.push_str(&label(&data["progress"]));
+    if data["target"].is_null() {
+        write!(text, "  ·  {}", data["workflow"].as_str().unwrap()).unwrap();
+    }
     if let Some(version) = data["build"]["version"].as_str() {
         write!(text, "  ·  v{version}").unwrap();
     }
+
+    let counts = &data["counts"];
+    write!(
+        text,
+        "\nЗавершено шагов {} из {}  ·  {}",
+        counts["succeeded"],
+        counts["nodes"],
+        observation::issued(&counts["attempts"])
+    )
+    .unwrap();
 
     if !data["target"].is_null() {
         for job in ["jobs", "audits"]

@@ -28,6 +28,19 @@ my $q = $input->{request};
 die unless $input->{assignment} && $q->{version} == 1;
 my $node = $q->{nodeId};
 my $id = "session-$node-1";
+if ($node eq "check") {
+    alarm 30;
+    $| = 1;
+    my $first = $q->{inputs}{subject} eq "A";
+    my $reply = {response => {status=>"completed",message=>$first ? "fix-this" : "new-edition",
+        outputs=>{accepted=>$first ? JSON::PP::false : JSON::PP::true}}};
+    print STDERR "hidden-review\n";
+    print encode_json({type=>"thread.started",thread_id=>"review-".$q->{attemptId}}),"\n";
+    print encode_json({type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($reply)}}),"\n";
+    until (!$first || -e "verdict") {select undef,undef,undef,0.01}
+    print encode_json({type=>"turn.completed"}),"\n";
+    exit 0;
+}
 my $answer = exists $q->{answer};
 my $restoring = @{$input->{recovery}} > 0;
 my $schema;

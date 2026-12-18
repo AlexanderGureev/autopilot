@@ -146,7 +146,130 @@ fn submission(slots: usize, limit: usize) -> Result<Session, String> {
     Ok(s)
 }
 
+fn review_logs() -> Result<(), String> {
+    use crate::app::activity::{Activity, Batch, Entry};
+    use crate::app::events::Timeline;
+
+    let mut s = submission(2, 1)?;
+    let reject = || Outcome::Completed {
+        outputs: Map::from([("accepted".into(), json!(false))]),
+        message: "one issue".into(),
+    };
+    let mut stopped = Session::restore(s.plan.clone(), s.history.clone())?;
+    send(&mut stopped, Event::Stop)?;
+    respond(&mut stopped, "facts", reject())?;
+    require!(stopped.state.unknown.contains_key("facts"));
+    require!(
+        stopped
+            .logs("facts", 0, super::missing_output())?
+            .iter()
+            .all(|row| row["status"] != "rejected")
+    );
+
+    respond(&mut s, "facts", reject())?;
+    respond(&mut s, "review", reject())?;
+    restart(&mut s)?;
+    let before = s.report();
+    let stream = || Timeline {
+        run: "r",
+        live: true,
+        open: |_, a, _| {
+            let count = match a.action.node_id.as_str() {
+                "review" => 1,
+                "facts" => 2,
+                _ => 0,
+            };
+            let time = a.start;
+            Ok(Box::new(move |_| Batch {
+                entries: (0..count)
+                    .map(|_| Entry {
+                        time: Some(time),
+                        activity: Activity::Message("one issue".into()),
+                    })
+                    .collect(),
+                ..Default::default()
+            }))
+        },
+    };
+    for limit in [20, 1, 0] {
+        let rows = s.logs("1", limit, stream())?;
+        let messages: Vec<_> = rows.iter().filter(|v| v["kind"] == "message").collect();
+        require!(messages.len() == limit.min(3));
+
+        for id in ["1:facts:1", "1:review:1"] {
+            let notice = rows
+                .iter()
+                .find(|v| v["attemptId"] == id && v["status"] == "rejected")
+                .ok_or("missing rejected verdict")?;
+            let visible = messages.iter().any(|m| m["attemptId"] == id);
+            let line = notice["line"].as_str().unwrap();
+
+            require!(
+                notice["kind"] == "notice"
+                    && line.contains("accepted=false")
+                    && line.contains("draft v")
+                    && line.contains("one issue") != visible
+            );
+        }
+    }
+    let rows = s.logs(
+        "review",
+        3,
+        Timeline {
+            run: "r",
+            live: true,
+            open: |_, _, _| {
+                Ok(Box::new(|_| Batch {
+                    entries: [
+                        Activity::Message("one issue".into()),
+                        Activity::Message("one".into()),
+                        Activity::Stdout("one issue".into()),
+                    ]
+                    .into_iter()
+                    .map(|activity| Entry {
+                        time: None,
+                        activity,
+                    })
+                    .collect(),
+                    ..Default::default()
+                }))
+            },
+        },
+    )?;
+    require!(
+        rows.last().unwrap()["line"]
+            .as_str()
+            .unwrap()
+            .contains("one issue")
+    );
+    let invisible = s.logs(
+        "facts",
+        1,
+        Timeline {
+            run: "r",
+            live: false,
+            open: |_, _, _| Ok(Box::new(|_| Batch::default())),
+        },
+    )?;
+    require!(invisible.iter().any(|v| v["status"] == "rejected" && v["line"].as_str().unwrap().contains("one issue")));
+    let detail = s.inspect_attempt(&s.attempt("1:facts:1")?, "r", false, s.time());
+    require!(
+        detail["outcome"]["message"] == "one issue"
+            && detail["problem"]["line"]
+                .as_str()
+                .unwrap()
+                .contains("one issue")
+    );
+    require!(s.report() == before);
+    let Turn::Repair { repair, .. } = &action(&s, AUTHOR)?.turn else {
+        return Err("missing feedback".into());
+    };
+    require!(repair.len() == 2 && repair.iter().all(|f| f.message == "one issue"));
+    Ok(())
+}
+
 fn reviews(seed: u64) -> Result<Session, String> {
+    review_logs()?;
     let slots = if seed & 8 == 0 { 2 } else { 1 };
     let mut s = submission(slots, 1)?;
     let order = if slots == 2 && seed & 4 != 0 {
@@ -291,6 +414,14 @@ fn reviews(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
+fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), String> {
+    let key = &action(s, id)?.attempt_id;
+    let detail = s.inspect_attempt(&s.attempt(key)?, "r", true, s.time());
+
+    require!(detail["reason"].as_str().unwrap().contains(expected));
+    Ok(())
+}
+
 fn blocked() -> Result<Session, String> {
     let mut s = Session::new(plan(2, 1)?);
     send(
@@ -314,6 +445,7 @@ fn blocked() -> Result<Session, String> {
     require!(s.state.finished() && s.exit_code() == 3);
     restart(&mut s)?;
     resume(&mut s)?;
+    check_cause(&s, "left", "ответ на вопрос")?;
     let a = action(&s, "left")?;
     require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts["right"] == 1);
     let raw: Value = serde_json::from_slice(&protocol::request(&s.plan, "run", a).unwrap())
@@ -349,6 +481,7 @@ fn blocked() -> Result<Session, String> {
             },
         },
     )?;
+    check_cause(&s, "left", "восстановление сессии")?;
     let restored = action(&s, "left")?;
     require!(restored.session.is_none() && !restored.recovery.is_empty());
     require!(
@@ -485,8 +618,10 @@ fn recovery(seed: u64) -> Result<Session, String> {
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     finish(&mut s, "review", json!({"accepted":true}))?;
+    check_cause(&s, AUTHOR, "доработка по замечаниям")?;
     respond(&mut s, AUTHOR, temporary())?;
     restart(&mut s)?;
+    check_cause(&s, AUTHOR, "повторная выдача")?;
     require!(s.state.repairs[AUTHOR] == 1);
     match seed % 3 {
         0 => {
@@ -973,19 +1108,112 @@ argv=["ask"]
     }
     restart(&mut multi)?;
     resume(&mut multi)?;
-    for (id, count) in [("b", 3), ("ask", 2), ("c", 1)] {
-        let summary = multi.summary("r", false, multi.time());
-        require!(
-            summary["counts"]["requests"] == count
-                && summary["attention"].as_array().unwrap().len() == count
-        );
-        if count > 1 {
-            require!(summary["nextRead"] == json!(["inbox", "--run", "r"]));
-        } else {
-            require!(summary["nextRead"][0] == "show" && summary["attention"][0]["nodeId"] == "c");
+    use crate::app::view::AfterAnswer;
+
+    for (live, paused) in [(true, false), (false, false), (true, true)] {
+        let mut branch = Session::restore(multi.plan.clone(), multi.history.clone())?;
+        if paused {
+            send(&mut branch, Event::Pause)?;
         }
-        decide(&mut multi, id, Answer::Text("done".into()))?;
+        for (id, count) in [("b", 3), ("ask", 2), ("c", 1)] {
+            let summary = branch.summary("r", live, branch.time());
+            require!(
+                summary["counts"]["requests"] == count
+                    && summary["attention"].as_array().unwrap().len() == count
+            );
+            if count > 1 {
+                require!(summary["nextRead"] == json!(["inbox", "--run", "r"]));
+            } else {
+                require!(
+                    summary["nextRead"][0] == "show" && summary["attention"][0]["nodeId"] == "c"
+                );
+            }
+            let before = branch.history.len();
+            decide(&mut branch, id, Answer::Text("done".into()))?;
+            let result = branch.answer_result(live);
+            let data = result.data("q", "r");
+
+            require!(
+                branch.history.len() == before + 1 && branch.history[before].actions.is_empty()
+            );
+            require!(result.needs_resume == (!live || paused));
+            if count > 1 {
+                require!(
+                    result.next == AfterAnswer::Questions(count - 1)
+                        && data["remainingRequests"] == count - 1
+                        && data["nextRead"] == json!(["inbox", "--run", "r"])
+                );
+            } else {
+                require!(data.get("remainingRequests").is_none() && data.get("nextRead").is_none());
+                require!(
+                    result.next
+                        == if live && !paused {
+                            AfterAnswer::None
+                        } else {
+                            AfterAnswer::Resume { rejected: false }
+                        }
+                );
+            }
+        }
     }
+
+    let mut cut = Session::new(multi.plan.clone());
+    send(&mut cut, Event::Begin { run_id: "r".into() })?;
+    restart(&mut cut)?;
+    let mut runtime = super::Simulation::default();
+    for key in cut.state.running() {
+        runtime.receipts.insert(
+            key.clone(),
+            Event::Reconciled {
+                attempt_id: key.clone(),
+                outcome: Outcome::Unknown {
+                    message: "interrupted".into(),
+                },
+                diagnostics: Diagnostics::default(),
+            },
+        );
+    }
+    let mut db = super::Memory::snapshot(&cut);
+    cut.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
+    require!(cut.state.unknown.len() == 3 && cut.state.requests.len() == 3);
+
+    let refusal = decide(&mut cut, "c", Answer::Reject)?;
+    require!(cut.answer_result(false).next == AfterAnswer::Questions(2));
+    decide(&mut cut, "b", Answer::Approve)?;
+    require!(cut.answer_result(false).next == AfterAnswer::Questions(1));
+    decide(&mut cut, "ask", Answer::Approve)?;
+    require!(cut.answer_result(false).next == AfterAnswer::Resume { rejected: true });
+    require!(cut.state.attempts.values().all(|n| *n == 1) && cut.state.finished());
+
+    let mut db = super::Memory::snapshot(&cut);
+    cut.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
+    require!(
+        cut.state.attempts["c"] == 1
+            && cut.state.attempts["b"] == 2
+            && cut.state.attempts["ask"] == 2
+            && cut.state.requests.len() == 1
+    );
+    let before = cut.report();
+    send(&mut cut, refusal.clone())?;
+    require!(cut.answer_result(false).next == AfterAnswer::Questions(1));
+    let Event::Answer { request_id, .. } = &refusal else {
+        unreachable!()
+    };
+    require!(
+        send(
+            &mut cut,
+            Event::Answer {
+                request_id: request_id.clone(),
+                answer: Answer::Approve
+            }
+        )
+        .is_err()
+    );
+    require!(cut.report() == before);
+
+    decide(&mut cut, "c", Answer::Approve)?;
+    send(&mut cut, refusal)?;
+    require!(cut.answer_result(false).next == AfterAnswer::Resume { rejected: false });
 
     let schema = config.to_owned() + "outputs.value={type='string'}\n";
     let schema = Catalog::read(&schema, &Map::from([("question".into(), graph.into())]))?;

@@ -836,8 +836,17 @@ impl Browser {
         if self.driver && !s.state.begun() {
             return Some((GOLD, "Программы могут изменять файлы проекта".into()));
         }
-        if !self.message.is_empty() {
-            return Some((GOLD, self.message.clone()));
+        if let Some(message) = &self.message {
+            let text = match message {
+                super::Message::Answer(request) => crate::cli::answer(
+                    request,
+                    frame.status["runId"].as_str().unwrap(),
+                    s.answer_result(frame.live),
+                    true,
+                ),
+                super::Message::Info(text) => text.clone(),
+            };
+            return Some((GOLD, text));
         }
         if frame.status["progress"]["requestId"].is_string()
             && !matches!(self.page, Page::Question(_))
@@ -966,6 +975,12 @@ impl Browser {
                 "Выход"
             };
             let notice = self.notice(frame);
+            if let Some((tone, text)) = &notice
+                && (text.contains('\n') || text.width() + 4 > line.left)
+            {
+                return pages::paint(&[Item::Text(tone, text.clone())], c);
+            }
+
             let reserve = notice.as_ref().map_or(0, |(_, text)| text.width() + 4);
             let mut room = line.left.saturating_sub(reserve + quit.width() + 2);
             let notice = notice.unwrap_or((PLAIN, String::new()));

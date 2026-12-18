@@ -12,7 +12,7 @@ use rustix::termios::{LocalModes, tcgetattr};
 
 use super::{Sandbox, until};
 
-struct Terminal {
+pub(super) struct Terminal {
     child: Child,
     input: File,
     output: File,
@@ -119,6 +119,12 @@ argv = ["/bin/echo", "ok"]
 [operations."review@1"]
 kind = "external"
 argv = ["/usr/bin/perl", "review.pl"]
+[operations."prepare@1"]
+kind = "external"
+argv = ["/usr/bin/perl","-e",'local $/; <STDIN>; print q|{"status":"completed","message":"done","outputs":{"draft":"edition"}}|']
+outputs.draft = {type="string"}
+[operations."approve@1"]
+kind = "approval"
 "#,
     );
     dir.write(
@@ -176,6 +182,32 @@ print encode_json($request->{answer} eq "ready"
     run.expect("✓ Completed");
     run.finish(0);
     assert_eq!(dir.cli(&["status"], 0)["data"]["counts"]["attempts"], 5);
+
+    // A final approval can close the driver before the next repaint.
+    dir.write(
+        "workflows/last.toml",
+        r#"version=1
+[[nodes]]
+id="prepare"
+uses="prepare@1"
+[[nodes]]
+id="last"
+uses="approve@1"
+inputs.subject={from="prepare.draft"}
+inputs.question={value="Final approval?"}
+"#,
+    );
+    let mut last = Terminal::open(dir, &["run", "--workflow", "last"]);
+    last.expect("Final approval?");
+    let pending = dir.cli(&["inbox"], 0);
+    let request = pending["data"][0]["requestId"].as_str().unwrap();
+    last.input.write_all(b"?a\r").unwrap();
+    let final_frame = last.expect("✓ Completed");
+    assert!(
+        final_frame.contains(&format!("Ответ {request} записан.")),
+        "{final_frame}"
+    );
+    last.finish(0);
 
     let mut cancelled = Terminal::open(dir, &["run", "--workflow", "feature"]);
     cancelled.expect("Review now?");
@@ -510,7 +542,7 @@ if(!exists $req->{answer}){
     dir.write("answer", "");
     watch.expect("Continue?");
     watch.input.write_all(b"[?t[]Gjk\r").unwrap();
-    watch.expect("Ответ принят");
+    watch.expect("записан.");
     watch.input.write_all(b"g\r").unwrap();
     let retry = watch.expect("external-retry");
     let seen = first_turn.wait(0);
@@ -674,4 +706,71 @@ pub(super) fn silent_agent(dir: &Sandbox, run: &str) {
     view.input.write_all(b"q").unwrap();
     view.expect("\x1b[?1049l");
     view.finish(0);
+}
+
+// Only the PTY shows whether a long ID or a command was clipped by the footer.
+pub(super) fn answer(
+    dir: &Sandbox,
+    run: &str,
+    request: &str,
+    text: &str,
+    partial: bool,
+) -> Terminal {
+    dir.write("response", text);
+    let mut watch = Terminal::open(dir, &["watch", "--run", run]);
+    watch.expect("Сессия");
+    watch.input.write_all(b"o").unwrap();
+    watch.expect("Выдано действий 2, включая служебные фазы");
+    watch.input.write_all(b"?").unwrap();
+    watch.expect(&format!(":answer {request}"));
+    write!(watch.input, ":answer {request} --file response\r").unwrap();
+
+    let next = if partial {
+        "Осталось вопросов: 1. Следующий вопрос → ?".into()
+    } else {
+        format!("ap resume --run {run}")
+    };
+    let seen = watch.expect(&next);
+    assert!(
+        seen.contains(&format!("Ответ {request} записан.")),
+        "{seen}"
+    );
+    assert_eq!(seen.contains("ap resume"), !partial);
+    if !partial {
+        watch.input.write_all(b"q").unwrap();
+        watch.finish(0);
+    }
+    watch
+}
+
+pub(super) fn after_peer(mut watch: Terminal, run: &str) {
+    watch.expect(&format!("ap resume --run {run}"));
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+}
+
+pub(super) fn verdict(dir: &Sandbox, run: &str, missing: bool) {
+    let mut watch = Terminal::open(dir, &["watch", "--run", run]);
+    watch.expect("Сессия");
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("new-edition");
+    watch.input.write_all(b"[").unwrap();
+    let ready = if missing {
+        "Вывод недоступен"
+    } else {
+        "Сообщение  fix-this"
+    };
+    let mut seen = watch.expect(ready);
+    assert!(
+        seen.contains("История  1/2") && seen.contains("первая выдача"),
+        "{seen}"
+    );
+
+    if !seen.split_once(ready).unwrap().1.contains("accepted=false") {
+        seen.push_str(&watch.expect("accepted=false"));
+    }
+    let loaded = &seen[seen.find(ready).unwrap()..];
+    assert_eq!(loaded.matches("fix-this").count(), 1, "{loaded}");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
 }

@@ -97,6 +97,7 @@ pub(crate) struct Completion<'a> {
     pub finished: Option<u64>,
     pub outcome: &'a Outcome,
     pub diagnostics: &'a Diagnostics,
+    pub(super) withdrawn: bool,
 }
 
 pub(crate) struct Step<'a> {
@@ -187,6 +188,7 @@ impl Session {
                     diagnostics,
                 } => Some(Completion {
                     id: attempt_id,
+                    withdrawn: self.state.withdrawn(attempt_id),
                     finished: matches!(record.event, Event::Finished { .. }).then_some(record.time),
                     record,
                     outcome,
@@ -409,7 +411,62 @@ impl Attempt<'_> {
     }
 }
 
+pub(crate) struct Issuance<'a> {
+    pub cause: &'static str,
+    previous: Option<&'a Action>,
+    response: Option<(&'a Question, &'a Answer)>,
+}
+
 impl Session {
+    pub fn issuance(&self, a: &Attempt) -> Issuance<'_> {
+        let action = a.action;
+        let node = &action.node_id;
+        let plan = a.plan;
+
+        let prior = self
+            .issues()
+            .take_while(|(_, _, x)| x.attempt_id != action.attempt_id)
+            .filter(|(p, _, x)| x.node_id == *node && generation(p, node) == generation(plan, node))
+            .last();
+        let response = self
+            .questions
+            .get(node)
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|q| {
+                q.generation == generation(plan, node)
+                    && q.closed.is_some_and(|index| {
+                        index <= a.issued && prior.is_some_and(|(_, i, _)| i < index)
+                    })
+            })
+            .and_then(|q| Some((q, q.resolution(self)?.1?)));
+
+        let changed = prior.is_none_or(|(_, _, p)| p.turn != action.turn);
+        let cause = match &action.turn {
+            _ if response.is_some_and(|(q, _)| q.retry) => "разрешение повтора владельцем",
+            _ if !action.recovery.is_empty() => "восстановление сессии",
+            Turn::Answer { .. } if changed => "ответ на вопрос",
+            Turn::Repair { .. } if changed => "доработка по замечаниям",
+            _ if prior.is_some_and(|(_, _, p)| p.inputs != action.inputs) => "новая редакция входа",
+            _ if prior.is_some_and(|(_, _, p)| {
+                p.work.as_ref().map(|w| w.phase) != action.work.as_ref().map(|w| w.phase)
+            }) =>
+            {
+                "переход к следующей фазе"
+            }
+            _ if response.is_some() => "решение владельца",
+            _ if prior.is_some() => "повторная выдача",
+            _ => "первая выдача",
+        };
+
+        Issuance {
+            cause,
+            previous: prior.map(|(_, _, p)| p),
+            response,
+        }
+    }
+
     pub fn inspect_attempt(&self, a: &Attempt, run: &str, live: bool, now: u64) -> Value {
         let action = a.action;
         let node = &action.node_id;
@@ -463,49 +520,17 @@ impl Session {
             data["notice"] = json!(HIDDEN);
         }
 
-        let prior = self
-            .issues()
-            .take_while(|(_, _, x)| x.attempt_id != action.attempt_id)
-            .filter(|(p, _, x)| x.node_id == *node && generation(p, node) == generation(plan, node))
-            .last();
-        let response = self
-            .questions
-            .get(node)
-            .into_iter()
-            .flatten()
-            .rev()
-            .find(|q| {
-                q.closed.is_some_and(|index| {
-                    index <= a.issued && prior.is_some_and(|(_, i, _)| i < index)
-                })
-            });
-        if let Some(q) = response
-            && let Some((_, Some(answer))) = q.resolution(self)
-        {
+        let issuance = self.issuance(a);
+        if let Some((q, answer)) = issuance.response {
             data["response"] = json!({"requestId":q.id,"message":q.message,"answer":answer});
             if let Some((subject, revision)) = &q.approval {
                 data["response"]["subject"] = json!(subject);
                 data["response"]["revision"] = json!(revision);
             }
         }
-        let changed = prior.is_none_or(|(_, _, p)| p.turn != action.turn);
-        let cause = match &action.turn {
-            _ if response.is_some_and(|q| q.retry) => "разрешение повтора владельцем",
-            _ if !action.recovery.is_empty() => "восстановление сессии",
-            Turn::Answer { .. } if changed => "ответ на вопрос",
-            Turn::Repair { .. } if changed => "доработка по замечаниям",
-            _ if prior.is_some_and(|(_, _, p)| {
-                p.work.as_ref().map(|w| w.phase) != action.work.as_ref().map(|w| w.phase)
-            }) =>
-            {
-                "переход к следующей фазе"
-            }
-            _ if response.is_some() => "решение владельца",
-            _ if prior.is_some() => "повторная выдача",
-            _ => "первая выдача",
-        };
-        data["reason"] = json!(format!("{cause} · {}", action.reason));
-        if let Some((_, _, p)) = prior {
+
+        data["reason"] = json!(format!("{} · {}", issuance.cause, action.reason));
+        if let Some(p) = issuance.previous {
             data["previousAttemptId"] = json!(p.attempt_id);
             if let Some(r) = self.completions().rev().find(|r| r.id == p.attempt_id) {
                 data["previousOutcome"] = json!(r.outcome);
@@ -553,7 +578,7 @@ impl Session {
                 .map_or_else(|| json!({"status":"empty"}), |s| json!(s));
             data["recordedAt"] = json!(result.record.time);
             data["diagnostics"] = a.diagnostics(result);
-            if let Some(problem) = a.problem() {
+            if let Some(problem) = a.problem(None) {
                 data["problem"] = problem;
             }
             data["exitCode"] = result.diagnostics.exit_code.map_or_else(

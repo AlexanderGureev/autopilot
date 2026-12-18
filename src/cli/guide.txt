@@ -104,6 +104,12 @@ SHA. При true оно автоматическое. Приёмка крите�
   ap status --run ID --json
   ap wait --run ID
   ap watch --run ID
+У старого запуска своя закреплённая сборка. Сверьте data.build.sha256.
+В сводке state=succeeded и active=false означают успех. В полном отчёте это
+data.status.state и data.status.active. Итог движка — data.state.result.status.
+mode=normal означает обычную выдачу и допустим даже после завершения. Другие
+режимы — paused, stopped, abandon. В counts.nodes число шагов, в counts.attempts
+все выданные действия, включая служебные фазы. Выдача не гарантирует старт.
 Сверьте workspace и target. wait ждёт внимания или завершения. q закрывает watch.
 Управляйте из workspace. Возьмите jobId и путь шага из плана, attemptId из
 executors или attemptIds из inspect. Для прямого checks это задача 1 и шаг format.
@@ -112,7 +118,8 @@ executors или attemptIds из inspect. Для прямого checks это з
   ap inspect --run ID --attempt A --json
   ap logs --run ID --attempt A --follow
   ap events --run ID --timeline
-Сопоставьте outcome исполнителя и decision движка. При отказе проверьте также
+Проверьте phase, executor и reason. Переход author → capture означает снимок
+Git. Повтор работы отличайте по причине выдачи. Сопоставьте outcome исполнителя и decision движка. При отказе проверьте также
 turn.repair и причину перед maxRepairs. В logs история помечена по попыткам. Перед публикацией проверьте секреты.
 
 Ответить и продолжить · ap get answer и ap get resume
@@ -125,9 +132,11 @@ turn.repair и причину перед maxRepairs. В logs история по
   ap answer Q --run ID --file - --json
   ap answer Q --run ID --approve --json
   ap answer Q --run ID --reject --json
-accepted подтверждает запись ответа. При отказе в approval зависимые шаги
-остановлены. Проверьте status. Для пересмотра решения понадобится resume.
-Для продолжения при needsResume=true по поручению выполните
+accepted подтверждает запись ответа. Пока есть remainingRequests, сначала
+откройте inbox из nextRead, даже при needsResume=true. В TUI нажмите ?.
+Когда вопросов нет, устраните препятствия из status. При needsResume=true
+по поручению продолжите запуск или сверку. Команда также позволяет пересмотреть
+отказ и может запустить другие разрешённые действия.
   ap resume --run ID
 Повторите status и inbox. При устаревшем запросе заново проверьте show.
 

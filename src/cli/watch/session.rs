@@ -5,7 +5,7 @@ use super::pages::{Item, paint};
 use super::paint::*;
 use crate::app::activity::{Activity, Entry, Feed, Open};
 use crate::app::steps::{Attempt, Completion, Source, Step};
-use crate::app::{Answer, Event, Fact, Outcome, Question, Session, Status, Turn};
+use crate::app::{Answer, Event, Fact, Outcome, Question, Session, Status};
 use crate::cli::command_line;
 
 #[derive(Default)]
@@ -156,14 +156,10 @@ fn actor(attempt: &Attempt) -> String {
 
 fn introduction(s: &Session, attempt: &Attempt) -> Vec<Item> {
     let a = attempt.action;
-    let turn = match &a.turn {
-        Turn::Initial => String::new(),
-        Turn::Repair { .. } => " · доработка".into(),
-        Turn::Answer { request_id, .. } => format!(" · ответ на {request_id}"),
-    };
+    let cause = s.issuance(attempt).cause;
     let mut items = vec![Item::Text(
         MUTED,
-        format!("+00:00  Выдано {}{turn}", a.attempt_id),
+        format!("+00:00  Выдано {} · {cause}", a.attempt_id),
     )];
     match attempt.source {
         Source::Command(argv) | Source::External(argv) => {
@@ -246,7 +242,7 @@ fn git_fact(fact: &Fact) -> String {
     format!("Git · {kind} · {}", preview(text))
 }
 
-fn conclusion(attempt: &Attempt, result: Completion) -> Vec<Item> {
+fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec<Item> {
     let t = stamp(attempt.start, Some(result.record.time));
     let code = result
         .diagnostics
@@ -254,7 +250,8 @@ fn conclusion(attempt: &Attempt, result: Completion) -> Vec<Item> {
         .map_or_else(String::new, |n| format!("exit {n} · "));
     let (tone, text) = match result.outcome {
         Outcome::Completed { message, .. }
-            if message == "exit 0" && matches!(attempt.source, Source::Command(_)) =>
+            if attempt.rejection().is_some()
+                || message == "exit 0" && matches!(attempt.source, Source::Command(_)) =>
         {
             (GREEN, "completed".into())
         }
@@ -274,14 +271,18 @@ fn conclusion(attempt: &Attempt, result: Completion) -> Vec<Item> {
     };
     let mut items = vec![Item::Text(tone, format!("{t}  {label}  {code}{text}"))];
     if matches!(result.outcome, Outcome::Completed { .. })
-        && let Some(problem) = attempt.problem()
+        && let Some(problem) = attempt.problem(shown)
     {
         items.push(Item::Text(
             RED,
             preview(problem["line"].as_str().unwrap()).into_owned(),
         ));
     }
-    let (tone, decision, why) = verdict(result, &attempt.action.node_id);
+    let (tone, decision, why) = if attempt.rejection().is_some() {
+        (RED, "отрицательный вердикт", None)
+    } else {
+        verdict(result, &attempt.action.node_id)
+    };
     let detail = match result.record.changes.get(&attempt.action.node_id) {
         Some(Status::Running{attempt_id})=>format!(" · {attempt_id}"),
         _=>why.filter(|reason|!matches!(result.outcome,
@@ -371,6 +372,7 @@ impl Transcript {
                         (RED, "ошибка")
                     }
                     Outcome::Unknown { .. } => (GOLD, "не подтверждено"),
+                    _ if a.rejection().is_some() => (RED, "отклонено"),
                     _ if matches!(
                         r.record.changes.get(node),
                         Some(Status::Running { .. } | Status::Waiting)
@@ -381,7 +383,7 @@ impl Transcript {
                     _ => (color, label),
                 }
             } else {
-                (ORANGE, "в работе")
+                (ORANGE, "выдано")
             };
             let duration = match a.duration(frame.live, frame.now) {
                 Some(ms) if ms < 1000 && a.result.is_some() => format!("{ms} мс"),
@@ -429,10 +431,22 @@ impl Transcript {
                 intro.push(Item::Text(BLUE, format!("Сеанс  {}", preview(session))));
             }
 
+            let shown = self
+                .feed
+                .entries
+                .iter()
+                .rev()
+                .find_map(|entry| match &entry.activity {
+                    Activity::Message(message) => Some(message.as_str()),
+                    _ => None,
+                });
             if let Some(error) = &self.feed.error {
                 tail.push(Item::Text(RED, format!("! Вывод недоступен · {error}")));
                 for row in a.log_fallback(self.feed.missing).iter().rev().take(2) {
                     let name = row["kind"].as_str().unwrap();
+                    if row["kind"] == "message" && a.rejection().is_some() {
+                        continue;
+                    }
                     let line = row["line"].as_str().unwrap();
                     tail.push(Item::Text(
                         MUTED,
@@ -447,7 +461,7 @@ impl Transcript {
                 tail.push(Item::Text(MUTED, "Ожидание вывода…".into()));
             }
             if let Some(result) = a.result {
-                tail.extend(conclusion(a, result));
+                tail.extend(conclusion(a, result, shown));
             }
         } else if step.questions.is_empty() {
             let why = reason(s, node)

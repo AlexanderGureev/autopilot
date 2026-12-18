@@ -413,7 +413,10 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
             let attempt = session.attempt(&c.attempt_id)?;
             let view = session.inspect_attempt(&attempt, "r", false, 100);
-            if view["inputs"] != json!(c.inputs)
+            if view.get("phase").is_some()
+                || view["executor"]["kind"] != "external"
+                || !view["reason"].as_str().unwrap().contains("первая выдача")
+                || view["inputs"] != json!(c.inputs)
                 || view["decision"]["status"] != "succeeded"
                 || view["needs"]["A"]["status"] != "succeeded"
             {
@@ -508,7 +511,23 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
         }
         "invalid-resource" => after("C", "B")?,
-        "checks" => after("test", "format")?,
+        "checks" => {
+            after("test", "format")?;
+            let counts = &session.summary("r", false, 100)["counts"];
+            let step = session.inspect("format", "r", false)?;
+            let key = step["nodes"]["format"]["attemptIds"][0]
+                .as_str()
+                .ok_or("format ID")?;
+            let view = session.inspect_attempt(&session.attempt(key)?, "r", false, 100);
+
+            if counts["nodes"] != 2
+                || counts["attempts"] != 2
+                || view["executor"]["kind"] != "command"
+                || view.get("phase").is_some()
+            {
+                return Err(format!("command counts or phase: {view}, {counts}"));
+            }
+        }
         "parallel-join" | "nested-join" => {
             if state["result"]["outputs"]["report"]["value"] != "ready" {
                 return Err(format!("expected ready report, got {}", state["result"]));

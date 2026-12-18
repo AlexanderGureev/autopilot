@@ -180,6 +180,10 @@ pub(super) fn next(text: &mut String, data: &Value) {
     }
 }
 
+pub(super) fn issued(count: impl std::fmt::Display) -> String {
+    format!("Выдано действий {count}, включая служебные фазы")
+}
+
 pub(super) fn header(data: &Value) -> String {
     let elapsed = data["durationMs"]
         .as_u64()
@@ -201,13 +205,8 @@ pub(super) fn header(data: &Value) -> String {
     let counts = &data["counts"];
     write!(
         text,
-        "\nЗадач {}  ·  Шагов в работе {}  Ожидают {}  Вопросов {}  Завершено шагов {}/{}\n",
-        counts["jobs"],
-        counts["active"],
-        counts["waiting"],
-        counts["requests"],
-        counts["succeeded"],
-        counts["nodes"]
+        "\nЗадач {}  ·  Шагов в работе {}  Ожидают {}  Вопросов {}\n",
+        counts["jobs"], counts["active"], counts["waiting"], counts["requests"]
     )
     .unwrap();
     text
@@ -264,7 +263,7 @@ pub(super) fn activity(text: &mut String, data: &Value) {
     }
 }
 
-pub(super) fn inspect(data: &Value) -> String {
+pub(super) fn inspect(data: &Value, run: &str) -> String {
     let mut text = String::new();
     if let Some(nodes) = data["nodes"].as_object() {
         for (id, node) in nodes {
@@ -272,16 +271,28 @@ pub(super) fn inspect(data: &Value) -> String {
             let ids = node["attemptIds"].as_array().unwrap();
             write!(
                 text,
-                "{id}   {}\nOperation   {}\nExecutor    {}\nAttempts    {}",
+                "{id}   {}\nOperation   {}\n{}",
                 value(&state["status"]).to_uppercase(),
                 value(&node["operation"]),
-                executor(&node["executor"]),
-                ids.len()
+                issued(ids.len())
             )
             .unwrap();
-            for id in ids {
-                write!(text, "  {}", value(id)).unwrap();
+
+            let who = executor(&node["executor"]);
+            if let Some(last) = ids.last() {
+                write!(
+                    text,
+                    "\nИсполнитель последней выдачи {}    {who}",
+                    value(last)
+                )
+                .unwrap();
+                for key in ids {
+                    write!(text, "\n  ap inspect --run {run} --attempt {}", value(key)).unwrap();
+                }
+            } else {
+                write!(text, "\nПо плану    {who}").unwrap();
             }
+
             if let Some(m) = state["reason"]
                 .as_str()
                 .or_else(|| node["problem"]["line"].as_str())

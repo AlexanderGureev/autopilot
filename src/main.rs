@@ -685,7 +685,7 @@ fn saved(
                         }
                         live = db.refresh(&id, &mut session).map_err(storage_error)?;
                         let a = session.attempt(&key).map_err(storage_error)?;
-                        for row in reader.batch(&a, live) {
+                        for row in reader.follow(&a, live) {
                             if !emit(row) {
                                 return Ok(());
                             }
@@ -774,12 +774,14 @@ fn saved(
                         Failure::request(e)
                     }
                 })?;
-            let mut response = json!({"requestId":request,"accepted":true,"needsResume":!session.closed() && (!live()? || session.state.paused())});
-            if session.answerable() && !session.state.requests.is_empty() {
-                response["remainingRequests"] = json!(session.state.requests.len());
-                response["nextRead"] = json!(["inbox", "--run", id]);
+
+            let live = db.refresh(&id, &mut session).map_err(storage_error)?;
+            let result = session.answer_result(live);
+            if machine {
+                result.data(&request, &id)
+            } else {
+                Value::String(cli::answer(&request, &id, result, false))
             }
-            response
         }
         cmd => {
             let event = match cmd {

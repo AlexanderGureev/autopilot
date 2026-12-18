@@ -450,6 +450,7 @@ function runScreen(root) {
     if (id === 'impl' && st.turn === 'answer') length = work.answer
 
     st.status = 'running'
+    st.accepted = null
     st.attempt++
     st.since = sim.t
     st.until = sim.t + length * SPEED
@@ -485,7 +486,6 @@ function runScreen(root) {
       for (const check of checks) {
         check.status = 'waiting'
         check.turn = 'initial'
-        check.accepted = null
       }
     }
 
@@ -1286,7 +1286,8 @@ function runScreen(root) {
     }
 
     const who = step.who === 'git' ? (step.command ? 'Команда' : 'Git') : step.who
-    const state_ = st.status === 'running' ? [ORANGE, 'в работе'] : st.status === 'asking' ? [GOLD, 'блокировка'] : [GREEN, 'принято']
+    const rejected = st.accepted === false
+    const state_ = st.status === 'running' ? [ORANGE, 'выдано'] : st.status === 'asking' ? [GOLD, 'блокировка'] : rejected ? [RED, 'отклонено'] : [GREEN, 'принято']
     const spent = attemptTime(st)
     const shares = st.log.filter(([share]) => share * st.cost <= spent)
     const last = shares.at(-1)?.[0] ?? 0
@@ -1314,12 +1315,15 @@ function runScreen(root) {
     if (st.status !== 'running') {
       const at = stamp(length + .041)
       const outcome = st.status === 'asking' ? 'blocked' : 'completed'
-      const message = st.status === 'asking' ? QUESTION.message : st.message
+      const message = st.status === 'asking' ? QUESTION.message : rejected ? '' : st.message
       items.push(['text', PLAIN, `${at}  Итог  exit 0 · ${outcome}${message ? ' · ' + message : ''}`])
       if (st.status === 'asking') {
         items.push(['text', GOLD, `${at}  Движок  блокировка`])
         items.push(['text', GOLD, `${at}  Вопрос ${QUESTION.id} · ${QUESTION.message}`])
         items.push(['text', GOLD, 'Ждёт ответа · ? открыть'])
+      } else if (rejected) {
+        items.push(['text', RED, 'Проверка вернула accepted=false'])
+        items.push(['text', RED, `${at}  Движок  отрицательный вердикт`])
       } else {
         items.push(['text', GREEN, `${at}  Движок  принято`])
       }
@@ -1351,7 +1355,7 @@ function runScreen(root) {
         push([[BOLD, a]])
       }
       if (kind === 'field') {
-        const indent = Math.min(16, Math.floor(size / 3))
+        const indent = Math.min(size - 1, Math.max(width(a) + 1, Math.min(16, Math.floor(size / 3))))
         wrap(c, size - indent).forEach((text, i) => {
           const head = i === 0 ? a : ''
           push([[MUTED, head], [PLAIN, ' '.repeat(Math.max(0, indent - width(head)))], [b, text]])
@@ -1378,7 +1382,9 @@ function runScreen(root) {
       ['field', 'Каталог', PLAIN, `/Users/you/work/${PROJECT}`],
       ['field', 'Ветка', PLAIN, BRANCH],
       ['field', 'Версия очереди', PLAIN, '1'],
-      ['field', 'Исполнители', PLAIN, `${running()} из ${SLOTS}  ·  попыток ${sim.attempts}`]
+      ['field', 'Исполнители', PLAIN, `${running()} из ${SLOTS}`],
+      ['field', 'Шагов на экране', PLAIN, String(sim.tasks.length * STEPS.length)],
+      ['field', 'Действия в демо', PLAIN, `${sim.attempts} · фазы объединены. CLI считает каждую выдачу, включая служебные фазы.`]
     ]
     if (sim.question) {
       items.push(['field', 'Решение', PLAIN, 'Требуется ответ владельца.'])
@@ -1444,7 +1450,7 @@ function runScreen(root) {
       items.push(['head', `Проверки  ·  ${task.id}/impl`])
       items.push(['field', 'Доработки', PLAIN, `осталось ${task.rejected && task.index === 1 ? 0 : 1} из 1`])
       for (const check of ['architecture', 'review']) {
-        const accepted = task.steps[check].accepted
+        const accepted = task.steps[check].status === 'done' ? task.steps[check].accepted : null
         const verdict = accepted === true ? [GREEN, '✓ принято'] : accepted === false ? [RED, '× отклонено'] : [MUTED, '○ ожидается']
         items.push(['field', `${task.id}/${check}`, verdict[0], `${verdict[1]}  ·  tree`])
       }
@@ -1565,6 +1571,7 @@ function runScreen(root) {
       const quit = ui.driver ? 'Свернуть' : 'Выход'
       const note = notice()
       const reserve = note ? width(note[1]) + 4 : 0
+      if (reserve > line.left) return paintItems(f, [['text', ...note]])
       let room = Math.max(0, line.left - reserve - width(quit) - 2)
       line.sides([note ?? [PLAIN, '']], left => {
         for (const [key, text, code] of keys) {
@@ -1845,7 +1852,7 @@ function runScreen(root) {
 
     closePrompt()
     answer(text)
-    say('Ответ принят')
+    say('Ответ ' + QUESTION.id + ' записан.')
     setPage('queue')
     ui.task = QUESTION.task
     ui.follow = true

@@ -69,7 +69,86 @@ fn inspect_args(run: &str, key: &str) -> Value {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum AfterAnswer {
+    Questions(usize),
+    Status,
+    Resume { rejected: bool },
+    None,
+}
+
+pub(crate) struct AnswerResult {
+    pub next: AfterAnswer,
+    pub needs_resume: bool,
+}
+
+impl AnswerResult {
+    pub fn data(&self, request: &str, run: &str) -> Value {
+        let mut data = json!({"requestId":request,"accepted":true,"needsResume":self.needs_resume});
+        if let AfterAnswer::Questions(count) = self.next {
+            data["remainingRequests"] = json!(count);
+            data["nextRead"] = json!(["inbox", "--run", run]);
+        }
+        data
+    }
+}
+
 impl Session {
+    pub fn answer_result(&self, live: bool) -> AnswerResult {
+        let needs_resume = !self.closed() && (!live || self.state.paused());
+        let next = if self.answerable() && !self.state.requests.is_empty() {
+            AfterAnswer::Questions(self.state.requests.len())
+        } else if self
+            .attention(live)
+            .iter()
+            .any(|item| self.barrier(item).is_some())
+        {
+            AfterAnswer::Status
+        } else if needs_resume {
+            AfterAnswer::Resume {
+                rejected: self.pending_rejection(),
+            }
+        } else {
+            AfterAnswer::None
+        };
+
+        AnswerResult { next, needs_resume }
+    }
+
+    fn pending_rejection(&self) -> bool {
+        self.questions.iter().any(|(id, questions)| {
+            let Some(q) = questions.last() else {
+                return false;
+            };
+            matches!(self.state.nodes.get(id), Some(Status::Blocked { .. }))
+                && q.generation == super::steps::generation(&self.plan, id)
+                && matches!(q.resolution(self), Some((_, Some(super::Answer::Reject))))
+                && !self.history[q.closed.unwrap()..]
+                    .iter()
+                    .any(|r| matches!(r.event, Event::Resume))
+        })
+    }
+
+    fn barrier(&self, item: &Value) -> Option<&'static str> {
+        let node = item["nodeId"].as_str();
+        if item["kind"] == "failed"
+            && node.is_none_or(|n| self.plan.is_call(n) || !self.state.latest.contains_key(n))
+        {
+            Some(
+                "Ошибка зафиксированного входа или обязательного выхода. Повтор с тем же входом не поможет. Оператору нужен исправленный план.",
+            )
+        } else if item["jobId"]
+            .as_str()
+            .is_some_and(|job| self.state.replaced.contains(job))
+        {
+            Some("Назначение отозвано. Оператору нужно заменить или удалить задачу.")
+        } else if node.is_some_and(|id| self.state.obstacles.contains(id)) {
+            Some("Оператору нужно устранить препятствие и продолжить запуск.")
+        } else {
+            None
+        }
+    }
+
     pub fn show(&self, key: &str) -> Option<Value> {
         self.state
             .requests
@@ -443,21 +522,14 @@ impl Session {
                 text.push_str(" После ответа потребуется resume.");
             }
             text
-        } else if item["kind"] == "failed"
-            && node.is_none_or(|n| self.plan.is_call(n) || !self.state.latest.contains_key(n))
-        {
-            "Ошибка зафиксированного входа или обязательного выхода. Повтор с тем же входом не поможет. Оператору нужен исправленный план.".into()
-        } else if self
-            .state
-            .replaced
-            .contains(item["jobId"].as_str().unwrap_or(""))
-        {
-            "Назначение отозвано. Оператору нужно заменить или удалить задачу.".into()
+        } else if let Some(barrier) = self.barrier(item) {
+            if node.is_some_and(|n| self.state.obstacles.contains(n)) {
+                data["nextStep"] = resume.clone();
+            }
+            barrier.into()
         } else if let Some(n) = node {
             data["nextStep"] = resume.clone();
-            if self.state.obstacles.contains(n) {
-                "Оператору нужно устранить препятствие и продолжить запуск.".into()
-            } else if self.state.verify.contains(n) {
+            if self.state.verify.contains(n) {
                 "Нужна сверка последствий перед повтором.".into()
             } else {
                 "Оператору нужно изучить причину и устранить её. Для пересмотра решения или запроса повтора выполните resume.".into()
@@ -600,7 +672,7 @@ impl Session {
                         .iter()
                         .rev()
                         .find(|prior| prior.confirmation.is_some_and(|r| r.id == result.id));
-                    if let Some(problem) = a.problem().or_else(|| report?.problem()) {
+                    if let Some(problem) = a.problem(None).or_else(|| report?.problem(None)) {
                         info["problem"] = problem;
                     }
                     let outcome = report

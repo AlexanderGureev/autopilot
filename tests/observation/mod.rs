@@ -121,6 +121,8 @@ if (mkdir "leader") {
             .all(|v| v["lastOutputAt"].is_number())
     });
     let live = status();
+    assert_eq!(live["mode"], "normal");
+    assert_eq!(live["progress"]["kind"], "running");
     let both = live["executors"].as_array().unwrap();
     let talk = both
         .iter()
@@ -143,7 +145,7 @@ if (mkdir "leader") {
     let join = read(dir, id, "inspect", &["join"]);
     for phrase in [
         "join   WAITING",
-        "Attempts    0",
+        "Выдано действий 0",
         "1:left:1",
         "1:right:1",
         "автоматически",
@@ -229,6 +231,7 @@ if (mkdir "leader") {
     until(|| status()["counts"]["active"] == 1);
     dir.cli(&["pause", "--run", id], 0);
     let paused = detail();
+    assert_eq!(paused["mode"], "paused");
     let waits = paused["nodes"]["join"]["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 2);
     assert_eq!(waits[0]["attemptId"], key);
@@ -270,7 +273,9 @@ if (mkdir "leader") {
             && fallback.contains("partial")
             && fallback.contains("gap")
     );
-    assert!(read(dir, id, "watch", &["--json"]).contains("succeeded"));
+    let watch = rows(&read(dir, id, "watch", &["--json"]));
+    assert_eq!(watch[0]["state"], "succeeded");
+    assert_eq!(watch[0]["mode"], "normal");
     assert_eq!(rows(&read(dir, id, "wait", &["--json"]))[0], status());
 }
 
@@ -336,5 +341,111 @@ pub(super) fn flags(dir: &Sandbox) {
             )["error"]["code"],
             "invalid_request"
         );
+    }
+}
+
+// Actual subscribers can attach after the message but before process exit.
+// The hidden-stderr notice acknowledges both subscriptions without a sleep.
+pub(super) fn verdict(dir: &Sandbox) {
+    use std::io::{BufRead, BufReader, Read};
+
+    dir.write("autopilot.toml", r#"version=1
+[operations."draft@1"]
+kind="external"
+argv=["/usr/bin/perl","-MJSON::PP","-e",'local $/; my $q=decode_json(<STDIN>); print encode_json({status=>"completed",message=>"done",outputs=>{draft=>$q->{repair} ? "B" : "A"}})']
+outputs.draft={type="string"}
+[operations."check@1"]
+kind="agent"
+executor="codex"
+instruction="verify"
+inputs.subject={type="string"}
+outputs.accepted={type="boolean"}
+[operations."a@1"]
+kind="agent"
+executor="codex"
+instruction="ask"
+[operations."b@1"]
+kind="agent"
+executor="claude"
+skill="ask"
+"#);
+    dir.write(
+        "workflows/verdict.toml",
+        r#"version=1
+[[nodes]]
+id="draft"
+uses="draft@1"
+maxRepairs=1
+[[nodes]]
+id="check"
+uses="check@1"
+check=true
+inputs.subject={from="draft.draft"}
+"#,
+    );
+    fs::create_dir(dir.home.path().join("observer")).unwrap();
+    let driver = dir.start(&["run", "--workflow", "verdict", "--json"]);
+    until(|| {
+        let state = dir.cli(&["status", "--workflow", "verdict"], 0);
+        let current = &state["data"]["executors"][0];
+        current["lastActivity"]["line"] == "fix-this" && current["notice"].is_string()
+    });
+    let status = dir.cli(&["status", "--workflow", "verdict"], 0);
+    let id = status["runId"].as_str().unwrap();
+    let key = "1:check:1";
+    let subscribe = |n: &str| {
+        let mut child = outside(
+            dir,
+            id,
+            "logs",
+            &["--attempt", key, "--follow", "--tail", n, "--json"],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut text = String::new();
+        reader.read_line(&mut text).unwrap();
+        assert_eq!(rows(&text)[0]["kind"], "notice");
+        if n == "1" {
+            reader.read_line(&mut text).unwrap();
+            assert_eq!(rows(&text)[1]["line"], "fix-this");
+        }
+        (child, reader, text)
+    };
+    let subscriptions = [subscribe("1"), subscribe("0")];
+    dir.write("verdict", "");
+    for (i, (mut child, mut reader, mut text)) in subscriptions.into_iter().enumerate() {
+        reader.read_to_string(&mut text).unwrap();
+        assert!(child.wait().unwrap().success());
+        let lines = rows(&text);
+        let last = lines.last().unwrap();
+        assert_eq!(last["status"], "rejected", "{text}");
+        assert_eq!(last["line"].as_str().unwrap().contains("fix-this"), i == 1);
+        assert_eq!(text.matches("fix-this").count(), 1);
+        assert!(!text.contains("new-edition") && !text.contains("hidden-review"));
+    }
+    let result: Value = serde_json::from_str(&driver.wait(0)).unwrap();
+    assert_eq!(result["data"]["state"]["repairs"]["draft"], 1);
+    let events = rows(&read(dir, id, "events", &["--attempt", key, "--json"]));
+    assert!(
+        events
+            .iter()
+            .any(|r| r["event"]["outcome"]["message"] == "fix-this")
+    );
+
+    super::terminal::verdict(dir, id, false);
+    let detail = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
+    fs::remove_file(
+        std::path::Path::new(detail["data"]["diagnostics"]["directory"].as_str().unwrap())
+            .join("stdout"),
+    )
+    .unwrap();
+    super::terminal::verdict(dir, id, true);
+    for tail in ["0", "1"] {
+        let args = ["--attempt", key, "--tail", tail];
+        let text = read(dir, id, "logs", &args);
+        assert_eq!(text.matches("fix-this").count(), 1, "{text}");
+        assert!(text.contains("accepted=false") && text.contains("exit 0") && text.contains("gap"));
     }
 }

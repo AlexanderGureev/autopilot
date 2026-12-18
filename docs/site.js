@@ -848,6 +848,7 @@ function escapeText(text) {
 
   function openQuestion() {
     const next = STEPS.find(step => demo.steps[step.id].status === 'asking')
+    demo.accepted = false
     demo.page = 'question'
     demo.asking = next.id
     demo.focus = next.id
@@ -863,7 +864,7 @@ function escapeText(text) {
       demo.prompt = null
       demo.page = 'graph'
       demo.asking = null
-      demo.accepted = true
+      demo.accepted = request(id)
       demo.steps[id].status = 'blocked'
       for (const step of STEPS) {
         if (demo.steps[step.id].status === 'held') demo.steps[step.id].status = 'waiting'
@@ -1229,7 +1230,6 @@ function escapeText(text) {
 
   function notice() {
     if (demo.phase === 'stale') return [GOLD, 'Исполнитель отключён  ·  ap resume']
-    if (demo.accepted) return [GOLD, 'Ответ принят · для продолжения выполните ap resume']
     if (count('asking') && demo.page !== 'question') return [GOLD, 'Нужен ответ  ·  нажмите ?']
     return null
   }
@@ -1247,6 +1247,17 @@ function escapeText(text) {
         left.put(ORANGE, '▏')
       })
       return [f.line(), line]
+    }
+
+    if (demo.accepted) {
+      line.put(GOLD, `Ответ ${demo.accepted} записан.`)
+      const next = f.line()
+      next.spaces(2)
+      const remaining = count('asking')
+      next.put(GOLD, remaining
+        ? `Осталось вопросов: ${remaining}. Следующий вопрос → ?`
+        : `ap resume --run ${runId}`)
+      return [line, next]
     }
 
     const keys = demo.page === 'question'
