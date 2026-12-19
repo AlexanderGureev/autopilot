@@ -672,7 +672,7 @@ impl Browser {
                     b'o' => Page::Overview,
                     b'h' => Page::Help,
                     b'?' => {
-                        let mut keys = s.state.requests.keys().filter(|_| s.answerable());
+                        let mut keys = s.state.requests().keys().filter(|_| s.answerable());
                         let next = if let Page::Question(Some(last)) = &self.page {
                             keys.clone().find(|k| *k > last)
                         } else {

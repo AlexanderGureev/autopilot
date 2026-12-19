@@ -230,13 +230,8 @@ fn details(plan: &Plan, id: &str) -> String {
         )
         .unwrap();
         writeln!(lines, "    После доработки заново  {}", names(&r.repeat)).unwrap();
-    } else if step.max_repairs > 0 {
-        writeln!(
-            lines,
-            "    Предел возвратов  maxRepairs = {}",
-            step.max_repairs
-        )
-        .unwrap();
+    } else if let Some(max) = step.max_repairs {
+        writeln!(lines, "    Предел возвратов  maxRepairs = {}", max).unwrap();
     }
 
     lines

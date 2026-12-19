@@ -693,6 +693,7 @@ impl Programs for Processes<'_> {
                 outcome: unstarted(e),
                 diagnostics: Diagnostics {
                     program_start: Some(ProgramStart::NotStarted),
+                    group_stopped: Some(true),
                     workspace: Some(site.workspace.clone()),
                     ..Default::default()
                 },

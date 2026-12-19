@@ -60,7 +60,7 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
     let screen = Client { ..cli };
     let key = session
         .state
-        .requests
+        .requests()
         .keys()
         .next()
         .ok_or("expected question")?;

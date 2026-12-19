@@ -9,12 +9,12 @@ pub(super) enum Readiness {
     Ready,
 }
 
-fn blockers<'a>(
+fn blockers<'a, 's>(
     step: &'a Step,
-    nodes: &'a Map<Status>,
+    status: impl Fn(&str) -> &'s Status + Copy,
 ) -> impl Iterator<Item = (&'static str, &'a str, Readiness)> {
-    let parent = step.parent.iter().filter_map(|id| {
-        let reason = match &nodes[id] {
+    let parent = step.parent.iter().filter_map(move |id| {
+        let reason = match status(id) {
             Status::Active => return None,
             Status::Skipped { reason } => Readiness::Skipped(format!("{id}: {reason}")),
             Status::Waiting => Readiness::Waiting(format!("call {id}")),
@@ -23,8 +23,8 @@ fn blockers<'a>(
         Some(("call", id.as_str(), reason))
     });
 
-    parent.chain(step.needs.iter().filter_map(|id| {
-        let reason = match &nodes[id] {
+    parent.chain(step.needs.iter().filter_map(move |id| {
+        let reason = match status(id) {
             Status::Succeeded { .. } | Status::Skipped { .. } => return None,
             Status::Waiting | Status::Running { .. } | Status::Active => {
                 Readiness::Waiting(format!("dependency {id}"))
@@ -35,8 +35,11 @@ fn blockers<'a>(
     }))
 }
 
-pub(super) fn dependencies(step: &Step, nodes: &Map<Status>) -> Readiness {
-    blockers(step, nodes)
+pub(super) fn dependencies<'a>(
+    step: &Step,
+    status: impl Fn(&str) -> &'a Status + Copy,
+) -> Readiness {
+    blockers(step, status)
         .next()
         .map_or(Readiness::Ready, |(_, _, r)| r)
 }
@@ -47,7 +50,7 @@ struct Capacity {
 }
 
 impl Capacity {
-    fn available(nodes: &Map<Status>, plan: &Plan) -> Self {
+    fn available(nodes: &Map<&Status>, plan: &Plan) -> Self {
         let mut capacity = Self {
             slots: plan.execution.max_parallel,
             resources: plan.resources.clone(),
@@ -77,9 +80,8 @@ impl Capacity {
     }
 }
 
-pub(super) fn candidates<'a>(nodes: &'a Map<Status>, plan: &Plan) -> (Vec<&'a str>, Map<String>) {
+pub(super) fn candidates(nodes: &Map<&Status>, plan: &Plan) -> Vec<String> {
     let mut ready = Vec::new();
-    let mut waits = Map::new();
     let mut capacity = Capacity::available(nodes, plan);
 
     // Stable sort retains the full path order within a job.
@@ -88,33 +90,25 @@ pub(super) fn candidates<'a>(nodes: &'a Map<Status>, plan: &Plan) -> (Vec<&'a st
         ordered.sort_by_key(|(id, _)| q.jobs.iter().position(|j| j.job_id == plan.job(id)));
     }
     for (id, status) in ordered {
-        if *status != Status::Waiting {
+        if **status != Status::Waiting {
             continue;
         }
 
         let step = &plan.nodes[id];
-        if let Readiness::Waiting(reason) = dependencies(step, nodes) {
-            waits.insert(id.clone(), reason);
-            continue;
-        }
-
-        let limit = capacity.exhausted(step).next();
-        if let Some(r) = limit {
-            waits.insert(
-                id.clone(),
-                r.map_or_else(|| "maxParallel".into(), |r| format!("resource {r}")),
-            );
-        } else {
+        if matches!(dependencies(step, |id| nodes[id]), Readiness::Ready)
+            && capacity.exhausted(step).next().is_none()
+        {
             capacity.reserve(step);
-            ready.push(id.as_str());
+            ready.push(id.clone());
         }
     }
-    (ready, waits)
+
+    ready
 }
 
 // Describe committed leases only. Provisional reservations in candidates
 // disappear if an input fails validation before dispatch.
-pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>, ancestors: &Map<Names>) -> Map<Vec<Value>> {
+pub(crate) fn waits(plan: &Plan, nodes: &Map<&Status>, ancestors: &Map<Names>) -> Map<Vec<Value>> {
     let mut waits = Map::new();
     let capacity = Capacity::available(nodes, plan);
     for (id, status) in nodes {
@@ -124,7 +118,7 @@ pub(crate) fn waits(plan: &Plan, nodes: &Map<Status>, ancestors: &Map<Names>) ->
 
         let step = &plan.nodes[id];
         let mut reasons = Vec::new();
-        let blocked = blockers(step, nodes).collect::<Vec<_>>();
+        let blocked = blockers(step, |id| nodes[id]).collect::<Vec<_>>();
         let mut indirect = Names::new();
         for (_, other, _) in &blocked {
             indirect.extend(ancestors[*other].iter().cloned());

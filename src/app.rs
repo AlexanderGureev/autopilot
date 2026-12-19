@@ -17,6 +17,7 @@ pub(crate) mod view;
 pub(crate) mod work;
 
 use crate::core::{Mode, State, decide};
+pub(crate) use crate::core::{ProcessRule, transition};
 use std::time::Instant;
 
 pub(crate) trait Storage {
@@ -215,7 +216,13 @@ impl Session {
     }
 
     fn active_delta(&self, now: u64) -> u64 {
-        if self.state.paused() || !self.state.nodes.values().any(|s| self.executing(s)) {
+        if self.state.paused()
+            || !self
+                .state
+                .nodes()
+                .map(|(_, s)| s)
+                .any(|s| self.executing(s))
+        {
             0
         } else {
             now.saturating_sub(self.time())
@@ -226,7 +233,7 @@ impl Session {
         let mut durations = self.active_ms.clone();
         let delta = self.active_delta(now);
         if delta != 0 {
-            for (node, status) in &self.state.nodes {
+            for (node, status) in self.state.nodes() {
                 if self.executing(status) {
                     *durations.entry(node.clone()).or_default() += delta;
                 }
@@ -245,7 +252,7 @@ impl Session {
             return Err(Error::Runtime("non-monotonic time".into()));
         }
 
-        let (state, mut record) = decide(&self.plan, &self.state, time, event)?;
+        let (state, mut record) = decide(Self::PROCESS, &self.plan, &self.state, time, event)?;
         let durations = self.durations(time);
         let busy_ms = self.busy_ms + self.active_delta(time);
         record.notifications = self.notices(&state, &record, &durations, busy_ms);
@@ -378,18 +385,23 @@ impl Session {
     }
 
     pub fn report(&self) -> serde_json::Value {
-        serde_json::json!({"plan":self.plan,"state":self.state,"history":self.history})
+        let state = &self.state;
+        serde_json::json!({"plan":self.plan,"history":self.history,"state":{
+            "nodes":state.statuses(),"mode":state.mode(),"result":state.result(),
+            "attempts":state.attempts(),"repairs":state.repairs(),"retries":state.retries(),
+            "unknown":state.unknown(),"requests":state.requests(),"waits":self.wait_reasons()
+        }})
     }
 
     pub fn exit_code(&self) -> u8 {
         match self.state.result() {
             Status::Succeeded { .. } => 0,
             Status::Cancelled => 4,
-            _ if !self.state.requests.is_empty() => 3,
+            _ if !self.state.requests().is_empty() => 3,
             _ if self
                 .state
-                .nodes
-                .values()
+                .nodes()
+                .map(|(_, s)| s)
                 .any(|s| matches!(s, Status::Failed { .. })) =>
             {
                 1
@@ -471,9 +483,7 @@ impl Session {
         for attempt in attempts {
             let action = self
                 .state
-                .latest
-                .values()
-                .find(|a| &a.attempt_id == attempt)
+                .assigned(attempt)
                 .ok_or_else(|| Error::Runtime("missing action".into()))?;
             let (started, site) = self
                 .admission(attempt)
@@ -494,7 +504,7 @@ impl Session {
                     &self.plan,
                     action,
                     site,
-                    self.state.verify.contains(&action.node_id),
+                    self.state.verifying(&action.node_id),
                 )
                 .map_err(Error::Runtime)?
             else {
@@ -550,19 +560,14 @@ impl Session {
         mut observe: impl FnMut(&Session) -> bool,
     ) -> Result<(), Error> {
         let mut cursor = self.history.len();
-        let old: Vec<_> = self
-            .state
-            .running()
-            .filter(|a| !self.state.pending(a))
-            .cloned()
-            .collect();
+        let old = self.state.recovery();
         if !old.is_empty() {
             self.reconcile(runtime, db, id, &old)?;
         }
 
         // A crash before admission is proof of non-execution. Only a
         // deliberately paused reservation survives for the next driver.
-        if command == Event::Resume && self.state.mode == Mode::Normal {
+        if command == Event::Resume && self.state.mode() == Mode::Normal {
             while let Some(action) = self.state.reservation() {
                 self.release_reservation(
                     db,
@@ -626,8 +631,8 @@ impl Session {
             // An attached operator can answer or resume in this session. Keep
             // processing committed commands and cancellation even with no child.
             let listening = interactive
-                && (self.state.mode == Mode::Paused
-                    || self.state.mode == Mode::Normal && !self.state.requests.is_empty());
+                && (self.state.mode() == Mode::Paused
+                    || self.state.mode() == Mode::Normal && !self.state.requests().is_empty());
             // Service completions and deadlines between admissions, including
             // when a decision reserved many actions at once.
             let immediate = wake && !self.state.paused() || self.state.reservation().is_some();
@@ -641,12 +646,7 @@ impl Session {
                     continue;
                 }
                 if wake && !self.state.paused() {
-                    let pending: Vec<_> = self
-                        .state
-                        .verify
-                        .iter()
-                        .map(|node| self.state.unknown[node].clone())
-                        .collect();
+                    let pending: Vec<_> = self.state.verifications().cloned().collect();
                     self.reconcile(runtime, db, id, &pending)?;
                     self.apply(db, id, Event::Wake, runtime.now().map_err(Error::Runtime)?)?;
                     wake = false;
@@ -674,7 +674,7 @@ impl Session {
                     // A verified retry may now enter scheduling. Other Git
                     // verifications were queued behind this worker.
                     wake |= matches!(*event, Event::Reconciled { .. })
-                        || !self.state.verify.is_empty()
+                        || self.state.verifications().next().is_some()
                             && matches!(*event, Event::Finished { .. });
                     self.apply(db, id, *event, runtime.now().map_err(Error::Runtime)?)?
                 }

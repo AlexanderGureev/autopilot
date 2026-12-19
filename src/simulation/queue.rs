@@ -301,6 +301,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
         let s = match name {
             "queue-notifications" => notifications(seed)?,
             "queue-control" => control(&c, seed)?,
+            "queue-editions" => nested_editions(seed)?,
             "queue-review" => reviews(seed)?,
             "queue-audit" => barriers(seed)?,
             _ => candidates(seed)?,
@@ -345,7 +346,10 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     )?;
     ensure(s.state.running().count() == 2, "parallel checkout")?;
     s.replay()?;
-    Ok(json!({"scenario":name,"seed":seed,"state":s.state,"plan":s.plan,"history":s.history}))
+    let mut report = s.report();
+    report["scenario"] = json!(name);
+    report["seed"] = json!(seed);
+    Ok(report)
 }
 
 use crate::app::{Action, Answer, Diagnostics, Fact, Intent, Outcome, Phase, Status, Turn, specs};
@@ -409,7 +413,7 @@ fn at(s: &mut Session, time: u64, event: Event) -> Result<(), String> {
 fn answer(s: &mut Session, reply: Answer) -> Result<(), String> {
     let request_id = s
         .state
-        .requests
+        .requests()
         .keys()
         .next()
         .ok_or("missing question")?
@@ -486,7 +490,7 @@ fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
     }
     let mut diagnostics = Diagnostics {
         workspace: Some(format!("/virtual/{}", a.work.as_ref().unwrap().slot)),
-        ..Default::default()
+        ..super::stopped()
     };
     if matches!(phase, Author | Resolve | Execute) {
         diagnostics.session = Some(
@@ -525,8 +529,7 @@ fn drive(
     for i in 0..240 {
         let mut live = s
             .state
-            .nodes
-            .iter()
+            .nodes()
             .filter_map(|(id, status)| matches!(status, Status::Running { .. }).then_some(id))
             .collect::<Vec<_>>();
         if live.is_empty() {
@@ -539,7 +542,7 @@ fn drive(
         if (seed + i) % 2 == 1 {
             live.reverse()
         }
-        let a = s.state.latest[live[0]].clone();
+        let a = s.state.latest(live[0]).unwrap().clone();
         let phase = a.work.as_ref().unwrap().phase;
         let Some(outcome) = respond(s, &a, phase) else {
             return Ok(());
@@ -745,7 +748,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
         reviewers.len() == 6
             && commands.len() == 2
             && actions(&s, Commit).len() == 1
-            && s.state.repairs["J1/impl"] == 2,
+            && s.state.repairs()["J1/impl"] == 2,
         "versioned checks",
     )?;
     for (i, pair) in reviewers.as_chunks::<2>().0.iter().enumerate() {
@@ -756,7 +759,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
         )?;
     }
     ensure(
-        actions(&s, FastForward).is_empty() && s.state.requests.len() == 1,
+        actions(&s, FastForward).is_empty() && s.state.requests().len() == 1,
         "missing approval",
     )?;
     answer(&mut s, Answer::Reject)?;
@@ -781,14 +784,17 @@ fn reviews(seed: u64) -> Result<Session, String> {
             .filter(|a| a.node_id == "J1/audit")
             .count()
             == 2
-            && s.state.requests.len() == 1,
+            && s.state.requests().len() == 1,
         "new audit and approval",
     )?;
     answer(&mut s, Answer::Approve)?;
     send(&mut s, Event::Pause)?;
     settle(&mut s, seed)?;
     ensure(
-        matches!(s.state.nodes["J1/deliver"], Status::Succeeded { .. }),
+        matches!(
+            s.state.status("J1/deliver").unwrap(),
+            Status::Succeeded { .. }
+        ),
         "pause lost delivery",
     )?;
     ensure(
@@ -855,7 +861,14 @@ fn barriers(seed: u64) -> Result<Session, String> {
         ensure(
             events.len() == 1
                 && audit.inputs["base"].value == "initial"
-                && audit.inputs["commit"].value == s.state.work["J4/deliver"].candidate
+                && audit.inputs["commit"].value
+                    == s.state
+                        .latest("J4/deliver")
+                        .unwrap()
+                        .work
+                        .as_ref()
+                        .unwrap()
+                        .candidate
                 && !s.closed(),
             "audit head and terminal barrier",
         )?;
@@ -904,7 +917,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
             send(&mut s, Event::Cancel)?;
             ensure(
                 s.wait("run", false, false, 0, None).unwrap().0 == 4
-                    && matches!(s.state.nodes["M1-1/audit"], Status::Failed { .. }),
+                    && matches!(s.state.status("M1-1/audit").unwrap(), Status::Failed { .. }),
                 "abandon lost audit",
             )?;
             s.replay()?;
@@ -1019,7 +1032,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
                 ensure(
                     s.state
-                        .requests
+                        .requests()
                         .values()
                         .next()
                         .unwrap()
@@ -1029,7 +1042,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
                 answer(&mut s, Answer::Reject)?;
                 restart(&mut s)?;
-                ensure(s.state.requests.len() == 1, "manual recheck not renewed")?;
+                ensure(s.state.requests().len() == 1, "manual recheck not renewed")?;
                 answer(&mut s, Answer::Approve)?;
                 drive(&mut s, seed, |_, _, _| {
                     Some(fact(Fact::Conflict("still conflicts".into())))
@@ -1052,14 +1065,14 @@ fn candidates(seed: u64) -> Result<Session, String> {
             "exhaust" => {
                 restart(&mut s)?;
                 ensure(
-                    s.state.repairs["J1/impl"] == 2
-                        && s.state.requests.len() == 1
+                    s.state.repairs()["J1/impl"] == 2
+                        && s.state.requests().len() == 1
                         && actions(&s, FastForward).is_empty(),
                     "shared repair limit",
                 )?;
             }
             "retry-command" => {
-                let q = s.state.requests.values().next().ok_or("missing retry")?;
+                let q = s.state.requests().values().next().ok_or("missing retry")?;
                 ensure(
                     q.session.is_none()
                         && q.operation == "implementation.verify"
@@ -1084,14 +1097,14 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
             }
             "drift" | "changed-author" => {
-                let request = s.state.requests.values().next().unwrap();
+                let request = s.state.requests().values().next().unwrap();
                 ensure(
                     request.session.is_none() && request.log.is_none(),
                     "Git inherited session or log",
                 )?;
                 ensure(
                     s.state
-                        .requests
+                        .requests()
                         .values()
                         .next()
                         .unwrap()
@@ -1106,7 +1119,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 })?;
                 answer(&mut s, Answer::Approve)?;
                 ensure(
-                    s.state.replaced.contains("J1")
+                    s.state.replaced("J1")
                         && s.answer_result(false).next == crate::app::view::AfterAnswer::Status
                         && s.answer_result(true).next == crate::app::view::AfterAnswer::Status,
                     "replacement not held",
@@ -1164,6 +1177,33 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
                 check(&s)?;
                 restart(&mut s)?;
+                if let Some(id) = &prior {
+                    let mut reuse = Session::restore(s.plan.clone(), s.history.clone())?;
+                    drive(&mut reuse, seed, |s, a, p| {
+                        (p != Author).then(|| automatic(s, a))
+                    })?;
+                    let author = actions(&reuse, Author).last().unwrap().attempt_id.clone();
+                    ensure(
+                        reuse.attempt(&author)?.action.session.is_none(),
+                        "inherited author session",
+                    )?;
+                    send(
+                        &mut reuse,
+                        Event::Finished {
+                            attempt_id: author,
+                            outcome: ok(),
+                            diagnostics: Diagnostics {
+                                session: Some(format!("session-{id}")),
+                                ..super::stopped()
+                            },
+                        },
+                    )?;
+                    ensure(
+                        matches!(reuse.state.status("J1/impl"),Some(Status::Failed{reason}) if reason.contains("reused a session")),
+                        "provider returned session of previous generation",
+                    )?;
+                    reuse.replay()?;
+                }
                 settle(&mut s, seed)?;
                 s = Session::restore(s.plan.clone(), s.history.clone())?;
                 check(&s)?;
@@ -1176,12 +1216,15 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 send(&mut s, Event::Stop)?;
                 settle(&mut s, seed)?;
                 ensure(
-                    matches!(s.state.nodes["J1/deliver"], Status::Succeeded { .. }),
+                    matches!(
+                        s.state.status("J1/deliver").unwrap(),
+                        Status::Succeeded { .. }
+                    ),
                     "stopped after grant",
                 )?;
             }
             _ => ensure(
-                s.state.repairs.is_empty()
+                s.state.repairs().is_empty()
                     && actions(&s, FastForward).is_empty()
                     && s.exit_code() == 1,
                 "failed prepare",
@@ -1329,7 +1372,7 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
 
     let (key, _) = session
         .state
-        .requests
+        .requests()
         .first_key_value()
         .ok_or("owner decision missing")?;
     let first = session.show(key).unwrap();
@@ -1367,7 +1410,7 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
 
     let key = session
         .state
-        .requests
+        .requests()
         .keys()
         .next()
         .ok_or("missing renewed decision")?;
@@ -1410,7 +1453,7 @@ fn project_check(seed: u64) -> Result<(), String> {
             Diagnostics {
                 exit_code: Some(code),
                 stdout: raw.into(),
-                ..Default::default()
+                ..super::stopped()
             },
             None,
         );
@@ -1500,7 +1543,7 @@ fn project_check(seed: u64) -> Result<(), String> {
         Diagnostics {
             stdout: no.into(),
             exit_code: Some(0),
-            ..Default::default()
+            ..super::stopped()
         },
         None,
     );
@@ -1942,7 +1985,11 @@ fn edits(c: &Catalog) -> Result<(), String> {
     let mut s = begin(c, add(&["009a", "010"]))?;
     let mut db = Memory::snapshot(&s);
     let mut stale = Session::restore(s.plan.clone(), s.history.clone())?;
-    let before = s.state.latest.clone();
+    let before = s
+        .attempts()
+        .iter()
+        .map(|a| a.action.clone())
+        .collect::<Vec<_>>();
     let edit = s.select(&inventory(), add(&["abcd0001"]))?;
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(&mut db.journal(), "run", next.clone(), 0)?;
@@ -1950,7 +1997,12 @@ fn edits(c: &Catalog) -> Result<(), String> {
         matches!(
             stale.revise(&mut db.journal(), "run", next, 0),
             Err(crate::app::Error::Conflict(_))
-        ) && s.state.latest == before,
+        ) && s
+            .attempts()
+            .iter()
+            .map(|a| a.action.clone())
+            .collect::<Vec<_>>()
+            == before,
         "two clients and pinned attempts",
     )?;
     drive(&mut s, 1, |s, a, p| {
@@ -1961,7 +2013,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
         })
     })?;
     ensure(actions(&s, FastForward).is_empty(), "bypass delivery order")?;
-    let removed = s.state.latest["J1/impl"].clone();
+    let removed = s.state.latest("J1/impl").unwrap().clone();
     change(
         &mut s,
         c,
@@ -2201,10 +2253,14 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     // The second author finishes first. Its candidate is waiting for the
     // first delivery, even though its cleanup is also waiting for the call.
     let mut delivery = begin(c, add(&["010", "009a"]))?;
-    while let Some((node, _)) = delivery.state.nodes.iter().find(|(id, status)| {
-        delivery.plan.job(id) == "J2" && matches!(status, Status::Running { .. })
-    }) {
-        let action = delivery.state.latest[node].clone();
+    let next = |s: &Session| {
+        s.state
+            .nodes()
+            .find(|(id, status)| s.plan.job(id) == "J2" && matches!(status, Status::Running { .. }))
+            .map(|(node, _)| s.state.latest(node).unwrap().clone())
+    };
+
+    while let Some(action) = next(&delivery) {
         let outcome = automatic(&delivery, &action);
 
         finish(&mut delivery, &action, outcome)?;
@@ -2272,7 +2328,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
                 && view["nextRead"].is_null()
                 && cursor == pending.history.len()
                 && pending.history.iter().all(|r| r.actions.is_empty())
-                && pending.state.attempts.is_empty(),
+                && pending.state.attempts().is_empty(),
             "cancel before start",
         )?;
     }
@@ -2286,8 +2342,8 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
     let issued = retired
         .state
-        .latest
-        .values()
+        .nodes()
+        .filter_map(|(id, _)| retired.state.latest(id))
         .next()
         .ok_or("no issuance after refill")?
         .clone();
@@ -2372,7 +2428,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     check_mode(&s, "normal")?;
     prepare_reports(&mut s)?;
-    let first = s.state.latest["J1/report"].clone();
+    let first = s.state.latest("J1/report").unwrap().clone();
     let before = s.report();
     for node in ["J1/report", "J2/report"] {
         let step = s.step(node);
@@ -2380,7 +2436,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             step.attempts[step.preferred().ok_or("missing report")?]
                 .action
                 .attempt_id
-                == s.state.latest[node].attempt_id
+                == s.state.latest(node).unwrap().attempt_id
                 && step.attempts.iter().all(|a| a.action.node_id == node),
             "mixed report steps",
         )?;
@@ -2452,8 +2508,8 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
 
 fn prepare_reports(s: &mut Session) -> Result<(), String> {
     for node in ["J1/@base", "J2/@base"] {
-        while matches!(s.state.nodes[node], Status::Running { .. }) {
-            let base = s.state.latest[node].clone();
+        while matches!(s.state.status(node).unwrap(), Status::Running { .. }) {
+            let base = s.state.latest(node).unwrap().clone();
             let result = automatic(s, &base);
             finish(s, &base, result)?;
         }
@@ -2465,11 +2521,11 @@ fn notifications(seed: u64) -> Result<Session, String> {
     const MINUTE: u64 = 60_000;
     let at = |s: &mut Session, minutes, event| at(s, 1 + minutes * MINUTE, event);
     let result = |s: &Session, node: &str, outcome| Event::Finished {
-        attempt_id: s.state.latest[node].attempt_id.clone(),
+        attempt_id: s.state.latest(node).unwrap().attempt_id.clone(),
         outcome,
         diagnostics: Diagnostics {
             stdout: "SECRET".into(),
-            ..Default::default()
+            ..super::stopped()
         },
     };
     let project = PROJECT.replace("maxRetries = 0", "maxRetries = 1")
@@ -2590,7 +2646,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     let before = s.history.len();
     at(&mut s, 104, Event::Activity)?;
     ensure(
-        s.history.len() == before && s.state.retries["J1/report"] == 1,
+        s.history.len() == before && s.state.retries()["J1/report"] == 1,
         "early notification",
     )?;
 
@@ -2629,7 +2685,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     at(&mut s, 125, Event::Activity)?;
     at(&mut s, 190, Event::Activity)?;
     ensure(
-        s.state.running().count() == 2 && s.state.attempts["J1/report"] == 3,
+        s.state.running().count() == 2 && s.state.attempts()["J1/report"] == 3,
         "signal changed attempts",
     )?;
     settle(&mut s, seed)?;
@@ -2698,7 +2754,7 @@ fn recovered_activity(c: &Catalog) -> Result<(), String> {
         ..Default::default()
     };
     for (node, duration_ms) in [("J1/report", 2_800_000), ("J2/report", 300_000)] {
-        let attempt = &s.state.latest[node].attempt_id;
+        let attempt = &s.state.latest(node).unwrap().attempt_id;
         runtime.receipts.insert(
             attempt.clone(),
             Event::Reconciled {
@@ -2706,7 +2762,7 @@ fn recovered_activity(c: &Catalog) -> Result<(), String> {
                 outcome: ok(),
                 diagnostics: Diagnostics {
                     duration_ms,
-                    ..Default::default()
+                    ..super::stopped()
                 },
             },
         );
@@ -2724,5 +2780,416 @@ fn recovered_activity(c: &Catalog) -> Result<(), String> {
             && status["notifications"][0]["notice"]["durationMs"] == 2_800_000,
         "lost or overstated recovered activity",
     )?;
+    s.replay()
+}
+
+fn nested_editions(seed: u64) -> Result<Session, String> {
+    let project = format!(
+        r#"{PROJECT}
+[operations."group@1"]
+kind="workflow"
+workflow="group"
+"#
+    );
+    let mut files = workflows();
+    files.insert(
+        "group".into(),
+        r#"version=1
+inputs=["commit"]
+[[nodes]]
+id="audit"
+uses="project.audit@1"
+inputs.commit={from="input.commit"}
+[[nodes]]
+id="independent"
+uses="project.report@1"
+inputs.topic={value="fixed"}
+after=["audit"]
+"#
+        .into(),
+    );
+    files.insert(
+        "implement-heavy".into(),
+        HEAVY.replace("project.audit@1", "group@1"),
+    );
+    let c = Catalog::read(
+        &project.replace("autoMerge = true", "autoMerge = false"),
+        &files,
+    )?;
+    assignment_order(&c, seed)?;
+    batch_withdrawal(&c)?;
+    shared_budget(&c, seed)?;
+    protected_stop(seed)?;
+    sibling_withdrawal(seed)?;
+
+    let mut s = begin(&c, heavy())?;
+    settle(&mut s, seed)?;
+    let old = s
+        .state
+        .requests()
+        .keys()
+        .next()
+        .ok_or("missing approval")?
+        .clone();
+    let approval = Event::Answer {
+        request_id: old.clone(),
+        answer: Answer::Approve,
+    };
+    send(&mut s, approval.clone())?;
+    restart(&mut s)?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == FastForward && actions(s, p).len() == 1 {
+            fact(Fact::Moved("new target".into()))
+        } else if p == Compare {
+            fact(Fact::Comparison {
+                target: "advanced".into(),
+                integrated: false,
+                reusable: false,
+            })
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    let current = s
+        .state
+        .requests()
+        .keys()
+        .next()
+        .ok_or("no renewed approval")?
+        .clone();
+    let cursor = s.history.len();
+    send(&mut s, approval)?;
+    ensure(
+        old != current
+            && s.show(&current).is_some()
+            && s.history.len() == cursor
+            && send(
+                &mut s,
+                Event::Answer {
+                    request_id: old,
+                    answer: Answer::Reject,
+                },
+            )
+            .is_err()
+            && actions(&s, FastForward).len() == 1,
+        "late answer changed candidate",
+    )?;
+    restart(&mut s)?;
+    answer(&mut s, Answer::Approve)?;
+    settle(&mut s, seed)?;
+    let count = |id: &str| {
+        actions(&s, Execute)
+            .iter()
+            .filter(|a| a.node_id == id)
+            .count()
+    };
+    ensure(
+        s.closed() && count("J1/audit/audit") == 2 && count("J1/audit/independent") == 1,
+        "repeated independent nested step",
+    )?;
+    s.replay()?;
+    Ok(s)
+}
+
+fn assignment_order(c: &Catalog, seed: u64) -> Result<(), String> {
+    let mut s = empty(c);
+    select(&mut s, c, report("first"))?;
+    select(&mut s, c, report("second"))?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    prepare_reports(&mut s)?;
+    let one = s.state.latest("J1/report").unwrap().clone();
+    let two = s.state.latest("J2/report").unwrap().clone();
+    let remove = || Edit::Remove {
+        key: "J1".into(),
+        abandon: true,
+    };
+
+    if seed.is_multiple_of(2) {
+        finish(&mut s, &two, ok())?;
+    }
+    finish(
+        &mut s,
+        &one,
+        Outcome::Blocked {
+            message: "question".into(),
+        },
+    )?;
+    let key = s.state.requests().keys().next().unwrap().clone();
+    let reply = Event::Answer {
+        request_id: key.clone(),
+        answer: Answer::Text("one".into()),
+    };
+    if seed.is_multiple_of(3) {
+        send(&mut s, reply.clone())?;
+    }
+
+    if seed.is_multiple_of(2) || seed.is_multiple_of(3) {
+        send(&mut s, Event::Stop)?;
+    }
+    change(&mut s, c, remove())?;
+    send(&mut s, Event::Stop)?;
+    if !seed.is_multiple_of(2) {
+        finish(&mut s, &two, ok())?;
+        ensure(
+            s.state.unknown().get("J2/report") == Some(&two.attempt_id),
+            "stopped result accepted",
+        )?;
+        ensure(
+            change(
+                &mut s,
+                c,
+                Edit::Remove {
+                    key: "J2".into(),
+                    abandon: true,
+                },
+            )
+            .is_err(),
+            "removed uncertain assignment",
+        )?;
+    }
+    s.replay()?;
+
+    let before = s.history.len();
+    ensure(
+        send(&mut s, reply).is_ok() == seed.is_multiple_of(3)
+            && before == s.history.len()
+            && s.show(&key).is_none()
+            && s.attempt(&one.attempt_id)?.action == &one,
+        "late answer reopened removed assignment",
+    )?;
+    let mut withdrawn = false;
+    s.events(None, 0, Some(super::missing_output()), |event| {
+        withdrawn |= event["questions"].as_array().is_some_and(|qs| {
+            qs.iter()
+                .any(|q| q["requestId"] == key && q["status"] == "withdrawn")
+        });
+        true
+    });
+    ensure(
+        withdrawn != seed.is_multiple_of(3),
+        "wrong question history",
+    )
+}
+
+fn batch_withdrawal(c: &Catalog) -> Result<(), String> {
+    let mut waiting = empty(c);
+    for topic in ["first", "second", "third"] {
+        select(&mut waiting, c, report(topic))?;
+    }
+    ensure(
+        waiting.queue_view()["jobs"][2]["waitingFor"].is_null()
+            && waiting.report()["state"]["waits"]["J3/@base"].is_null(),
+        "provisional slot in queue",
+    )?;
+
+    let mut s = empty(c);
+    select(&mut s, c, add(&["010", "009a"]))?;
+    let mut db = Memory::snapshot(&s);
+    s.apply(
+        &mut db.journal(),
+        "run",
+        Event::Begin {
+            run_id: "run".into(),
+        },
+        0,
+    )?;
+    let reserved: Vec<_> = s
+        .state
+        .reservations()
+        .map(|a| a.attempt_id.clone())
+        .collect();
+    ensure(
+        reserved.len() == 2 && s.state.issued("J1") && s.state.issued("J2"),
+        "batch not issued",
+    )?;
+    s.apply(&mut db.journal(), "run", Event::Pause, 1)?;
+    let mut restored = db.read("run")?;
+    let replace = || Add {
+        replace: true,
+        ..add(&["010"])
+    };
+    ensure(
+        select(&mut restored, c, replace()).is_err(),
+        "paused reservation replaced",
+    )?;
+
+    let mut driver = super::Simulation::default();
+    restored.execute(&mut driver, &mut db.journal(), "run", Event::Stop)?;
+    ensure(
+        driver.submitted.is_empty()
+            && restored.state.finished()
+            && select(&mut restored, c, replace()).is_err(),
+        "revoked batch bypass",
+    )?;
+    restored = db.read("run")?;
+    restart(&mut restored)?;
+    ensure(
+        reserved.iter().all(|id| {
+            restored.attempt(id).is_ok() && !restored.state.running().any(|current| current == id)
+        }) && restored.state.running().count() == 2
+            && actions(&restored, Checkout).len() == 4,
+        "reused attempt number",
+    )?;
+    restored.replay()
+}
+
+fn shared_budget(c: &Catalog, seed: u64) -> Result<(), String> {
+    let mut s = begin(c, heavy())?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(match p {
+            Execute if s.plan.nodes[&a.node_id].check && actions(s, Capture).len() == 1 => {
+                out("accepted", json!(false))
+            }
+            Integrate => fact(Fact::Conflict("conflict".into())),
+            Recheck => failed(),
+            _ => automatic(s, a),
+        })
+    })?;
+    restart(&mut s)?;
+    let summary = s.summary("run", false, s.time());
+    let detail = s.inspect("J1/impl", "run", false)?;
+    ensure(
+        actions(&s, Author).len() == 2
+            && actions(&s, Resolve).len() == 1
+            && actions(&s, FastForward).is_empty()
+            && summary["counts"]["repairs"]["J1/impl"] == 2
+            && detail["nodes"]["J1/impl"]["review"]["used"] == 1
+            && s.state
+                .requests()
+                .values()
+                .any(|q| q.message.contains("maxRepairs=2 exhausted")),
+        "author limit and shared budget conflated",
+    )?;
+    s.replay()
+}
+
+fn protected_stop(seed: u64) -> Result<(), String> {
+    let c = Catalog::read(PROJECT, &workflows())?;
+    let mut s = begin(&c, add(&["010"]))?;
+    drive(&mut s, seed, |s, a, p| {
+        (p != FastForward).then(|| automatic(s, a))
+    })?;
+    let key = actions(&s, FastForward)[0].attempt_id.clone();
+    send(&mut s, Event::Stop)?;
+    send(
+        &mut s,
+        Event::Reconciled {
+            attempt_id: key.clone(),
+            outcome: Outcome::Unknown {
+                message: "delivery interrupted".into(),
+            },
+            diagnostics: Diagnostics::default(),
+        },
+    )?;
+    let request_id = s
+        .state
+        .requests()
+        .keys()
+        .next()
+        .ok_or("missing retry")?
+        .clone();
+    if seed.is_multiple_of(2) {
+        answer(&mut s, Answer::Approve)?;
+    }
+    s.replay()?;
+    send(
+        &mut s,
+        Event::Reconciled {
+            attempt_id: key,
+            outcome: ok(),
+            diagnostics: Diagnostics::default(),
+        },
+    )?;
+    restart(&mut s)?;
+    settle(&mut s, seed)?;
+    ensure(
+        s.closed() && s.show(&request_id).is_none() && actions(&s, FastForward).len() == 1,
+        "protected delivery repeated after success",
+    )?;
+    s.replay()
+}
+
+fn sibling_withdrawal(seed: u64) -> Result<(), String> {
+    let mut files = workflows();
+    let graph = HEAVY.replace(
+        "after = [\"audit\"]",
+        r#"after = ["audit","notes"]
+[[nodes]]
+id="notes"
+uses="project.report@1"
+inputs.topic={value="before"}
+"#,
+    );
+    files.insert("implement-heavy".into(), graph);
+    let c = Catalog::read(PROJECT, &files)?;
+    let mut s = begin(&c, heavy())?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(match p {
+            Capture => fact(Fact::Changed("assignment changed".into())),
+            Execute => {
+                if seed.is_multiple_of(2) {
+                    Outcome::Blocked {
+                        message: "other question".into(),
+                    }
+                } else {
+                    Outcome::Unknown {
+                        message: "uncertain".into(),
+                    }
+                }
+            }
+            _ => automatic(s, a),
+        })
+    })?;
+    let request = |node: &str| {
+        s.state
+            .requests()
+            .values()
+            .find(|q| q.node_id == node)
+            .map(|q| q.request_id.clone())
+            .ok_or("missing concurrent request")
+    };
+    let sibling = request("J1/notes")?;
+    let withdraw = Event::Answer {
+        request_id: request("J1/impl")?,
+        answer: Answer::Approve,
+    };
+    if seed.is_multiple_of(2) {
+        send(&mut s, withdraw)?;
+        restart(&mut s)?;
+        ensure(
+            s.show(&sibling).is_none()
+                && send(
+                    &mut s,
+                    Event::Answer {
+                        request_id: sibling,
+                        answer: Answer::Text("late".into()),
+                    },
+                )
+                .is_err()
+                && s.state.finished()
+                && actions(&s, Execute).len() == 1,
+            "issued after withdrawal",
+        )?;
+    } else {
+        ensure(
+            send(&mut s, withdraw).is_err()
+                && s.show(&sibling).is_some()
+                && select(
+                    &mut s,
+                    &c,
+                    Add {
+                        replace: true,
+                        ..heavy()
+                    },
+                )
+                .is_err(),
+            "withdrawn with unresolved sibling",
+        )?;
+    }
     s.replay()
 }

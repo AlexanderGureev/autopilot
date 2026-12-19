@@ -20,6 +20,11 @@ use app::runs::{Destination, Entry, Selection, Use};
 use cli::{Args, Command, Failure};
 use installation::Invocation;
 
+// Execution, replay and Simulation all enter through Session::commit.
+impl app::Session {
+    pub(crate) const PROCESS: app::ProcessRule = app::transition;
+}
+
 fn execute(
     args: Args,
     run_id: &mut Option<String>,

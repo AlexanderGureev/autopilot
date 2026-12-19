@@ -54,14 +54,11 @@ impl Queue {
                 let i = self.index(&key).map_err(Rejection::Request)?;
                 let id = &self.jobs[i].job_id;
                 if self.chains.get(id).is_some_and(|c| {
-                    matches!(state.nodes.get(&c.deliver), Some(Status::Succeeded { .. }))
+                    matches!(state.status(&c.deliver), Some(Status::Succeeded { .. }))
                 }) {
                     return Err(Rejection::Request(format!("{id} already delivered")));
                 }
-                if state.issued(id)
-                    && !state.replaced.contains(id)
-                    && !(abandon && state.removable(id))
-                {
+                if state.issued(id) && !state.replaced(id) && !(abandon && state.removable(id)) {
                     return Err(Rejection::Request(format!(
                         "{id}: already issued, stop and reconcile before --abandon"
                     )));
@@ -112,7 +109,7 @@ impl Queue {
                             }
                             continue;
                         }
-                        if state.issued(&job.job_id) && !state.replaced.contains(&job.job_id) {
+                        if state.issued(&job.job_id) && !state.replaced(&job.job_id) {
                             return Err(Rejection::Request(format!("{} already issued", spec.id)));
                         }
                         job.workflow = name.clone();
@@ -191,7 +188,7 @@ impl Queue {
             .iter()
             .filter(|id| {
                 state.issued(id)
-                    && !state.replaced.contains(*id)
+                    && !state.replaced(id)
                     && self.jobs.iter().any(|j| &j.job_id == *id)
             })
             .cloned()
@@ -350,6 +347,12 @@ impl Plan {
             if j.spec.is_some() {
                 let chain =
                     assignment(&catalog.config, &plan, id, &before).map_err(Rejection::Project)?;
+                // Cleanup also uses the candidate workspace without a port.
+                plan.nodes
+                    .get_mut(&format!("@cleanup/{id}"))
+                    .unwrap()
+                    .revoke_with
+                    .insert(chain.candidate.clone());
                 q.chains.insert(id.clone(), chain);
             }
         }
@@ -392,11 +395,11 @@ impl Plan {
         }
         for (id, step) in &plan.nodes {
             if state.issued(plan.job(id))
-                && !state.replaced.contains(plan.job(id))
+                && !state.replaced(plan.job(id))
                 && let Some(old) = self.nodes.get(id)
                 && old.needs != step.needs
                 && (id.ends_with("/@base") && !step.needs.is_subset(&old.needs)
-                    || state.latest.contains_key(id) && !old.needs.is_superset(&step.needs))
+                    || state.latest(id).is_some() && !old.needs.is_superset(&step.needs))
             {
                 return Err(Rejection::Request(format!(
                     "{id}: changed issued dependency or barrier"

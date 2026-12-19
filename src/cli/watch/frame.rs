@@ -62,10 +62,10 @@ pub(super) fn state(
     live: bool,
     tick: usize,
 ) -> (&'static str, &'static str, &'static str) {
-    if s.answerable() && s.state.requests.values().any(|q| q.node_id == id) {
+    if s.answerable() && s.state.requests().values().any(|q| q.node_id == id) {
         return (GOLD, "?", "Ждёт ответа");
     }
-    match s.state.nodes.get(id).unwrap_or(&Status::Waiting) {
+    match s.state.status(id).unwrap_or(&Status::Waiting) {
         Status::Succeeded { .. } => (GREEN, "✓", "Готово"),
         Status::Skipped { .. } => (MUTED, "–", "Пропущен"),
         Status::Failed { .. } => (RED, "×", "Ошибка"),
@@ -167,11 +167,10 @@ impl Actor {
 pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
     let operation = s
         .state
-        .latest
-        .get(id)
+        .latest(id)
         .filter(|_| {
             matches!(
-                s.state.nodes.get(id),
+                s.state.status(id),
                 Some(Status::Running { .. })
                     | Some(Status::Blocked { .. })
                     | Some(Status::Failed { .. })
@@ -207,7 +206,7 @@ pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
 }
 
 pub(super) fn reason<'a>(s: &'a Session, id: &str) -> Option<&'a str> {
-    match s.state.nodes.get(id)? {
+    match s.state.status(id)? {
         Status::Failed { reason }
         | Status::Blocked { reason }
         | Status::Skipped { reason }
@@ -231,7 +230,7 @@ pub(super) struct Frame<'a> {
 impl Frame<'_> {
     pub(super) fn done(&self, id: &str) -> bool {
         matches!(
-            self.s.state.nodes.get(id),
+            self.s.state.status(id),
             Some(Status::Succeeded { .. } | Status::Skipped { .. })
         )
     }
@@ -252,7 +251,7 @@ impl Frame<'_> {
     }
 
     pub(super) fn time(&self, id: &str) -> String {
-        let running = matches!(self.s.state.nodes.get(id), Some(Status::Running { .. }));
+        let running = matches!(self.s.state.status(id), Some(Status::Running { .. }));
         step_time(self.durations.get(id), running)
     }
 }

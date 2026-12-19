@@ -67,6 +67,7 @@ pub(crate) struct Attempt<'a> {
     pub start: u64,
     pub result: Option<Completion<'a>>,
     pub(super) confirmation: Option<Completion<'a>>,
+    pub active: bool,
     pub unknown: bool,
     pub expired: bool,
     pub(super) historical: bool,
@@ -84,7 +85,11 @@ impl Attempt<'_> {
     }
 
     pub fn end(&self) -> Option<u64> {
-        self.result.and_then(|r| r.finished)
+        if self.active {
+            None
+        } else {
+            self.result.and_then(|r| r.finished)
+        }
     }
 }
 
@@ -114,19 +119,19 @@ impl Step<'_> {
 
 impl Session {
     pub(super) fn track_questions(&mut self, next: &State, record: &Record) {
-        for (id, q) in &self.state.requests {
+        for (id, q) in self.state.requests() {
             if self.answerable()
-                && (!next.requests.contains_key(id)
+                && (!next.requests().contains_key(id)
                     || next.closed()
-                    || next.mode == super::Mode::Abandon)
+                    || next.mode() == super::Mode::Abandon)
             {
                 let history = self.questions.get_mut(&q.node_id).unwrap();
                 history.last_mut().unwrap().closed = Some(self.history.len());
             }
         }
 
-        for (id, q) in &next.requests {
-            if self.state.requests.contains_key(id) {
+        for (id, q) in next.requests() {
+            if self.state.requests().contains_key(id) {
                 continue;
             }
             let approval = match &q.kind {
@@ -175,23 +180,18 @@ impl Session {
         self.history
             .iter()
             .filter_map(|record| match &record.event {
-                Event::Finished {
-                    attempt_id,
-                    outcome,
-                    diagnostics,
+                Event::Finished { attempt_id, .. } | Event::Reconciled { attempt_id, .. } => {
+                    let (outcome, diagnostics) = self.state.receipt(attempt_id).unwrap();
+                    Some(Completion {
+                        id: attempt_id,
+                        withdrawn: self.state.withdrawn(attempt_id),
+                        finished: matches!(record.event, Event::Finished { .. })
+                            .then_some(record.time),
+                        record,
+                        outcome,
+                        diagnostics,
+                    })
                 }
-                | Event::Reconciled {
-                    attempt_id,
-                    outcome,
-                    diagnostics,
-                } => Some(Completion {
-                    id: attempt_id,
-                    withdrawn: self.state.withdrawn(attempt_id),
-                    finished: matches!(record.event, Event::Finished { .. }).then_some(record.time),
-                    record,
-                    outcome,
-                    diagnostics,
-                }),
                 _ => None,
             })
     }
@@ -238,8 +238,10 @@ impl Session {
                 result: None,
                 confirmation: None,
                 historical: false,
-                expired: self.state.expired.contains(&action.attempt_id),
-                unknown: self.state.unknown.get(&action.node_id) == Some(&action.attempt_id),
+                expired: self.state.expired(&action.attempt_id),
+                active: matches!(self.state.status(&action.node_id),
+                    Some(Status::Running {attempt_id}) if *attempt_id == action.attempt_id),
+                unknown: self.state.unresolved(&action.node_id) == Some(&action.attempt_id),
             });
         }
 
@@ -270,8 +272,7 @@ impl Session {
             let node = &attempt.action.node_id;
             attempt.historical = self
                 .state
-                .latest
-                .get(node)
+                .latest(node)
                 .is_none_or(|a| a.attempt_id != attempt.action.attempt_id);
             if !attempt.plan.nodes[node].check {
                 continue;
@@ -288,8 +289,7 @@ impl Session {
                 if let Some(result) = attempt.confirmation
                     && self
                         .state
-                        .latest
-                        .get(node)
+                        .latest(node)
                         .is_some_and(|a| a.attempt_id == result.id)
                 {
                     attempt.historical = false;
@@ -331,7 +331,7 @@ impl Session {
             .outputs
             .keys()
             .map(|name| {
-                let source = match self.state.nodes.get(node) {
+                let source = match self.state.status(node) {
                     Some(Status::Succeeded { outputs }) => outputs.get(name).map(describe),
                     _ => None,
                 };
@@ -386,12 +386,12 @@ impl Attempt<'_> {
     }
 
     pub fn output_done(&self, live: bool) -> bool {
-        self.result.is_some() || !live || matches!(self.source, Source::Git)
+        !self.active || !live || matches!(self.source, Source::Git)
     }
 
     pub fn duration(&self, live: bool, now: u64) -> Option<u64> {
         self.end()
-            .or_else(|| (self.result.is_none() && live).then_some(now))
+            .or_else(|| (self.active && live).then_some(now))
             .map(|end| end.saturating_sub(self.start))
     }
 
@@ -400,7 +400,7 @@ impl Attempt<'_> {
         let node = &action.node_id;
         let job = self.plan.job(node);
         let phase = action.work.as_ref().map(|w| w.phase);
-        let state = if self.result.is_some() {
+        let state = if !self.active {
             "finished"
         } else if live {
             "issued"
@@ -428,7 +428,7 @@ impl Attempt<'_> {
             data["groupStopped"] = json!(result.diagnostics.group_stopped);
             data["resultKnown"] = json!(!matches!(result.outcome, Outcome::Unknown { .. }));
         }
-        if self.result.is_none() {
+        if self.active {
             data["observedAt"] = json!(now);
         }
         if let Some(phase) = phase {
@@ -583,7 +583,7 @@ impl Session {
         data["session"] = match a.source {
             Source::Agent(_) => a.session(None).map_or_else(
                 || {
-                    if a.result.is_none() {
+                    if a.active {
                         pending.clone()
                     } else {
                         json!({"status":"unknown","reason":"Нет подтверждения провайдера"})
@@ -595,11 +595,15 @@ impl Session {
         };
         if let Some(result) = a.result {
             data["outcome"] = json!(result.outcome);
-            data["decision"] = result
-                .record
-                .changes
-                .get(node)
-                .map_or_else(|| json!({"status":"empty"}), |s| json!(s));
+            data["decision"] = if a.active {
+                pending.clone()
+            } else {
+                result
+                    .record
+                    .changes
+                    .get(node)
+                    .map_or_else(|| json!({"status":"empty"}), |s| json!(s))
+            };
             data["recordedAt"] = json!(result.record.time);
             data["diagnostics"] = a.diagnostics(result);
             if let Some(problem) = a.problem(None) {

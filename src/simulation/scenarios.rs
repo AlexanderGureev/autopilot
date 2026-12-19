@@ -8,6 +8,8 @@ pub(crate) const NAMES: &[&str] = &[
     "queue-notifications",
     "queue-control",
     "queue-review",
+    "queue-editions",
+    "engine-state",
     "queue-audit",
     "queue-candidate",
     "operator",
@@ -50,6 +52,7 @@ pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
     if matches!(
         name,
         "operator"
+            | "engine-state"
             | "attempt-timeout"
             | "material"
             | "external-repair"

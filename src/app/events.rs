@@ -30,7 +30,7 @@ impl<'a> Stream<'a> {
         };
 
         // Freeze the boundary of live files before any potentially slow write.
-        if stream.attempt.result.is_none() {
+        if stream.attempt.active {
             stream.pending = stream.output.batch(&stream.attempt, timeline.live);
         }
         stream
@@ -224,7 +224,7 @@ impl Session {
             let mut data = json!(r);
             data["cursor"] = json!(index + 1);
             if let Some(id) = result(r)
-                && self.state.expired.contains(id)
+                && self.state.expired(id)
             {
                 data["stopReason"] = json!("attempt_timeout");
                 data["resultKnown"] = json!(data["event"]["outcome"]["status"] != "unknown");

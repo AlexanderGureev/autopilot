@@ -40,10 +40,7 @@ impl Session {
                 q.jobs
                     .iter()
                     .filter(|j| {
-                        matches!(
-                            self.state.nodes.get(&j.job_id),
-                            Some(Status::Succeeded { .. })
-                        )
+                        matches!(self.state.status(&j.job_id), Some(Status::Succeeded { .. }))
                     })
                     .filter_map(|j| j.spec.as_ref()),
             )? {
@@ -115,17 +112,26 @@ impl Session {
     }
 
     pub fn queue_view(&self) -> Value {
+        let mut queue = self.queue_data();
+        let waits = self.wait_reasons();
+        for job in queue["jobs"].as_array_mut().unwrap() {
+            let id = job["jobId"].as_str().unwrap();
+            job["waitingFor"] = json!(waits.get(&format!("{id}/@base")).or_else(|| waits.get(id)));
+        }
+        queue
+    }
+
+    pub(super) fn queue_data(&self) -> Value {
         let q = self.plan.queue.as_ref().unwrap();
         let jobs:Vec<_>=q.jobs.iter().enumerate().map(|(i,j)|{
             let id=&j.job_id;
             let base=format!("{id}/@base");
-            let reason=self.state.waits.get(&base).or_else(||self.state.waits.get(id));
             json!({"jobId":id,"workflow":j.workflow,"spec":j.spec_id(),"path":j.spec.as_ref().map(|s|&s.path),"input":j.input,
                 "priority":i+1,"dependencies":q.dependencies(j).expect("compiled dependencies"),"after":j.after,
-                "state":self.state.nodes.get(id).unwrap_or(&Status::Waiting),"waitingFor":reason,"base":self.state.nodes.get(&base)})
+                "state":self.state.status(id).unwrap_or(&Status::Waiting),"base":self.state.status(&base)})
         }).collect();
         let audits:Vec<_>=q.audits.iter().map(|(id,a)|json!({"jobId":id,"workflow":a.workflow,"group":a.group,
-            "state":self.state.nodes.get(id),"inputs":self.plan.nodes[id].inputs,"base":self.state.nodes.get(&format!("{id}/@base"))})).collect();
+            "state":self.state.status(id),"inputs":self.plan.nodes[id].inputs,"base":self.state.status(&format!("{id}/@base"))})).collect();
         json!({"target":q.target,"revision":q.revision,"jobs":jobs,"order":q.order,"audits":audits})
     }
 }

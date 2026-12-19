@@ -194,7 +194,7 @@ impl<D: Registry> Reader<D> {
         json!(
             self.session
                 .state
-                .requests
+                .requests()
                 .keys()
                 .filter_map(|k| self.session.show(k))
                 .collect::<Vec<_>>()

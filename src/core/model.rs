@@ -57,8 +57,14 @@ pub(crate) struct Step {
     pub timed_phases: Vec<Phase>,
     pub parent: Option<String>,
     pub check: bool,
-    #[serde(rename = "maxRepairs")]
-    pub max_repairs: usize,
+    #[serde(rename = "maxRepairs", skip_serializing_if = "Option::is_none")]
+    pub max_repairs: Option<usize>,
+    #[serde(
+        rename = "revokeWith",
+        default,
+        skip_serializing_if = "Names::is_empty"
+    )]
+    pub revoke_with: Names,
     pub uses: String,
     pub inputs: Map<Resolved>,
     pub after: Names,
@@ -549,6 +555,23 @@ pub(crate) struct Submission {
     pub artifacts: Map<String>,
 }
 
+pub(crate) enum Next {
+    Finish(Outcome),
+    Continue(Work),
+    Repair(String, String),
+    Invalidate(String),
+    Wait(String),
+    Approval {
+        subject: String,
+        revision: String,
+        message: String,
+        approved: Option<Work>,
+    },
+    Resolve(Work, String),
+}
+
+pub(crate) type ProcessRule = fn(&Plan, &Action, &Outcome, &Diagnostics) -> Next;
+
 impl Plan {
     pub(crate) fn is_call(&self, node: &str) -> bool {
         matches!(
@@ -557,23 +580,32 @@ impl Plan {
         )
     }
 
-    pub(super) fn affected(&self, root: &str, include_children: bool) -> Names {
+    pub(super) fn affected(&self, root: &str) -> Names {
         let mut repeat = Names::from([root.to_owned()]);
+        let mut conditional = Names::new();
         loop {
-            let size = repeat.len();
+            let size = (repeat.len(), conditional.len());
             for (id, n) in &self.nodes {
                 let affected =
                     |reference: &str| repeat.contains(reference.split_once('.').unwrap().0);
+                // Expanded inputs point at the producing leaf. A call's own
+                // condition, in contrast, controls every descendant.
+                if n.when.as_ref().is_some_and(|w| affected(&w.from))
+                    || n.parent.as_ref().is_some_and(|p| conditional.contains(p))
+                {
+                    conditional.insert(id.clone());
+                }
+
                 if n.inputs
                     .values()
                     .any(|v| matches!(v,Resolved::From{from} if affected(from)))
-                    || include_children && n.parent.as_ref().is_some_and(|p| repeat.contains(p))
-                    || n.when.as_ref().is_some_and(|w| affected(&w.from))
+                    || !n.revoke_with.is_disjoint(&repeat)
+                    || conditional.contains(id)
                 {
                     repeat.insert(id.clone());
                 }
             }
-            if size == repeat.len() {
+            if size == (repeat.len(), conditional.len()) {
                 return repeat;
             }
         }

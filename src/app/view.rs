@@ -96,8 +96,8 @@ impl AnswerResult {
 impl Session {
     pub fn answer_result(&self, live: bool) -> AnswerResult {
         let needs_resume = !self.closed() && (!live || self.state.paused());
-        let next = if self.answerable() && !self.state.requests.is_empty() {
-            AfterAnswer::Questions(self.state.requests.len())
+        let next = if self.answerable() && !self.state.requests().is_empty() {
+            AfterAnswer::Questions(self.state.requests().len())
         } else if self
             .attention(live)
             .iter()
@@ -120,7 +120,7 @@ impl Session {
             let Some(q) = questions.last() else {
                 return false;
             };
-            matches!(self.state.nodes.get(id), Some(Status::Blocked { .. }))
+            matches!(self.state.status(id), Some(Status::Blocked { .. }))
                 && q.generation == super::steps::generation(&self.plan, id)
                 && matches!(q.resolution(self), Some((_, Some(super::Answer::Reject))))
                 && !self.history[q.closed.unwrap()..]
@@ -132,17 +132,17 @@ impl Session {
     fn barrier(&self, item: &Value) -> Option<&'static str> {
         let node = item["nodeId"].as_str();
         if item["kind"] == "failed"
-            && node.is_none_or(|n| self.plan.is_call(n) || !self.state.latest.contains_key(n))
+            && node.is_none_or(|n| self.plan.is_call(n) || self.state.latest(n).is_none())
         {
             Some(
                 "Ошибка зафиксированного входа или обязательного выхода. Повтор с тем же входом не поможет. Оператору нужен исправленный план.",
             )
         } else if item["jobId"]
             .as_str()
-            .is_some_and(|job| self.state.replaced.contains(job))
+            .is_some_and(|job| self.state.replaced(job))
         {
             Some("Назначение отозвано. Оператору нужно заменить или удалить задачу.")
-        } else if node.is_some_and(|id| self.state.obstacles.contains(id)) {
+        } else if node.is_some_and(|id| self.state.obstacle(id)) {
             Some("Оператору нужно устранить препятствие и продолжить запуск.")
         } else {
             None
@@ -151,20 +151,20 @@ impl Session {
 
     pub fn show(&self, key: &str) -> Option<Value> {
         self.state
-            .requests
+            .requests()
             .get(key)
             .filter(|_| self.answerable())
             .map(|q| json!(q))
     }
 
     pub fn answerable(&self) -> bool {
-        !self.closed() && self.state.mode != Mode::Abandon
+        !self.closed() && self.state.mode() != Mode::Abandon
     }
 
     pub(super) fn primary_failure(&self, state: &super::State, id: &str) -> bool {
         // A call may fail on its own required export, even if every child
         // succeeded or was skipped. Suppress only propagated failures.
-        !state.nodes.iter().any(|(child, status)| {
+        !state.nodes().any(|(child, status)| {
             matches!(status, Status::Failed { .. })
                 && self.plan.nodes[child].parent.as_deref() == Some(id)
         })
@@ -174,7 +174,7 @@ impl Session {
         !matches!(
             self.plan.definitions[&self.plan.nodes[id].uses].operation,
             Operation::Workflow { .. }
-        ) && !state.requests.values().any(|q| q.node_id == id)
+        ) && !state.requests().values().any(|q| q.node_id == id)
     }
 
     pub(super) fn attention(&self, live: bool) -> Vec<Value> {
@@ -182,12 +182,12 @@ impl Session {
             return vec![];
         }
 
-        if self.state.mode == Mode::Abandon {
+        if self.state.mode() == Mode::Abandon {
             return vec![json!({"kind":"paused","reason":"abandoning"})];
         }
 
-        let mut items: Vec<_> = self.state.requests.values().map(|q| {
-            let reason = if self.state.unknown.contains_key(&q.node_id) {
+        let mut items: Vec<_> = self.state.requests().values().map(|q| {
+            let reason = if self.state.unresolved(&q.node_id).is_some() {
                 "unknown outcome"
             } else {
                 "owner decision"
@@ -196,7 +196,7 @@ impl Session {
         }).collect();
 
         let mut obstacles = Vec::new();
-        for (id, status) in &self.state.nodes {
+        for (id, status) in self.state.nodes() {
             let job = self.plan.job(id);
             match status {
                 Status::Blocked { reason } if self.primary_block(&self.state, id) => {
@@ -205,7 +205,7 @@ impl Session {
                     );
                 }
                 Status::Failed { reason } if self.primary_failure(&self.state, id) => {
-                    let attempt = self.state.latest.get(id).map(|a| &a.attempt_id);
+                    let attempt = self.state.latest(id).map(|a| &a.attempt_id);
                     items.push(json!({"kind":"failed","jobId":job,"nodeId":id,"attemptId":attempt,"reason":reason}))
                 }
                 _ => {}
@@ -217,7 +217,7 @@ impl Session {
             if let Status::Failed { reason } = self.state.result() {
                 items.push(json!({"kind":"failed","jobId":self.plan.job_id,"reason":reason}));
             } else if self.state.paused() {
-                items.push(json!({"kind":"paused","reason":self.state.mode}));
+                items.push(json!({"kind":"paused","reason":self.state.mode()}));
             } else if !live {
                 items
                     .push(json!({"kind":"paused","reason":"no driver, resume for reconciliation"}));
@@ -240,15 +240,14 @@ impl Session {
         let belongs = |node: &str| job.is_none_or(|j| self.plan.job(node) == j);
         let matches_job = |item: &&Value| job.is_none_or(|j| item["jobId"] == j);
         let result = job
-            .and_then(|j| self.state.nodes.get(j))
+            .and_then(|j| self.state.status(j))
             .unwrap_or(self.state.result());
 
         if matches!(result, Status::Succeeded { .. })
             && (job.is_none()
                 || self
                     .state
-                    .nodes
-                    .iter()
+                    .nodes()
                     .filter(|(id, _)| belongs(id))
                     .all(|(_, s)| matches!(s, Status::Succeeded { .. } | Status::Skipped { .. })))
         {
@@ -264,7 +263,7 @@ impl Session {
             return item.clone();
         }
         if self.state.paused() {
-            return json!({"kind":"paused","reason":self.state.mode});
+            return json!({"kind":"paused","reason":self.state.mode()});
         }
         if let Some(step) = active.iter().find(matches_job) {
             if !live {
@@ -279,13 +278,30 @@ impl Session {
         json!({"kind":"waiting","reason":if live {"scheduler"} else {"resume"}})
     }
 
-    fn waits(&self, live: bool) -> (Map<Vec<Value>>, Vec<&String>) {
+    pub(super) fn wait_reasons(&self) -> Map<String> {
+        if !self.state.begun() {
+            return Map::new();
+        }
+
+        self.graph_waits()
+            .0
+            .into_iter()
+            .filter_map(|(id, reasons)| Some((id, reasons.first()?["reason"].as_str()?.to_owned())))
+            .collect()
+    }
+
+    fn graph_waits(&self) -> (Map<Vec<Value>>, Vec<&String>) {
         if self.closed() {
             return (Map::new(), Vec::new());
         }
         let (mut order, ancestors) = self.plan.display_order().expect("checked plan");
-        let mut waits = crate::core::waits(&self.plan, &self.state.nodes, &ancestors);
+        let waits = crate::core::waits(&self.plan, &self.state.statuses(), &ancestors);
         order.retain(|id| waits.contains_key(*id));
+        (waits, order)
+    }
+
+    fn waits(&self, live: bool) -> (Map<Vec<Value>>, Vec<&String>) {
+        let (mut waits, order) = self.graph_waits();
         for reasons in waits.values_mut() {
             if !self.state.begun() {
                 if reasons.is_empty() {
@@ -294,7 +310,7 @@ impl Session {
                 continue;
             }
             if self.state.paused() {
-                reasons.push(json!({"kind":"pause","reason":format!("Выдача остановлена ({:?})",self.state.mode)}));
+                reasons.push(json!({"kind":"pause","reason":format!("Выдача остановлена ({:?})",self.state.mode())}));
             }
             if !live {
                 reasons.push(json!({"kind":"noDriver","reason":"Нет ведущего процесса"}));
@@ -322,7 +338,7 @@ impl Session {
         let active: Vec<_> = self
             .attempts()
             .into_iter()
-            .filter(|a| a.result.is_none())
+            .filter(|a| a.active)
             .map(|a| {
                 let mut data = a.address(live, now);
                 if let Some(open) = open {
@@ -358,13 +374,13 @@ impl Session {
             "finishedAt":finished.map_or_else(||json!({"status":"pending"}),|t|json!(t)),
             "durationMs":started.map_or_else(||json!({"status":"pending"}),|t|json!(finished.unwrap_or(now).saturating_sub(t))),
             "workspace":self.plan.workspace,"state":state,"active":!self.closed(),"workflow":self.plan.workflow,"progress":progress,
-            "mode":self.state.mode,"planVersion":self.plan.version,"storageVersion":super::FORMAT,
+            "mode":self.state.mode(),"planVersion":self.plan.version,"storageVersion":super::FORMAT,
             "notifications":self.delivery_status(),
             "cursor":self.history.len(),"attention":attention,"running":running,"executors":active,
-            "unknown":self.state.unknown,"live":live,
-            "counts":{"jobs":self.plan.queue.as_ref().map_or(1, |q|q.jobs.len()),"active":active.len(),"nodes":self.plan.nodes.len(),"attempts":self.state.attempts.values().sum::<u64>(),
-            "succeeded":self.state.nodes.values().filter(|s|matches!(s,Status::Succeeded{..})).count(),
-            "waiting":waits.len(),"requests":if self.answerable(){self.state.requests.len()}else{0},"repairs":self.state.repairs,"retries":self.state.retries}
+            "unknown":self.state.unknown(),"live":live,
+            "counts":{"jobs":self.plan.queue.as_ref().map_or(1, |q|q.jobs.len()),"active":active.len(),"nodes":self.plan.nodes.len(),"attempts":self.state.attempts().values().sum::<usize>(),
+            "succeeded":self.state.nodes().map(|(_, s)| s).filter(|s|matches!(s,Status::Succeeded{..})).count(),
+            "waiting":waits.len(),"requests":if self.answerable(){self.state.requests().len()}else{0},"repairs":self.state.repairs(),"retries":self.state.retries()}
         });
         if !self.history.is_empty() {
             summary["runId"] = json!(id);
@@ -374,11 +390,10 @@ impl Session {
         }
         if let Some(q) = &self.plan.queue {
             summary["planVersion"] = json!(q.revision);
-            let mut queue = self.queue_view();
+            let mut queue = self.queue_data();
             for key in ["jobs", "audits"] {
                 for job in queue[key].as_array_mut().unwrap() {
                     let fields = job.as_object_mut().unwrap();
-                    fields.remove("waitingFor");
                     fields.remove("input");
                     fields.remove("inputs");
                     let p = self.progress(
@@ -446,17 +461,17 @@ impl Session {
         }
 
         if self.closed() {
-            data["resolution"] = if self.state.unknown.is_empty() {
+            data["resolution"] = if self.state.unknown().is_empty() {
                 json!("Запуск закрыт. Продолжение не требуется.")
             } else {
                 json!(format!(
                     "Запуск закрыт. Проверьте неизвестные внешние эффекты {:?}. Продолжение не требуется.",
-                    self.state.unknown
+                    self.state.unknown()
                 ))
             };
             return;
         }
-        if self.state.mode == Mode::Abandon {
+        if self.state.mode() == Mode::Abandon {
             data["resolution"] = if live {
                 data["nextRead"] = json!(["wait", "--run", run, "--for", "completed", "--json"]);
                 json!(
@@ -489,7 +504,7 @@ impl Session {
             data["nextRead"] = inspect_args(run, key);
         }
 
-        let count = self.state.requests.len();
+        let count = self.state.requests().len();
         let mut text = if count > 1 && selected.is_none() && item["requestId"].is_string() {
             data["nextRead"] = json!(["inbox", "--run", run]);
             let resume = if !live || self.state.paused() {
@@ -502,8 +517,8 @@ impl Session {
             )
         } else if let Some(request) = item["requestId"].as_str() {
             data["nextRead"] = json!(["show", request, "--run", run, "--json"]);
-            let question = &self.state.requests[request];
-            let mut text = if let Some(a) = self.state.unknown.get(&question.node_id) {
+            let question = &self.state.requests()[request];
+            let mut text = if let Some(a) = self.state.unresolved(&question.node_id) {
                 format!(
                     "Исход {a} неизвестен. До разрешения повтора владелец должен проверить внешние последствия."
                 )
@@ -523,13 +538,13 @@ impl Session {
             }
             text
         } else if let Some(barrier) = self.barrier(item) {
-            if node.is_some_and(|n| self.state.obstacles.contains(n)) {
+            if node.is_some_and(|n| self.state.obstacle(n)) {
                 data["nextStep"] = resume.clone();
             }
             barrier.into()
         } else if let Some(n) = node {
             data["nextStep"] = resume.clone();
-            if self.state.verify.contains(n) {
+            if self.state.verifying(n) {
                 "Нужна сверка последствий перед повтором.".into()
             } else {
                 "Оператору нужно изучить причину и устранить её. Для пересмотра решения или запроса повтора выполните resume.".into()
@@ -552,13 +567,13 @@ impl Session {
         }
         if live
             && !self.state.paused()
-            && selected.is_some_and(|n| matches!(self.state.nodes.get(n), Some(Status::Waiting)))
+            && selected.is_some_and(|n| matches!(self.state.status(n), Some(Status::Waiting)))
             && issue.is_none()
         {
             text.insert_str(0, "Шаг будет выбран автоматически после выполнения зависимостей и освобождения ресурсов. ");
         }
         if let Some(n) = selected {
-            match self.state.nodes.get(n) {
+            match self.state.status(n) {
                 Some(Status::Running { attempt_id }) => text.insert_str(
                     0,
                     &format!("Выдано {attempt_id}. Дождитесь подтверждённого исхода. "),
@@ -656,10 +671,10 @@ impl Session {
             let keys: Vec<_> = attempts.iter().map(|a| &a.action.attempt_id).collect();
             let mut info = json!({
                 "attemptIds":keys,
-                "state":self.state.nodes[id], "waits":waits.get(id).map_or(&[][..],Vec::as_slice), "lastAttempt":self.state.latest.get(id),
-                "currentTurn":self.state.turns.get(id), "operation":step.uses,
+                "state":self.state.status(id).unwrap(), "waits":waits.get(id).map_or(&[][..],Vec::as_slice), "lastAttempt":self.state.latest(id),
+                "currentTurn":self.state.turn(id), "operation":step.uses,
                 "planned":step, "executor":self.plan.definitions[&step.uses].operation,
-                "requestId":self.state.requests.values().find(|q| q.node_id == *id && self.answerable()).map(|q| &q.request_id)
+                "requestId":self.state.requests().values().find(|q| q.node_id == *id && self.answerable()).map(|q| &q.request_id)
             });
             if super::steps::redact_recovery(&mut info["lastAttempt"]) {
                 info["notice"] = json!(super::steps::HIDDEN);
@@ -694,9 +709,9 @@ impl Session {
                 }
                 let mut verdicts = json!({});
                 let mut pending = Vec::new();
-                let used = self.state.repairs.get(author).copied().unwrap_or_default();
+                let used = self.state.author_repairs(author);
                 let (versions, current) =
-                    match (&self.state.nodes[author], self.state.turns.get(author)) {
+                    match (self.state.status(author).unwrap(), self.state.turn(author)) {
                         (Status::Succeeded { outputs }, _) => (Some(outputs), true),
                         (
                             _,
@@ -708,16 +723,16 @@ impl Session {
                     };
                 for group in &review.groups {
                     for (check, port) in group {
-                        let verdict = match &self.state.nodes[check] {
+                        let verdict = match self.state.status(check).unwrap() {
                             Status::Succeeded { outputs } => outputs["accepted"].value.clone(),
-                            _ => match self.state.turns.get(author) {
+                            _ => match self.state.turn(author) {
                                 Some(Turn::Repair {
                                     previous_outputs,
                                     repair,
                                 }) if !matches!(
-                                    self.state.nodes[author],
+                                    self.state.status(author).unwrap(),
                                     Status::Succeeded { .. }
-                                ) && self.state.latest.get(check).is_some_and(|a| {
+                                ) && self.state.latest(check).is_some_and(|a| {
                                     a.inputs.get("subject") == previous_outputs.get(port)
                                 }) =>
                                 {
@@ -729,15 +744,15 @@ impl Session {
                         if current && verdict == "pending" {
                             pending.push(check);
                         }
-                        verdicts[check] = json!({"output":port,"accepted":verdict,"status":self.state.nodes[check],
+                        verdicts[check] = json!({"output":port,"accepted":verdict,"status":self.state.status(check).unwrap(),
                             "version":versions.and_then(|v| v.get(port)).map(|m| m.version)});
                     }
                 }
 
-                info["review"] = json!({"author":author,"submission":self.state.nodes[author],
+                info["review"] = json!({"author":author,"submission":self.state.status(author).unwrap(),
                     "used":used,"remaining":review.max_repairs.saturating_sub(used),"maxRepairs":review.max_repairs,
                     "current":current,"pending":pending,
-                    "verdicts":verdicts,"groups":review.groups,"repair":self.state.turns.get(author)});
+                    "verdicts":verdicts,"groups":review.groups,"repair":self.state.turn(author)});
             }
             nodes[id] = info;
         }
@@ -745,10 +760,10 @@ impl Session {
         let result = if job == self.plan.job_id {
             self.state.result()
         } else {
-            &self.state.nodes[&job]
+            self.state.status(&job).unwrap()
         };
 
-        let mut data = json!({"jobId":job,"result":result,"mode":self.state.mode,"nodes":nodes});
+        let mut data = json!({"jobId":job,"result":result,"mode":self.state.mode(),"nodes":nodes});
         self.advise(&mut data, run, live, issue, Some(selected));
         Ok(data)
     }

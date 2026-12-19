@@ -1024,6 +1024,11 @@ fn scenarios() {
                     };
                     assert_ne!(first(&other), first(&report));
                 }
+                "engine-state" | "queue-editions" => {
+                    for seed in 43..=45 {
+                        scenario(name, seed, 0);
+                    }
+                }
                 "nested-join" | "nested-failure" | "parallel-failure" => {
                     if name == "nested-failure" {
                         let reason = report["data"]["state"]["nodes"]["A/verify"]["reason"]
@@ -1062,6 +1067,8 @@ fn scenarios() {
         "queue-notifications",
         "queue-control",
         "queue-review",
+        "queue-editions",
+        "engine-state",
         "queue-audit",
         "queue-candidate",
         "operator",
@@ -1103,7 +1110,7 @@ fn scenarios() {
     }
 
     println!(
-        "Simulation OK ({} scenarios, seeds 0..11, 42, 43, 44)",
+        "Simulation OK ({} scenarios, seeds 0..11, 42..45)",
         ran.len()
     );
 }

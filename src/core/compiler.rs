@@ -512,7 +512,8 @@ impl Catalog {
                     timed_phases: Vec::new(),
                     parent: parent.map(String::from),
                     check: node.check,
-                    max_repairs: node.max_repairs.unwrap_or_default(),
+                    max_repairs: node.max_repairs,
+                    revoke_with: Names::new(),
                     uses: node.uses.clone(),
                     inputs: bound,
                     after,
@@ -730,7 +731,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
 
         // Only work consuming this edition and leading to a check is replayed.
         let mut repeat = checks.clone();
-        let affected = plan.affected(&author, false);
+        let affected = plan.affected(&author);
 
         for (id, node) in &plan.nodes {
             if id == &author || checks.contains(id) || !affected.contains(id) {
@@ -770,7 +771,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
         plan.reviews.insert(
             author.clone(),
             Review {
-                max_repairs: plan.nodes[&author].max_repairs,
+                max_repairs: plan.nodes[&author].max_repairs.unwrap_or_default(),
                 groups,
                 repeat,
             },

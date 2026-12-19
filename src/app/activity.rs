@@ -219,7 +219,7 @@ impl Attempt<'_> {
     fn absent(&self, live: bool) -> Value {
         if matches!(self.source, Source::Git) {
             json!({"status":"notApplicable"})
-        } else if self.result.is_some() {
+        } else if !self.active {
             json!({"status":"empty"})
         } else if !live {
             unknown("Нет ведущего процесса, нужна сверка")
@@ -334,7 +334,7 @@ impl Attempt<'_> {
             data["lastActivity"] = entry;
         }
 
-        if matches!(self.source, Source::Agent(_)) && self.result.is_none() {
+        if matches!(self.source, Source::Agent(_)) && self.active {
             data["current"] = if live && calls.len() == 1 && batch.error.is_none() {
                 calls.values().next().unwrap().data(id)
             } else {
@@ -440,7 +440,7 @@ impl Output {
             self.seen |= !matches!(entry.activity, Activity::Damage(_));
             lines.push_back(entry.data(id));
         }
-        if a.result.is_some() && batch.missing.iter().any(|v| *v) {
+        if !a.active && batch.missing.iter().any(|v| *v) {
             let missing = std::array::from_fn(|i| batch.missing[i] && !self.received[i]);
             let extra = a.fallback(missing, self.log);
             self.seen |= !extra.is_empty();
@@ -450,7 +450,7 @@ impl Output {
             }
         }
         if !self.more {
-            if !live && a.result.is_none() {
+            if !live && a.active {
                 lines.push_back(notice(
                     "Ведущий процесс отсутствует, нужна сверка",
                     "unknown",

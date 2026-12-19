@@ -173,11 +173,18 @@ fn site(plan: &Plan, action: &crate::app::Action) -> crate::app::Site {
     Site { workspace, launch }
 }
 
+fn stopped() -> Diagnostics {
+    Diagnostics {
+        group_stopped: Some(true),
+        ..Default::default()
+    }
+}
+
 fn cancelled(attempt: &str) -> Event {
     Event::Finished {
         attempt_id: attempt.into(),
         outcome: Outcome::Cancelled,
-        diagnostics: Diagnostics::default(),
+        diagnostics: stopped(),
     }
 }
 
@@ -286,7 +293,7 @@ impl Storage for Memory {
             let mut other = self.read(id)?;
             let request_id = other
                 .state
-                .requests
+                .requests()
                 .keys()
                 .next()
                 .ok_or("no pending request")?

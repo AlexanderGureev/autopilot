@@ -134,6 +134,25 @@ impl Imports<'_> {
 
         // Keep the item name until after the contract check. The graph
         // below reduces each path to the module that defines the item.
+        if matches!(
+            self.module,
+            "core::scheduler" | "core::development" | "core::compiler"
+        ) {
+            assert!(
+                !matches!(base.as_slice(), ["core", "engine" | "State" | "decide", ..]),
+                "{}: rules take immutable plan data and facts, not the engine",
+                self.module
+            );
+        }
+
+        if base.last() == Some(&"transition") && matches!(base.first(), Some(&"app" | &"core")) {
+            assert!(
+                matches!(self.module, "main" | "app" | "core") && (self.module == "main" || import),
+                "{}: connect the process rule at assembly and enter through Engine",
+                self.module
+            );
+        }
+
         if owner == "process" {
             assert!(
                 !matches!(base.as_slice(), ["app", "steps", "Attempt", ..]),
@@ -301,6 +320,34 @@ impl Imports<'_> {
 }
 
 impl<'ast> Visit<'ast> for Imports<'_> {
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        if self.module == "core::engine" && node.ident == "State" {
+            for field in &node.fields {
+                assert!(
+                    matches!(field.vis, syn::Visibility::Inherited),
+                    "Engine owns state, expose read operations only"
+                );
+            }
+        }
+
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if self.module == "core::engine"
+            && !matches!(node.vis, syn::Visibility::Inherited)
+            && let Some(receiver) = node.sig.receiver()
+        {
+            assert!(
+                receiver.mutability.is_none(),
+                "Engine::{}: public mutation outside decide",
+                node.sig.ident
+            );
+        }
+
+        visit::visit_impl_item_fn(self, node);
+    }
+
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
         assert!(
             node.rename.is_none(),

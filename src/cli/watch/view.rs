@@ -153,7 +153,7 @@ impl Frame<'_> {
             .saturating_sub(done.to_string().width() + count.width() + gap)
             .min(44);
 
-        let ink = |id: &str| match self.s.state.nodes.get(id) {
+        let ink = |id: &str| match self.s.state.status(id) {
             None | Some(Status::Waiting) => FAINT,
             _ => state(self.s, id, self.live, 0).0,
         };
@@ -517,9 +517,7 @@ impl Browser {
                         graph
                             .rows
                             .iter()
-                            .find(|r| {
-                                matches!(s.state.nodes.get(&r.id), Some(Status::Running { .. }))
-                            })
+                            .find(|r| matches!(s.state.status(&r.id), Some(Status::Running { .. })))
                             .map(|r| r.id.as_str())
                     })
                     .or_else(|| {
@@ -527,7 +525,7 @@ impl Browser {
                             .rows
                             .iter()
                             .rev()
-                            .find(|r| s.state.latest.contains_key(&r.id))
+                            .find(|r| s.state.latest(&r.id).is_some())
                             .map(|r| r.id.as_str())
                     })
                     .or_else(|| graph.rows.first().map(|r| r.id.as_str()));
@@ -546,7 +544,7 @@ impl Browser {
         open: Open,
     ) -> Result<Vec<String>, Failure> {
         if matches!(self.page, Page::Question(None)) && s.answerable() {
-            self.page = Page::Question(s.state.requests.keys().next().cloned());
+            self.page = Page::Question(s.state.requests().keys().next().cloned());
         }
 
         let now = crate::app::now().map_err(crate::app::Error::Runtime)?;
@@ -751,7 +749,7 @@ impl Browser {
         note.spaces(2);
         if let Some(q) = s
             .state
-            .requests
+            .requests()
             .values()
             .find(|q| q.node_id == id && s.answerable())
         {
@@ -765,7 +763,7 @@ impl Browser {
             // issued attempt can have one.
             // Git reports service details that stay on the details page.
             let local = matches!(def.operation, Operation::Local);
-            let message = (s.state.latest.contains_key(id) && !local)
+            let message = (s.state.latest(id).is_some() && !local)
                 .then(|| {
                     s.inspect(id, frame.status["runId"].as_str().unwrap(), frame.live)
                         .ok()
@@ -930,7 +928,7 @@ impl Browser {
                     }
                     keys
                 }
-                Page::Session(_) if !s.state.latest.contains_key(&self.selected) => {
+                Page::Session(_) if s.state.latest(&self.selected).is_none() => {
                     vec![("Esc", "Граф"), ("↑↓", "Прокрутка"), ("d", "Детали")]
                 }
                 Page::Session(_) => vec![

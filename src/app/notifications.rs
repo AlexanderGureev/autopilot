@@ -8,7 +8,7 @@ impl Session {
         let threshold = self.plan.notifications.long_running_ms;
         let delta = self.active_delta(at);
 
-        self.state.nodes.iter().filter_map(move |(node, status)| {
+        self.state.nodes().filter_map(move |(node, status)| {
             let threshold_ms = threshold?;
             if !self.executing(status) {
                 return None;
@@ -60,8 +60,8 @@ impl Session {
         };
 
         if !next.closed() {
-            for (id, q) in &next.requests {
-                if !self.state.requests.contains_key(id) {
+            for (id, q) in next.requests() {
+                if !self.state.requests().contains_key(id) {
                     notices.push(notice(
                         &q.node_id,
                         NoticeKind::Decision {
@@ -78,8 +78,7 @@ impl Session {
                     }
                     Status::Blocked { .. }
                         if self.primary_block(next, node)
-                            && (next.obstacles.contains(node)
-                                || next.replaced.contains(self.plan.job(node))) =>
+                            && (next.obstacle(node) || next.replaced(self.plan.job(node))) =>
                     {
                         notices.push(notice(node, NoticeKind::Obstacle))
                     }
@@ -94,8 +93,8 @@ impl Session {
             Status::Failed { .. }
                 if !matches!(self.state.result(), Status::Failed { .. })
                     && !next
-                        .nodes
-                        .values()
+                        .nodes()
+                        .map(|(_, s)| s)
                         .any(|s| matches!(s, Status::Failed { .. })) =>
             {
                 NoticeKind::Failed

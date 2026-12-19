@@ -93,7 +93,7 @@ impl Frame<'_> {
             let message = self
                 .s
                 .state
-                .requests
+                .requests()
                 .get(request)
                 .and_then(|q| q.message.lines().next())
                 .unwrap_or(request);
@@ -144,7 +144,7 @@ impl Frame<'_> {
         graph
             .steps
             .iter()
-            .filter(|id| matches!(self.s.state.nodes.get(*id), Some(Status::Running { .. })))
+            .filter(|id| matches!(self.s.state.status(id), Some(Status::Running { .. })))
             .map(String::as_str)
             .collect()
     }

@@ -74,15 +74,14 @@ fn resume(s: &mut Session) -> Result<(), String> {
 
 fn action<'a>(s: &'a Session, id: &str) -> Result<&'a Action, String> {
     s.state
-        .latest
-        .get(id)
+        .latest(id)
         .filter(|a| s.state.running().any(|v| v == &a.attempt_id))
-        .ok_or_else(|| format!("expected running {id}, got {:?}", s.state.nodes))
+        .ok_or_else(|| format!("expected running {id}, got {:?}", s.state.statuses()))
 }
 
 fn respond(s: &mut Session, id: &str, outcome: Outcome) -> Result<Event, String> {
     let a = action(s, id)?;
-    let mut diagnostics = Diagnostics::default();
+    let mut diagnostics = super::stopped();
 
     if matches!(outcome, Outcome::Completed { .. } | Outcome::Blocked { .. }) {
         diagnostics.session = Some(
@@ -122,7 +121,7 @@ fn finish(s: &mut Session, id: &str, outputs: Value) -> Result<Event, String> {
 fn decide(s: &mut Session, id: &str, answer: Answer) -> Result<Event, String> {
     let request_id = s
         .state
-        .requests
+        .requests()
         .values()
         .find(|q| q.node_id == id)
         .ok_or_else(|| format!("missing request {id}"))?
@@ -165,7 +164,7 @@ fn review_logs() -> Result<(), String> {
     let mut stopped = Session::restore(s.plan.clone(), s.history.clone())?;
     send(&mut stopped, Event::Stop)?;
     respond(&mut stopped, "facts", reject())?;
-    require!(stopped.state.unknown.contains_key("facts"));
+    require!(stopped.state.unknown().contains_key("facts"));
     require!(
         stopped
             .logs("facts", 0, super::missing_output())?
@@ -288,7 +287,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
     let old = action(&s, order[0])?.inputs["subject"].clone();
 
     let late = finish(&mut s, order[0], json!({"accepted":yes(order[0])}))?;
-    require!(s.state.requests.is_empty() && s.state.running().count() == 1);
+    require!(s.state.requests().is_empty() && s.state.running().count() == 1);
     require!(action(&s, order[1])?.inputs["subject"] == old);
     let why = s.inspect(AUTHOR, "simulation", true)?;
     require!(why["nodes"][AUTHOR]["review"]["verdicts"][order[1]]["accepted"] == "pending");
@@ -327,7 +326,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
                     && item.output == "draft"
             );
         }
-        require!(s.state.requests.is_empty() && s.state.running().count() == 1);
+        require!(s.state.requests().is_empty() && s.state.running().count() == 1);
 
         finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
         require!(send(&mut s, late).is_err());
@@ -345,14 +344,14 @@ fn reviews(seed: u64) -> Result<Session, String> {
         accepted = new;
 
         for check in ["facts", "review"] {
-            require!(action(&s, check)?.session.is_none() && s.state.requests.is_empty());
+            require!(action(&s, check)?.session.is_none() && s.state.requests().is_empty());
             finish(&mut s, check, json!({"accepted":true}))?;
         }
     }
 
-    require!(s.state.requests.len() == 1 && s.state.finished());
+    require!(s.state.requests().len() == 1 && s.state.finished());
     restart(&mut s)?;
-    let question = s.state.requests.values().next().unwrap();
+    let question = s.state.requests().values().next().unwrap();
     require!(
         question.message == "Разрешить экспорт этой редакции?"
             && question.inputs["subject"] == accepted
@@ -379,7 +378,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
 
     require!(decide(&mut s, "approve", Answer::Text("yes".into())).is_err());
     let rejection = decide(&mut s, "approve", Answer::Reject)?;
-    require!(s.state.finished() && s.state.requests.is_empty());
+    require!(s.state.finished() && s.state.requests().is_empty());
     resume(&mut s)?;
     if let Event::Answer { request_id, .. } = rejection {
         require!(
@@ -417,7 +416,9 @@ fn reviews(seed: u64) -> Result<Session, String> {
     );
     require!(action(&s, "export")?.inputs["document"] == accepted);
     finish(&mut s, "export", json!({}))?;
-    require!(s.exit_code() == 0 && s.state.attempts["left"] == 1 && s.state.attempts["right"] == 1);
+    require!(
+        s.exit_code() == 0 && s.state.attempts()["left"] == 1 && s.state.attempts()["right"] == 1
+    );
     Ok(s)
 }
 
@@ -454,7 +455,7 @@ fn blocked() -> Result<Session, String> {
     resume(&mut s)?;
     check_cause(&s, "left", "ответ на вопрос")?;
     let a = action(&s, "left")?;
-    require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts["right"] == 1);
+    require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts()["right"] == 1);
     let raw: Value =
         serde_json::from_slice(&protocol::request(&s.plan.workspace, "run", a).unwrap())
             .map_err(|e| e.to_string())?;
@@ -485,7 +486,7 @@ fn blocked() -> Result<Session, String> {
             },
             diagnostics: Diagnostics {
                 stderr: "hidden-recovery".into(),
-                ..Default::default()
+                ..super::stopped()
             },
         },
     )?;
@@ -561,12 +562,12 @@ fn admission() -> Result<(), String> {
 
         require!(runtime.submitted.is_empty());
         let mut restored = db.read(id)?;
-        let first = restored.state.latest["left"].attempt_id.clone();
+        let first = restored.state.latest("left").unwrap().attempt_id.clone();
         if failed {
             let pending = restored.summary(id, true, 60_000);
             require!(pending["executors"][0]["durationMs"] == 0);
         }
-        require!(restored.state.unknown.is_empty());
+        require!(restored.state.unknown().is_empty());
         restored.execute(&mut runtime, &mut db.journal(), id, Event::Resume)?;
         require!(runtime.submitted.len() == 2);
         require!(runtime.submitted.contains(&first) == paused);
@@ -602,7 +603,7 @@ fn admission() -> Result<(), String> {
     s.execute(&mut runtime, &mut db.journal(), id, begin)?;
     require!(runtime.submitted.len() == 1 && s.state.paused());
     let first = runtime.submitted[0].clone();
-    require!(s.state.withdrawn(&first) && s.state.nodes["right"] == Status::Waiting);
+    require!(s.state.withdrawn(&first) && s.state.status("right").unwrap() == &Status::Waiting);
 
     let mut restored = db.read(id)?;
     runtime.receipts.insert(
@@ -613,11 +614,11 @@ fn admission() -> Result<(), String> {
                 message: "late".into(),
                 outputs: Map::from([("notes".into(), json!("done"))]),
             },
-            diagnostics: Diagnostics::default(),
+            diagnostics: super::stopped(),
         },
     );
     restored.execute(&mut runtime, &mut db.journal(), id, Event::Stop)?;
-    require!(restored.state.finished() && restored.state.unknown["left"] == first);
+    require!(restored.state.finished() && restored.state.unknown()["left"] == first);
     require!(runtime.submitted == [first] && restored.exit_code() == 3);
     restored.replay()
 }
@@ -649,11 +650,11 @@ fn recovery(seed: u64) -> Result<Session, String> {
         Event::Finished {
             attempt_id: first,
             outcome: temporary(),
-            diagnostics: Diagnostics::default(),
+            diagnostics: super::stopped(),
         },
         2,
     )?;
-    require!(s.state.paused() && s.state.attempts["left"] == 1);
+    require!(s.state.paused() && s.state.attempts()["left"] == 1);
     resume(&mut s)?;
     respond(&mut s, "right", temporary())?;
     restart(&mut s)?;
@@ -671,7 +672,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
                 message: "confirmed".into(),
                 outputs: Map::from([("notes".into(), json!("ready"))]),
             },
-            diagnostics: Diagnostics::default(),
+            diagnostics: super::stopped(),
         },
     )?;
     require!(
@@ -681,9 +682,9 @@ fn recovery(seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     resume(&mut s)?;
     require!(
-        s.state.attempts["right"] == 2
-            && s.state.retries["left"] == 1
-            && s.state.retries["right"] == 1
+        s.state.attempts()["right"] == 2
+            && s.state.retries()["left"] == 1
+            && s.state.retries()["right"] == 1
     );
     require!(
         send(
@@ -691,7 +692,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
             Event::Finished {
                 attempt_id,
                 outcome: temporary(),
-                diagnostics: Diagnostics::default()
+                diagnostics: super::stopped()
             }
         )
         .is_err()
@@ -707,7 +708,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
         outcome: Outcome::Unknown {
             message: "result missing".into(),
         },
-        diagnostics: Diagnostics::default(),
+        diagnostics: super::stopped(),
     };
     send(&mut s, unknown.clone())?;
     decide(&mut s, AUTHOR, Answer::Reject)?;
@@ -717,10 +718,10 @@ fn recovery(seed: u64) -> Result<Session, String> {
     let mut runtime = super::Simulation::default();
     runtime
         .receipts
-        .insert(s.state.unknown[AUTHOR].clone(), unknown);
+        .insert(s.state.unknown()[AUTHOR].clone(), unknown);
     let mut db = super::Memory::snapshot(&s);
     s.execute(&mut runtime, &mut db.journal(), "simulation", Event::Resume)?;
-    require!(s.state.attempts[AUTHOR] == 2);
+    require!(s.state.attempts()[AUTHOR] == 2);
 
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
@@ -729,11 +730,11 @@ fn recovery(seed: u64) -> Result<Session, String> {
     respond(&mut s, AUTHOR, temporary())?;
     restart(&mut s)?;
     check_cause(&s, AUTHOR, "повторная выдача")?;
-    require!(s.state.repairs[AUTHOR] == 1);
+    require!(s.state.repairs()[AUTHOR] == 1);
     match seed % 3 {
         0 => {
             respond(&mut s, AUTHOR, temporary())?;
-            require!(s.state.repairs[AUTHOR] == 0 && s.state.finished() && s.exit_code() == 1);
+            require!(s.state.repairs()[AUTHOR] == 0 && s.state.finished() && s.exit_code() == 1);
         }
         1 => {
             respond(
@@ -743,14 +744,14 @@ fn recovery(seed: u64) -> Result<Session, String> {
                     message: "no receipt".into(),
                 },
             )?;
-            require!(s.state.repairs[AUTHOR] == 1 && s.state.finished() && s.exit_code() == 3);
+            require!(s.state.repairs()[AUTHOR] == 1 && s.state.finished() && s.exit_code() == 3);
         }
         _ => {
             finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
-            require!(s.state.repairs[AUTHOR] == 1 && s.state.running().count() == 2);
+            require!(s.state.repairs()[AUTHOR] == 1 && s.state.running().count() == 2);
         }
     }
-    require!(s.state.attempts[AUTHOR] == 4);
+    require!(s.state.attempts()[AUTHOR] == 4);
     Ok(s)
 }
 
@@ -773,7 +774,7 @@ fn interruptions(seed: u64) -> Result<Session, String> {
         },
     };
     let event = respond(&mut s, "review", interruption)?;
-    require!(s.state.attempts[AUTHOR] == 1 && s.state.finished());
+    require!(s.state.attempts()[AUTHOR] == 1 && s.state.finished());
     restart(&mut s)?;
     resume(&mut s)?;
 
@@ -801,7 +802,7 @@ fn interruptions(seed: u64) -> Result<Session, String> {
     }
     resume(&mut s)?;
     finish(&mut s, "review", json!({"accepted":true}))?;
-    require!(s.exit_code() == 1 && s.state.attempts[AUTHOR] == 1);
+    require!(s.exit_code() == 1 && s.state.attempts()[AUTHOR] == 1);
     let view = s.inspect("review", "simulation", true)?;
     let review = &view["nodes"]["review"];
     require!(
@@ -816,20 +817,21 @@ fn interruptions(seed: u64) -> Result<Session, String> {
     resume(&mut s)?;
     resume(&mut s)?;
     require!(
-        s.state.attempts[AUTHOR] == 2
-            && s.state.repairs[AUTHOR] == 1
+        s.state.attempts()[AUTHOR] == 2
+            && s.state.repairs()[AUTHOR] == 1
             && s.state.running().count() == 1
     );
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     finish(&mut s, "review", json!({"accepted":true}))?;
-    require!(s.exit_code() == 1 && s.state.repairs[AUTHOR] == 1);
+    require!(s.exit_code() == 1 && s.state.repairs()[AUTHOR] == 1);
     Ok(s)
 }
 
 pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     let s = match name {
         "operator" => operator(),
+        "engine-state" => lifecycle(seed),
         "attempt-timeout" => attempt_timeout(),
         "material" => material(seed),
         "external-repair" => external(seed),
@@ -904,7 +906,7 @@ uses="work@1"
             },
         )?;
         restart(&mut s)?;
-        require!(s.exit_code() == 3 && s.state.requests.len() == 1);
+        require!(s.exit_code() == 3 && s.state.requests().len() == 1);
 
         decide(&mut s, id, Answer::Text(text.into()))?;
         resume(&mut s)?;
@@ -918,7 +920,9 @@ uses="work@1"
             },
         )?;
         restart(&mut s)?;
-        require!(s.exit_code() == 0 && s.state.attempts[id] == 2 && s.state.attempts.len() == 1);
+        require!(
+            s.exit_code() == 0 && s.state.attempts()[id] == 2 && s.state.attempts().len() == 1
+        );
     }
     Ok(())
 }
@@ -996,21 +1000,23 @@ inputs.text={from="write.summary"}
     let revision = action(&s, "review")?.inputs["subject"].version;
     finish(&mut s, "review", json!({"accepted":seed==11}))?;
     if seed == 11 {
-        require!(s.exit_code() == 1 && !s.state.attempts.contains_key("send"));
+        require!(s.exit_code() == 1 && !s.state.attempts().contains_key("send"));
         resume(&mut s)?;
-        require!(s.exit_code() == 3 && s.state.requests.values().any(|r| r.node_id == "send"));
+        require!(s.exit_code() == 3 && s.state.requests().values().any(|r| r.node_id == "send"));
         return Ok(s);
     }
     if seed % 3 == 2 {
         require!(
             s.exit_code() == 0
-                && s.state.attempts["write"] == 1
-                && !s.state.attempts.contains_key("send")
+                && s.state.attempts()["write"] == 1
+                && !s.state.attempts().contains_key("send")
         );
         return Ok(s);
     }
 
-    require!(!s.state.attempts.contains_key("second") && !s.state.attempts.contains_key("send"));
+    require!(
+        !s.state.attempts().contains_key("second") && !s.state.attempts().contains_key("send")
+    );
     let mut next = request(&s)?;
     require!(before["inputs"] == next["inputs"] && next["attemptId"] != before["attemptId"]);
     require!(
@@ -1035,12 +1041,12 @@ inputs.text={from="write.summary"}
             Diagnostics {
                 exit_code: Some(0),
                 stdout: r#"{"status":"completed","message":"trust me","approve":true}"#.into(),
-                ..Default::default()
+                ..super::stopped()
             },
             None,
         );
         send(&mut s, bad)?;
-        require!(s.exit_code() == 1 && !s.state.attempts.contains_key("send"));
+        require!(s.exit_code() == 1 && !s.state.attempts().contains_key("send"));
     } else {
         finish(&mut s, "write", json!({"draft":"B","summary":"B"}))?;
         finish(&mut s, "review", json!({"accepted":true}))?;
@@ -1210,7 +1216,7 @@ fn clients(plan: Plan) -> Result<(), String> {
     screen.execute(&mut runtime, &mut db.journal(), id, Event::Resume)?;
     cli.apply(&mut db.journal(), id, Event::Pause, cli.time())?;
     require!(runtime.submitted == ["1:ask:2"] && cli.state.paused());
-    require!(cli.state.attempts["ask"] == 2 && cli.history.len() == db.version(id)?);
+    require!(cli.state.attempts()["ask"] == 2 && cli.history.len() == db.version(id)?);
     cli.replay()
 }
 
@@ -1396,13 +1402,13 @@ argv=["ask"]
                 outcome: Outcome::Unknown {
                     message: "interrupted".into(),
                 },
-                diagnostics: Diagnostics::default(),
+                diagnostics: super::stopped(),
             },
         );
     }
     let mut db = super::Memory::snapshot(&cut);
     cut.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
-    require!(cut.state.unknown.len() == 3 && cut.state.requests.len() == 3);
+    require!(cut.state.unknown().len() == 3 && cut.state.requests().len() == 3);
 
     let refusal = decide(&mut cut, "c", Answer::Reject)?;
     require!(cut.answer_result(false).next == AfterAnswer::Questions(2));
@@ -1410,15 +1416,15 @@ argv=["ask"]
     require!(cut.answer_result(false).next == AfterAnswer::Questions(1));
     decide(&mut cut, "ask", Answer::Approve)?;
     require!(cut.answer_result(false).next == AfterAnswer::Resume { rejected: true });
-    require!(cut.state.attempts.values().all(|n| *n == 1) && cut.state.finished());
+    require!(cut.state.attempts().values().all(|n| *n == 1) && cut.state.finished());
 
     let mut db = super::Memory::snapshot(&cut);
     cut.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
     require!(
-        cut.state.attempts["c"] == 1
-            && cut.state.attempts["b"] == 2
-            && cut.state.attempts["ask"] == 2
-            && cut.state.requests.len() == 1
+        cut.state.attempts()["c"] == 1
+            && cut.state.attempts()["b"] == 2
+            && cut.state.attempts()["ask"] == 2
+            && cut.state.requests().len() == 1
     );
     let before = cut.report();
     send(&mut cut, refusal.clone())?;
@@ -1459,7 +1465,7 @@ argv=["ask"]
                 stdout: json!({"status":"completed","message":"done","outputs":{"value":value}})
                     .to_string(),
                 exit_code: Some(0),
-                ..Default::default()
+                ..super::stopped()
             },
             None,
         );
@@ -1534,7 +1540,7 @@ argv=["ask"]
             message: "pending?".into(),
         },
     )?;
-    let key = cancelling.state.requests.keys().next().unwrap().clone();
+    let key = cancelling.state.requests().keys().next().unwrap().clone();
     send(&mut cancelling, Event::Cancel)?;
     let status = cancelling.summary("r", true, cancelling.time());
     require!(
@@ -1565,7 +1571,7 @@ argv=["ask"]
             diagnostics: Diagnostics {
                 stderr: "first\n[truncated]".into(),
                 stderr_tail: Some("second\nlast".into()),
-                ..Default::default()
+                ..super::stopped()
             },
         },
     )?;
@@ -1598,7 +1604,7 @@ argv=["ask"]
     send(&mut s, Event::Stop)?;
     require!(s.wait("r", false, false, 0, None).is_none());
     let late = finish(&mut s, "right", json!({"notes":"late"}))?;
-    require!(s.state.unknown["right"] == attempt && send(&mut s, late).is_err());
+    require!(s.state.unknown()["right"] == attempt && send(&mut s, late).is_err());
     let stopped_at = s.time();
     let unknown = s.summary("r", false, s.time());
     require!(
@@ -1629,13 +1635,15 @@ argv=["ask"]
             outcome: Outcome::Unknown {
                 message: "stopped".into(),
             },
-            diagnostics: Diagnostics::default(),
+            diagnostics: super::stopped(),
         },
     );
     let mut db = super::Memory::snapshot(&s);
     s.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
-    require!(s.state.attempts["right"] == 3);
+    require!(s.state.attempts()["right"] == 3);
     let history = s.step("right");
+    let original = s.inspect_attempt(&history.attempts[1], "r", true, s.time());
+    require!(original["resultKnown"] == true && original["outcome"]["outputs"]["notes"] == "late");
     let repeated = s.inspect_attempt(&history.attempts[2], "r", true, s.time());
     require!(
         repeated["reason"]
@@ -1669,7 +1677,7 @@ argv=["ask"]
             run_id: "new".into(),
         },
     )?;
-    require!(new.state.running().count() == 2 && new.state.requests.is_empty());
+    require!(new.state.running().count() == 2 && new.state.requests().is_empty());
     Ok(s)
 }
 
@@ -1695,13 +1703,13 @@ fn material(seed: u64) -> Result<Session, String> {
         Event::Finished {
             attempt_id,
             outcome,
-            diagnostics: Diagnostics::default(),
+            diagnostics: super::stopped(),
         },
     )?;
     require!(
         s.exit_code() == 1
-            && s.state.requests.is_empty()
-            && !s.state.attempts.contains_key("export")
+            && s.state.requests().is_empty()
+            && !s.state.attempts().contains_key("export")
     );
     restart(&mut s)?;
     Ok(s)
@@ -1771,17 +1779,21 @@ timeout="1s"
         runtime.begin(&mut s)?;
         s.replay()?;
         require!(
-            matches!(s.state.nodes["b"], Status::Succeeded { .. })
-                && matches!(s.state.nodes["d"], Status::Succeeded { .. })
+            matches!(s.state.status("b").unwrap(), Status::Succeeded { .. })
+                && matches!(s.state.status("d").unwrap(), Status::Succeeded { .. })
         );
-        require!(s.state.attempts["a"] == 1 && s.state.attempts["d"] == 1);
+        require!(s.state.attempts()["a"] == 1 && s.state.attempts()["d"] == 1);
         if delay <= 1000 {
-            require!(s.closed() && s.state.expired.is_empty() && s.state.attempts["c"] == 1);
+            require!(
+                s.closed()
+                    && s.attempts().iter().all(|a| !a.expired)
+                    && s.state.attempts()["c"] == 1
+            );
         } else {
             require!(
-                !s.state.attempts.contains_key("c")
-                    && s.state.requests.len() == 1
-                    && s.state.expired.contains("1:a:1")
+                !s.state.attempts().contains_key("c")
+                    && s.state.requests().len() == 1
+                    && s.state.expired("1:a:1")
             );
         }
     }
@@ -1812,7 +1824,7 @@ timeout="1s"
     apply(&mut s, 2100, Event::Pause)?;
     require!(apply(&mut s, 2999, expire(999)).is_err());
     apply(&mut s, 3000, expire(1000))?;
-    require!(s.state.running().any(|v| v == id) && !s.state.attempts.contains_key("d"));
+    require!(s.state.running().any(|v| v == id) && !s.state.attempts().contains_key("d"));
     restart(&mut s)?;
     apply(&mut s, 3001, expire(1001))?;
     apply(&mut s, 3002, Event::Stop)?;
@@ -1832,9 +1844,9 @@ timeout="1s"
     apply(&mut s, 3004, late.clone())?;
     require!(apply(&mut s, 3005, late).is_err());
     require!(
-        s.state.unknown["a"] == *id
-            && !s.state.attempts.contains_key("c")
-            && s.state.attempts["a"] == 1
+        s.state.unknown()["a"] == *id
+            && !s.state.attempts().contains_key("c")
+            && s.state.attempts()["a"] == 1
     );
     let mut events = Vec::new();
     s.events(Some(id), 0, None, |event| {
@@ -1894,8 +1906,8 @@ timeout="1s"
     question.execute(&mut runtime, &mut store.journal(), "r", Event::Resume)?;
     require!(
         question.closed()
-            && question.state.expired.is_empty()
-            && question.state.attempts["ask"] == 2
+            && question.attempts().iter().all(|a| !a.expired)
+            && question.state.attempts()["ask"] == 2
     );
 
     for started in [false, true] {
@@ -1934,8 +1946,8 @@ timeout="1s"
             },
         )?;
         require!(
-            repair.state.repairs[AUTHOR] == usize::from(started)
-                && repair.state.attempts[AUTHOR] == 2
+            repair.state.repairs()[AUTHOR] == usize::from(started)
+                && repair.state.attempts()[AUTHOR] == 2
                 && repair.state.finished()
         );
         repair.replay()?;
@@ -1985,7 +1997,7 @@ instruction="editor"
     let mut probe = super::Simulation::default();
     absent.execute(&mut probe, &mut store.journal(), "r", Event::Resume)?;
     require!(
-        probe.submitted.is_empty() && absent.state.finished() && absent.state.unknown.is_empty()
+        probe.submitted.is_empty() && absent.state.finished() && absent.state.unknown().is_empty()
     );
     require!(matches!(
         absent.attempt("1:write:1")?.result.unwrap().outcome,
@@ -2023,7 +2035,7 @@ instruction="editor"
             },
             diagnostics: Diagnostics {
                 program_start: Some(crate::app::ProgramStart::Unknown),
-                ..Default::default()
+                ..super::stopped()
             },
         },
     );
@@ -2038,5 +2050,390 @@ instruction="editor"
             && inspect(&s, "1:write:2")?["site"]["program"] == "/replacement/model"
             && inspect(&s, original)?["site"] == before["site"]
     );
+    s.replay()
+}
+
+fn lifecycle(seed: u64) -> Result<Session, String> {
+    result_before_release(seed.is_multiple_of(2))?;
+    release_before_retry(seed)?;
+    stopped_repair()?;
+    withdrawn_session(seed.is_multiple_of(2))?;
+
+    let mut s = Session::new(plan(2, 0)?);
+    send(&mut s, Event::Begin { run_id: "r".into() })?;
+    restart(&mut s)?;
+
+    let mut order = ["left", "right"];
+    if seed % 2 == 1 {
+        order.reverse();
+    }
+
+    let [first, second] = order;
+    let attempt_id = action(&s, first)?.attempt_id.clone();
+    let diagnostics = Diagnostics {
+        program_start: Some(crate::app::ProgramStart::Confirmed),
+        group_stopped: Some(true),
+        ..Default::default()
+    };
+    send(
+        &mut s,
+        Event::Reconciled {
+            attempt_id: attempt_id.clone(),
+            outcome: Outcome::Unknown {
+                message: "missing receipt".into(),
+            },
+            diagnostics: diagnostics.clone(),
+        },
+    )?;
+    let request_id = s.state.requests().keys().next().unwrap().clone();
+    let answer = Event::Answer {
+        request_id,
+        answer: Answer::Approve,
+    };
+    if seed.is_multiple_of(3) {
+        send(&mut s, answer.clone())?;
+    }
+    restart(&mut s)?;
+
+    let action_id = attempt_id.clone();
+    let receipt = Event::Reconciled {
+        attempt_id,
+        outcome: Outcome::Completed {
+            message: "found".into(),
+            outputs: Map::from([("notes".into(), json!("confirmed"))]),
+        },
+        diagnostics,
+    };
+    let mut driver = super::Simulation::default();
+    driver.receipts.insert(action_id, receipt);
+    let mut db = super::Memory::snapshot(&s);
+    s.execute(&mut driver, &mut db.journal(), "r", Event::Resume)?;
+    require!(driver.submitted.is_empty());
+    if !seed.is_multiple_of(3) {
+        require!(send(&mut s, answer).is_err());
+    }
+    require!(s.state.requests().is_empty() && s.step(first).attempts.len() == 1);
+
+    let mut restored = Session::restore(s.plan.clone(), s.history.clone())?;
+    for session in [&mut s, &mut restored] {
+        finish(session, second, json!({"notes":"other"}))?;
+        resume(session)?;
+    }
+    require!(action(&s, AUTHOR)? == action(&restored, AUTHOR)?);
+    require!(action(&s, AUTHOR)?.inputs[first].value == "confirmed");
+
+    let nodes = json!(&s.plan.nodes);
+    require!(nodes[AUTHOR]["maxRepairs"] == 0 && nodes["left"].get("maxRepairs").is_none());
+    Ok(s)
+}
+
+fn release_before_retry(seed: u64) -> Result<(), String> {
+    use crate::app::{ProgramStart, Status};
+
+    let mut s = Session::new(plan(1, 1)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "lease".into(),
+        },
+    )?;
+    let id = action(&s, "left")?.attempt_id.clone();
+    let lost = Outcome::Unknown {
+        message: "possible write".into(),
+    };
+    let mut evidence = Diagnostics {
+        program_start: Some(ProgramStart::Unknown),
+        group_stopped: seed.is_multiple_of(2).then_some(false),
+        ..Default::default()
+    };
+
+    send(
+        &mut s,
+        Event::Finished {
+            attempt_id: id.clone(),
+            outcome: lost.clone(),
+            diagnostics: evidence.clone(),
+        },
+    )?;
+    restart(&mut s)?;
+    resume(&mut s)?;
+    require!(s.state.running().eq([&id]) && s.step("right").attempts.is_empty());
+    let busy = s.summary("lease", true, s.time());
+    let detail = s.inspect_attempt(&s.attempt(&id)?, "lease", true, s.time());
+    require!(
+        busy["counts"]["active"] == 1
+            && busy["executors"][0]["attemptId"] == id
+            && detail["state"] == "issued"
+            && detail["resultKnown"] == false
+            && detail["finishedAt"]["status"] == "pending"
+    );
+    require!(s.state.requests().is_empty());
+
+    evidence.group_stopped = Some(true);
+    let released = Event::Reconciled {
+        attempt_id: id.clone(),
+        outcome: lost,
+        diagnostics: evidence.clone(),
+    };
+    send(&mut s, released.clone())?;
+    let question = s.state.requests().keys().next().unwrap().clone();
+    evidence.program_start = Some(ProgramStart::Confirmed);
+    let updated = Event::Reconciled {
+        attempt_id: id.clone(),
+        outcome: Outcome::Unknown {
+            message: "possible write".into(),
+        },
+        diagnostics: evidence.clone(),
+    };
+    send(&mut s, updated.clone())?;
+    let count = s.history.len();
+    send(&mut s, updated)?;
+    require!(
+        s.history.len() == count
+            && s.show(&question).is_some()
+            && s.inspect_attempt(&s.attempt(&id)?, "lease", true, s.time())["programStart"]
+                == "confirmed"
+    );
+    decide(&mut s, "left", Answer::Approve)?;
+    restart(&mut s)?;
+    resume(&mut s)?;
+    require!(s.step("left").attempts.len() == 1 && s.state.verifying("left"));
+
+    finish(&mut s, "right", json!({"notes":"independent"}))?;
+    send(&mut s, released)?;
+    resume(&mut s)?;
+    let repeated = action(&s, "left")?.attempt_id.clone();
+    require!(id != repeated && s.state.retries().is_empty());
+    require!(!s.state.withdrawn(&repeated));
+
+    evidence.exit_code = Some(1);
+    send(
+        &mut s,
+        Event::Finished {
+            attempt_id: repeated.clone(),
+            outcome: Outcome::Failed {
+                message: "command refused".into(),
+            },
+            diagnostics: evidence,
+        },
+    )?;
+    require!(
+        matches!(s.state.status("left"),Some(Status::Failed{reason}) if reason=="command refused")
+    );
+    require!(s.state.unknown().is_empty() && s.state.requests().is_empty());
+    require!(s.step("right").attempts.len() == 1);
+    let failure = s.inspect_attempt(&s.attempt(&repeated)?, "lease", true, s.time());
+    require!(failure["resultKnown"] == true && failure["programStart"] == "confirmed");
+    s.replay()
+}
+
+fn stopped_repair() -> Result<(), String> {
+    use crate::app::ProgramStart;
+
+    let mut s = submission(2, 1)?;
+    finish(&mut s, "review", json!({"accepted":true}))?;
+    finish(&mut s, "facts", json!({"accepted":false}))?;
+    let attempt_id = action(&s, AUTHOR)?.attempt_id.clone();
+    send(&mut s, Event::Stop)?;
+    restart(&mut s)?;
+    send(
+        &mut s,
+        Event::Reconciled {
+            attempt_id: attempt_id.clone(),
+            outcome: Outcome::Unstarted {
+                message: "probe stopped".into(),
+                temporary: false,
+            },
+            diagnostics: Diagnostics {
+                program_start: Some(ProgramStart::NotStarted),
+                ..super::stopped()
+            },
+        },
+    )?;
+    require!(s.state.repairs()[AUTHOR] == 0 && s.state.finished());
+    resume(&mut s)?;
+    decide(&mut s, AUTHOR, Answer::Approve)?;
+    resume(&mut s)?;
+
+    let next = action(&s, AUTHOR)?;
+    require!(
+        next.attempt_id != attempt_id
+            && next.session.is_some()
+            && matches!(next.turn, Turn::Repair { .. })
+    );
+    require!(s.state.repairs()[AUTHOR] == 1);
+    send(
+        &mut s,
+        Event::AttemptTimeout {
+            attempt_id,
+            elapsed_ms: 1000,
+        },
+    )?;
+    require!(s.attempts().iter().all(|a| !a.expired));
+
+    let mut lost = Session::restore(s.plan.clone(), s.history.clone())?;
+    respond(
+        &mut lost,
+        AUTHOR,
+        Outcome::Lost {
+            message: "missing session".into(),
+        },
+    )?;
+    require!(action(&lost, AUTHOR)?.session.is_none());
+    respond(
+        &mut lost,
+        AUTHOR,
+        Outcome::Unstarted {
+            message: "probe failed".into(),
+            temporary: false,
+        },
+    )?;
+    require!(lost.state.repairs()[AUTHOR] == 0 && lost.state.finished());
+    lost.replay()?;
+
+    respond(
+        &mut s,
+        AUTHOR,
+        Outcome::Blocked {
+            message: "clarify".into(),
+        },
+    )?;
+    decide(&mut s, AUTHOR, Answer::Text("context".into()))?;
+    restart(&mut s)?;
+    resume(&mut s)?;
+    require!(
+        matches!(action(&s, AUTHOR)?.turn, Turn::Answer { .. }) && s.state.repairs()[AUTHOR] == 1
+    );
+    respond(&mut s, AUTHOR, temporary())?;
+    respond(&mut s, AUTHOR, temporary())?;
+    require!(s.state.repairs()[AUTHOR] == 1 && s.state.retries()[AUTHOR] == 1);
+    s.replay()
+}
+
+fn withdrawn_session(late: bool) -> Result<(), String> {
+    let mut s = Session::new(plan(1, 1)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "withdrawn".into(),
+        },
+    )?;
+    let attempt_id = action(&s, "left")?.attempt_id.clone();
+    send(&mut s, Event::Stop)?;
+
+    let diagnostics = Diagnostics {
+        session: Some("retired".into()),
+        program_start: Some(crate::app::ProgramStart::Confirmed),
+        ..super::stopped()
+    };
+    let completed = || Outcome::Completed {
+        message: "late".into(),
+        outputs: Map::from([("notes".into(), json!("old"))]),
+    };
+
+    if late {
+        respond(
+            &mut s,
+            "left",
+            Outcome::Unknown {
+                message: "stopped".into(),
+            },
+        )?;
+        decide(&mut s, "left", Answer::Approve)?;
+        send(
+            &mut s,
+            Event::Reconciled {
+                attempt_id,
+                outcome: completed(),
+                diagnostics: diagnostics.clone(),
+            },
+        )?;
+    } else {
+        send(
+            &mut s,
+            Event::Finished {
+                attempt_id,
+                outcome: Outcome::Failed {
+                    message: "refused".into(),
+                },
+                diagnostics: diagnostics.clone(),
+            },
+        )?;
+    }
+    restart(&mut s)?;
+    resume(&mut s)?;
+    if late {
+        require!(action(&s, "left")?.session.is_none() && s.step("left").attempts.len() == 2);
+        finish(&mut s, "left", json!({"notes":"new"}))?;
+    }
+
+    let attempt_id = action(&s, "right")?.attempt_id.clone();
+    send(
+        &mut s,
+        Event::Finished {
+            attempt_id,
+            outcome: completed(),
+            diagnostics,
+        },
+    )?;
+    require!(
+        matches!(s.state.status("right"),Some(crate::app::Status::Failed{reason}) if reason.contains("reused a session"))
+    );
+    s.replay()
+}
+
+fn result_before_release(missing: bool) -> Result<(), String> {
+    let mut s = Session::new(plan(1, 1)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "split".into(),
+        },
+    )?;
+    let key = action(&s, "left")?.attempt_id.clone();
+    send(
+        &mut s,
+        Event::Finished {
+            attempt_id: key.clone(),
+            outcome: Outcome::Completed {
+                message: "original".into(),
+                outputs: Map::from([("notes".into(), json!("saved"))]),
+            },
+            diagnostics: Diagnostics {
+                program_start: Some(crate::app::ProgramStart::Confirmed),
+                group_stopped: Some(false),
+                ..Default::default()
+            },
+        },
+    )?;
+    restart(&mut s)?;
+    require!(s.state.running().eq([&key]) && s.step("right").attempts.is_empty());
+    send(
+        &mut s,
+        Event::Reconciled {
+            attempt_id: key.clone(),
+            outcome: if missing {
+                Outcome::Unknown {
+                    message: "no receipt".into(),
+                }
+            } else {
+                Outcome::Completed {
+                    message: "same result".into(),
+                    outputs: Map::from([("notes".into(), json!("saved"))]),
+                }
+            },
+            diagnostics: super::stopped(),
+        },
+    )?;
+    resume(&mut s)?;
+    let view = s.inspect_attempt(&s.attempt(&key)?, "split", true, s.time());
+    require!(
+        view["resultKnown"] == true
+            && view["groupStopped"] == true
+            && view["programStart"] == "confirmed"
+    );
+    require!(s.state.requests().is_empty() && s.step("left").attempts.len() == 1);
+    finish(&mut s, "right", json!({"notes":"other"}))?;
+    require!(action(&s, AUTHOR)?.inputs["left"].value == "saved");
     s.replay()
 }

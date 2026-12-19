@@ -188,7 +188,7 @@ pub(super) fn assignment(
         candidate,
         deliver,
     } = &chain;
-    if plan.nodes[author].max_repairs > settings.max_repairs {
+    if plan.nodes[author].max_repairs.unwrap_or_default() > settings.max_repairs {
         return Err(format!(
             "{author}: maxRepairs exceeds {}",
             settings.max_repairs
@@ -214,7 +214,7 @@ pub(super) fn assignment(
     }
     // A negative check can withdraw the edition. Every consumer of that
     // edition must have settled before the check or wait for its success.
-    let affected = plan.affected(author, true);
+    let affected = plan.affected(author);
     for gate in [verify, candidate] {
         for (id, _) in members() {
             if affected.contains(id)
@@ -307,13 +307,13 @@ pub(super) fn routes(plan: &Plan, q: &mut Queue) {
     }
 }
 
-pub(super) fn initial(
+pub(super) fn initial<'a>(
     plan: &Plan,
-    nodes: &Map<Status>,
-    workspaces: &Map<Work>,
+    status: impl Fn(&str) -> &'a Status,
+    workspace: impl Fn(&str) -> &'a Work,
     id: &str,
     inputs: &Map<Material>,
-    attempt: u64,
+    attempt: usize,
 ) -> Option<Work> {
     let q = plan.queue.as_ref()?;
     let phase = q.routes[id][0];
@@ -343,18 +343,18 @@ pub(super) fn initial(
             {
                 let delivered = &q.chains[&prior.job_id].deliver;
                 work.dependencies
-                    .insert(dep.clone(), workspaces[delivered].candidate.clone());
+                    .insert(dep.clone(), workspace(delivered).candidate.clone());
             }
         }
     }
     if phase == Checkout {
         if let Some(audit) = q.audits.get(job) {
             let last = &q.chains[audit.group.last().unwrap()].deliver;
-            work.base = workspaces[last].candidate.clone();
+            work.base = workspace(last).candidate.clone();
         }
         return Some(work);
     }
-    if let Status::Succeeded { outputs } = &nodes[&format!("{job}/@base")] {
+    if let Status::Succeeded { outputs } = status(&format!("{job}/@base")) {
         work.base = outputs["base"].value.as_str().unwrap().into();
     }
     if let Some(chain) = q.chains.get(job) {
@@ -362,11 +362,11 @@ pub(super) fn initial(
             work.source = inputs["source"].value.as_str().unwrap().into();
             work.slot = format!("integration-{attempt}");
         } else if id == chain.deliver || phase == Cleanup {
-            let candidate = &workspaces[&chain.candidate];
+            let candidate = workspace(&chain.candidate);
             work.target = candidate.target.clone();
             work.candidate = candidate.candidate.clone();
             work.source = candidate.source.clone();
-            work.tree = workspaces[&chain.verify].tree.clone();
+            work.tree = workspace(&chain.verify).tree.clone();
         } else if id == chain.verify {
             work.tree = inputs["subject"].value.as_str().unwrap().into();
         } else if phase == Copy {
@@ -388,21 +388,6 @@ pub(super) fn initial(
     Some(work)
 }
 
-pub(super) enum Next {
-    Finish(Outcome),
-    Continue(Work),
-    Repair(String, String),
-    Invalidate(String),
-    Wait(String),
-    Approval {
-        subject: String,
-        revision: String,
-        message: String,
-        approved: Option<Work>,
-    },
-    Resolve(Work, String),
-}
-
 fn completed(key: &str, value: &str, message: &str) -> Next {
     Next::Finish(Outcome::Completed {
         message: message.into(),
@@ -410,7 +395,7 @@ fn completed(key: &str, value: &str, message: &str) -> Next {
     })
 }
 
-pub(super) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Diagnostics) -> Next {
+pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Diagnostics) -> Next {
     let Some(mut w) = action.work.clone() else {
         return Next::Finish(outcome.clone());
     };
@@ -623,10 +608,14 @@ pub(super) fn protected(action: &Action) -> bool {
         .is_some_and(|w| matches!(w.phase, FastForward | FinishUpdate | Commit | Seal))
 }
 
-pub(super) fn budget<'a>(plan: &'a Plan, id: &'a str, work: &Work) -> Option<&'a str> {
-    let q = plan.queue.as_ref()?;
-    let chain = q.chains.get(plan.job(id))?;
-    (work.phase == Resolve).then_some(chain.author.as_str())
+pub(super) fn budget(plan: &Plan, id: &str) -> Option<usize> {
+    let queue = plan.queue.as_ref()?;
+    (queue.chains.get(plan.job(id))?.author == id)
+        .then(|| queue.implementation.as_ref().unwrap().max_repairs)
+}
+
+pub(super) fn resolving(work: &Work) -> bool {
+    work.phase == Resolve
 }
 
 pub(super) fn producer(work: Option<&Work>) -> bool {

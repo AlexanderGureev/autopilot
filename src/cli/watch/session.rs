@@ -339,7 +339,7 @@ impl Transcript {
         let c = frame.canvas;
         let (tone, icon, status) = state(s, node, frame.live, frame.tick);
         let mut current = format!("{node}   {icon} {status}");
-        if let Some(active) = step.attempts.last().filter(|a| a.result.is_none()) {
+        if let Some(active) = step.attempts.last().filter(|a| a.active) {
             current.push_str(&format!(" · {}", actor(active)));
         }
         if let Some(q) = step.questions.iter().find(|q| q.closed.is_none()) {
@@ -364,9 +364,9 @@ impl Transcript {
             } else {
                 "Слежение"
             };
-            let (style, state) = if a.unknown || a.result.is_none() && !frame.live {
+            let (style, state) = if a.unknown || a.active && !frame.live {
                 (GOLD, "нужна сверка")
-            } else if let Some(r) = a.result {
+            } else if let Some(r) = a.result.filter(|_| !a.active) {
                 let (color, label, _) = verdict(r, node);
                 match r.outcome {
                     Outcome::Failed { .. } | Outcome::Unstarted { .. } | Outcome::Lost { .. } => {
@@ -387,7 +387,7 @@ impl Transcript {
                 (ORANGE, "выдано")
             };
             let duration = match a.duration(frame.live, frame.now) {
-                Some(ms) if ms < 1000 && a.result.is_some() => format!("{ms} мс"),
+                Some(ms) if ms < 1000 && !a.active => format!("{ms} мс"),
                 Some(ms) => elapsed(ms),
                 None => "длительность неизвестна".into(),
             };
@@ -452,7 +452,7 @@ impl Transcript {
                 }
             } else if self.feed.entries.is_empty()
                 && self.feed.partial.is_empty()
-                && a.result.is_none()
+                && a.active
                 && !matches!(a.source, Source::Git)
             {
                 tail.push(Item::Text(MUTED, "Ожидание вывода…".into()));
