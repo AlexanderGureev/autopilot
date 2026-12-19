@@ -1,25 +1,58 @@
 use super::view::Notification;
+use std::time::{Duration, Instant};
 
-use super::{Delivery, Journal, Map, Session, State, Status};
+use super::{
+    Channel, Delivery, DeliveryTask, Dispatch, Journal, Map, Outbox, Pending, Session, State,
+    Status,
+};
 use crate::core::{Notice, NoticeKind, Record};
 
+const SEND_LIMIT: Duration = Duration::from_secs(2);
+
+impl super::Catalog {
+    pub(crate) fn check_channels(&self, registered: &Map<Channel>) -> Result<(), String> {
+        for channel in &self.notifications.channels {
+            if !registered.contains_key(channel) {
+                return Err(format!(
+                    "autopilot.toml notifications: unavailable channel {channel}, choose {:?}",
+                    registered.keys()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Session {
-    fn long_running(&self, at: u64) -> impl Iterator<Item = Notice> + '_ {
-        let threshold = self.plan.notifications.long_running_ms;
+    fn reminders(&self, at: u64) -> impl Iterator<Item = (&String, u64, u64)> {
         let delta = self.active_delta(at);
-
         self.state.nodes().filter_map(move |(node, status)| {
-            let threshold_ms = threshold?;
-            if !self.executing(status) {
-                return None;
-            }
+            let threshold = self.plan.notifications.long_running_ms?;
             let prior = self.active_ms.get(node).copied().unwrap_or_default();
-            let duration_ms = prior + delta;
-            if prior >= threshold_ms || duration_ms < threshold_ms {
-                return None;
-            }
+            (self.executing(status) && prior < threshold).then_some((
+                node,
+                prior + delta,
+                threshold,
+            ))
+        })
+    }
 
-            Some(Notice {
+    pub(super) fn reminder(&self, now: u64) -> Duration {
+        let settings = &self.plan.notifications;
+        if self.state.paused() || settings.channels.is_empty() || settings.long_running_ms.is_none()
+        {
+            return Duration::MAX;
+        }
+        self.reminders(now)
+            .map(|(_, active, limit)| Duration::from_millis(limit.saturating_sub(active)))
+            .min()
+            .unwrap_or(Duration::MAX)
+    }
+
+    fn long_running(&self, at: u64) -> impl Iterator<Item = Notice> + '_ {
+        self.reminders(at)
+            .filter(|(_, active, limit)| active >= limit)
+            .map(move |(node, duration_ms, threshold_ms)| Notice {
                 kind: NoticeKind::LongRunning { threshold_ms },
                 job_id: Some(self.plan.job(node).into()),
                 node_id: Some(node.clone()),
@@ -31,13 +64,6 @@ impl Session {
                     .find(|r| r.changes.contains_key(node))
                     .map_or(self.time(), |r| r.time),
             })
-        })
-    }
-
-    pub(super) fn due(&self, now: u64) -> bool {
-        !self.plan.notifications.channels.is_empty()
-            && self.plan.notifications.long_running_ms.is_some()
-            && self.long_running(now).next().is_some()
     }
 
     pub(super) fn notices(
@@ -110,79 +136,212 @@ impl Session {
         notices
     }
 
+    pub(crate) fn submit_answer(
+        &mut self,
+        mut journal: Journal<'_>,
+        run: &str,
+        request_id: String,
+        answer: super::Answer,
+        now: u64,
+    ) -> Result<Option<usize>, super::Error> {
+        if matches!(journal.dispatch, Dispatch::Wait) {
+            journal.dispatch = Dispatch::Answer { deferred: None };
+        }
+        self.apply(
+            &mut journal,
+            run,
+            super::Event::Answer { request_id, answer },
+            now,
+        )?;
+        Ok(match journal.dispatch {
+            Dispatch::Answer { deferred } => deferred,
+            _ => None,
+        })
+    }
+
     // Only the successful appender owns the send. A missing receipt stays
     // unknown, including after a crash between send and acknowledgement.
     pub(super) fn deliver(&mut self, journal: &mut Journal, run: &str) {
-        let seq = self.history.len();
+        self.send_notices(journal, run, self.history.len());
+    }
+
+    pub(crate) fn deliver_answer(
+        &mut self,
+        journal: &mut Journal,
+        run: &str,
+        seq: usize,
+        slots: usize,
+    ) -> Result<(), String> {
+        if !matches!(
+            seq.checked_sub(1)
+                .and_then(|i| self.history.get(i))
+                .map(|r| &r.event),
+            Some(super::Event::Answer { .. })
+        ) {
+            return Err("expected a committed answer".into());
+        }
+        journal.dispatch = Dispatch::Worker {
+            slots: Journal::reserve(0, slots)?,
+        };
+        self.send_notices(journal, run, seq);
+        Ok(())
+    }
+
+    pub(super) fn delivery_failed(
+        &mut self,
+        journal: &mut Journal,
+        run: &str,
+        seq: usize,
+        error: String,
+    ) {
+        for index in 0..self.history[seq - 1].notifications.len() {
+            for name in &self.plan.notifications.channels {
+                if matches!(journal.channels.get(name), Some(Channel::Async(_))) {
+                    journal.acknowledge(
+                        &mut self.receipts,
+                        run,
+                        delivery_key(seq, index, name),
+                        Err(error.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn send_notices(&mut self, journal: &mut Journal, run: &str, seq: usize) {
         let record = &self.history[seq - 1];
         for (index, notice) in record.notifications.iter().enumerate() {
+            let message = notice.message(run);
             for name in &self.plan.notifications.channels {
-                let key = format!("{seq}:{index}:{name}");
-                let message = notice.message(run);
-                let result = match journal.channels.get(name).copied() {
-                    None => Err("channel unavailable".into()),
-                    Some(send) if let Some(tasks) = &mut journal.pending => {
-                        match std::thread::Builder::new().spawn(move || send(&message)) {
-                            Ok(task) => {
-                                tasks.push((key, task));
-                                continue;
-                            }
-                            Err(e) => Err(e.to_string()),
-                        }
+                let key = delivery_key(seq, index, name);
+                let asynchronous = matches!(journal.channels.get(name), Some(Channel::Async(_)));
+                match &mut journal.dispatch {
+                    Dispatch::Answer { deferred } if asynchronous => {
+                        *deferred = Some(seq);
+                        continue;
                     }
-                    Some(send) => send(&message),
+                    Dispatch::Worker { .. }
+                        if !asynchronous || self.receipts.contains_key(&key) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                let result = match journal.start(name, &message) {
+                    Ok(Some(poll)) => {
+                        journal.pending.borrow_mut().push(DeliveryTask {
+                            cursor: seq,
+                            channel: name.clone(),
+                            key,
+                            poll,
+                            deadline: None,
+                        });
+                        continue;
+                    }
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
                 };
                 journal.acknowledge(&mut self.receipts, run, key, result);
             }
         }
-    }
-
-    pub(super) fn collect(&mut self, journal: &mut Journal, run: &str, finish: bool) {
-        let Some(mut tasks) = journal.pending.take() else {
-            return;
-        };
-        for (key, task) in tasks.extract_if(.., |(_, task)| finish || task.is_finished()) {
-            let result = task
-                .join()
-                .unwrap_or_else(|_| Err("notification worker panicked".into()));
-            journal.acknowledge(&mut self.receipts, run, key, result);
-        }
-        if !finish {
-            journal.pending = Some(tasks);
+        if !matches!(journal.dispatch, Dispatch::Driver) {
+            self.finish_notifications(journal, run);
         }
     }
 
-    pub fn pending_receipts(&self) -> bool {
-        let channels = self.plan.notifications.channels.len();
-        channels != 0
+    pub(super) fn collect(&mut self, journal: &mut Journal, run: &str, now: Instant) {
+        let mut tasks = journal.pending.take();
+        tasks.retain_mut(|task| {
+            let result = match (task.poll)() {
+                Ok(true) => Ok(()),
+                Err(e) => Err(e),
+                Ok(false)
+                    if now < *task.deadline.get_or_insert_with(|| now + SEND_LIMIT)
+                        && !self.history.get(task.cursor - 1..).is_some_and(|later| {
+                            later.iter().any(|r| matches!(r.event, super::Event::Stop))
+                        }) =>
+                {
+                    return true;
+                }
+                // The receiver may already have displayed the message.
+                Ok(false) => return false,
+            };
+            journal.acknowledge(
+                &mut self.receipts,
+                run,
+                std::mem::take(&mut task.key),
+                result,
+            );
+            false
+        });
+        journal.pending.replace(tasks);
+    }
+
+    pub(super) fn finish_notifications(&mut self, journal: &mut Journal, run: &str) {
+        while !journal.pending.borrow().is_empty() {
+            self.collect(journal, run, Instant::now());
+            if let Some(limit) = journal.delivery_wait(Instant::now()) {
+                std::thread::sleep(limit.min(Duration::from_millis(20)));
+            }
+        }
+    }
+
+    fn deliveries(&self) -> impl Iterator<Item = (usize, &Notice, &String, String)> {
+        self.history
+            .iter()
+            .enumerate()
+            .flat_map(move |(i, record)| {
+                record
+                    .notifications
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(index, notice)| {
+                        self.plan.notifications.channels.iter().map(move |channel| {
+                            (i + 1, notice, channel, delivery_key(i + 1, index, channel))
+                        })
+                    })
+            })
+    }
+
+    pub(crate) fn restore_deliveries(&mut self, receipts: Map<Delivery>) -> Result<(), String> {
+        if self
+            .receipts
+            .iter()
+            .any(|(k, v)| receipts.get(k) != Some(v))
+        {
+            return Err("delivery receipt changed".into());
+        }
+        if !receipts.is_empty()
             && self
-                .history
-                .iter()
-                .map(|r| r.notifications.len())
-                .sum::<usize>()
-                * channels
-                > self.receipts.len()
+                .deliveries()
+                .filter(|(_, _, _, k)| receipts.contains_key(k))
+                .count()
+                != receipts.len()
+        {
+            return Err("unexpected delivery receipt".into());
+        }
+        self.receipts = receipts;
+        Ok(())
     }
 
     pub(super) fn delivery_status(&self) -> Vec<Notification> {
-        let mut entries = Vec::new();
-        for (i, record) in self.history.iter().enumerate() {
-            let cursor = i + 1;
-            for (index, notice) in record.notifications.iter().enumerate() {
-                for channel in &self.plan.notifications.channels {
-                    let key = format!("{cursor}:{index}:{channel}");
-                    let receipt = self.receipts.get(&key).unwrap_or(&Delivery::Unknown);
-                    entries.push(Notification {
-                        cursor,
-                        channel: channel.clone(),
-                        notice: notice.clone(),
-                        delivery: receipt.clone(),
-                    });
-                }
-            }
-        }
-        entries
+        self.deliveries()
+            .map(|(cursor, notice, channel, key)| Notification {
+                cursor,
+                channel: channel.clone(),
+                notice: notice.clone(),
+                delivery: self
+                    .receipts
+                    .get(&key)
+                    .unwrap_or(&Delivery::Unknown)
+                    .clone(),
+            })
+            .collect()
     }
+}
+
+fn delivery_key(cursor: usize, index: usize, channel: &str) -> String {
+    format!("{cursor}:{index}:{channel}")
 }
 
 impl Notice {
@@ -208,12 +367,66 @@ impl Notice {
 }
 
 impl<'a> Journal<'a> {
-    pub fn new(storage: &'a mut dyn super::Storage, channels: Map<super::Channel>) -> Self {
+    const MAX_IN_FLIGHT: usize = 8;
+
+    pub(crate) fn reserve(used: usize, requested: usize) -> Result<usize, String> {
+        let slots = Self::MAX_IN_FLIGHT.saturating_sub(used).min(requested);
+        if slots == 0 {
+            return Err("channel busy".into());
+        }
+        Ok(slots)
+    }
+
+    pub fn new(
+        storage: &'a mut dyn super::Storage,
+        channels: Map<Channel>,
+        report: fn(&str),
+    ) -> Self {
         Self {
             storage,
             channels,
-            pending: None,
+            dispatch: Dispatch::Wait,
+            pending: Outbox::default(),
+            report,
         }
+    }
+
+    pub(super) fn with_driver(mut self, outbox: Option<&Outbox>) -> Self {
+        if let Some(outbox) = outbox {
+            self.pending = outbox.clone();
+            self.dispatch = Dispatch::Driver;
+        }
+        self
+    }
+
+    fn start(&self, name: &str, message: &str) -> Result<Option<Pending>, String> {
+        let send = self.channels.get(name).ok_or("channel unavailable")?;
+        let limit = match self.dispatch {
+            Dispatch::Worker { slots } => slots,
+            _ => Self::MAX_IN_FLIGHT,
+        };
+        if self
+            .pending
+            .borrow()
+            .iter()
+            .filter(|task| task.channel == name)
+            .count()
+            >= limit
+        {
+            return Err("channel busy".into());
+        }
+        match send {
+            Channel::Immediate(send) => send(message).map(|()| None),
+            Channel::Async(send) => send(message).map(Some),
+        }
+    }
+
+    pub(super) fn delivery_wait(&self, now: Instant) -> Option<Duration> {
+        self.pending
+            .borrow()
+            .iter()
+            .map(|task| task.deadline.unwrap_or(now).saturating_duration_since(now))
+            .min()
     }
 
     fn acknowledge(
@@ -231,7 +444,7 @@ impl<'a> Journal<'a> {
             Ok(()) => {
                 receipts.insert(key, delivery);
             }
-            Err(e) => eprintln!("notification {key}: delivery unknown ({e})"),
+            Err(e) => (self.report)(&format!("notification {key}: delivery unknown ({e})")),
         }
     }
 }

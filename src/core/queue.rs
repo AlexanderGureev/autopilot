@@ -505,8 +505,7 @@ impl Plan {
             )
             .map_err(Rejection::Project)?;
         }
-        let before = plan.predecessors().map_err(Rejection::Project)?;
-        (catalog.configure)(catalog, &mut plan, &mut q, &before).map_err(Rejection::Project)?;
+        (catalog.configure)(catalog, &mut plan, &mut q).map_err(Rejection::Project)?;
         for pair in q.order.windows(2) {
             let prev = &q.chains[&pair[0]].deliver;
             let next = &q.chains[&pair[1]].candidate;
@@ -553,7 +552,6 @@ impl Plan {
         plan.queue = Some(q);
         approvals(&plan).map_err(Rejection::Project)?;
         reviews(&mut plan).map_err(Rejection::Project)?;
-        plan.predecessors().map_err(Rejection::Project)?;
 
         for (id, step) in &plan.nodes {
             if state.issued(plan.job(id))

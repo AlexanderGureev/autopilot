@@ -28,6 +28,30 @@ pub(crate) fn send(path: &Path, target: Destination, lease: &File) -> io::Error 
     }
 }
 
+// The writer starts one bounded job for the answer, with no terminal or
+// pipes inherited by the worker. Its only input is a pinned run and cursor.
+pub(crate) fn notify(
+    path: &Path,
+    entry: Entry,
+    access: &File,
+    slots: usize,
+) -> io::Result<std::process::Child> {
+    use std::process::Stdio;
+
+    let lease = access.try_clone()?;
+    selected(path, Destination::Notify { entry, slots }, &lease)?
+        .env_clear()
+        .env(
+            "HOME",
+            std::env::var_os("HOME").ok_or_else(|| Error::other("HOME required"))?,
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
 pub(crate) fn receive() -> io::Result<Option<(Destination, i32)>> {
     let name = std::env::args_os().next().unwrap();
     let Some(text) = name.to_str().and_then(|s| s.strip_prefix(PREFIX)) else {

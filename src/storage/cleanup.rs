@@ -207,7 +207,6 @@ impl Store for Database {
         if Manifest::scan(state, id, id).map_err(error)? != guard.receipt.files {
             return Err(error("Материалы изменились перед удалением"));
         }
-        // Older readers reject a run-shaped directory without a runs row.
         // Withdraw the name reversibly before committing the evidence.
         rename(state, id, &name)?;
         let mut save = || -> Result<(), String> {

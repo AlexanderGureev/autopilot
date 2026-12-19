@@ -11,18 +11,21 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 
+use nix::poll::{PollFd, PollFlags, poll};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use signal_hook::{
     consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
-    iterator::Signals,
+    iterator::{backend::SignalDelivery, exfiltrator::SignalOnly},
 };
 
 use crate::app::{
@@ -289,11 +292,17 @@ impl Running {
         self.admitted.elapsed().as_millis() as u64
     }
 
+    fn remaining(&self) -> Duration {
+        match (self.group_to_kill, self.timeout_ms) {
+            (Some(_), Some(limit)) => {
+                Duration::from_millis(limit).saturating_sub(self.admitted.elapsed())
+            }
+            _ => Duration::MAX,
+        }
+    }
+
     fn expired(&self) -> bool {
-        self.group_to_kill.is_some()
-            && self
-                .timeout_ms
-                .is_some_and(|limit| self.elapsed_ms() >= limit)
+        self.remaining().is_zero()
     }
 
     fn release(&mut self) -> io::Result<()> {
@@ -624,7 +633,7 @@ pub(crate) struct Processes<'a> {
     run_id: String,
     root: PathBuf,
     providers: Map<Provider>,
-    signals: Signals,
+    signals: SignalDelivery<UnixStream, SignalOnly>,
     running: Map<Running>,
     ready: VecDeque<Event>,
 }
@@ -636,12 +645,18 @@ impl<'a> Processes<'a> {
         executable: impl Fn() -> io::Result<&'a Path> + 'a,
         providers: Map<Provider>,
     ) -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
         Ok(Self {
             run_id,
             root,
             executable: Box::new(executable),
             providers,
-            signals: Signals::new([SIGINT, SIGTERM, SIGHUP, SIGCHLD])?,
+            signals: SignalDelivery::with_pipe(
+                read,
+                write,
+                SignalOnly,
+                [SIGINT, SIGTERM, SIGHUP, SIGCHLD],
+            )?,
             running: Map::new(),
             ready: VecDeque::new(),
         })
@@ -741,6 +756,29 @@ impl Programs for Processes<'_> {
                 .map_err(|e| format!("stop {attempt_id}: {e}"))?;
         }
         Ok(())
+    }
+
+    fn wait(&self, limit: Duration, interactive: bool) -> Result<(), String> {
+        // SQLite commits and the launcher's ready file have no signal.
+        let mut delay = limit.min(Duration::from_millis(100));
+        for process in self.running.values() {
+            delay = delay.min(process.remaining());
+            if matches!(process.stage, Stage::Probing) {
+                delay = delay.min(Duration::from_millis(20));
+            }
+        }
+
+        let stdin = io::stdin();
+        let mut fds = [
+            PollFd::new(self.signals.get_read().as_fd(), PollFlags::POLLIN),
+            PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+        ];
+        let count = if interactive { 2 } else { 1 };
+        let millis = delay.as_nanos().div_ceil(1_000_000) as u16;
+        match poll(&mut fds[..count], millis) {
+            Ok(_) | Err(Errno::EINTR) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn next(&mut self) -> Result<Poll, String> {

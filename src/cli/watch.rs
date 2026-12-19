@@ -99,14 +99,18 @@ pub(crate) fn watch(
     machine: bool,
     since: Option<usize>,
     mut apply: impl FnMut(Change, usize) -> Result<Reply, Failure>,
+    collect_answers: impl Fn(),
     open: Open,
 ) -> Result<(), Failure> {
     if !interactive(machine) {
         let mut cursor = since;
+        let mut receipts = reader.session.receipts.len();
         loop {
             let live = reader.refresh()?;
             let s = &reader.session;
-            if cursor.is_none_or(|n| n < s.history.len()) {
+            if cursor.is_none_or(|n| n < s.history.len())
+                || cursor == Some(s.history.len()) && receipts != s.receipts.len()
+            {
                 let data = s
                     .snapshot(
                         id,
@@ -128,9 +132,10 @@ pub(crate) fn watch(
                     };
                 }
                 cursor = Some(s.history.len());
+                receipts = s.receipts.len();
             }
 
-            if !live || s.closed() {
+            if !live {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -144,6 +149,7 @@ pub(crate) fn watch(
         && std::env::var_os("AUTOPILOT_ROLE").is_none();
 
     while signals.pending().next().is_none() {
+        collect_answers();
         let live = reader.refresh()?;
         if !screen.update(&reader.session, id, live, &mut apply)? {
             break;

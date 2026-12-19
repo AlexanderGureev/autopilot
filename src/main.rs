@@ -46,11 +46,21 @@ impl app::Catalog {
     }
 }
 
-fn execute(
-    args: Args,
-    run_id: &mut Option<String>,
-    host: &Invocation,
-) -> Result<(u8, Value), Failure> {
+struct Client {
+    invocation: Invocation,
+    notifications: std::cell::RefCell<Vec<(std::process::Child, usize)>>,
+}
+
+impl Client {
+    fn new(invocation: Invocation) -> Self {
+        Self {
+            invocation,
+            notifications: Default::default(),
+        }
+    }
+}
+
+fn execute(args: Args, run_id: &mut Option<String>, host: &Client) -> Result<(u8, Value), Failure> {
     match args.command {
         Command::Clean { run, dry_run } => {
             use app::cleanup::{Request, clean};
@@ -103,6 +113,7 @@ fn execute(
                 let id = &entry.address.id;
                 let status = host.owner_status(&mut db, entry);
                 let size = db.size(id);
+                db.release();
                 app::history::Reading { status, size }
             });
 
@@ -215,6 +226,18 @@ fn main() -> ExitCode {
     }
 
     if std::env::args_os().len() == 1
+        && let Some(transfer) = process::transfer::receive().transpose()
+    {
+        return match transfer.map_err(|e| e.to_string()).and_then(notify_answer) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                notify::diagnostic(&e);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if std::env::args_os().len() == 1
         && let Ok(tag) = std::env::var("AUTOPILOT_INSTALL")
     {
         return match control::authorize(executor())
@@ -249,7 +272,7 @@ fn main() -> ExitCode {
         }) => update(channel, json_mode),
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
-            .and_then(|invocation| execute(args, &mut run_id, &invocation)),
+            .and_then(|invocation| execute(args, &mut run_id, &Client::new(invocation))),
         // Clap already terminates the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
             Ok((0, Value::String(e.to_string().trim_end().into())))
@@ -261,6 +284,23 @@ fn main() -> ExitCode {
     cli::print_result(&command, json_mode, run_id, result).into()
 }
 
+fn notify_answer((target, fd): (Destination, i32)) -> Result<(), String> {
+    control::authorize(executor())?;
+    let Destination::Notify { entry, slots } = target else {
+        return Err("expected saved answer".into());
+    };
+    let host = Client::new(installation::running().map_err(|e| e.to_string())?);
+    if host.build() != Some(&entry.address.build) || workspace()? != entry.address.workspace {
+        return Err("wrong notification owner".into());
+    }
+    let mut db = storage::Database::open(Use::Control)?;
+    let access = db.bind(&entry)?;
+    host.accept(fd, Some(access))?;
+    let id = &entry.address.id;
+    let mut session = db.load(id)?;
+    session.deliver_answer(&mut host.journal(&mut db), id, entry.version, slots)
+}
+
 fn owner_error(id: &str, build: &app::Build, e: std::io::Error) -> std::io::Error {
     std::io::Error::other(format!(
         "Запуск {id} требует Autopilot {} SHA-256 {}. Восстановите точный бинарник из проверенного архива выпуска или оригинала локальной сборки по инструкции get update. {e}",
@@ -268,7 +308,7 @@ fn owner_error(id: &str, build: &app::Build, e: std::io::Error) -> std::io::Erro
     ))
 }
 
-impl Invocation {
+impl Client {
     fn owner_status(
         &self,
         db: &mut storage::Database,
@@ -276,10 +316,13 @@ impl Invocation {
     ) -> Result<app::view::Summary, String> {
         let a = &entry.address;
         let access = db.bind(entry)?;
-        if self.binary().is_some_and(|b| b.build == a.build) {
+        if self.invocation.binary().is_some_and(|b| b.build == a.build) {
             let session = db
                 .load(&a.id)
                 .map_err(|_| "Владелец не смог восстановить историю")?;
+            if session.closed() {
+                self.retained(&a.id, &session)?;
+            }
             return Ok(session.summary(&a.id, storage::live(&a.id)?, app::now()?));
         }
 
@@ -293,12 +336,12 @@ impl Invocation {
     }
 }
 
-impl Host for Invocation {
+impl Host for Client {
     type Database = storage::Database;
     type Transfer = i32;
 
     fn build(&self) -> Option<&app::Build> {
-        self.binary().map(|b| &b.build)
+        self.invocation.binary().map(|b| &b.build)
     }
 
     fn receive(&self) -> Result<Option<(Destination, Self::Transfer)>, Error> {
@@ -310,6 +353,7 @@ impl Host for Invocation {
             Some(access) => access,
             None => {
                 &self
+                    .invocation
                     .binary()
                     .ok_or_else(|| Error::Build("missing pinned CLI".into()))?
                     .file
@@ -319,7 +363,7 @@ impl Host for Invocation {
     }
 
     fn pin(&self, request: Selection, previous: Option<String>) -> Error {
-        let Invocation::Local(file) = self else {
+        let Invocation::Local(file) = &self.invocation else {
             unreachable!()
         };
         let copy = match installation::pin(file) {
@@ -349,8 +393,47 @@ impl Host for Invocation {
         Some(providers().get(executor)?.program())
     }
 
-    fn channels(&self) -> app::Map<app::Channel> {
-        channels()
+    fn journal<'a>(&self, db: &'a mut Self::Database) -> app::Journal<'a> {
+        app::Journal::new(db, channels(), notify::diagnostic)
+    }
+
+    fn collect_answers(&self) {
+        self.notifications
+            .borrow_mut()
+            .retain_mut(|(child, _)| match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        notify::diagnostic(&format!("notification worker: {status}"));
+                    }
+                    false
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    notify::diagnostic(&format!("notification: {e}"));
+                    false
+                }
+            });
+    }
+
+    fn deliver_answer(
+        &self,
+        db: &Self::Database,
+        id: &str,
+        seq: usize,
+        count: usize,
+    ) -> Result<(), String> {
+        self.collect_answers();
+        // Every configured asynchronous channel receives the same group.
+        // Reserve its slots until this worker has finished the whole group.
+        let used: usize = self.notifications.borrow().iter().map(|(_, n)| n).sum();
+        let slots = app::Journal::reserve(used, count)?;
+        let (entry, access) = db.committed(id, seq)?;
+        let binary = self.invocation.binary().ok_or("missing owner")?;
+        let path = binary.executable().map_err(|e| e.to_string())?;
+        let child =
+            process::transfer::notify(path, entry, access, slots).map_err(|e| e.to_string())?;
+        self.notifications.borrow_mut().push((child, slots));
+        Ok(())
     }
 
     fn output(&self) -> app::activity::Open {
@@ -381,6 +464,13 @@ impl Host for Invocation {
         storage::Database::open(usage)
     }
 
+    fn retained(&self, id: &str, session: &app::Session) -> Result<(), String> {
+        let root = storage::directory()?.join(id);
+        session.retained(|job, generation, attempt, commit| {
+            git::cleanup::retained(&root, job, generation, attempt, commit)
+        })
+    }
+
     fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), String> {
         app::cleanup::reopen(db, entry, git::cleanup::check)
     }
@@ -396,6 +486,7 @@ impl Host for Invocation {
     fn runtime<'a>(&'a self, id: &'a str) -> Result<impl app::Runtime + app::Recovery + 'a, Error> {
         let root = storage::directory().map_err(Error::Storage)?.join(id);
         let binary = self
+            .invocation
             .binary()
             .ok_or_else(|| Error::Build("missing pinned CLI".into()))?;
         let processes = process::Processes::new(
@@ -500,10 +591,16 @@ fn providers() -> app::Map<process::Provider> {
 }
 
 fn channels() -> app::Map<app::Channel> {
-    app::Map::from([
-        ("terminal".into(), notify::terminal as app::Channel),
-        ("desktop".into(), notify::desktop as app::Channel),
-    ])
+    let mut channels = app::Map::<app::Channel>::new();
+    channels.insert("terminal".into(), app::Channel::Immediate(notify::terminal));
+    #[cfg(target_os = "macos")]
+    channels.insert(
+        "desktop".into(),
+        app::Channel::Async(|message| {
+            notify::desktop(message).map(|poll| Box::new(poll) as app::Pending)
+        }),
+    );
+    channels
 }
 
 fn catalog() -> Result<app::Catalog, Error> {
@@ -511,14 +608,9 @@ fn catalog() -> Result<app::Catalog, Error> {
     let catalog =
         app::Catalog::read(&sources.project, &sources.workflows).map_err(Error::Project)?;
     project::check_paths(&catalog.protected)?;
-    let registered = channels();
-    for channel in &catalog.notifications.channels {
-        if !registered.contains_key(channel) {
-            return Err(Error::Project(format!(
-                "autopilot.toml notifications: unknown channel {channel}"
-            )));
-        }
-    }
+    catalog
+        .check_channels(&channels())
+        .map_err(Error::Project)?;
     let providers = providers();
     for (name, def) in &catalog.definitions {
         if let app::Operation::Agent { executor, .. } = &def.operation

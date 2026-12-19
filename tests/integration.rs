@@ -1121,12 +1121,20 @@ inputs.file={from="approve.subject"}
         .unwrap();
         dir.cli(&["answer", q, "--approve"], 0);
         let result = dir.cli(&["resume"], 1);
+        // The saved output is now checked before committing the consumer's
+        // assignment. There must be no send attempt or replacement question.
+        assert_eq!(result["error"]["code"], "storage", "{result}");
         assert!(
-            result["data"]["state"]["nodes"]["send"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("changed")
+            result["error"]["message"].as_str().is_some_and(
+                |message| message.contains(hash) && message.contains("damaged artifact")
+            ),
+            "{result}"
         );
+        let status = dir.cli(&["status", "--run", id], 0);
+        let counts = &status["data"]["counts"];
+        assert_eq!(counts["attempts"], 1, "{status}");
+        assert_eq!(counts["waiting"], 1, "{status}");
+        assert_eq!(counts["requests"], 0, "{status}");
     }
     assert!(!dir.root.path().join("forbidden").exists());
 }

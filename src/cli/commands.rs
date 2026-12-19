@@ -6,11 +6,18 @@ use crate::app::{
     control::{Change, Host, Operator, Reply, Request},
 };
 
-fn observed(host: &impl Host, id: &str, change: Change, revision: usize) -> Result<Reply, Failure> {
+fn observed(
+    host: &impl Host,
+    id: &str,
+    change: Change,
+    revision: usize,
+    outbox: Option<&app::Outbox>,
+) -> Result<Reply, Failure> {
     Operator {
         host,
         run_id: &mut None,
         observed: Some((id, revision)),
+        outbox,
     }
     .execute(
         Request::Change {
@@ -30,14 +37,16 @@ pub(crate) fn execute(
     host: &impl Host,
     preview: impl FnOnce(app::Plan, String, bool) -> Result<(u8, Value), Error>,
 ) -> Result<(u8, Value), Failure> {
+    let outbox = matches!(command, Command::Run { .. }).then(app::Outbox::default);
     let mut operator = Operator {
         host,
         run_id,
         observed: None,
+        outbox: outbox.as_ref(),
     };
     let launch = watch::launch(
         machine,
-        |id, cmd, revision| observed(host, id, cmd, revision),
+        |id, cmd, revision| observed(host, id, cmd, revision, outbox.as_ref()),
         host.output(),
     );
     let driver = matches!(
@@ -169,7 +178,8 @@ fn read<H: Host>(
                 &mut reader,
                 machine,
                 since,
-                |cmd, revision| observed(operator.host, &id, cmd, revision),
+                |cmd, revision| observed(operator.host, &id, cmd, revision, None),
+                || operator.host.collect_answers(),
                 open,
             )?;
             Value::Null

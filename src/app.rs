@@ -24,7 +24,7 @@ pub(crate) mod work;
 pub(crate) use crate::core::ProcessRule;
 pub(crate) use crate::core::{Mode, RequestKind, WaitKind, WaitReason};
 use crate::core::{State, decide};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) enum WriteCheck<'a> {
@@ -36,7 +36,7 @@ pub(crate) enum WriteCheck<'a> {
 
 pub(crate) trait Storage {
     fn read(&self, id: &str) -> Result<Session, String>;
-    fn version(&self, id: &str) -> Result<usize, String>;
+    fn sync(&self, id: &str, session: &mut Session) -> Result<(), String>;
     fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String>;
     fn append(
         &mut self,
@@ -52,14 +52,40 @@ pub(crate) trait Storage {
 pub(crate) const FORMAT: u32 = 6;
 pub(crate) const JSON_VERSION: u8 = 2;
 
-pub(crate) type Channel = fn(&str) -> Result<(), String>;
+// Starting and polling a channel never wait for acknowledgement. Dropping
+// an unfinished operation must release its external resources.
+pub(crate) type Pending = Box<dyn FnMut() -> Result<bool, String>>;
+#[derive(Clone, Copy)]
+pub(crate) enum Channel {
+    Immediate(fn(&str) -> Result<(), String>),
+    Async(fn(&str) -> Result<Pending, String>),
+}
 
-type Task = (String, std::thread::JoinHandle<Result<(), String>>);
+pub(crate) struct DeliveryTask {
+    cursor: usize,
+    channel: String,
+    key: String,
+    poll: Pending,
+    deadline: Option<Instant>,
+}
+
+// The embedded controller and the driver are the same client. They share
+// only outstanding sends, never a transaction or a second copy of the session.
+pub(crate) type Outbox = std::rc::Rc<std::cell::RefCell<Vec<DeliveryTask>>>;
+
+enum Dispatch {
+    Wait,
+    Driver,
+    Answer { deferred: Option<usize> },
+    Worker { slots: usize },
+}
 
 pub(crate) struct Journal<'a> {
     storage: &'a mut dyn Storage,
+    dispatch: Dispatch,
     channels: Map<Channel>,
-    pending: Option<Vec<Task>>,
+    pending: Outbox,
+    report: fn(&str),
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -130,6 +156,9 @@ pub(crate) trait Runtime {
     }
 
     fn now(&self) -> Result<u64, String>;
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
     fn site(&self, plan: &Plan, action: &Action, previous: Option<&str>) -> Result<Site, String>;
     fn available(&self, _: &Action) -> bool {
         true
@@ -143,8 +172,8 @@ pub(crate) trait Runtime {
     ) -> Result<(), String>;
     fn release(&mut self, attempt_id: &str) -> Result<(), String>;
     fn stop(&mut self, attempt_id: &str) -> Result<(), String>;
-    // Simulation may advance its clock only after all immediate work.
     fn next(&mut self, can_wait: bool) -> Result<Poll, String>;
+    fn wait(&mut self, limit: Duration, interactive: bool) -> Result<(), String>;
 }
 
 pub(crate) struct Question {
@@ -203,21 +232,25 @@ impl Session {
     pub fn restore(plan: Plan, records: Vec<Record>) -> Result<Self, String> {
         let mut session = Self::new(plan);
 
+        session.extend(records)?;
+        Ok(session)
+    }
+
+    pub fn extend(&mut self, records: Vec<Record>) -> Result<(), String> {
         for record in records {
-            session
-                .commit(record.time, record.event.clone(), |_, _, actual, _| {
-                    if *actual != record {
-                        return Err(WriteError::Storage(format!(
-                            "replay mismatch at {}",
-                            record.time
-                        )));
-                    }
-                    Ok(())
-                })
-                .map_err(|e| format!("replay failed: {}", String::from(e)))?;
+            self.commit(record.time, record.event.clone(), |_, _, actual, _| {
+                if *actual != record {
+                    return Err(WriteError::Storage(format!(
+                        "replay mismatch at {}",
+                        record.time
+                    )));
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("replay failed: {}", String::from(e)))?;
         }
 
-        Ok(session)
+        Ok(())
     }
 
     pub fn closed(&self) -> bool {
@@ -375,7 +408,7 @@ impl Session {
                         .map_err(Error::Runtime)?;
                 }
             }
-            Err(Error::Conflict(_)) => *self = db.storage.read(id).map_err(Error::Storage)?,
+            Err(Error::Conflict(_)) => db.storage.sync(id, self).map_err(Error::Storage)?,
             Err(error) => return Err(error),
         }
         Ok(true)
@@ -452,7 +485,9 @@ impl Session {
         mut check: WriteCheck<'_>,
     ) -> Result<Instant, Error> {
         loop {
-            if self.state.redundant(&event)? || event == Event::Activity && !self.due(now) {
+            if self.state.redundant(&event)?
+                || event == Event::Activity && !self.reminder(now).is_zero()
+            {
                 return Ok(Instant::now());
             }
 
@@ -471,7 +506,7 @@ impl Session {
                                 | Event::Admit { .. }
                         ) =>
                 {
-                    *self = db.storage.read(id).map_err(Error::Storage)?
+                    db.storage.sync(id, self).map_err(Error::Storage)?
                 }
                 Ok(committed) => {
                     self.deliver(db, id);
@@ -568,9 +603,12 @@ impl Session {
         command: Event,
         observe: impl FnMut(&Session) -> bool,
     ) -> Result<(), Error> {
-        db.pending = Some(Vec::new());
+        db.dispatch = Dispatch::Driver;
         let result = self.drive(runtime, db, id, command, observe);
-        self.collect(db, id, true);
+        db.dispatch = Dispatch::Wait;
+        if result.is_err() {
+            db.pending.borrow_mut().clear();
+        }
         result
     }
 
@@ -601,11 +639,13 @@ impl Session {
             }
         }
 
-        if self.closed() {
-            return Ok(());
-        }
-        let command =
-            if runtime.interrupted() && matches!(command, Event::Begin { .. } | Event::Resume) {
+        // Reconciliation can close the last node. Skip the command in that
+        // case, but still drain its notifications through the normal loop.
+        let mut wake = matches!(command, Event::Resume);
+        if !self.closed() {
+            let initial = if runtime.interrupted()
+                && matches!(command, Event::Begin { .. } | Event::Resume)
+            {
                 if !self.state.begun() {
                     return Err(Error::Interrupted);
                 }
@@ -613,25 +653,23 @@ impl Session {
             } else {
                 command
             };
-        let now = runtime.now().map_err(Error::Runtime)?;
-        if matches!(command, Event::Begin { .. }) {
-            self.apply_checked(
-                db,
-                id,
-                command.clone(),
-                now,
-                WriteCheck::Interrupt(&mut || runtime.interrupted()),
-            )?;
-        } else {
-            self.apply(db, id, command.clone(), now)?;
+            let now = runtime.now().map_err(Error::Runtime)?;
+            if matches!(initial, Event::Begin { .. }) {
+                self.apply_checked(
+                    db,
+                    id,
+                    initial,
+                    now,
+                    WriteCheck::Interrupt(&mut || runtime.interrupted()),
+                )?;
+            } else {
+                self.apply(db, id, initial, now)?;
+            }
         }
 
-        let mut wake = matches!(command, Event::Resume);
         loop {
-            self.collect(db, id, false);
-            if db.storage.version(id).map_err(Error::Storage)? != self.history.len() {
-                *self = db.storage.read(id).map_err(Error::Storage)?;
-            }
+            self.collect(db, id, runtime.monotonic());
+            db.storage.sync(id, self).map_err(Error::Storage)?;
 
             wake |= self.history[cursor..].iter().any(|r| {
                 matches!(
@@ -644,7 +682,15 @@ impl Session {
 
             let interactive = observe(self);
             if self.closed() {
-                return Ok(());
+                let Some(limit) = db.delivery_wait(runtime.monotonic()) else {
+                    return Ok(());
+                };
+                if runtime.interrupted() {
+                    db.pending.borrow_mut().clear();
+                    return Ok(());
+                }
+                runtime.wait(limit, false).map_err(Error::Runtime)?;
+                continue;
             }
             let idle = !runtime.working()
                 && self
@@ -658,7 +704,11 @@ impl Session {
                     || self.state.mode() == Mode::Normal && !self.state.requests().is_empty());
             // Service completions and deadlines between admissions, including
             // when a decision reserved many actions at once.
-            let immediate = wake && !self.state.paused() || self.state.reservation().is_some();
+            let immediate = wake && !self.state.paused()
+                || self
+                    .state
+                    .reservations()
+                    .any(|a| !self.state.paused() || self.state.withdrawn(&a.attempt_id));
             let poll = if idle && !listening {
                 Poll::Pending
             } else {
@@ -676,7 +726,7 @@ impl Session {
                     continue;
                 }
 
-                if idle && !listening && db.pending.as_ref().is_none_or(Vec::is_empty) {
+                if idle && !listening && db.pending.borrow().is_empty() {
                     return Ok(());
                 }
             }
@@ -685,11 +735,10 @@ impl Session {
                 Poll::Gate(attempt) => {
                     // Admit permits preparation. A completed probe cannot itself
                     // release the program, even if it finished while paused.
+                    db.storage.sync(id, self).map_err(Error::Storage)?;
                     if runtime.interrupted() {
                         self.apply(db, id, Event::Stop, runtime.now().map_err(Error::Runtime)?)?;
-                    } else if !self.state.withdrawn(&attempt)
-                        && db.storage.version(id).map_err(Error::Storage)? == self.history.len()
-                    {
+                    } else if !self.state.withdrawn(&attempt) && cursor == self.history.len() {
                         runtime.release(&attempt).map_err(Error::Runtime)?;
                     }
                 }
@@ -703,10 +752,17 @@ impl Session {
                 }
                 Poll::Pending => {
                     let now = runtime.now().map_err(Error::Runtime)?;
-                    if self.due(now) {
+                    let reminder = self.reminder(now);
+                    if reminder.is_zero() {
                         self.apply(db, id, Event::Activity, now)?;
                     } else {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        runtime
+                            .wait(
+                                db.delivery_wait(runtime.monotonic())
+                                    .map_or(reminder, |d| reminder.min(d)),
+                                interactive,
+                            )
+                            .map_err(Error::Runtime)?;
                     }
                 }
                 Poll::Yield => return Ok(()),

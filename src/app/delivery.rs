@@ -284,6 +284,45 @@ impl Session {
         })
     }
 
+    // Confirmation can be a later attempt than the one that created the
+    // commit. Only the owning build can identify that attempt from its log.
+    pub(crate) fn retained(
+        &self,
+        mut check: impl FnMut(&str, usize, &str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(q) = &self.plan.queue else {
+            return Ok(());
+        };
+        for job in &q.jobs {
+            let Some(chain) = q.chains.get(&job.job_id) else {
+                continue;
+            };
+            if !matches!(
+                self.state.status(&chain.deliver),
+                Some(Status::Succeeded { .. })
+            ) {
+                continue;
+            }
+            let w = self
+                .state
+                .latest(&chain.deliver)
+                .and_then(|a| a.work.as_ref())
+                .ok_or("missing accepted work")?;
+            let (attempt, sha) = w
+                .pins
+                .iter()
+                .find(|(attempt, sha)| {
+                    **sha == w.candidate
+                        && attempt
+                            .split_once(':')
+                            .is_some_and(|(owner, _)| owner == job.job_id)
+                })
+                .ok_or("missing accepted commit owner")?;
+            check(&job.job_id, job.generation, attempt, sha)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn git_result(&self) -> Option<GitResult> {
         let q = self.plan.queue.as_ref()?;
         if q.chains.is_empty() {

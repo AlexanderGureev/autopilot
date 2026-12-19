@@ -4,13 +4,15 @@ use std::path::Path;
 
 use super::{Reservation, git, key};
 use crate::app::{
+    cleanup::Check,
     receipt,
     runs::{Entry, Scope},
 };
 
 // No branch selection, index refresh or worktree pruning. A registration
 // still matters if the checkout or its .git file has already disappeared.
-pub(crate) fn check(entry: &Entry, materials: &Path, recovery: bool) -> Result<(), String> {
+pub(crate) fn check(entry: &Entry, materials: &Path, phase: Check<'_>) -> Result<(), String> {
+    let recovery = matches!(phase, Check::Recovery);
     let a = &entry.address;
     let root = Path::new(&a.workspace);
     let id = &a.id;
@@ -33,7 +35,28 @@ pub(crate) fn check(entry: &Entry, materials: &Path, recovery: bool) -> Result<(
             }
         }
 
-        references(entry, materials, recovery)?;
+        let refs = references(entry, materials, recovery)?;
+        if let Check::Saved(jobs) = phase {
+            for job in jobs {
+                let Some(delivery) = &job.accepted else {
+                    continue;
+                };
+                let sha = delivery.candidate_sha.as_deref().ok_or(problem)?;
+                let generation = job.generation.ok_or(problem)?;
+                let prefix = format!("refs/autopilot/{id}/{}-{generation}/", job.job_id);
+                if !object(sha)
+                    || !refs
+                        .iter()
+                        .any(|(name, oid)| name.starts_with(&prefix) && oid == sha)
+                {
+                    return Err(format!(
+                        "{}: нет подтверждённой ссылки на принятый коммит {sha}",
+                        job.job_id
+                    ));
+                }
+                read(&["cat-file", "-e", &format!("{sha}^{{commit}}")])?;
+            }
+        }
     }
 
     // After commit the exact marker set is covered by the receipt. Some
@@ -42,6 +65,45 @@ pub(crate) fn check(entry: &Entry, materials: &Path, recovery: bool) -> Result<(
         markers(materials, id, &a.scope).map_err(|_| problem.to_owned())?;
     }
     Ok(())
+}
+
+pub(crate) fn retained(
+    root: &Path,
+    job: &str,
+    generation: usize,
+    attempt: &str,
+    commit: &str,
+) -> Result<(), String> {
+    verify_marker(root, &format!("{job}-{generation}"), &key(attempt), commit)
+}
+
+fn verify_marker(root: &Path, assignment: &str, name: &str, oid: &str) -> Result<(), String> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+
+    if !valid_assignment(assignment) || name.len() != 64 || !object(name) || !object(oid) {
+        return Err("invalid reference marker".into());
+    }
+    let dir = receipt::FLAGS | OFlags::DIRECTORY;
+    let mut folder = rustix::fs::open(root, dir, Mode::empty()).map_err(super::error)?;
+    for part in ["work", assignment, "refs"] {
+        folder = openat(&folder, part, dir, Mode::empty()).map_err(super::error)?;
+    }
+    let (file, _) = receipt::regular(&folder.into(), name).map_err(super::error)?;
+    let mut marker = String::new();
+    file.take(65)
+        .read_to_string(&mut marker)
+        .map_err(super::error)?;
+    if marker != oid {
+        return Err(format!("{assignment}: expected reference {oid}"));
+    }
+    Ok(())
+}
+
+fn valid_assignment(assignment: &str) -> bool {
+    assignment
+        .strip_prefix(['J', 'M'])
+        .is_some_and(|name| name.contains('-') && name.split('-').all(|n| n.parse::<u64>().is_ok()))
 }
 
 fn object(s: &str) -> bool {
@@ -73,9 +135,7 @@ fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
         }
         let folder = item.path();
         let assignment = item.file_name().into_string().map_err(|_| invalid())?;
-        if !assignment.strip_prefix(['J', 'M']).is_some_and(|name| {
-            name.contains('-') && name.split('-').all(|n| n.parse::<u64>().is_ok())
-        }) {
+        if !valid_assignment(&assignment) {
             return Err(invalid());
         }
 
@@ -169,18 +229,8 @@ fn references(
             .strip_prefix(&prefix)
             .and_then(|s| s.split_once('/'))
             .ok_or("foreign reference")?;
-        let path = materials
-            .join("work")
-            .join(assignment)
-            .join("refs")
-            .join(key);
-        if !object(key)
-            || key.len() != 64
-            || path.is_symlink()
-            || fs::read_to_string(path).as_deref().ok() != Some(*oid)
-        {
-            return Err(format!("unconfirmed reference {reference}"));
-        }
+        verify_marker(materials, assignment, key, oid)
+            .map_err(|e| format!("unconfirmed reference {reference}: {e}"))?;
         refs.push((reference.to_string(), oid.to_string()));
     }
     if !recovery {

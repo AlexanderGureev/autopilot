@@ -61,7 +61,14 @@ pub(crate) fn snapshot(
     let version = copy(file, dest)?;
     let (_, after) = source(workspace, relative)?;
 
-    if before.ino() != after.ino()
+    unchanged(&before, &after)?;
+    Ok((version, before))
+}
+
+pub(crate) fn unchanged(before: &Metadata, after: &Metadata) -> io::Result<()> {
+    if !after.is_file()
+        || after.nlink() != 1
+        || before.ino() != after.ino()
         || before.dev() != after.dev()
         || before.len() != after.len()
         || before.ctime() != after.ctime()
@@ -70,7 +77,7 @@ pub(crate) fn snapshot(
     {
         return Err(io::Error::other("artifact changed while reading"));
     }
-    Ok((version, before))
+    Ok(())
 }
 
 // Compare only the paths named by the merge, even across an owner question.
@@ -124,25 +131,27 @@ pub(crate) fn publish(
     temp: tempfile::NamedTempFile,
     version: &str,
     rollback: Option<&mut Vec<(PathBuf, Metadata)>>,
-) -> io::Result<()> {
+) -> io::Result<Metadata> {
     let dir = artifacts(store)?;
     let path = store.join(version);
-    match temp.persist_noclobber(&path) {
+    let meta = match temp.persist_noclobber(&path) {
         Ok(file) => {
+            let meta = file.metadata()?;
             if let Some(paths) = rollback {
-                paths.push((path, file.metadata()?));
+                paths.push((path, meta));
+                verify_file(&dir, version, io::sink())?
+            } else {
+                meta
             }
         }
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            let (existing, _) = regular(&dir, version)?;
-            if copy(existing, io::sink())? != version {
-                return Err(io::Error::other(format!("artifact {version} changed")));
-            }
+            verify_file(&dir, version, io::sink())?
         }
         Err(e) => return Err(e.error),
-    }
+    };
 
-    dir.sync_all()
+    dir.sync_all()?;
+    Ok(meta)
 }
 
 impl Plan {
@@ -255,8 +264,6 @@ impl Plan {
                 let mut file = temporary(store).map_err(|e| e.to_string())?;
                 file.write_all(&bytes).map_err(|e| e.to_string())?;
                 staged.insert(hash.clone(), file);
-            } else {
-                read_value(store, &hash).map_err(|e| format!("input.{key}: {e}"))?;
             }
             references.insert(key.clone(), hash);
         }
@@ -288,25 +295,23 @@ impl Plan {
 }
 
 pub(crate) fn verify(store: &Path, hash: &str) -> io::Result<u64> {
+    Ok(verify_file(&artifacts(store)?, hash, io::sink())?.len())
+}
+
+pub(crate) fn verify_file(dir: &File, hash: &str, dest: impl Write) -> io::Result<Metadata> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::other("invalid artifact digest"));
     }
-    let (file, meta) = regular(&artifacts(store)?, hash)?;
-    if copy(file, io::sink())? != hash {
+    let (file, meta) = regular(dir, hash)?;
+    if copy(file, dest)? != hash {
         return Err(io::Error::other("damaged artifact"));
     }
-    Ok(meta.len())
+    Ok(meta)
 }
 
 fn read_value(store: &Path, hash: &str) -> io::Result<Vec<u8>> {
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::other("invalid input digest"));
-    }
-    let (file, _) = regular(&artifacts(store)?, hash)?;
     let mut bytes = Vec::new();
-    if copy(file, &mut bytes)? != hash {
-        return Err(io::Error::other("damaged input"));
-    }
+    verify_file(&artifacts(store)?, hash, &mut bytes)?;
     Ok(bytes)
 }
 

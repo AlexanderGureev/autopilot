@@ -5,8 +5,8 @@ use std::cell::RefCell;
 
 use super::{Memory, Simulation};
 use crate::app::{
-    Answer, Build, Catalog, Channel, Delivery, Error, Map, Plan, Record, Recovery, Runtime,
-    Session, Storage, Target, WriteError,
+    Answer, Build, Catalog, Delivery, Error, Map, Plan, Record, Recovery, Runtime, Session,
+    Storage, Target, WriteError,
     activity::Open,
     control::{Change, Host, Operator, Registry, Reply, Request},
     runs::{Address, Destination, Entry, Selection, Use},
@@ -45,6 +45,7 @@ impl<'a> Client<'a> {
             host: self,
             run_id: &mut run_id,
             observed,
+            outbox: None,
         };
         operator.execute(
             Request::Change {
@@ -98,7 +99,7 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
     };
     super::public("stop", report)?;
 
-    let initial = cli.version(ID)?;
+    let initial = cli.journal.borrow().records.len();
     let observed = Some((ID, 0));
     let outside = Client {
         root: "/elsewhere",
@@ -118,11 +119,12 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
     if !matches!(
         screen.change(Some(("other", 0)), answer("go")),
         Err(Error::Conflict(_))
-    ) || cli.version(ID)? != initial
+    ) || cli.journal.borrow().records.len() != initial
     {
         return Err("changed the wrong run".into());
     }
 
+    let mut observer = cli.read(ID)?;
     for (client, source) in [(cli, None), (screen, observed)] {
         let Reply::Answer(request, result) = client.change(source, answer("go"))? else {
             return Err("missing answer result".into());
@@ -130,9 +132,19 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
         if request != *key
             || !result.needs_resume
             || !matches!(client.change(source, answer("other")), Err(Error::Stale))
-            || client.version(ID)? != initial + 1
+            || client.journal.borrow().records.len() != initial + 1
         {
             return Err("two clients disagreed on an answer".into());
+        }
+        cli.sync(ID, &mut observer)?;
+        let full = cli.read(ID)?;
+        if observer.history != full.history
+            || observer.state != full.state
+            || serde_json::json!(observer.inbox()) != serde_json::json!(full.inbox())
+            || observer.answer_result(false, key).next != full.answer_result(false, key).next
+            || observer.summary(ID, false, observer.time()) != full.summary(ID, false, full.time())
+        {
+            return Err("incremental and full replay disagree after an answer".into());
         }
     }
     Ok(store.into_inner())
@@ -155,11 +167,11 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
     let Reply::Edited(edit) = cli.change(None, first("J2"))? else {
         return Err("missing revision".into());
     };
-    let cursor = cli.version(ID)?;
+    let cursor = cli.journal.borrow().records.len();
     if !matches!(
         screen.change(Some((ID, revision)), first("J1")),
         Err(Error::Conflict(_))
-    ) || cli.version(ID)? != cursor
+    ) || cli.journal.borrow().records.len() != cursor
     {
         return Err("stale edit reached storage".into());
     }
@@ -169,7 +181,7 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
     };
     if next.before != edit.after
         || next.after.jobs[0].job_id != "J1"
-        || cli.version(ID)? != cursor + 1
+        || cli.journal.borrow().records.len() != cursor + 1
     {
         return Err("queue views diverged".into());
     }
@@ -181,8 +193,8 @@ impl Storage for Client<'_> {
         self.journal.borrow().read(id)
     }
 
-    fn version(&self, id: &str) -> Result<usize, String> {
-        self.journal.borrow().version(id)
+    fn sync(&self, id: &str, session: &mut Session) -> Result<(), String> {
+        self.journal.borrow().sync(id, session)
     }
 
     fn receipt(&mut self, id: &str, key: &str, d: &Delivery) -> Result<(), String> {
@@ -245,7 +257,7 @@ impl Registry for Client<'_> {
     }
 
     fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
-        *session = self.read(id)?;
+        self.sync(id, session)?;
         Ok(self.live)
     }
 }
@@ -256,6 +268,10 @@ impl Host for Client<'_> {
 
     fn database(&self, _: Use) -> Result<Self, String> {
         Ok(*self)
+    }
+
+    fn retained(&self, _: &str, _: &Session) -> Result<(), String> {
+        Ok(())
     }
 
     fn reopen(&self, _: &Self, _: &Entry) -> Result<(), String> {
@@ -298,8 +314,12 @@ impl Host for Client<'_> {
         None
     }
 
-    fn channels(&self) -> Map<Channel> {
-        Map::new()
+    fn journal<'a>(&self, db: &'a mut Self) -> crate::app::Journal<'a> {
+        crate::app::Journal::new(db, Map::new(), |e| eprintln!("{e}"))
+    }
+
+    fn deliver_answer(&self, _: &Self, _: &str, _: usize, _: usize) -> Result<(), String> {
+        unreachable!("no asynchronous channels registered")
     }
 
     fn output(&self) -> Open {
@@ -359,7 +379,7 @@ pub(super) fn confirm(
     };
     let revision = session.plan.queue.as_ref().unwrap().revision;
     let observed = Some((ID, revision));
-    let version = screen.version(ID)?;
+    let version = screen.journal.borrow().records.len();
     let Reply::Edited(preview) = screen.change(
         observed,
         Change::Add {
@@ -392,7 +412,7 @@ pub(super) fn confirm(
             ..screen
         };
         if !matches!(other.change(observed, commit()), Err(Error::Conflict(_)))
-            || screen.version(ID)? != version
+            || screen.journal.borrow().records.len() != version
         {
             return Err("accepted a stale set of documents".into());
         }
@@ -401,7 +421,7 @@ pub(super) fn confirm(
     let Reply::Edited(actual) = screen.change(observed, commit())? else {
         return Err("missing edit".into());
     };
-    if preview.after != actual.after || screen.version(ID)? != version + 1 {
+    if preview.after != actual.after || screen.journal.borrow().records.len() != version + 1 {
         return Err("preview differs from committed revision".into());
     }
     Ok(())

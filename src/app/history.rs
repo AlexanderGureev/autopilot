@@ -45,7 +45,17 @@ pub(crate) struct Reading {
 pub(crate) fn state(entry: &Entry, s: &Summary) -> Result<(), String> {
     let a = &entry.address;
     let queued = s.state == RunState::Queued;
-    if s.run_id.as_ref() != Some(&a.id)
+    let last = s.order.iter().rev().find_map(|id| {
+        s.jobs
+            .iter()
+            .find(|j| &j.job_id == id)?
+            .accepted
+            .as_ref()?
+            .candidate_sha
+            .as_ref()
+    });
+    if s.git_result.as_ref().and_then(|r| r.result_sha.as_ref()) != last
+        || s.run_id.as_ref() != Some(&a.id)
         || s.advice.workspace != a.workspace
         || s.build.as_ref() != Some(&a.build)
         || s.cursor != entry.version

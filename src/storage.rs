@@ -1,7 +1,8 @@
-use crate::app::WriteCheck;
+use crate::app::{WriteCheck, materials as inputs};
 mod cleanup;
 mod materials;
 
+use std::cell::RefCell;
 use std::fs::{self, DirBuilder, File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -49,6 +50,91 @@ pub(crate) struct Binding {
     access: File,
     previous: Option<String>,
     materials: Materials,
+    verified: RefCell<Option<Verified>>,
+}
+
+// Proof of the exact prefix applied to the session bound to this connection.
+// data_version only detects a commit by another connection. It never proves
+// that an earlier record, input or run header is still valid.
+struct Verified {
+    data_version: i64,
+    created: i64,
+    version: usize,
+    closed: bool,
+    checksum: Sha256,
+    inputs: crate::app::Names,
+}
+
+fn data_version(db: &Connection) -> Result<i64, String> {
+    db.pragma_query_value(None, "data_version", |r| r.get(0))
+        .map_err(error)
+}
+
+impl Verified {
+    fn verify_inputs(&self, store: &Path) -> Result<(), String> {
+        for hash in &self.inputs {
+            crate::app::materials::verify(store, hash).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    fn history(
+        &self,
+        tx: &Connection,
+        entry: &Entry,
+    ) -> Result<(Sha256, Vec<Stored<Record>>), String> {
+        let id = &entry.address.id;
+        let after = self.version;
+        let format: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(error)?;
+        if format != FORMAT {
+            return Err(error("database format changed"));
+        }
+        let mut checksum = if after == 0 {
+            self.checksum.clone()
+        } else {
+            let (text, saved): (String, Vec<u8>) = tx
+                .query_row("SELECT plan,digest FROM runs WHERE id=?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(error)?;
+            if digest(&text) != saved {
+                return Err(error("damaged plan"));
+            }
+            Sha256::new().chain_update(saved)
+        };
+        let mut records: Vec<Stored<Record>> = Vec::new();
+        {
+            let mut query = tx
+                .prepare("SELECT seq,record,digest FROM history WHERE run=?1 ORDER BY seq")
+                .map_err(error)?;
+            let mut rows = query.query([id]).map_err(error)?;
+            let mut seq = 0;
+            while let Some(row) = rows.next().map_err(error)? {
+                seq += 1;
+                if row.get::<_, i64>(0).map_err(error)? != seq as i64 {
+                    return Err(error("history gap"));
+                }
+                let text = row.get_ref(1).map_err(error)?.as_str().map_err(error)?;
+                let saved = row.get_ref(2).map_err(error)?.as_blob().map_err(error)?;
+                if digest(text) != saved {
+                    return Err(error("damaged history"));
+                }
+                checksum.update(saved);
+                if seq == after && checksum.clone().finalize() != self.checksum.clone().finalize() {
+                    return Err(error("verified history changed"));
+                }
+                if seq > after {
+                    records.push(serde_json::from_str(text).map_err(error)?);
+                }
+            }
+            if entry.version != seq {
+                return Err(error("incomplete history"));
+            }
+        }
+        Ok((checksum, records))
+    }
 }
 
 struct Materials {
@@ -336,6 +422,7 @@ fn acquire_at(
         access: lock,
         previous,
         materials,
+        verified: RefCell::default(),
     })
 }
 
@@ -449,6 +536,26 @@ impl Database {
         })
     }
 
+    // Transfer the exact revision just written without selecting "latest"
+    // again. The inherited access lock protects it through child startup.
+    pub fn committed(&self, id: &str, seq: usize) -> Result<(Entry, &File), String> {
+        let binding = bound(&self.binding, id)?;
+        let saved = binding.verified.borrow();
+        let verified = saved
+            .as_ref()
+            .filter(|v| v.version == seq)
+            .ok_or("unconfirmed delivery revision")?;
+        Ok((
+            Entry {
+                address: binding.address.clone(),
+                version: seq,
+                closed: verified.closed,
+                created: verified.created,
+            },
+            &binding.access,
+        ))
+    }
+
     pub fn release(&mut self) {
         self.binding = None;
     }
@@ -557,11 +664,7 @@ impl crate::app::control::Registry for Database {
     fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
         // Observe the lease before the last event, which precedes its release.
         let active = live(id)?;
-        if self.version(id)? != session.history.len() {
-            *session = self.load(id)?;
-        } else if session.pending_receipts() {
-            session.receipts = self.receipts(id)?;
-        }
+        self.sync(id, session)?;
         Ok(active)
     }
 }
@@ -593,36 +696,58 @@ impl Database {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .map_err(error)?;
+        let plan: Stored<Plan> = decode(text, checksum.clone())?;
+        if !entry.address.matches(&plan.data) {
+            return Err(error("wrong plan"));
+        }
 
-        let mut plan: Stored<Plan> = decode(text, checksum)?;
-        let mut records: Vec<Stored<Record>> = Vec::new();
+        let mut session = Session::new(plan.data);
+        session.build = Some(entry.address.build.clone());
+        let mut verified = Verified {
+            data_version: data_version(&tx)?,
+            created: entry.created,
+            version: 0,
+            closed: false,
+            checksum: Sha256::new().chain_update(checksum),
+            inputs: Default::default(),
+        };
+        self.replay(tx, entry, &mut session, &mut verified, plan.references)?;
+        binding.verified.replace(Some(verified));
+        Ok(session)
+    }
+
+    fn replay(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        entry: Entry,
+        session: &mut Session,
+        verified: &mut Verified,
+        initial: Map<String>,
+    ) -> Result<(), String> {
+        let id = &entry.address.id;
+        let after = session.history.len();
+        if entry.version < after
+            || entry.created != verified.created
+            || after != verified.version
+            || session.build.as_ref() != Some(&entry.address.build)
         {
-            let mut query = tx
-                .prepare("SELECT seq,record,digest FROM history WHERE run=?1 ORDER BY seq")
-                .map_err(error)?;
-            let mut rows = query.query([id]).map_err(error)?;
-            while let Some(row) = rows.next().map_err(error)? {
-                if row.get::<_, i64>(0).map_err(error)? != records.len() as i64 + 1 {
-                    return Err(error("history gap"));
-                }
-                records.push(decode(
-                    row.get(1).map_err(error)?,
-                    row.get(2).map_err(error)?,
-                )?);
-            }
+            return Err(error("run changed or history shrank"));
         }
-
-        if entry.version != records.len() || !entry.address.matches(&plan.data) {
-            return Err(error("incomplete history or wrong plan"));
-        }
+        let (checksum, mut records) = verified.history(&tx, &entry)?;
         let receipts = self.receipts(id)?;
+        let version = data_version(&tx)?;
         tx.commit().map_err(error)?;
 
         let store = directory()?.join(id).join("artifacts");
-        plan.data.restore_inputs(&store, plan.references)?;
-        let mut active = &plan.data;
+        verified.verify_inputs(&store)?;
+        if after == 0 {
+            verified.inputs.extend(initial.values().cloned());
+            session.plan.restore_inputs(&store, initial)?;
+        }
+        let mut active = &session.plan;
         for record in &mut records {
             if let crate::app::Event::Revise { plan, .. } = &mut record.data.event {
+                verified.inputs.extend(record.references.values().cloned());
                 plan.restore_inputs(&store, std::mem::take(&mut record.references))?;
                 active = plan;
             } else if !record.references.is_empty() {
@@ -636,14 +761,17 @@ impl Database {
                     .clone();
             }
         }
-        let records = records.into_iter().map(|r| r.data).collect();
-        let mut session = Session::restore(plan.data, records)?;
+
+        session.extend(records.into_iter().map(|r| r.data).collect())?;
         if entry.closed != session.closed() || !entry.address.matches(&session.plan) {
             return Err(error("index disagrees with replay"));
         }
-        session.build = Some(entry.address.build);
-        session.receipts = receipts;
-        Ok(session)
+        session.restore_deliveries(receipts)?;
+        verified.data_version = version;
+        verified.checksum = checksum;
+        verified.closed = entry.closed;
+        verified.version = entry.version;
+        Ok(())
     }
 }
 
@@ -700,9 +828,18 @@ impl Storage for Database {
         self.load(id)
     }
 
-    fn version(&self, id: &str) -> Result<usize, String> {
+    fn sync(&self, id: &str, session: &mut Session) -> Result<(), String> {
         let db = self.connection.as_ref().ok_or("no runs")?;
-        Ok(bound(&self.binding, id)?.entry(db)?.version)
+        let binding = bound(&self.binding, id)?;
+        let mut proof = binding.verified.borrow_mut();
+        let verified = proof.as_mut().ok_or("unverified session")?;
+        if verified.data_version == data_version(db)? {
+            return Ok(());
+        }
+
+        let tx = db.unchecked_transaction().map_err(error)?;
+        let entry = binding.entry(&tx)?;
+        self.replay(tx, entry, session, verified, Map::new())
     }
 
     fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
@@ -747,40 +884,32 @@ impl Storage for Database {
                 id.into()
             })
             .join("artifacts");
-        // Refuse the issue before the journal makes it visible. Copies are
-        // checked again at handoff, including changes after this boundary.
-        if version > 0
-            && let Some(q) = &plan.queue
-        {
-            let mut checked = crate::app::Names::new();
-            for intent in &record.actions {
-                let crate::app::Intent::Start(a) = intent else {
-                    continue;
-                };
-                let document = q
-                    .jobs
-                    .iter()
-                    .find(|j| j.job_id == a.job_id)
-                    .and_then(|job| job.source.as_ref())
-                    .filter(|s| s.document.is_some());
-                let previous = match &a.turn {
-                    crate::app::Turn::Repair {
-                        previous_outputs, ..
-                    } => Some(previous_outputs.values()),
-                    _ => None,
-                };
-                let materials = a.inputs.values().chain(previous.into_iter().flatten());
-                for hash in document
+        // Check each distinct stored value or assigned material once per write.
+        let mut required: crate::app::Names = plan.input_artifacts.values().cloned().collect();
+        for intent in &record.actions {
+            let crate::app::Intent::Start(a) = intent else {
+                continue;
+            };
+            let document = plan
+                .queue
+                .as_ref()
+                .and_then(|q| q.jobs.iter().find(|j| j.job_id == a.job_id))
+                .and_then(|job| job.source.as_ref())
+                .filter(|s| s.document.is_some());
+            let previous = match &a.turn {
+                crate::app::Turn::Repair {
+                    previous_outputs, ..
+                } => Some(previous_outputs.values()),
+                _ => None,
+            };
+            let materials = a.inputs.values().chain(previous.into_iter().flatten());
+            required.extend(
+                document
                     .map(|s| &s.revision)
                     .into_iter()
                     .chain(materials.filter_map(|m| m.artifact.as_ref()))
-                {
-                    if checked.insert(hash.clone()) {
-                        crate::app::materials::verify(&store, hash)
-                            .map_err(|e| error(format!("artifact {hash}: {e}")))?;
-                    }
-                }
-            }
+                    .cloned(),
+            );
         }
 
         let mut staged = Map::new();
@@ -789,15 +918,18 @@ impl Storage for Database {
             references: Map::new(),
         };
         if let crate::app::Event::Revise { plan: next, .. } = &mut saved.data.event {
+            required.extend(next.input_artifacts.values().cloned());
             saved.references = next.stage_inputs(Some(plan), &store, &mut staged)?;
         }
         for (_, value) in assigned_inputs(&mut saved.data.actions) {
             value.take();
         }
         let data = serde_json::to_string(&saved).map_err(error)?;
+        let mut input_hashes: crate::app::Names = saved.references.into_values().collect();
         let initial = if version == 0 {
             let mut data = plan.clone();
             let references = data.stage_inputs(None, &store, &mut staged)?;
+            input_hashes.extend(references.values().cloned());
             let text = serde_json::to_string(&Stored { data, references }).map_err(error)?;
             Some(text)
         } else {
@@ -820,6 +952,12 @@ impl Storage for Database {
             WriteCheck::Interrupt(_) => TransactionBehavior::Exclusive,
             WriteCheck::None => TransactionBehavior::Immediate,
         };
+        required.extend(input_hashes.iter().cloned());
+        if let Some(verified) = binding.verified.borrow().as_ref() {
+            required.extend(verified.inputs.iter().cloned());
+        }
+        let mut checked = Vec::with_capacity(required.len());
+
         // Serialize only publication of new files for this run. Keep the
         // lease through rollback so no other writer can adopt a losing file.
         let _publication;
@@ -837,10 +975,28 @@ impl Storage for Database {
             })?;
             _publication = dir;
             for (hash, file) in staged {
-                crate::app::materials::publish(&store, file, &hash, Some(&mut published.paths))
+                let meta = inputs::publish(&store, file, &hash, Some(&mut published.paths))
                     .map_err(error)?;
+                required.remove(&hash);
+                checked.push((store.join(hash), meta));
             }
         }
+
+        if !required.is_empty() {
+            let dir = inputs::artifacts(&store).map_err(error)?;
+            for hash in required {
+                let meta = inputs::verify_file(&dir, &hash, std::io::sink())
+                    .map_err(|e| error(format!("artifact {hash}: {e}")))?;
+                checked.push((store.join(hash), meta));
+            }
+        }
+
+        // Wait for existing readers before the final identity check.
+        let behavior = if checked.is_empty() {
+            behavior
+        } else {
+            TransactionBehavior::Exclusive
+        };
 
         let tx = db.transaction_with_behavior(behavior).map_err(|e| {
             if matches!(check, WriteCheck::Scope(_))
@@ -853,6 +1009,8 @@ impl Storage for Database {
                 WriteError::Storage(error(e))
             }
         })?;
+        let change = data_version(&tx)?;
+        let mut first = None;
         let created = if version == 0 {
             available(&tx, id)?;
             let last: Option<String> = tx.query_row(
@@ -869,14 +1027,33 @@ impl Storage for Database {
                 _ => (None, None),
             };
             let text = initial.unwrap();
+            let checksum = digest(&text);
+            first = Some(Sha256::new().chain_update(&checksum));
             tx.execute(
                 "INSERT INTO runs(id,workspace,kind,root,name,build_version,sha256,closed,version,summary_digest,plan,digest,base,repository_id)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,x'',?9,?10,?11,?12)",
-                params![id,a.workspace,kind,root,name,a.build.version,a.build.sha256,closed,text,digest(&text),base,repo],
+                params![id,a.workspace,kind,root,name,a.build.version,a.build.sha256,closed,text,checksum,base,repo],
             ).map_err(error)?;
             tx.last_insert_rowid()
         } else {
-            binding.entry(&tx)?.created
+            let current = binding.entry(&tx)?;
+            let proof = binding.verified.borrow();
+            let verified = proof.as_ref().ok_or_else(|| error("unverified writer"))?;
+            if current.created != verified.created || verified.version != version {
+                return Err(error("unconfirmed writer version").into());
+            }
+            if current.version != version {
+                return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
+            }
+            if current.closed != verified.closed {
+                return Err(error("run state changed without a decision").into());
+            }
+            // A different run or a late receipt can change data_version.
+            // Check our own prefix under the CAS before accepting this write.
+            if change != verified.data_version {
+                verified.history(&tx, &current)?;
+            }
+            current.created
         };
 
         let entry = Entry {
@@ -893,11 +1070,17 @@ impl Storage for Database {
             return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
         }
 
+        let record_digest = digest(&data);
         tx.execute(
             "INSERT INTO history(run,seq,record,digest) VALUES (?1,?2,?3,?4)",
-            params![id, (version + 1) as i64, data, digest(&data)],
+            params![id, (version + 1) as i64, data, record_digest],
         )
         .map_err(error)?;
+        binding.materials.verify()?;
+        for (path, before) in checked {
+            inputs::unchanged(&before, &path.symlink_metadata().map_err(error)?).map_err(error)?;
+        }
+
         if let WriteCheck::Interrupt(interrupted) = check
             && interrupted()
         {
@@ -919,6 +1102,22 @@ impl Storage for Database {
             self.binding = Some(acquire(entry.address)?);
         }
 
+        let proof = self.binding.as_mut().unwrap().verified.get_mut();
+        if let Some(checksum) = first {
+            *proof = Some(Verified {
+                data_version: change,
+                created,
+                version: 0,
+                closed: false,
+                checksum,
+                inputs: Default::default(),
+            });
+        }
+        let verified = proof.as_mut().unwrap();
+        verified.version += 1;
+        verified.closed = closed;
+        verified.checksum.update(record_digest);
+        verified.inputs.extend(input_hashes);
         Ok(())
     }
 }

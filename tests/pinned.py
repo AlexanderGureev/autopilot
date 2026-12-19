@@ -10,6 +10,7 @@ import runpy
 import select
 import shutil
 import signal
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -43,6 +44,12 @@ def variant(root, cli, version):
     for name in ("Begin", "Revise"):
         text = text.replace(f"    {name} {{", f'    #[serde(rename="other{name}")]\n    {name} {{')
     model.write_text(text)
+    # Replace the absolute macOS receiver only in the alternate build.
+    notify = source / "src/notify.rs"
+    text = notify.read_text()
+    receiver = 'Command::new("/usr/bin/osascript")'
+    assert text.count(receiver) == 1
+    notify.write_text(text.replace(receiver, 'Command::new(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("receiver"))'))
     launcher = source / "src/process.rs"
     body = launcher.read_text()
     start = body.index("        let mut go =", body.index("pub(crate) fn launch("))
@@ -386,6 +393,409 @@ exec /usr/bin/git "$@"
     assert read("rev-parse",ref)==base and read("rev-parse","HEAD")==other
     run(path,"clean","--run",first)
     assert read("for-each-ref",ref)=="" and read("replace","-l")==base
+
+
+# A commit in a different project advances SQLite's connection counter
+# without invalidating a proposal for this queue.
+def concurrent_projects():
+    path = project("writing", True)
+    other = project("unrelated")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[operations."large@1"]\nkind="external"\nargv=["/bin/sh","ask"]\ninputs.text={type="string"}\n')
+    (path / "workflows/large.toml").write_text(
+        'version=1\ninputs=["text"]\n[[nodes]]\nid="one"\nuses="large@1"\ninputs.text={from="input.text"}'
+    )
+    first = run(path, "add", "--workflow", "large", "--input", "text="+"a"*8192)["runId"]
+    shim = root / "git"
+    shim.write_text("""#!/bin/sh
+case " $* " in
+  *--show-toplevel*)
+      if test -f "$HOME/selected"; then
+          touch "$HOME/validating"
+          while ! test -f "$HOME/proceed"; do sleep .02; done
+      fi
+      touch "$HOME/selected" ;;
+esac
+exec /usr/bin/git "$@"
+""")
+    shim.chmod(0o755)
+    def edit(during, code):
+        for name in ("selected","validating","proceed"):
+            (site.home / name).unlink(missing_ok=True)
+        editing = start(path, "add", "--workflow", "checks")
+        try:
+            wait(lambda: (site.home / "validating").exists())
+            during()
+        finally:
+            (site.home / "proceed").touch()
+        doc, _ = check(editing, code)
+        if code:
+            assert doc["error"]["code"] == "storage"
+        else:
+            assert doc["runId"] == first
+
+    # A coherent checksum for the header alone cannot change the result.
+    with sqlite3.connect(site.database) as db:
+        row = db.execute("""SELECT workspace,base,root,repository_id,name,build_version,sha256,created,summary_digest
+                            FROM runs WHERE id=?""",(first,)).fetchone()
+    workspace,base,repo,repo_id,branch,version,digest,created,original = row
+    address = dict(id=first,workspace=workspace,
+                   scope={"Git":dict(base=base,repository=repo,repositoryId=repo_id,branch=branch)},
+                   build=dict(version=version,sha256=digest))
+    def header(closed):
+        data = dict(address=address,version=1,closed=closed,created=created)
+        checksum = hashlib.sha256(json.dumps(data,separators=(",",":")).encode()).digest()
+        if not closed:
+            assert checksum == original
+        with sqlite3.connect(site.database) as db:
+            db.execute("UPDATE runs SET closed=?,summary_digest=? WHERE id=?",(closed,checksum,first))
+    edit(lambda: header(True), 1)
+    header(False)
+
+    value, = (site.state / first / "artifacts").iterdir()
+    contents = value.read_bytes()
+    edit(lambda: value.write_bytes(b"changed"), 1)
+    value.write_bytes(contents)
+    edit(lambda: run(other, "run", "--workflow", "checks"), 0)
+    shim.unlink()
+    assert [j["jobId"] for j in run(path, "queue")["data"]["jobs"]] == ["J1", "J2"]
+
+
+# Only a second SQLite connection can commit a receipt without moving the
+# event cursor or rewrite a previously verified row under a live reader.
+def journal_changes():
+    path = project("journal-changes")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[notifications]\nchannels=["terminal"]\n')
+    with sqlite3.connect(site.database) as db:
+        db.execute("""CREATE TRIGGER deny_admit BEFORE INSERT ON history WHEN NEW.seq=2
+                      BEGIN SELECT RAISE(ABORT, 'write refused'); END""")
+    failed = run(path, "run", "--workflow", "ask", code=1)
+    assert failed["error"]["code"] == "storage" and not (site.home / "effects").exists()
+    rid = failed["runId"]
+    with sqlite3.connect(site.database) as db:
+        assert db.execute("SELECT version FROM runs WHERE id=?", (rid,)).fetchone() == (1,)
+        db.execute("DROP TRIGGER deny_admit")
+        db.execute("""CREATE TRIGGER deny_receipt BEFORE INSERT ON deliveries
+                      BEGIN SELECT RAISE(ABORT, 'write refused'); END""")
+    run(path,"resume","--run",rid,code=3)
+    assert (site.home / "effects").read_text() == "ask\n"
+    directory = os.open(site.state / rid, os.O_RDONLY)
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    observer = start(path, "watch", "--run", rid)
+    def read():
+        assert select.select([observer.stdout], [], [], 10)[0]
+        return json.loads(observer.stdout.readline())["data"]
+    try:
+        unknown = read()
+        assert unknown["notifications"][0]["delivery"]["status"] == "unknown"
+        cursor = unknown["cursor"]
+        with sqlite3.connect(site.database) as db:
+            db.execute("DROP TRIGGER deny_receipt")
+            receipt = '{"status":"delivered"}'
+            db.execute("INSERT INTO deliveries VALUES(?,?,?,?)",
+                       (rid, f"{cursor}:0:terminal", receipt, hashlib.sha256(receipt.encode()).digest()))
+        late = read()
+        assert late["cursor"] == cursor and late["notifications"][0]["delivery"]["status"] == "delivered"
+        for command in ["pause", "resume"]:
+            run(path, command, "--run", rid)
+            current = read()
+            full = run(path, "status", "--run", rid)["data"]
+            # The wall clock continues while the single question is open.
+            assert current.pop("durationMs") <= full.pop("durationMs")
+            assert current == full, {k: (v, full.get(k)) for k, v in current.items() if full.get(k) != v}
+        with sqlite3.connect(site.database) as db:
+            first, = db.execute("SELECT record FROM history WHERE run=? AND seq=1", (rid,)).fetchone()
+            rewritten = first + " "
+            db.execute("UPDATE history SET record=?,digest=? WHERE run=? AND seq=1",
+                       (rewritten, hashlib.sha256(rewritten.encode()).digest(), rid))
+        assert observer.wait(timeout=10) == 1
+        assert json.loads(observer.stdout.readline())["error"]["code"] == "storage"
+    finally:
+        os.close(directory)
+        if observer.poll() is None:
+            observer.kill()
+            observer.wait()
+    with sqlite3.connect(site.database) as db:
+        db.execute("UPDATE history SET record=?,digest=? WHERE run=? AND seq=1",
+                   (first, hashlib.sha256(first.encode()).digest(), rid))
+        row = db.execute("SELECT * FROM history WHERE run=? AND seq=2", (rid,)).fetchone()
+        db.execute("DELETE FROM history WHERE run=? AND seq=2", (rid,))
+    for command in ["resume", "status"]:
+        assert run(path, command, "--run", rid, code=1)["error"]["code"] == "storage"
+    with sqlite3.connect(site.database) as db:
+        db.execute("INSERT INTO history VALUES(?,?,?,?)", row)
+    run(path, "stop", "--abandon", "--run", rid, code=4)
+    assert (site.home / "effects").read_text() == "ask\n"
+    run(path, "clean", "--run", rid)
+
+
+# SQLite can wait for a different writer after the result file is durable.
+# Change bytes in place with the same length so checking the name or size
+# alone would wrongly let the run close.
+def commit_inputs(artifact=False):
+    path = project("commit-artifact" if artifact else "commit-inputs")
+    arg = "a"*8192
+    schema = 'type="string"'
+    if artifact:
+        schema += ',format="artifact"'
+        arg = "payload"
+        (path / arg).write_text("a"*8192)
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[operations."large@1"]\nkind="external"\nargv=["/bin/sh","step"]\ninputs.text={' + schema + '}\n')
+    (path / "workflows/large.toml").write_text(
+        'version=1\ninputs=["text"]\n[[nodes]]\nid="one"\nuses="large@1"\ninputs.text={from="input.text"}')
+    (path / "step").write_text("""read -r line || :
+echo done >> effects
+while ! test -f finish; do sleep .02; done
+echo '{"status":"completed","message":"ok"}'
+""")
+    child = start(path, "run", "--workflow", "large", "--input", "text=" + arg)
+    try:
+        wait(lambda: (path / "effects").exists())
+        with sqlite3.connect(site.database) as db:
+            db.execute("BEGIN IMMEDIATE")
+            rid, = db.execute("SELECT id FROM runs WHERE workspace=?", (str(path),)).fetchone()
+            folder = site.state / rid
+            value, = (folder / "artifacts").iterdir()
+            saved = value.read_bytes()
+            (path / "finish").touch()
+            wait(lambda: list(folder.glob("attempts/*/result")))
+            assert not select.select([child.stdout], [], [], .3)[0]
+            value.write_bytes(saved.replace(b"a", b"b"))
+            db.rollback()
+        failed, _ = check(child, 1)
+        assert failed["error"]["code"] == "storage"
+        with sqlite3.connect(site.database) as db:
+            assert db.execute("SELECT version,closed FROM runs WHERE id=?", (rid,)).fetchone() == (2,0)
+        value.write_bytes(saved)
+        resumed = run(path, "resume", "--run", rid)
+        assert resumed["data"]["status"]["state"] == "succeeded"
+        assert (path / "effects").read_text() == "done\n"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+# Only a real stderr descriptor can be full at the same time as a
+# delivery receipt is refused. Neither failure may hold the deadline.
+def partial_terminal(deny=False):
+    if sys.platform != "darwin":
+        return
+    path = project("partial-terminal-denied" if deny else "partial-terminal")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[notifications]\nchannels=["terminal"]\nlongRunningAfter="1s"\n')
+    graph = path / "workflows/block.toml"
+    graph.write_text(graph.read_text().replace('uses="block@1"', 'uses="block@1"\ntimeout="2s"'))
+    (path / "block").write_text("touch started; exec /bin/sleep 30")
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDLOWAT, 1)
+        driver = subprocess.Popen([site.ap,"run","--workflow","block","--json"],env=site.env,
+                                  cwd=path,stdout=subprocess.PIPE,stderr=writer)
+        try:
+            wait(lambda: (path / "started").exists())
+            if deny:
+                with sqlite3.connect(site.database) as db:
+                    db.execute("""CREATE TRIGGER deny_delivery BEFORE INSERT ON deliveries
+                                  BEGIN SELECT RAISE(ABORT, 'write refused'); END""")
+            writer.setblocking(False)
+            try:
+                while writer.send(b"x"*4096):
+                    pass
+            except BlockingIOError:
+                pass
+            writer.setblocking(True)
+            assert reader.recv(1)
+            assert select.select([], [writer], [], 0)[1]
+            out, _ = driver.communicate(timeout=8)
+            assert driver.returncode == 3 and os.get_blocking(writer.fileno())
+            data = json.loads(out)["data"]
+            assert any(r["event"]["type"] == "attempt_timeout" for r in data["history"])
+            assert data["status"]["notifications"][0]["delivery"]["status"] == ("unknown" if deny else "failed")
+        finally:
+            if deny:
+                with sqlite3.connect(site.database) as db:
+                    db.execute("DROP TRIGGER IF EXISTS deny_delivery")
+            if driver.poll() is None:
+                driver.kill()
+                driver.wait()
+
+
+# Only a real second process can show that the answer client releases
+# its pipes while the receiver is still waiting and owns its receipt.
+def approval_notifications(live, stopped=False):
+    if sys.platform != "darwin":
+        return
+    path = project("approval-live" if live else "approval-stopped" if stopped else "approval-idle")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write("""
+[notifications]
+channels=["desktop","terminal"]
+[operations."make@1"]
+kind="external"
+argv=["/bin/sh","make"]
+outputs.text={type="string"}
+[operations."approve@1"]
+kind="approval"
+""")
+    (path / "make").write_text("""read -r line || :
+echo '{"status":"completed","message":"ok","outputs":{"text":"SECRET"}}'
+""")
+    (path / "workflows/approve.toml").write_text("""version=1
+[[nodes]]
+id="make"
+uses="make@1"
+[[nodes]]
+id="ok"
+uses="approve@1"
+inputs.subject={from="make.text"}
+inputs.question={value="SECRET?"}
+""")
+    receiver = site.home / "receiver"
+    calls = site.home / "approval-calls"
+    release = site.home / "allow-receiver"
+    for item in (calls, release):
+        item.unlink(missing_ok=True)
+    receiver.write_text("""#!/bin/sh
+cd "$(dirname "$0")"
+echo "$*" >> approval-calls
+case "$*" in
+    *Completed*) while ! test -e allow-receiver; do /bin/sleep .02; done ;;
+    *) if test -f hold-question; then exec /bin/sleep 30; fi ;;
+esac
+""")
+    receiver.chmod(0o755)
+    if live:
+        (site.home / "hold-question").touch()
+    driver = start(path, "run", "--workflow", "approve")
+    try:
+        wait(lambda: calls.exists() and "Owner decision" in calls.read_text())
+        if not live:
+            check(driver, 3)
+        saved = run(path, "status", "--workflow", "approve")
+        assert saved["data"]["live"] == live
+        rid = saved["runId"]
+        if stopped:
+            assert run(path, "stop", "--run", rid)["data"]["mode"] == "stopped"
+        q, = run(path, "inbox", "--run", rid)["data"]
+        args = ("answer", q["requestId"], "--run", rid, "--approve")
+        started = time.monotonic()
+        result, lines = check(start(path, *args))
+        assert result["data"]["accepted"] and lines.count(b"Completed") == 1
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5, "answer waited for desktop"
+        wait(lambda: "Completed" in calls.read_text())
+        def desktop():
+            status = run(path, "status", "--run", rid)["data"]
+            return next(n["delivery"]["status"] for n in status["notifications"]
+                        if n["notice"]["kind"] == "completed" and n["channel"] == "desktop")
+        assert desktop() == "unknown"
+        run(path, *args)
+        release.touch()
+        wait(lambda: desktop() == "delivered")
+        if live:
+            check(driver)
+        assert calls.read_text().count("Completed") == 1 and "SECRET" not in calls.read_text()
+        print(f"Answer acknowledged with live={live} in {elapsed*1000:.1f} ms before receiver release")
+    finally:
+        release.touch()
+        (site.home / "hold-question").unlink(missing_ok=True)
+        if driver.poll() is None:
+            driver.kill()
+            driver.wait()
+
+
+# Only real process recovery can show whether the final receiver gets
+# reaped before it has a chance to acknowledge the notification.
+def recovered_notification():
+    if sys.platform != "darwin":
+        return
+    path = project("recovered-notification")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[notifications]\nchannels=["desktop","terminal"]\n')
+    (path / "workflows/last.toml").write_text('version=1\n[[nodes]]\nid="last"\nuses="block@1"')
+    (path / "block").write_text("echo start >> actions; while ! test -f done; do sleep .02; done")
+    receiver = site.home / "receiver"
+    receiver.write_text('#!/bin/sh\n/bin/sleep .1\necho "$*" >> "$0.recovered"\n')
+    receiver.chmod(0o755)
+    child = start(path, "run", "--workflow", "last")
+    try:
+        wait(lambda: (path / "actions").exists())
+        with sqlite3.connect(site.database) as db:
+            db.execute("BEGIN IMMEDIATE")
+            rid, = db.execute("SELECT id FROM runs WHERE workspace=?", (str(path),)).fetchone()
+            (path / "done").touch()
+            wait(lambda: list((site.state / rid).glob("attempts/*/result")))
+            child.kill()
+            child.wait()
+            db.rollback()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    final = run(path, "resume", "--run", rid)["data"]
+    assert final["history"][-1]["event"]["type"] == "reconciled"
+    assert (path / "actions").read_text() == "start\n"
+    assert {n["channel"]: n["delivery"]["status"] for n in final["status"]["notifications"]} == {
+        "desktop": "delivered", "terminal": "delivered"}
+    assert (site.home / "receiver.recovered").read_text().count("Completed") == 1
+
+
+def receivers():
+    path = project("receivers")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[notifications]\nchannels=["desktop","terminal"]\nlongRunningAfter="1s"\n')
+    if sys.platform != "darwin":
+        error = run(path, "plan", "--workflow", "checks", code=2)["error"]["message"]
+        assert "desktop" in error and "terminal" in error
+        return
+
+    def statuses(status):
+        return {(n["channel"], n["delivery"]["status"]) for n in status["notifications"]}
+
+    absent = run(path, "run", "--workflow", "checks")["data"]["status"]
+    assert statuses(absent) == {("desktop","failed"), ("terminal","delivered")}
+    receiver = site.home / "receiver"
+    receiver.write_text("""#!/bin/sh
+echo "$$ $*" >> "$0.calls"
+exec /bin/sleep 60
+""")
+    receiver.chmod(0o755)
+    calls = site.home / "receiver.calls"
+    driver = start(path, "run", "--workflow", "block")
+    wait(lambda: calls.exists() and "Long running" in calls.read_text())
+    pid = int(calls.read_text().split()[0])
+    with sqlite3.connect(site.database, timeout=.2) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.rollback()
+    run(path, "stop")
+    stopped, _ = check(driver, 3)
+    assert stopped["data"]["status"]["mode"] == "stopped"
+    assert ("desktop","unknown") in statuses(stopped["data"]["status"])
+    try:
+        os.kill(pid, 0)
+        raise AssertionError("receiver survived stop")
+    except ProcessLookupError:
+        pass
+
+    calls.unlink()
+    (path / "ask").write_text((path / "ask").read_text().replace('continue?', 'SECRET?'))
+    driver = start(path, "run", "--workflow", "ask")
+    wait(lambda: calls.exists() and "Owner decision" in calls.read_text())
+    rid = run(path,"status","--workflow","ask")["runId"]
+    question, = run(path, "inbox", "--run", rid)["data"]
+    run(path, "answer", question["requestId"], "--run", rid, "--file", "-", data=b"continue")
+    final, stderr = check(driver)
+    assert final["data"]["state"]["attempts"]["one"] == 2
+    assert b"SECRET" not in stderr and "SECRET" not in calls.read_text()
+    assert statuses(final["data"]["status"]) == {("desktop","unknown"),("terminal","delivered")}
+    before = calls.read_bytes()
+    assert before.count(b"Owner decision") == before.count(b"Completed") == 1
+    run(path, "status", "--run", rid)
+    assert calls.read_bytes() == before
 
 
 def first_commit():
@@ -1381,4 +1791,21 @@ with tempfile.TemporaryDirectory() as tmp:
     site=Releases(root,platform_name)
     site.install(site.publish(cli))
     workspaces()
+    journal_changes()
+    concurrent_projects()
+    commit_inputs()
+    commit_inputs(artifact=True)
+    partial_terminal()
+    partial_terminal(deny=True)
     print("Workspaces OK")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp).resolve()
+    site = Releases(root, platform_name)
+    site.install(site.publish(alternate))
+    receivers()
+    approval_notifications(True)
+    approval_notifications(False)
+    approval_notifications(False, stopped=True)
+    recovered_notification()
+    print("Notification receivers OK")

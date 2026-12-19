@@ -1,30 +1,52 @@
-use std::io::{self, Write};
-use std::os::fd::AsFd;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-use nix::sys::select::{FdSet, select};
-use nix::sys::time::TimeVal;
+use std::io;
 
 pub(crate) fn terminal(message: &str) -> Result<(), String> {
-    // One short write, below PIPE_BUF. A stalled consumer cannot be made
-    // responsible for the progress of the driver.
-    let mut output = io::stderr().lock();
-    let mut set = FdSet::new();
-    set.insert(output.as_fd());
-    let ready =
-        select(None, None, &mut set, None, &mut TimeVal::new(0, 0)).map_err(|e| e.to_string())?;
-    if ready == 0 {
-        return Err("terminal not writable".into());
-    }
-    let signal = format!("\x07Autopilot · {message}\n");
-    output
-        .write_all(signal.as_bytes())
-        .map_err(|e| e.to_string())
+    write(&format!("\x07Autopilot · {message}\n"))
 }
 
-pub(crate) fn desktop(message: &str) -> Result<(), String> {
-    let mut child = Command::new("/usr/bin/osascript")
+// If stderr itself is unavailable a receipt failure is still visible as
+// unknown. Reporting that failure must never make another blocking write.
+pub(crate) fn diagnostic(message: &str) {
+    let _ = write(&format!("{message}\n"));
+}
+
+fn write(signal: &str) -> Result<(), String> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    // Readiness can mean only one free byte. Make one nonblocking write
+    // and restore the shared descriptor flags even on a short write.
+    let output = io::stderr().lock();
+    let flags = fcntl_getfl(&output).map_err(|e| e.to_string())?;
+    fcntl_setfl(&output, flags | OFlags::NONBLOCK).map_err(|e| e.to_string())?;
+    let written = rustix::io::write(&output, signal.as_bytes());
+    fcntl_setfl(&output, flags).map_err(|e| e.to_string())?;
+    match written {
+        Ok(n) if n == signal.len() => Ok(()),
+        Ok(_) => Err("incomplete terminal notification".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn desktop(
+    message: &str,
+) -> Result<impl FnMut() -> Result<bool, String> + use<>, String> {
+    use std::process::{Child, Command, Stdio};
+
+    struct Receiver(Child);
+
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            if let Err(e) = self.0.kill() {
+                diagnostic(&format!("osascript: kill: {e}"));
+            }
+            if let Err(e) = self.0.wait() {
+                diagnostic(&format!("osascript: wait: {e}"));
+            }
+        }
+    }
+
+    let child = Command::new("/usr/bin/osascript")
         .args([
             "-e",
             "on run argv",
@@ -41,22 +63,11 @@ pub(crate) fn desktop(message: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("osascript: {e}"))?;
 
-    let start = Instant::now();
-    loop {
-        let problem = match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("osascript: {status}")),
-            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            Ok(None) => "timeout".to_string(),
-            Err(e) => e.to_string(),
-        };
-        let killed = child.kill();
-        let waited = child.wait();
-        return Err(format!(
-            "osascript: {problem}, kill {killed:?}, wait {waited:?}"
-        ));
-    }
+    let mut receiver = Receiver(child);
+    Ok(move || match receiver.0.try_wait() {
+        Ok(Some(status)) if status.success() => Ok(true),
+        Ok(Some(status)) => Err(format!("osascript: {status}")),
+        Ok(None) => Ok(false),
+        Err(e) => Err(format!("osascript: {e}")),
+    })
 }

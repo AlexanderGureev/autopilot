@@ -1238,7 +1238,7 @@ fn clients(plan: Plan) -> Result<(), String> {
     screen.execute(&mut runtime, &mut db.journal(), id, Event::Resume)?;
     cli.apply(&mut db.journal(), id, Event::Pause, cli.time())?;
     require!(runtime.submitted == ["1:ask:2"] && cli.state.paused());
-    require!(cli.state.attempts()["ask"] == 2 && cli.history.len() == db.version(id)?);
+    require!(cli.state.attempts()["ask"] == 2 && cli.history.len() == db.records.len());
     cli.replay()
 }
 

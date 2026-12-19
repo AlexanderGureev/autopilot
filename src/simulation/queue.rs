@@ -1071,7 +1071,74 @@ fn fixed_order(seed: u64) -> Result<(), String> {
     )
 }
 
+fn audit_cycles() -> Result<(), String> {
+    let project = format!(
+        "{PROJECT}\n[operations.'write@1']\nkind='external'\nargv=['write']\noutputs.text={{type='string'}}"
+    );
+    let mut files = workflows();
+    let audit = files.get_mut("audit").unwrap();
+    for (author, other) in [("a", "b"), ("b", "a")] {
+        // Each observer waits for one verdict. Grouping parallel checks
+        // creates a cycle only after both authors have their review edges.
+        audit.push_str(&format!(
+            r#"
+[[nodes]]
+id="{author}"
+uses="write@1"
+[[nodes]]
+id="{author}1"
+uses="project.arch-review@1"
+inputs.subject={{from="{author}.text"}}
+check=true
+[[nodes]]
+id="{author}2"
+uses="project.perf-review@1"
+inputs.subject={{from="{author}.text"}}
+check=true
+after=["{other}3"]
+[[nodes]]
+id="{author}3"
+uses="project.report@1"
+inputs.topic={{value="ok"}}
+after=["{author}1"]
+"#
+        ));
+    }
+    let graph = audit.clone();
+    let c = Catalog::read(&project, &files)?;
+    let mut s = empty(&c);
+    select(&mut s, &c, add(&["009a", "010", "012"]))?;
+    let before = s.history.clone();
+    ensure(
+        select(&mut s, &c, add(&["abcd0001"]))
+            .is_err_and(|e| e.contains("cyclic") && e.contains("M1-1"))
+            && s.history == before,
+        "accepted a cycle through the new audit checks",
+    )?;
+
+    let plain = graph.replace("check=true", "");
+    files.insert("audit".into(), plain.clone());
+    let c = Catalog::read(&project, &files)?;
+    let mut s = empty(&c);
+    select(&mut s, &c, add(&["009a", "010", "012", "abcd0001"]))?;
+    ensure(
+        s.plan.nodes.contains_key("M1-1/a3"),
+        "missing unreviewed audit",
+    )?;
+    files.insert(
+        "audit".into(),
+        plain
+            .replace("after=[\"a1\"]", "after=[\"a2\"]")
+            .replace("after=[\"b1\"]", "after=[\"b2\"]"),
+    );
+    ensure(
+        Catalog::read(&project, &files).is_err_and(|e| e.contains("cycle")),
+        "accepted a cycle without checks",
+    )
+}
+
 fn barriers(seed: u64) -> Result<Session, String> {
+    audit_cycles()?;
     fixed_order(seed)?;
     let c = Catalog::read(PROJECT, &workflows())?;
     for extra in [true, false] {
@@ -2471,7 +2538,252 @@ fn prepare_reports(s: &mut Session) -> Result<(), String> {
     Ok(())
 }
 
+// Two reminders become due with a single answer. Seven slots per channel
+// are already held by earlier answers from this watch client.
+fn answer_capacity(project: &str, workflow: &str) -> Result<(), String> {
+    use crate::app::{Channel, Delivery, Journal};
+    let graph =
+        format!("{workflow}\n[[nodes]]\nid='a'\nuses='run@1'\n[[nodes]]\nid='b'\nuses='run@1'");
+    let c = Catalog::read(
+        &project.replace("maxParallel=2", "maxParallel=3"),
+        &Map::from([("ask".into(), graph)]),
+    )?;
+    let mut s = Session::new(c.plan("/virtual".into(), "ask", &[])?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    let attempt_id = s.state.latest("question").unwrap().attempt_id.clone();
+    send(
+        &mut s,
+        Event::Finished {
+            attempt_id,
+            outcome: Outcome::Blocked {
+                message: "question".into(),
+            },
+            diagnostics: super::stopped(),
+        },
+    )?;
+    let request = s
+        .state
+        .requests()
+        .keys()
+        .next()
+        .ok_or("missing question")?
+        .clone();
+    let mut db = Memory::snapshot(&s);
+    let answer = Answer::Text("continue".into());
+    let seq = s
+        .submit_answer(db.journal(), "run", request.clone(), answer.clone(), 1001)?
+        .ok_or("expected notification batch")?;
+    ensure(
+        s.submit_answer(db.journal(), "run", request, answer, 1002)?
+            .is_none(),
+        "duplicate answer reissued a batch",
+    )?;
+    let mut channels = Memory::channels();
+    channels.insert(
+        "desktop".into(),
+        Channel::Async(|_| Ok(Box::new(|| Ok(true)))),
+    );
+    let slots = Journal::reserve(7, s.history[seq - 1].notifications.len())?;
+    let mut worker = db.read("run")?;
+    worker.deliver_answer(
+        &mut Journal::new(&mut db, channels, |e| eprintln!("{e}")),
+        "run",
+        seq,
+        slots,
+    )?;
+    let notices = db.read("run")?.summary("run", true, 1002).notifications;
+    let delivered = |name: &str| {
+        notices
+            .iter()
+            .filter(|n| n.cursor == seq && n.channel == name && n.delivery == Delivery::Delivered)
+            .count()
+    };
+    ensure(
+        delivered("terminal") == 2
+            && delivered("desktop") == 1
+            && notices.iter().any(|n| {
+                n.cursor == seq
+                    && n.channel == "desktop"
+                    && matches!(&n.delivery, Delivery::Failed{message} if message=="channel busy")
+            }),
+        "answer exceeded capacity or suppressed another channel",
+    )
+}
+
+fn notification_deadlines() -> Result<(), String> {
+    let project = r#"version=2
+[execution]
+maxParallel=2
+[notifications]
+channels=["desktop","terminal"]
+longRunningAfter="1s"
+[operations."run@1"]
+kind="command"
+argv=["tool"]
+"#;
+    let graph = r#"version=1
+[[nodes]]
+id="first"
+uses="run@1"
+timeout="2s"
+[[nodes]]
+id="other"
+uses="run@1"
+"#;
+    let files = Map::from([("work".into(), graph.into())]);
+    let catalog = Catalog::read(project, &files)?;
+    let mut channels = Memory::channels();
+    catalog.check_channels(&channels)?;
+    channels.remove("desktop");
+    ensure(
+        catalog
+            .check_channels(&channels)
+            .is_err_and(|e| e.contains("desktop") && e.contains("terminal")),
+        "Linux admitted desktop",
+    )?;
+    Catalog::read(&project.replace("\"desktop\",", ""), &files)?.check_channels(&channels)?;
+
+    channels.insert(
+        "desktop".into(),
+        crate::app::Channel::Async(|_| Ok(Box::new(|| Ok(false)))),
+    );
+    let mut s = Session::new(catalog.plan("/virtual".into(), "work", &[])?);
+    let mut db = Memory::snapshot(&s);
+    let mut runtime = super::Simulation::default();
+    for name in ["first", "other"] {
+        runtime.replies.insert(
+            name.into(),
+            super::Reply {
+                delay: 4000,
+                ..Default::default()
+            },
+        );
+    }
+    runtime.pending.insert((1500, String::new()), Event::Pause);
+    runtime.pending.insert((2100, String::new()), Event::Stop);
+    s.execute(
+        &mut runtime,
+        &mut crate::app::Journal::new(&mut db, channels, |e| eprintln!("{e}")),
+        "run",
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    let notices = s.summary("run", false, 9000).notifications;
+    ensure(
+        s.history
+            .iter()
+            .any(|r| r.time == 1000 && matches!(r.event, Event::Activity))
+            && s.history
+                .iter()
+                .any(|r| r.time == 2000 && matches!(r.event, Event::AttemptTimeout { .. }))
+            && s.history
+                .iter()
+                .any(|r| r.time == 2100 && matches!(r.event, Event::Stop))
+            && s.state.running().next().is_none()
+            && notices.len() >= 4
+            && notices.iter().all(|n| {
+                matches!(
+                    (n.channel.as_str(), &n.delivery),
+                    ("desktop", crate::app::Delivery::Unknown)
+                        | ("terminal", crate::app::Delivery::Delivered)
+                )
+            }),
+        "a stalled channel masked a deadline, the stop or another channel",
+    )?;
+    s.replay()?;
+
+    // No child or subsequent event can wake this client. Its only remaining
+    // deadline belongs to the receiver of the owner's question.
+    let ask = project.replace("kind=\"command\"", "kind=\"external\"");
+    let workflow = "version=1\n[[nodes]]\nid='question'\nuses='run@1'";
+    answer_capacity(&ask, workflow)?;
+    let c = Catalog::read(&ask, &Map::from([("ask".into(), workflow.into())]))?;
+    let mut recovered = Session::new(c.plan("/virtual".into(), "ask", &[])?);
+    send(
+        &mut recovered,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    let attempt = recovered
+        .state
+        .latest("question")
+        .ok_or("no issued action")?
+        .attempt_id
+        .clone();
+    let mut stored = Memory::snapshot(&recovered);
+    let mut restarted = super::Simulation::default();
+    restarted.receipts.insert(
+        attempt.clone(),
+        Event::Reconciled {
+            attempt_id: attempt,
+            outcome: ok(),
+            diagnostics: super::stopped(),
+        },
+    );
+    let mut available = Memory::channels();
+    available.insert(
+        "desktop".into(),
+        crate::app::Channel::Async(|_| Ok(Box::new(|| Ok(true)))),
+    );
+    recovered.execute(
+        &mut restarted,
+        &mut crate::app::Journal::new(&mut stored, available, |e| eprintln!("{e}")),
+        "run",
+        Event::Resume,
+    )?;
+    let final_state = stored.read("run")?;
+    ensure(
+        final_state.closed()
+            && restarted.submitted.is_empty()
+            && final_state.receipts.len() == 2
+            && final_state
+                .receipts
+                .values()
+                .all(|d| *d == crate::app::Delivery::Delivered),
+        "final reconciliation lost a notification or ran the last step again",
+    )?;
+
+    let mut waiting = Session::new(c.plan("/virtual".into(), "ask", &[])?);
+    let mut db = Memory::snapshot(&waiting);
+    let mut runtime = super::Simulation::default();
+    runtime.replies.insert(
+        "question".into(),
+        super::Reply {
+            stdout: json!({"status":"blocked","message":"question"}).to_string(),
+            ..Default::default()
+        },
+    );
+    let mut channels = Memory::channels();
+    channels.insert(
+        "desktop".into(),
+        crate::app::Channel::Async(|_| Ok(Box::new(|| Ok(false)))),
+    );
+    waiting.execute(
+        &mut runtime,
+        &mut crate::app::Journal::new(&mut db, channels, |e| eprintln!("{e}")),
+        "run",
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    ensure(
+        runtime.now == 2000
+            && waiting.exit_code() == 3
+            && waiting.receipts.len() == 1
+            && waiting.time() == 0,
+        "a lost receiver delayed the owner or consumed active time",
+    )
+}
+
 fn notifications(seed: u64) -> Result<Session, String> {
+    notification_deadlines()?;
     const MINUTE: u64 = 60_000;
     let at = |s: &mut Session, minutes, event| at(s, 1 + minutes * MINUTE, event);
     let result = |s: &Session, node: &str, outcome| Event::Finished {
@@ -2628,10 +2940,19 @@ fn notifications(seed: u64) -> Result<Session, String> {
     at(&mut s, 105, Event::Activity)?;
     let mut crash = Memory::snapshot(&s);
     // The send completed but the OS stopped the driver before its receipt.
-    crash
+    let missing = format!("{}:0:terminal", s.history.len());
+    let delivered = crash
         .receipts
-        .remove(&format!("{}:0:terminal", s.history.len()));
+        .remove(&missing)
+        .ok_or("missing terminal delivery")?;
     s = crash.read("run")?;
+    let mut observer = crash.read("run")?;
+    crash.receipt("run", &missing, &delivered)?;
+    crash.sync("run", &mut observer)?;
+    ensure(
+        observer.history == s.history && observer.receipts.get(&missing) == Some(&delivered),
+        "receipt required a new event",
+    )?;
     select(
         &mut s,
         &c,

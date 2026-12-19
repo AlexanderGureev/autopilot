@@ -38,7 +38,7 @@ impl Definition {
 }
 
 pub(crate) struct Catalog {
-    pub configure: fn(&Catalog, &mut Plan, &mut Queue, &Map<Names>) -> Result<(), String>,
+    pub configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
     pub routes: fn(&mut Plan),
     pub config: Project,
     pub protected: Names,
@@ -169,14 +169,14 @@ impl Catalog {
         project: &str,
         files: &Map<String>,
         register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
-        configure: fn(&Catalog, &mut Plan, &mut Queue, &Map<Names>) -> Result<(), String>,
+        configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
         routes: fn(&mut Plan),
     ) -> Result<Self, String> {
         let sources = Sources {
             project: project.into(),
             workflows: files.clone(),
         };
-        let project = Project::read(project)?;
+        let mut project = Project::read(project)?;
 
         for (name, count) in &project.resources {
             if !segment(name) || *count == 0 {
@@ -186,19 +186,20 @@ impl Catalog {
             }
         }
 
+        let declarations = std::mem::take(&mut project.operations);
         let mut catalog = Self {
             configure,
             routes,
             notifications: notifications(&project)
                 .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
-            config: project.clone(),
+            config: project,
             protected: Names::new(),
             sources,
             definitions: Map::new(),
             graphs: Map::new(),
         };
 
-        for (uses, decl) in project.operations {
+        for (uses, decl) in declarations {
             let Some((name, version)) = uses.split_once('@') else {
                 return Err(format!("autopilot.toml: expected name@version, got {uses}"));
             };
@@ -754,6 +755,11 @@ impl Plan {
     // Waiting for a call waits for all its children. Entering a child, on the
     // other hand, only waits for the prerequisites of that call.
     pub(crate) fn predecessors(&self) -> Result<Map<Names>, String> {
+        self.dependencies(true)
+    }
+
+    // Cycle detection needs only the expanded edges, not their transitive closure.
+    fn dependencies(&self, transitive: bool) -> Result<Map<Names>, String> {
         let mut edges = Map::new();
 
         for (id, step) in &self.nodes {
@@ -769,9 +775,9 @@ impl Plan {
                 let prefix = format!("{dep}/");
                 deps.extend(
                     self.nodes
-                        .keys()
-                        .filter(|k| k.starts_with(&prefix))
-                        .cloned(),
+                        .range(prefix.clone()..)
+                        .take_while(|(k, _)| k.starts_with(&prefix))
+                        .map(|(k, _)| k.clone()),
                 );
             }
             edges.insert(id.clone(), deps);
@@ -788,8 +794,10 @@ impl Plan {
             };
 
             let mut deps = edges.remove(&id).unwrap();
-            for dep in deps.clone() {
-                deps.extend(resolved[&dep].iter().cloned());
+            if transitive {
+                for dep in deps.clone() {
+                    deps.extend(resolved[&dep].iter().cloned());
+                }
             }
             resolved.insert(id, deps);
         }
@@ -836,9 +844,10 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
     }
 
     if by_author.is_empty() {
-        return Ok(());
+        return plan.dependencies(false).map(drop);
     }
     let before = plan.predecessors()?;
+    let mut changed = false;
 
     for (author, mut pending) in by_author {
         let checks: Names = pending.keys().cloned().collect();
@@ -905,7 +914,9 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
                     required.extend(group.keys().cloned());
                 }
             }
+            let previous = node.needs.len();
             node.needs.extend(required);
+            changed |= node.needs.len() != previous;
         }
 
         plan.reviews.insert(
@@ -919,7 +930,9 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
         );
     }
 
-    plan.predecessors()?;
+    if changed {
+        plan.dependencies(false)?;
+    }
     Ok(())
 }
 

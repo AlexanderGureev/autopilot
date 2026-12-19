@@ -49,6 +49,10 @@ pub(crate) struct Entry {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Destination {
     Saved(Entry),
+    Notify {
+        entry: Entry,
+        slots: usize,
+    },
     New {
         previous: Option<String>,
         build: Build,
@@ -136,6 +140,7 @@ impl Destination {
                 ..
             } if usage == Use::Create && &selected == request => Ok(Route::Vacant { previous }),
             Self::New { .. } => Err("creation scope changed during transfer".into()),
+            Self::Notify { .. } => Err("unexpected notification transfer".into()),
         }
     }
 }

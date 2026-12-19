@@ -30,6 +30,7 @@ struct Reply {
 #[derive(Default)]
 struct Simulation {
     now: u64,
+    epoch: std::cell::OnceCell<std::time::Instant>,
     replies: Map<Reply>,
     programs: Map<String>,
     pending: BTreeMap<(u64, String), Event>,
@@ -48,6 +49,11 @@ impl Runtime for Simulation {
                 .interrupt_at
                 .take_if(|n| *n == self.submitted.len())
                 .is_some()
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        *self.epoch.get_or_init(std::time::Instant::now)
+            + std::time::Duration::from_millis(self.now)
     }
 
     fn now(&self) -> Result<u64, String> {
@@ -150,17 +156,33 @@ impl Runtime for Simulation {
             return Ok(Poll::Yield);
         }
 
-        let ((time, _), event) = self
+        if self
             .pending
-            .pop_first()
-            .ok_or("expected an event, got deadlock")?;
-
-        if time > 60_000 {
-            return Err(format!("expected result by virtual 60000 ms, got {time}"));
+            .first_key_value()
+            .is_some_and(|((time, _), _)| *time <= self.now)
+        {
+            let (_, event) = self.pending.pop_first().unwrap();
+            return Ok(Poll::Ready(Box::new(event)));
         }
+        Ok(Poll::Pending)
+    }
 
-        self.now = time;
-        Ok(Poll::Ready(Box::new(event)))
+    fn wait(&mut self, limit: std::time::Duration, _: bool) -> Result<(), String> {
+        let event = self.pending.first_key_value().map(|((time, _), _)| *time);
+        let elapsed = u64::try_from(limit.as_millis()).ok();
+        let deadline = elapsed.map(|ms| self.now.saturating_add(ms));
+        self.now = event
+            .into_iter()
+            .chain(deadline)
+            .min()
+            .ok_or("expected an event, got deadlock")?;
+        if self.now > 60_000 {
+            return Err(format!(
+                "expected result by virtual 60000 ms, got {}",
+                self.now
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -283,7 +305,7 @@ struct Memory {
 }
 
 impl Memory {
-    fn journal(&mut self) -> Journal<'_> {
+    fn channels() -> Map<crate::app::Channel> {
         fn check(text: &str) -> Result<(), String> {
             if text.contains("SECRET")
                 || !text.contains("autopilot ")
@@ -296,12 +318,19 @@ impl Memory {
             Ok(())
         }
         let mut channels = Map::<crate::app::Channel>::new();
-        channels.insert("terminal".into(), check);
-        channels.insert("desktop".into(), |text| {
-            check(text)?;
-            Err("simulated desktop unavailable".into())
-        });
-        Journal::new(self, channels)
+        channels.insert("terminal".into(), crate::app::Channel::Immediate(check));
+        channels.insert(
+            "desktop".into(),
+            crate::app::Channel::Async(|text| {
+                check(text)?;
+                Err("simulated desktop unavailable".into())
+            }),
+        );
+        channels
+    }
+
+    fn journal(&mut self) -> Journal<'_> {
+        Journal::new(self, Self::channels(), |e| eprintln!("{e}"))
     }
 
     fn snapshot(session: &Session) -> Self {
@@ -323,8 +352,13 @@ impl Storage for Memory {
         Ok(s)
     }
 
-    fn version(&self, _: &str) -> Result<usize, String> {
-        Ok(self.records.len())
+    fn sync(&self, _: &str, session: &mut Session) -> Result<(), String> {
+        let records = self
+            .records
+            .get(session.history.len()..)
+            .ok_or("history shrank")?;
+        session.extend(records.to_vec())?;
+        session.restore_deliveries(self.receipts.clone())
     }
 
     fn receipt(&mut self, id: &str, key: &str, delivery: &Delivery) -> Result<(), String> {

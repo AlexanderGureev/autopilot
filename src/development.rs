@@ -128,12 +128,7 @@ impl Queue {
     }
 }
 
-pub(crate) fn configure(
-    catalog: &Catalog,
-    plan: &mut Plan,
-    q: &mut Queue,
-    before: &Map<Names>,
-) -> Result<(), String> {
+pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Result<(), String> {
     q.settings = q
         .target
         .as_ref()
@@ -146,14 +141,17 @@ pub(crate) fn configure(
                 .as_ref()
                 .map(|i| i.resolve.clone()),
         });
-    if !q.order.is_empty()
-        && let Some(resolve) = q.resolver()
-    {
+    if q.order.is_empty() {
+        return Ok(());
+    }
+
+    let before = plan.predecessors()?;
+    if let Some(resolve) = q.resolver() {
         plan.definitions
             .insert(resolve.into(), catalog.definitions[resolve].clone());
     }
     for job in &q.order {
-        let chain = assignment(plan, q, job, before)?;
+        let chain = assignment(plan, q, job, &before)?;
         // Reopening a parent call does not evaluate its dependencies again.
         let mut inherited = Names::new();
         let mut parent = plan.nodes[&chain.snapshot].parent.as_ref();
@@ -167,18 +165,25 @@ pub(crate) fn configure(
 
         // Conditional observers that only read the verdict can wait until
         // the last check which could withdraw it, unless explicitly earlier.
-        let affected = plan.affected(chain.owner());
-        for (id, n) in &mut plan.nodes {
-            if n.when.is_none() || !affected.contains(id) || !id.starts_with(&format!("{job}/")) {
-                continue;
-            }
-            for gate in [&chain.candidate, &chain.verify] {
-                if !before[gate].contains(id)
-                    && !before[id].contains(gate)
-                    && !gate.starts_with(&format!("{id}/"))
-                {
-                    n.needs.insert(gate.clone());
-                    break;
+        let prefix = format!("{job}/");
+        let conditional: Vec<_> = plan
+            .nodes
+            .range(prefix.clone()..)
+            .take_while(|(id, _)| id.starts_with(&prefix))
+            .filter(|(_, node)| node.when.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !conditional.is_empty() {
+            let affected = plan.affected(chain.owner());
+            for id in conditional.iter().filter(|id| affected.contains(*id)) {
+                for gate in [&chain.candidate, &chain.verify] {
+                    if !before[gate].contains(id)
+                        && !before[id].contains(gate)
+                        && !gate.starts_with(&format!("{id}/"))
+                    {
+                        plan.nodes.get_mut(id).unwrap().needs.insert(gate.clone());
+                        break;
+                    }
                 }
             }
         }

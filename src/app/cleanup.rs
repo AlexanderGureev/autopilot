@@ -66,11 +66,17 @@ pub(crate) struct Request<'a> {
     pub dry_run: bool,
 }
 
-pub(crate) type CheckGit = fn(&Entry, &Path, bool) -> Result<(), String>;
+pub(crate) enum Check<'a> {
+    Reopen,
+    Saved(&'a [super::view::Job]),
+    Recovery,
+}
+
+pub(crate) type CheckGit = fn(&Entry, &Path, Check<'_>) -> Result<(), String>;
 
 pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result<(), String> {
     if let Some((path, staged)) = store.interrupted(entry)? {
-        git(entry, &path, false)?;
+        git(entry, &path, Check::Reopen)?;
         store.restore(staged)?;
     }
     Ok(())
@@ -143,21 +149,25 @@ pub(crate) fn clean<S: Store>(
     } = request;
     let check = |store: &mut S, target: &Target| {
         let entry = &target.entry;
-        let mut artifacts = Vec::new();
-        let mut result = target.result.clone();
-        if target.receipt.is_none() {
+        let summary;
+        let (artifacts, result, phase) = if target.receipt.is_none() {
             if !entry.closed {
                 return Err(Error::Request("Запуск не закрыт".into()));
             }
 
-            let summary = status(store, entry)?;
+            summary = status(store, entry)?;
             history::state(entry, &summary)?;
-            result = summary.git_result.and_then(|r| r.result_sha);
-            artifacts = summary.artifacts;
-        }
+            (
+                summary.artifacts,
+                summary.git_result.and_then(|r| r.result_sha),
+                Check::Saved(&summary.jobs),
+            )
+        } else {
+            (Vec::new(), target.result.clone(), Check::Recovery)
+        };
 
         let checked = store.lock(target, result.as_deref())?;
-        git(entry, &checked.path, target.receipt.is_some()).map_err(Error::Request)?;
+        git(entry, &checked.path, phase).map_err(Error::Request)?;
         Ok((checked, artifacts, result))
     };
 
@@ -251,7 +261,7 @@ pub(crate) fn clean<S: Store>(
             let path = if target.receipt.is_none() {
                 let path = store.commit(&checked.guard)?;
                 changed = true;
-                git(entry, &path, true)?;
+                git(entry, &path, Check::Recovery)?;
                 path
             } else {
                 checked.path.clone()

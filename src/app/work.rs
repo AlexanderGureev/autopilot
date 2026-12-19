@@ -3,7 +3,7 @@ use super::{
 };
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) trait Workspace: Clone + Send + 'static {
     fn source_head(&self, root: &str, branch: &str) -> Result<String, String>;
@@ -44,6 +44,7 @@ pub(crate) trait Programs {
     fn release(&mut self, attempt: &str) -> Result<(), String>;
     fn stop(&mut self, attempt: &str) -> Result<(), String>;
     fn next(&mut self) -> Result<Poll, String>;
+    fn wait(&self, limit: Duration, interactive: bool) -> Result<(), String>;
     fn reconcile(&self, action: &Action, site: &Site) -> Result<Option<Event>, String>;
 }
 
@@ -204,6 +205,16 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
 
     fn stop(&mut self, attempt: &str) -> Result<(), String> {
         self.processes.stop(attempt)
+    }
+
+    fn wait(&mut self, limit: Duration, interactive: bool) -> Result<(), String> {
+        // A Git worker can finish after its last child has exited.
+        let limit = if self.worker.working.is_some() {
+            limit.min(Duration::from_millis(20))
+        } else {
+            limit
+        };
+        self.processes.wait(limit, interactive)
     }
 
     fn next(&mut self, _can_wait: bool) -> Result<Poll, String> {

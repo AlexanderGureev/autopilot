@@ -8,9 +8,8 @@ use serde_json::Value;
 
 use super::runs::{self, Destination, Entry, Route, Selection, Use};
 use super::{
-    Answer, Build, Catalog, Channel, Edit, Error, Event, Journal, Map, Plan, Queue, Recovery,
-    Runtime, Session, Storage, Target, activity::Open, queue::Add, sources::Inventory,
-    view::AnswerResult,
+    Answer, Build, Catalog, Edit, Error, Event, Journal, Map, Plan, Queue, Recovery, Runtime,
+    Session, Storage, Target, activity::Open, queue::Add, sources::Inventory, view::AnswerResult,
 };
 
 pub(crate) trait Registry: Storage {
@@ -46,6 +45,8 @@ pub(crate) trait Host {
 
     fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), String>;
 
+    fn retained(&self, id: &str, session: &Session) -> Result<(), String>;
+
     fn workspace(&self) -> Result<String, Error>;
 
     fn executor(&self) -> bool;
@@ -68,7 +69,15 @@ pub(crate) trait Host {
 
     fn program(&self, executor: &str) -> Option<&'static str>;
 
-    fn channels(&self) -> Map<Channel>;
+    fn journal<'a>(&self, db: &'a mut Self::Database) -> Journal<'a>;
+    fn deliver_answer(
+        &self,
+        db: &Self::Database,
+        id: &str,
+        seq: usize,
+        count: usize,
+    ) -> Result<(), String>;
+    fn collect_answers(&self) {}
 
     fn output(&self) -> Open;
 
@@ -259,6 +268,7 @@ pub(crate) struct Operator<'a, H> {
     pub host: &'a H,
     pub run_id: &'a mut Option<String>,
     pub observed: Option<(&'a str, usize)>,
+    pub outbox: Option<&'a super::Outbox>,
 }
 
 struct Selected {
@@ -273,6 +283,10 @@ pub(crate) struct Reader<D> {
 }
 
 impl<H: Host> Operator<'_, H> {
+    fn journal<'a>(&self, db: &'a mut H::Database) -> Journal<'a> {
+        self.host.journal(db).with_driver(self.outbox)
+    }
+
     fn open(&self, usage: Use) -> Result<(H::Database, Option<Destination>), Error> {
         let mut db = self.host.database(usage).map_err(Error::Storage)?;
         if self.observed.is_some() {
@@ -286,6 +300,9 @@ impl<H: Host> Operator<'_, H> {
 
         let (build, access) = match &target {
             Destination::New { build, .. } => (build, None),
+            Destination::Notify { .. } => {
+                return Err(Error::Build("unexpected notification transfer".into()));
+            }
             Destination::Saved(entry) => (
                 &entry.address.build,
                 Some(db.bind(entry).map_err(Error::Storage)?),
@@ -364,6 +381,11 @@ impl<H: Host> Operator<'_, H> {
 
         let session = db.read(&a.id).map_err(Error::Storage)?;
         entry.validate(usage, &session)?;
+        if session.closed() {
+            self.host
+                .retained(&a.id, &session)
+                .map_err(Error::Storage)?;
+        }
         if !by_id && let Some(q) = &session.plan.queue {
             let changed = match self.host.sources() {
                 Ok(current) => current != q.catalog,
@@ -506,15 +528,20 @@ impl<H: Host> Operator<'_, H> {
                 let answer = read()?;
                 let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
                 let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
-                session.apply(
-                    &mut Journal::new(&mut db, self.host.channels()),
+                if let Some(seq) = session.submit_answer(
+                    self.journal(&mut db),
                     &id,
-                    Event::Answer {
-                        request_id: request.clone(),
-                        answer,
-                    },
+                    request.clone(),
+                    answer,
                     now,
-                )?;
+                )? && let Err(e) = self.host.deliver_answer(
+                    &db,
+                    &id,
+                    seq,
+                    session.history[seq - 1].notifications.len(),
+                ) {
+                    session.delivery_failed(&mut self.journal(&mut db), &id, seq, e);
+                }
                 let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
                 let result = session.answer_result(live, &request);
                 return Ok(Reply::Answer(request, result));
@@ -544,10 +571,10 @@ impl<H: Host> Operator<'_, H> {
                     "Исполнитель отключился. Используйте ap resume.".into(),
                 ));
             }
-            session = db.read(&id).map_err(Error::Storage)?;
+            db.sync(&id, &mut session).map_err(Error::Storage)?;
             session.execute(
                 &mut self.host.runtime(&id)?,
-                &mut Journal::new(&mut db, self.host.channels()),
+                &mut self.journal(&mut db),
                 &id,
                 event.clone(),
             )?;
@@ -557,7 +584,7 @@ impl<H: Host> Operator<'_, H> {
             }
         } else {
             session.apply(
-                &mut Journal::new(&mut db, self.host.channels()),
+                &mut self.journal(&mut db),
                 &id,
                 event.clone(),
                 super::now().map_err(Error::Runtime)?,
@@ -605,7 +632,8 @@ impl<H: Host> Operator<'_, H> {
             if session.history.is_empty() {
                 return Err(Error::Conflict("Право ведения занято".into()));
             }
-            return self.report(&db.read(id).map_err(Error::Storage)?, id, true);
+            db.sync(id, &mut session).map_err(Error::Storage)?;
+            return self.report(&session, id, true);
         };
 
         let mut runtime = self.host.runtime(id)?;
@@ -614,7 +642,7 @@ impl<H: Host> Operator<'_, H> {
 
         let started = session.execute_observed(
             &mut runtime,
-            &mut Journal::new(db, self.host.channels()),
+            &mut self.journal(db),
             id,
             Event::Begin { run_id: id.into() },
             |s| observe(id, s),
@@ -894,25 +922,19 @@ impl<H: Host> Operator<'_, H> {
             let live = started && db.driver(&id).map_err(Error::Storage)?.is_none();
             let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
             let creating = session.history.is_empty();
-            session.revise(
-                &mut Journal::new(&mut db, self.host.channels()),
-                &id,
-                plan,
-                now,
-                || {
-                    let conflict = |e: Error| super::WriteError::Conflict(String::from(e));
-                    if (creating || definitions.is_some())
-                        && &self.host.sources().map_err(conflict)?
-                            != definitions.as_ref().unwrap_or(&catalog.sources)
-                        || self.target(&root).map_err(conflict)? != target
-                    {
-                        return Err(super::WriteError::Conflict(
-                            "Изменились адрес очереди, база или определения".into(),
-                        ));
-                    }
-                    Ok(())
-                },
-            )?;
+            session.revise(&mut self.journal(&mut db), &id, plan, now, || {
+                let conflict = |e: Error| super::WriteError::Conflict(String::from(e));
+                if (creating || definitions.is_some())
+                    && &self.host.sources().map_err(conflict)?
+                        != definitions.as_ref().unwrap_or(&catalog.sources)
+                    || self.target(&root).map_err(conflict)? != target
+                {
+                    return Err(super::WriteError::Conflict(
+                        "Изменились адрес очереди, база или определения".into(),
+                    ));
+                }
+                Ok(())
+            })?;
             *self.run_id = Some(id.clone());
             if creating && let Some(git) = &target {
                 self.host.ensure_base(&id, &root, git)?;

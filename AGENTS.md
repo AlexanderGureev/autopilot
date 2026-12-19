@@ -9,7 +9,7 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 - **Точка входа, CLI и TUI** — `src/main.rs`, `src/cli.rs`, `src/cli/`.
 - **Управление, чтение и ошибки** — `src/app/control.rs`, `src/app/reading.rs`, `src/app/error.rs`. Сводка и детали — `src/app/view.rs`, `src/app/inspection.rs`, `src/app/delivery.rs`, схемы — `src/app/schema.rs`. Путь команды — `docs/architecture.md`.
 - **Источники и импорт** — `src/app/sources.rs`, `src/project/files.rs`, `src/app/specs.rs`, `src/app/queue.rs`. Регистрация в `src/main.rs`, отзыв назначения в `src/core/engine/replacement.rs`.
-- **Область запуска, исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`.
+- **Область запуска, исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`. Уведомления — `src/app/notifications.rs`, `src/notify.rs`, подключение каналов в `src/main.rs`.
 - **Компиляция графа и очереди** — `src/core/compiler.rs`, `src/core/queue.rs`. Выбор работы — `src/core/scheduler.rs`.
 - **Переходы и состояние запуска** — `src/core/engine.rs`, `src/core/engine/state.rs`. Правила разработки и поставляемые графы — `src/development.rs`, `src/development/`. Контракты — `src/contract.rs`, подключение в `src/main.rs`.
 - **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Регистрация в `src/main.rs`.
