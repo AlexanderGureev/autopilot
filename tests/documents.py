@@ -343,7 +343,7 @@ verify=['/usr/bin/true']
     shim.write_text("""#!/bin/sh
 case "$*" in
   *--show-toplevel*)
-    for f in "$HOME"/.local/state/autopilot/.new-*/artifacts/.pending-*; do
+    for f in "$HOME"/.local/state/autopilot/.new-*/artifacts/*; do
       if test -f "$f" && test -d "${f%/artifacts/*}/work"; then kill -KILL "$PPID"; exit 1; fi
     done ;;
 esac
@@ -356,7 +356,9 @@ exec /usr/bin/git "$@"
     assert proc.returncode == -9, proc
     stage, = state.glob(".new-*")
     assert not ap("history")["data"]["runs"]
-    assert len(list(stage.glob("artifacts/.pending-*"))) == 2
+    assert {p.name for p in (stage / "artifacts").iterdir()} == {
+        hashlib.sha256((inbox / name).read_bytes()).hexdigest() for name in ["outside", "other"]
+    }
     # The next writer must tolerate a second interruption during rollback,
     # and must preserve a foreign entry in an unrelated staging directory.
     (stage / "work").rmdir()

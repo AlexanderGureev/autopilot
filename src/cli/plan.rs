@@ -455,7 +455,10 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
 }
 
 pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
-    if let Some(request) = &change.data.request
+    if let crate::app::control::RevisionResult::Applied {
+        request: Some(request),
+        ..
+    } = &change.result
         && let Some(replacement) = &request.replacement
     {
         return format!(
@@ -463,9 +466,9 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
             request.request_id, replacement.run_id
         );
     }
-    let before = &change.before;
-    let after = &change.after;
-    let preview = change.preview;
+    let before = &change.change.before;
+    let after = change.after();
+    let preview = change.confirmation().is_some();
     let started = change.started;
     let mut text = format!(
         "Среда {}  ·  задач {} → {}\n",
@@ -484,7 +487,7 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
         writeln!(text, "{change}  {}", task(after, i)).unwrap();
     }
     {
-        let excluded = &change.data.change.excluded;
+        let excluded = &change.change.excluded;
         for (key, reason) in excluded {
             writeln!(text, "Исключено {key:?}  ·  {}", single_line(reason)).unwrap();
         }
@@ -513,7 +516,7 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
     } else {
         text.push_str("Изменения записаны.\n");
     }
-    if change.data.change.replacement.is_some() {
+    if change.change.replacement.is_some() {
         text.push_str("Потребуется согласие владельца на отзыв (replace-assignment).\n");
     } else if started
         && before.jobs.iter().any(|j| {

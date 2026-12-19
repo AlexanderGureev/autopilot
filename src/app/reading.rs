@@ -71,6 +71,19 @@ impl Summary {
         Ok(self)
     }
 }
+
+impl super::Session {
+    pub(super) fn observed_summary(
+        &self,
+        id: &str,
+        live: bool,
+        open: Open,
+    ) -> Result<Summary, Error> {
+        self.snapshot(id, live, now().map_err(Error::Runtime)?, Some(open))
+            .located()
+    }
+}
+
 impl<D: Registry> Reader<D> {
     pub fn refresh(&mut self) -> Result<bool, Error> {
         self.db
@@ -103,9 +116,40 @@ impl<D: Registry> Reader<D> {
 
     pub fn status(&mut self, open: Open) -> Result<Summary, Error> {
         let live = self.refresh()?;
-        self.session
-            .snapshot(&self.id, live, now().map_err(Error::Runtime)?, Some(open))
-            .located()
+        self.session.observed_summary(&self.id, live, open)
+    }
+
+    pub fn watch<E: From<Error>>(
+        &mut self,
+        since: Option<usize>,
+        open: Open,
+        connected: impl Fn() -> Result<bool, E>,
+        emit: &mut dyn FnMut(Summary) -> bool,
+    ) -> Result<(), E> {
+        let mut cursor = since;
+        let mut receipts = self.session.receipts.len();
+        let mut was_live = false;
+        loop {
+            let live = self.refresh()?;
+            let s = &self.session;
+            // A delivery or a lost driver can change the operator's next step
+            // without advancing the event cursor.
+            if cursor.is_none_or(|n| n < s.history.len())
+                || cursor == Some(s.history.len())
+                    && (receipts != s.receipts.len() || was_live && !live)
+            {
+                if !emit(s.observed_summary(&self.id, live, open)?) {
+                    break;
+                }
+                cursor = Some(s.history.len());
+                receipts = s.receipts.len();
+            }
+            if !live || !connected()? {
+                break;
+            }
+            was_live = true;
+        }
+        Ok(())
     }
 
     pub fn inspect(

@@ -32,19 +32,27 @@ fn command(dir: &Path) -> Command {
     cmd
 }
 
-fn invoke(dir: &Path, args: &[&str]) -> Result<Output, String> {
+fn invoke(dir: &Path, args: &[&str]) -> Result<Output, Error> {
     command(dir)
         .args(args)
         .output()
-        .map_err(|e| format!("git {args:?}: {e}"))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+                Error::MissingTool("Git недоступен. Проверьте PATH и права запуска".into())
+            }
+            _ => Error::Git(format!("git {args:?}: {e}")),
+        })
 }
 
 fn checked_bytes(out: Output, args: &[&str]) -> Result<Vec<u8>, String> {
     if !out.status.success() {
+        // A partial stdout can already contain data from the repository.
         return Err(format!(
             "git {args:?}: {} {}",
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .replace(char::is_control, " ")
         ));
     }
     Ok(out.stdout)
@@ -54,27 +62,16 @@ fn check(out: Output, args: &[&str]) -> Result<String, String> {
     String::from_utf8(checked_bytes(out, args)?).map_err(|e| e.to_string())
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    Ok(check(invoke(dir, args)?, args)?
+fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
+    Ok(check(invoke(dir, args)?, args)
+        .map_err(Error::Git)?
         .trim_end_matches('\n')
         .to_string())
 }
 
 pub(crate) fn scope(root: &str) -> Result<Target, Error> {
     let dir = Path::new(root);
-    let probe = |args: &[&str]| {
-        command(dir)
-            .args(args)
-            .output()
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => {
-                    Error::MissingTool("Git недоступен. Проверьте PATH".into())
-                }
-                _ => Error::Git(format!("git {}: {e}", args[0])),
-            })
-    };
-
-    let top = probe(&["rev-parse", "--show-toplevel"])?;
+    let top = invoke(dir, &["rev-parse", "--show-toplevel"])?;
     if !top.status.success() && !dir.join(".git").try_exists().map_err(Error::io)? {
         return Err(Error::Request("Для очереди нужен репозиторий Git".into()));
     }
@@ -89,10 +86,9 @@ pub(crate) fn scope(root: &str) -> Result<Target, Error> {
     let repository = git(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .map_err(Error::Git)?;
+    )?;
     let args = ["symbolic-ref", "-q", "HEAD"];
-    let head = probe(&args)?;
+    let head = invoke(dir, &args)?;
     if head.status.code() == Some(1) {
         return Err(Error::Request(
             "queue needs local branch, detached HEAD. Select --run ID".into(),
@@ -108,8 +104,7 @@ pub(crate) fn scope(root: &str) -> Result<Target, Error> {
     let base = git(
         dir,
         &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
-    )
-    .map_err(Error::Git)?;
+    )?;
     Ok(Target {
         repository_id: receipt::identity(Path::new(&repository)).map_err(Error::io)?,
         repository,
@@ -122,34 +117,46 @@ fn base_ref(id: &str) -> String {
     format!("refs/autopilot/bases/{id}")
 }
 
-fn check_base(root: &Path, id: &str, target: &Target) -> Result<bool, String> {
+fn check_base(root: &Path, id: &str, target: &Target) -> Result<bool, Error> {
     let common = git(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     if common != target.repository
-        || receipt::identity(Path::new(&common)).map_err(error)? != target.repository_id
+        || receipt::identity(Path::new(&common)).map_err(Error::io)? != target.repository_id
     {
-        return Err("Репозиторий очереди изменился".into());
+        return Err(Error::Conflict("Репозиторий очереди изменился".into()));
     }
 
     let reference = base_ref(id);
-    let symbolic = invoke(root, &["symbolic-ref", "-q", &reference])?;
+    let args = ["symbolic-ref", "-q", &reference];
+    let symbolic = invoke(root, &args)?;
+    if symbolic.status.success() {
+        return Err(Error::Conflict(format!(
+            "Нельзя подтвердить прямую ссылку {reference}"
+        )));
+    }
     if symbolic.status.code() != Some(1) {
-        return Err(format!("Нельзя подтвердить прямую ссылку {reference}"));
+        checked_bytes(symbolic, &args).map_err(Error::Git)?;
     }
 
     let result = invoke(root, &["show-ref", "--verify", "--hash", &reference])?;
     if result.status.success() {
         if result.stdout.trim_ascii() != target.base.as_bytes() {
-            return Err(format!("{reference}: ожидалась база {}", target.base));
+            return Err(Error::Conflict(format!(
+                "{reference}: ожидалась база {}",
+                target.base
+            )));
         }
         return Ok(true);
     }
 
     let found = git(root, &["for-each-ref", "--format=%(refname)", &reference])?;
     if !found.is_empty() {
-        return Err(format!("Не удалось сверить {reference}"));
+        return Err(Error::Git(format!(
+            "git show-ref {reference}: {}",
+            result.status
+        )));
     }
     Ok(false)
 }
@@ -157,20 +164,19 @@ fn check_base(root: &Path, id: &str, target: &Target) -> Result<bool, String> {
 pub(crate) fn ensure_base(id: &str, root: &str, target: &Target) -> Result<(), Error> {
     let root = Path::new(root);
     let reference = base_ref(id);
-    let exists = check_base(root, id, target).map_err(Error::Conflict)?;
+    let exists = check_base(root, id, target)?;
     git(
         root,
         &["cat-file", "-e", &format!("{}^{{commit}}", target.base)],
-    )
-    .map_err(Error::Git)?;
+    )?;
     if !exists
         && let Err(e) = git(
             root,
             &["update-ref", "--no-deref", &reference, &target.base, ""],
         )
-        && !check_base(root, id, target).map_err(Error::Conflict)?
+        && !check_base(root, id, target)?
     {
-        return Err(Error::Git(e));
+        return Err(e);
     }
     Ok(())
 }
@@ -250,7 +256,7 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
         .output()
         .map_err(error)?;
     if !output.status.success() {
-        return check(output, &args).map(|_| docs);
+        return Err(format!("git cat-file --batch: {}", output.status));
     }
     let mut data = output.stdout.as_slice();
 
@@ -261,7 +267,7 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
             .trim_end()
             .strip_prefix(&format!("{blob} blob "))
             .and_then(|s| s.parse::<usize>().ok())
-            .ok_or_else(|| format!("unexpected git object for {path}: {header}"))?;
+            .ok_or_else(|| format!("unexpected git object {blob} for {path}"))?;
         let (bytes, rest) = data
             .split_at_checked(len)
             .ok_or_else(|| format!("incomplete blob {blob} at {path}"))?;
@@ -339,7 +345,7 @@ pub(crate) fn uncommitted(root: &Path, docs: &Documents, dirs: &[&str]) -> Resul
 
 use crate::app::receipt;
 use crate::app::work::{Inspection, Workspace};
-use crate::app::{Action, Fact, Map, Names, Outcome, Phase, Plan};
+use crate::app::{Action, Fact, Map, Names, Outcome, Phase, Queue};
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
@@ -438,30 +444,45 @@ fn ancestor(root: &Path, old: &str, new: &str) -> Result<bool, String> {
 }
 
 fn head(root: &Path, rev: &str) -> Result<String, String> {
-    git(root, &["rev-parse", "--verify", rev])
+    git(root, &["rev-parse", "--verify", rev]).map_err(String::from)
 }
 
 fn tree(root: &Path, rev: &str) -> Result<String, String> {
     head(root, &format!("{rev}^{{tree}}"))
 }
 
+fn unchanged_index(dir: &Path, base: &str) -> Result<bool, String> {
+    Ok(git(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            "--",
+        ],
+    )?
+    .is_empty())
+}
+
+fn indexed(dir: &Path, index: &Path, args: &[&str]) -> Result<String, String> {
+    let out = command(dir)
+        .env("GIT_INDEX_FILE", index)
+        .args(args)
+        .output()
+        .map_err(error)?;
+    Ok(check(out, args)?.trim_end_matches('\n').to_owned())
+}
+
 // Build an index from an explicit commit. In particular the author's real
 // index continues to describe the base while the submission is under review.
 fn snapshot(dir: &Path, base: &str) -> Result<String, String> {
-    snapshot_excluding(dir, base, &[])
-}
-
-fn snapshot_excluding(dir: &Path, base: &str, exclude: &[&str]) -> Result<String, String> {
     let tmp = tempfile::tempdir().map_err(error)?;
     let index = tmp.path().join("index");
-    let run = |args: &[&str]| -> Result<String, String> {
-        let out = command(dir)
-            .env("GIT_INDEX_FILE", &index)
-            .args(args)
-            .output()
-            .map_err(error)?;
-        Ok(check(out, args)?.trim_end_matches('\n').to_owned())
-    };
+    let run = |args: &[&str]| indexed(dir, &index, args);
     run(&["read-tree", base])?;
     let paths = run(&[
         "ls-files",
@@ -498,10 +519,73 @@ fn snapshot_excluding(dir: &Path, base: &str, exclude: &[&str]) -> Result<String
         }
     }
     run(&["add", "-A", "--", "."])?;
-    for path in exclude {
-        run(&["update-index", "--force-remove", "--", path])?;
-    }
     run(&["write-tree"])
+}
+
+// Compare against the authorized tree without writing objects. A project
+// clean filter can both run code before admission and hide a foreign edit
+// from cleanup. Built-in Git conversions (e.g. text/eol) still apply.
+fn worktree_change(
+    dir: &Path,
+    expected: &str,
+    artifacts: &[PathBuf],
+) -> Result<Option<String>, String> {
+    let tmp = tempfile::tempdir().map_err(error)?;
+    let index = tmp.path().join("index");
+    indexed(dir, &index, &["read-tree", expected])?;
+
+    let args = [
+        "config",
+        "--name-only",
+        "-z",
+        "--get-regexp",
+        r"^filter\..*\.(clean|process|required)$",
+    ];
+    let filters = match invoke(dir, &args)? {
+        out if out.status.code() == Some(1) && out.stderr.is_empty() => String::new(),
+        out => check(out, &args)?,
+    };
+    let mut files = command(dir);
+    for name in filters.split_terminator('\0') {
+        let value = if name.ends_with(".required") {
+            "false"
+        } else {
+            ""
+        };
+        files.arg("-c").arg(format!("{name}={value}"));
+    }
+
+    let args = [
+        "ls-files",
+        "-z",
+        "-t",
+        "--modified",
+        "--others",
+        "--exclude-standard",
+    ];
+    let changes = files
+        .env("GIT_INDEX_FILE", &index)
+        .args(args)
+        .output()
+        .map_err(error)?;
+    for item in check(changes, &args)?.split_terminator('\0') {
+        // Only a new, separately saved output may differ. An artifact must
+        // never hide a modification to a tracked input.
+        let (kind, path) = item.split_once(' ').ok_or("invalid git ls-files result")?;
+        if kind == "?" && artifacts.contains(&dir.join(path)) {
+            continue;
+        }
+        let hint = if !filters.is_empty() && kind != "?" {
+            " Проверьте .gitattributes. Сверка выполняется без внешних фильтров clean и process."
+        } else {
+            ""
+        };
+        return Ok(Some(format!(
+            "Файл {path:?} в {} не соответствует версии {expected}. Сверьте дерево и восстановите проверяемую версию перед resume.{hint}",
+            dir.display()
+        )));
+    }
+    Ok(None)
 }
 
 fn identity(path: &Path) -> Result<String, String> {
@@ -525,12 +609,7 @@ struct Attempt<'a> {
 }
 
 impl Git {
-    fn attempt<'a>(
-        &'a self,
-        root: &'a str,
-        queue: &'a crate::app::Queue,
-        a: &'a Action,
-    ) -> Attempt<'a> {
+    fn attempt<'a>(&'a self, root: &'a str, queue: &'a Queue, a: &'a Action) -> Attempt<'a> {
         let job = &a.job_id;
         let work = a.work.as_ref().unwrap();
         let generation = queue
@@ -554,12 +633,44 @@ impl Git {
     }
 }
 
-fn verify_ref(root: &Path, reference: &str, oid: &str) -> Result<(), String> {
-    let args = ["symbolic-ref", "-q", reference];
-    if invoke(root, &args)?.status.code() != Some(1) || head(root, reference)? != oid {
-        return Err(format!("unconfirmed reference {reference}, expected {oid}"));
+// Object type makes Git look up each object even for packed refs.
+// A symbolic ref has a fourth (target) field and cannot prove ownership.
+fn direct_refs(root: &Path, patterns: &[&str]) -> Result<Map<String>, String> {
+    let mut refs = Map::new();
+    // Bound the argv size even for a long history of accepted jobs.
+    for group in patterns.chunks(256) {
+        let mut args = vec![
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(objecttype) %(symref)",
+        ];
+        args.extend_from_slice(group);
+        for line in check(invoke(root, &args)?, &args[..1])?.lines() {
+            let parts: Vec<_> = line.split_ascii_whitespace().collect();
+            let [reference, oid, "tree" | "commit"] = parts.as_slice() else {
+                let name = parts.first().copied().unwrap_or_default();
+                return Err(format!(
+                    "unconfirmed reference {name}: expected a direct tree or commit"
+                ));
+            };
+            if refs.insert((*reference).into(), (*oid).into()).is_some() {
+                return Err(format!("duplicate reference {reference}"));
+            }
+        }
     }
-    git(root, &["cat-file", "-e", oid])?;
+    Ok(refs)
+}
+
+fn verify_refs(root: &Path, pins: &[(String, &str)]) -> Result<(), String> {
+    let names = pins
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    let refs = direct_refs(root, &names)?;
+    for (reference, oid) in pins {
+        if refs.get(reference).map(String::as_str) != Some(*oid) {
+            return Err(format!("unconfirmed reference {reference}, expected {oid}"));
+        }
+    }
     Ok(())
 }
 
@@ -605,12 +716,16 @@ impl Workspace for Git {
             .collect())
     }
 
-    fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String> {
-        let queue = plan.queue.as_ref().unwrap();
-        if !check_base(Path::new(&plan.workspace), &self.run, queue.git())? {
+    fn path(
+        &self,
+        root: &str,
+        queue: &Queue,
+        action: &Action,
+    ) -> Result<(String, Option<String>), String> {
+        if !check_base(Path::new(root), &self.run, queue.git())? {
             return Err("Отсутствует ссылка на базу очереди".into());
         }
-        let ctx = self.attempt(&plan.workspace, queue, action);
+        let ctx = self.attempt(root, queue, action);
         for path in [
             self.root.join("work"),
             self.root.join("git"),
@@ -625,6 +740,7 @@ impl Workspace for Git {
             }
         }
         let w = ctx.scope.work;
+        let mut pins = Vec::with_capacity(w.pins.len());
         for (attempt, oid) in &w.pins {
             let job = attempt.split_once(':').unwrap().0;
             let generation = queue
@@ -638,19 +754,19 @@ impl Workspace for Git {
                 self.run,
                 key(attempt)
             );
-            verify_ref(ctx.root, &r, oid)?;
+            pins.push((r, oid.as_str()));
         }
+        verify_refs(ctx.root, &pins)?;
         let existing = !action.assignment.git()
             || matches!(
                 w.phase,
-                Phase::CheckCopy
-                    | Phase::AcceptCopy
+                Phase::AcceptCopy
                     | Phase::Capture
                     | Phase::Inspect
                     | Phase::Commit
                     | Phase::Seal
-            )
-            || w.phase == Phase::Confirm && w.candidate != w.target;
+                    | Phase::Confirm
+            );
         let owner = if existing {
             let owned = fs::read_to_string(ctx.dir.with_extension("owned")).map_err(error)?;
             let actual = identity(&ctx.dir)?;
@@ -671,12 +787,20 @@ impl Workspace for Git {
         Ok((ctx.dir.display().to_string(), owner))
     }
 
-    fn perform(
-        &self,
-        root: &str,
-        queue: &crate::app::Queue,
-        a: &Action,
-    ) -> Result<Outcome, String> {
+    fn check_program(&self, root: &str, queue: &Queue, action: &Action) -> Result<(), String> {
+        let ctx = self.attempt(root, queue, action);
+        let w = ctx.scope.work;
+        // Repeat the check for each admission. A previous program can leave
+        // a changed tree behind when interrupted or awaiting an answer.
+        match w.phase {
+            Phase::Recheck => ctx.check_copy(&w.candidate),
+            Phase::Verify => ctx.check_copy(&w.base),
+            Phase::Execute if queue.chains.contains_key(&action.job_id) => ctx.check_copy(&w.base),
+            _ => Ok(()),
+        }
+    }
+
+    fn perform(&self, root: &str, queue: &Queue, a: &Action) -> Result<Outcome, String> {
         let ctx = self.attempt(root, queue, a);
         let result = ctx
             .perform()
@@ -689,12 +813,7 @@ impl Workspace for Git {
         Ok(result)
     }
 
-    fn recover(
-        &self,
-        root: &str,
-        queue: &crate::app::Queue,
-        a: &Action,
-    ) -> Result<Option<Outcome>, String> {
+    fn recover(&self, root: &str, queue: &Queue, a: &Action) -> Result<Option<Outcome>, String> {
         let ctx = self.attempt(root, queue, a);
         if let Some((run, attempt, phase, result)) =
             receipt::read::<(String, String, Phase, Outcome)>(&ctx.receipt()).map_err(error)?
@@ -747,13 +866,16 @@ impl Attempt<'_> {
         self.git.root.join("git").join(key(&self.action.attempt_id))
     }
 
-    fn own_reference(&self, id: &str) -> Result<(), String> {
-        let dir = self.folder.join("refs");
-        fs::create_dir_all(&dir).map_err(error)?;
-        let file = dir.join(key(&self.action.attempt_id));
+    fn reference_marker(&self) -> Result<PathBuf, String> {
+        let file = self.folder.join("refs").join(key(&self.action.attempt_id));
         if file.is_symlink() {
             return Err("unsafe reference marker".into());
         }
+        Ok(file)
+    }
+
+    fn own_reference(&self, id: &str) -> Result<(), String> {
+        let file = self.reference_marker()?;
         if file.try_exists().map_err(error)? {
             if fs::read_to_string(file).map_err(error)? != id {
                 return Err("changed owned reference".into());
@@ -898,7 +1020,7 @@ impl Attempt<'_> {
         let w = self.scope.work;
         if head(&self.dir, "HEAD")? != w.base
             || !self.registered_slot(&self.dir)?
-            || !git(&self.dir, &["diff", "--cached", "--name-only", &w.base])?.is_empty()
+            || !unchanged_index(&self.dir, &w.base)?
         {
             return Err("author changed HEAD or index".into());
         }
@@ -917,7 +1039,7 @@ impl Attempt<'_> {
             self.root,
             &["update-ref", "--no-deref", &reference, &commit, ""],
         )?;
-        verify_ref(self.root, &reference, &commit)?;
+        verify_refs(self.root, &[(reference, &commit)])?;
         self.own_reference(&commit)?;
         if tree(self.root, &commit)? != tree_id
             || git(self.root, &["log", "-1", "--format=%P", &commit])? != parents.join(" ")
@@ -925,6 +1047,40 @@ impl Attempt<'_> {
             return Err("created tree differs from verification".into());
         }
         Ok(commit)
+    }
+
+    fn check_copy(&self, base: &str) -> Result<(), String> {
+        let w = self.scope.work;
+        // An uncommitted snapshot keeps the base index. Other copies
+        // should still have both the index and the files of their commit.
+        let expected = if w.tree.is_empty() { base } else { &w.tree };
+        let mut exclude = vec![];
+        if let Some(report) = &w.report {
+            for (name, digest) in &report.artifacts {
+                let path = report.outputs[name]
+                    .as_str()
+                    .ok_or("expected artifact path")?;
+                let (actual, _) = crate::app::materials::snapshot(&self.dir, path, std::io::sink())
+                    .map_err(error)?;
+                if actual != *digest {
+                    return Err(format!("changed artifact {path}"));
+                }
+                exclude.push(self.dir.join(path));
+            }
+        }
+        if !self.registered_slot(&self.dir)?
+            || head(&self.dir, "HEAD")? != base
+            || !unchanged_index(&self.dir, base)?
+        {
+            return Err(format!(
+                "Проверьте регистрацию дерева {}, HEAD и индекс относительно {base} перед resume",
+                self.dir.display()
+            ));
+        }
+        if let Some(change) = worktree_change(&self.dir, expected, &exclude)? {
+            return Err(change);
+        }
+        Ok(())
     }
 
     fn perform(&self) -> Result<Outcome, String> {
@@ -962,34 +1118,13 @@ impl Attempt<'_> {
                 }
                 Ok(completed("isolated material"))
             }
-            CheckCopy | AcceptCopy => {
-                let expected = if w.tree.is_empty() {
-                    tree(&self.dir, &w.base)?
-                } else {
-                    w.tree.clone()
-                };
-                let mut exclude = vec![];
-                if let Some(report) = &w.report {
-                    for (name, digest) in &report.artifacts {
-                        let path = report.outputs[name]
-                            .as_str()
-                            .ok_or("expected artifact path")?;
-                        let file = self.dir.join(path);
-                        let bytes = fs::read(file).map_err(error)?;
-                        if receipt::digest(&bytes) != *digest {
-                            return Err(format!("changed artifact {path}"));
-                        }
-                        exclude.push(path);
-                    }
-                }
-                if !self.registered_slot(&self.dir)?
-                    || head(&self.dir, "HEAD")? != w.base
-                    || tree(&self.dir, &w.base)? != git(&self.dir, &["write-tree"])?
-                    || snapshot_excluding(&self.dir, &w.base, &exclude)? != expected
-                {
-                    return Err(format!("copy differs from {expected}"));
-                }
+            AcceptCopy => {
+                self.check_copy(&w.base)?;
                 Ok(completed("material confirmed"))
+            }
+            Confirm => {
+                self.check_copy(&w.candidate)?;
+                Ok(completed("verified on candidate commit"))
             }
             Capture | Inspect | Commit => {
                 let actual = self.author()?;
@@ -998,7 +1133,7 @@ impl Attempt<'_> {
                         self.root,
                         &["update-ref", "--no-deref", &self.reference(), &actual, ""],
                     )?;
-                    verify_ref(self.root, &self.reference(), &actual)?;
+                    verify_refs(self.root, &[(self.reference(), &actual)])?;
                     self.own_reference(&actual)?;
                     return Ok(output("tree", &actual));
                 }
@@ -1013,7 +1148,7 @@ impl Attempt<'_> {
                 }
                 Ok(output("commit", &self.commit(&actual, &[&w.base])?))
             }
-            Integrate | Seal | Confirm => self.candidate(),
+            Integrate | Seal => self.candidate(),
             InspectCandidate => Ok(completed(&format!("inspect {}", w.candidate))),
             CheckCriteria | CheckTarget => {
                 if !w.pins.values().any(|oid| oid == &w.candidate)
@@ -1116,19 +1251,6 @@ impl Attempt<'_> {
                 self.align(&commit, &current)?;
                 Ok(self.prepared(&commit))
             }
-            Phase::Confirm => {
-                if !self.registered_slot(&self.dir)?
-                    || git(&self.dir, &["write-tree"])? != tree(self.root, &w.candidate)?
-                    || (head(&self.dir, "HEAD")? != w.candidate
-                        || snapshot(&self.dir, &w.candidate)? != tree(self.root, &w.candidate)?)
-                {
-                    return Err(format!(
-                        "candidate changed during verification {}",
-                        w.candidate
-                    ));
-                }
-                Ok(completed("verified on candidate commit"))
-            }
             _ => unreachable!(),
         }
     }
@@ -1168,14 +1290,20 @@ impl Attempt<'_> {
             Phase::CheckTarget | Phase::CheckCriteria => self.perform().map(Some),
             Phase::Capture | Phase::Commit | Phase::Seal => {
                 let reference = self.reference();
-                let rev = git(
-                    self.root,
-                    &["for-each-ref", "--format=%(objectname)", &reference],
-                )?;
-                if rev.is_empty() {
+                let mut refs = direct_refs(self.root, &[&reference])?;
+                if refs.is_empty() {
+                    // Publication of the marker follows a verified update-ref.
+                    // Losing the ref afterwards is not a pre-effect crash.
+                    let marker = self.reference_marker()?;
+                    if marker.try_exists().map_err(error)? {
+                        return Err(format!(
+                            "Утрачена ссылка {reference}. Сверьте SHA в {} и восстановите ссылку перед resume",
+                            marker.display()
+                        ));
+                    }
                     return Ok(None);
                 }
-                verify_ref(self.root, &reference, &rev)?;
+                let rev = refs.remove(&reference).ok_or("unconfirmed reference")?;
                 if w.phase == Phase::Capture {
                     if self.author()? != rev {
                         return Err("mismatched recovered snapshot".into());
@@ -1282,8 +1410,8 @@ impl Attempt<'_> {
             let is_author = dir == self.dir && !w.source.is_empty();
             let material = if is_author { &w.source } else { expected };
             let exact = tree(self.root, material)?;
-            if snapshot(&dir, &old)? != exact
-                || !git(&dir, &["diff", "--cached", "--name-only", "HEAD"])?.is_empty()
+            if !unchanged_index(&dir, "HEAD")?
+                || worktree_change(&dir, &exact, &[])?.is_some()
                 || !self.ignored_saved(&dir)?
             {
                 preserved.push(dir);

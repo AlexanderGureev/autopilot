@@ -52,8 +52,26 @@ impl Adapter for Codex {
         let mut message = Value::Null;
         let mut complete = false;
         let mut lost = false;
+        let mut active = false;
         events(stdout, |mut event| {
-            match event["type"].as_str() {
+            let kind = event["type"].as_str();
+            if matches!(
+                kind,
+                Some(
+                    "turn.started"
+                        | "turn.completed"
+                        | "item.started"
+                        | "item.updated"
+                        | "item.completed"
+                )
+            ) {
+                if complete {
+                    return Err("unexpected activity after Codex turn.completed".into());
+                }
+                active = true;
+            }
+
+            match kind {
                 Some("thread.started") => {
                     if id.is_some() {
                         return Err("ambiguous thread id".into());
@@ -71,7 +89,13 @@ impl Adapter for Codex {
                             Some("session_not_found" | "thread_not_found")
                         ) =>
                 {
-                    lost = true
+                    if event
+                        .get("thread_id")
+                        .is_some_and(|id| id.as_str() != expected)
+                    {
+                        return Err("different provider session".into());
+                    }
+                    lost = true;
                 }
                 Some("turn.failed") if exit_code == 0 => {
                     return Err("Codex failed: turn.failed".into());
@@ -82,7 +106,9 @@ impl Adapter for Codex {
         })?;
 
         if lost {
-            if complete || id.as_ref().is_some_and(|v| v.as_str() != expected) {
+            // Restoring a session repeats the request. A turn already in
+            // progress is incompatible with a refusal before execution.
+            if active || id.as_ref().is_some_and(|v| v.as_str() != expected) {
                 return Err("inconsistent provider session loss".into());
             }
             return Ok(Reply::Lost);

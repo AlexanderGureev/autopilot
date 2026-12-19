@@ -89,19 +89,35 @@ impl Adapter for Claude {
     ) -> Result<Reply, String> {
         let mut result = Value::Null;
         let mut lost = false;
+        let mut active = false;
+        let mut session = expected.map(str::to_owned);
         events(stdout, |event| {
-            if expected.is_some()
-                && matches!(event["type"].as_str(), Some("result" | "error"))
-                && event["error"]["code"] == "session_not_found"
-            {
-                if event
-                    .get("session_id")
-                    .is_some_and(|id| id.as_str() != expected)
-                {
+            let kind = event["type"].as_str();
+            // Nested tool activity can have its own session. Its result
+            // never supplies the response for this assignment.
+            if !event["parent_tool_use_id"].is_null() {
+                active = true;
+                return Ok(());
+            }
+            if let Some(id) = event.get("session_id") {
+                let id = id
+                    .as_str()
+                    .ok_or("missing or invalid provider session ID")?;
+                if session.as_deref().is_some_and(|s| s != id) {
                     return Err("different provider session".into());
                 }
+                session.get_or_insert_with(|| id.to_owned());
+            }
+
+            active |= matches!(kind, Some("assistant" | "user" | "stream_event"))
+                || !event["structured_output"].is_null();
+            if expected.is_some()
+                && matches!(kind, Some("result" | "error"))
+                && event["error"]["code"] == "session_not_found"
+            {
+                active |= event["is_error"] == false || event["subtype"] == "success";
                 lost = true;
-            } else if event["type"] == "result" {
+            } else if kind == Some("result") {
                 if !result.is_null() {
                     return Err("ambiguous Claude result".into());
                 }
@@ -111,7 +127,7 @@ impl Adapter for Claude {
         })?;
 
         if lost {
-            if !result.is_null() {
+            if active || !result.is_null() {
                 return Err("inconsistent provider session loss".into());
             }
             return Ok(Reply::Lost);

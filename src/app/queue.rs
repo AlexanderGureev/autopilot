@@ -1,6 +1,6 @@
 use super::{
-    Binding, Catalog, Edit, Event, Import, Journal, Map, Names, Origin, Plan, Session, Status,
-    Values, sources::Inventory,
+    Binding, Catalog, Edit, Event, Import, Journal, Map, Names, Origin, Session, Status, Values,
+    sources::Inventory,
 };
 
 #[derive(Default, Clone)]
@@ -17,7 +17,12 @@ pub(crate) struct Add {
 }
 
 impl Session {
-    pub fn select(&self, catalog: &Catalog, items: &Inventory, add: Add) -> Result<Edit, String> {
+    pub fn select(
+        &self,
+        catalog: &Catalog,
+        items: &mut Inventory,
+        add: Add,
+    ) -> Result<Edit, String> {
         let q = self.plan.queue.as_ref().ok_or("not a queue")?;
         if add.keys.is_empty() && !add.all {
             if add.source.is_some() {
@@ -33,16 +38,10 @@ impl Session {
             return Err("source excludes --input".into());
         }
         let (name, source) = catalog.source(add.source.as_deref())?;
-        items.validate(source, q.target.as_ref())?;
         let workflow = add.workflow.as_ref().unwrap_or(&source.workflow);
-        if workflow != &source.workflow {
-            catalog.check_bindings(source, workflow).map_err(|e| {
-                format!(
-                    "{name} {:?}: {} → {workflow}: {e}",
-                    add.keys, source.workflow
-                )
-            })?;
-        }
+        items
+            .diagnose(q, name, catalog, workflow)
+            .map_err(|e| format!("{name} {:?}: {e}", add.keys))?;
         let delivery = catalog.requires_assignment(workflow);
 
         let keys = if add.all {
@@ -109,13 +108,10 @@ impl Session {
                     continue;
                 }
 
-                let revision = if let Some(record) = items.items.get(dep) {
-                    if let Some(problem) = &record.problem {
-                        return Err(format!("{chain}: {problem}"));
-                    }
-                    &record.revision
-                } else if let Some(job) = assigned {
+                let revision = if let Some(job) = assigned {
                     &job.source.as_ref().unwrap().revision
+                } else if let Some(record) = items.items.get(dep) {
+                    &record.revision
                 } else {
                     return Err(format!(
                         "{chain}: unavailable for {workflow}, requires a compatible assignment"
@@ -134,21 +130,9 @@ impl Session {
             let mut values = Values::new();
             for (port, binding) in &source.inputs {
                 let value = match binding {
-                    Binding::From { from } => item
-                        .fields
-                        .get(from)
-                        .ok_or_else(|| format!("{path}: missing field {from}"))?,
+                    Binding::From { from } => &item.fields[from],
                     Binding::Literal { value } => value,
                 };
-                let schema = &catalog.graphs[workflow].contract.inputs[port];
-                if schema.artifact() && item.document.as_ref().is_none_or(|d| value != &d.path) {
-                    return Err(format!("{path}: input.{port} requires verified bytes"));
-                }
-                if matches!(binding, Binding::From { .. }) {
-                    schema.validate(value).map_err(|e| {
-                        format!("{path}: {} → {workflow} input.{port}: {e}", source.workflow)
-                    })?;
-                }
                 values.insert(port.clone(), value.clone());
             }
 
@@ -181,17 +165,14 @@ impl Session {
         &mut self,
         db: &mut Journal,
         id: &str,
-        plan: Plan,
+        proposal: crate::core::Proposal,
         now: u64,
         validate: impl Fn() -> Result<(), super::WriteError>,
     ) -> Result<(), super::Error> {
         let revision = self.history.len();
+        let crate::core::Proposal { plan, review } = proposal;
         if plan != self.plan {
-            let event = if let Some(review) = self
-                .state
-                .replacement(&self.plan, &plan)
-                .map_err(super::Error::Request)?
-            {
+            let event = if let Some(review) = review {
                 if self
                     .state
                     .requests()

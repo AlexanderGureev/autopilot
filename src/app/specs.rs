@@ -113,22 +113,22 @@ fn parse(text: &str) -> Result<Header, String> {
             .ok_or_else(|| format!("{key}: required array"))
     };
     let mut depends = Names::new();
-    for entry in array("depends")? {
+    for (index, entry) in array("depends")?.iter().enumerate() {
         let id = entry
             .as_str()
             .filter(|s| valid(s))
-            .ok_or_else(|| format!("depends: expected full ID, got {entry}"))?;
+            .ok_or_else(|| format!("depends[{index}]: expected full ID"))?;
         if !depends.insert(id.into()) {
             return Err(format!("depends: duplicate {id}"));
         }
     }
     let mut criteria = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for entry in array("ownerCriteria")? {
+    for (index, entry) in array("ownerCriteria")?.iter().enumerate() {
         let n = entry
             .as_integer()
             .filter(|n| *n > 0)
-            .ok_or_else(|| format!("ownerCriteria: expected positive integer, got {entry}"))?;
+            .ok_or_else(|| format!("ownerCriteria[{index}]: expected positive integer"))?;
         if !seen.insert(n) {
             return Err(format!("ownerCriteria: duplicate {n}"));
         }
@@ -189,6 +189,7 @@ impl Inventory {
     // from assignments. An invalid component cannot hide an independent task.
     fn check_graph(&mut self) {
         let mut done = Names::new();
+        let mut inherited = Map::new();
         for root in self.items.keys().cloned().collect::<Vec<_>>() {
             let mut stack = vec![(root, false)];
             let mut chain = Vec::new();
@@ -201,7 +202,11 @@ impl Inventory {
                 if exiting {
                     let problem = item.references.iter().find_map(|dep| {
                         let reason = match self.items.get(dep) {
-                            Some(record) => record.problem.as_deref()?,
+                            Some(record) => record
+                                .problem
+                                .as_ref()
+                                .or_else(|| inherited.get(dep))?
+                                .as_str(),
                             None => "missing",
                         };
                         Some(format!(
@@ -212,7 +217,7 @@ impl Inventory {
                     if let Some(message) = problem
                         && item.problem.is_none()
                     {
-                        self.items.get_mut(&key).unwrap().problem = Some(message);
+                        inherited.insert(key.clone(), message);
                     }
                     chain.pop();
                     active.remove(&key);
@@ -236,6 +241,14 @@ impl Inventory {
                         stack.push((dep.clone(), false));
                     }
                 }
+            }
+        }
+
+        // Historical evidence must stand on its own. For a live record the
+        // queue may still supply a missing predecessor from its saved inputs.
+        for (key, problem) in inherited {
+            if self.accepted.contains_key(&key) {
+                self.items.get_mut(&key).unwrap().problem = Some(problem);
             }
         }
     }

@@ -10,13 +10,12 @@ mod view;
 use super::terminal::{interactive, report, terminal};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
-use serde_json::json;
 use signal_hook::{consts::signal::*, iterator::Signals};
 
-use super::{Command, Control, Failure, summary};
+use super::{Command, Control, Failure};
 use crate::app::control::{Change, Reader, Registry, Reply};
 use crate::app::{Names, Session, activity::Open};
 use graph::Graph;
@@ -43,12 +42,7 @@ pub(crate) fn launch<'a>(
                     Err(e) => report(&format!("Autopilot · {}\n", e.message)),
                 }
             } else {
-                let text = super::observation::safe(&super::plan::render(&s.plan, false));
-                if let Err(e) = io::stderr().write_all(text.as_bytes())
-                    && e.kind() != io::ErrorKind::BrokenPipe
-                {
-                    report(&format!("stderr · {e}\n"));
-                }
+                crate::app::diagnostic(super::plan::render(&s.plan, false));
             }
         }
 
@@ -94,64 +88,20 @@ pub(crate) fn launch<'a>(
 }
 
 pub(crate) fn watch(
-    id: &str,
     reader: &mut Reader<impl Registry>,
-    machine: bool,
-    since: Option<usize>,
+    writable: bool,
     mut apply: impl FnMut(Change, usize) -> Result<Reply, Failure>,
     collect_answers: impl Fn(),
     open: Open,
 ) -> Result<(), Failure> {
-    if !interactive(machine) {
-        let mut cursor = since;
-        let mut receipts = reader.session.receipts.len();
-        loop {
-            let live = reader.refresh()?;
-            let s = &reader.session;
-            if cursor.is_none_or(|n| n < s.history.len())
-                || cursor == Some(s.history.len()) && receipts != s.receipts.len()
-            {
-                let data = s
-                    .snapshot(
-                        id,
-                        live,
-                        crate::app::now().map_err(crate::app::Error::Runtime)?,
-                        Some(open),
-                    )
-                    .located()?;
-                let line = if machine {
-                    json!({"version":crate::app::JSON_VERSION,"command":"watch","runId":id,"data":data}).to_string()
-                } else {
-                    summary(&data, true)
-                };
-                if let Err(e) = writeln!(io::stdout(), "{line}") {
-                    return if e.kind() == io::ErrorKind::BrokenPipe {
-                        Ok(())
-                    } else {
-                        Err(io_error(e))
-                    };
-                }
-                cursor = Some(s.history.len());
-                receipts = s.receipts.len();
-            }
-
-            if !live {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
     let mut screen = Screen::open(false, open)?;
-    screen.ui.writable = crate::app::control::workspace()
-        .is_ok_and(|p| p == reader.session.plan.workspace)
-        && std::env::var_os("AUTOPILOT_ROLE").is_none();
+    screen.ui.writable = writable;
 
     while signals.pending().next().is_none() {
         collect_answers();
         let live = reader.refresh()?;
-        if !screen.update(&reader.session, id, live, &mut apply)? {
+        if !screen.update(&reader.session, &reader.id, live, &mut apply)? {
             break;
         }
     }
@@ -179,6 +129,23 @@ impl Screen {
         let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
         let mut mode = saved.clone();
         mode.make_raw();
+        // A foreground driver must receive Ctrl+C even while SQLite is
+        // waiting for the lock to commit Begin or an admission. Keep the
+        // other signal keys disabled as in raw mode.
+        if driver
+            && termios::tcgetpgrp(io::stdin())
+                .is_ok_and(|group| group.as_raw_pid() == nix::unistd::getpgrp().as_raw())
+        {
+            mode.local_modes.insert(termios::LocalModes::ISIG);
+            mode.special_codes[SpecialCodeIndex::VINTR] = 3;
+            mode.special_codes[SpecialCodeIndex::VQUIT] = nix::libc::_POSIX_VDISABLE;
+            mode.special_codes[SpecialCodeIndex::VSUSP] = nix::libc::_POSIX_VDISABLE;
+            #[cfg(target_os = "macos")]
+            {
+                mode.special_codes[SpecialCodeIndex::VDSUSP] = nix::libc::_POSIX_VDISABLE;
+                mode.special_codes[SpecialCodeIndex::VSTATUS] = nix::libc::_POSIX_VDISABLE;
+            }
+        }
         mode.special_codes[SpecialCodeIndex::VMIN] = 0;
         mode.special_codes[SpecialCodeIndex::VTIME] = u8::from(!driver);
         termios::tcsetattr(io::stdin(), OptionalActions::Now, &mode).map_err(io_error)?;
@@ -305,7 +272,7 @@ impl Screen {
         }
         for (index, &key) in keys[..n].iter().enumerate() {
             if key == 3 && self.ui.driver {
-                // Raw mode disables VINTR. Use the driver’s resumable stop path.
+                // A PTY without a foreground group delivers Ctrl+C as data.
                 nix::sys::signal::raise(nix::sys::signal::Signal::SIGINT).map_err(io_error)?;
                 break;
             }
@@ -605,7 +572,7 @@ impl Browser {
                                 else {
                                     return Err(Failure::request("Нет предпросмотра очереди"));
                                 };
-                                add.confirmation = change.data.confirmation.clone();
+                                add.confirmation = change.confirmation().map(str::to_owned);
                                 self.page = Page::Preview(
                                     super::plan::addition(&change),
                                     Box::new(add),
@@ -777,7 +744,7 @@ impl Browser {
             }
             Ok(Reply::Edited(change)) => Some(Message::Info(format!(
                 "Очередь обновлена · версия {}",
-                change.after.revision
+                change.after().revision
             ))),
             Ok(_) => None,
             Err(e) => {

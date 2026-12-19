@@ -54,8 +54,10 @@ def build(source, dest):
     timer("core/compiler", "fn dependencies(&self, transitive: bool) -> Result<Map<Names>, String> {"
           if "fn dependencies(" in compiler else "pub(crate) fn predecessors(&self) -> Result<Map<Names>, String> {",
           "Ok(resolved)", "links")
-    timer("core/queue", "pub fn propose(&self, state: &State, catalog: &Catalog, edit: Edit) -> Result<Plan, Rejection> {",
-          "Ok(plan)", "propose")
+    queue = (dest / "src/core/queue.rs").read_text()
+    begin = queue.index("pub fn propose(")
+    signature = queue[begin:queue.index("{", begin) + 1]
+    timer("core/queue", signature, "Ok(Proposal { plan, review })" if "Proposal" in signature else "Ok(plan)", "propose")
     timer("main", "fn pin(&self, request: Selection, previous: Option<String>) -> Error {",
           "let target = Destination::New {", "pin")
     for marker, label in [('match selected(path, target, lease) {', 'forward'),

@@ -1,4 +1,4 @@
-use super::{Action, Counts, Fact, Map, Names, Outcome, Phase, Session, Status};
+use super::{Action, Counts, Fact, Map, Names, Outcome, Phase, Resolved, Session, Status};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -97,7 +97,8 @@ impl Session {
         }
     }
 
-    // Approvals forward the original Material even through nested calls.
+    // Use the same expanded provenance as the delivery rule. A regular
+    // audit can name its input freely and receive it through an approval.
     pub(super) fn concerns_candidate(&self, job: &str, node: &str) -> bool {
         let Some(c) = self.plan.queue.as_ref().and_then(|q| q.chains.get(job)) else {
             return false;
@@ -108,17 +109,11 @@ impl Session {
         if self.plan.job(node) != job {
             return false;
         }
-        let Some(super::Resolved::From { from }) = self
-            .plan
-            .nodes
-            .get(node)
-            .and_then(|s| s.inputs.get("subject"))
-        else {
-            return false;
-        };
-        self.state
-            .material(&self.plan, from)
-            .is_ok_and(|m| m.source == format!("{}.commit", c.candidate))
+        let candidate = format!("{}.commit", c.candidate);
+        self.plan.nodes[node].inputs.values().any(|input| {
+            matches!(input, Resolved::From { from }
+                if self.plan.origin(from).is_ok_and(|source| source == candidate))
+        })
     }
 
     pub(super) fn delivery(&self, job: &str) -> Option<Candidate> {
@@ -222,33 +217,43 @@ impl Session {
             self.state.status(&c.deliver),
             Some(Status::Succeeded { .. })
         );
+        let relevant = |id: &str| self.concerns_candidate(job, id);
         let mut checks = Map::new();
         if current {
-            for id in [&c.verify, &c.candidate] {
-                if let Some(state) = self.state.status(id) {
-                    checks.insert(id.clone(), state.label().into());
-                }
-            }
-            for review in [&c.snapshot, &c.candidate]
+            let prefix = format!("{job}/");
+            let audits = self
+                .plan
+                .nodes
+                .range(prefix.clone()..)
+                .take_while(|(id, _)| id.starts_with(&prefix))
+                .filter_map(|(id, step)| {
+                    (self.plan.definitions[&step.uses].operation.is_program() && relevant(id))
+                        .then_some(id)
+                });
+            let snapshot_checks = self
+                .plan
+                .reviews
+                .get(&c.snapshot)
                 .into_iter()
-                .filter_map(|id| self.plan.reviews.get(id))
+                .flat_map(|r| r.groups.iter().flat_map(|g| g.keys()));
+            for id in [&c.verify, &c.candidate]
+                .into_iter()
+                .chain(snapshot_checks)
+                .chain(audits)
             {
-                for id in review.groups.iter().flat_map(|g| g.keys()) {
-                    if let Some(status) = self.state.status(id) {
-                        let label = match status {
-                            Status::Succeeded { outputs }
-                                if outputs.get("accepted").is_some_and(|m| m.value == false) =>
-                            {
-                                "rejected"
-                            }
-                            _ => status.label(),
-                        };
-                        checks.insert(id.clone(), label.into());
-                    }
+                if let Some(status) = self.state.status(id) {
+                    let label = match status {
+                        Status::Succeeded { outputs }
+                            if self.plan.nodes[id].check && outputs["accepted"].value == false =>
+                        {
+                            "rejected"
+                        }
+                        _ => status.label(),
+                    };
+                    checks.insert(id.clone(), label.into());
                 }
             }
         }
-        let relevant = |id: &str| self.concerns_candidate(job, id);
         let stage = if !current {
             Stage::Historical
         } else if included {

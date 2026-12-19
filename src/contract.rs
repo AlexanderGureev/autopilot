@@ -44,7 +44,6 @@ pub(crate) enum Phase {
     Author,
     Capture,
     Copy,
-    CheckCopy,
     Execute,
     AcceptCopy,
     Inspect,
@@ -168,6 +167,21 @@ pub(crate) struct Edition {
     pub executable: bool,
     pub owner_criteria: Vec<i64>,
     pub review_paths: [String; 2],
+}
+
+impl Edition {
+    pub fn file_change(&self, current: &Self) -> Option<String> {
+        if self.path != current.path {
+            Some(format!(
+                "document paths differ: {:?} and {:?}",
+                self.path, current.path
+            ))
+        } else if self.executable != current.executable {
+            Some("document executable mode changed".into())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

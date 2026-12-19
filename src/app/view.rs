@@ -725,34 +725,18 @@ impl Session {
     }
 
     pub(super) fn exports(&self, job: Option<&str>) -> Vec<Artifact> {
-        let mut rows = Vec::new();
-        let mut collect = |id: &str, status: Option<&Status>| {
-            if job.is_some_and(|key| key != id) {
-                return;
-            }
-            if let Some(Status::Succeeded { outputs }) = status {
-                for (name, material) in outputs {
-                    if let Some(hash) = &material.artifact {
-                        rows.push(Artifact {
-                            job_id: id.into(),
-                            name: name.clone(),
-                            sha256: hash.clone(),
-                            version: material.version,
-                            path: None,
-                            size_bytes: None,
-                        });
-                    }
-                }
-            }
-        };
-        if let Some(q) = &self.plan.queue {
-            for j in &q.jobs {
-                collect(&j.job_id, self.state.status(&j.job_id));
-            }
-        } else {
-            collect(&self.plan.job_id, Some(self.state.result()));
-        }
-        rows
+        self.plan
+            .exported(&self.state)
+            .filter(|(id, ..)| job.is_none_or(|key| key == *id))
+            .map(|(id, name, material, hash)| Artifact {
+                job_id: id.into(),
+                name: name.into(),
+                sha256: hash.into(),
+                version: material.version,
+                path: None,
+                size_bytes: None,
+            })
+            .collect()
     }
 
     pub fn summary(&self, id: &str, live: bool, now: u64) -> Summary {
@@ -1061,7 +1045,7 @@ impl Session {
                     "Идёт окончательная отмена. Дождитесь остановки выданных действий. Ответы недоступны.",
                 )
             } else {
-                data.next_step = Some(resume.clone());
+                data.next_step = Some(resume);
                 String::from(
                     "Оператору нужна сверка выданных действий для завершения отмены. Ответы недоступны.",
                 )
@@ -1170,7 +1154,7 @@ impl Session {
             text.push_str(
                 " Ведущий процесс отсутствует. Требуется сверка незавершённых выдач через resume.",
             );
-            data.next_step = Some(resume.clone());
+            data.next_step = Some(resume);
         } else if self.state.paused() {
             text.push_str(" Новые выдачи приостановлены.");
         }

@@ -65,9 +65,9 @@ pub(crate) enum Declaration {
     External {
         description: Option<String>,
         argv: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "schemas")]
         inputs: Values,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "schemas")]
         outputs: Values,
     },
     Approval {
@@ -79,9 +79,9 @@ pub(crate) enum Declaration {
         executor: String,
         instruction: Option<String>,
         skill: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "schemas")]
         inputs: Values,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "schemas")]
         outputs: Values,
     },
     Workflow {
@@ -127,8 +127,13 @@ pub(crate) struct Node {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Binding {
-    From { from: String },
-    Literal { value: Value },
+    From {
+        from: String,
+    },
+    Literal {
+        #[serde(deserialize_with = "literal")]
+        value: Value,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -141,7 +146,24 @@ pub(crate) struct Reference {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Condition {
     pub from: String,
+    #[serde(deserialize_with = "literal")]
     pub eq: Value,
+}
+
+// The source language is TOML, so these maps cannot be the private
+// representation of a precise JSON number. Preserve every literal key.
+fn literal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    serde_json::to_value(toml::Value::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+fn schemas<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Values, D::Error> {
+    Map::<toml::Value>::deserialize(d)?
+        .into_iter()
+        .map(|(key, raw)| {
+            let value = serde_json::to_value(raw).map_err(serde::de::Error::custom)?;
+            Ok((key, value))
+        })
+        .collect()
 }
 
 pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, String> {

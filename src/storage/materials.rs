@@ -119,10 +119,10 @@ impl Database {
                 continue;
             };
             if let Err(e) = discard_creation(db, &root, state, name, id) {
-                eprintln!(
+                crate::app::diagnostic(format_args!(
                     "Не удалось подтвердить временные материалы {}: {e}",
                     item.path().display()
-                );
+                ));
             }
         }
         Ok(())

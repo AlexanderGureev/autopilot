@@ -202,29 +202,16 @@ fn references(
     id: &str,
     materials: &Path,
     recovery: bool,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<super::Map<String>, String> {
     let prefix = format!("refs/autopilot/{id}/");
-    let mut refs = Vec::new();
-    let listing = git(
-        root,
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname) %(symref)",
-            &prefix,
-        ],
-    )?;
-    for line in listing.lines() {
-        let parts: Vec<_> = line.split_whitespace().collect();
-        let [reference, oid] = parts.as_slice() else {
-            return Err("indirect or malformed reference".into());
-        };
+    let refs = super::direct_refs(root, &[&prefix])?;
+    for (reference, oid) in &refs {
         let (assignment, key) = reference
             .strip_prefix(&prefix)
             .and_then(|s| s.split_once('/'))
             .ok_or("foreign reference")?;
         verify_marker(materials, assignment, key, oid)
             .map_err(|e| format!("unconfirmed reference {reference}: {e}"))?;
-        refs.push((reference.to_string(), oid.to_string()));
     }
     if !recovery {
         for item in fs::read_dir(materials.join("work")).map_err(super::error)? {
@@ -243,7 +230,7 @@ fn references(
                     item.file_name().to_string_lossy(),
                     marker.file_name().to_string_lossy()
                 );
-                if !refs.iter().any(|(r, _)| r == &reference) {
+                if !refs.contains_key(&reference) {
                     return Err(format!("missing reference {reference}"));
                 }
             }

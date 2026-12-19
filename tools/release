@@ -34,50 +34,37 @@ cp "$bin" LICENSE README.md Cargo.lock "$stage/"
 for path in docs/guide.md docs/architecture.md docs/assets/banner.webp skills/autopilot/SKILL.md \
     docs/measurements/README.md docs/measurements/025-before.jsonl docs/measurements/025-after.jsonl \
     docs/measurements/025-control.jsonl docs/measurements/025-revised.jsonl \
-    scenarios/answers.toml scenarios/autopilot.toml \
-    scenarios/workflows/conditions.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
-    scenarios/workflows/pair.toml scenarios/workflows/review.toml \
-    examples/developer/autopilot.toml \
-    examples/developer/bin/check \
-    examples/developer/bin/describe \
-    examples/developer/bin/review \
-    examples/developer/prompts/label.txt \
-    examples/developer/spec/actual/010-label.md \
-    examples/developer/workflows/developer.toml \
-    examples/developer/workflows/reviewed.toml \
-    examples/research/autopilot.toml \
-    examples/research/bin/analyse \
-    examples/research/inbox/monday.txt \
-    examples/research/inbox/tuesday.txt \
-    examples/research/workflows/research.toml \
-    examples/drawings/autopilot.toml \
-    examples/drawings/bin/inventory \
-    examples/drawings/inbox/plan.pdf \
-    examples/drawings/inbox/plan.svg \
-    examples/drawings/inbox/section.pdf \
-    examples/drawings/repair/section.pdf \
-    examples/drawings/workflows/drawings.toml \
-    examples/documents/autopilot.toml \
-    examples/documents/workflows/copy.toml \
-    examples/documents/inbox/sample.txt \
-    examples/checks/autopilot.toml examples/checks/workflows/checks.toml \
-    examples/page/autopilot.toml examples/page/workflows/page.toml \
-    examples/page/bin/check-page examples/page/spec/actual/010-page.md \
-    examples/generate/autopilot.toml examples/generate/tools/generate examples/generate/tools/check \
-    examples/generate/workflows/generate.toml examples/generate/workflows/review.toml \
-    examples/specs/autopilot.toml examples/specs/workflows/publish.toml \
-    examples/specs/workflows/read.toml examples/specs/bin/label examples/specs/spec/actual/010-label.md \
-    examples/implement/autopilot.toml \
-    examples/article/autopilot.toml examples/article/bin/export-report \
-    examples/article/workflows/article.toml examples/article/workflows/report.toml \
-    examples/article/workflows/submission.toml examples/development/autopilot.toml \
-    examples/development/modules.txt examples/development/spec/actual/009a-equipment.md \
-    examples/development/spec/actual/010-inventory.md examples/development/workflows/audit.toml \
-    examples/development/workflows/implement-heavy.toml examples/development/workflows/report.toml
+    scenarios/answers.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml
 do
     mkdir -p "$stage/$(dirname "$path")"
     cp "$path" "$stage/$path"
 done
+
+# Use the compiled example catalog as the allowlist. This also keeps local
+# files added while trying out an example out of the release archive.
+python3 -I - "$bin" "$stage" <<'PYTHON'
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+def examples(*args):
+    reply = subprocess.check_output([sys.argv[1], "get", "examples", *args, "--json"], env={})
+    return json.loads(reply)["data"]
+
+for name in examples():
+    card = examples(name)
+    for file, text in card["files"].items():
+        src = Path(card["directory"]) / file
+        if (src.parts[0] not in ("examples", "scenarios") or ".." in src.parts
+                or src.resolve() != Path.cwd() / src or src.read_bytes() != text.encode()):
+            sys.exit(f"Invalid or changed example file: {src}")
+        dst = Path(sys.argv[2]) / src
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(text.encode())
+        shutil.copymode(src, dst)
+PYTHON
 
 COPYFILE_DISABLE=1 tar --format ustar --numeric-owner -czf "$out" -C "$stage" \
     autopilot LICENSE README.md Cargo.lock docs skills examples scenarios

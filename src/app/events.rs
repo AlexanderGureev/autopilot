@@ -352,7 +352,7 @@ impl Session {
                 .iter()
                 .map(|intent| match intent {
                     Intent::Start(a) if timeline.is_some() => {
-                        hidden |= a.recovery.iter().any(|r| r.get("stderr").is_some());
+                        hidden |= a.has_diagnostics();
                         Intent::Start(Box::new(visible(a)))
                     }
                     _ => intent.clone(),

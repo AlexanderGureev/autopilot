@@ -15,7 +15,7 @@ impl State {
 
     // Validate the entire proposed edit on preview, commit and replay. Consent
     // concerns withdrawal of this generation only, never the new file.
-    pub(crate) fn replacement(
+    pub(in crate::core) fn replacement(
         &self,
         old: &Plan,
         new: &Plan,
@@ -27,7 +27,14 @@ impl State {
             let Some(next) = after.jobs.iter().find(|j| j.job_id == *id) else {
                 continue;
             };
-            if job.generation == next.generation || !self.issued(id) {
+            if job.generation == next.generation {
+                continue;
+            }
+            // Even a workflow without external actions can have released its consumers.
+            if matches!(self.status(id), Some(Status::Succeeded { .. })) {
+                return Err(format!("{id}: already succeeded"));
+            }
+            if !self.issued(id) {
                 continue;
             }
 
@@ -98,9 +105,6 @@ impl State {
         }
         if self.mode != Mode::Stopped || self.closed() {
             return Err(format!("{id}: stop and reconcile before --replace"));
-        }
-        if matches!(self.status(id), Some(Status::Succeeded { .. })) {
-            return Err(format!("{id}: already succeeded"));
         }
         for other in &queue.jobs {
             if self.issued(&other.job_id) && queue.dependencies(other)?.contains(id) {

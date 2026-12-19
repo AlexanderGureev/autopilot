@@ -2,6 +2,7 @@ use super::{
     Add, Catalog, HEAVY, Map, Names, PROJECT, Session, actions, answer, automatic, begin, drive,
     empty, ensure, failed, heavy, out, restart, select, send, settle, workflows,
 };
+use crate::app::delivery::Stage;
 use crate::app::{Answer, Event, Outcome, Phase::*, Status, Turn};
 use serde_json::{Value, json};
 
@@ -141,7 +142,33 @@ fn compilation(seed: u64) -> Result<(), String> {
     let mut s = begin(&c, manual())?;
     settle(&mut s, seed)?;
     answer(&mut s, Answer::Approve)?;
+    let audit_status = |s: &Session, stage, status: &str| {
+        ensure(
+            s.inspect("J1", "run", false)?.delivery.is_some_and(|d| {
+                d.stage == stage && d.checks.get("J1/audit/read").is_some_and(|v| v == status)
+            }),
+            "nested candidate audit missing from delivery",
+        )
+    };
+    audit_status(&s, Stage::Prepared, "running")?;
+    drive(&mut s, seed, |s, a, phase| {
+        Some(if phase == Execute {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    audit_status(&s, Stage::Rejected, "failed")?;
+    restart(&mut s)?;
+    let key = s.state.requests().keys().next().ok_or("missing retry")?;
+    ensure(
+        s.show(key).unwrap().delivery == s.inspect("J1", "run", false)?.delivery,
+        "retry lacks candidate comparison",
+    )?;
+    audit_status(&s, Stage::Waiting, "blocked")?;
+    answer(&mut s, Answer::Approve)?;
     settle(&mut s, seed)?;
+    audit_status(&s, Stage::Included, "succeeded")?;
     let read = s.state.latest("J1/audit/read").unwrap();
     ensure(
         s.exit_code() == 0
@@ -359,8 +386,8 @@ fn returns(seed: u64) -> Result<(), String> {
             s.exit_code() == 0 && edits.len() == 2 && actions(&s, Capture).len() == 2,
             "external not repaired",
         )?;
-        let data: Value = serde_json::from_slice(
-            &crate::app::protocol::request("/virtual", "run", edits[1]).unwrap(),
+        let data: Value = serde_json::to_value(
+            crate::app::protocol::request("/virtual", "run", edits[1]).unwrap(),
         )
         .unwrap();
         let f = &data["repair"][0];
@@ -465,7 +492,7 @@ inputs.question = { value = "Confirm?" }"#,
         .delivery
         .ok_or("no delivery from forwarded input")?;
     ensure(
-        shown.stage == crate::app::delivery::Stage::Waiting,
+        shown.stage == Stage::Waiting,
         "forwarded approval not waiting",
     )?;
     answer(&mut approvals, Answer::Reject)?;
@@ -473,7 +500,7 @@ inputs.question = { value = "Confirm?" }"#,
         approvals
             .inspect("J1", "run", false)?
             .delivery
-            .is_some_and(|d| d.stage == crate::app::delivery::Stage::Rejected),
+            .is_some_and(|d| d.stage == Stage::Rejected),
         "forwarded rejection lost",
     )?;
     let key = shown.attempt_id.ok_or("missing confirmed attempt")?;
@@ -489,7 +516,7 @@ inputs.question = { value = "Confirm?" }"#,
     let past = approvals.inspect_attempt(&approvals.attempt(&key)?, "run", false, approvals.time());
     ensure(
         past.delivery.is_some_and(|v| {
-            v.stage == crate::app::delivery::Stage::Historical
+            v.stage == Stage::Historical
                 && v.comparison == shown.comparison
                 && v.candidate_sha == shown.candidate_sha
         }),
@@ -586,7 +613,11 @@ inputs.question = { value = "Confirm?" }"#,
             )?;
         } else if mode == "message" {
             ensure(
-                s.exit_code() == 0 && actions(&s, Resolve).is_empty(),
+                s.exit_code() == 0
+                    && actions(&s, Resolve).is_empty()
+                    && s.inspect("J1", "run", false)?.delivery.is_some_and(|d| {
+                        d.checks.get("J1/audit").is_some_and(|v| v == "succeeded")
+                    }),
                 "text interpreted as verdict",
             )?;
         } else {
@@ -605,8 +636,7 @@ inputs.question = { value = "Confirm?" }"#,
             );
             ensure(
                 before.delivery.is_some_and(|d| {
-                    d.stage == crate::app::delivery::Stage::Historical
-                        && d.candidate_sha.as_deref() == old.value.as_str()
+                    d.stage == Stage::Historical && d.candidate_sha.as_deref() == old.value.as_str()
                 }) && s.show(&first.request_id).is_none()
                     && s.show(&new.request_id).unwrap().delivery != pair,
                 "historical version or stale question",

@@ -601,9 +601,10 @@ impl State {
         let status = match (&request.kind, answer, gate) {
             (RequestKind::Question, Answer::Text(text), _) if !text.trim().is_empty() => {
                 let node = self.nodes.get_mut(id).unwrap();
-                node.context
-                    .evidence
-                    .push(json!({"question":request.message,"answer":text}));
+                node.context.evidence.push(Evidence::Answer {
+                    question: request.message.clone(),
+                    answer: text.clone(),
+                });
                 node.revision.batch = version;
                 node.revision.turn = Some(Turn::Answer {
                     request_id: key.into(),
@@ -928,10 +929,14 @@ impl State {
                 });
                 context.recover = false;
             }
-            context.evidence.push(json!({
-                "attemptId":attempt,"outcome":outcome,"log":diagnostics.directory,
-                "stderr":diagnostics.stderr,"artifacts":diagnostics.artifacts,"turn":action.turn
-            }));
+            context.evidence.push(Evidence::Attempt {
+                attempt_id: attempt.into(),
+                outcome: Box::new(outcome.clone()),
+                log: diagnostics.directory.clone(),
+                stderr: Some(diagnostics.stderr.clone()),
+                artifacts: diagnostics.artifacts.clone(),
+                turn: action.turn.clone(),
+            });
         }
 
         if plan.nodes[&id].check && action.work.as_ref().is_none_or(Work::producer) {

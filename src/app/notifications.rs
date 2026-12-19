@@ -303,7 +303,7 @@ impl Session {
             })
     }
 
-    pub(crate) fn restore_deliveries(&mut self, receipts: Map<Delivery>) -> Result<(), String> {
+    pub(crate) fn check_deliveries(&self, receipts: &Map<Delivery>) -> Result<(), String> {
         if self
             .receipts
             .iter()
@@ -320,6 +320,11 @@ impl Session {
         {
             return Err("unexpected delivery receipt".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn restore_deliveries(&mut self, receipts: Map<Delivery>) -> Result<(), String> {
+        self.check_deliveries(&receipts)?;
         self.receipts = receipts;
         Ok(())
     }
@@ -377,17 +382,12 @@ impl<'a> Journal<'a> {
         Ok(slots)
     }
 
-    pub fn new(
-        storage: &'a mut dyn super::Storage,
-        channels: Map<Channel>,
-        report: fn(&str),
-    ) -> Self {
+    pub fn new(storage: &'a mut dyn super::Storage, channels: Map<Channel>) -> Self {
         Self {
             storage,
             channels,
             dispatch: Dispatch::Wait,
             pending: Outbox::default(),
-            report,
         }
     }
 
@@ -444,7 +444,7 @@ impl<'a> Journal<'a> {
             Ok(()) => {
                 receipts.insert(key, delivery);
             }
-            Err(e) => (self.report)(&format!("notification {key}: delivery unknown ({e})")),
+            Err(e) => super::diagnostic(format_args!("notification {key}: delivery unknown ({e})")),
         }
     }
 }

@@ -124,17 +124,23 @@ fn inputs() -> Result<(), String> {
     ] {
         let mut s = if queued {
             let mut s = local(&c);
-            let edit = s.select(&c, &Inventory::default(), manual(name, args.clone()))?;
-            let mut plan = s.plan.propose(&s.state, &c, edit)?;
+            let edit = s.select(&c, &mut Inventory::default(), manual(name, args.clone()))?;
+            let mut proposal = s.plan.propose(&s.state, &c, edit)?;
             ensure(
                 s.history.is_empty() && s.plan.nodes.is_empty(),
                 "preview mutated queue",
             )?;
-            plan.input_artifacts
+            proposal
+                .plan
+                .input_artifacts
                 .insert("J1/doc".into(), "digest".into());
-            s.revise(&mut Memory::snapshot(&s).journal(), "run", plan, 0, || {
-                Ok(())
-            })?;
+            s.revise(
+                &mut Memory::snapshot(&s).journal(),
+                "run",
+                proposal,
+                0,
+                || Ok(()),
+            )?;
             s
         } else {
             let mut plan = c.plan("/virtual".into(), name, &args)?;

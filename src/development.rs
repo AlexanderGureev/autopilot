@@ -243,12 +243,7 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
         .filter(|(id, n)| {
             !n.check
                 && before[&snapshot].contains(*id)
-                && matches!(
-                    plan.definitions[&n.uses].operation,
-                    Operation::Command { .. }
-                        | Operation::Agent { .. }
-                        | Operation::External { .. }
-                )
+                && plan.definitions[&n.uses].operation.is_program()
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -446,7 +441,7 @@ pub(crate) fn routes(plan: &mut Plan) {
             None if id == &format!("{job}/@base") => vec![Checkout, PrepareBase],
             None if id == &format!("@cleanup/{job}") => vec![Cleanup],
             None if q.chains.get(job).is_some_and(|c| !c.writers.contains(id)) => {
-                vec![Copy, Prepare, CheckCopy, Execute, AcceptCopy]
+                vec![Copy, Prepare, Execute, AcceptCopy]
             }
             None if q.chains.contains_key(job) => vec![Author],
             None => vec![Execute],
@@ -688,16 +683,6 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
     let job = plan.job(id);
     let chain = || &q.chains[job];
     let next = |w: &Work, phase| Next::Continue(Work { phase, ..w.clone() });
-    let prepare = |w: &Work| {
-        next(
-            w,
-            if q.routes[id].contains(&Prepare) {
-                Prepare
-            } else {
-                Recheck
-            },
-        )
-    };
     let resolve = |w: Work, why: String| resolve(q, job, w, why);
     let repair = |why: String| Next::Repair(chain().snapshot.clone(), why);
     let phase = w.phase;
@@ -793,7 +778,7 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
             } = w.report.unwrap();
             Next::Finish(Outcome::Completed { message, outputs })
         }
-        Prepare | Copy | CheckCopy | Inspect | Verify | Resolve | Recheck => {
+        Prepare | Copy | Inspect | InspectCandidate | Verify | Resolve | Recheck => {
             let route = &q.routes[id];
             next(
                 &w,
@@ -803,7 +788,6 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
         Integrate | Seal => Next::Finish(Outcome::Failed {
             message: "Missing candidate evidence".into(),
         }),
-        InspectCandidate => prepare(&w),
         Confirm => completed("commit", &w.candidate, message),
         CheckCriteria => {
             let assignment = q.jobs.iter().find(|j| j.job_id == job).unwrap();

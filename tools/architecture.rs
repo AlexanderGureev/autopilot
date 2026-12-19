@@ -200,6 +200,21 @@ impl Imports<'_> {
             );
         }
 
+        let execution = matches!(
+            base.as_slice(),
+            [
+                "app",
+                "Storage"
+                    | "Journal"
+                    | "Runtime"
+                    | "Recovery"
+                    | "Intent"
+                    | "Commit"
+                    | "WriteCheck"
+                    | "WriteError",
+                ..
+            ]
+        );
         if owner == "process" {
             assert!(
                 !matches!(base.as_slice(), ["app", "steps", "Attempt", ..]),
@@ -207,20 +222,7 @@ impl Imports<'_> {
                 self.module
             );
             assert!(
-                !matches!(
-                    base.as_slice(),
-                    [
-                        "app",
-                        "Plan"
-                            | "Queue"
-                            | "Session"
-                            | "Runtime"
-                            | "Recovery"
-                            | "Storage"
-                            | "Intent",
-                        ..
-                    ]
-                ),
+                !execution && !matches!(base.as_slice(), ["app", "Plan" | "Queue" | "Session", ..]),
                 "{}: process adapters take one assigned action, got {parts:?}",
                 self.module
             );
@@ -228,15 +230,12 @@ impl Imports<'_> {
 
         if owner == "cli" {
             assert!(
-                !matches!(
-                    base.as_slice(),
-                    [
-                        "app",
-                        "Storage" | "Journal" | "Runtime" | "Recovery" | "Intent",
-                        ..
-                    ] | ["app", "work", "Environment" | "Workspace" | "Programs", ..]
-                ),
-                "{}: use application operations, not {parts:?}",
+                !execution
+                    && !matches!(
+                        base.as_slice(),
+                        ["app", "work", "Environment" | "Workspace" | "Programs", ..]
+                    ),
+                "{}: use application operations for {parts:?}",
                 self.module
             );
         }
@@ -288,6 +287,7 @@ impl Imports<'_> {
                                     | "simulation"
                                     | "storage"
                                     | "installation"
+                                    | "notify"
                             ) && layer == "app",
                         "forbidden import {} -> {target}",
                         self.module

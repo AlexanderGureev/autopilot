@@ -78,3 +78,28 @@ impl From<Error> for String {
         }
     }
 }
+
+// Diagnostics and terminal notifications share stderr. Never wait for a
+// stopped reader, or let a broken pipe panic in the middle of a transition.
+pub(crate) fn write_stderr(text: &str) -> Result<(), String> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::Write;
+
+    let mut output = std::io::stderr().lock();
+    let flags = fcntl_getfl(&output).map_err(|e| e.to_string())?;
+    fcntl_setfl(&output, flags | OFlags::NONBLOCK).map_err(|e| e.to_string())?;
+    let result = output.write_all(text.as_bytes());
+    fcntl_setfl(&output, flags).map_err(|e| e.to_string())?;
+    result.map_err(|e| e.to_string())
+}
+
+pub(crate) fn diagnostic(message: impl std::fmt::Display) {
+    let mut text = message.to_string();
+    text.retain(|c| c == '\n' || !c.is_control());
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // An unavailable diagnostic stream cannot report its own failure.
+    // Notification channels instead record the result of write_stderr.
+    let _ = write_stderr(&text);
+}

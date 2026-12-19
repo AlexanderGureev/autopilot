@@ -254,13 +254,7 @@ pub(crate) fn preflight(
             .chain(route.is_none().then_some(None));
         for phase in phases {
             let action = plan.assignment(id, phase);
-            if !matches!(
-                action.operation,
-                super::Operation::Agent { .. }
-                    | super::Operation::External { .. }
-                    | super::Operation::Command { .. }
-            ) || !checked.insert(action.uses.clone())
-            {
+            if !action.operation.is_program() || !checked.insert(action.uses.clone()) {
                 continue;
             }
 

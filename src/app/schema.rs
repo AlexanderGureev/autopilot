@@ -2,7 +2,7 @@
 use super::{
     Plan,
     activity::Line,
-    control::{Report, RevisionData},
+    control::{Report, Revision},
     events::Entry,
     history::History,
     inspection::Inspection,
@@ -25,8 +25,9 @@ pub(crate) fn result(command: &str) -> Option<Value> {
         }
         "queue" | "wait" | "watch" | "pause" => json!(generator.subschema_for::<Summary>()),
         "run" => json!(generator.subschema_for::<Report>()),
+        "available" => json!(generator.subschema_for::<super::sources::Available>()),
         "plan" => json!(generator.subschema_for::<Plan>()),
-        "add" | "move" | "remove" => json!(generator.subschema_for::<RevisionData>()),
+        "add" | "move" | "remove" => json!(generator.subschema_for::<Revision>()),
         "inspect" => json!(generator.subschema_for::<Inspection>()),
         "inbox" => json!(generator.subschema_for::<Vec<InboxItem>>()),
         "show" => json!(generator.subschema_for::<QuestionView>()),

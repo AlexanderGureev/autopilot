@@ -134,6 +134,90 @@ fn decode<T: DeserializeOwned>(path: &Path, data: &[u8]) -> io::Result<T> {
     Ok(serde_json::from_str(&text)?)
 }
 
+// A JSON value accepted at a port must retain its full nesting budget and
+// number representation inside a receipt, an action and the journal. Store
+// it as an independent JSON document, just like an inline workflow input.
+pub(super) fn pack(value: &mut serde_json::Value) -> Result<(), String> {
+    *value = serde_json::to_string(value)
+        .map_err(|e| e.to_string())?
+        .into();
+    Ok(())
+}
+
+pub(super) fn unpack(value: &mut serde_json::Value) -> Result<(), String> {
+    *value = crate::core::json_value(value.as_str().ok_or("invalid stored JSON value")?)?;
+    Ok(())
+}
+
+pub(super) type Convert = fn(&mut serde_json::Value) -> Result<(), String>;
+
+pub(super) fn convert_outcome(
+    outcome: &mut super::Outcome,
+    convert: Convert,
+) -> Result<(), String> {
+    if let super::Outcome::Completed { outputs, .. } = outcome {
+        outputs.values_mut().try_for_each(convert)?;
+    }
+    Ok(())
+}
+
+pub(super) fn convert_turn(turn: &mut super::Turn, convert: Convert) -> Result<(), String> {
+    if let super::Turn::Repair {
+        previous_outputs, ..
+    } = turn
+    {
+        for output in previous_outputs.values_mut() {
+            convert(&mut output.value)?;
+        }
+    }
+    Ok(())
+}
+
+impl super::Event {
+    pub(super) fn convert_outputs(&mut self, convert: Convert) -> Result<(), String> {
+        if let Self::Finished { outcome, .. } | Self::Reconciled { outcome, .. } = self {
+            convert_outcome(outcome, convert)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn publish_result(dir: &Path, run: &str, event: &super::Event) -> Result<(), String> {
+    let mut saved = event.clone();
+    saved.convert_outputs(pack)?;
+    publish(&dir.join("result"), &(run, saved)).map_err(|e| e.to_string())
+}
+
+pub(crate) fn process_result(
+    dir: &Path,
+    run: &str,
+    attempt: &str,
+) -> Result<Option<super::Event>, String> {
+    let Some((id, result)) = read::<(String, super::Event)>(&dir.join("result"))
+        .map_err(|e| format!("reconcile {attempt}: {e}"))?
+    else {
+        return Ok(None);
+    };
+    if id != run {
+        return Err("wrong run in process receipt".into());
+    }
+    if let super::Event::Finished {
+        attempt_id,
+        mut outcome,
+        diagnostics,
+    } = result
+        && attempt_id == attempt
+    {
+        convert_outcome(&mut outcome, unpack)?;
+        return Ok(Some(super::Event::Reconciled {
+            attempt_id,
+            outcome,
+            diagnostics,
+        }));
+    }
+    Err("wrong result receipt".into())
+}
+
 // A process can die before publishing its result. Bind the freshly created
 // directory to the run and attempt before exposing it to the executor.
 pub(crate) fn attempt_owner(run: &str, key: &str, device: u64, inode: u64) -> String {

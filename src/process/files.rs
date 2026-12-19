@@ -127,7 +127,7 @@ impl Drop for Copies {
                 Ok(())
             }) && e.kind() != io::ErrorKind::NotFound
             {
-                eprintln!("remove {}: {e}", path.display());
+                crate::app::diagnostic(format_args!("remove {}: {e}", path.display()));
             }
         }
     }

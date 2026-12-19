@@ -1,7 +1,9 @@
 use super::{
     Binding, Catalog, Document, Edition, Error, Map, Names, Proof, Source, Target, Values,
 };
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
 
 #[derive(Default, Clone)]
 pub(crate) struct Documents {
@@ -36,12 +38,47 @@ pub(crate) struct Record {
     pub edition: Option<Edition>,
 }
 
+impl Record {
+    fn assignment_problem(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<String> {
+        self.problem
+            .clone()
+            .or_else(|| queue.material_change(job, &self.revision, self.edition.as_ref()))
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Inventory {
     pub provenance: String,
     pub items: Map<Record>,
     pub accepted: Map<Proof>,
     pub alias: Option<fn(&str, &str) -> bool>,
+}
+
+// Only source metadata crosses the listing boundary. In particular neither
+// the input fields nor the body of a specification are part of this response.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Available {
+    source: String,
+    target: Option<Target>,
+    items: Vec<Item>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    source: String,
+    key: String,
+    revision: String,
+    provenance: String,
+    references: Names,
+    problem: Option<String>,
+    document: Option<Document>,
+    job_id: Option<String>,
+    workflow: Option<String>,
+    generation: Option<usize>,
+    changed: bool,
+    title: Option<String>,
+    path: Option<String>,
 }
 
 impl Source {
@@ -57,7 +94,7 @@ impl Source {
 }
 
 impl Inventory {
-    pub fn validate(&self, source: &Source, target: Option<&Target>) -> Result<(), String> {
+    fn validate(&self, source: &Source, target: Option<&Target>) -> Result<(), String> {
         let adapter = Adapter::get(&source.adapter)?;
         let managed = adapter.protected.is_some();
         let provenance = match target {
@@ -145,31 +182,57 @@ impl Inventory {
         name: &str,
         catalog: &Catalog,
         workflow: &str,
-    ) {
-        let delivery = catalog.requires_assignment(workflow);
-        let fields = catalog.config.sources[name].fields();
+    ) -> Result<(), String> {
+        let source = &catalog.config.sources[name];
+        self.validate(source, queue.target.as_ref())?;
+        if workflow != source.workflow {
+            catalog
+                .check_bindings(source, workflow)
+                .map_err(|e| format!("{} → {workflow}: {e}", source.workflow))?;
+        }
+
+        let fields = source.fields();
+        let inputs = &catalog.workflow(workflow)?.contract.inputs;
+        for item in self
+            .items
+            .values_mut()
+            .filter(|item| item.problem.is_none())
+        {
+            item.problem = fields.iter().find_map(|(port, from)| {
+                let Some(value) = item.fields.get(from) else {
+                    return Some(format!("input.{port}: missing field {from}"));
+                };
+                let schema = &inputs[port];
+                if schema.artifact() && item.document.as_ref().is_none_or(|d| value != &d.path) {
+                    return Some(format!("input.{port} requires verified bytes"));
+                }
+                schema.validate(value).err().map(|e| {
+                    let route = if workflow == source.workflow {
+                        workflow.to_owned()
+                    } else {
+                        format!("{} → {workflow}", source.workflow)
+                    };
+                    format!("{route} input.{port}: {e}")
+                })
+            });
+        }
 
         // Resolve unavailable chains before the automatic selection. Cycles
         // among usable records are checked by the same compiler as --after.
+        let delivery = catalog.requires_assignment(workflow);
+        let mut problems = Map::new();
         loop {
-            let mut problems = Map::new();
+            let prior = problems.len();
             for (key, item) in &self.items {
-                if item.problem.is_some() {
+                if item.problem.is_some() || problems.contains_key(key) {
                     continue;
                 }
                 for dep in &item.references {
                     let record = self.items.get(dep);
                     let problem = if let Some(job) = queue.producer(name, dep) {
-                        let assigned = job.source.as_ref().unwrap();
-                        let revision = record.map_or(&assigned.revision, |r| &r.revision);
                         queue
-                            .incompatibility(
-                                job,
-                                workflow,
-                                revision,
-                                &fields,
-                                item.edition.is_some(),
-                            )
+                            .incompatibility(job, workflow, &fields, item.edition.is_some())
+                            .or_else(|| record.and_then(|r| r.assignment_problem(queue, job)))
                             .map(|why| {
                                 format!(
                                     "{why}, requires {workflow}, {} assigned {}",
@@ -185,6 +248,9 @@ impl Inventory {
                     } else if self.accepted.contains_key(dep) {
                         (!delivery)
                             .then(|| format!("archive cannot supply the result of {workflow}"))
+                    } else if let Some(chain) = problems.get(dep) {
+                        problems.insert(key.clone(), format!("{key} → {chain}"));
+                        break;
                     } else if let Some(record) = record {
                         record.problem.clone()
                     } else {
@@ -196,18 +262,22 @@ impl Inventory {
                     }
                 }
             }
-            if problems.is_empty() {
+            if problems.len() == prior {
                 break;
             }
-            for (key, why) in problems {
-                self.items.get_mut(&key).unwrap().problem = Some(why);
-            }
         }
+        for (key, why) in problems {
+            self.items.get_mut(&key).unwrap().problem = Some(why);
+        }
+        Ok(())
     }
 
     pub fn excluded(&self, queue: &super::Queue, name: &str, key: &str) -> Option<String> {
         if let Some(job) = queue.producer(name, key) {
-            return Some(format!("assigned {}", job.job_id));
+            return Some(match self.items[key].assignment_problem(queue, job) {
+                Some(why) => format!("assigned {}: {why}", job.job_id),
+                None => format!("assigned {}", job.job_id),
+            });
         }
         if queue.retired.get(name).is_some_and(|set| set.contains(key)) {
             return Some("already issued and removed".into());
@@ -215,18 +285,49 @@ impl Inventory {
         self.items[key].problem.clone()
     }
 
-    pub fn summary(&self, name: &str, queue: &super::Queue) -> Value {
-        let items: Vec<_> = self.items.iter().map(|(key, item)| {
-            let job = queue.producer(name, key);
-            let problem = item.problem.clone().or_else(||job.is_none().then(||self.excluded(queue,name,key)).flatten());
-            json!({"source":name, "key":key, "revision":item.revision, "provenance":self.provenance,
-                "references":item.references, "problem":problem, "document":item.document,
-                "jobId":job.map(|j| &j.job_id), "workflow":job.map(|j| &j.workflow),
-                "generation":job.map(|j|j.generation),
-                "changed":job.and_then(|j|j.source.as_ref()).is_some_and(|s|s.revision != item.revision),
-                "title":item.edition.as_ref().and_then(Edition::title), "path":item.fields.get("path")})
-        }).collect();
-        json!({"source": name, "target":queue.target, "items":items})
+    pub fn summary(&self, name: &str, queue: &super::Queue) -> Available {
+        let items = self
+            .items
+            .iter()
+            .map(|(key, item)| {
+                let job = queue.producer(name, key);
+                let change = job
+                    .and_then(|j| queue.material_change(j, &item.revision, item.edition.as_ref()));
+                let changed = change.is_some();
+                Item {
+                    source: name.into(),
+                    key: key.clone(),
+                    revision: item.revision.clone(),
+                    provenance: self.provenance.clone(),
+                    references: item.references.clone(),
+                    problem: if job.is_some() {
+                        item.problem.clone().or(change)
+                    } else {
+                        self.excluded(queue, name, key)
+                    },
+                    document: item.document.clone(),
+                    job_id: job.map(|j| j.job_id.clone()),
+                    workflow: job.map(|j| j.workflow.clone()),
+                    generation: job.map(|j| j.generation),
+                    changed,
+                    title: item
+                        .edition
+                        .as_ref()
+                        .and_then(Edition::title)
+                        .map(str::to_owned),
+                    path: item
+                        .fields
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }
+            })
+            .collect();
+        Available {
+            source: name.into(),
+            target: queue.target.clone(),
+            items,
+        }
     }
 }
 

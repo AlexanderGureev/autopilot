@@ -433,7 +433,9 @@ fn managed() {
     delivery::verify_timeout(&Sandbox::new());
     delivery::lost_receipt(&Sandbox::new());
     runtime::boundaries();
-    delivery::timeout(&Sandbox::new());
+    for lookup in [false, true] {
+        delivery::timeout(&Sandbox::new(), lookup);
+    }
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
     agents(&Sandbox::new());
@@ -1109,17 +1111,23 @@ inputs.file={from="approve.subject"}
         let hash = run["data"]["state"]["nodes"]["make"]["outputs"]["file"]["artifact"]
             .as_str()
             .unwrap();
-        fs::write(
-            dir.home
-                .path()
-                .join(".local/state/autopilot")
-                .join(id)
-                .join("artifacts")
-                .join(hash),
-            "forged",
-        )
-        .unwrap();
+        let stored = dir
+            .home
+            .path()
+            .join(".local/state/autopilot")
+            .join(id)
+            .join("artifacts")
+            .join(hash);
+        fs::write(&stored, "forged").unwrap();
+        let error = dir.cli(&["answer", q, "--approve"], 1);
+        assert_eq!(error["error"]["code"], "storage");
+        assert_eq!(
+            dir.cli(&["inbox", "--run", id], 0)["data"][0]["requestId"],
+            q
+        );
+        fs::write(&stored, "original").unwrap();
         dir.cli(&["answer", q, "--approve"], 0);
+        fs::write(&stored, "forged").unwrap();
         let result = dir.cli(&["resume"], 1);
         // The saved output is now checked before committing the consumer's
         // assignment. There must be no send attempt or replacement question.
@@ -1251,13 +1259,20 @@ sleep 120 unless -e "ok";
 fn invalid_provider(dir: &Sandbox) {
     fs::create_dir(dir.root.path().join("no-tools")).unwrap();
     let path = dir.root.path().join("no-tools/claude");
-    dir.write("no-tools/claude",r#"#!/usr/bin/perl
-use JSON::PP;
-if ($ARGV[0] eq "--help") { print "--print --output-format stream-json --verbose --json-schema --resume";exit }
+    dir.write("no-tools/claude",concat!(include_str!("common/provider.pl"), r#"
 my $q=decode_json(do {local $/;<STDIN>})->{request};
 my $node=$q->{nodeId};
 if ($node eq "oversized"){ $|=1; print "x" x (8*1024*1024+1); sleep 60; exit; }
 if ($node eq "broken"){ print "not-json";exit; }
+if ($node eq "ambiguous" || $node eq "mismatch" || $node eq "nested") {
+    my $reply={response=>{status=>"completed",message=>"ok",outputs=>{accepted=>JSON::PP::true}}};
+    $reply->{status}="failed" if $node eq "ambiguous";
+    print encode_json({type=>"system",subtype=>"init",session_id=>"other"}),"\n" if $node eq "mismatch";
+    my $result={type=>"result",session_id=>$node,structured_output=>$reply};
+    $result->{parent_tool_use_id}="child" if $node eq "nested";
+    print encode_json($result);
+    exit;
+}
 if ($node eq "different" && !exists $q->{answer}){
     print encode_json({type=>"result",session_id=>"previous",structured_output=>{status=>"blocked",message=>"next?"}});
     exit;
@@ -1290,7 +1305,7 @@ if ($q->{nodeId} eq "busy") {
 }
 my $keys=$q->{nodeId} eq "bad"?'"accepted":false,"accepted":true':'"accepted":true';
 print '{"type":"result","session_id":"shared","structured_output":{"status":"completed","message":"ok","outputs":{'.$keys.'}}}';
-"#);
+"#));
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     dir.write(
         "autopilot.toml",
@@ -1452,6 +1467,9 @@ uses="other@1"
     let cases = [
         ("empty", "invalid provider session ID"),
         ("broken", "malformed JSON"),
+        ("ambiguous", "ambiguous provider response"),
+        ("mismatch", "different provider session"),
+        ("nested", "missing Claude result"),
         ("extra", "expected outputs"),
         ("wrong", "expected boolean"),
         ("oversized", "exceeds"),
@@ -1517,14 +1535,15 @@ uses="other@1"
     );
     dir.write(
         "no-tools/codex",
-        r#"#!/usr/bin/perl
-use JSON::PP;
-if ($ARGV[-1] eq "--help") {print "--json --output-schema resume";exit}
-local $/; <STDIN>;
+        concat!(include_str!("common/provider.pl"), r#"
+my $node=decode_json(do {local $/; <STDIN>})->{request}{nodeId};
 my $bad='{"status":"completed","message":"ok","outputs":{"accepted":false,"accepted":true}}';
-print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"one"},
-    {type=>"item.completed",item=>{type=>"agent_message",text=>$bad}},{type=>"turn.completed"});
-"#,
+my $good='{"status":"completed","message":"ok","outputs":{"accepted":true}}';
+my $msg={type=>"item.completed",item=>{type=>"agent_message",text=>$node eq "bad"?$bad:$good}};
+print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$node},$msg,{type=>"turn.completed"});
+print encode_json($msg) if $node eq "late";
+print encode_json({type=>"turn.completed"}) if $node eq "double";
+"#),
     );
     fs::set_permissions(
         dir.root.path().join("no-tools/codex"),
@@ -1533,8 +1552,128 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"one"},
     .unwrap();
     let project = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
     dir.write("autopilot.toml", &project.replace("claude", "codex"));
+    dir.write(
+        "workflows/duplicate.toml",
+        r#"version=1
+[[nodes]]
+id="bad"
+uses="provider@1"
+[[nodes]]
+id="late"
+uses="provider@1"
+[[nodes]]
+id="double"
+uses="provider@1"
+"#,
+    );
     let bad = dir.cli(&["run", "--workflow", "duplicate"], 1);
-    assert_eq!(bad["data"]["state"]["nodes"]["bad"]["status"], "failed");
+    for node in ["bad", "late", "double"] {
+        assert_eq!(
+            bad["data"]["state"]["nodes"][node]["status"], "failed",
+            "{node}"
+        );
+    }
+    dir.cli(
+        &["stop", "--abandon", "--run", bad["runId"].as_str().unwrap()],
+        4,
+    );
+
+    // Only real provider streams show a session-loss packet contradicting a
+    // tool call or a result. Starting a fresh session would repeat the effect.
+    for provider in ["codex", "claude"] {
+        dir.write(&format!("no-tools/{provider}"), concat!(include_str!("common/provider.pl"), r#"
+my $q=decode_json(do {local $/; <STDIN>})->{request};
+my $id=$q->{nodeId};
+my $reply={status=>"blocked",message=>"go?"};
+if ($id eq "value") {
+    my $obj={'$serde_json::private::Number'=>"payload-marker"};
+    $reply={response=>{status=>"completed",message=>"published",outputs=>{obj=>$obj}}};
+}
+if (exists $q->{answer}) {
+    open my $file,">>",$id or die;
+    print $file "effect\n";
+    close $file or die;
+    my $lost={code=>"session_not_found"};
+    if ($codex) {
+        print encode_json({type=>"item.completed",item=>{type=>"command_execution",exit_code=>0}}),"\n";
+        print encode_json({type=>"turn.failed",error=>$lost});
+    } elsif ($id eq "tool") {
+        print encode_json({type=>"assistant",message=>{content=>[{type=>"tool_use",name=>"Edit"}]}}),"\n";
+        print encode_json({type=>"result",session_id=>$id,is_error=>JSON::PP::true,error=>$lost});
+    } else {
+        print encode_json({type=>"result",session_id=>$id,error=>$lost,structured_output=>$reply});
+    }
+    exit 1;
+}
+if ($codex) {
+    print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
+        {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($reply)}},{type=>"turn.completed"});
+} else {
+    print encode_json({type=>"result",session_id=>$id,structured_output=>$reply});
+}
+"#));
+    }
+    // The raw provider frames and visible logs must agree on what is
+    // presentation text, even for objects containing a numeric marker key.
+    dir.write(
+        "workflows/packet.toml",
+        "version=1\n[[nodes]]\nid='value'\nuses='packet@1'",
+    );
+    for provider in ["codex", "claude"] {
+        dir.write(
+            "autopilot.toml",
+            &format!(
+                "{project}\n[operations.'packet@1']\nkind='agent'\nexecutor='{provider}'\ninstruction='read'\noutputs.obj={{type='object'}}"
+            ),
+        );
+        dir.start(&["run", "--workflow", "packet"]).wait(0);
+        let logs = dir.cli(&["logs", "value"], 0);
+        assert_eq!(logs["data"][0]["line"], "published", "{provider}: {logs}");
+        assert!(!logs.to_string().contains("payload-marker"));
+    }
+    fs::remove_file(dir.root.path().join("workflows/packet.toml")).unwrap();
+
+    dir.write(
+        "autopilot.toml",
+        &format!(
+            "{project}\n[operations.'cmd@1']\nkind='agent'\nexecutor='codex'\ninstruction='go'"
+        ),
+    );
+    dir.write(
+        "workflows/lost.toml",
+        r#"version=1
+[[nodes]]
+id="exec"
+uses="cmd@1"
+[[nodes]]
+id="tool"
+uses="provider@1"
+[[nodes]]
+id="reply"
+uses="provider@1"
+"#,
+    );
+    let blocked = dir.cli(&["run", "--workflow", "lost"], 3);
+    let id = blocked["runId"].as_str().unwrap();
+    for key in blocked["data"]["state"]["requests"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        dir.cli(&["answer", key, "--text", "go", "--run", id], 0);
+    }
+    let bad = dir.cli(&["resume", "--run", id], 1);
+    for node in ["exec", "tool", "reply"] {
+        assert_eq!(
+            fs::read_to_string(dir.root.path().join(node)).unwrap(),
+            "effect\n",
+            "{node}"
+        );
+        assert_eq!(
+            bad["data"]["state"]["nodes"][node]["reason"], "inconsistent provider session loss",
+            "{node}"
+        );
+    }
 }
 
 // Only concurrent CLI processes can release the driver lease between the
@@ -1673,6 +1812,17 @@ argv=["/usr/bin/perl","-e","alarm 10; mkdir 'started' or die; until(-e 'go'){sel
         "version=1\n[[nodes]]\nid='hold'\nuses='hold@1'",
     );
     let (_reader, mut writer) = UnixStream::pair().unwrap();
+    // Backpressure applies to both the preflight plan and the notification.
+    writer.set_nonblocking(true).unwrap();
+    loop {
+        match writer.write(&[0; 4096]) {
+            Ok(n) => assert!(n > 0),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("fill descriptor: {e}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+
     let output = OwnedFd::from(writer.try_clone().unwrap());
     let mut child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
         .args(["run", "--workflow", "hold", "--json"])
@@ -1687,18 +1837,25 @@ argv=["/usr/bin/perl","-e","alarm 10; mkdir 'started' or die; until(-e 'go'){sel
         .unwrap();
 
     until(|| dir.root.path().join("started").exists());
-    writer.set_nonblocking(true).unwrap();
-    loop {
-        match writer.write(&[0; 4096]) {
-            Ok(n) => assert!(n > 0),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(e) => panic!("fill descriptor: {e}"),
-        }
-    }
-    writer.set_nonblocking(false).unwrap();
     dir.write("go", "");
     until(|| child.try_wait().unwrap().is_some());
     assert!(child.wait().unwrap().success());
+
+    // A disconnected diagnostic reader must not turn an ordinary input
+    // error into a Rust panic.
+    let (reader, output) = std::io::pipe().unwrap();
+    drop(reader);
+    let failure = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+        .args(["plan", "--workflow", "absent"])
+        .current_dir(dir.root.path())
+        .env_clear()
+        .env("HOME", dir.home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(output)
+        .status()
+        .unwrap();
+    assert_eq!(failure.code(), Some(2));
 
     let status = dir.cli(&["status", "--workflow", "hold"], 0);
     assert_eq!(status["data"]["state"], "succeeded");

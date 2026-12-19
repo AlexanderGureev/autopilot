@@ -82,6 +82,7 @@ maxRepairs = 1 у автора разрешает один общий возвр
 В [sources.documents] укажите adapter = "files", directory, workflow и inputs.
 Для текста задайте from = "text", для artifact — "file", для имени — "path".
 При нескольких источниках обязателен --source. Просмотр читает файлы полностью.
+В available проверьте problem. --all пропускает неподходящие записи с причиной.
   ap available --source documents
   ap add --source documents --all --dry-run
   ap add --source documents --all
@@ -146,6 +147,7 @@ accept-criteria по показанным номерам и паре комми�
 В проекте --workflow выбирает прямой процесс в корне. Для plan, simulate, run
 и ручного add укажите каждый вход один раз через --input имя=значение.
 Строка после первого = передаётся буквально, для чисел и объектов нужен JSON.
+На значение порта допускается до 127 вложенных объектов и массивов.
 Для artifact передайте путь к файлу от корня. Схемы видны в ap get workflows ИМЯ.
 Без --workflow команды plan, simulate и run относятся к очереди проекта.
 В autopilot.toml версии 2 по умолчанию execution.queueWorkspace = "local".

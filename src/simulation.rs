@@ -61,18 +61,18 @@ impl Runtime for Simulation {
     }
 
     fn site(
-        &self,
+        &mut self,
         plan: &Plan,
         action: &crate::app::Action,
         _: Option<&str>,
-    ) -> Result<crate::app::Site, String> {
+    ) -> Result<Option<crate::app::Site>, String> {
         let mut place = site(plan, action);
         if let crate::app::Launch::Program { program, .. } = &mut place.launch
             && let Some(path) = self.programs.get(program)
         {
             program.clone_from(path);
         }
-        Ok(place)
+        Ok(Some(place))
     }
 
     fn release(&mut self, _: &str) -> Result<(), String> {
@@ -330,7 +330,7 @@ impl Memory {
     }
 
     fn journal(&mut self) -> Journal<'_> {
-        Journal::new(self, Self::channels(), |e| eprintln!("{e}"))
+        Journal::new(self, Self::channels())
     }
 
     fn snapshot(session: &Session) -> Self {
@@ -391,12 +391,10 @@ impl Storage for Memory {
     fn append(
         &mut self,
         _: &str,
-        _: &Plan,
-        v: usize,
-        r: &Record,
-        _: bool,
+        commit: crate::app::Commit<'_>,
         check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
+        let r = commit.record;
         if matches!(r.event, Event::Admit { .. })
             && let Some(race) = self.before_admission.take()
         {
@@ -422,7 +420,7 @@ impl Storage for Memory {
         if self.reject {
             return Err(WriteError::Storage("write refused".into()));
         }
-        if v != self.records.len() {
+        if commit.before.history.len() != self.records.len() {
             return Err(WriteError::Conflict(
                 "Курсор изменён другим клиентом".into(),
             ));

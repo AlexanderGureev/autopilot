@@ -338,13 +338,7 @@ impl Catalog {
             let id = &node.id;
             let def = &self.definitions[&node.uses];
             if let Some(value) = &node.timeout {
-                if !matches!(
-                    def.operation,
-                    Operation::Command { .. }
-                        | Operation::External { .. }
-                        | Operation::Agent { .. }
-                ) && !def.role.is_some_and(Role::timed)
-                {
+                if !def.operation.is_program() && !def.role.is_some_and(Role::timed) {
                     return Err(format!("{id}.timeout requires a managed program"));
                 }
                 let ms = duration_ms(value).ok_or_else(|| {

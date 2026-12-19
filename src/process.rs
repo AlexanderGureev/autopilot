@@ -165,7 +165,7 @@ impl Running {
         let mut copies = files::Copies::default();
         let mut prepared = action.clone();
         copies.prepare(&workspace, &store, &runtime.run_id, &mut prepared)?;
-        let mut request = protocol::request(&site.workspace, &runtime.run_id, &prepared);
+        let request = protocol::request(&site.workspace, &runtime.run_id, &prepared);
 
         let def = &action.assignment;
         let artifacts = def
@@ -186,19 +186,23 @@ impl Running {
             &(&runtime.run_id, &action.attempt_id),
         )?;
 
-        let mut provider = None;
-        let command = if let Operation::Agent { executor, .. } = &def.operation {
+        let (command, request, provider) = if let Operation::Agent { executor, .. } = &def.operation
+        {
             let selected = *runtime
                 .providers
                 .get(executor)
                 .ok_or_else(|| io::Error::other(format!("unsupported executor {executor}")))?;
-            provider = Some(selected);
-            selected.command(program, action, &directory, request.as_mut().unwrap())?
+            let (cmd, bytes) = selected.command(program, action, &directory, request.unwrap())?;
+            (cmd, Some(bytes), Some(selected))
         } else {
             let argv = def.operation.argv().unwrap();
             let mut cmd = Command::new(program);
             cmd.args(&argv[1..]);
-            cmd
+            (
+                cmd,
+                request.as_ref().map(serde_json::to_vec).transpose()?,
+                None,
+            )
         };
 
         // Register the process group before allowing either probes or exec.
@@ -607,22 +611,22 @@ fn join(pipe: Pipe) -> Result<(), String> {
 impl Drop for Running {
     fn drop(&mut self) {
         if let Err(e) = self.kill_group() {
-            eprintln!("stop process group: {e}");
+            crate::app::diagnostic(format_args!("stop process group: {e}"));
         }
         if let Stage::Running(child) = &mut self.stage
             && let Err(e) = child.wait()
         {
-            eprintln!("wait for program: {e}");
+            crate::app::diagnostic(format_args!("wait for program: {e}"));
         }
         if let Err(e) = self.anchor.wait() {
-            eprintln!("wait for group leader: {e}");
+            crate::app::diagnostic(format_args!("wait for group leader: {e}"));
         }
         if let Err(e) = self.finish_guard() {
-            eprintln!("process guardian: {e}");
+            crate::app::diagnostic(format_args!("process guardian: {e}"));
         }
         for worker in self.pipes.drain(..) {
             if let Err(e) = join(worker) {
-                eprintln!("pipe worker: {e}");
+                crate::app::diagnostic(format_args!("pipe worker: {e}"));
             }
         }
     }
@@ -790,8 +794,7 @@ impl Programs for Processes<'_> {
             if self.root.join("attempts").is_symlink() || directory.is_symlink() {
                 return Err("unsafe attempt directory".into());
             }
-            receipt::publish(&directory.join("result"), &(&self.run_id, &event))
-                .map_err(|e| e.to_string())?;
+            receipt::publish_result(&directory, &self.run_id, event)?;
         }
 
         Ok(poll)
@@ -841,26 +844,8 @@ impl Programs for Processes<'_> {
             }
             files::recover_copies(&directory, Path::new(workspace)).map_err(error)?;
         }
-        if let Some((run, result)) =
-            receipt::read::<(String, Event)>(&directory.join("result")).map_err(error)?
-        {
-            if run != self.run_id {
-                return Err("wrong run in process receipt".into());
-            }
-            if let Event::Finished {
-                attempt_id,
-                outcome,
-                diagnostics,
-            } = result
-                && attempt_id == attempt
-            {
-                return Ok(Some(Event::Reconciled {
-                    attempt_id,
-                    outcome,
-                    diagnostics,
-                }));
-            }
-            return Err("wrong result receipt".into());
+        if let Some(result) = receipt::process_result(&directory, &self.run_id, attempt)? {
+            return Ok(Some(result));
         }
 
         let evidence = |name: &str| -> Result<bool, String> {
@@ -946,7 +931,7 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
     };
 
     if let Err(e) = start() {
-        eprintln!("launch: {e}");
+        crate::app::diagnostic(format_args!("launch: {e}"));
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS

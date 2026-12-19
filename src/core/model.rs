@@ -139,6 +139,13 @@ pub(crate) enum Task {
 }
 
 impl Operation {
+    pub fn is_program(&self) -> bool {
+        match self {
+            Self::Command { .. } | Self::External { .. } | Self::Agent { .. } => true,
+            Self::Local | Self::Approval | Self::Workflow { .. } => false,
+        }
+    }
+
     pub fn argv(&self) -> Option<&[String]> {
         match self {
             Self::Command { argv } | Self::External { argv } => Some(argv),
@@ -226,8 +233,29 @@ pub(crate) struct Action {
     pub reason: String,
     pub turn: Turn,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recovery: Vec<Value>,
+    pub recovery: Vec<Evidence>,
     pub session: Option<String>,
+}
+
+// A fresh session receives prior attempts and the owner's explicit answers.
+// The transcript keeps the same typed outcomes and turns as the journal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Evidence {
+    Answer {
+        question: String,
+        answer: String,
+    },
+    Attempt {
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+        outcome: Box<Outcome>,
+        log: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
+        artifacts: Map<String>,
+        turn: Turn,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

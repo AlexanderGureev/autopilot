@@ -5,8 +5,8 @@ use std::cell::RefCell;
 
 use super::{Memory, Simulation};
 use crate::app::{
-    Answer, Build, Catalog, Delivery, Error, Map, Plan, Record, Recovery, Runtime, Session,
-    Storage, Target, WriteError,
+    Answer, Build, Catalog, Delivery, Error, Map, Plan, Recovery, Runtime, Session, Storage,
+    Target, WriteError,
     activity::Open,
     control::{Change, Host, Operator, Registry, Reply, Request},
     runs::{Address, Destination, Entry, Selection, Use},
@@ -176,11 +176,11 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
         return Err("stale edit reached storage".into());
     }
 
-    let Reply::Edited(next) = screen.change(Some((ID, edit.after.revision)), first("J1"))? else {
+    let Reply::Edited(next) = screen.change(Some((ID, edit.after().revision)), first("J1"))? else {
         return Err("missing second revision".into());
     };
-    if next.before != edit.after
-        || next.after.jobs[0].job_id != "J1"
+    if next.change.before != edit.change.after
+        || next.after().jobs[0].job_id != "J1"
         || cli.journal.borrow().records.len() != cursor + 1
     {
         return Err("queue views diverged".into());
@@ -204,15 +204,10 @@ impl Storage for Client<'_> {
     fn append(
         &mut self,
         id: &str,
-        plan: &Plan,
-        version: usize,
-        record: &Record,
-        closed: bool,
+        commit: crate::app::Commit<'_>,
         check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
-        self.journal
-            .borrow_mut()
-            .append(id, plan, version, record, closed, check)
+        self.journal.borrow_mut().append(id, commit, check)
     }
 }
 
@@ -315,7 +310,7 @@ impl Host for Client<'_> {
     }
 
     fn journal<'a>(&self, db: &'a mut Self) -> crate::app::Journal<'a> {
-        crate::app::Journal::new(db, Map::new(), |e| eprintln!("{e}"))
+        crate::app::Journal::new(db, Map::new())
     }
 
     fn deliver_answer(&self, _: &Self, _: &str, _: usize, _: usize) -> Result<(), String> {
@@ -390,9 +385,9 @@ pub(super) fn confirm(
     else {
         return Err("missing preview".into());
     };
-    super::public("add", &preview.data)?;
+    super::public("add", &preview)?;
     let mut add = add;
-    add.confirmation = preview.data.confirmation.clone();
+    add.confirmation = preview.confirmation().map(str::to_owned);
     let commit = || Change::Add {
         add: add.clone(),
         preview: false,
@@ -421,7 +416,15 @@ pub(super) fn confirm(
     let Reply::Edited(actual) = screen.change(observed, commit())? else {
         return Err("missing edit".into());
     };
-    if preview.after != actual.after || screen.journal.borrow().records.len() != version + 1 {
+    let saved = super::public("add", &actual)?;
+    if saved.get("plan").is_some()
+        || saved.get("confirmation").is_some()
+        || saved["queue"].get("catalog").is_some()
+        || saved["queue"]["jobs"] != saved["change"]["jobs"]
+    {
+        return Err("expected committed queue metadata only".into());
+    }
+    if preview.after() != actual.after() || screen.journal.borrow().records.len() != version + 1 {
         return Err("preview differs from committed revision".into());
     }
     Ok(())

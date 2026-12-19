@@ -117,7 +117,7 @@ pub(super) fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), Str
 }
 
 pub(super) fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
-    change(s, c, s.select(c, &inventory(), a)?)
+    change(s, c, s.select(c, &mut inventory(), a)?)
 }
 
 fn composition(c: &Catalog) -> Result<Session, String> {
@@ -920,7 +920,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
         change(&mut s, &c, first())?;
         let q = s.plan.queue.as_ref().unwrap();
         ensure(
-            s.plan == preview
+            s.plan == preview.plan
                 && q.jobs[0].job_id == "J6"
                 && q.order == ["J2", "J3", "J5", "J6"]
                 && q.audits["M1-1"].group == ["J2", "J3"],
@@ -932,7 +932,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
             after: Names::from(["J5".into()]),
             ..add(&["010"])
         };
-        let edit = s.select(&c, &inventory(), invalid())?;
+        let edit = s.select(&c, &mut inventory(), invalid())?;
         let cursor = s.history.len();
         ensure(
             s.plan.propose(&s.state, &c, edit).is_err()
@@ -1183,9 +1183,9 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
                     ..Default::default()
                 },
             );
-            let again = s.select(&c, &updated, add(&["010"]))?;
+            let again = s.select(&c, &mut updated, add(&["010"]))?;
             ensure(
-                s.plan.propose(&s.state, &c, again)? == s.plan,
+                s.plan.propose(&s.state, &c, again)?.plan == s.plan,
                 "duplicate after delivery during audit",
             )?;
             ensure(!s.state.issued("J5"), "early next group")?;
@@ -1641,8 +1641,8 @@ pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> 
         files: Map::from([(path.into(), text)]),
         ..Default::default()
     };
-    let items = specs::read("spec/actual", &source, &Names::new(), Some("initial"));
-    let edit = session.select(c, &items, add(&["010"]))?;
+    let mut items = specs::read("spec/actual", &source, &Names::new(), Some("initial"));
+    let edit = session.select(c, &mut items, add(&["010"]))?;
     change(&mut session, c, edit)?;
     send(
         &mut session,
@@ -1972,7 +1972,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
     let edit = renamed.select(
         c,
-        &inventory(),
+        &mut inventory(),
         Add {
             workflow: Some("implement".into()),
             replace: true,
@@ -2006,7 +2006,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     new.references.insert("009a".into());
     let edit = changed.select(
         c,
-        &fresh,
+        &mut fresh,
         Add {
             replace: true,
             with_deps: true,
@@ -2026,7 +2026,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         .iter()
         .map(|a| a.action.clone())
         .collect::<Vec<_>>();
-    let edit = s.select(c, &inventory(), add(&["abcd0001"]))?;
+    let edit = s.select(c, &mut inventory(), add(&["abcd0001"]))?;
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(&mut db.journal(), "run", next.clone(), 0, || Ok(()))?;
     ensure(
@@ -2579,12 +2579,7 @@ fn answer_capacity(project: &str, workflow: &str) -> Result<(), String> {
     );
     let slots = Journal::reserve(7, s.history[seq - 1].notifications.len())?;
     let mut worker = db.read("run")?;
-    worker.deliver_answer(
-        &mut Journal::new(&mut db, channels, |e| eprintln!("{e}")),
-        "run",
-        seq,
-        slots,
-    )?;
+    worker.deliver_answer(&mut Journal::new(&mut db, channels), "run", seq, slots)?;
     let notices = db.read("run")?.summary("run", true, 1002).notifications;
     let delivered = |name: &str| {
         notices
@@ -2657,7 +2652,7 @@ uses="run@1"
     runtime.pending.insert((2100, String::new()), Event::Stop);
     s.execute(
         &mut runtime,
-        &mut crate::app::Journal::new(&mut db, channels, |e| eprintln!("{e}")),
+        &mut crate::app::Journal::new(&mut db, channels),
         "run",
         Event::Begin {
             run_id: "run".into(),
@@ -2723,7 +2718,7 @@ uses="run@1"
     );
     recovered.execute(
         &mut restarted,
-        &mut crate::app::Journal::new(&mut stored, available, |e| eprintln!("{e}")),
+        &mut crate::app::Journal::new(&mut stored, available),
         "run",
         Event::Resume,
     )?;
@@ -2756,7 +2751,7 @@ uses="run@1"
     );
     waiting.execute(
         &mut runtime,
-        &mut crate::app::Journal::new(&mut db, channels, |e| eprintln!("{e}")),
+        &mut crate::app::Journal::new(&mut db, channels),
         "run",
         Event::Begin {
             run_id: "run".into(),

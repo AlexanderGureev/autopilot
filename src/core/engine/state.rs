@@ -1,5 +1,4 @@
 use super::super::model::*;
-use serde_json::Value;
 
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct SessionOwner {
@@ -10,7 +9,7 @@ pub(super) struct SessionOwner {
 #[derive(Default, Debug, PartialEq, Clone)]
 pub(super) struct Context {
     pub session: Option<SessionOwner>,
-    pub evidence: Vec<Value>,
+    pub evidence: Vec<Evidence>,
     pub recover: bool,
 }
 

@@ -4,7 +4,7 @@ pub(crate) mod control;
 pub(crate) mod delivery;
 mod error;
 pub(crate) mod events;
-pub(crate) use error::{Error, WriteError};
+pub(crate) use error::{Error, WriteError, diagnostic, write_stderr};
 pub(crate) mod history;
 pub(crate) mod inspection;
 pub(crate) mod materials;
@@ -34,6 +34,20 @@ pub(crate) enum WriteCheck<'a> {
     Scope(&'a dyn Fn() -> Result<(), WriteError>),
 }
 
+// The application owns the material dependencies of a decision. Storage
+// receives its expected revision and the facts it must publish atomically.
+pub(crate) struct Commit<'a> {
+    pub before: &'a Session,
+    pub record: &'a Record,
+    state: &'a State,
+}
+
+impl Commit<'_> {
+    pub fn closed(&self) -> bool {
+        self.state.closed()
+    }
+}
+
 pub(crate) trait Storage {
     fn read(&self, id: &str) -> Result<Session, String>;
     fn sync(&self, id: &str, session: &mut Session) -> Result<(), String>;
@@ -41,10 +55,7 @@ pub(crate) trait Storage {
     fn append(
         &mut self,
         run: &str,
-        plan: &Plan,
-        version: usize,
-        record: &Record,
-        closed: bool,
+        commit: Commit<'_>,
         check: WriteCheck<'_>,
     ) -> Result<(), WriteError>;
 }
@@ -85,7 +96,6 @@ pub(crate) struct Journal<'a> {
     dispatch: Dispatch,
     channels: Map<Channel>,
     pending: Outbox,
-    report: fn(&str),
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -137,6 +147,10 @@ impl Site {
 }
 
 pub(crate) enum Poll {
+    Prepared {
+        attempt_id: String,
+        site: Result<Site, String>,
+    },
     Gate(String),
     Ready(Box<Event>),
     Pending,
@@ -159,7 +173,13 @@ pub(crate) trait Runtime {
     fn monotonic(&self) -> Instant {
         Instant::now()
     }
-    fn site(&self, plan: &Plan, action: &Action, previous: Option<&str>) -> Result<Site, String>;
+    // A deferred lookup reports Poll::Prepared. Only the driver can admit it.
+    fn site(
+        &mut self,
+        plan: &Plan,
+        action: &Action,
+        previous: Option<&str>,
+    ) -> Result<Option<Site>, String>;
     fn available(&self, _: &Action) -> bool {
         true
     }
@@ -238,8 +258,8 @@ impl Session {
 
     pub fn extend(&mut self, records: Vec<Record>) -> Result<(), String> {
         for record in records {
-            self.commit(record.time, record.event.clone(), |_, _, actual, _| {
-                if *actual != record {
+            self.commit(record.time, record.event.clone(), |actual| {
+                if *actual.record != record {
                     return Err(WriteError::Storage(format!(
                         "replay mismatch at {}",
                         record.time
@@ -304,7 +324,7 @@ impl Session {
         &mut self,
         time: u64,
         event: Event,
-        save: impl FnOnce(&Plan, usize, &Record, bool) -> Result<(), WriteError>,
+        save: impl FnOnce(Commit<'_>) -> Result<(), WriteError>,
     ) -> Result<Instant, Error> {
         if self.history.last().is_some_and(|r| r.time > time) {
             return Err(Error::Runtime("non-monotonic time".into()));
@@ -318,7 +338,11 @@ impl Session {
         self.history
             .try_reserve(1)
             .map_err(|e| Error::Runtime(e.to_string()))?;
-        save(&self.plan, self.history.len(), &record, state.closed())?;
+        save(Commit {
+            before: self,
+            record: &record,
+            state: &state,
+        })?;
         let committed = Instant::now();
 
         self.active_ms = durations;
@@ -372,17 +396,30 @@ impl Session {
             return Ok(false);
         }
 
-        let action = action.clone();
-        let previous = self.previous_workspace(&action);
-        let site = runtime
-            .site(&self.plan, &action, previous)
-            .map_err(Error::Runtime)?;
+        let previous = self.previous_workspace(action);
+        if let Some(site) = runtime
+            .site(&self.plan, action, previous)
+            .map_err(Error::Runtime)?
+        {
+            self.admit(runtime, db, id, attempt_id, site)?;
+        }
+        Ok(true)
+    }
+
+    fn admit(
+        &mut self,
+        runtime: &mut impl Runtime,
+        db: &mut Journal,
+        id: &str,
+        attempt_id: String,
+        site: Site,
+    ) -> Result<(), Error> {
         let now = runtime.now().map_err(Error::Runtime)?;
         match self.apply_checked(
             db,
             id,
             Event::Admit {
-                attempt_id,
+                attempt_id: attempt_id.clone(),
                 site: site.clone(),
             },
             now,
@@ -396,22 +433,23 @@ impl Session {
                         db,
                         id,
                         Event::Finished {
-                            attempt_id: action.attempt_id,
+                            attempt_id,
                             outcome,
                             diagnostics,
                         },
                         now,
                     )?;
                 } else {
+                    let action = self.state.assigned(&attempt_id).unwrap();
                     runtime
-                        .start(&self.plan, &action, &site, admitted)
+                        .start(&self.plan, action, &site, admitted)
                         .map_err(Error::Runtime)?;
                 }
             }
             Err(Error::Conflict(_)) => db.storage.sync(id, self).map_err(Error::Storage)?,
             Err(error) => return Err(error),
         }
-        Ok(true)
+        Ok(())
     }
 
     fn release_reservation(
@@ -492,9 +530,8 @@ impl Session {
             }
 
             let time = self.time().max(now);
-            match self.commit(time, event.clone(), |plan, v, record, closed| {
-                db.storage
-                    .append(id, plan, v, record, closed, std::mem::take(&mut check))
+            match self.commit(time, event.clone(), |commit| {
+                db.storage.append(id, commit, std::mem::take(&mut check))
             }) {
                 Err(Error::Conflict(_))
                     if !self.history.is_empty()
@@ -732,6 +769,15 @@ impl Session {
             }
 
             match poll {
+                Poll::Prepared { attempt_id, site } => {
+                    wake |= self.state.verifications().next().is_some();
+                    if !self.state.paused()
+                        && self.state.pending(&attempt_id)
+                        && !self.state.withdrawn(&attempt_id)
+                    {
+                        self.admit(runtime, db, id, attempt_id, site.map_err(Error::Runtime)?)?;
+                    }
+                }
                 Poll::Gate(attempt) => {
                     // Admit permits preparation. A completed probe cannot itself
                     // release the program, even if it finished while paused.

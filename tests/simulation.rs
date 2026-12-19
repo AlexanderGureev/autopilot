@@ -1417,6 +1417,10 @@ elsif($args!~/diff|ls-files/){die $args}
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
     let listing = dir.cli(&["available"], 0);
+    validate(
+        &dir.cli(&["get", "available"], 0)["data"]["resultSchema"],
+        &listing,
+    );
     let items = listing["data"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5);
     assert_eq!(items[4]["key"], "099");

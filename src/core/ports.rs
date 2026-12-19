@@ -229,30 +229,55 @@ impl Field {
 }
 
 pub(crate) fn json_value(text: &str) -> Result<Value, String> {
+    json_with_envelope(text, 0)
+}
+
+// serde_json accepts 127 nested containers. Count a protocol's fixed layers
+// separately so a valid port can be passed through a request and returned.
+pub(crate) fn json_with_envelope(text: &str, layers: usize) -> Result<Value, String> {
     // With arbitrary precision serde_json passes a number to serde as a
     // single-entry map. Namespace real strings before deserialization so
     // user keys, including escaped ones, cannot impersonate that map.
     let prefixed = text.contains('$') || text.contains(r"\u");
     let mut protected = String::new();
-    if prefixed {
+    if prefixed || layers != 0 {
+        let mut depth = 0usize;
         let mut quoted = false;
-        let mut chars = text.chars();
-        while let Some(ch) = chars.next() {
-            protected.push(ch);
-            if quoted && ch == '\\' {
-                if let Some(escaped) = chars.next() {
-                    protected.push(escaped);
+        let mut start = 0;
+        let mut bytes = text.bytes().enumerate();
+        while let Some((i, b)) = bytes.next() {
+            match b {
+                b'\\' if quoted => {
+                    bytes.next();
                 }
-            } else if ch == '"' {
-                quoted = !quoted;
-                if quoted {
-                    protected.push('_');
+                b'"' => {
+                    quoted = !quoted;
+                    if quoted && prefixed {
+                        protected.push_str(&text[start..=i]);
+                        protected.push('_');
+                        start = i + 1;
+                    }
                 }
+                b'[' | b'{' if !quoted => {
+                    depth += 1;
+                    if depth > 127 + layers {
+                        return Err("JSON nesting limit exceeded".into());
+                    }
+                }
+                b']' | b'}' if !quoted => depth = depth.checked_sub(1).ok_or("malformed JSON")?,
+                _ => {}
             }
         }
+        if prefixed {
+            protected.push_str(&text[start..]);
+        }
     }
-
-    serde_json::from_str::<Field>(if prefixed { &protected } else { text })
-        .map_err(|_| "malformed JSON")?
-        .checked(prefixed)
+    let mut decoder = serde_json::Deserializer::from_str(if prefixed { &protected } else { text });
+    if layers != 0 {
+        // The complete document was bounded above, including escaped quotes.
+        decoder.disable_recursion_limit();
+    }
+    let field = Field::deserialize(&mut decoder).map_err(|_| "malformed JSON")?;
+    decoder.end().map_err(|_| "malformed JSON")?;
+    field.checked(prefixed)
 }

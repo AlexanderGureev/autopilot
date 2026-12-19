@@ -4,7 +4,6 @@ use super::{Mode, QueueWorkspace, Record, Status, delivery::GitResult, view::Sum
 use crate::core::{Job, Replacement, Request as Question};
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::Value;
 
 use super::runs::{self, Destination, Entry, Route, Selection, Use};
 use super::{
@@ -178,18 +177,56 @@ pub(crate) enum Reply {
     Edited(Box<Revision>),
     Report(u8, Box<Report>),
     Snapshot(Box<Summary>),
-    Available(Value),
-}
-
-pub(crate) struct Revision {
-    pub before: Queue,
-    pub after: Queue,
-    pub started: bool,
-    pub preview: bool,
-    pub data: RevisionData,
+    Available(super::sources::Available),
 }
 
 #[derive(Serialize, JsonSchema)]
+pub(crate) struct Revision {
+    #[serde(skip)]
+    pub started: bool,
+    pub change: Delta,
+    #[serde(flatten)]
+    pub result: RevisionResult,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum RevisionResult {
+    Preview {
+        plan: Box<Plan>,
+        confirmation: String,
+    },
+    Applied {
+        #[serde(serialize_with = "serialize_listing")]
+        #[schemars(with = "Listing")]
+        queue: Box<Queue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request: Option<Box<Question>>,
+    },
+}
+
+// Only the preview includes the full plan. A committed edit returns metadata.
+fn serialize_listing<S: serde::Serializer>(q: &Queue, serializer: S) -> Result<S::Ok, S::Error> {
+    Listing::new(q).serialize(serializer)
+}
+
+impl Revision {
+    pub fn after(&self) -> &Queue {
+        match &self.result {
+            RevisionResult::Preview { plan, .. } => plan.queue.as_ref().expect("queue preview"),
+            RevisionResult::Applied { queue, .. } => queue,
+        }
+    }
+
+    pub fn confirmation(&self) -> Option<&str> {
+        match &self.result {
+            RevisionResult::Preview { confirmation, .. } => Some(confirmation),
+            RevisionResult::Applied { .. } => None,
+        }
+    }
+}
+
+#[derive(PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Listing {
     pub jobs: Vec<Job>,
@@ -207,20 +244,6 @@ pub(crate) struct Delta {
     pub before: Listing,
     #[serde(flatten)]
     pub after: Listing,
-}
-
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RevisionData {
-    pub change: Delta,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Plan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub confirmation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub queue: Option<Listing>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request: Option<Question>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -283,6 +306,18 @@ pub(crate) struct Reader<D> {
 }
 
 impl<H: Host> Operator<'_, H> {
+    fn check_workspace(&self, workspace: &str) -> Result<(), Error> {
+        if self.host.workspace()? != workspace {
+            return Err(Error::Request("Только чтение вне каталога проекта".into()));
+        }
+        Ok(())
+    }
+
+    pub fn writable(&self, session: &Session) -> bool {
+        authorize(self.host.executor()).is_ok()
+            && self.check_workspace(&session.plan.workspace).is_ok()
+    }
+
     fn journal<'a>(&self, db: &'a mut H::Database) -> Journal<'a> {
         self.host.journal(db).with_driver(self.outbox)
     }
@@ -359,8 +394,8 @@ impl<H: Host> Operator<'_, H> {
             return Err(Error::Conflict("Изменился выбранный запуск".into()));
         }
         *self.run_id = Some(a.id.clone());
-        if !matches!(usage, Use::Read | Use::Preview) && self.host.workspace()? != a.workspace {
-            return Err(Error::Request("Только чтение вне каталога проекта".into()));
+        if !matches!(usage, Use::Read | Use::Preview) {
+            self.check_workspace(&a.workspace)?;
         }
 
         if !transferred {
@@ -390,15 +425,15 @@ impl<H: Host> Operator<'_, H> {
             let changed = match self.host.sources() {
                 Ok(current) => current != q.catalog,
                 Err(e) => {
-                    eprintln!("{}", String::from(e));
+                    super::diagnostic(String::from(e));
                     true
                 }
             };
             if changed {
-                eprintln!(
+                super::diagnostic(format_args!(
                     "Очередь {} использует сохранённые autopilot.toml и workflows. Для новых определений создайте новую очередь.",
                     a.id
-                );
+                ));
             }
         }
 
@@ -484,23 +519,16 @@ impl<H: Host> Operator<'_, H> {
         self.saved(Use::Read, run, workflow)
     }
 
-    fn report(&self, session: &Session, id: &str, live: bool) -> Result<Reply, Error> {
-        let status = session
-            .snapshot(
-                id,
-                live,
-                super::now().map_err(Error::Runtime)?,
-                Some(self.host.output()),
-            )
-            .located()?;
+    fn report(&self, session: Session, id: &str, live: bool) -> Result<Reply, Error> {
+        let status = session.observed_summary(id, live, self.host.output())?;
         Ok(Reply::Report(
             session.exit_code(),
             Box::new(Report {
                 git_result: status.git_result.clone(),
                 state: session.run_details(),
                 status,
-                plan: session.plan.clone(),
-                history: session.history.clone(),
+                plan: session.plan,
+                history: session.history,
             }),
         ))
     }
@@ -580,7 +608,7 @@ impl<H: Host> Operator<'_, H> {
             )?;
             drop(lease);
             if matches!(event, Event::Resume | Event::Cancel) {
-                return self.report(&session, &id, false);
+                return self.report(session, &id, false);
             }
         } else {
             session.apply(
@@ -597,22 +625,17 @@ impl<H: Host> Operator<'_, H> {
                 }
                 if event == Event::Cancel {
                     let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                    return self.report(&session, &id, live);
+                    return self.report(session, &id, live);
                 }
             }
         }
 
         let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-        Ok(Reply::Snapshot(Box::new(
-            session
-                .snapshot(
-                    &id,
-                    live,
-                    super::now().map_err(Error::Runtime)?,
-                    Some(self.host.output()),
-                )
-                .located()?,
-        )))
+        Ok(Reply::Snapshot(Box::new(session.observed_summary(
+            &id,
+            live,
+            self.host.output(),
+        )?)))
     }
 
     fn control(&mut self, run: Option<String>) -> Result<Reader<H::Database>, Error> {
@@ -633,7 +656,7 @@ impl<H: Host> Operator<'_, H> {
                 return Err(Error::Conflict("Право ведения занято".into()));
             }
             db.sync(id, &mut session).map_err(Error::Storage)?;
-            return self.report(&session, id, true);
+            return self.report(session, id, true);
         };
 
         let mut runtime = self.host.runtime(id)?;
@@ -651,7 +674,7 @@ impl<H: Host> Operator<'_, H> {
             *self.run_id = Some(id.into());
         }
         started?;
-        self.report(&session, id, false)
+        self.report(session, id, false)
     }
 
     pub fn execute(
@@ -709,7 +732,7 @@ impl<H: Host> Operator<'_, H> {
                 return Err(Error::Request(format!("conflict with active run {id}")));
             }
             let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-            return self.report(&session, &id, live);
+            return self.report(session, &id, live);
         }
 
         let id = new_id()?;
@@ -762,43 +785,35 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let q = session.plan.queue.as_ref().unwrap();
-        let inventory = |name: Option<&str>, workflow: Option<&str>| {
+        let inventory = |name: Option<&str>| {
             let (name, source) = catalog.source(name).map_err(Error::Request)?;
-            let mut items =
+            let items =
                 self.host
                     .inventory(source, q.target.as_ref(), session.history.is_empty())?;
-            let workflow = workflow.unwrap_or(&source.workflow);
-            catalog.workflow(workflow).map_err(Error::Request)?;
-            items.diagnose(q, name, &catalog, workflow);
             Ok::<_, Error>((name, items))
         };
         let change = match task {
             Task::Available(source) => {
-                let (name, items) = inventory(source.as_deref(), None)?;
+                let (name, mut items) = inventory(source.as_deref())?;
                 items
-                    .validate(&catalog.config.sources[name], q.target.as_ref())
+                    .diagnose(q, name, &catalog, &catalog.config.sources[name].workflow)
                     .map_err(Error::Request)?;
                 return Ok(Reply::Available(items.summary(name, q)));
             }
             Task::Queue => {
                 let live = !session.history.is_empty()
                     && db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                return Ok(Reply::Snapshot(Box::new(
-                    session
-                        .snapshot(
-                            &id,
-                            live,
-                            super::now().map_err(Error::Runtime)?,
-                            Some(self.host.output()),
-                        )
-                        .located()?,
-                )));
+                return Ok(Reply::Snapshot(Box::new(session.observed_summary(
+                    &id,
+                    live,
+                    self.host.output(),
+                )?)));
             }
             Task::Plan => return Ok(Reply::Plan(Box::new(session.plan))),
             Task::Run => {
                 if session.state.begun() {
                     let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                    return self.report(&session, &id, live);
+                    return self.report(session, &id, live);
                 }
                 return self.start(&mut db, &id, session, observe);
             }
@@ -808,35 +823,38 @@ impl<H: Host> Operator<'_, H> {
         let adding = matches!(change, Change::Add { .. });
         let mut excluded = Map::new();
         let mut confirmation = None;
-        let mut inventory_version = Value::Null;
+        let mut inventory_version = None;
         let edit = match change {
             Change::Add { mut add, .. } => {
                 confirmation = add.confirmation.take();
-                let items = if add.keys.is_empty() && !add.all {
-                    Inventory::default()
+                let (listing, mut items) = if add.keys.is_empty() && !add.all {
+                    (None, Inventory::default())
                 } else {
-                    let (name, items) = inventory(add.source.as_deref(), add.workflow.as_deref())?;
-                    if add.all {
-                        inventory_version = items.summary(name, q);
-                        excluded = items
-                            .items
-                            .keys()
-                            .filter_map(|k| {
-                                items.excluded(q, name, k).map(|reason| (k.clone(), reason))
-                            })
-                            .collect();
-                    }
-                    items
+                    let (name, items) = inventory(add.source.as_deref())?;
+                    (add.all.then_some(name), items)
                 };
-                session
-                    .select(&catalog, &items, add)
-                    .map_err(Error::Request)?
+                let edit = session
+                    .select(&catalog, &mut items, add)
+                    .map_err(Error::Request)?;
+                if let Some(name) = listing {
+                    if usage == Use::Preview || confirmation.is_some() {
+                        inventory_version = Some(items.summary(name, q));
+                    }
+                    excluded = items
+                        .items
+                        .keys()
+                        .filter_map(|k| {
+                            items.excluded(q, name, k).map(|reason| (k.clone(), reason))
+                        })
+                        .collect();
+                }
+                edit
             }
             Change::Move { key, before } => Edit::Move { key, before },
             Change::Remove { key, abandon } => Edit::Remove { key, abandon },
             _ => unreachable!(),
         };
-        let plan = session
+        let mut proposal = session
             .plan
             .propose(&session.state, &catalog, edit)
             .map_err(|reason| match Error::from(reason) {
@@ -845,15 +863,12 @@ impl<H: Host> Operator<'_, H> {
                 }
                 other => other,
             })?;
-        let plan = plan.inspect_inputs()?;
+        proposal.plan = proposal.plan.inspect_inputs()?;
+        let plan = &proposal.plan;
         let after = plan.queue.as_ref().unwrap();
         let started = session.state.begun();
         let preview = usage == Use::Preview;
-        let before = q.clone();
-        let review = session
-            .state
-            .replacement(&session.plan, &plan)
-            .map_err(Error::Request)?;
+        let review = &proposal.review;
         let mut delta = Delta {
             replacement: review.clone(),
             excluded,
@@ -865,55 +880,38 @@ impl<H: Host> Operator<'_, H> {
         } else {
             None
         };
-        let token = super::receipt::digest(
-            &serde_json::to_vec(&(
-                &id,
-                &target,
-                &plan,
-                &definitions,
-                &inventory_version,
-                &review,
-            ))
-            .map_err(|e| Error::Runtime(e.to_string()))?,
-        );
-        if confirmation.is_some_and(|expected| expected != token) {
+        let token = || {
+            serde_json::to_vec(&(&id, &target, plan, &definitions, &inventory_version, review))
+                .map(|bytes| super::receipt::digest(&bytes))
+                .map_err(|e| Error::Runtime(e.to_string()))
+        };
+        if let Some(expected) = confirmation
+            && expected != token()?
+        {
             return Err(Error::Conflict(
                 "Изменились входы или очередь, повторите предпросмотр".into(),
             ));
         }
-        if adding && started && !preview && !session.state.paused() {
-            notify();
+        if preview {
+            let confirmation = token()?;
+            return Ok(Reply::Edited(Box::new(Revision {
+                started,
+                change: delta,
+                result: RevisionResult::Preview {
+                    plan: Box::new(proposal.plan),
+                    confirmation,
+                },
+            })));
         }
 
-        let (after, data) = if preview {
-            let after = after.clone();
-            let data = RevisionData {
-                change: delta,
-                plan: Some(plan),
-                confirmation: Some(token),
-                queue: None,
-                request: None,
-            };
-            (after, data)
-        } else {
-            if adding && started && plan != session.plan && review.is_none() {
-                runs::preflight(&plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
+        let changed = after.revision != q.revision;
+        if adding && started && changed && review.is_none() {
+            runs::preflight(plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
+            if !session.state.paused() {
+                notify();
             }
-            if session.history.is_empty() && plan == session.plan {
-                return Ok(Reply::Edited(Box::new(Revision {
-                    before,
-                    after: after.clone(),
-                    started,
-                    preview,
-                    data: RevisionData {
-                        change: delta,
-                        plan: None,
-                        confirmation: None,
-                        queue: Some(Listing::new(after)),
-                        request: None,
-                    },
-                })));
-            }
+        }
+        if changed {
             if session.history.is_empty() {
                 self.create(&mut db, &id, &mut session, selected.previous)?;
             }
@@ -922,12 +920,12 @@ impl<H: Host> Operator<'_, H> {
             let live = started && db.driver(&id).map_err(Error::Storage)?.is_none();
             let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
             let creating = session.history.is_empty();
-            session.revise(&mut self.journal(&mut db), &id, plan, now, || {
+            session.revise(&mut self.journal(&mut db), &id, proposal, now, || {
                 let conflict = |e: Error| super::WriteError::Conflict(String::from(e));
-                if (creating || definitions.is_some())
-                    && &self.host.sources().map_err(conflict)?
-                        != definitions.as_ref().unwrap_or(&catalog.sources)
-                    || self.target(&root).map_err(conflict)? != target
+                if self.target(&root).map_err(conflict)? != target
+                    || (creating || definitions.is_some())
+                        && &self.host.sources().map_err(conflict)?
+                            != definitions.as_ref().unwrap_or(&catalog.sources)
                 {
                     return Err(super::WriteError::Conflict(
                         "Изменились адрес очереди, база или определения".into(),
@@ -939,32 +937,26 @@ impl<H: Host> Operator<'_, H> {
             if creating && let Some(git) = &target {
                 self.host.ensure_base(&id, &root, git)?;
             }
-            let request = review.as_ref().and_then(|r| {
-                session
-                    .state
-                    .requests()
-                    .values()
-                    .find(|q| q.replacement.as_ref() == Some(r))
-            });
-            if request.is_some() {
-                delta.after = Listing::new(&before);
-            }
-            let data = RevisionData {
-                change: delta,
-                plan: None,
-                confirmation: None,
-                queue: Some(Listing::new(session.plan.queue.as_ref().unwrap())),
-                request: request.cloned(),
-            };
-            (session.plan.queue.unwrap(), data)
-        };
+        }
 
+        let request = delta.replacement.as_ref().and_then(|r| {
+            session
+                .state
+                .requests()
+                .values()
+                .find(|q| q.replacement.as_ref() == Some(r))
+        });
+        let applied = session.plan.queue.unwrap();
+        if request.is_some() {
+            delta.after = Listing::new(&applied);
+        }
         Ok(Reply::Edited(Box::new(Revision {
-            before,
-            after,
             started,
-            preview,
-            data,
+            change: delta,
+            result: RevisionResult::Applied {
+                queue: Box::new(applied),
+                request: request.cloned().map(Box::new),
+            },
         })))
     }
 }

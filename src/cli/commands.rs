@@ -83,7 +83,7 @@ pub(crate) fn execute(
     };
     let reply = operator.execute(request, launch, || {
         if machine {
-            eprintln!("{}", super::ACTIVE_QUEUE);
+            crate::app::diagnostic(super::ACTIVE_QUEUE);
         }
     })?;
 
@@ -108,7 +108,7 @@ pub(crate) fn execute(
             }
         }
         Reply::Edited(r) if !machine => Value::String(super::plan::addition(&r)),
-        Reply::Edited(r) => json!(r.data),
+        Reply::Edited(r) => json!(r),
         Reply::Report(code, data) => {
             if machine {
                 return Ok((code, json!(data)));
@@ -133,7 +133,7 @@ pub(crate) fn execute(
                 Value::String(summary(&data, true))
             }
         }
-        Reply::Available(data) => data,
+        Reply::Available(data) => json!(data),
     };
     Ok((0, data))
 }
@@ -162,7 +162,7 @@ fn read<H: Host>(
     let open = operator.host.output();
     let id = reader.id.clone();
     if !machine && matches!(command, Control::Logs { .. }) {
-        eprintln!("Команды и сообщения могут содержать секреты.");
+        crate::app::diagnostic(format_args!("Команды и сообщения могут содержать секреты."));
     }
     let status = |data: app::view::Summary| {
         if machine {
@@ -172,12 +172,21 @@ fn read<H: Host>(
         }
     };
     let data = match command {
-        Control::Watch { since, .. } => {
-            watch::watch(
+        Control::Watch { since, .. } if !super::terminal::interactive(machine) => {
+            super::stream(
+                "watch",
                 &id,
-                &mut reader,
                 machine,
-                since,
+                |data| summary(data, true),
+                |emit| reader.watch(since, open, || super::connected(200), emit),
+            )?;
+            Value::Null
+        }
+        Control::Watch { .. } => {
+            let writable = operator.writable(&reader.session);
+            watch::watch(
+                &mut reader,
+                writable,
                 |cmd, revision| observed(operator.host, &id, cmd, revision, None),
                 || operator.host.collect_answers(),
                 open,
@@ -200,7 +209,7 @@ fn read<H: Host>(
             ..
         } => {
             super::stream("logs", &id, machine, observation::line, |emit| {
-                reader.follow(&key, tail, open, super::connected, &mut |mut row| {
+                reader.follow(&key, tail, open, || super::connected(50), &mut |mut row| {
                     observation::log(&id, &mut row);
                     emit(row)
                 })

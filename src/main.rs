@@ -209,7 +209,9 @@ fn collect(preview: Option<&[&str]>) -> Vec<app::Build> {
             .collect())
     })
     .unwrap_or_else(|e| {
-        eprintln!("Очистка сборок пропущена: {e}. Повторите ap update");
+        app::diagnostic(format_args!(
+            "Очистка сборок пропущена: {e}. Повторите ap update"
+        ));
         Vec::new()
     })
 }
@@ -233,7 +235,7 @@ fn main() -> ExitCode {
         return match transfer.map_err(|e| e.to_string()).and_then(notify_answer) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                notify::diagnostic(&e);
+                app::diagnostic(&e);
                 ExitCode::FAILURE
             }
         };
@@ -249,7 +251,7 @@ fn main() -> ExitCode {
         {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("{e}");
+                app::diagnostic(e);
                 ExitCode::FAILURE
             }
         };
@@ -399,7 +401,7 @@ impl Host for Client {
     }
 
     fn journal<'a>(&self, db: &'a mut Self::Database) -> app::Journal<'a> {
-        app::Journal::new(db, channels(), notify::diagnostic)
+        app::Journal::new(db, channels())
     }
 
     fn collect_answers(&self) {
@@ -408,13 +410,13 @@ impl Host for Client {
             .retain_mut(|(child, _)| match child.try_wait() {
                 Ok(Some(status)) => {
                     if !status.success() {
-                        notify::diagnostic(&format!("notification worker: {status}"));
+                        app::diagnostic(format_args!("notification worker: {status}"));
                     }
                     false
                 }
                 Ok(None) => true,
                 Err(e) => {
-                    notify::diagnostic(&format!("notification: {e}"));
+                    app::diagnostic(format_args!("notification: {e}"));
                     false
                 }
             });

@@ -1,4 +1,5 @@
 """Git checkout bytes, worktree identity and real external/agent continuations."""
+import fcntl
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import time
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -82,7 +84,10 @@ def compare_screen(rid, q):
     assert "diff --git" not in text and "<<<<<<<" not in text
     master, slave = pty.openpty()
     try:
-        termios.tcsetwinsize(slave, (38, 76))
+        def resize(rows, cols):
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+        resize(38, 76)
         mode = termios.tcgetattr(slave)
         with subprocess.Popen([cli, "watch", "--run", rid], cwd=root, env=dict(env, NO_COLOR="1", TERM="xterm"),
                               stdin=slave, stdout=slave, stderr=slave) as child:
@@ -99,7 +104,7 @@ def compare_screen(rid, q):
                 os.write(master, b"?")
                 seen = read_until(expected)
                 assert b"diff --git" not in seen and b"<<<<<<<" not in seen
-                termios.tcsetwinsize(slave, (12, 29))
+                resize(12, 29)
                 os.write(master, b"jj")
                 read_until(["WATCH"])
                 os.write(master, b"q")

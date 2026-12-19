@@ -5,7 +5,7 @@ use super::{
 use crate::app::{
     Answer, Catalog, Event, Fact, Map, Names, Outcome,
     Phase::*,
-    Session, Turn,
+    Plan, Session, Turn,
     queue::Add,
     sources::{Documents, Inventory},
     specs,
@@ -14,6 +14,7 @@ use crate::app::{
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     let c = &Catalog::read(PROJECT, &workflows())?;
     corpus(c)?;
+    local_dependencies()?;
     external(c, seed)?;
     graph(seed)?;
     provenance(c, seed)?;
@@ -76,8 +77,8 @@ fn input(text: &str) -> Documents {
 
 fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), String> {
     let mut s = empty(c);
-    let records = read(docs);
-    let why = match s.select(c, &records, add(&[KEY])) {
+    let mut records = read(docs);
+    let why = match s.select(c, &mut records, add(&[KEY])) {
         Ok(_) => return Err(format!("accepted {reason}")),
         Err(e) => e,
     };
@@ -85,16 +86,32 @@ fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), String> {
         why.contains(KEY) && why.contains(reason) && s.history.is_empty(),
         &format!("expected {reason}: {why}"),
     )?;
-    let record = &records.items[KEY];
-    ensure(record.problem.is_some(), "available without diagnosis")?;
+    let problem = records.items[KEY]
+        .problem
+        .as_deref()
+        .ok_or("available without diagnosis")?;
+    ensure(
+        !why.contains("private-header-value") && !problem.contains("private-header-value"),
+        "invalid header value leaked through add or available",
+    )?;
     if records.items.contains_key("010") && records.items["010"].problem.is_none() {
-        let edit = s.select(c, &records, add(&["010"]))?;
+        let edit = s.select(c, &mut records, add(&["010"]))?;
         change(&mut s, c, edit)?;
     }
     Ok(())
 }
 
 fn corpus(c: &Catalog) -> Result<(), String> {
+    reject(
+        c,
+        &input(&task("'private-header-value'", "", "")),
+        "depends[0]",
+    )?;
+    reject(
+        c,
+        &input(&task("", "1,'private-header-value'", "")),
+        "ownerCriteria[1]",
+    )?;
     for value in ["0", "-1", "1.3", "'1'", "true", "2,2", "{}"] {
         reject(c, &input(&task("", value, "")), "ownerCriteria")?;
     }
@@ -152,6 +169,12 @@ fn corpus(c: &Catalog) -> Result<(), String> {
         task("'r8tm30sv'", "", ""),
     );
     reject(c, &cycle, "cycle")?;
+    let mut gap = input(EXPORT);
+    gap.files.insert(
+        "spec/archive/a7bc2de3-rows.md".into(),
+        task("'009'", "", ""),
+    );
+    reject(c, &gap, "009")?;
     let mut d = input(EXPORT);
     d.files
         .insert("spec/actual/r8tm30sv-export-log.md".into(), AWAITING.into());
@@ -204,13 +227,13 @@ fn corpus(c: &Catalog) -> Result<(), String> {
         "spec/archive/010-export-log-log.md".into(),
         log("completed"),
     );
-    let records = read(&d);
+    let mut records = read(&d);
     ensure(
         records.accepted.contains_key("010"),
         "log suffix determines kind",
     )?;
     ensure(
-        empty(c).select(c, &records, add(&["010"])).is_err()
+        empty(c).select(c, &mut records, add(&["010"])).is_err()
             && records.find("01").is_err()
             && records.find("010a")? == "010a",
         "archived exact ID or ambiguous prefix redirected to a live task",
@@ -234,7 +257,7 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
 
     let mut docs = input(THIRD);
     let mut s = empty(c);
-    let edit = s.select(c, &read(&docs), add(&[KEY]))?;
+    let edit = s.select(c, &mut read(&docs), add(&[KEY]))?;
     change(&mut s, c, edit)?;
     let origin = s.plan.queue.as_ref().unwrap().jobs[0]
         .source
@@ -363,12 +386,130 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
     s.replay()
 }
 
+const READ: &str = "version=1\ninputs=['spec']\n[[nodes]]\nid='read'\nuses='read@1'\ninputs.path={from='input.spec'}";
+
+fn local_dependencies() -> Result<(), String> {
+    let project = r#"version=2
+execution.maxParallel=2
+[sources.specs]
+adapter="specs"
+directory="spec/actual"
+workflow="read"
+inputs.spec={from="path"}
+[operations.'read@1']
+kind="external"
+argv=["read"]
+inputs.path={type="string",pattern="item"}
+"#;
+    let c = Catalog::read(project, &Map::from([("read".into(), READ.into())]))?;
+    let mut s = Session::new(Plan::empty("/virtual".into(), None, &c));
+    let scan = |docs: &Documents| specs::read("spec/actual", docs, &Names::new(), None);
+    let source = "spec/actual/010-item.md";
+    let mut docs = Documents::default();
+    docs.files.insert(source.into(), task("", "", "original"));
+    docs.files
+        .insert("spec/actual/011-item.md".into(), task("'010'", "", ""));
+    docs.files
+        .insert("spec/actual/012-item.md".into(), task("", "", ""));
+    let edit = s.select(&c, &mut scan(&docs), add(&["010"]))?;
+    change(&mut s, &c, edit)?;
+    let q = s.plan.queue.as_ref().unwrap();
+    let original = docs.files.remove(source).unwrap();
+
+    // A dependency can use a compatible assignment even when its source
+    // disappeared. The already saved generation must still finish first.
+    let missing = s.select(&c, &mut scan(&docs), add(&["011"]))?;
+
+    for (path, why) in [
+        (source, "mode"),
+        ("spec/actual/010-item-new.md", "010-item-new.md"),
+        ("spec/actual/010-other.md", "pattern"),
+    ] {
+        let mut changed = docs.clone();
+        changed.files.insert(path.into(), original.clone());
+        if path == source {
+            changed.executable.insert(path.into());
+        }
+        let mut list = scan(&changed);
+        let edit = s.select(
+            &c,
+            &mut list,
+            Add {
+                all: true,
+                ..Default::default()
+            },
+        )?;
+        let shown = super::super::public("available", list.summary("specs", q))?;
+        let next = s.plan.propose(&s.state, &c, edit)?;
+        let jobs = &next.plan.queue.as_ref().unwrap().jobs;
+        ensure(
+            shown["items"][0]["changed"] == true
+                && list
+                    .excluded(q, "specs", "010")
+                    .is_some_and(|p| p.contains(why))
+                && shown["items"][1]["problem"]
+                    .as_str()
+                    .is_some_and(|p| p.contains(why))
+                && jobs.len() == 2
+                && jobs[1].source.as_ref().unwrap().key == "012",
+            "changed material hid an independent record or replaced a dependency",
+        )?;
+        for key in ["010", "011"] {
+            let attempt = s
+                .select(&c, &mut scan(&changed), add(&[key]))
+                .and_then(|edit| s.plan.propose(&s.state, &c, edit).map_err(String::from));
+            ensure(
+                attempt.is_err_and(|e| e.contains(why)),
+                "missing assignment conflict",
+            )?;
+        }
+    }
+    change(&mut s, &c, missing)?;
+    // A new path or executable bit changes the assigned document even when
+    // its byte digest is identical. An existing consumer still pins the old one.
+    for (path, why) in [(source, "mode"), ("spec/actual/010-item-new.md", "path")] {
+        let mut changed = docs.clone();
+        changed.files.insert(path.into(), original.clone());
+        if path == source {
+            changed.executable.insert(path.into());
+        }
+        let edit = s.select(
+            &c,
+            &mut scan(&changed),
+            Add {
+                replace: true,
+                ..add(&["010"])
+            },
+        )?;
+        ensure(
+            s.plan.propose(&s.state, &c, edit).is_err_and(|e| {
+                let error = String::from(e);
+                error.contains("011") && error.contains("010") && error.contains(why)
+            }),
+            "replacement changed a pinned predecessor",
+        )?;
+    }
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    ensure(
+        s.plan.inputs["J1/spec"] == source
+            && s.state.latest("J1/read").is_some()
+            && s.state.latest("J2/read").is_none(),
+        "missing file hid the pinned predecessor",
+    )?;
+    s.replay()
+}
+
 fn graph(seed: u64) -> Result<(), String> {
     let config = format!(
         "{PROJECT}\n[operations.'read@1']\nkind='external'\nargv=['read']\ninputs.path={{type='string'}}"
     );
     let mut graphs = workflows();
-    graphs.insert("read".into(), "version=1\ninputs=['spec']\n[[nodes]]\nid='read'\nuses='read@1'\ninputs.path={from='input.spec'}".into());
+    graphs.insert("read".into(), READ.into());
     let c = Catalog::read(&config, &graphs)?;
     let closure = |workflow: &str| Add {
         workflow: Some(workflow.into()),
@@ -404,14 +545,14 @@ fn graph(seed: u64) -> Result<(), String> {
             },
         )?;
         let mut listed = super::inventory();
-        listed.diagnose(partial.plan.queue.as_ref().unwrap(), "specs", &c, run);
+        listed.diagnose(partial.plan.queue.as_ref().unwrap(), "specs", &c, run)?;
         ensure(
             listed.items["012"].problem.is_some(),
             "available ignored incompatible assignment",
         )?;
         let all = partial.select(
             &c,
-            &listed,
+            &mut listed,
             Add {
                 all: true,
                 workflow: Some(run.into()),
@@ -419,7 +560,7 @@ fn graph(seed: u64) -> Result<(), String> {
             },
         )?;
         let next = partial.plan.propose(&partial.state, &c, all)?;
-        let q = next.queue.as_ref().unwrap();
+        let q = next.plan.queue.as_ref().unwrap();
         ensure(
             q.producer("specs", "012").is_none() && q.producer("specs", "009a").is_some(),
             "lost independent task",
@@ -465,7 +606,7 @@ fn graph(seed: u64) -> Result<(), String> {
         empty(&c)
             .select(
                 &c,
-                &read(&docs),
+                &mut read(&docs),
                 Add {
                     keys: vec![KEY.into()],
                     ..closure("read")
@@ -485,7 +626,7 @@ fn graph(seed: u64) -> Result<(), String> {
     pair.files
         .insert("spec/actual/010-next.md".into(), task("'r8tm30sv'", "", ""));
     let mut accepted = empty(&c);
-    let edit = accepted.select(&c, &read(&pair), add(&["010"]))?;
+    let edit = accepted.select(&c, &mut read(&pair), add(&["010"]))?;
     change(&mut accepted, &c, edit)?;
     ensure(
         accepted.plan.queue.as_ref().unwrap().jobs[0]
@@ -514,7 +655,7 @@ fn graph(seed: u64) -> Result<(), String> {
         workflow: Some("publish".into()),
         ..add(&[key])
     };
-    let edit = s.select(&c, &read(&records), add_job(KEY))?;
+    let edit = s.select(&c, &mut read(&records), add_job(KEY))?;
     change(&mut s, &c, edit)?;
     send(
         &mut s,
@@ -539,7 +680,7 @@ fn graph(seed: u64) -> Result<(), String> {
         s.exit_code() == 1 && actions(&s, CheckTarget).len() == 1,
         "post-acceptance failure",
     )?;
-    let edit = s.select(&c, &read(&pair), add_job("010"))?;
+    let edit = s.select(&c, &mut read(&pair), add_job("010"))?;
     change(&mut s, &c, edit)?;
     send(&mut s, Event::Wake)?;
     ensure(
@@ -571,7 +712,7 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
     ] {
         let cfg = Catalog::read(&config, &workflows())?;
         let mut s = empty(&cfg);
-        let edit = s.select(&cfg, &read(&docs), add(&[KEY]))?;
+        let edit = s.select(&cfg, &mut read(&docs), add(&[KEY]))?;
         let err = change(&mut s, &cfg, edit).expect_err("untracked input");
         ensure(
             err.contains("assigned spec path") && s.history.is_empty(),
@@ -612,9 +753,9 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
     let body = "## Зависимсти\n- 010: sample\n## Критерии готовности\n```\n[владелец]\n+++\nstate='rejected'\n```\n## Открытые вопросы";
     for prose in ["新しい本文", body] {
         let text = task("'a7bc2de3'", "", prose).replace('\n', "\r\n");
-        let records = read(&input(&text));
+        let mut records = read(&input(&text));
         let mut s = empty(c);
-        let edit = s.select(c, &records, add(&[KEY]))?;
+        let edit = s.select(c, &mut records, add(&[KEY]))?;
         change(&mut s, c, edit)?;
         let q = s.plan.queue.as_ref().unwrap();
         ensure(

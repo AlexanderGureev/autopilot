@@ -529,7 +529,10 @@ pub(crate) fn collect(
         match idle(&dir, active.as_ref().map(|b| &b.build)) {
             Ok(Some(binary)) => candidates.push(binary),
             Ok(None) => {}
-            Err(e) => eprintln!("Сохранён {}: {e}. Повторите ap update", dir.display()),
+            Err(e) => crate::app::diagnostic(format_args!(
+                "Сохранён {}: {e}. Повторите ap update",
+                dir.display()
+            )),
         }
     }
 
@@ -543,10 +546,10 @@ pub(crate) fn collect(
         }
         match retire(&candidate, &versions, preview) {
             Ok(()) => freed.push(candidate.build),
-            Err(e) => eprintln!(
+            Err(e) => crate::app::diagnostic(format_args!(
                 "Ошибка очистки {}: {e}. Повторите ap update",
                 candidate.path.display()
-            ),
+            )),
         }
     }
 

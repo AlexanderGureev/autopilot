@@ -16,7 +16,7 @@ pub(crate) struct Request<'a> {
     node_id: &'a str,
     attempt_id: &'a str,
     workspace: &'a str,
-    inputs: Values,
+    inputs: Map<&'a Value>,
     #[serde(flatten)]
     continuation: Continuation<'a>,
 }
@@ -65,15 +65,24 @@ pub(crate) enum Response {
     },
 }
 
+// The provider may wrap { status, outputs } in both a result and a response.
+pub(crate) fn packet(text: &str) -> Result<Value, String> {
+    crate::core::json_with_envelope(text, 4)
+}
+
 pub(crate) fn object(text: &str) -> Result<Value, String> {
-    let value = crate::core::json_value(text)?;
+    let value = packet(text)?;
     if !value.is_object() {
         return Err("expected JSON object".into());
     }
     Ok(value)
 }
 
-pub(crate) fn request(workspace: &str, run_id: &str, action: &Action) -> Option<Vec<u8>> {
+pub(crate) fn request<'a>(
+    workspace: &'a str,
+    run_id: &'a str,
+    action: &'a Action,
+) -> Option<Request<'a>> {
     let operation = &action.assignment.operation;
 
     if !matches!(
@@ -83,7 +92,7 @@ pub(crate) fn request(workspace: &str, run_id: &str, action: &Action) -> Option<
         return None;
     }
 
-    let data = Request {
+    Some(Request {
         version: 1,
         run_id,
         job_id: &action.job_id,
@@ -115,15 +124,24 @@ pub(crate) fn request(workspace: &str, run_id: &str, action: &Action) -> Option<
         inputs: action
             .inputs
             .iter()
-            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .map(|(k, v)| (k.clone(), &v.value))
             .collect(),
-    };
-
-    Some(serde_json::to_vec(&data).expect("request consists of JSON values"))
+    })
 }
 
 fn parse(text: &str) -> Result<Outcome, String> {
-    let value = object(text).map_err(|e| format!("expected one external response: {e}"))?;
+    let mut value = crate::core::json_with_envelope(text, 2)
+        .map_err(|e| format!("expected one external response: {e}"))?;
+    if !value.is_object() {
+        return Err("expected one external response: expected JSON object".into());
+    }
+    // The port values were decoded exactly once. Let Serde
+    // check the envelope (including the presence and type of outputs) without
+    // feeding arbitrary keys or high precision numbers through it again.
+    let ports = value
+        .get_mut("outputs")
+        .and_then(Value::as_object_mut)
+        .map(std::mem::take);
     let response = serde_json::from_value::<Response>(value)
         .map_err(|_| "expected one external response: unknown variant or invalid fields")?;
 
@@ -138,7 +156,13 @@ fn parse(text: &str) -> Result<Outcome, String> {
     }
 
     Ok(match response {
-        Response::Completed { message, outputs } => Outcome::Completed { message, outputs },
+        Response::Completed {
+            message,
+            mut outputs,
+        } => {
+            outputs.extend(ports.into_iter().flatten());
+            Outcome::Completed { message, outputs }
+        }
         Response::Failed { message } => Outcome::Failed { message },
         Response::Blocked { message } => Outcome::Blocked { message },
     })

@@ -26,7 +26,7 @@ inputs.prompt={from="text"}
 [operations.'read@1']
 kind="external"
 argv=["read"]
-inputs.prompt={type="string"}
+inputs.prompt={type="string",minLength=1}
 [operations.'child@1']
 kind="workflow"
 workflow="read"
@@ -83,7 +83,7 @@ fn local(c: &Catalog) -> Session {
 }
 
 fn import(s: &mut Session, c: &Catalog, items: &Inventory, a: Add) -> Result<(), String> {
-    change(s, c, s.select(c, items, a)?)
+    change(s, c, s.select(c, &mut items.clone(), a)?)
 }
 
 fn limits(c: &Catalog) -> Result<(), String> {
@@ -128,6 +128,43 @@ fn limits(c: &Catalog) -> Result<(), String> {
 }
 
 fn selection(c: &Catalog) -> Result<(), String> {
+    let mut mixed = inventory("valid");
+    mixed.items.insert("A".into(), record("", "A"));
+    mixed
+        .items
+        .get_mut("J1")
+        .unwrap()
+        .references
+        .insert("A".into());
+    let mut subset = local(c);
+    let mut listed = mixed.clone();
+    listed.diagnose(subset.plan.queue.as_ref().unwrap(), "first", c, "read")?;
+    ensure(
+        listed.items["A"]
+            .problem
+            .as_ref()
+            .is_some_and(|p| p.contains("input.prompt") && p.contains("minLength"))
+            && listed.items["J1"]
+                .problem
+                .as_ref()
+                .is_some_and(|p| p.contains("J1 → A")),
+        "available missed an invalid input or its dependency",
+    )?;
+    let explicit = Add {
+        keys: vec!["z.txt".into(), "A".into()],
+        ..add("A")
+    };
+    ensure(
+        import(&mut subset, c, &mixed, explicit).is_err() && subset.history.is_empty(),
+        "explicit import silently excluded an invalid record",
+    )?;
+    import(&mut subset, c, &mixed, all())?;
+    let q = subset.plan.queue.as_ref().unwrap();
+    ensure(
+        q.jobs.len() == 1 && q.producer("first", "z.txt").is_some(),
+        "--all did not preserve the independent valid record",
+    )?;
+
     let mut s = local(c);
     let mut items = inventory("## Зависимости\n- 123: data\r\n");
     let manual = Add {
@@ -319,6 +356,77 @@ fn finish(s: &mut Session, node: &str, outcome: Outcome) -> Result<(), String> {
     )
 }
 
+fn completed_dependencies() -> Result<(), String> {
+    let project = r#"version=2
+[sources.first]
+adapter="files"
+directory="inbox"
+workflow="empty"
+[operations.'ask@1']
+kind="external"
+argv=["ask"]
+"#;
+    let c = Catalog::read(
+        project,
+        &Map::from([
+            ("empty".into(), "version=1\nnodes=[]".into()),
+            (
+                "ask".into(),
+                "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'".into(),
+            ),
+        ]),
+    )?;
+    let mut s = local(&c);
+    for (key, workflow, after) in [
+        ("A", "empty", None),
+        ("J1", "empty", Some("J1")),
+        ("z.txt", "ask", Some("J2")),
+    ] {
+        import(
+            &mut s,
+            &c,
+            &inventory("initial"),
+            Add {
+                workflow: Some(workflow.into()),
+                after: after.into_iter().map(String::from).collect(),
+                ..add(key)
+            },
+        )?;
+    }
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    finish(
+        &mut s,
+        "J3/ask",
+        Outcome::Blocked {
+            message: "clarify".into(),
+        },
+    )?;
+    send(&mut s, Event::Stop)?;
+
+    let question = request(&s)?;
+    let cursor = s.history.len();
+    for key in ["A", "J1", "z.txt"] {
+        let edit = Add {
+            workflow: Some("ask".into()),
+            replace: true,
+            ..add(key)
+        };
+        ensure(
+            import(&mut s, &c, &inventory("changed"), edit).is_err()
+                && s.history.len() == cursor
+                && request(&s)? == question
+                && s.attempts().len() == 1,
+            "replaced a completed dependency without actions or a job awaiting an answer",
+        )?;
+    }
+    s.replay()
+}
+
 fn failure(c: &Catalog, outcome: Outcome) -> Result<Session, String> {
     let mut s = local(c);
     let items = inventory("original");
@@ -405,7 +513,7 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
     let mut other = store.read("run")?;
     let edit = s.select(
         c,
-        &inventory("fixed"),
+        &mut inventory("fixed"),
         Add {
             replace: true,
             ..add("A")
@@ -594,6 +702,7 @@ pub(super) fn run(seed: u64) -> Result<Session, String> {
         limits(&c)?;
     }
     selection(&c)?;
+    completed_dependencies()?;
     multiple(&c)?;
     later_evidence(&c, seed)?;
     races(&c, seed)?;

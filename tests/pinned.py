@@ -222,10 +222,13 @@ if (-e "$ENV{HOME}/ask-me" && !exists $data->{answer}) {
         out.write(r"""
 [operations."json@1"]
 kind="external"
-argv=["/bin/sh","-c","read line || :; echo '{\"status\":\"completed\",\"message\":\"ok\"}'"]
-inputs.obj={type="object"}
+argv=["/usr/bin/perl","-e",'local $/; <STDIN>; open(my $f,"<","$ENV{HOME}/reply") or die; print <$f>']
+inputs.obj={type="object",const={"$serde_json::private::Number"="1",nested={"$serde_json::private::Number"="1"}}}
 inputs.seq={type="array"}
-inputs.n={type="number"}
+inputs.n={type="number",minimum=0.25}
+outputs.obj={type="object"}
+outputs.seq={type="array"}
+outputs.n={type="number"}
 """)
     (path/"workflows/json.toml").write_text("""version=1
 inputs=["obj","seq","n"]
@@ -235,20 +238,59 @@ uses="json@1"
 inputs.obj={from="input.obj"}
 inputs.seq={from="input.seq"}
 inputs.n={from="input.n"}
+[[nodes]]
+id="again"
+uses="json@1"
+inputs.obj={from="echo.obj"}
+inputs.seq={from="echo.seq"}
+inputs.n={from="echo.n"}
+when={from="echo.obj",eq={"$serde_json::private::Number"="1",nested={"$serde_json::private::Number"="1"}}}
+""")
+    (path/"workflows/literal.toml").write_text("""version=1
+[[nodes]]
+id="literal"
+uses="json@1"
+inputs.obj={value={"$serde_json::private::Number"="1",nested={"$serde_json::private::Number"="1"}}}
+inputs.n={value=0.25}
+inputs.seq={value=[]}
 """)
     key="$serde_json::private::Number"
     item={key:"1", "nested":{key:"1"}}
-    seq="["*123+"1"+"]"*123
+    seq="["*127+"1"+"]"*127
     values=("--workflow","json","--input","obj="+json.dumps(item),"--input","seq="+seq,"--input")
     assert local("add",*values,"n="+json.dumps({key:"1"}),code=2)["error"]["code"]=="invalid_request"
+    too_deep = [v.replace(seq, "["+seq+"]") for v in values]
+    assert local("add", *too_deep, "n=1", code=2)["error"]["code"] == "invalid_request"
     number="12345678901234567890.123456789"
     rid=local("add",*values,"n="+number)["runId"]
     observed=local("plan")["data"]["inputs"]
     assert observed["J1/obj"]==item and observed["J1/seq"]==json.loads(seq)
+    # SQLite, the attempt receipt and a downstream request add nesting around
+    # arbitrary JSON. Each port must survive with its original type and keys.
+    output = dict(obj=item, seq=json.loads(seq), n=123456789012345678901234567890)
+    reply = site.home / "reply"
+    reply.write_text(json.dumps(dict(status="completed", message="ok", outputs=output)))
     local("run")
+    passed = local("inspect", "J1/again", "--run", rid)["data"]["nodes"]["J1/again"]["lastAttempt"]["inputs"]
+    assert {key: port["value"] for key, port in passed.items()} == output
     observed=local("inspect","J1/echo","--run",rid)["data"]["nodes"]["J1/echo"]["lastAttempt"]["inputs"]
     assert observed["obj"]["value"]==item and observed["seq"]["value"]==json.loads(seq)
     local("clean","--run",rid)
+
+    rid = local("run", "--workflow", "literal")["runId"]
+    literal = local("inspect", "literal", "--run", rid)["data"]["nodes"]["literal"]["lastAttempt"]["inputs"]
+    assert literal["obj"]["value"] == item and literal["n"]["value"] == 0.25
+    local("clean", "--run", rid)
+
+    output["n"] = {key: "123"}
+    reply.write_text(json.dumps(dict(status="completed", message="ok", outputs=output)))
+    failed = local("run", *values, "n=5", code=1)
+    assert "outputs.n" in failed["data"]["state"]["nodes"]["echo"]["reason"]
+    assert "again" not in failed["data"]["state"]["attempts"]
+    rejected = failed["runId"]
+    local("stop", "--abandon", "--run", rejected, code=4)
+    local("clean", "--run", rejected)
+    reply.unlink()
 
     direct = local("run", *args)
     assert direct["data"]["state"]["result"]["outputs"]["cwd"]["value"] == str(path)
@@ -375,27 +417,39 @@ inputs.n={from="input.n"}
     base=read("rev-parse","HEAD")
     run(path,"add",*args,"--dry-run")
     assert read("for-each-ref","refs/autopilot")==""
-    # Change the selected branch after staging a real value, before the CAS.
+    # Change inputs, definitions or the selected branch after staging, before the CAS.
     shim = root / "git"
-    shim.write_text("""#!/bin/sh
+    frozen = config.read_text()
+    for change in ['echo changed > document', 'echo "# updated" >> autopilot.toml',
+                   '/usr/bin/git switch -qc late']:
+        shim.write_text("""#!/bin/sh
 case "$*" in
   *--show-toplevel*)
     for dir in "$HOME"/.local/state/autopilot/.new-*/artifacts; do
         if [ -d "$dir" ]; then
-            /usr/bin/git switch -qc late || exit 1
+            """ + change + """ || exit 1
         fi
     done ;;
 esac
 exec /usr/bin/git "$@"
 """)
-    shim.chmod(0o755)
-    assert run(path,"add",*args,code=2)["error"]["code"]=="version_conflict"
-    shim.unlink()
-    assert not list(site.state.glob(".new-*")) and read("for-each-ref","refs/autopilot")==""
+        shim.chmod(0o755)
+        assert run(path,"add",*args,code=2)["error"]["code"]=="version_conflict"
+        shim.unlink()
+        assert not list(site.state.glob(".new-*")) and read("for-each-ref","refs/autopilot")==""
+        config.write_text(frozen)
+        payload.write_text("original")
     git(path,"switch","-q","main")
     first=run(path,"add",*args)["runId"]
     ref=f"refs/autopilot/bases/{first}"
     assert read("rev-parse",ref)==base
+    # A saved address still needs Git to verify its repository. Missing
+    # tools and failed probes are distinct from a changed repository below.
+    assert local("stop","--run",first,code=1)["error"]["code"]=="missing_tool"
+    shim.write_text("#!/bin/sh\nexit 7\n")
+    shim.chmod(0o755)
+    assert run(path,"stop","--run",first,code=1)["error"]["code"]=="git"
+    shim.unlink()
     run(path,"remove","J1")
     tool.write_text("#!/bin/sh\nexit 42\n")
     git(path,"commit","-qam","other program")
@@ -488,6 +542,12 @@ exec /usr/bin/git "$@"
 # event cursor or rewrite a previously verified row under a live reader.
 def journal_changes():
     path = project("journal-changes")
+    # The regular, structured text renderer must survive a closed stdout too.
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    with os.fdopen(write_end, "wb") as closed:
+        subprocess.run([site.ap, "get", "commands"], cwd=path, env=site.env,
+                       stdout=closed, check=True, timeout=10)
     with (path / "autopilot.toml").open("a") as config:
         config.write('\n[notifications]\nchannels=["terminal"]\n')
     with sqlite3.connect(site.database) as db:
@@ -513,6 +573,19 @@ def journal_changes():
         unknown = read()
         assert unknown["notifications"][0]["delivery"]["status"] == "unknown"
         cursor = unknown["cursor"]
+        # A quiet journal has no future write to reveal a closed pipe. Conversely
+        # losing the driver lease changes what a live reader should do, with no event.
+        detached = start(path, "watch", "--run", rid)
+        assert json.loads(detached.stdout.readline())["data"]["live"]
+        detached.stdout.close()
+        assert detached.wait(timeout=10) == 0
+        fcntl.flock(directory, fcntl.LOCK_UN)
+        lost = read()
+        assert lost["cursor"] == cursor and not lost["live"]
+        assert observer.wait(timeout=10) == 0
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        observer = start(path, "watch", "--run", rid)
+        assert read()["live"]
         with sqlite3.connect(site.database) as db:
             db.execute("DROP TRIGGER deny_receipt")
             receipt = '{"status":"delivered"}'
@@ -556,23 +629,30 @@ def journal_changes():
 # SQLite can wait for a different writer after the result file is durable.
 # Change bytes in place with the same length so checking the name or size
 # alone would wrongly let the run close.
-def commit_inputs(artifact=False):
-    path = project("commit-artifact" if artifact else "commit-inputs")
+def commit_material(kind):
+    path = project("commit-" + kind)
     arg = "a"*8192
     schema = 'type="string"'
-    if artifact:
+    if kind == "artifact":
         schema += ',format="artifact"'
         arg = "payload"
         (path / arg).write_text("a"*8192)
     with (path / "autopilot.toml").open("a") as config:
         config.write('\n[operations."large@1"]\nkind="external"\nargv=["/bin/sh","step"]\ninputs.text={' + schema + '}\n')
-    (path / "workflows/large.toml").write_text(
-        'version=1\ninputs=["text"]\n[[nodes]]\nid="one"\nuses="large@1"\ninputs.text={from="input.text"}')
+        if kind == "output":
+            config.write('outputs.report={type="string",format="artifact"}\n')
+    workflow = 'version=1\ninputs=["text"]\n[[nodes]]\nid="one"\nuses="large@1"\ninputs.text={from="input.text"}'
+    response = dict(status="completed", message="ok")
+    if kind == "output":
+        arg = "small"
+        response["outputs"] = {"report": "report.txt"}
+        workflow += '\n[outputs]\nreport={from="one.report"}'
+    (path / "workflows/large.toml").write_text(workflow)
     (path / "step").write_text("""read -r line || :
 echo done >> effects
 while ! test -f finish; do sleep .02; done
-echo '{"status":"completed","message":"ok"}'
-""")
+echo data > report.txt
+echo '""" + json.dumps(response) + "'\n")
     child = start(path, "run", "--workflow", "large", "--input", "text=" + arg)
     try:
         wait(lambda: (path / "effects").exists())
@@ -580,10 +660,10 @@ echo '{"status":"completed","message":"ok"}'
             db.execute("BEGIN IMMEDIATE")
             rid, = db.execute("SELECT id FROM runs WHERE workspace=?", (str(path),)).fetchone()
             folder = site.state / rid
-            value, = (folder / "artifacts").iterdir()
-            saved = value.read_bytes()
             (path / "finish").touch()
             wait(lambda: list(folder.glob("attempts/*/result")))
+            value, = (folder / "artifacts").iterdir()
+            saved = value.read_bytes()
             assert not select.select([child.stdout], [], [], .3)[0]
             value.write_bytes(saved.replace(b"a", b"b"))
             db.rollback()
@@ -595,6 +675,40 @@ echo '{"status":"completed","message":"ok"}'
         resumed = run(path, "resume", "--run", rid)
         assert resumed["data"]["status"]["state"] == "succeeded"
         assert (path / "effects").read_text() == "done\n"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+# Only a second SQLite connection can change an acknowledged notification
+# between the driver's last read and the commit of the final result.
+def commit_receipt():
+    path = project("receipt-at-commit")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write('\n[notifications]\nchannels=["terminal"]\nlongRunningAfter="1s"\n')
+    (path / "workflows/hold.toml").write_text('version=1\n[[nodes]]\nid="one"\nuses="block@1"')
+    (path / "block").write_text('echo once >> effects; until test -f finish; do sleep .02; done')
+    child = start(path, "run", "--workflow", "hold")
+    try:
+        wait(lambda: (path / "effects").exists())
+        with sqlite3.connect(site.database) as db:
+            rid, = db.execute("SELECT id FROM runs WHERE workspace=?", (str(path),)).fetchone()
+            wait(lambda: db.execute("SELECT 1 FROM deliveries WHERE run=?", (rid,)).fetchone())
+            db.execute("BEGIN IMMEDIATE")
+            receipt, digest = db.execute("SELECT receipt,digest FROM deliveries WHERE run=?", (rid,)).fetchone()
+            (path / "finish").touch()
+            wait(lambda: list((site.state / rid).glob("attempts/*/result")))
+            changed = '{"status":"failed","message":"changed"}'
+            db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?",
+                       (changed, hashlib.sha256(changed.encode()).digest(), rid))
+        failed, signals = check(child, 1)
+        assert failed["error"]["code"] == "storage" and b"Completed" not in signals
+        with sqlite3.connect(site.database) as db:
+            assert db.execute("SELECT closed FROM runs WHERE id=?", (rid,)).fetchone() == (0,)
+            db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?", (receipt, digest, rid))
+        assert run(path, "resume", "--run", rid)["data"]["status"]["state"] == "succeeded"
+        assert (path / "effects").read_text() == "once\n"
     finally:
         if child.poll() is None:
             child.kill()
@@ -870,6 +984,42 @@ def first_commit():
         result, _ = check(child, 1)
         assert result["error"]["code"] == "runtime" and "runId" not in result
         assert not db.execute("SELECT id FROM runs").fetchall()
+
+        # Ctrl+C must reach the driver before Begin even when the raw
+        # terminal's input loop cannot run until SQLite lets go.
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        db.execute("BEGIN IMMEDIATE")
+        master, slave = pty.openpty()
+        saved = termios.tcgetattr(master)
+        child = subprocess.Popen(
+            [site.ap, "run", "--workflow", "checks"], cwd=path, env=dict(site.env, TERM="xterm"),
+            stdin=slave, stdout=slave, stderr=slave, preexec_fn=take_terminal,
+        )
+        try:
+            assert select.select([master], [], [], 15)[0]
+            assert b"\x1b[?1049h" in os.read(master, 8192)
+            assert os.tcgetpgrp(master) == child.pid
+            os.write(master, b"\x03")
+            db.rollback()
+            # The terminal session leader can wait for the last frame to
+            # drain on exit, even when its own writes are nonblocking.
+            deadline = time.monotonic() + 15
+            while child.poll() is None:
+                assert time.monotonic() < deadline
+                if select.select([master], [], [], .1)[0]:
+                    os.read(master, 8192)
+            assert child.returncode == 1
+            assert not db.execute("SELECT id FROM runs").fetchall()
+            assert termios.tcgetattr(master) == saved
+        finally:
+            os.close(slave)
+            os.close(master)
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
     assert not list(site.state.glob("*.access")) and not list(site.state.glob(".new-*"))
 
     # Both clients have selected a vacant scope, on different binaries.
@@ -1824,8 +1974,9 @@ with tempfile.TemporaryDirectory() as tmp:
     workspaces()
     journal_changes()
     concurrent_projects()
-    commit_inputs()
-    commit_inputs(artifact=True)
+    for kind in ["inputs", "artifact", "output"]:
+        commit_material(kind)
+    commit_receipt()
     partial_terminal()
     partial_terminal(deny=True)
     print("Workspaces OK")

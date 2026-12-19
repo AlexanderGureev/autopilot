@@ -176,7 +176,7 @@ impl Drop for Materials {
                 }
             });
             if let Err(e) = result {
-                eprintln!("remove {}: {e}", path.display());
+                crate::app::diagnostic(format_args!("remove {}: {e}", path.display()));
             }
         }
     }
@@ -671,8 +671,7 @@ impl crate::app::control::Registry for Database {
 }
 
 impl Database {
-    fn receipts(&self, id: &str) -> Result<Map<Delivery>, String> {
-        let db = self.connection.as_ref().ok_or("no runs")?;
+    fn receipts(db: &Connection, id: &str) -> Result<Map<Delivery>, String> {
         let mut receipts = Map::new();
         let mut query = db
             .prepare("SELECT key,receipt,digest FROM deliveries WHERE run=?1")
@@ -712,15 +711,14 @@ impl Database {
             checksum: Sha256::new().chain_update(checksum),
             inputs: Default::default(),
         };
-        self.replay(tx, entry, &mut session, &mut verified, plan.references)?;
+        Self::replay(tx, &entry, &mut session, &mut verified, plan.references)?;
         binding.verified.replace(Some(verified));
         Ok(session)
     }
 
     fn replay(
-        &self,
         tx: rusqlite::Transaction<'_>,
-        entry: Entry,
+        entry: &Entry,
         session: &mut Session,
         verified: &mut Verified,
         initial: Map<String>,
@@ -734,8 +732,8 @@ impl Database {
         {
             return Err(error("run changed or history shrank"));
         }
-        let (checksum, mut records) = verified.history(&tx, &entry)?;
-        let receipts = self.receipts(id)?;
+        let (checksum, mut records) = verified.history(&tx, entry)?;
+        let receipts = Self::receipts(&tx, id)?;
         let version = data_version(&tx)?;
         tx.commit().map_err(error)?;
 
@@ -747,20 +745,10 @@ impl Database {
         }
         let mut active = &session.plan;
         for record in &mut records {
-            if let crate::app::Event::Revise { plan, .. } = &mut record.data.event {
-                verified.inputs.extend(record.references.values().cloned());
-                plan.restore_inputs(&store, std::mem::take(&mut record.references))?;
-                active = plan;
-            } else if !record.references.is_empty() {
-                return Err(error("unexpected input references"));
-            }
-            for (key, value) in assigned_inputs(&mut record.data.actions) {
-                *value = active
-                    .inputs
-                    .get(key)
-                    .ok_or("missing assigned input")?
-                    .clone();
-            }
+            verified.inputs.extend(record.references.values().cloned());
+            active = record
+                .data
+                .restore(active, &store, std::mem::take(&mut record.references))?;
         }
 
         session.extend(records.into_iter().map(|r| r.data).collect())?;
@@ -809,21 +797,6 @@ struct Stored<T> {
     references: Map<String>,
 }
 
-// A material sourced from an input already has its address in the plan.
-// Rehydrate it before replay instead of nesting a second copy in the action.
-fn assigned_inputs(
-    actions: &mut [crate::app::Intent],
-) -> impl Iterator<Item = (&str, &mut serde_json::Value)> {
-    actions
-        .iter_mut()
-        .filter_map(|intent| match intent {
-            crate::app::Intent::Start(a) => Some(&mut a.inputs),
-            _ => None,
-        })
-        .flat_map(|ports| ports.values_mut())
-        .filter_map(|m| Some((m.source.strip_prefix("input.")?, &mut m.value)))
-}
-
 impl Storage for Database {
     fn read(&self, id: &str) -> Result<Session, String> {
         self.load(id)
@@ -840,7 +813,7 @@ impl Storage for Database {
 
         let tx = db.unchecked_transaction().map_err(error)?;
         let entry = binding.entry(&tx)?;
-        self.replay(tx, entry, session, verified, Map::new())
+        Self::replay(tx, &entry, session, verified, Map::new())
     }
 
     fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
@@ -862,12 +835,13 @@ impl Storage for Database {
     fn append(
         &mut self,
         id: &str,
-        plan: &Plan,
-        version: usize,
-        record: &Record,
-        closed: bool,
+        commit: crate::app::Commit<'_>,
         check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
+        let plan = &commit.before.plan;
+        let version = commit.before.history.len();
+        let record = commit.record;
+        let closed = commit.closed();
         let db = self
             .connection
             .as_mut()
@@ -885,46 +859,11 @@ impl Storage for Database {
                 id.into()
             })
             .join("artifacts");
-        // Check each distinct stored value or assigned material once per write.
-        let mut required: crate::app::Names = plan.input_artifacts.values().cloned().collect();
-        for intent in &record.actions {
-            let crate::app::Intent::Start(a) = intent else {
-                continue;
-            };
-            let document = plan
-                .queue
-                .as_ref()
-                .and_then(|q| q.jobs.iter().find(|j| j.job_id == a.job_id))
-                .and_then(|job| job.source.as_ref())
-                .filter(|s| s.document.is_some());
-            let previous = match &a.turn {
-                crate::app::Turn::Repair {
-                    previous_outputs, ..
-                } => Some(previous_outputs.values()),
-                _ => None,
-            };
-            let materials = a.inputs.values().chain(previous.into_iter().flatten());
-            required.extend(
-                document
-                    .map(|s| &s.revision)
-                    .into_iter()
-                    .chain(materials.filter_map(|m| m.artifact.as_ref()))
-                    .cloned(),
-            );
-        }
-
-        let mut staged = Map::new();
-        let mut saved = Stored {
-            data: record.clone(),
-            references: Map::new(),
-        };
-        if let crate::app::Event::Revise { plan: next, .. } = &mut saved.data.event {
-            required.extend(next.input_artifacts.values().cloned());
-            saved.references = next.stage_inputs(Some(plan), &store, &mut staged)?;
-        }
-        for (_, value) in assigned_inputs(&mut saved.data.actions) {
-            value.take();
-        }
+        let mut required = commit.materials();
+        let mut staged = inputs::Staged::default();
+        let mut data = record.clone();
+        let references = data.stage(plan, &store, &mut staged)?;
+        let saved = Stored { data, references };
         let data = serde_json::to_string(&saved).map_err(error)?;
         let mut input_hashes: crate::app::Names = saved.references.into_values().collect();
         let initial = if version == 0 {
@@ -937,52 +876,31 @@ impl Storage for Database {
             None
         };
 
-        for file in staged.values() {
-            file.as_file().sync_all().map_err(error)?;
-        }
-        // Acquire the commit lock before the last cancellation check.
-        // Otherwise a busy reader could delay COMMIT past an interrupt.
-        let behavior = match &check {
-            WriteCheck::Scope(validate) => {
-                // Do not wait behind another writer with an already checked
-                // branch and catalog. Git and files are probed outside SQLite.
-                validate()?;
-                db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
-                TransactionBehavior::Immediate
-            }
-            WriteCheck::Interrupt(_) => TransactionBehavior::Exclusive,
-            WriteCheck::None => TransactionBehavior::Immediate,
-        };
         required.extend(input_hashes.iter().cloned());
         if let Some(verified) = binding.verified.borrow().as_ref() {
             required.extend(verified.inputs.iter().cloned());
         }
-        let mut checked = Vec::with_capacity(required.len());
 
-        // Serialize only publication of new files for this run. Keep the
-        // lease through rollback so no other writer can adopt a losing file.
-        let _publication;
-        let mut published = Materials {
-            paths: Vec::new(),
-            creating: true,
-        };
-        if !staged.is_empty() {
-            let dir = crate::app::materials::artifacts(&store).map_err(error)?;
-            dir.try_lock().map_err(|e| match e {
-                std::fs::TryLockError::WouldBlock => {
-                    WriteError::Conflict("Идёт запись материалов запуска".into())
-                }
-                std::fs::TryLockError::Error(e) => WriteError::Storage(error(e)),
-            })?;
-            _publication = dir;
-            for (hash, file) in staged {
-                let meta = inputs::publish(&store, file, &hash, Some(&mut published.paths))
-                    .map_err(error)?;
-                required.remove(&hash);
-                checked.push((store.join(hash), meta));
+        // Finish all long reads before checking the branch and definitions.
+        // A staged file that already exists in the store is checked there.
+        let publishing = !staged.files.is_empty();
+        let mut pending = Vec::new();
+        for (hash, file) in std::mem::take(&mut staged.files) {
+            if store.join(&hash).try_exists().map_err(error)? {
+                required.insert(hash);
+                continue;
             }
+            file.as_file().sync_all().map_err(error)?;
+            let meta = file.as_file().metadata().map_err(error)?;
+            if inputs::copy(file.reopen().map_err(error)?, std::io::sink()).map_err(error)? != hash
+            {
+                return Err(error(format!("damaged staged artifact {hash}")).into());
+            }
+            required.remove(&hash);
+            pending.push((hash, file, meta));
         }
 
+        let mut checked = Vec::with_capacity(required.len() + pending.len());
         if !required.is_empty() {
             let dir = inputs::artifacts(&store).map_err(error)?;
             for hash in required {
@@ -992,12 +910,68 @@ impl Storage for Database {
             }
         }
 
-        // Wait for existing readers before the final identity check.
-        let behavior = if checked.is_empty() {
-            behavior
-        } else {
-            TransactionBehavior::Exclusive
+        // The initial directory is private until after the first commit. Finish
+        // staging it before probing Git. On a published run, take the short
+        // publication lease only after probing, never while waiting on Git.
+        let shared = publishing && version != 0;
+        let validate_scope = || -> Result<(), WriteError> {
+            if let WriteCheck::Scope(validate) = &check {
+                validate()?;
+                db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
+            }
+            Ok(())
         };
+        if shared {
+            validate_scope()?;
+        }
+
+        // Keep the publication lease through rollback so a concurrent writer
+        // cannot adopt a file that still belongs to a losing proposal.
+        let publication;
+        let mut published = Materials {
+            paths: Vec::new(),
+            creating: true,
+        };
+        if publishing {
+            publication = inputs::artifacts(&store).map_err(error)?;
+            if shared {
+                publication.try_lock().map_err(|e| match e {
+                    std::fs::TryLockError::WouldBlock => {
+                        WriteError::Conflict("Идёт запись материалов запуска".into())
+                    }
+                    std::fs::TryLockError::Error(e) => WriteError::Storage(error(e)),
+                })?;
+            }
+            for (hash, file, meta) in pending {
+                inputs::unchanged(&meta, &file.path().symlink_metadata().map_err(error)?)
+                    .map_err(error)?;
+                let path = store.join(&hash);
+                let saved = file.persist_noclobber(&path).map_err(|e| {
+                    if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        WriteError::Conflict(format!(
+                            "Материал {hash} уже опубликован другим процессом"
+                        ))
+                    } else {
+                        WriteError::Storage(error(e.error))
+                    }
+                })?;
+                let meta = saved.metadata().map_err(error)?;
+                published.paths.push((path, meta));
+            }
+            publication.sync_all().map_err(error)?;
+        }
+        if !shared {
+            validate_scope()?;
+        }
+
+        // Acquire the commit lock before the last cancellation and identity
+        // checks. A busy reader must not delay COMMIT past either check.
+        let behavior =
+            if publishing || !checked.is_empty() || matches!(check, WriteCheck::Interrupt(_)) {
+                TransactionBehavior::Exclusive
+            } else {
+                TransactionBehavior::Immediate
+            };
 
         let tx = db.transaction_with_behavior(behavior).map_err(|e| {
             if matches!(check, WriteCheck::Scope(_))
@@ -1053,6 +1027,7 @@ impl Storage for Database {
             // Check our own prefix under the CAS before accepting this write.
             if change != verified.data_version {
                 verified.history(&tx, &current)?;
+                commit.before.check_deliveries(&Self::receipts(&tx, id)?)?;
             }
             current.created
         };
@@ -1078,8 +1053,9 @@ impl Storage for Database {
         )
         .map_err(error)?;
         binding.materials.verify()?;
-        for (path, before) in checked {
-            inputs::unchanged(&before, &path.symlink_metadata().map_err(error)?).map_err(error)?;
+        staged.check_sources(&plan.workspace)?;
+        for (path, before) in checked.iter().chain(&published.paths) {
+            inputs::unchanged(before, &path.symlink_metadata().map_err(error)?).map_err(error)?;
         }
 
         if let WriteCheck::Interrupt(interrupted) = check

@@ -1,6 +1,6 @@
 // A read model over committed records. Questions aren't actions and can
 // disappear without an Answer, so retain their public fields during replay.
-use serde_json::Value;
+use crate::core::Evidence;
 use std::collections::BTreeMap;
 
 use super::{
@@ -330,36 +330,44 @@ impl Session {
 
 pub(crate) const HIDDEN: &str = "Служебная диагностика агента скрыта";
 
-pub(super) fn recovery(items: &[Value]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|item| match item {
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .filter(|(k, _)| *k != "stderr")
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ),
-            v => v.clone(),
+impl Action {
+    pub(super) fn has_diagnostics(&self) -> bool {
+        self.recovery.iter().any(|item| {
+            matches!(
+                item,
+                Evidence::Attempt {
+                    stderr: Some(text),
+                    ..
+                } if !text.is_empty()
+            )
         })
-        .collect()
-}
-pub(super) fn visible(a: &Action) -> Action {
-    Action {
-        recovery: recovery(&a.recovery),
-        ..a.clone()
     }
+
+    pub(super) fn public_recovery(&self) -> Vec<Evidence> {
+        let mut recovery = self.recovery.clone();
+        hide_diagnostics(&mut recovery);
+        recovery
+    }
+}
+
+fn hide_diagnostics(items: &mut [Evidence]) {
+    for item in items {
+        if let Evidence::Attempt { stderr, .. } = item {
+            *stderr = None;
+        }
+    }
+}
+
+pub(super) fn visible(a: &Action) -> Action {
+    let mut action = a.clone();
+    hide_diagnostics(&mut action.recovery);
+    action
 }
 
 impl Attempt<'_> {
     pub fn hidden(&self) -> bool {
         matches!(self.source, Source::Agent(_))
-            && (self
-                .action
-                .recovery
-                .iter()
-                .any(|r| r.get("stderr").is_some())
+            && (self.action.has_diagnostics()
                 || self.result.is_some_and(|r| {
                     !r.diagnostics.stderr.is_empty() || r.diagnostics.stderr_tail.is_some()
                 }))

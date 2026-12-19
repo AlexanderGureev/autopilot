@@ -474,9 +474,8 @@ pub(super) fn blocked() -> Result<Session, String> {
     check_cause(&s, "left", "ответ на вопрос")?;
     let a = action(&s, "left")?;
     require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts()["right"] == 1);
-    let raw: Value =
-        serde_json::from_slice(&protocol::request(&s.plan.workspace, "run", a).unwrap())
-            .map_err(|e| e.to_string())?;
+    let raw: Value = serde_json::to_value(protocol::request(&s.plan.workspace, "run", a).unwrap())
+        .map_err(|e| e.to_string())?;
     require!(
         raw["answer"] == text && raw["requestId"] == "Q1-simulation" && raw.get("repair").is_none()
     );
@@ -989,8 +988,8 @@ inputs.text={from="write.summary"}
         },
     )?;
     let request = |s: &Session| -> Result<Value, String> {
-        let bytes = protocol::request(&s.plan.workspace, "r", action(s, "write")?).unwrap();
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        let request = protocol::request(&s.plan.workspace, "r", action(s, "write")?).unwrap();
+        serde_json::to_value(request).map_err(|e| e.to_string())
     };
     let before = request(&s)?;
     finish(&mut s, "write", json!({"draft":"A","summary":"A"}))?;

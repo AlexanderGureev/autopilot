@@ -20,7 +20,18 @@ pub(crate) trait Workspace: Clone + Send + 'static {
         after: &str,
         folders: &super::Names,
     ) -> Result<super::Names, String>;
-    fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String>;
+    fn path(
+        &self,
+        root: &str,
+        queue: &super::Queue,
+        action: &Action,
+    ) -> Result<(String, Option<String>), String>;
+    fn check_program(
+        &self,
+        root: &str,
+        queue: &super::Queue,
+        action: &Action,
+    ) -> Result<(), String>;
     fn perform(&self, root: &str, queue: &super::Queue, action: &Action)
     -> Result<Outcome, String>;
     fn recover(
@@ -48,6 +59,8 @@ pub(crate) trait Programs {
     fn reconcile(&self, action: &Action, site: &Site) -> Result<Option<Event>, String>;
 }
 
+// Resources in Environment drop in declaration order. A failing driver must
+// tear down its program groups before waiting for protected Git to finish.
 pub(crate) struct Environment<R, G> {
     processes: R,
     root: std::path::PathBuf,
@@ -56,10 +69,14 @@ pub(crate) struct Environment<R, G> {
     worker: GitWorker,
 }
 
-// Resources in Environment drop in declaration order. A failing driver must
-// tear down its program groups before waiting for protected Git to finish.
+type GitJob = JoinHandle<Result<Poll, String>>;
+
+#[derive(Default)]
 struct GitWorker {
-    working: Option<JoinHandle<Result<Event, String>>>,
+    // A blocked checkout must not prevent starting a program in another
+    // worktree. Only one read-only lookup and one action can be in flight.
+    locating: Option<GitJob>,
+    working: Option<GitJob>,
 }
 
 impl<R, G> Environment<R, G> {
@@ -69,7 +86,7 @@ impl<R, G> Environment<R, G> {
             root,
             git,
             queue: None,
-            worker: GitWorker { working: None },
+            worker: GitWorker::default(),
         }
     }
 }
@@ -123,65 +140,49 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         super::now()
     }
 
-    fn site(&self, plan: &Plan, action: &Action, previous: Option<&str>) -> Result<Site, String> {
-        let (workspace, identity) = if action.work.is_some() {
-            self.git.path(plan, action)?
-        } else if plan.queue.is_some() {
+    fn site(
+        &mut self,
+        plan: &Plan,
+        action: &Action,
+        previous: Option<&str>,
+    ) -> Result<Option<Site>, String> {
+        if action.work.is_some() {
+            let program = action
+                .assignment
+                .provider()
+                .and_then(|key| self.processes.program(key));
+            let handed = previous.is_some();
+            let lookup = self.spawn_git(plan, action, move |git, root, queue, action| {
+                Ok(Poll::Prepared {
+                    attempt_id: action.attempt_id.clone(),
+                    site: git_site(git, root, queue, action, handed, program),
+                })
+            })?;
+            self.worker.locating = Some(lookup);
+            return Ok(None);
+        }
+
+        let (workspace, identity) = if plan.queue.is_some() {
             let generation =
                 super::steps::generation(plan, &action.node_id).ok_or("missing job")?;
-            let (path, identity) =
-                super::materials::local(&self.root, &action.job_id, generation, previous)
-                    .map_err(|e| e.to_string())?;
-            (path, Some(identity))
+            super::materials::local(&self.root, &action.job_id, generation, previous)
+                .map_err(|e| e.to_string())?
         } else {
             let identity = super::receipt::identity(std::path::Path::new(&plan.workspace))
                 .map_err(|e| e.to_string())?;
-            (plan.workspace.clone(), Some(identity))
+            (plan.workspace.clone(), identity)
         };
-        let launch = if action.assignment.git() {
-            Launch::Git { identity }
-        } else {
-            if let Some(q) = &plan.queue
-                && let Some(work) = &action.work
-                && matches!(
-                    work.phase,
-                    super::Phase::PrepareBase | super::Phase::Author | super::Phase::Execute
-                )
-                && (work.phase != super::Phase::Execute || !q.chains.contains_key(&action.job_id))
-                && let Some(spec) = q.editions.get(&action.job_id)
-                && let Err(why) = super::specs::working_copy(
-                    spec,
-                    &workspace,
-                    previous.is_some() && work.phase == super::Phase::Author,
-                )
-            {
-                return Ok(Site {
-                    workspace,
-                    launch: Launch::Unavailable {
-                        message: format!(
-                            "{why}. Восстановите оригинал в дереве задания. Для изменения постановки нужна новая очередь от новой базы."
-                        ),
-                    },
-                });
-            }
-            runs::launch(
-                if action.work.is_some() {
-                    &workspace
-                } else {
-                    &plan.workspace
-                },
-                identity.ok_or("workspace identity required")?,
-                action,
-                |key| self.processes.program(key),
-            )
-            .unwrap_or_else(|message| Launch::Unavailable { message })
-        };
-
-        Ok(Site { workspace, launch })
+        let launch = runs::launch(&plan.workspace, identity, action, |key| {
+            self.processes.program(key)
+        })
+        .unwrap_or_else(|message| Launch::Unavailable { message });
+        Ok(Some(Site { workspace, launch }))
     }
 
     fn available(&self, action: &Action) -> bool {
-        !action.assignment.git() || self.worker.working.is_none()
+        action.work.is_none()
+            || self.worker.locating.is_none()
+                && (!action.assignment.git() || self.worker.working.is_none())
     }
 
     fn start(
@@ -209,7 +210,7 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
 
     fn wait(&mut self, limit: Duration, interactive: bool) -> Result<(), String> {
         // A Git worker can finish after its last child has exited.
-        let limit = if self.worker.working.is_some() {
+        let limit = if self.working() {
             limit.min(Duration::from_millis(20))
         } else {
             limit
@@ -219,21 +220,16 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
 
     fn next(&mut self, _can_wait: bool) -> Result<Poll, String> {
         let process = self.processes.next()?;
-        if matches!(process, Poll::Pending)
-            && self
-                .worker
-                .working
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished)
-        {
-            let event = self
-                .worker
-                .working
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| "Git worker panicked")??;
-            return Ok(Poll::Ready(Box::new(event)));
+        if matches!(process, Poll::Pending) {
+            for slot in [&mut self.worker.locating, &mut self.worker.working] {
+                if slot.as_ref().is_some_and(JoinHandle::is_finished) {
+                    return slot
+                        .take()
+                        .unwrap()
+                        .join()
+                        .map_err(|_| "Git worker panicked")?;
+                }
+            }
         }
         Ok(process)
     }
@@ -241,12 +237,49 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
 
 impl Drop for GitWorker {
     fn drop(&mut self) {
-        if let Some(worker) = self.working.take()
-            && worker.join().is_err()
+        for worker in [self.locating.take(), self.working.take()]
+            .into_iter()
+            .flatten()
         {
-            eprintln!("Git worker panicked");
+            if worker.join().is_err() {
+                super::diagnostic(format_args!("Git worker panicked"));
+            }
         }
     }
+}
+
+fn git_site(
+    git: &impl Workspace,
+    root: &str,
+    queue: &super::Queue,
+    action: &Action,
+    handed: bool,
+    program: Option<&'static str>,
+) -> Result<Site, String> {
+    let (workspace, identity) = git.path(root, queue, action)?;
+    let launch = if action.assignment.git() {
+        Launch::Git { identity }
+    } else {
+        let identity = identity.ok_or("workspace identity required")?;
+        let phase = action.work.as_ref().unwrap().phase;
+        let prepare = || {
+            git.check_program(root, queue, action)?;
+            if matches!(
+                phase,
+                super::Phase::PrepareBase | super::Phase::Author | super::Phase::Execute
+            ) && (phase != super::Phase::Execute || !queue.chains.contains_key(&action.job_id))
+                && let Some(spec) = queue.editions.get(&action.job_id)
+            {
+                super::specs::working_copy(spec, &workspace, handed && phase == super::Phase::Author)
+                    .map_err(|why| format!(
+                        "{why}. Восстановите оригинал в дереве задания. Для изменения постановки нужна новая очередь от новой базы."
+                    ))?;
+            }
+            runs::launch(&workspace, identity, action, |_| program)
+        };
+        prepare().unwrap_or_else(|message| Launch::Unavailable { message })
+    };
+    Ok(Site { workspace, launch })
 }
 
 enum GitTask {
@@ -266,6 +299,12 @@ impl GitTask {
         let Launch::Git { identity } = &site.launch else {
             return Err("expected Git admission".into());
         };
+        if matches!(self, Self::Verify) {
+            let (workspace, actual) = git.path(root, queue, action)?;
+            if workspace != site.workspace || actual != *identity {
+                return Err("Git workspace changed".into());
+            }
+        }
         if let Some(owner) = identity
             && super::receipt::identity(std::path::Path::new(&site.workspace))
                 .map_err(|e| e.to_string())?
@@ -329,6 +368,21 @@ impl<R, G: Workspace> Environment<R, G> {
         site: &Site,
         task: GitTask,
     ) -> Result<(), String> {
+        let site = site.clone();
+        let worker = self.spawn_git(plan, action, move |git, root, queue, action| {
+            let event = task.run(git, root, queue, action, &site)?;
+            Ok(Poll::Ready(Box::new(event)))
+        })?;
+        self.worker.working = Some(worker);
+        Ok(())
+    }
+
+    fn spawn_git(
+        &mut self,
+        plan: &Plan,
+        action: &Action,
+        task: impl FnOnce(&G, &str, &super::Queue, &Action) -> Result<Poll, String> + Send + 'static,
+    ) -> Result<GitJob, String> {
         // Share one immutable queue across phases of the same revision.
         let queue = plan.queue.as_ref().unwrap();
         if self
@@ -342,20 +396,16 @@ impl<R, G: Workspace> Environment<R, G> {
         let queue = self.queue.as_ref().unwrap().clone();
         let git = self.git.clone();
         let root = plan.workspace.clone();
-        let site = site.clone();
         let action = action.clone();
-        self.worker.working = Some(
-            std::thread::Builder::new()
-                .spawn(move || task.run(&git, &root, &queue, &action, &site))
-                .map_err(|e| e.to_string())?,
-        );
-        Ok(())
+        std::thread::Builder::new()
+            .spawn(move || task(&git, &root, &queue, &action))
+            .map_err(|e| e.to_string())
     }
 }
 
 impl<R: Programs, G: Workspace> Recovery for Environment<R, G> {
     fn working(&self) -> bool {
-        self.worker.working.is_some()
+        self.worker.working.is_some() || self.worker.locating.is_some()
     }
 
     fn reconcile(
@@ -367,11 +417,6 @@ impl<R: Programs, G: Workspace> Recovery for Environment<R, G> {
     ) -> Result<Option<Event>, String> {
         if !action.assignment.git() {
             return self.processes.reconcile(action, site);
-        }
-
-        let (workspace, identity) = self.git.path(plan, action)?;
-        if workspace != site.workspace || site.launch != (Launch::Git { identity }) {
-            return Err("Git workspace changed".into());
         }
 
         // At takeover there are no live programs owned by this driver.

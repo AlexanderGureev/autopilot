@@ -24,6 +24,14 @@ pub(crate) enum Edit {
     },
 }
 
+// Preview and commit use the same checked plan and withdrawal decision.
+// Engine validates the event against its own state again during replay.
+#[derive(Clone)]
+pub(crate) struct Proposal {
+    pub plan: Plan,
+    pub review: Option<Replacement>,
+}
+
 pub(crate) struct Import {
     pub path: String,
     pub origin: Origin,
@@ -175,15 +183,17 @@ impl Queue {
                             } else {
                                 "use --replace"
                             };
+                            let material =
+                                self.material_change(job, &origin.revision, edition.as_ref());
+                            let difference = material.unwrap_or_else(|| {
+                                format!(
+                                    "{} {:?} after {:?} → {workflow} {:?} after {after:?}",
+                                    job.workflow, old.requires, job.after, origin.requires
+                                )
+                            });
                             return Err(Rejection::Request(format!(
-                                "{id} {}:{key} already assigned: {} {} {:?} after {:?} → {workflow} {} {:?} after {after:?}, {hint}",
-                                origin.name,
-                                job.workflow,
-                                old.revision,
-                                old.requires,
-                                job.after,
-                                origin.revision,
-                                origin.requires
+                                "{id} {}:{key} already assigned: {difference}, {hint}",
+                                origin.name
                             )));
                         }
                         if state.begun()
@@ -248,25 +258,33 @@ impl Queue {
     }
 
     pub fn dependencies(&self, j: &Job) -> Result<Names, String> {
-        self.dependencies_via(j, None)
+        self.dependencies_via(j, None, &self.editions)
+    }
+
+    // A byte digest alone does not identify the assigned file.
+    pub fn material_change(
+        &self,
+        job: &Job,
+        revision: &str,
+        current: Option<&Edition>,
+    ) -> Option<String> {
+        let assigned = &job.source.as_ref()?.revision;
+        if assigned != revision {
+            return Some(format!("expected revision {revision}, assigned {assigned}"));
+        }
+        self.editions.get(&job.job_id)?.file_change(current?)
     }
 
     pub fn incompatibility(
         &self,
         producer: &Job,
         workflow: &str,
-        revision: &str,
         fields: &Map<String>,
         managed: bool,
     ) -> Option<String> {
         let supplied = producer.source.as_ref().unwrap();
         if producer.workflow != workflow {
             Some("workflow mismatch".to_owned())
-        } else if supplied.revision != revision {
-            Some(format!(
-                "expected revision {revision}, assigned {}",
-                supplied.revision
-            ))
         } else if supplied.fields != *fields {
             Some("incompatible bindings".into())
         } else if managed != self.editions.contains_key(&producer.job_id) {
@@ -276,7 +294,12 @@ impl Queue {
         }
     }
 
-    fn dependencies_via(&self, j: &Job, path: Option<&str>) -> Result<Names, String> {
+    fn dependencies_via(
+        &self,
+        j: &Job,
+        path: Option<&str>,
+        assigned: &Map<Edition>,
+    ) -> Result<Names, String> {
         let mut deps = j.after.clone();
         if let Some(origin) = &j.source {
             let path = path.unwrap_or(&origin.key);
@@ -284,13 +307,16 @@ impl Queue {
                 let producer = self.producer(&origin.name, key).ok_or_else(|| {
                     format!("{path} → {key}: missing predecessor for {}", j.workflow)
                 })?;
-                let reason = self.incompatibility(
-                    producer,
-                    &j.workflow,
-                    revision,
-                    &origin.fields,
-                    self.editions.contains_key(&j.job_id),
-                );
+                let reason = self
+                    .incompatibility(
+                        producer,
+                        &j.workflow,
+                        &origin.fields,
+                        self.editions.contains_key(&j.job_id),
+                    )
+                    .or_else(|| {
+                        self.material_change(producer, revision, assigned.get(&producer.job_id))
+                    });
                 if let Some(reason) = reason {
                     return Err(format!(
                         "{path} → {key}: {reason}, {} requires {}, {} assigned {}",
@@ -344,6 +370,7 @@ impl Queue {
         state: &State,
         catalog: &Catalog,
         paths: &Map<String>,
+        assigned: &Map<Edition>,
     ) -> Result<(), String> {
         let mut pending = self
             .jobs
@@ -351,7 +378,7 @@ impl Queue {
             .map(|j| {
                 Ok((
                     j,
-                    self.dependencies_via(j, paths.get(&j.job_id).map(String::as_str))?,
+                    self.dependencies_via(j, paths.get(&j.job_id).map(String::as_str), assigned)?,
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -454,7 +481,12 @@ impl Plan {
         }
     }
 
-    pub fn propose(&self, state: &State, catalog: &Catalog, edit: Edit) -> Result<Plan, Rejection> {
+    pub fn propose(
+        &self,
+        state: &State,
+        catalog: &Catalog,
+        edit: Edit,
+    ) -> Result<Proposal, Rejection> {
         let old = self
             .queue
             .as_ref()
@@ -464,11 +496,16 @@ impl Plan {
         let mut new_values = Map::new();
         let paths = q.edit(catalog, state, edit, &mut new_values)?;
         if q.jobs == old.jobs {
-            return Ok(self.clone());
+            return Ok(Proposal {
+                plan: self.clone(),
+                review: None,
+            });
         }
         q.reconcile_proofs(state).map_err(Rejection::Request)?;
         q.revision += 1;
-        q.arrange(state, catalog, &paths)
+        // Existing source references pin the original file as well as its
+        // byte revision. Recheck both before publishing a replacement.
+        q.arrange(state, catalog, &paths, &old.editions)
             .map_err(Rejection::Request)?;
         q.chains.clear();
         q.routes.clear();
@@ -580,8 +617,8 @@ impl Plan {
         if plan.queue.as_ref().unwrap().target.is_some() {
             (catalog.routes)(&mut plan);
         }
-        state.replacement(self, &plan).map_err(Rejection::Request)?;
-        Ok(plan)
+        let review = state.replacement(self, &plan).map_err(Rejection::Request)?;
+        Ok(Proposal { plan, review })
     }
 
     fn instance(

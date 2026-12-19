@@ -3,11 +3,11 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use super::{
     Error, Map, Plan, Resolved,
-    receipt::{FLAGS, hex, regular},
+    receipt::{Convert, FLAGS, convert_outcome, convert_turn, hex, pack, regular, unpack},
 };
 
 pub(crate) fn copy(mut source: impl Read, mut dest: impl Write) -> io::Result<String> {
@@ -120,41 +120,240 @@ pub(crate) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result
     let (version, _) = snapshot(workspace, relative, temp.as_file())?;
     temp.as_file().sync_all()?;
     // An input with the same digest can still be rolled back before its CAS.
-    let guard = artifacts(store)?;
-    guard.lock_shared()?;
-    publish(store, temp, &version, None)?;
+    let dir = artifacts(store)?;
+    dir.lock_shared()?;
+    match temp.persist_noclobber(store.join(&version)) {
+        Ok(_) => dir.sync_all()?,
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            verify_file(&dir, &version, io::sink())?;
+        }
+        Err(e) => return Err(e.error),
+    }
     Ok(version)
 }
 
-pub(crate) fn publish(
-    store: &Path,
-    temp: tempfile::NamedTempFile,
-    version: &str,
-    rollback: Option<&mut Vec<(PathBuf, Metadata)>>,
-) -> io::Result<Metadata> {
-    let dir = artifacts(store)?;
-    let path = store.join(version);
-    let meta = match temp.persist_noclobber(&path) {
-        Ok(file) => {
-            let meta = file.metadata()?;
-            if let Some(paths) = rollback {
-                paths.push((path, meta));
-                verify_file(&dir, version, io::sink())?
-            } else {
-                meta
-            }
-        }
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            verify_file(&dir, version, io::sink())?
-        }
-        Err(e) => return Err(e.error),
-    };
+// Several inputs can have identical bytes but different source paths.
+// Publish one copy per digest and recheck each original at the commit.
+#[derive(Default)]
+pub(crate) struct Staged {
+    pub files: Map<tempfile::NamedTempFile>,
+    originals: Vec<(String, Metadata)>,
+}
 
-    dir.sync_all()?;
-    Ok(meta)
+impl Staged {
+    fn capture(&mut self, root: &str, relative: &str, dest: &File) -> io::Result<(String, u64)> {
+        let (hash, meta) = snapshot(Path::new(root), relative, dest)?;
+        let size = meta.len();
+        self.originals.push((relative.to_owned(), meta));
+        Ok((hash, size))
+    }
+
+    pub(crate) fn check_sources(&self, workspace: &str) -> Result<(), super::WriteError> {
+        for (path, before) in &self.originals {
+            source(Path::new(workspace), path)
+                .and_then(|(_, after)| unchanged(before, &after))
+                .map_err(|e| {
+                    super::WriteError::Conflict(format!("{path}: changed before commit: {e}"))
+                })?;
+        }
+        Ok(())
+    }
 }
 
 impl Plan {
+    // The same job-level outputs are retained on closure and exposed by
+    // status, inspect and clean. Intermediate outputs are not job exports.
+    pub(super) fn exported<'a>(
+        &'a self,
+        state: &'a super::State,
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a super::Material, &'a str)> {
+        let jobs = self
+            .queue
+            .iter()
+            .flat_map(|q| &q.jobs)
+            .filter_map(|j| Some((j.job_id.as_str(), state.status(&j.job_id)?)));
+        let direct = self
+            .queue
+            .is_none()
+            .then_some((self.job_id.as_str(), state.result()));
+
+        jobs.chain(direct)
+            .filter_map(|(id, status)| match status {
+                super::Status::Succeeded { outputs } => Some((id, outputs)),
+                _ => None,
+            })
+            .flat_map(|(id, outputs)| {
+                outputs.iter().filter_map(move |(name, material)| {
+                    Some((id, name.as_str(), material, material.artifact.as_deref()?))
+                })
+            })
+    }
+}
+
+impl super::Commit<'_> {
+    // A process receipt proves what the program returned. Before publishing
+    // success we also need the bytes of each accepted or exported artifact.
+    pub(crate) fn materials(&self) -> super::Names {
+        use super::{Intent, Status, Turn};
+        let plan = &self.before.plan;
+        let mut required: super::Names = plan.input_artifacts.values().cloned().collect();
+        if let super::Event::Revise { plan, .. } = &self.record.event {
+            required.extend(plan.input_artifacts.values().cloned());
+        }
+        for intent in &self.record.actions {
+            let Intent::Start(a) = intent else { continue };
+            let document = plan
+                .queue
+                .as_ref()
+                .and_then(|q| q.jobs.iter().find(|j| j.job_id == a.job_id))
+                .and_then(|job| job.source.as_ref())
+                .filter(|s| s.document.is_some());
+            let previous = match &a.turn {
+                Turn::Repair {
+                    previous_outputs, ..
+                } => Some(previous_outputs.values()),
+                _ => None,
+            };
+            let materials = a.inputs.values().chain(previous.into_iter().flatten());
+            required.extend(
+                document
+                    .map(|s| &s.revision)
+                    .into_iter()
+                    .chain(materials.filter_map(|m| m.artifact.as_ref()))
+                    .cloned(),
+            );
+            if let Some(report) = a.work.as_ref().and_then(|w| w.report.as_ref()) {
+                required.extend(report.artifacts.values().cloned());
+            }
+        }
+        for change in self.record.changes.values() {
+            if let Status::Succeeded { outputs } = change {
+                required.extend(outputs.values().filter_map(|m| m.artifact.clone()));
+            }
+        }
+        if matches!(self.state.result(), Status::Succeeded { .. }) {
+            required.extend(
+                plan.exported(self.state)
+                    .map(|(_, _, _, hash)| hash.to_owned()),
+            );
+        }
+        required
+    }
+}
+
+impl super::Record {
+    pub(crate) fn stage(
+        &mut self,
+        previous: &Plan,
+        store: &Path,
+        staged: &mut Staged,
+    ) -> Result<Map<String>, super::WriteError> {
+        self.event.convert_outputs(pack)?;
+        decision_values(&mut self.changes, &mut self.actions, None)?;
+        match &mut self.event {
+            super::Event::Revise { plan, .. } => plan.stage_inputs(Some(previous), store, staged),
+            _ => Ok(Map::new()),
+        }
+    }
+
+    pub(crate) fn restore<'a>(
+        &'a mut self,
+        previous: &'a Plan,
+        store: &Path,
+        references: Map<String>,
+    ) -> Result<&'a Plan, String> {
+        self.event.convert_outputs(unpack)?;
+        let active: &Plan = match &mut self.event {
+            super::Event::Revise { plan, .. } => {
+                plan.restore_inputs(store, references)?;
+                plan
+            }
+            _ if references.is_empty() => previous,
+            _ => return Err("unexpected input references".into()),
+        };
+        decision_values(&mut self.changes, &mut self.actions, Some(&active.inputs))?;
+        Ok(active)
+    }
+}
+
+fn decision_values(
+    changes: &mut Map<super::Status>,
+    actions: &mut [super::Intent],
+    inputs: Option<&super::Values>,
+) -> Result<(), String> {
+    let convert: Convert = if inputs.is_some() { unpack } else { pack };
+    for status in changes.values_mut() {
+        if let super::Status::Succeeded { outputs } = status {
+            for value in outputs.values_mut() {
+                convert(&mut value.value)?;
+            }
+        }
+    }
+    for intent in actions {
+        let super::Intent::Start(action) = intent else {
+            continue;
+        };
+        for input in action.inputs.values_mut() {
+            // Assignment values already have a single address in their
+            // plan revision. Do not persist a second copy in each action.
+            if let Some(key) = input.source.strip_prefix("input.") {
+                input.value = match inputs {
+                    None => serde_json::Value::Null,
+                    Some(values) if input.value.is_null() => {
+                        values.get(key).ok_or("missing assigned input")?.clone()
+                    }
+                    Some(_) => return Err("unexpected assigned input value".into()),
+                };
+            } else {
+                convert(&mut input.value)?;
+            }
+        }
+        action
+            .assignment
+            .outputs
+            .values_mut()
+            .try_for_each(convert)?;
+        convert_turn(&mut action.turn, convert)?;
+        if let Some(report) = action.work.as_mut().and_then(|w| w.report.as_mut()) {
+            report.outputs.values_mut().try_for_each(convert)?;
+        }
+        for item in &mut action.recovery {
+            if let crate::core::Evidence::Attempt { outcome, turn, .. } = item {
+                convert_outcome(outcome, convert)?;
+                convert_turn(turn, convert)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Plan {
+    fn convert_literals(&mut self, convert: Convert) -> Result<(), String> {
+        for step in self.nodes.values_mut() {
+            for input in step.inputs.values_mut() {
+                if let Resolved::Literal { value, .. } = input {
+                    convert(value)?;
+                }
+            }
+            if let Some(condition) = &mut step.when {
+                convert(&mut condition.eq)?;
+            }
+        }
+        for definition in self.definitions.values_mut() {
+            let contract = &mut definition.contract;
+            contract.outputs.values_mut().try_for_each(convert)?;
+            for inputs in contract.inputs.values_mut() {
+                match inputs {
+                    super::InputSchema::Single(schema) => convert(schema)?,
+                    super::InputSchema::Intersection { schemas, .. } => {
+                        schemas.iter_mut().try_for_each(convert)?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn inspect_inputs(mut self) -> Result<Self, Error> {
         for step in self.nodes.values() {
             let contract = &self.definitions[&step.uses].contract;
@@ -181,7 +380,7 @@ impl Plan {
         &mut self,
         previous: Option<&Plan>,
         store: &Path,
-        staged: &mut Map<tempfile::NamedTempFile>,
+        staged: &mut Staged,
     ) -> Result<Map<String>, super::WriteError> {
         let mut documents = super::Names::new();
         if let Some(q) = &self.queue {
@@ -208,10 +407,9 @@ impl Plan {
                     file.as_file().write_all(bytes).map_err(|e| e.to_string())?;
                     (super::receipt::digest(bytes), bytes.len() as u64)
                 } else {
-                    let (hash, meta) =
-                        snapshot(Path::new(&self.workspace), &doc.path, file.as_file())
-                            .map_err(|e| format!("{}: {e}", doc.path))?;
-                    (hash, meta.len())
+                    staged
+                        .capture(&self.workspace, &doc.path, file.as_file())
+                        .map_err(|e| format!("{}: {e}", doc.path))?
                 };
                 if hash != origin.revision || size != doc.size {
                     return Err(super::WriteError::Conflict(format!(
@@ -219,7 +417,7 @@ impl Plan {
                         doc.path
                     )));
                 }
-                staged.insert(hash, file);
+                staged.files.insert(hash, file);
             }
         }
         for (key, hash) in &self.input_artifacts {
@@ -233,18 +431,19 @@ impl Plan {
                 continue;
             }
             let file = temporary(store).map_err(|e| e.to_string())?;
-            let (saved, _) = snapshot(
-                Path::new(&self.workspace),
-                self.inputs[key].as_str().unwrap(),
-                file.as_file(),
-            )
-            .map_err(|e| format!("input.{key}: {e}"))?;
+            let (saved, _) = staged
+                .capture(
+                    &self.workspace,
+                    self.inputs[key].as_str().unwrap(),
+                    file.as_file(),
+                )
+                .map_err(|e| format!("input.{key}: {e}"))?;
             if saved != *hash {
                 return Err(super::WriteError::Conflict(format!(
                     "input.{key}: artifact changed before commit"
                 )));
             }
-            staged.insert(hash.clone(), file);
+            staged.files.insert(hash.clone(), file);
         }
 
         let mut references = Map::new();
@@ -263,13 +462,14 @@ impl Plan {
             if previous.is_none_or(|p| p.inputs.get(key) != Some(value)) {
                 let mut file = temporary(store).map_err(|e| e.to_string())?;
                 file.write_all(&bytes).map_err(|e| e.to_string())?;
-                staged.insert(hash.clone(), file);
+                staged.files.insert(hash.clone(), file);
             }
             references.insert(key.clone(), hash);
         }
         for key in references.keys() {
             self.inputs.remove(key);
         }
+        self.convert_literals(pack)?;
         Ok(references)
     }
 
@@ -278,8 +478,9 @@ impl Plan {
         store: &Path,
         references: Map<String>,
     ) -> Result<(), String> {
+        self.convert_literals(unpack)?;
         for value in self.inputs.values_mut() {
-            *value = crate::core::json_value(value.as_str().ok_or("invalid stored input")?)?;
+            unpack(value)?;
         }
 
         for (key, hash) in references {

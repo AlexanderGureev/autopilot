@@ -601,28 +601,18 @@ pub(crate) fn print_result(
         Ok((code, data)) => {
             if machine {
                 envelope["data"] = data;
-            } else if let Some(text) = data.as_str() {
-                let text = safe(text);
-                let mut out = std::io::stdout().lock();
-                if !text.is_empty()
-                    && let Err(e) = std::io::Write::write_fmt(
-                        &mut out,
-                        format_args!("{text}{}", if text.ends_with('\n') { "" } else { "\n" }),
-                    )
-                    && e.kind() != std::io::ErrorKind::BrokenPipe
-                {
-                    eprintln!("stdout · {e}");
-                    return 1;
-                }
-            } else {
-                print_text(&data, 0);
+            } else if let Err(e) = print_text(&mut std::io::stdout().lock(), &data, 0)
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                crate::app::diagnostic(format_args!("stdout · {e}"));
+                return 1;
             }
             code
         }
         Err(e) => {
             let message = e.message.trim_end();
             if !machine {
-                eprintln!("{}", safe(message));
+                crate::app::diagnostic(message);
             }
             envelope["error"] = json!({"code":e.code,"message":message});
             e.exit
@@ -634,7 +624,7 @@ pub(crate) fn print_result(
             std::io::Write::write_fmt(&mut std::io::stdout().lock(), format_args!("{envelope}\n"))
         && e.kind() != std::io::ErrorKind::BrokenPipe
     {
-        eprintln!("stdout · {e}");
+        crate::app::diagnostic(format_args!("stdout · {e}"));
         return 1;
     }
     exit
@@ -837,7 +827,7 @@ fn summary(data: &Summary, full: bool) -> String {
     safe(&text)
 }
 
-fn print_text(data: &Value, depth: usize) {
+fn print_text(out: &mut impl std::io::Write, data: &Value, depth: usize) -> std::io::Result<()> {
     let indent = "  ".repeat(depth);
 
     match data {
@@ -845,27 +835,38 @@ fn print_text(data: &Value, depth: usize) {
             for (name, value) in fields {
                 let name = single_line(name);
                 if value.is_object() || value.is_array() {
-                    println!("{indent}{name}");
-                    print_text(value, depth + 1);
+                    writeln!(out, "{indent}{name}")?;
+                    print_text(out, value, depth + 1)?;
                 } else if let Some(text) = value.as_str() {
                     let separator = if text.contains('\n') { "\n" } else { "  " };
-                    println!("{indent}{name}{separator}{}", observation::safe(text));
+                    writeln!(out, "{indent}{name}{separator}{}", safe(text))?;
                 } else {
-                    println!("{indent}{name}  {value}");
+                    writeln!(out, "{indent}{name}  {value}")?;
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                print_text(item, depth);
+                print_text(out, item, depth)?;
             }
         }
-        Value::String(s) => println!("{indent}{}", safe(s)),
-        _ => println!("{indent}{data}"),
+        Value::String(s) if depth == 0 => {
+            let text = safe(s);
+            if !text.is_empty() {
+                write!(
+                    out,
+                    "{text}{}",
+                    if text.ends_with('\n') { "" } else { "\n" }
+                )?;
+            }
+        }
+        Value::String(s) => writeln!(out, "{indent}{}", safe(s))?,
+        _ => writeln!(out, "{indent}{data}")?,
     }
+    Ok(())
 }
 
-pub(crate) fn connected() -> Result<bool, Failure> {
+fn connected(timeout_ms: u16) -> Result<bool, Failure> {
     use nix::poll::{PollFd, PollFlags, poll};
     use std::os::fd::AsFd;
     let out = std::io::stdout();
@@ -873,7 +874,7 @@ pub(crate) fn connected() -> Result<bool, Failure> {
         out.as_fd(),
         PollFlags::POLLHUP | PollFlags::POLLERR,
     )];
-    poll(&mut fds, 50u16)
+    poll(&mut fds, timeout_ms)
         .map(|n| n == 0)
         .map_err(|e| Failure::execution("output", e.to_string()))
 }

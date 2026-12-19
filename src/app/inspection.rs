@@ -153,7 +153,7 @@ pub(crate) struct AttemptView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<Work>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<Vec<Value>>,
+    pub recovery: Option<Vec<crate::core::Evidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<Response>,
     pub reason: String,
@@ -549,7 +549,7 @@ impl Session {
             requested_session: action.session.clone(),
             turn: action.turn.clone(),
             work: action.work.clone(),
-            recovery: (!action.recovery.is_empty()).then(|| steps::recovery(&action.recovery)),
+            recovery: (!action.recovery.is_empty()).then(|| action.public_recovery()),
             response,
             reason: format!("{} · {}", issuance.cause, action.reason),
             previous_attempt_id: issuance.previous.map(|p| p.attempt_id.clone()),
