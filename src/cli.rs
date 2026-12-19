@@ -1,4 +1,5 @@
 mod cleanup;
+pub(crate) mod commands;
 mod examples;
 pub(crate) mod help;
 pub(crate) use cleanup::confirm;
@@ -254,12 +255,15 @@ pub(crate) enum Control {
         run: Option<String>,
     },
 
-    /// Дождаться внимания или завершения запуска
-    #[command(after_help = "ap wait --run ID --for attention,completed")]
+    /// Ждать внимания или завершения без срока по умолчанию. До старта очереди ждёт запуска
+    #[command(after_help = "ap wait --run ID --for completed --timeout 10m")]
     Wait {
         /// Условия через запятую. Завершение всегда останавливает ожидание
         #[arg(long="for", default_value="attention,completed", value_delimiter=',', value_parser=["attention","completed"])]
         conditions: Vec<String>,
+        /// Предел только для этого наблюдателя. Целое время, например 30s, 10m или 1h
+        #[arg(long, value_parser=crate::app::reading::Wait::duration)]
+        timeout: Option<std::time::Duration>,
         /// runId из ap history
         #[arg(long)]
         run: Option<String>,
@@ -341,7 +345,7 @@ pub(crate) struct Decision {
 }
 
 impl Decision {
-    pub fn read(self) -> Result<crate::app::Answer, Failure> {
+    pub fn read(self) -> Result<crate::app::Answer, crate::app::Error> {
         use crate::app::Answer;
         use std::io::Read;
         if self.approve {
@@ -357,11 +361,11 @@ impl Decision {
         if let Some(file) = self.file
             && file != "-"
         {
-            text = std::fs::read_to_string(file).map_err(|e| Failure::request(e.to_string()))?;
+            text = std::fs::read_to_string(file).map_err(crate::app::Error::io)?;
         } else {
             std::io::stdin()
                 .read_to_string(&mut text)
-                .map_err(|e| Failure::request(e.to_string()))?;
+                .map_err(crate::app::Error::io)?;
         }
         Ok(Answer::Text(text))
     }
@@ -386,12 +390,58 @@ impl Control {
         };
         (run.as_deref(), None)
     }
+}
 
-    pub fn write(&self) -> bool {
-        matches!(
-            self,
-            Self::Answer { .. } | Self::Pause { .. } | Self::Stop { .. } | Self::Resume { .. }
-        )
+impl Command {
+    fn change(self) -> Result<(Option<String>, crate::app::control::Change), Failure> {
+        use crate::app::control::Change;
+        use crate::app::queue::Add;
+
+        let action = match self {
+            Self::Add {
+                specs,
+                all,
+                replace,
+                with_deps,
+                after,
+                workflow,
+                input,
+                dry_run,
+            } => Change::Add {
+                add: Add {
+                    specs,
+                    all,
+                    replace,
+                    with_deps,
+                    workflow,
+                    input,
+                    after: after.into_iter().collect(),
+                },
+                preview: dry_run,
+            },
+            Self::Move { id, before, .. } => Change::Move { key: id, before },
+            Self::Remove { id, abandon } => Change::Remove { key: id, abandon },
+            Self::Saved(control) => {
+                let run = control.address().0.map(str::to_owned);
+                let change = match control {
+                    Control::Answer {
+                        request, decision, ..
+                    } => Change::Answer {
+                        request,
+                        read: Box::new(move || decision.read()),
+                    },
+                    Control::Pause { .. } => Change::Pause,
+                    Control::Resume { .. } => Change::Resume,
+                    Control::Stop { abandon: true, .. } => Change::Abandon,
+                    Control::Stop { .. } => Change::Stop,
+                    _ => return Err(Failure::request("expected a control command")),
+                };
+                return Ok((run, change));
+            }
+            _ => return Err(Failure::request("expected a change")),
+        };
+
+        Ok((None, action))
     }
 }
 
@@ -410,12 +460,11 @@ impl Failure {
         }
     }
 
-    pub fn syntax(command: &str, e: clap::Error) -> Self {
+    pub fn syntax(command: &str, argv: &[std::ffi::OsString], e: clap::Error) -> Self {
         use clap::error::{ContextKind as Key, ErrorKind};
 
         let field = |key| e.get(key).map(|v| v.to_string()).unwrap_or_default();
         let arg = field(Key::InvalidArg);
-        let value = field(Key::InvalidValue);
         let mut root = Args::command();
         root.build();
 
@@ -427,6 +476,9 @@ impl Failure {
         };
 
         let reason = match e.kind() {
+            ErrorKind::UnknownArgument if argv.iter().any(|a| a == "--input" || a == "--text") => {
+                "Проверьте параметры. Значение с дефисом передайте через знак равенства".into()
+            }
             ErrorKind::UnknownArgument => format!("Лишний или неизвестный аргумент {arg}"),
             ErrorKind::ArgumentConflict => {
                 format!("Несовместимые аргументы {arg} и {}", field(Key::PriorArg))
@@ -436,12 +488,18 @@ impl Failure {
                 let choices = field(Key::ValidValue);
                 if !choices.is_empty() {
                     return Self::request(format!(
-                        "Недопустимое значение {value:?} для {arg}. Допустимы {choices}"
+                        "Недопустимое значение для {arg}. Допустимы {choices}"
                     ));
                 }
-                format!("Проверьте значение {value:?} для {arg}")
+                if command == "wait" && arg.contains("--timeout") {
+                    format!(
+                        "Для {arg} требуется положительное целое время, например 30s, 10m или 1h"
+                    )
+                } else {
+                    format!("Проверьте значение для {arg}")
+                }
             }
-            _ => return Self::request(e.to_string()),
+            _ => format!("Проверьте параметры команды {command}"),
         };
         let usage = e
             .get(Key::Usage)
@@ -472,24 +530,39 @@ impl Failure {
     }
 }
 
-impl From<crate::app::runs::StartError> for Failure {
-    fn from(error: crate::app::runs::StartError) -> Self {
-        use crate::app::runs::StartError;
-        match error {
-            StartError::EmptyQueue => Failure::request("empty queue, use add"),
-            StartError::MissingTool(message) => Failure::execution("missing_tool", message),
-            StartError::Execution(message) => Failure::execution("runtime", message),
-        }
-    }
-}
-
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self {
-            code: "invalid_project",
-            message,
-            exit: 2,
-        }
+impl From<crate::app::Error> for Failure {
+    fn from(error: crate::app::Error) -> Self {
+        use crate::app::Error;
+        let (code, message) = match error {
+            Error::Request(message) => return Self::request(message),
+            Error::Stale => return Self::stale(),
+            Error::Project(message) => {
+                return Self {
+                    code: "invalid_project",
+                    message,
+                    exit: 2,
+                };
+            }
+            Error::Conflict(message) => {
+                return Self {
+                    code: "version_conflict",
+                    message,
+                    exit: 2,
+                };
+            }
+            Error::Storage(message) => ("storage", message),
+            Error::Io(message) => ("io", message),
+            Error::Git(message) => ("git", message),
+            Error::WaitTimeout(id) => (
+                "wait_timeout",
+                format!("Истёк срок ожидания. Проверьте autopilot status --run {id}"),
+            ),
+            Error::MissingTool(message) => ("missing_tool", message),
+            Error::Build(message) => ("build", message),
+            Error::Interrupted => ("runtime", "Запуск прерван до начала".into()),
+            Error::Runtime(message) => ("runtime", message),
+        };
+        Self::execution(code, message)
     }
 }
 

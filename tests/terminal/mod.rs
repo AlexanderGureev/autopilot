@@ -209,11 +209,32 @@ inputs.question={value="Final approval?"}
     );
     last.finish(0);
 
-    let mut cancelled = Terminal::open(dir, &["run", "--workflow", "feature"]);
-    cancelled.expect("Review now?");
-    cancelled.input.write_all(b"\x03").unwrap();
-    cancelled.expect("cancelled");
-    cancelled.finish(4);
+    let mut stopped = Terminal::open(dir, &["run", "--workflow", "feature"]);
+    stopped.expect("Review now?");
+    stopped.input.write_all(b"\x03").unwrap();
+    stopped.finish(3);
+    let saved = dir.cli(&["status", "--workflow", "feature"], 0);
+    assert_eq!(saved["data"]["mode"], "stopped");
+    let id = saved["runId"].as_str().unwrap();
+    let pending = dir.cli(&["inbox", "--run", id], 0);
+    let question = pending["data"][0]["requestId"].as_str().unwrap();
+    dir.cli(&["answer", question, "--run", id, "--text", "ready"], 0);
+    dir.cli(&["resume", "--run", id], 0);
+
+    // Losing the master also makes terminal cleanup and the final report
+    // unable to rely on the display. Deliver the shell's hangup explicitly.
+    let mut lost = Terminal::open(dir, &["run", "--workflow", "feature"]);
+    lost.expect("Review now?");
+    let pid = nix::unistd::Pid::from_raw(lost.child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    lost.input = tempfile::tempfile().unwrap();
+    until(|| lost.child.try_wait().unwrap().is_some());
+    assert_eq!(lost.child.wait().unwrap().code(), Some(3));
+
+    let saved = dir.cli(&["status", "--workflow", "feature"], 0);
+    assert_eq!(saved["data"]["mode"], "stopped");
+    let id = saved["runId"].as_str().unwrap();
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
 }
 
 // Only a real terminal distinguishes an isolated Esc from an arrow sequence.
@@ -395,8 +416,8 @@ after=["one"]
     dir.write("release", "");
     until(|| dir.root.path().join("second").exists());
     run.input.write_all(b"\x03").unwrap();
-    until(|| status()["state"] == "cancelled");
-    run.finish(4);
+    until(|| status()["mode"] == "stopped");
+    run.finish(3);
 }
 
 // Split UTF-8, marker loss, replacement with a FIFO and parallel terminal
@@ -773,4 +794,57 @@ pub(super) fn verdict(dir: &Sandbox, run: &str, missing: bool) {
     assert_eq!(loaded.matches("fix-this").count(), 1, "{loaded}");
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
+}
+
+// The PTY also checks that the editor clears the submitted value when
+// switching to the error page, and that a revision is pinned at ':'.
+pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
+    let mut screen = Terminal::open(dir, &["watch"]);
+    screen.expect("Сессия");
+    let marker = "private-017";
+    for (definition, code) in [
+        (project.to_owned(), "invalid_request"),
+        (
+            project.replace("minLength = 40", "minLength = 'private-017'"),
+            "invalid_project",
+        ),
+    ] {
+        dir.write("autopilot.toml", &definition);
+        let args = ["add", "--workflow", "report", "--input", marker];
+        let json = dir.cli(&args, 2);
+        let (_, plain) = dir.start(&args).streams(2);
+        assert_eq!(json["error"]["code"], code);
+        assert_eq!(plain.trim_end(), json["error"]["message"]);
+        write!(screen.input, ":{}", args.join(" ")).unwrap();
+        screen.expect(marker);
+        screen.input.write_all(b"\r").unwrap();
+        let error = screen.expect("minLength");
+        assert!(error.contains(code), "{error}");
+        for text in [&error, &plain] {
+            assert!(
+                text.contains("topic")
+                    && text.contains("string")
+                    && text.contains("minLength")
+                    && !text.contains(marker),
+                "{text}"
+            );
+        }
+        screen.input.write_all(b"q").unwrap();
+        screen.finish(0);
+        screen = Terminal::open(dir, &["watch"]);
+        screen.expect("Сессия");
+    }
+
+    dir.write("autopilot.toml", project);
+    screen.input.write_all(b":move J1 --first").unwrap();
+    screen.expect("move J1");
+    let edit = dir.cli(&["add", "020"], 0);
+    screen.input.write_all(b"\r").unwrap();
+    screen.expect("version_conflict");
+    assert_eq!(
+        dir.cli(&["queue"], 0)["data"]["revision"],
+        edit["data"]["queue"]["revision"]
+    );
+    screen.input.write_all(b"q").unwrap();
+    screen.finish(0);
 }

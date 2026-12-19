@@ -57,6 +57,14 @@ impl Imports<'_> {
             );
         }
 
+        if owner == "app" {
+            assert!(
+                !matches!(first, "clap" | "signal_hook" | "rusqlite"),
+                "{}: use application contracts instead of {first}",
+                self.module
+            );
+        }
+
         if owner == "core" {
             if first == "std" {
                 assert!(
@@ -123,6 +131,23 @@ impl Imports<'_> {
         }
 
         base.extend(rest.iter().map(String::as_str));
+
+        // Keep the item name until after the contract check. The graph
+        // below reduces each path to the module that defines the item.
+        if owner == "cli" {
+            assert!(
+                !matches!(
+                    base.as_slice(),
+                    [
+                        "app",
+                        "Storage" | "Journal" | "Runtime" | "Recovery" | "Intent",
+                        ..
+                    ] | ["app", "work", "Environment" | "Workspace", ..]
+                ),
+                "{}: use application operations, not {parts:?}",
+                self.module
+            );
+        }
 
         while !base.is_empty() {
             let target = base.join("::");

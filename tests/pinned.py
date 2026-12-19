@@ -190,6 +190,21 @@ def first_commit():
     assert not held.exists()
     switch(old)
 
+    # Only the real SQLite write lock can delay Begin after the preflight
+    # plan was printed. The interrupted writer must roll back its own files.
+    with sqlite3.connect(site.database) as db:
+        db.execute("BEGIN IMMEDIATE")
+        child = start(path, "run", "--workflow", "checks")
+        assert select.select([child.stderr], [], [], 15)[0]
+        assert b"checks" in child.stderr.readline()
+        assert not db.execute("SELECT id FROM runs").fetchall()
+        child.send_signal(signal.SIGTERM)
+        db.rollback()
+        result, _ = check(child, 1)
+        assert result["error"]["code"] == "runtime" and "runId" not in result
+        assert not db.execute("SELECT id FROM runs").fetchall()
+    assert not list(site.state.glob("*.access")) and not list(site.state.glob(".new-*"))
+
     # Both clients have selected a vacant scope, on different binaries.
     args = ("run", "--workflow", "ask")
     a, left = blocked_catalog(path, *args)
@@ -198,8 +213,9 @@ def first_commit():
     assert held.exists()
     os.close(left)
     os.close(right)
-    results = [check(p, (1, 3))[0] for p in (a,b)]
-    assert sorted(p.returncode for p in (a,b)) == [1,3], results
+    results = [check(p, (2, 3))[0] for p in (a,b)]
+    assert sorted(p.returncode for p in (a,b)) == [2,3], results
+    assert [r["error"]["code"] for r in results if "error" in r] == ["version_conflict"]
     with sqlite3.connect(site.database) as db:
         [(chosen,)] = db.execute("SELECT id FROM runs WHERE closed=0")
     assert {p.stem for p in site.state.glob("*.access")} == {chosen}
@@ -380,7 +396,7 @@ exec /usr/bin/git "$@"
     begin, pipe = blocked_catalog(path, "run")
     assert run(path, "add", "--workflow", "ask")["runId"] == selected
     os.close(pipe)
-    assert "version conflict" in check(begin, (1, 2))[0]["error"]["message"]
+    assert check(begin, 2)[0]["error"]["code"] == "version_conflict"
     pending = run(path, "queue")["data"]
     assert pending["state"] == "queued" and pending["counts"]["attempts"] == 0
 

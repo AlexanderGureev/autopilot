@@ -21,7 +21,7 @@ if ($ARGV[-1] eq "--help") {
 open(my $probe,"-|","autopilot","answer","Q1","--approve","--json") or die;
 my $denied=decode_json(do {local $/; <$probe>});
 close $probe;
-die unless ($? >> 8)==2 && $denied->{error}->{message}=~/executor/;
+die unless ($? >> 8)==2 && $denied->{error}->{code} eq "invalid_request" && $denied->{error}->{message}=~/AUTOPILOT_ROLE/;
 
 my $input = decode_json(do {local $/; <STDIN>});
 my $q = $input->{request};

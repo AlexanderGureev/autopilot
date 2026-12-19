@@ -8,28 +8,47 @@ pub(super) fn segment(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
 }
 
-pub(super) fn validate_schema(name: &str, schema: &Value) -> Result<(), String> {
-    if !segment(name) || !schema["type"].is_string() {
-        return Err(format!(
-            "{name}: expected port with one JSON type, got {schema}"
-        ));
+// The validator's Display includes the rejected value. Only expose the
+// keyword and numeric bounds, never literals from enum, pattern or const.
+fn constraint(path: &str, schema: &Value) -> String {
+    let keyword = path.rsplit('/').next().unwrap_or_default();
+    if keyword.is_empty() {
+        return "JSON Schema".into();
     }
 
-    if schema["format"] == "artifact" && schema["type"] != "string" {
+    if let Some(limit) = schema.pointer(path).and_then(Value::as_u64) {
+        return format!("{keyword} = {limit}");
+    }
+    keyword.into()
+}
+
+pub(super) fn validate_schema(name: &str, schema: &Value) -> Result<(), String> {
+    let Some(kind @ ("string" | "integer" | "number" | "boolean" | "array" | "object" | "null")) =
+        schema["type"].as_str()
+    else {
+        return Err(format!("{name}: expected port with one JSON type"));
+    };
+    if !segment(name) {
+        return Err("expected port name".into());
+    }
+    if schema["format"] == "artifact" && kind != "string" {
         return Err(format!("{name}: artifact requires type string"));
     }
 
-    jsonschema::validator_for(schema).map_err(|e| format!("{name}: invalid JSON Schema: {e}"))?;
+    jsonschema::validator_for(schema).map_err(|e| {
+        let rule = constraint(e.instance_path().as_str(), schema);
+        format!("{name}: invalid JSON Schema for {kind}, {rule}")
+    })?;
     Ok(())
 }
 
 pub(super) fn validate_value(schema: &Value, value: &Value) -> Result<(), String> {
-    let validator =
-        jsonschema::validator_for(schema).map_err(|e| format!("invalid schema: {e}"))?;
-
-    validator
-        .validate(value)
-        .map_err(|e| format!("expected {schema}, got {value}: {e}"))
+    let validator = jsonschema::validator_for(schema).map_err(|_| "invalid JSON Schema")?;
+    validator.validate(value).map_err(|e| {
+        let kind = schema["type"].as_str().unwrap_or("JSON");
+        let rule = constraint(e.schema_path().as_str(), schema);
+        format!("expected {kind}, constraint {rule}")
+    })
 }
 
 pub(super) fn validate_outputs(schemas: &Values, values: &Values) -> Result<(), String> {
@@ -88,7 +107,7 @@ impl InputSchema {
         if kind == actual || (kind == "number" && actual == "integer") {
             Ok(())
         } else {
-            Err(format!("expected {kind}, got {actual}"))
+            Err(format!("constraint type: expected {kind}, got {actual}"))
         }
     }
 

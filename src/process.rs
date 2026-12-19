@@ -46,7 +46,6 @@ struct Running {
     stdout: File,
     stderr: File,
     external: bool,
-    stopping: bool,
     provider: Option<Provider>,
     expected: Option<String>,
     workspace: PathBuf,
@@ -193,7 +192,6 @@ impl Running {
             stdout,
             stderr,
             external: request.is_some(),
-            stopping: false,
         };
 
         let marks = marks::create(&running.directory);
@@ -315,7 +313,7 @@ impl Running {
             });
         }
 
-        let Some(exit_code) = status.code().filter(|_| !self.stopping) else {
+        let Some(exit_code) = status.code() else {
             return Ok(Event::Finished {
                 attempt_id: attempt,
                 outcome: Outcome::Unknown {
@@ -411,7 +409,6 @@ pub(crate) struct Processes<'a> {
     signals: Signals,
     running: Map<Running>,
     ready: VecDeque<Event>,
-    cancelling: bool,
 }
 
 impl<'a> Processes<'a> {
@@ -429,22 +426,13 @@ impl<'a> Processes<'a> {
             signals: Signals::new([SIGINT, SIGTERM, SIGHUP, SIGCHLD])?,
             running: Map::new(),
             ready: VecDeque::new(),
-            cancelling: false,
         })
     }
 
     fn receive(&mut self) -> io::Result<Option<Event>> {
         'receive: loop {
-            // A queued cancellation takes priority over a completion that could
-            // authorize more work. After draining SIGCHLD, scan every child.
-            if !self.cancelling
-                && self
-                    .signals
-                    .pending()
-                    .any(|s| matches!(s, SIGINT | SIGTERM | SIGHUP))
-            {
-                self.cancelling = true;
-                return Ok(Some(Event::Cancel));
+            if self.interrupted() {
+                return Ok(Some(Event::Stop));
             }
 
             if let Some(event) = self.ready.pop_front() {
@@ -471,6 +459,12 @@ impl<'a> Processes<'a> {
 }
 
 impl Runtime for Processes<'_> {
+    fn interrupted(&mut self) -> bool {
+        self.signals
+            .pending()
+            .any(|s| matches!(s, SIGINT | SIGTERM | SIGHUP))
+    }
+
     fn now(&self) -> Result<u64, String> {
         crate::app::now()
     }
@@ -502,18 +496,16 @@ impl Runtime for Processes<'_> {
                 }
             }
             Intent::Stop { attempt_id } => {
-                if let Some(process) = self.running.get_mut(attempt_id) {
-                    process.stopping = true;
-                    if process
+                if let Some(process) = self.running.get_mut(attempt_id)
+                    && process
                         .child
                         .try_wait()
                         .map_err(|e| e.to_string())?
                         .is_none()
-                    {
-                        process
-                            .kill_group()
-                            .map_err(|e| format!("stop {attempt_id}: {e}"))?;
-                    }
+                {
+                    process
+                        .kill_group()
+                        .map_err(|e| format!("stop {attempt_id}: {e}"))?;
                 }
             }
         }

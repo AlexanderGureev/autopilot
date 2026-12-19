@@ -1,0 +1,709 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use super::runs::{self, Destination, Entry, Route, Selection, Use};
+use super::{
+    Answer, Build, Catalog, Channel, Edit, Error, Event, Journal, Map, Plan, Queue, Recovery,
+    Runtime, Session, Storage, Target, activity::Open, queue::Add, specs::Inventory,
+    view::AnswerResult,
+};
+
+pub(crate) trait Registry: Storage {
+    type Access;
+    type Driver;
+
+    fn index(&self) -> Result<Vec<Entry>, String>;
+
+    fn catalog(&self) -> Result<Vec<Entry>, String>;
+
+    fn bind(&mut self, entry: &Entry) -> Result<&Self::Access, String>;
+
+    fn recover_creation(&self, entry: &Entry) -> Result<(), String>;
+
+    fn create(
+        &mut self,
+        id: &str,
+        plan: &Plan,
+        build: Build,
+        previous: Option<String>,
+    ) -> Result<(), String>;
+
+    fn driver(&self, id: &str) -> Result<Option<Self::Driver>, String>;
+
+    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String>;
+}
+
+pub(crate) trait Host {
+    type Database: Registry;
+    type Transfer;
+
+    fn database(&self, usage: Use) -> Result<Self::Database, String>;
+
+    fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), String>;
+
+    fn workspace(&self) -> Result<String, Error>;
+
+    fn executor(&self) -> bool;
+
+    fn build(&self) -> Option<&Build>;
+
+    fn receive(&self) -> Result<Option<(Destination, Self::Transfer)>, Error>;
+
+    fn accept(
+        &self,
+        token: Self::Transfer,
+        access: Option<&<Self::Database as Registry>::Access>,
+    ) -> Result<(), Error>;
+
+    fn pin(&self, request: Selection, previous: Option<String>) -> Error;
+
+    fn forward(&self, entry: &Entry, access: &<Self::Database as Registry>::Access) -> Error;
+
+    fn runtime<'a>(&'a self, id: &'a str) -> Result<impl Runtime + Recovery + 'a, Error>;
+
+    fn channels(&self) -> Map<Channel>;
+
+    fn output(&self) -> Open;
+
+    fn catalog(&self) -> Result<Catalog, Error>;
+
+    fn discover(&self, root: &str) -> Result<Option<Target>, Error>;
+
+    fn scope(&self, root: &str) -> Result<Target, Error>;
+
+    fn inventory(&self, catalog: &Catalog, target: &Target) -> Result<Inventory, Error>;
+}
+
+pub(crate) fn authorize(executor: bool) -> Result<(), Error> {
+    if executor {
+        return Err(Error::Request(
+            "Исполнитель AUTOPILOT_ROLE не может управлять Autopilot".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn workspace() -> Result<String, Error> {
+    std::env::current_dir()
+        .map_err(Error::io)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::Request("expected UTF-8 workspace".into()))
+}
+
+fn new_id() -> Result<String, Error> {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::Runtime(e.to_string()))?;
+    Ok(format!("{}-{}", time.as_nanos(), std::process::id()))
+}
+
+pub(crate) enum Change {
+    // Read from the terminal or file only after routing to the selected owner.
+    Answer {
+        request: String,
+        read: Box<dyn FnOnce() -> Result<Answer, Error>>,
+    },
+    Pause,
+    Resume,
+    Stop,
+    Abandon,
+    Add {
+        add: Add,
+        preview: bool,
+    },
+    Move {
+        key: String,
+        before: Option<String>,
+    },
+    Remove {
+        key: String,
+        abandon: bool,
+    },
+}
+
+pub(crate) enum Request {
+    Plan {
+        workflow: Option<String>,
+        input: Option<String>,
+    },
+    Run {
+        workflow: Option<String>,
+        input: Option<String>,
+    },
+    Queue,
+    Available,
+    Change {
+        run: Option<String>,
+        change: Change,
+    },
+}
+
+enum Task {
+    Plan,
+    Run,
+    Queue,
+    Available,
+    Change(Change),
+}
+
+pub(crate) enum Reply {
+    Plan(Box<Plan>),
+    Answer(String, AnswerResult),
+    Edited(Box<Revision>),
+    Report(u8, Value),
+    Snapshot(Value),
+}
+
+pub(crate) struct Revision {
+    pub before: Queue,
+    pub after: Queue,
+    pub started: bool,
+    pub preview: bool,
+    pub adding: bool,
+    pub data: Value,
+}
+
+pub(crate) struct Operator<'a, H> {
+    pub host: &'a H,
+    pub run_id: &'a mut Option<String>,
+    pub observed: Option<(&'a str, usize)>,
+}
+
+struct Selected {
+    current: Option<(String, Session)>,
+    previous: Option<String>,
+}
+
+pub(crate) struct Reader<D> {
+    pub(super) db: D,
+    pub id: String,
+    pub session: Session,
+}
+
+impl<H: Host> Operator<'_, H> {
+    fn open(&self, usage: Use) -> Result<(H::Database, Option<Destination>), Error> {
+        let mut db = self.host.database(usage).map_err(Error::Storage)?;
+        if self.observed.is_some() {
+            return Ok((db, None));
+        }
+
+        // Replace the inherited lease before a Git probe can inherit it.
+        let Some((target, token)) = self.host.receive()? else {
+            return Ok((db, None));
+        };
+
+        let (build, access) = match &target {
+            Destination::New { build, .. } => (build, None),
+            Destination::Saved(entry) => (
+                &entry.address.build,
+                Some(db.bind(entry).map_err(Error::Storage)?),
+            ),
+        };
+        if self.host.build() != Some(build) {
+            return Err(Error::Build("wrong owner after transfer".into()));
+        }
+        self.host.accept(token, access)?;
+
+        Ok((db, Some(target)))
+    }
+
+    fn route(
+        &mut self,
+        db: &mut H::Database,
+        incoming: Option<Destination>,
+        request: Selection,
+        usage: Use,
+    ) -> Result<Selected, Error> {
+        let transferred = incoming.is_some();
+        let route = match incoming {
+            Some(target) => target.confirm(&request, usage),
+            None => {
+                let entries = if usage == Use::Read {
+                    db.catalog()
+                } else {
+                    db.index()
+                };
+                runs::select(&entries.map_err(Error::Storage)?, &request, usage)
+            }
+        }
+        .map_err(Error::Request)?;
+
+        let entry = match route {
+            Route::Saved(entry) => entry,
+            Route::Vacant { previous } => {
+                if self.observed.is_some() {
+                    return Err(Error::Conflict("Очередь сменилась".into()));
+                }
+                if usage == Use::Create && self.host.build().is_none() {
+                    return Err(self.host.pin(request, previous));
+                }
+                return Ok(Selected {
+                    current: None,
+                    previous,
+                });
+            }
+        };
+
+        let a = &entry.address;
+        if self.observed.is_some_and(|(id, _)| id != a.id) {
+            return Err(Error::Conflict("Изменился выбранный запуск".into()));
+        }
+        *self.run_id = Some(a.id.clone());
+        if !matches!(usage, Use::Read | Use::Preview) && self.host.workspace()? != a.workspace {
+            return Err(Error::Request("Только чтение вне каталога проекта".into()));
+        }
+
+        if !transferred {
+            if usage != Use::Preview {
+                db.recover_creation(&entry).map_err(Error::Storage)?;
+            }
+            if usage == Use::Read {
+                self.host.reopen(db, &entry).map_err(Error::Storage)?;
+            }
+            let access = db.bind(&entry).map_err(Error::Storage)?;
+            if self.host.build() != Some(&a.build) {
+                if self.observed.is_some() {
+                    return Err(Error::Conflict("Сменилась сборка запуска".into()));
+                }
+                return Err(self.host.forward(&entry, access));
+            }
+        }
+
+        let session = db.read(&a.id).map_err(Error::Storage)?;
+        entry.validate(usage, &session)?;
+        if matches!(usage, Use::Edit | Use::Create)
+            && let Some((_, revision)) = self.observed
+            && session
+                .plan
+                .queue
+                .as_ref()
+                .is_none_or(|q| q.revision != revision)
+        {
+            return Err(Error::Conflict(
+                "Очередь изменилась, проверьте текущие задачи".into(),
+            ));
+        }
+
+        Ok(Selected {
+            current: Some((a.id.clone(), session)),
+            previous: None,
+        })
+    }
+
+    fn create(
+        &self,
+        db: &mut H::Database,
+        id: &str,
+        session: &mut Session,
+        previous: Option<String>,
+    ) -> Result<(), Error> {
+        let build = self
+            .host
+            .build()
+            .ok_or_else(|| Error::Build("missing pinned CLI".into()))?
+            .clone();
+        db.create(id, &session.plan, build.clone(), previous)
+            .map_err(Error::Storage)?;
+        session.build = Some(build);
+        Ok(())
+    }
+
+    fn saved(
+        &mut self,
+        usage: Use,
+        run: Option<String>,
+        workflow: Option<String>,
+    ) -> Result<Option<Reader<H::Database>>, Error> {
+        self.run_id.clone_from(&run);
+        let (mut db, incoming) = self.open(usage)?;
+        let request = if let Some(id) = run {
+            Selection::Id(id)
+        } else {
+            let root = self.host.workspace()?;
+            if let Some(name) = workflow {
+                Selection::Direct(root, name)
+            } else {
+                let git = self.host.discover(&root)?;
+                Selection::Project(root, git)
+            }
+        };
+        let selected = self.route(&mut db, incoming, request, usage)?;
+        Ok(selected
+            .current
+            .map(|(id, session)| Reader { db, id, session }))
+    }
+
+    pub fn read(
+        &mut self,
+        run: Option<String>,
+        workflow: Option<String>,
+    ) -> Result<Option<Reader<H::Database>>, Error> {
+        self.saved(Use::Read, run, workflow)
+    }
+
+    fn report(&self, session: &Session, id: &str, live: bool) -> Result<Reply, Error> {
+        let mut data = session.report();
+        data["status"] = session.snapshot(
+            id,
+            live,
+            super::now().map_err(Error::Runtime)?,
+            Some(self.host.output()),
+        );
+        Ok(Reply::Report(session.exit_code(), data))
+    }
+
+    fn change(
+        &mut self,
+        run: Option<String>,
+        change: Change,
+        notify: impl FnOnce(),
+    ) -> Result<Reply, Error> {
+        let event = match change {
+            Change::Pause => Event::Pause,
+            Change::Resume => Event::Resume,
+            Change::Stop => Event::Stop,
+            Change::Abandon if run.is_some() => Event::Cancel,
+            Change::Abandon => {
+                return Err(Error::Request("stop --abandon требует --run ID".into()));
+            }
+            Change::Answer { request, read } => {
+                let Reader {
+                    mut db,
+                    id,
+                    mut session,
+                } = self.control(run)?;
+                let answer = read()?;
+                let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+                let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
+                session.apply(
+                    &mut Journal::new(&mut db, self.host.channels()),
+                    &id,
+                    Event::Answer {
+                        request_id: request.clone(),
+                        answer,
+                    },
+                    now,
+                )?;
+                let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+                return Ok(Reply::Answer(request, session.answer_result(live)));
+            }
+            edit => return self.queue(Task::Change(edit), |_, _| false, notify),
+        };
+
+        let Reader {
+            mut db,
+            id,
+            mut session,
+        } = self.control(run)?;
+        let lease = db.driver(&id).map_err(Error::Storage)?;
+        if let Some(lease) = lease {
+            if self.observed.is_some() {
+                return Err(Error::Request(
+                    "Исполнитель отключился. Используйте ap resume.".into(),
+                ));
+            }
+            session = db.read(&id).map_err(Error::Storage)?;
+            session.execute(
+                &mut self.host.runtime(&id)?,
+                &mut Journal::new(&mut db, self.host.channels()),
+                &id,
+                event.clone(),
+            )?;
+            drop(lease);
+            if matches!(event, Event::Resume | Event::Cancel) {
+                return self.report(&session, &id, false);
+            }
+        } else {
+            session.apply(
+                &mut Journal::new(&mut db, self.host.channels()),
+                &id,
+                event.clone(),
+                super::now().map_err(Error::Runtime)?,
+            )?;
+            if matches!(event, Event::Stop | Event::Cancel) {
+                while db.refresh(&id, &mut session).map_err(Error::Storage)?
+                    && !session.state.finished()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if event == Event::Cancel {
+                    let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+                    return self.report(&session, &id, live);
+                }
+            }
+        }
+
+        let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+        Ok(Reply::Snapshot(session.snapshot(
+            &id,
+            live,
+            super::now().map_err(Error::Runtime)?,
+            Some(self.host.output()),
+        )))
+    }
+
+    fn control(&mut self, run: Option<String>) -> Result<Reader<H::Database>, Error> {
+        self.saved(Use::Control, run, None)?
+            .ok_or_else(|| Error::Request("no saved run in project".into()))
+    }
+
+    fn start(
+        &mut self,
+        db: &mut H::Database,
+        id: &str,
+        mut session: Session,
+        mut observe: impl FnMut(&str, &Session) -> bool,
+    ) -> Result<Reply, Error> {
+        session.plan.check_begin()?;
+        let Some(_driver) = db.driver(id).map_err(Error::Storage)? else {
+            if session.history.is_empty() {
+                return Err(Error::Conflict("Право ведения занято".into()));
+            }
+            return self.report(&db.read(id).map_err(Error::Storage)?, id, true);
+        };
+
+        let mut runtime = self.host.runtime(id)?;
+        runs::preflight(&session.plan).map_err(Error::MissingTool)?;
+        observe(id, &session);
+
+        let started = session.execute_observed(
+            &mut runtime,
+            &mut Journal::new(db, self.host.channels()),
+            id,
+            Event::Begin { run_id: id.into() },
+            |s| observe(id, s),
+        );
+        if !session.history.is_empty() {
+            *self.run_id = Some(id.into());
+        }
+        started?;
+        self.report(&session, id, false)
+    }
+
+    pub fn execute(
+        &mut self,
+        request: Request,
+        observe: impl FnMut(&str, &Session) -> bool,
+        notify: impl FnOnce(),
+    ) -> Result<Reply, Error> {
+        if matches!(request, Request::Run { .. } | Request::Change { .. }) {
+            authorize(self.host.executor())?;
+        }
+
+        let (name, input, start) = match request {
+            Request::Change { run, change } => return self.change(run, change, notify),
+            Request::Queue => return self.queue(Task::Queue, observe, notify),
+            Request::Available => return self.queue(Task::Available, observe, notify),
+            Request::Run { workflow: None, .. } => return self.queue(Task::Run, observe, notify),
+            Request::Plan { workflow: None, .. } => return self.queue(Task::Plan, observe, notify),
+            Request::Run {
+                workflow: Some(name),
+                input,
+            } => (name, input, true),
+            Request::Plan {
+                workflow: Some(name),
+                input,
+            } => (name, input, false),
+        };
+
+        let root = self.host.workspace()?;
+        if !start {
+            return Ok(Reply::Plan(Box::new(self.host.catalog()?.plan(
+                root,
+                &name,
+                input.as_deref(),
+            )?)));
+        }
+
+        let (mut db, incoming) = self.open(Use::Create)?;
+        let selected = self.route(
+            &mut db,
+            incoming,
+            Selection::Direct(root.clone(), name.clone()),
+            Use::Create,
+        )?;
+        let plan = self.host.catalog()?.plan(root, &name, input.as_deref())?;
+        if let Some((id, mut session)) = selected.current {
+            if plan != session.plan {
+                return Err(Error::Request(format!("conflict with active run {id}")));
+            }
+            let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+            return self.report(&session, &id, live);
+        }
+
+        let id = new_id()?;
+        let mut session = Session::new(plan);
+        self.create(&mut db, &id, &mut session, selected.previous)?;
+        self.start(&mut db, &id, session, observe)
+    }
+
+    fn queue(
+        &mut self,
+        task: Task,
+        observe: impl FnMut(&str, &Session) -> bool,
+        notify: impl FnOnce(),
+    ) -> Result<Reply, Error> {
+        if let Task::Change(Change::Add { add, .. }) = &task
+            && add.replace
+            && add.specs.len() != 1
+        {
+            return Err(Error::Request(
+                "--replace требует ровно одну спеку. Используйте ap add СПЕКА --replace".into(),
+            ));
+        }
+        let usage = match task {
+            Task::Run => Use::Start,
+            Task::Change(Change::Add { preview: true, .. }) | Task::Plan | Task::Available => {
+                Use::Preview
+            }
+            Task::Change(Change::Add { .. }) => Use::Create,
+            Task::Change(_) => Use::Edit,
+            Task::Queue => Use::Read,
+        };
+        let root = self.host.workspace()?;
+        let (mut db, incoming) = self.open(usage)?;
+        let target = match self.host.scope(&root) {
+            Ok(target) => target,
+            Err(reason) => {
+                if let Task::Change(Change::Add { add, .. }) = &task
+                    && let Some(name) = &add.workflow
+                {
+                    self.host
+                        .catalog()?
+                        .workflow(name)
+                        .map_err(Error::Request)?;
+                }
+                return Err(reason);
+            }
+        };
+        let selected = self.route(
+            &mut db,
+            incoming,
+            Selection::Queue(root.clone(), target.clone()),
+            usage,
+        )?;
+        let (id, mut session, catalog) = if let Some((id, s)) = selected.current {
+            let check = !matches!(
+                task,
+                Task::Change(Change::Remove { .. }) | Task::Queue | Task::Available
+            );
+            let catalog = s.queue_catalog(check, || self.host.catalog())?;
+            (id, s, catalog)
+        } else {
+            let c = self.host.catalog()?;
+            let s = Session::new(Plan::empty(root, target.clone(), &c));
+            (new_id()?, s, c)
+        };
+
+        let q = session.plan.queue.as_ref().unwrap();
+        let change = match task {
+            Task::Available => {
+                let items: Vec<_> = self
+                    .host
+                    .inventory(&catalog, &target)?
+                    .items
+                    .values()
+                    .map(|s| {
+                        let assigned = q.jobs.iter().find(|j| j.spec_id() == Some(&s.id));
+                        let mut data = json!(s);
+                        data["jobId"] = json!(assigned.map(|j| &j.job_id));
+                        data["changed"] =
+                            json!(assigned.is_some_and(|j| j.spec.as_ref() != Some(&s.edition)));
+                        data
+                    })
+                    .collect();
+                return Ok(Reply::Snapshot(json!({"target":target,"specs":items})));
+            }
+            Task::Queue => {
+                let live = !session.history.is_empty()
+                    && db.refresh(&id, &mut session).map_err(Error::Storage)?;
+                return Ok(Reply::Snapshot(session.snapshot(
+                    &id,
+                    live,
+                    super::now().map_err(Error::Runtime)?,
+                    Some(self.host.output()),
+                )));
+            }
+            Task::Plan => return Ok(Reply::Plan(Box::new(session.plan))),
+            Task::Run => {
+                if session.state.begun() {
+                    let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+                    return self.report(&session, &id, live);
+                }
+                return self.start(&mut db, &id, session, observe);
+            }
+            Task::Change(change) => change,
+        };
+
+        let adding = matches!(change, Change::Add { .. });
+        let edit = match change {
+            Change::Add { add, .. } => {
+                if let Some(name) = &add.workflow {
+                    catalog.workflow(name).map_err(Error::Request)?;
+                }
+                let items = if add.specs.is_empty() && !add.all {
+                    Inventory::default()
+                } else {
+                    self.host.inventory(&catalog, &target)?
+                };
+                session.select(&items, add).map_err(Error::Request)?
+            }
+            Change::Move { key, before } => Edit::Move { key, before },
+            Change::Remove { key, abandon } => Edit::Remove { key, abandon },
+            _ => unreachable!(),
+        };
+        let plan = session
+            .plan
+            .propose(&session.state, &catalog, edit)
+            .map_err(|reason| match Error::from(reason) {
+                Error::Request(reason) if adding => {
+                    Error::Request(format!("Изменение отклонено, ничего не записано. {reason}"))
+                }
+                other => other,
+            })?;
+        let after = plan.queue.as_ref().unwrap();
+        let started = session.state.begun();
+        let preview = usage == Use::Preview;
+        let before = q.clone();
+        let delta = json!({"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":target});
+        if adding && started {
+            notify();
+        }
+
+        let (after, data) = if preview {
+            let data = json!({"change":delta,"plan":plan});
+            (plan.queue.unwrap(), data)
+        } else {
+            if adding && started && plan != session.plan {
+                runs::preflight(&plan).map_err(Error::MissingTool)?;
+            }
+            if session.history.is_empty() {
+                self.create(&mut db, &id, &mut session, selected.previous)?;
+            }
+
+            // Keep the version used to compile the proposal until the CAS.
+            let live = started && db.driver(&id).map_err(Error::Storage)?.is_none();
+            let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
+            session.revise(
+                &mut Journal::new(&mut db, self.host.channels()),
+                &id,
+                plan,
+                now,
+            )?;
+            *self.run_id = Some(id);
+            let data = json!({"change":delta,"queue":session.queue_view()});
+            (session.plan.queue.unwrap(), data)
+        };
+
+        Ok(Reply::Edited(Box::new(Revision {
+            before,
+            after,
+            started,
+            preview,
+            adding,
+            data,
+        })))
+    }
+}

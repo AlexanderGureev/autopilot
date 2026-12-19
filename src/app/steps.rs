@@ -251,7 +251,9 @@ impl Session {
             } else if matches!(result.record.event, Event::Reconciled { .. }) {
                 let d = result.diagnostics;
                 if d.duration_ms > 0 || d.exit_code.is_some() {
-                    result.finished = attempt.start.checked_add(d.duration_ms);
+                    result.finished = self
+                        .admitted_at(result.id)
+                        .and_then(|start| start.checked_add(d.duration_ms));
                 }
             }
             attempt.result = Some(result);

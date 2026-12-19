@@ -66,7 +66,8 @@ fn result(record: &Record) -> Option<&str> {
 }
 
 fn matches_attempt(record: &Record, key: &str, questions: &[Value]) -> bool {
-    result(record) == Some(key)
+    matches!(&record.event, Event::Admit {attempt_id} if attempt_id == key)
+        || result(record) == Some(key)
         || questions.iter().any(|q| q["attemptId"] == key)
         || record.actions.iter().any(|intent| match intent {
             Intent::Start(a) => a.attempt_id == key,

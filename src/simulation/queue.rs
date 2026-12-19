@@ -100,6 +100,7 @@ fn add(keys: &[&str]) -> Add {
 fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(&mut Memory::snapshot(s).journal(), "run", next, 0)
+        .map_err(String::from)
 }
 
 fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
@@ -384,7 +385,19 @@ fn begin(c: &Catalog, a: Add) -> Result<Session, String> {
 }
 
 fn send(s: &mut Session, event: Event) -> Result<(), String> {
-    s.apply(&mut Memory::snapshot(s).journal(), "run", event, 1)
+    at(s, 1, event)
+}
+
+fn at(s: &mut Session, time: u64, event: Event) -> Result<(), String> {
+    let mut db = Memory::snapshot(s);
+    s.apply(&mut db.journal(), "run", event, time)?;
+    while !s.state.paused()
+        && let Some(a) = s.state.reservation()
+    {
+        let attempt_id = a.attempt_id.clone();
+        s.apply(&mut db.journal(), "run", Event::Admit { attempt_id }, time)?;
+    }
+    Ok(())
 }
 
 fn answer(s: &mut Session, reply: Answer) -> Result<(), String> {
@@ -1776,6 +1789,10 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
 }
 
 fn edits(c: &Catalog) -> Result<(), String> {
+    let mut pending = empty(c);
+    select(&mut pending, c, report("first"))?;
+    select(&mut pending, c, report("second"))?;
+    super::clients::edits(&pending)?;
     let mut renamed = begin(c, heavy())?;
     drive(&mut renamed, 42, |s, a, phase| {
         Some(if phase == CheckTarget {
@@ -1837,7 +1854,10 @@ fn edits(c: &Catalog) -> Result<(), String> {
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(&mut db.journal(), "run", next.clone(), 0)?;
     ensure(
-        stale.revise(&mut db.journal(), "run", next, 0).is_err() && s.state.latest == before,
+        matches!(
+            stale.revise(&mut db.journal(), "run", next, 0),
+            Err(crate::app::Error::Conflict(_))
+        ) && s.state.latest == before,
         "two clients and pinned attempts",
     )?;
     drive(&mut s, 1, |s, a, p| {
@@ -2350,14 +2370,7 @@ fn prepare_reports(s: &mut Session) -> Result<(), String> {
 
 fn notifications(seed: u64) -> Result<Session, String> {
     const MINUTE: u64 = 60_000;
-    let at = |s: &mut Session, minutes, event| {
-        s.apply(
-            &mut Memory::snapshot(s).journal(),
-            "run",
-            event,
-            1 + minutes * MINUTE,
-        )
-    };
+    let at = |s: &mut Session, minutes, event| at(s, 1 + minutes * MINUTE, event);
     let result = |s: &Session, node: &str, outcome| Event::Finished {
         attempt_id: s.state.latest[node].attempt_id.clone(),
         outcome,

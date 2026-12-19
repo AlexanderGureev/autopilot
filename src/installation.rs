@@ -262,9 +262,6 @@ fn selected() -> io::Result<Binary> {
 }
 
 pub(crate) fn managed() -> Result<Binary, String> {
-    if env::var_os("AUTOPILOT_ROLE").is_some() {
-        return Err("Исполнитель AUTOPILOT_ROLE не может обновлять Autopilot".into());
-    }
     let check = || -> io::Result<Binary> {
         let dest = destination()?;
         let short = dest.with_file_name("ap");
@@ -351,7 +348,7 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
 
 pub(crate) fn bootstrap(tag: &str) -> io::Result<()> {
     let release = env!("CARGO_PKG_VERSION");
-    if tag != format!("v{release}") || env::var_os("AUTOPILOT_ROLE").is_some() {
+    if tag != format!("v{release}") {
         return Err(Error::other("Неверный запрос установки"));
     }
 

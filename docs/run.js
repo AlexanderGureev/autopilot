@@ -1501,7 +1501,7 @@ function runScreen(root) {
       ['key', 't', 'Ввести текст ответа'],
       ['key', 'a  r', 'Подготовить одобрение или отказ'],
       ['key', ':', 'Ввести команду, Esc для отмены'],
-      ...(ui.driver ? [['key', 'q', 'Скрыть экран до завершения'], ['key', 'Ctrl+C', 'Отменить запуск']] : [['key', 'q  Ctrl+C', 'Закрыть просмотр']]),
+      ...(ui.driver ? [['key', 'q', 'Скрыть экран до завершения'], ['key', 'Ctrl+C', 'Остановить с возможностью resume']] : [['key', 'q  Ctrl+C', 'Закрыть просмотр']]),
       ['head', 'Команды очереди'],
       ['key', ':add 010', 'Добавить задачу'],
       ['key', ':move J2 --first', 'Поднять задачу в очереди'],
@@ -1566,7 +1566,7 @@ function runScreen(root) {
       keys.push(['←→', 'Вкладки', 'ArrowRight'])
       if (!sim.closed) keys.push(['p', sim.paused ? 'Продолжить' : 'Пауза', 'p'])
       keys.push(['h', 'Помощь', 'h'], [':', 'Команда', ':'])
-      if (ui.driver) keys.push(['^C', 'Отмена', 'cancel'])
+      if (ui.driver) keys.push(['^C', 'Стоп', 'stop'])
 
       const quit = ui.driver ? 'Свернуть' : 'Выход'
       const note = notice()
@@ -1820,8 +1820,8 @@ function runScreen(root) {
       case ':':
         say('Команды доступны в настоящем терминале')
         break
-      case 'cancel':
-        say('Ctrl+C отменит запуск. Здесь он продолжится')
+      case 'stop':
+        say('Ctrl+C остановит запуск до resume. Здесь показан пример')
         break
       case 'q':
         if (ui.driver && !sim.closed) hide()

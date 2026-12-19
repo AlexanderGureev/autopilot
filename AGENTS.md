@@ -5,7 +5,8 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 ## Карта проекта
 
 - **Точка входа, CLI и TUI** — `src/main.rs`, `src/cli.rs`, `src/cli/`.
-- **Запуск и восстановление** — `src/app.rs`, `src/app/`.
+- **Управление, чтение и ошибки** — `src/app/control.rs`, `src/app/reading.rs`, `src/app/error.rs`. Путь команды — `docs/architecture.md`.
+- **Исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`.
 - **Правила графа и очереди** — `src/core/`.
 - **Процессы, Git и SQLite** — `src/process/`, `src/git/`, `src/storage/`.
 - **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`.

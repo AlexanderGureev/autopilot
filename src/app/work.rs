@@ -63,6 +63,10 @@ pub(crate) fn executor<'a>(plan: &'a Plan, id: &str, phase: Option<Phase>) -> Ex
 }
 
 impl<R: Runtime, G: Workspace> Runtime for Environment<R, G> {
+    fn interrupted(&mut self) -> bool {
+        self.processes.interrupted()
+    }
+
     fn now(&self) -> Result<u64, String> {
         self.processes.now()
     }

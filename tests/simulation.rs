@@ -26,6 +26,32 @@ fn requests() {
         assert_eq!(doc["error"]["message"], stderr.trim_end());
     };
 
+    for args in [
+        &["answer", "Q", "--text", "--private-017"][..],
+        &["plan", "--workflow", "checks", "--input", "--private-017"],
+    ] {
+        let result = dir.cli(args, 2);
+        assert_eq!(result["error"]["code"], "invalid_request");
+        assert!(!result.to_string().contains("private-017"));
+    }
+
+    for invalid in [
+        "0s",
+        "01s",
+        "-1m",
+        "0.5m",
+        "1",
+        "1ms",
+        "1d",
+        "18446744073709551615h",
+    ] {
+        rejected(
+            &["wait", "--run", "unknown", &format!("--timeout={invalid}")],
+            "invalid_request",
+            "--timeout",
+        );
+    }
+
     for _ in 0..2 {
         for (args, hint) in [
             (
@@ -678,6 +704,35 @@ fn compilation() {
         dir.cli(&["plan", "--workflow", "graph", "--input", value], code);
     }
 
+    let marker = "private-017";
+    let schema = PROJECT.replace("enum = [\"ok\"]", "minLength = 40");
+    for (project, code, kind, rule) in [
+        (schema.clone(), "invalid_request", "string", "minLength"),
+        (
+            PROJECT.replace("type = \"string\", enum = [\"ok\"]", "type = \"integer\""),
+            "invalid_request",
+            "integer",
+            "type",
+        ),
+        (
+            schema.replace("40", &format!("'{marker}'")),
+            "invalid_project",
+            "string",
+            "minLength",
+        ),
+    ] {
+        dir.write("autopilot.toml", &project);
+        let args = ["plan", "--workflow", "graph", "--input", marker];
+        let error = dir.cli(&args, 2);
+        let (stdout, message) = dir.start(&args).streams(2);
+        assert_eq!(error["error"]["code"], code);
+        assert_eq!(message.trim_end(), error["error"]["message"]);
+        assert!(stdout.is_empty() && !error.to_string().contains(marker));
+        for hint in ["arg", kind, rule] {
+            assert!(message.contains(hint), "{message}");
+        }
+    }
+
     let reference = PROJECT.replace(
         "enum = [\"ok\"]",
         "'$defs'={a={type='string', pattern='^ok$'}}, '$ref'='#/$defs/a'",
@@ -901,7 +956,8 @@ fn scenarios() {
                 .unwrap()
                 .0;
             let trace: serde_json::Value = serde_json::from_str(events).unwrap();
-            assert_eq!(trace.as_array().unwrap().len(), 1);
+            assert_eq!(trace.as_array().unwrap().len(), 2);
+            assert_eq!(trace[1]["event"]["type"], "admit");
             assert_eq!(trace[0]["actions"].as_array().unwrap().len(), 1);
             assert_eq!(trace[0]["actions"][0]["nodeId"], "one");
 
@@ -924,10 +980,16 @@ fn scenarios() {
                     let other = scenario(name, 43, 0);
 
                     assert_eq!(report, scenario(name, 42, 0));
-                    assert_ne!(
-                        other["data"]["history"][1]["event"]["attemptId"],
-                        report["data"]["history"][1]["event"]["attemptId"]
-                    );
+                    let first = |v: &serde_json::Value| {
+                        v["data"]["history"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|r| r["event"]["type"] == "finished")
+                            .unwrap()["event"]["attemptId"]
+                            .clone()
+                    };
+                    assert_ne!(first(&other), first(&report));
                 }
                 "nested-join" | "nested-failure" | "parallel-failure" => {
                     if name == "nested-failure" {
@@ -1241,6 +1303,16 @@ elsif($args!~/diff|ls-files/){die $args}
             .unwrap()
             .contains("get workflows")
     );
+    for command in ["simulate", "run"] {
+        let error = dir.cli(&[command], 2);
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("empty queue")
+        );
+    }
     let text = dir.start(&["add", "--all", "--dry-run"]).wait(0);
     for part in [
         "refs/heads/main",

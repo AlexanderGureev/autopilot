@@ -12,12 +12,12 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use clap::Parser;
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
-use serde_json::{Value, json};
+use serde_json::json;
 use signal_hook::{consts::signal::*, iterator::Signals};
 
-use super::{Args, Command, Control, Decision, Failure, summary};
+use super::{Command, Control, Failure, summary};
+use crate::app::control::{Change, Reader, Registry, Reply};
 use crate::app::{Names, Session, activity::Open};
 use graph::Graph;
 use paint::Canvas;
@@ -29,14 +29,13 @@ fn io_error(e: impl std::fmt::Display) -> Failure {
 // Called once after preflight and then between driver polls. Closing the
 // display never drops the driver or changes the result of the workflow.
 pub(crate) fn launch<'a>(
-    id: &'a str,
     machine: bool,
-    mut apply: impl FnMut(Command, usize) -> Result<Value, Failure> + 'a,
+    mut apply: impl FnMut(&str, Change, usize) -> Result<Reply, Failure> + 'a,
     open: Open,
-) -> impl FnMut(&Session) -> bool + 'a {
+) -> impl FnMut(&str, &Session) -> bool + 'a {
     let mut screen = None;
 
-    move |s| {
+    move |id, s| {
         if !s.state.begun() {
             if interactive(machine) {
                 match Screen::open(true, open) {
@@ -65,7 +64,7 @@ pub(crate) fn launch<'a>(
             return false;
         }
 
-        match view.update(s, id, true, &mut apply) {
+        match view.update(s, id, true, &mut |cmd, rev| apply(id, cmd, rev)) {
             Ok(true) => return true,
             Ok(false) => {
                 drop(screen.take());
@@ -86,19 +85,24 @@ pub(crate) fn launch<'a>(
 
 pub(crate) fn watch(
     id: &str,
-    s: &mut Session,
+    reader: &mut Reader<impl Registry>,
     machine: bool,
     since: Option<usize>,
-    mut refresh: impl FnMut(&mut Session) -> Result<bool, Failure>,
-    mut apply: impl FnMut(Command, usize) -> Result<Value, Failure>,
+    mut apply: impl FnMut(Change, usize) -> Result<Reply, Failure>,
     open: Open,
 ) -> Result<(), Failure> {
     if !interactive(machine) {
         let mut cursor = since;
         loop {
-            let live = refresh(s)?;
+            let live = reader.refresh()?;
+            let s = &reader.session;
             if cursor.is_none_or(|n| n < s.history.len()) {
-                let data = s.snapshot(id, live, crate::app::now()?, Some(open));
+                let data = s.snapshot(
+                    id,
+                    live,
+                    crate::app::now().map_err(crate::app::Error::Runtime)?,
+                    Some(open),
+                );
                 let line = if machine {
                     json!({"version":1,"command":"watch","runId":id,"data":data}).to_string()
                 } else {
@@ -125,8 +129,8 @@ pub(crate) fn watch(
     let mut screen = Screen::open(false, open)?;
 
     while signals.pending().next().is_none() {
-        let live = refresh(s)?;
-        if !screen.update(s, id, live, &mut apply)? {
+        let live = reader.refresh()?;
+        if !screen.update(&reader.session, id, live, &mut apply)? {
             break;
         }
     }
@@ -218,7 +222,7 @@ impl Screen {
         s: &Session,
         id: &str,
         live: bool,
-        apply: &mut impl FnMut(Command, usize) -> Result<Value, Failure>,
+        apply: &mut impl FnMut(Change, usize) -> Result<Reply, Failure>,
     ) -> Result<bool, Failure> {
         let size = termios::tcgetwinsize(io::stdout()).map_err(io_error)?;
         // A terminal notification can write to the same display via stderr.
@@ -279,7 +283,7 @@ impl Screen {
         }
         for (index, &key) in keys[..n].iter().enumerate() {
             if key == 3 && self.ui.driver {
-                // Raw mode disables VINTR. Use the usual process cancellation path.
+                // Raw mode disables VINTR. Use the driver’s resumable stop path.
                 nix::sys::signal::raise(nix::sys::signal::Signal::SIGINT).map_err(io_error)?;
                 break;
             }
@@ -294,7 +298,14 @@ impl Screen {
                 && matches!(self.ui.page, Page::Graph)
                 && self.ui.follow
             {
-                self.ui.focus(s, &s.summary(id, live, crate::app::now()?));
+                self.ui.focus(
+                    s,
+                    &s.summary(
+                        id,
+                        live,
+                        crate::app::now().map_err(crate::app::Error::Runtime)?,
+                    ),
+                );
             }
         }
         Ok(true)
@@ -427,7 +438,8 @@ impl Browser {
             return Ok(());
         }
 
-        let graphs = Graph::layout(&s.plan, &self.folded)?;
+        let graphs =
+            Graph::layout(&s.plan, &self.folded).map_err(|e| Failure::execution("watch", e))?;
         let current = self.graphs.get(self.task);
         let index = current.and_then(|g| {
             graphs.iter().position(|next| {
@@ -496,7 +508,7 @@ impl Browser {
         s: &Session,
         id: &str,
         live: bool,
-        apply: &mut impl FnMut(Command, usize) -> Result<Value, Failure>,
+        apply: &mut impl FnMut(Change, usize) -> Result<Reply, Failure>,
     ) -> bool {
         if key == 3 || key == 4 {
             return false;
@@ -618,13 +630,12 @@ impl Browser {
                 }
             }
             b'p' if live && s.answerable() => {
-                let run = Some(id.into());
                 let cmd = if s.state.paused() {
-                    Control::Resume { run }
+                    Change::Resume
                 } else {
-                    Control::Pause { run }
+                    Change::Pause
                 };
-                self.result(apply(Command::Saved(cmd), 0));
+                self.result(apply(cmd, 0));
             }
             b':' => {
                 self.prompt = Some(Prompt::Command(
@@ -679,21 +690,21 @@ impl Browser {
         true
     }
 
-    fn result(&mut self, result: Result<Value, Failure>) {
+    fn result(&mut self, result: Result<Reply, Failure>) {
         self.message = match result {
-            Ok(data) if data["accepted"] == true => {
+            Ok(Reply::Answer(request, _)) => {
                 self.back();
                 self.follow = true;
-                Some(Message::Answer(data["requestId"].as_str().unwrap().into()))
+                Some(Message::Answer(request))
             }
-            Ok(data) if data["queue"].is_object() => Some(Message::Info(format!(
+            Ok(Reply::Edited(change)) => Some(Message::Info(format!(
                 "Очередь обновлена · версия {}",
-                data["queue"]["revision"]
+                change.after.revision
             ))),
             Ok(_) => None,
             Err(e) => {
                 self.scroll = 0;
-                self.page = Page::Error(e.message);
+                self.page = Page::Error(format!("{} · {}", e.code, e.message));
                 Some(Message::Info("Ошибка · Esc назад".into()))
             }
         };
@@ -705,23 +716,15 @@ impl Browser {
         line: &str,
         s: &Session,
         id: &str,
-    ) -> Result<(Command, usize), Failure> {
+    ) -> Result<(Change, usize), Failure> {
         let revision = match prompt {
             Prompt::Text(request) => {
-                if s.show(&request).is_none() {
-                    return Err(Failure::stale());
-                }
+                let answer = crate::app::Answer::Text(line.into());
                 return Ok((
-                    Command::Saved(Control::Answer {
+                    Change::Answer {
                         request,
-                        run: Some(id.into()),
-                        decision: Decision {
-                            text: Some(line.into()),
-                            file: None,
-                            approve: false,
-                            reject: false,
-                        },
-                    }),
+                        read: Box::new(move || Ok(answer)),
+                    },
                     0,
                 ));
             }
@@ -729,8 +732,11 @@ impl Browser {
         };
 
         let args = shlex::split(line).ok_or_else(|| Failure::request("Незакрытая кавычка"))?;
-        let mut cmd = Args::try_parse_from(std::iter::once("autopilot".into()).chain(args))
-            .map_err(|e| Failure::request(e.to_string()))?
+        let mut argv: Vec<_> = std::iter::once("autopilot".into())
+            .chain(args.into_iter().map(std::ffi::OsString::from))
+            .collect();
+        let mut cmd = super::help::parse(&mut argv)
+            .map_err(|e| Failure::syntax(line.split_whitespace().next().unwrap_or(""), &argv, e))?
             .command;
         match &mut cmd {
             Command::Add { dry_run: false, .. } | Command::Move { .. } | Command::Remove { .. }
@@ -742,7 +748,6 @@ impl Browser {
             }) => {
                 if !matches!(&self.page, Page::Question(Some(key)) if key == request)
                     || run.as_deref().is_some_and(|r| r != id)
-                    || s.show(request).is_none()
                 {
                     return Err(Failure::stale());
                 }
@@ -757,6 +762,6 @@ impl Browser {
             }
             _ => return Err(Failure::request("См. autopilot get watch")),
         }
-        Ok((cmd, revision))
+        Ok((cmd.change()?.1, revision))
     }
 }

@@ -11,7 +11,7 @@ const BUILD: &str = "Справка относится к установленн
 
 const MODE: &str = "mode управляет выдачей действий. Обычный режим normal возможен и до старта, и при работе, ожидании или успехе. Другие режимы — paused, stopped, abandon.";
 
-const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужен ответ, 4 отмена";
+const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужно решение или продолжение, 4 окончательная отмена запуска либо отказ от очистки";
 
 // Clap owns the argument grammar, command descriptions and examples.
 // Keep the extra reference fields in the JSON contract, outside the parser.
@@ -51,7 +51,7 @@ fn notes(topic: &str) -> Value {
             "keys":"В заголовке видна версия закреплённого CLI. В run и watch несколько задач открываются списком, одна — графом. ↑↓ или j/k выбирают задачу, шаг или прокручивают текст. Enter открывает граф задачи, сворачивает или раскрывает группу, на шаге открывает сессию. [ и ] выбирают попытку. Прокрутка вверх фиксирует место. G возвращает к концу ленты последнего процесса, до его выдачи — последней операции. ←→ переключают вкладки по кругу. Esc назад, o очередь или сводка прямого запуска, g граф и слежение, f полный план, d детали, ? вопросы, p пауза или продолжение, h помощь. В watch клавиши q и Ctrl+C закрывают просмотр.",
             "session":"За пределами корня проекта watch --run ID работает только для чтения. Сессия шага доступна для просмотра. Видны выдачи текущего назначения, вопросы и подтверждённые итоги, в том числе после завершения. Лента ограничена, возможны пропуски. ?? означает неизвестное время. Команды и вывод могут содержать секреты. Для диагностики всей задачи используйте logs.",
             "owner":"Откройте запрос через ?. Для текста нажмите t и введите ответ дословно. Для файла введите :answer ID --file ПУТЬ. Для решения владельца a подставляет :answer ID --approve, r подставляет :answer ID --reject. Enter передаёт команду, Esc отменяет ввод. Если остались вопросы, нажмите ? для следующего. Затем проверьте подсказку о продолжении.",
-            "queue":format!("В очереди введите :add 010, :move J2 --first или :remove J2. Аргументы с пробелами берите в кавычки. При конфликте проверьте обновлённый состав перед повтором. {}",super::ACTIVE_QUEUE),
+            "queue":format!("В очереди введите :add 010, :move J2 --first или :remove J2. Аргументы с пробелами берите в кавычки. При version_conflict проверьте обновлённый состав перед повтором. {}",super::ACTIVE_QUEUE),
             "stream":"Вне TTY — текст. --json всегда выдаёт JSONL со сводками status без ввода. Первое чтение и изменения cursor до закрытия или выхода обслуживающего процесса. --since N пропускает курсоры до N включительно. Все промежуточные события доступны через get events.",
             "notifications":"В autopilot.toml укажите [notifications]\nchannels = [\"terminal\", \"desktop\"]\nlongRunningAfter = \"45m\"\nПорог необязателен, целое число s, m или h. Доставка и диагностика в status."
         }),
@@ -61,10 +61,10 @@ fn notes(topic: &str) -> Value {
                 "sensitive":"Обычный events включает полные записи, в том числе входы и stderr агентов. Не публикуйте без проверки. В --timeline служебная диагностика агента скрыта, но команды и пользовательские сообщения могут содержать секреты.",
                 "cursor":"JSONL, один документ версии 1 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions. notifications содержит зафиксированные сигналы, status показывает доставку.",
-                "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","cancel":"окончательная отмена","pause":"запрет новых выдач",
+                "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии","cancel":"окончательная отмена","pause":"запрет новых выдач",
                     "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
                     "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
-                "actions.type":{"start":"nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
+                "actions.type":{"start":"Назначение до допуска. nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
                 "outcome.status":["fact","completed","failed","blocked","cancelled","unstarted","unknown","lost"],
                 "state":"nodes, waits и result. Успех содержит outputs, отказ содержит reason.",
                 "status":{"waiting":"ожидание","active":"открытый граф","running":"получена попытка",
@@ -76,7 +76,7 @@ fn notes(topic: &str) -> Value {
             "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations implementation@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
-            "result":"Проверяет проект и показывает команды и связи без запуска программ.",
+            "result":"Проверяет проект и показывает команды и связи без запуска программ. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
             "errors":"При ошибке проверьте имена и версии через autopilot get operations. Для просмотра вложенных шагов в Markdown добавьте --graph.",
         }),
         "status" => {
@@ -94,24 +94,25 @@ fn notes(topic: &str) -> Value {
             "build":BUILD
         }),
         "wait" => json!({
-            "result":"Запрос, отказ или пауза при attention, любой терминальный исход при любом выборе."}),
+            "result":"До начала очереди ждёт запуска. После старта внимание включает запрос, отказ, паузу и отсутствие ведущего. Любой терминальный исход завершает ожидание. --for completed продолжает ждать после исправимого отказа, паузы или потери ведущего, в том числе до следующего resume.",
+            "timeout":"По умолчанию без ограничения. --timeout 10m ограничивает только клиента, Ctrl+C прекращает только ожидание. При истечении код 1, wait_timeout, runId и подсказка status --run ID. Запуск продолжается."}),
         "inbox" | "show" | "answer" => {
             json!({
-            "decision":"question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
+            "decision":"При stale_request сверьте inbox и show. Повтор того же ответа не создаёт второй записи. question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
         }
         "pause" => {
-            json!({"result":"Запрет выдачи. Уже начатые действия могут завершиться."})
+            json!({"result":"Приостанавливает выдачу и допуск до resume. Уже допущенные действия могут завершиться."})
         }
         "stop" => {
-            json!({"result":"Обычный stop останавливает исполнителей. Для окончательной отмены обязателен ID. До старта можно закрыть даже пустую очередь после remove без выдачи задач. После старта выполняется сверка. История и состоявшиеся эффекты сохраняются. Код отмены 4."})
+            json!({"result":"Обычный stop останавливает исполнителей и оставляет незакрытый запуск в mode=stopped, state=paused. Окончательная отмена только через stop --abandon --run ID. До старта можно закрыть даже пустую очередь после remove без выдачи задач. После старта выполняется сверка. История и состоявшиеся эффекты сохраняются. Код отмены 4."})
         }
         "resume" => json!({
-            "result":"Закреплённая сборка сверяет исполнителей, материалы и результаты. Закрытый запуск возобновить нельзя. Снять паузу. При нескольких запросах проверьте весь список через ap inbox --run ID и каждый предмет через ap show Q --run ID. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
+            "result":"Закреплённая сборка сверяет исполнителей, материалы и результаты. Ctrl+C, SIGHUP и SIGTERM в ведущем процессе выполняют stop. Закрытый запуск возобновить нельзя. Снять паузу. При нескольких запросах проверьте весь список через ap inbox --run ID и каждый предмет через ap show Q --run ID. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
             "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
             "result":"В терминале открывает очередь с прогрессом всех задач или граф одной задачи. Вне TTY выводит текст. С --json пишет план в stderr и один итоговый документ в stdout. Успех виден по data.status.state=succeeded, active=false и data.state.result.status=succeeded. В обоих объектах mode=normal означает обычную выдачу. Старый запуск обслуживает закреплённая за ним сборка. См. ap get status.",
             "queue":"Без --workflow запускает очередь на сборке первого сохраняющего add. Для нового прямого графа используется текущая версия. Для просмотра до запуска используйте autopilot plan.",
-            "keys":"↑↓ выбор, Enter открывает граф задачи или сессию шага, на группе меняет раскрытие. [ и ] выбирают попытку, G следит за последним процессом или операцией, d детали, ←→ переключить вкладку, Esc назад, o очередь или сводка, h помощь, ? вопросы, p пауза или продолжение, Ctrl+C отмена запуска. q скрывает экран, команда остаётся на переднем плане до завершения или ожидания ввода. Подробнее — autopilot get watch.",
+            "keys":"↑↓ выбор, Enter открывает граф задачи или сессию шага, на группе меняет раскрытие. [ и ] выбирают попытку, G следит за последним процессом или операцией, d детали, ←→ переключить вкладку, Esc назад, o очередь или сводка, h помощь, ? вопросы, p пауза или продолжение, Ctrl+C, SIGHUP и SIGTERM останавливают с возможностью resume. q скрывает экран, команда остаётся на переднем плане до завершения или ожидания ввода. Подробнее — autopilot get watch.",
             "errors":"Программы могут изменять файлы проекта. Проверьте PATH и права запуска. При остановке откройте запрос через show или причину через inspect. Для продолжения см. autopilot get resume.",
         }),
         "simulate" => json!({
@@ -143,7 +144,7 @@ fn page(cmd: clap::Command) -> clap::Command {
         .after_help(text)
 }
 
-pub(crate) fn parse(mut argv: Vec<std::ffi::OsString>) -> Result<super::Args, clap::Error> {
+pub(crate) fn parse(argv: &mut [std::ffi::OsString]) -> Result<super::Args, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
 
     // Clap checks subcommand constraints before propagating global flags.
@@ -152,7 +153,7 @@ pub(crate) fn parse(mut argv: Vec<std::ffi::OsString>) -> Result<super::Args, cl
     }
     let mut matches = super::Args::command()
         .mut_subcommands(page)
-        .try_get_matches_from(argv)?;
+        .try_get_matches_from(argv.iter())?;
     super::Args::from_arg_matches_mut(&mut matches)
 }
 
@@ -376,15 +377,6 @@ fn node(uses: &str, inputs: &Map<InputSchema>) -> String {
     text
 }
 
-pub(crate) fn workflow(catalog: &Catalog, name: &str) -> Result<(), super::Failure> {
-    if !catalog.graphs.contains_key(name) {
-        return Err(super::Failure::request(format!(
-            "Неизвестный процесс {name:?}. Откройте autopilot get workflows"
-        )));
-    }
-    Ok(())
-}
-
 fn requires_assignment(catalog: &Catalog, name: &str) -> bool {
     catalog.graphs[name].source.nodes.iter().any(|node| {
         match &catalog.definitions[&node.uses].operation {
@@ -403,8 +395,7 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         }).collect()));
     };
 
-    workflow(catalog, name).map_err(|e| e.message)?;
-    let g = &catalog.graphs[name];
+    let g = catalog.workflow(name)?;
     let mut entry = json!({"name":name,"version":g.source.version,"inputs":g.contract.inputs,"outputs":g.contract.outputs,
         "permissions":"План не запускает исполнителей. Перед запуском проверьте действия, ресурсы и права программ в плане."});
 

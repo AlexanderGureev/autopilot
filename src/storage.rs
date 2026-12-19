@@ -11,7 +11,7 @@ use rustix::fs::{RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 
 use crate::app::runs::{Address, Entry, Use};
-use crate::app::{Build, Delivery, FORMAT, Map, Plan, Record, Session, Storage};
+use crate::app::{Build, Delivery, FORMAT, Map, Plan, Record, Session, Storage, WriteError};
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
@@ -409,9 +409,18 @@ impl Database {
         })
     }
 
+    pub fn release(&mut self) {
+        self.binding = None;
+    }
+}
+
+impl crate::app::control::Registry for Database {
+    type Access = File;
+    type Driver = File;
+
     // Listing individual runs tolerates a gap in one private history.
     // Creation and collection still require a complete database.
-    pub fn index(&self) -> Result<Vec<Entry>, String> {
+    fn index(&self) -> Result<Vec<Entry>, String> {
         if let Some(db) = &self.connection {
             let incomplete: bool = db
                 .query_row(
@@ -430,7 +439,7 @@ impl Database {
         self.catalog()
     }
 
-    pub fn catalog(&self) -> Result<Vec<Entry>, String> {
+    fn catalog(&self) -> Result<Vec<Entry>, String> {
         let Some(db) = &self.connection else {
             return Ok(Vec::new());
         };
@@ -440,11 +449,7 @@ impl Database {
         Ok(index)
     }
 
-    pub fn release(&mut self) {
-        self.binding = None;
-    }
-
-    pub fn bind(&mut self, entry: &Entry) -> Result<&File, String> {
+    fn bind(&mut self, entry: &Entry) -> Result<&File, String> {
         let binding = self.binding.insert(acquire(entry.address.clone())?);
         let db = self.connection.as_ref().ok_or("unknown run")?;
         let now = binding.entry(db)?;
@@ -456,7 +461,7 @@ impl Database {
 
     // A crash between the first SQLite commit and rename leaves a real
     // session. Only ordinary access can publish it, never a history preview.
-    pub fn recover_creation(&self, entry: &Entry) -> Result<(), String> {
+    fn recover_creation(&self, entry: &Entry) -> Result<(), String> {
         if entry.version != 1 {
             return Ok(());
         }
@@ -477,7 +482,7 @@ impl Database {
         binding.publish()
     }
 
-    pub fn create(
+    fn create(
         &mut self,
         id: &str,
         plan: &Plan,
@@ -499,7 +504,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn driver(&self, id: &str) -> Result<Option<File>, String> {
+    fn driver(&self, id: &str) -> Result<Option<File>, String> {
         let binding = bound(&self.binding, id)?;
         let dir = directory()?;
         let path = if binding.materials.creating {
@@ -510,7 +515,7 @@ impl Database {
         driver(&path)
     }
 
-    pub fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
+    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
         // Observe the lease before the last event, which precedes its release.
         let active = live(id)?;
         if self.version(id)? != session.history.len() {
@@ -520,7 +525,9 @@ impl Database {
         }
         Ok(active)
     }
+}
 
+impl Database {
     fn receipts(&self, id: &str) -> Result<Map<Delivery>, String> {
         let db = self.connection.as_ref().ok_or("no runs")?;
         let mut receipts = Map::new();
@@ -642,18 +649,27 @@ impl Storage for Database {
         version: usize,
         record: &Record,
         closed: bool,
-    ) -> Result<(), String> {
-        let db = self.connection.as_mut().ok_or("storage is read only")?;
+        interrupted: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), WriteError> {
+        let db = self
+            .connection
+            .as_mut()
+            .ok_or_else(|| "storage is read only".to_string())?;
         let binding = bound(&self.binding, id)?;
         let a = &binding.address;
         if !a.matches(plan) {
-            return Err(error("plan changed scope"));
+            return Err(error("plan changed scope").into());
         }
 
         let data = serde_json::to_string(record).map_err(error)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+        // Acquire the commit lock before the last cancellation check.
+        // Otherwise a busy reader could delay COMMIT past an interrupt.
+        let behavior = if interrupted.is_some() {
+            TransactionBehavior::Exclusive
+        } else {
+            TransactionBehavior::Immediate
+        };
+        let tx = db.transaction_with_behavior(behavior).map_err(error)?;
         let created = if version == 0 {
             available(&tx, id)?;
             let last: Option<String> = tx.query_row(
@@ -661,7 +677,7 @@ impl Storage for Database {
                 params![a.queue,a.root,a.workflow], |r| r.get(0)
             ).optional().map_err(error)?;
             if !binding.materials.creating || last != binding.previous {
-                return Err("version conflict".into());
+                return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
             }
 
             let text = serde_json::to_string(plan).map_err(error)?;
@@ -686,7 +702,7 @@ impl Storage for Database {
             "UPDATE runs SET version=version+1,closed=?3,summary_digest=?4 WHERE id=?1 AND version=?2",
             params![id,version as i64,closed,checksum],
         ).map_err(error)? != 1 {
-            return Err("version conflict".into());
+            return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
         }
 
         tx.execute(
@@ -694,6 +710,10 @@ impl Storage for Database {
             params![id, (version + 1) as i64, data, digest(&data)],
         )
         .map_err(error)?;
+        if interrupted.is_some_and(|check| check()) {
+            tx.rollback().map_err(error)?;
+            return Err(WriteError::Interrupted);
+        }
         tx.commit().map_err(error)?;
 
         if version == 0 {

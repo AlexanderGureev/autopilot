@@ -29,6 +29,15 @@ fn setup(s: &Sandbox) {
             "git",
             r#"#!/bin/sh
 case " $* " in
+  *" worktree add "*)
+    if [ -p "$HOME/gate" ]; then
+        if [ ! -f "$HOME/adds" ]; then
+            echo add > "$HOME/adds"
+            read line < "$HOME/gate" || exit 2
+        else
+            echo add >> "$HOME/adds"
+        fi
+    fi;;
   *" checkout --no-overwrite-ignore "*)
     if [ -f "$HOME/stage" ]; then
         /bin/rm "$HOME/stage"
@@ -108,6 +117,80 @@ exit 0
     git(s, &["config", "user.email", "fixture@example.invalid"]);
     git(s, &["add", "."]);
     git(s, &["commit", "-m", "base"]);
+}
+
+// A real Git child can block while a second SQLite client commits Stop.
+// The FIFO holds it before worktree creation, with no timing assumptions.
+pub(super) fn admission(s: &Sandbox, signal: bool) {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    setup(s);
+    let home = s.home.path();
+    let gate = home.join("gate");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .env_clear()
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let saved = s.cli(&["add", "010", "020"], 0);
+    let id = saved["runId"].as_str().unwrap();
+    let run = s.start(&["run", "--json"]);
+    until(|| home.join("adds").exists());
+    let status = || s.cli(&["status", "--run", id], 0)["data"].clone();
+    assert_eq!(status()["running"].as_array().unwrap().len(), 2);
+
+    let stop = if signal {
+        let pid = Pid::from_raw(run.child.id() as i32);
+        kill(pid, Signal::SIGHUP).unwrap();
+        kill(pid, Signal::SIGTERM).unwrap();
+        None
+    } else {
+        let stop = s.start(&["stop", "--run", id]);
+        until(|| status()["mode"] == "stopped");
+        Some(stop)
+    };
+    fs::write(gate, "go\n").unwrap();
+    if let Some(stop) = stop {
+        stop.wait(0);
+    }
+
+    let result: Value = serde_json::from_str(&run.wait(3)).unwrap();
+    assert_eq!(result["data"]["status"]["mode"], "stopped");
+    assert_eq!(result["data"]["status"]["state"], "paused");
+    let history = result["data"]["history"].as_array().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|r| r["event"]["type"] == "stop")
+            .count(),
+        1
+    );
+    assert_eq!(fs::read_to_string(home.join("adds")).unwrap(), "add\n");
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 2);
+    assert!(!home.join("J1").exists() && !home.join("J2").exists());
+
+    let cancel = ["stop", "--abandon", "--run", id, "--json"];
+    let one = s.start(&cancel);
+    let two = s.start(&cancel);
+    for client in [one, two] {
+        let report: Value = serde_json::from_str(&client.wait(4)).unwrap();
+        assert_eq!(
+            report["data"]["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["event"]["type"] == "cancel")
+                .count(),
+            1
+        );
+    }
 }
 
 // A virtual branch cannot show damage to the live index, an unrelated
@@ -615,4 +698,17 @@ pub(super) fn crash(s: &Sandbox) {
     assert_eq!(history.matches("\"type\":\"reconciled\"").count(), 4);
     assert!(s.root.path().join("spec/archive/010-one-log.md").exists());
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+}
+
+pub(super) fn diagnostics(s: &Sandbox) {
+    setup(s);
+    let source = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    let project = source.replace(
+        "inputs.topic = { type = \"string\" }",
+        "inputs.topic = { type = \"string\", minLength = 40 }",
+    );
+    s.write("autopilot.toml", &project);
+    git(s, &["commit", "-am", "fixture schema"]);
+    s.cli(&["add", "010"], 0);
+    super::terminal::queue_errors(s, &project);
 }

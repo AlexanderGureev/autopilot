@@ -1263,7 +1263,7 @@ function escapeText(text) {
     const keys = demo.page === 'question'
       ? [['a', 'Одобрить'], ['r', 'Отклонить'], ['?', 'Следующий'], ['g', 'Граф'], ['←→', 'Вкладки']]
       : [['↑↓', 'Выбор'], ['Enter', 'Сессия'], ['d', 'Детали'], ['←→', 'Вкладки'], ['p', 'Пауза'], ['h', 'Помощь'], [':', 'Команда']]
-    if (demo.driver) keys.push(['^C', 'Отмена'])
+    if (demo.driver) keys.push(['^C', 'Стоп'])
     const quit = demo.driver ? 'Свернуть' : 'Выход'
     const note = notice()
     let room = Math.max(0, line.left - (note ? width(note[1]) + 4 : 0) - width(quit) - 2)

@@ -195,23 +195,23 @@ impl Session {
             json!({"kind":"needsAttention","requestId":q.request_id,"attemptId":q.attempt_id,"jobId":q.job_id,"nodeId":q.node_id,"reason":reason})
         }).collect();
 
-        let mut failures = Vec::new();
+        let mut obstacles = Vec::new();
         for (id, status) in &self.state.nodes {
             let job = self.plan.job(id);
             match status {
                 Status::Blocked { reason } if self.primary_block(&self.state, id) => {
-                    items.push(
+                    obstacles.push(
                         json!({"kind":"needsAttention","jobId":job,"nodeId":id,"reason":reason}),
                     );
                 }
                 Status::Failed { reason } if self.primary_failure(&self.state, id) => {
                     let attempt = self.state.latest.get(id).map(|a| &a.attempt_id);
-                    failures.push(json!({"kind":"failed","jobId":job,"nodeId":id,"attemptId":attempt,"reason":reason}))
+                    items.push(json!({"kind":"failed","jobId":job,"nodeId":id,"attemptId":attempt,"reason":reason}))
                 }
                 _ => {}
             }
         }
-        items.extend(failures);
+        items.extend(obstacles);
 
         if items.is_empty() {
             if let Status::Failed { reason } = self.state.result() {

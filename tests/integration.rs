@@ -48,7 +48,7 @@ fn checks(dir: &Sandbox) {
     assert_eq!(real["data"]["status"]["state"], "succeeded");
     assert_eq!(real["data"]["status"]["active"], false);
     let events = real["data"]["history"].as_array().unwrap();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 5);
 
     for (index, event) in events.iter().enumerate() {
         let other = &simulated["data"]["history"][index];
@@ -64,8 +64,8 @@ fn checks(dir: &Sandbox) {
     }
 
     assert_ne!(
-        events[1]["event"]["diagnostics"]["directory"],
-        events[2]["event"]["diagnostics"]["directory"]
+        events[2]["event"]["diagnostics"]["directory"],
+        events[4]["event"]["diagnostics"]["directory"]
     );
 }
 
@@ -110,7 +110,7 @@ n = {{ from = "001.size" }}
     assert_eq!(result["outputs"]["n"]["value"], payload.len());
     assert!(!dir.root.path().join("unexpected").exists());
 
-    let event = &run["data"]["history"][1]["event"];
+    let event = &run["data"]["history"].as_array().unwrap().last().unwrap()["event"];
     assert_eq!(
         event["outcome"]["message"],
         "1. line\n\n| table |\n|---|\n| x |"
@@ -215,11 +215,11 @@ sleep 120;
     running.wait_for_exit();
     assert!(member.wait().unwrap().success());
 
-    let output: Value = serde_json::from_str(&running.wait(4)).unwrap();
-    assert_eq!(
-        output["data"]["state"]["nodes"]["long"]["status"],
-        "cancelled"
-    );
+    let output: Value = serde_json::from_str(&running.wait(3)).unwrap();
+    assert_eq!(output["data"]["status"]["mode"], "stopped");
+    assert_eq!(output["data"]["status"]["state"], "paused");
+    assert_eq!(output["data"]["status"]["unknown"]["long"], "1:long:1");
+    let id = output["runId"].as_str().unwrap();
 
     assert_eq!(ids.split_whitespace().count(), 2);
 
@@ -234,6 +234,28 @@ sleep 120;
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    for signal in [Signal::SIGINT, Signal::SIGHUP, Signal::SIGTERM] {
+        let inbox = dir.cli(&["inbox", "--run", id], 0);
+        let key = inbox["data"][0]["requestId"].as_str().unwrap();
+        dir.cli(&["answer", key, "--approve", "--run", id], 0);
+        fs::remove_file(dir.root.path().join("ready")).unwrap();
+
+        let mut resumed = dir.start(&["resume", "--run", id, "--json"]);
+        resumed.wait_until(|_| dir.root.path().join("ready").exists());
+        kill(Pid::from_raw(resumed.child.id() as i32), signal).unwrap();
+        let report: Value = serde_json::from_str(&resumed.wait(3)).unwrap();
+        assert_eq!(report["data"]["status"]["mode"], "stopped");
+        assert_eq!(report["data"]["status"]["state"], "paused");
+    }
+    let inbox = dir.cli(&["inbox", "--run", id], 0);
+    let key = inbox["data"][0]["requestId"].as_str().unwrap();
+    dir.cli(&["answer", key, "--approve", "--run", id], 0);
+    dir.write("stop.pl", "exit 0;");
+    assert_eq!(
+        dir.cli(&["resume", "--run", id], 0)["data"]["status"]["state"],
+        "succeeded"
+    );
 }
 
 fn pending_cancel(dir: &Sandbox) {
@@ -274,7 +296,8 @@ after=["A"]
         ),
     );
 
-    let run = dir.cli(&["run", "--workflow", "race"], 4);
+    let run = dir.cli(&["run", "--workflow", "race"], 3);
+    assert_eq!(run["data"]["status"]["mode"], "stopped");
     let events = run["data"]["history"].as_array().unwrap();
     assert!(
         events
@@ -284,7 +307,22 @@ after=["A"]
     );
 }
 
+fn controls() {
+    let dir = Sandbox::new();
+    assert_eq!(dir.cli(&["available"], 1)["error"]["code"], "missing_tool");
+    cancel(&Sandbox::new());
+    pending_cancel(&Sandbox::new());
+    control(&Sandbox::new());
+    for signal in [false, true] {
+        delivery::admission(&Sandbox::new(), signal);
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("control") {
+        controls();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("terminal") {
         terminals();
         agents(&Sandbox::new());
@@ -338,6 +376,7 @@ fn pinned(dir: &Sandbox) {
 }
 
 fn terminals() {
+    delivery::diagnostics(&Sandbox::new());
     observation::flags(&Sandbox::new());
     observation::streams(&Sandbox::new());
     terminal::interactive(&Sandbox::new());
@@ -352,11 +391,9 @@ fn processes() {
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
     stalled_terminal(&Sandbox::new());
-    cancel(&Sandbox::new());
-    pending_cancel(&Sandbox::new());
+    controls();
     agents(&Sandbox::new());
     article(&Sandbox::new());
-    control(&Sandbox::new());
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
 
@@ -897,6 +934,26 @@ until (-f "finish") {select undef,undef,undef,0.01}
     let id = attention["runId"].as_str().unwrap();
     dir.cli(&["pause", "--run", id], 0);
     let terminal = dir.start(&["wait", "--for", "completed", "--run", id, "--json"]);
+    // The observer has its own clock. Only a live process and a separate
+    // SQLite reader can show that timeout does not release the driver.
+    let status = || dir.cli(&["status", "--run", id], 0)["data"].clone();
+    let before = status();
+    let args = ["wait", "--for", "completed", "--run", id, "--timeout", "1s"];
+    let plain = dir.start(&args);
+    let timeout = dir.cli(&args, 1);
+    let (out, err) = plain.streams(1);
+    assert!(out.is_empty() && err.contains(&format!("status --run {id}")));
+    assert_eq!(timeout["error"]["code"], "wait_timeout");
+    assert_eq!(timeout["error"]["message"], err.trim_end());
+    assert_eq!(timeout["runId"], id);
+
+    let after = status();
+    for field in ["cursor", "counts", "running", "live", "mode"] {
+        assert_eq!(after[field], before[field]);
+    }
+    let pid = fs::read_to_string(dir.root.path().join("pid")).unwrap();
+    kill(Pid::from_raw(pid.parse().unwrap()), None).unwrap();
+    assert_eq!(after["live"], true);
     let stopped = dir.cli(&["stop", "--run", id], 0);
     assert_eq!(stopped["data"]["running"], json!([]));
     assert_eq!(stopped["data"]["unknown"]["B"], "1:B:1");
@@ -1428,7 +1485,7 @@ check=true
     let run = dir.cli(&["run", "--workflow", "fail"], 1);
     assert_eq!(run["data"]["status"]["counts"]["repairs"]["-author"], 0);
     assert_eq!(
-        run["data"]["history"][3]["event"]["outcome"]["status"],
+        run["data"]["history"].as_array().unwrap().last().unwrap()["event"]["outcome"]["status"],
         "unstarted"
     );
     let args: Vec<_> = run["data"]["status"]["nextRead"]

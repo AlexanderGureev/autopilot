@@ -37,7 +37,9 @@ impl Graph {
         match self.source.inputs.as_slice() {
             [] => Ok(None),
             [name] => {
-                self.contract.inputs[name].accepts("string")?;
+                self.contract.inputs[name]
+                    .accepts("string")
+                    .map_err(|e| format!("input.{name}: {e}"))?;
                 Ok(Some(name))
             }
             names => Err(format!("expected 0 or 1 string input, got {names:?}")),
@@ -343,13 +345,23 @@ impl Catalog {
         })
     }
 
-    pub fn plan(&self, workspace: String, name: &str, input: Option<&str>) -> Result<Plan, String> {
-        let graph = self
-            .graphs
-            .get(name)
-            .ok_or_else(|| format!("unknown workflow {name:?}. See autopilot get workflows"))?;
+    pub fn workflow(&self, name: &str) -> Result<&Graph, String> {
+        self.graphs.get(name).ok_or_else(|| {
+            format!("Неизвестный процесс {name:?}. Откройте autopilot get workflows")
+        })
+    }
+
+    pub fn plan(
+        &self,
+        workspace: String,
+        name: &str,
+        input: Option<&str>,
+    ) -> Result<Plan, Rejection> {
+        let graph = self.workflow(name).map_err(Rejection::Request)?;
         let file = format!("workflows/{name}.toml");
-        let direct = graph.direct().map_err(|e| format!("{file}: {e}"))?;
+        let direct = graph
+            .direct()
+            .map_err(|e| Rejection::Request(format!("{file}: {e}")))?;
 
         let mut inputs = Values::new();
         let mut bindings = Map::new();
@@ -359,7 +371,7 @@ impl Catalog {
                 let value = json!(value);
                 graph.contract.inputs[port]
                     .validate(&value)
-                    .map_err(|e| format!("{file} input.{port}: {e}"))?;
+                    .map_err(|e| Rejection::Request(format!("{file} input.{port}: {e}")))?;
                 inputs.insert(port.into(), value);
                 bindings.insert(
                     port.into(),
@@ -370,11 +382,11 @@ impl Catalog {
             }
             (None, None) => {}
             _ => {
-                return Err(format!(
+                return Err(Rejection::Request(format!(
                     "{file}: expected inputs {:?}, got {} --input",
                     graph.source.inputs,
                     usize::from(input.is_some())
-                ));
+                )));
             }
         }
 
@@ -395,9 +407,9 @@ impl Catalog {
         };
 
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
-        approvals(&plan).map_err(|e| format!("{file} {e}"))?;
-        reviews(&mut plan).map_err(|e| format!("{file} {e}"))?;
-        super::development::standalone(&plan, None)?;
+        approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
+        reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
+        super::development::standalone(&plan, None).map_err(Rejection::Project)?;
         Ok(plan)
     }
 
@@ -571,7 +583,7 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
     if let Some(argv) = operation.argv()
         && (argv.first().is_none_or(String::is_empty) || argv.iter().any(|arg| arg.contains('\0')))
     {
-        return Err(format!("expected nonempty argv without NUL, got {argv:?}"));
+        return Err("expected nonempty argv without NUL".into());
     }
 
     Ok(Definition {
@@ -819,30 +831,32 @@ fn notifications(project: &Project) -> Result<Notifications, String> {
         return Err("expected unique channel names".into());
     }
 
-    let long_running_ms = if let Some(value) = &settings.long_running_after {
-        let error = "longRunningAfter expects a positive duration, e.g. 30s, 45m or 1h";
-        let unit = match value.chars().last() {
-            Some('s') => 1000,
-            Some('m') => 60_000,
-            Some('h') => 3_600_000,
-            _ => return Err(error.into()),
-        };
-        let n = &value[..value.len() - 1];
-        if !matches!(n.as_bytes().first(), Some(b'1'..=b'9')) {
-            return Err(error.into());
-        }
-        Some(
-            n.parse::<u64>()
-                .ok()
-                .and_then(|v| v.checked_mul(unit))
-                .ok_or(error)?,
-        )
-    } else {
-        None
-    };
+    let long_running_ms = settings
+        .long_running_after
+        .as_deref()
+        .map(|value| {
+            duration_ms(value)
+                .ok_or("longRunningAfter expects a positive duration, e.g. 30s, 45m or 1h")
+        })
+        .transpose()?;
 
     Ok(Notifications {
         channels,
         long_running_ms,
     })
+}
+
+pub(crate) fn duration_ms(value: &str) -> Option<u64> {
+    let unit = match value.as_bytes().last()? {
+        b's' => 1_000,
+        b'm' => 60_000,
+        b'h' => 3_600_000,
+        _ => return None,
+    };
+
+    let n = &value[..value.len() - 1];
+    if !matches!(n.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    n.parse::<u64>().ok()?.checked_mul(unit)
 }

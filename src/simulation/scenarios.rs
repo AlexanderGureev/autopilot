@@ -65,20 +65,30 @@ pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
     let plan = fixture(name, seed, &mut simulation)?;
     let mut session = Session::new(plan);
 
-    let result = simulation.begin(&mut session).and_then(|()| {
-        if let Some(missing) = simulation.missing {
-            return Err(format!("expected reply, got no fixture for {missing}"));
-        }
+    let result = simulation
+        .begin(&mut session)
+        .map_err(String::from)
+        .and_then(|()| {
+            if simulation.missing.is_some() {
+                return Err("expected reply, got no fixture".into());
+            }
 
-        session.replay()?;
-        verify(name, &session)
-    });
+            session.replay()?;
+            verify(name, &session)
+        });
 
     if let Err(reason) = result {
         let events: Vec<_> = session
             .history
             .iter()
-            .map(|r| json!({"time":r.time,"event":r.event,"actions":r.actions}))
+            .map(|r| {
+                let event = json!(r.event);
+                let actions:Vec<_> = r.actions.iter().map(|a| match a {
+                    Intent::Start(a) => json!({"nodeId":a.node_id,"attemptId":a.attempt_id}),
+                    Intent::Stop{attempt_id} => json!({"attemptId":attempt_id}),
+                }).collect();
+                json!({"time":r.time,"event":{"type":event["type"],"attemptId":event["attemptId"]},"actions":actions})
+            })
             .collect();
 
         return Err(format!(
@@ -253,7 +263,9 @@ fn fixture(name: &str, seed: u64, sim: &mut Simulation) -> Result<super::Plan, S
         _ => {}
     }
 
-    Catalog::read(project, &files)?.plan("/simulation".into(), workflow, None)
+    Catalog::read(project, &files)?
+        .plan("/simulation".into(), workflow, None)
+        .map_err(String::from)
 }
 
 fn verify(name: &str, session: &Session) -> Result<(), String> {
@@ -367,7 +379,10 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                     rows.push(v);
                     true
                 });
-                if rows.len() != 2
+                if rows.len() != 3
+                    || !rows
+                        .iter()
+                        .any(|v| v["event"]["type"] == "admit" && v["event"]["attemptId"] == *a)
                     || !rows.iter().any(|v| {
                         v["cursor"] == index + 1
                             && v["actions"][0]["attemptId"] == c.attempt_id
@@ -470,9 +485,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
         }
         "enum" if !reason("C").contains("enum") || !accepted.contains_key("B") => {
-            return Err(format!(
-                "expected producer success and C enum rejection, got {state}"
-            ));
+            return Err("expected producer success and C enum rejection".into());
         }
         "blocked"
             if reason("one") != "1. Decide?\n\n| A | B |\n|---|---|\n| x | y |\n\nChoose A." =>
@@ -487,15 +500,15 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 .as_str()
                 .is_some_and(|r| r.contains("required output")) =>
         {
-            return Err(format!("expected unavailable required output, got {state}"));
+            return Err("expected unavailable required output".into());
         }
-        "precision" | "large-decimal"
-            if !reason("count").contains("integer")
-                || !report["history"][1]["event"]["outcome"]["outputs"]["n"].is_number() =>
-        {
-            return Err(format!(
-                "expected rejection of fractional value, got {state}"
-            ));
+        "precision" | "large-decimal" => {
+            let attempt = session.attempt(&starts["count"].1.attempt_id)?;
+            let number = matches!(attempt.result.map(|r| r.outcome),
+                Some(crate::app::Outcome::Completed {outputs,..}) if outputs.get("n").is_some_and(Value::is_number));
+            if !number || !reason("count").contains("integer") {
+                return Err("expected rejection of fractional value at count.outputs.n".into());
+            }
         }
         "numeric-chain" => {
             let reason = state["nodes"]["n16"]["reason"].as_str().unwrap_or_default();
@@ -530,7 +543,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         }
         "parallel-join" | "nested-join" => {
             if state["result"]["outputs"]["report"]["value"] != "ready" {
-                return Err(format!("expected ready report, got {}", state["result"]));
+                return Err("expected ready report".into());
             }
 
             after("C", "A")?;
@@ -546,13 +559,13 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             for (port, source) in [("left", left), ("right", right)] {
                 let value = inputs
                     .get(port)
-                    .ok_or_else(|| format!("expected input {port}, got {inputs:?}"))?;
+                    .ok_or_else(|| format!("missing input {port}"))?;
 
                 if value.value != "ok"
                     || value.source != format!("{source}.text")
                     || value.attempt_id.as_ref() != Some(&starts[source].1.attempt_id)
                 {
-                    return Err(format!("expected ok from {source}, got {value:?}"));
+                    return Err(format!("expected ok from {source} at {port}"));
                 }
             }
         }
@@ -587,9 +600,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 })
                 || state["result"]["outputs"]["result"]["value"] != json!({"id":"001"})
             {
-                return Err(format!(
-                    "expected both objects and exported result, got {inputs:?}"
-                ));
+                return Err("expected both objects and exported result".into());
             }
         }
         _ => {}

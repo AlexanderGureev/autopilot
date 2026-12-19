@@ -98,7 +98,7 @@ impl Session {
         id: &str,
         plan: Plan,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::Error> {
         let revision = self.history.len();
         if plan != self.plan {
             self.apply(
@@ -134,15 +134,20 @@ impl Session {
     pub fn queue_catalog(
         &self,
         check_pending: bool,
-        load: impl FnOnce() -> Result<Catalog, String>,
-    ) -> Result<Catalog, String> {
-        let queue = self.plan.queue.as_ref().ok_or("not a queue")?;
+        load: impl FnOnce() -> Result<Catalog, super::Error>,
+    ) -> Result<Catalog, super::Error> {
+        let queue = self
+            .plan
+            .queue
+            .as_ref()
+            .ok_or_else(|| super::Error::Storage("not a queue".into()))?;
         let frozen = &queue.catalog;
         if self.closed() || self.state.begun() || !check_pending && !queue.jobs.is_empty() {
-            return Catalog::read(&frozen.project, &frozen.workflows);
+            return Catalog::read(&frozen.project, &frozen.workflows)
+                .map_err(super::Error::Storage);
         }
 
-        let fresh = load().map_err(|error| format!("invalid queued definitions: {error}"))?;
+        let fresh = load()?;
         if !queue.jobs.is_empty() && &fresh.sources != frozen {
             let changed = fresh
                 .sources
@@ -151,30 +156,12 @@ impl Session {
                 .chain(frozen.workflows.keys())
                 .filter(|name| fresh.sources.workflows.get(*name) != frozen.workflows.get(*name))
                 .collect::<std::collections::BTreeSet<_>>();
-            return Err(format!(
+            return Err(super::Error::Conflict(format!(
                 "queued definitions changed (autopilot.toml={}, workflows={changed:?}), remove and add again",
                 fresh.sources.project != frozen.project
-            ));
+            )));
         }
 
         Ok(fresh)
     }
-}
-
-pub(crate) fn check_revision(
-    current: Option<&(String, Session)>,
-    watched: Option<(&str, usize)>,
-) -> Result<(), String> {
-    if let Some((expected, revision)) = watched
-        && !current.is_some_and(|(id, s)| {
-            id == expected
-                && s.plan
-                    .queue
-                    .as_ref()
-                    .is_some_and(|q| q.revision == revision)
-        })
-    {
-        return Err("version conflict: queue changed, check current jobs".into());
-    }
-    Ok(())
 }

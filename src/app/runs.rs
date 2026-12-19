@@ -1,4 +1,4 @@
-use super::{Build, Event, Journal, Plan, Recovery, Runtime, Session, Target};
+use super::{Build, Error, Plan, Session, Target};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Address {
@@ -135,7 +135,7 @@ pub(crate) fn select(entries: &[Entry], request: &Selection, usage: Use) -> Resu
 }
 
 impl Entry {
-    pub fn validate(&self, usage: Use, session: &Session) -> Result<(), String> {
+    pub fn validate(&self, usage: Use, session: &Session) -> Result<(), Error> {
         if !matches!(usage, Use::Create | Use::Edit | Use::Start) {
             return Ok(());
         }
@@ -145,39 +145,12 @@ impl Entry {
         let changed = self.address.queue && self.version != session.history.len();
 
         if session.closed() || (changed && !reporting) {
-            return Err("version conflict: selected run changed".into());
+            return Err(Error::Conflict(
+                "Изменилась версия выбранного запуска".into(),
+            ));
         }
 
         Ok(())
-    }
-}
-
-pub(crate) enum StartError {
-    EmptyQueue,
-    MissingTool(String),
-    Execution(String),
-}
-
-impl Session {
-    pub(crate) fn start(
-        &mut self,
-        runtime: &mut (impl Runtime + Recovery),
-        db: &mut Journal,
-        id: &str,
-        mut observe: impl FnMut(&Session) -> bool,
-    ) -> Result<(), StartError> {
-        if self.closed() || self.state.begun() {
-            return Ok(());
-        }
-        if self.plan.queue.as_ref().is_some_and(|q| q.jobs.is_empty()) {
-            return Err(StartError::EmptyQueue);
-        }
-
-        preflight(&self.plan).map_err(StartError::MissingTool)?;
-        observe(self);
-
-        self.execute_observed(runtime, db, id, Event::Begin { run_id: id.into() }, observe)
-            .map_err(StartError::Execution)
     }
 }
 

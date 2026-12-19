@@ -41,6 +41,9 @@ pub(crate) struct State {
     run_id: String,
     next_request: u64,
     withdrawn: Names,
+    // Ordered reservations. Only an Admit record permits a submission.
+    #[serde(skip)]
+    pending: Vec<String>,
     pub replaced: Names,
     pub attempts: Map<u64>,
     sessions: Map<String>,
@@ -58,6 +61,15 @@ pub(crate) struct State {
     // Runtime paths are part of diagnostics and the owning request.
     #[serde(skip)]
     logs: Map<String>,
+}
+
+impl Plan {
+    pub fn check_begin(&self) -> Result<(), Rejection> {
+        if self.queue.as_ref().is_some_and(|q| q.jobs.is_empty()) {
+            return Err(Rejection::Request("empty queue, use add".into()));
+        }
+        Ok(())
+    }
 }
 
 impl State {
@@ -133,6 +145,15 @@ impl State {
         })
     }
 
+    pub fn pending(&self, attempt: &str) -> bool {
+        self.pending.iter().any(|id| id == attempt)
+    }
+
+    pub fn reservation(&self) -> Option<&Action> {
+        let attempt = self.pending.first()?;
+        self.latest.values().find(|a| &a.attempt_id == attempt)
+    }
+
     pub fn withdrawn(&self, attempt: &str) -> bool {
         self.withdrawn.contains(attempt)
     }
@@ -145,14 +166,14 @@ impl State {
         matches!(self.result, Status::Succeeded { .. } | Status::Cancelled)
     }
 
-    pub fn redundant(&self, event: &Event) -> Result<bool, String> {
+    pub fn redundant(&self, event: &Event) -> Result<bool, Rejection> {
         match event {
             Event::Answer { request_id, answer } => {
                 if let Some(previous) = self.decisions.get(request_id) {
-                    if answer == previous && self.mode != Mode::Abandon {
+                    if answer == previous {
                         return Ok(true);
                     }
-                    return Err("stale_request".into());
+                    return Err(Rejection::Stale);
                 }
                 Ok(false)
             }
@@ -326,14 +347,17 @@ impl State {
         Ok(Status::Blocked { reason: message })
     }
 
-    fn answer(&mut self, plan: &Plan, key: &str, answer: &Answer) -> Result<(), String> {
-        let request = self.requests.remove(key).ok_or("stale_request")?;
+    fn answer(&mut self, plan: &Plan, key: &str, answer: &Answer) -> Result<(), Rejection> {
+        let request = self.requests.remove(key).ok_or(Rejection::Stale)?;
         let id = &request.node_id;
 
         if !matches!(self.nodes[id], Status::Blocked { .. })
-            || self.decision_inputs(plan, id, &request.kind)? != request.inputs
+            || self
+                .decision_inputs(plan, id, &request.kind)
+                .map_err(Rejection::Request)?
+                != request.inputs
         {
-            return Err("stale_request".into());
+            return Err(Rejection::Stale);
         }
 
         let status = match (&request.kind, answer) {
@@ -404,7 +428,11 @@ impl State {
             (RequestKind::Approval { .. }, Answer::Reject) => Status::Blocked {
                 reason: format!("{key} rejected, resume for reconsideration"),
             },
-            _ => return Err("wrong answer kind or empty answer".into()),
+            _ => {
+                return Err(Rejection::Request(
+                    "wrong answer kind or empty answer".into(),
+                ));
+            }
         };
 
         self.reopen(plan, id);
@@ -576,6 +604,7 @@ impl State {
                     reason: "dependencies satisfied, selected, inputs valid, resources granted"
                         .into(),
                 };
+                self.pending.push(action.attempt_id.clone());
                 self.latest.insert(action.node_id.clone(), action.clone());
                 actions.push(Intent::Start(Box::new(action)));
             }
@@ -591,6 +620,10 @@ impl State {
         outcome: &Outcome,
         diagnostics: &Diagnostics,
     ) -> Result<(), String> {
+        if self.pending(attempt) {
+            return Err("attempt not admitted".into());
+        }
+
         let Some((id, _)) = self
             .nodes
             .iter_mut()
@@ -1087,6 +1120,28 @@ impl State {
         outcome: &Outcome,
         diagnostics: &Diagnostics,
     ) -> Result<(), String> {
+        if self.pending(attempt) {
+            if !matches!(outcome, Outcome::Unstarted { .. }) {
+                return Err("expected an unstarted reservation".into());
+            }
+            let id = self
+                .latest
+                .values()
+                .find(|a| a.attempt_id == attempt)
+                .ok_or("missing reservation")?
+                .node_id
+                .clone();
+            self.withdrawn.insert(attempt.into());
+            self.pending.retain(|a| a != attempt);
+            let status = if self.mode == Mode::Abandon {
+                Status::Cancelled
+            } else {
+                Status::Waiting
+            };
+            self.nodes.insert(id, status);
+            return Ok(());
+        }
+
         if let Some(id) = self
             .unknown
             .iter()
@@ -1112,15 +1167,12 @@ impl State {
         self.accept(plan, attempt, outcome, diagnostics)
     }
 
-    fn cancel(&mut self, actions: &mut Vec<Intent>) {
+    fn cancel(&mut self) {
         self.mode = Mode::Abandon;
         self.waits.clear();
 
         for status in self.nodes.values_mut() {
             match status {
-                Status::Running { attempt_id } => actions.push(Intent::Stop {
-                    attempt_id: attempt_id.clone(),
-                }),
                 Status::Waiting | Status::Active => *status = Status::Cancelled,
                 _ => {}
             }
@@ -1133,17 +1185,24 @@ pub(crate) fn decide(
     previous: &State,
     time: u64,
     event: Event,
-) -> Result<(State, Record), String> {
+) -> Result<(State, Record), Rejection> {
     let mut state = previous.clone();
     let mut actions = Vec::new();
     state.version += 1;
 
     if matches!(event, Event::Stop | Event::Cancel) {
-        state.withdrawn.extend(previous.running().cloned());
+        for attempt in previous.running() {
+            if state.withdrawn.insert(attempt.clone()) && !previous.pending(attempt) {
+                actions.push(Intent::Stop {
+                    attempt_id: attempt.clone(),
+                });
+            }
+        }
     }
 
     match &event {
         Event::Begin { run_id } if state.result == Status::Waiting => {
+            plan.check_begin()?;
             state.run_id = run_id.clone();
             state.nodes = plan
                 .nodes
@@ -1151,42 +1210,62 @@ pub(crate) fn decide(
                 .map(|id| (id.clone(), Status::Waiting))
                 .collect();
         }
-        _ if previous.closed() => return Err("closed run".into()),
+        Event::Answer { .. } if previous.closed() || state.mode == Mode::Abandon => {
+            return Err(Rejection::Stale);
+        }
+        _ if previous.closed() => return Err(Rejection::Request("closed run".into())),
         Event::Revise {
             revision,
             plan: new,
         } if *revision as u64 == previous.version => {
-            state.revise(plan, new)?;
+            state.revise(plan, new).map_err(Rejection::Request)?;
         }
-        Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(&mut actions),
-        _ if !previous.begun() => return Err("queue has not started, use run".into()),
+        Event::Revise { .. } => return Err(Rejection::Conflict),
+        Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(),
+        _ if !previous.begun() => {
+            return Err(Rejection::Request("queue has not started, use run".into()));
+        }
         Event::Answer { request_id, answer } if state.mode != Mode::Abandon => {
             state.answer(plan, request_id, answer)?
         }
         Event::Pause if state.mode == Mode::Normal => state.mode = Mode::Paused,
         Event::Stop if state.mode != Mode::Abandon => {
             state.mode = Mode::Stopped;
-            actions.extend(state.running().map(|a| Intent::Stop {
-                attempt_id: a.clone(),
-            }));
         }
-        Event::Resume if state.mode != Mode::Abandon => state.resume(plan)?,
+        Event::Admit { attempt_id }
+            if state.mode == Mode::Normal
+                && !state.withdrawn(attempt_id)
+                && state.pending.first() == Some(attempt_id) =>
+        {
+            state.pending.remove(0);
+        }
+        Event::Resume if state.mode != Mode::Abandon => {
+            state.resume(plan).map_err(Rejection::Request)?
+        }
         Event::Wake | Event::Activity => {}
         Event::Reconciled {
             attempt_id,
             outcome,
             diagnostics,
         } => {
-            state.reconcile(plan, attempt_id, outcome, diagnostics)?;
+            state
+                .reconcile(plan, attempt_id, outcome, diagnostics)
+                .map_err(Rejection::Request)?;
         }
         Event::Finished {
             attempt_id,
             outcome,
             diagnostics,
         } => {
-            state.accept(plan, attempt_id, outcome, diagnostics)?;
+            state
+                .accept(plan, attempt_id, outcome, diagnostics)
+                .map_err(Rejection::Request)?;
         }
-        _ => return Err(format!("event {event:?} not allowed in {:?}", state.result)),
+        _ => {
+            return Err(Rejection::Request(
+                "Переход недоступен в текущем состоянии".into(),
+            ));
+        }
     }
 
     let plan = match &event {

@@ -10,7 +10,7 @@ impl Session {
 
         self.state.nodes.iter().filter_map(move |(node, status)| {
             let threshold_ms = threshold?;
-            if !matches!(status, Status::Running { .. }) {
+            if !self.executing(status) {
                 return None;
             }
             let prior = self.active_ms.get(node).copied().unwrap_or_default();

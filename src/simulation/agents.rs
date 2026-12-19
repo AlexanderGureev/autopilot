@@ -32,6 +32,7 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
         ]),
     )?
     .plan("/simulation".into(), "report", None)
+    .map_err(String::from)
 }
 
 fn send(s: &mut Session, event: Event) -> Result<(), String> {
@@ -40,12 +41,14 @@ fn send(s: &mut Session, event: Event) -> Result<(), String> {
         event,
         Event::Answer { .. } | Event::Pause | Event::Stop | Event::Cancel
     ) {
-        return s.apply(
-            &mut db.journal(),
-            "simulation",
-            event,
-            s.history.len() as u64,
-        );
+        return s
+            .apply(
+                &mut db.journal(),
+                "simulation",
+                event,
+                s.history.len() as u64,
+            )
+            .map_err(String::from);
     }
 
     let mut runtime = super::Simulation {
@@ -53,6 +56,7 @@ fn send(s: &mut Session, event: Event) -> Result<(), String> {
         ..Default::default()
     };
     s.execute(&mut runtime, &mut db.journal(), "simulation", event)
+        .map_err(String::from)
 }
 
 fn restart(s: &mut Session) -> Result<(), String> {
@@ -517,7 +521,96 @@ fn temporary() -> Outcome {
     }
 }
 
+fn admission() -> Result<(), String> {
+    use super::{BeforeAdmission, Memory, Simulation, Storage};
+    use crate::app::{Error, Status};
+
+    let id = "simulation";
+    let begin = Event::Begin { run_id: id.into() };
+    for race in [
+        BeforeAdmission::Pause,
+        BeforeAdmission::Stop,
+        BeforeAdmission::Failure,
+    ] {
+        let mut s = Session::new(plan(2, 1)?);
+        let mut db = Memory::snapshot(&s);
+        let mut runtime = Simulation::default();
+        let paused = matches!(race, BeforeAdmission::Pause);
+        let failed = matches!(race, BeforeAdmission::Failure);
+        db.before_admission = Some(race);
+
+        let result = s.execute(&mut runtime, &mut db.journal(), id, begin.clone());
+        if failed {
+            require!(matches!(result, Err(Error::Storage(_))));
+        } else {
+            result?;
+        }
+
+        require!(runtime.submitted.is_empty());
+        let mut restored = db.read(id)?;
+        let first = restored.state.latest["left"].attempt_id.clone();
+        if failed {
+            let pending = restored.summary(id, true, 60_000);
+            require!(pending["executors"][0]["durationMs"] == 0);
+        }
+        require!(restored.state.unknown.is_empty());
+        restored.execute(&mut runtime, &mut db.journal(), id, Event::Resume)?;
+        require!(runtime.submitted.len() == 2);
+        require!(runtime.submitted.contains(&first) == paused);
+        restored.replay()?;
+    }
+
+    let mut during = Simulation::default();
+    let mut session = Session::new(plan(2, 1)?);
+    let mut store = Memory::snapshot(&session);
+    store.before_admission = Some(BeforeAdmission::Interrupt(during.signal.clone()));
+    session.execute(&mut during, &mut store.journal(), id, begin.clone())?;
+    require!(during.submitted.is_empty() && session.state.finished() && session.state.paused());
+    require!(
+        session
+            .history
+            .iter()
+            .all(|r| !matches!(r.event, Event::Admit { .. }))
+    );
+
+    let mut runtime = Simulation {
+        interrupt_at: Some(0),
+        ..Default::default()
+    };
+    let mut s = Session::new(plan(2, 1)?);
+    let mut db = Memory::snapshot(&s);
+    require!(
+        s.execute(&mut runtime, &mut db.journal(), id, begin.clone())
+            .is_err()
+    );
+    require!(db.records.is_empty() && runtime.submitted.is_empty());
+
+    runtime.interrupt_at = Some(1);
+    s.execute(&mut runtime, &mut db.journal(), id, begin)?;
+    require!(runtime.submitted.len() == 1 && s.state.paused());
+    let first = runtime.submitted[0].clone();
+    require!(s.state.withdrawn(&first) && s.state.nodes["right"] == Status::Waiting);
+
+    let mut restored = db.read(id)?;
+    runtime.receipts.insert(
+        first.clone(),
+        Event::Reconciled {
+            attempt_id: first.clone(),
+            outcome: Outcome::Completed {
+                message: "late".into(),
+                outputs: Map::from([("notes".into(), json!("done"))]),
+            },
+            diagnostics: Diagnostics::default(),
+        },
+    );
+    restored.execute(&mut runtime, &mut db.journal(), id, Event::Stop)?;
+    require!(restored.state.finished() && restored.state.unknown["left"] == first);
+    require!(runtime.submitted == [first] && restored.exit_code() == 3);
+    restored.replay()
+}
+
 fn recovery(seed: u64) -> Result<Session, String> {
+    admission()?;
     let mut s = Session::new(plan(2, 1)?);
     let mut db = super::Memory::snapshot(&s);
     let mut runtime = super::Simulation::default();
@@ -1083,6 +1176,123 @@ inputs.arg={from="start.text"}
     Ok(())
 }
 
+fn clients(plan: Plan) -> Result<(), String> {
+    use super::Storage;
+
+    let id = "simulation";
+    let mut cli = Session::new(plan);
+    send(&mut cli, Event::Begin { run_id: id.into() })?;
+    respond(
+        &mut cli,
+        "ask",
+        Outcome::Blocked {
+            message: "decision".into(),
+        },
+    )?;
+    let mut db = super::clients::answers(&cli)?;
+    let mut screen = db.read(id)?;
+    let mut runtime = super::Simulation::default();
+    screen.execute(&mut runtime, &mut db.journal(), id, Event::Resume)?;
+    cli.apply(&mut db.journal(), id, Event::Pause, cli.time())?;
+    require!(runtime.submitted == ["1:ask:2"] && cli.state.paused());
+    require!(cli.state.attempts["ask"] == 2 && cli.history.len() == db.version(id)?);
+    cli.replay()
+}
+
+fn observers(plan: Plan) -> Result<(), String> {
+    use crate::app::{Error, reading::Wait};
+    use std::{cell::Cell, time::Duration};
+
+    let id = "simulation";
+    let mut s = Session::new(plan);
+    send(&mut s, Event::Begin { run_id: id.into() })?;
+    require!(
+        s.wait(id, false, true, s.time(), None)
+            .is_some_and(|(code, data)| code == 3 && data["nextStep"][0] == "resume")
+    );
+    let before = s.history.len();
+    let short = Wait {
+        attention: false,
+        timeout: Some(Wait::duration("1s")?),
+    };
+    let elapsed = Cell::new(Duration::ZERO);
+    let tick = |delay| elapsed.set(elapsed.get() + delay);
+
+    let result = short.observe(
+        id,
+        |attention| Ok(s.wait(id, true, attention, s.time(), None)),
+        || elapsed.get(),
+        tick,
+    );
+    require!(matches!(result,Err(Error::WaitTimeout(run)) if run==id) && s.history.len() == before);
+    require!(elapsed.get() == Duration::from_secs(1));
+
+    respond(
+        &mut s,
+        "ask",
+        Outcome::Failed {
+            message: "failed".into(),
+        },
+    )?;
+    require!(s.exit_code() == 1 && !s.closed());
+    send(&mut s, Event::Stop)?;
+    resume(&mut s)?;
+    decide(&mut s, "ask", Answer::Approve)?;
+    resume(&mut s)?;
+    let open = s.history.len();
+    finish(&mut s, "ask", json!({}))?;
+
+    // A second client sees every committed state, including the failure,
+    // driver loss, Stop, the retry question and the successful resumption.
+    let mut history = (before..=s.history.len())
+        .map(|n| Session::restore(s.plan.clone(), s.history[..n].to_vec()));
+    let unlimited = Wait {
+        attention: false,
+        timeout: None,
+    };
+    let result = unlimited.observe(
+        id,
+        |attention| {
+            let current = history
+                .next()
+                .ok_or_else(|| Error::Storage("missed completion".into()))?
+                .map_err(Error::Storage)?;
+            Ok(current.wait(id, false, attention, current.time(), None))
+        },
+        || elapsed.get(),
+        |_| tick(Duration::from_secs(86400)),
+    )?;
+    require!(result.0 == 0 && result.1["state"] == "succeeded" && history.next().is_none());
+
+    let pending = Session::restore(s.plan.clone(), s.history[..open].to_vec())?;
+    for start in [Duration::ZERO, Duration::from_secs(1)] {
+        elapsed.set(start);
+        let result = short.observe(
+            id,
+            |attention| {
+                let current = if elapsed.get() == Duration::from_secs(1) {
+                    &s
+                } else {
+                    &pending
+                };
+                Ok(current.wait(id, true, attention, current.time(), None))
+            },
+            || elapsed.get(),
+            tick,
+        )?;
+        require!(result.0 == 0 && elapsed.get() == Duration::from_secs(1));
+    }
+
+    let broken = short.observe(
+        id,
+        |_| Err(Error::Storage("damaged".into())),
+        || elapsed.get(),
+        tick,
+    );
+    require!(matches!(broken, Err(Error::Storage(_))));
+    Ok(())
+}
+
 fn operator() -> Result<Session, String> {
     nested_failure()?;
     rejected_call_input()?;
@@ -1095,6 +1305,8 @@ argv=["ask"]
 "#;
     let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
     let c = Catalog::read(config, &Map::from([("question".into(), graph.into())]))?;
+    clients(c.plan("/simulation".into(), "question", None)?)?;
+    observers(c.plan("/simulation".into(), "question", None)?)?;
     let three =
         format!("{graph}\n[[nodes]]\nid='b'\nuses='ask@1'\n[[nodes]]\nid='c'\nuses='ask@1'");
     let catalog = Catalog::read(

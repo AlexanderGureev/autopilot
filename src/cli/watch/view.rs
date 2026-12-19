@@ -549,7 +549,7 @@ impl Browser {
             self.page = Page::Question(s.state.requests.keys().next().cloned());
         }
 
-        let now = crate::app::now()?;
+        let now = crate::app::now().map_err(crate::app::Error::Runtime)?;
         let time = s.observed_time(live, now);
         let status = s.summary(id, live, now);
         let heading = self
@@ -966,7 +966,7 @@ impl Browser {
             }
             keys.extend([("h", "Помощь"), (":", "Команда")]);
             if self.driver {
-                keys.push(("^C", "Отмена"));
+                keys.push(("^C", "Стоп"));
             }
 
             let quit = if self.driver {

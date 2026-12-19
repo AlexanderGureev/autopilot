@@ -236,7 +236,7 @@ pub(super) fn help(driver: bool, queue: bool) -> Vec<Item> {
     if driver {
         items.extend([
             Item::Key("q", "Скрыть экран до завершения"),
-            Item::Key("Ctrl+C", "Отменить запуск"),
+            Item::Key("Ctrl+C", "Остановить с возможностью resume"),
         ]);
     } else {
         items.push(Item::Key("q  Ctrl+C", "Закрыть просмотр"));

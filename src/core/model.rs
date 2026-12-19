@@ -201,6 +201,10 @@ pub(crate) enum Event {
         #[serde(rename = "runId")]
         run_id: String,
     },
+    Admit {
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+    },
     Pause,
     Stop,
     Resume,
@@ -541,4 +545,22 @@ pub(crate) enum NoticeKind {
     Failed,
     Completed,
     Cancelled,
+}
+
+#[derive(Debug)]
+pub(crate) enum Rejection {
+    Request(String),
+    Project(String),
+    Stale,
+    Conflict,
+}
+
+impl From<Rejection> for String {
+    fn from(error: Rejection) -> Self {
+        match error {
+            Rejection::Request(message) | Rejection::Project(message) => message,
+            Rejection::Conflict => "Изменилась версия запуска".into(),
+            Rejection::Stale => "Устаревший запрос".into(),
+        }
+    }
 }

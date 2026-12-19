@@ -1,14 +1,17 @@
 pub(crate) mod cleanup;
 mod index;
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use crate::app::Target;
+use crate::app::{Error, Target};
 
 fn command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
+    // A terminal interrupt belongs to the driver. Git must reach a verifiable boundary.
+    cmd.process_group(0)
+        .current_dir(dir)
         .env_clear()
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -51,30 +54,61 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .to_string())
 }
 
-pub(crate) fn discover(root: &str) -> Result<Option<Target>, String> {
+pub(crate) fn discover(root: &str) -> Result<Option<Target>, Error> {
     for parent in Path::new(root).ancestors() {
         match parent.join(".git").symlink_metadata() {
             Ok(_) => return scope(root).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(error(e)),
+            Err(e) => return Err(Error::io(e)),
         }
     }
     Ok(None)
 }
 
-pub(crate) fn scope(root: &str) -> Result<Target, String> {
+pub(crate) fn scope(root: &str) -> Result<Target, Error> {
     let dir = Path::new(root);
-    if git(dir, &["rev-parse", "--show-toplevel"])? != root {
-        return Err("open queue at repository root".into());
+    let probe = |args: &[&str]| {
+        command(dir)
+            .args(args)
+            .output()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Error::MissingTool("Git недоступен. Проверьте PATH".into())
+                }
+                _ => Error::Git(format!("git {}: {e}", args[0])),
+            })
+    };
+
+    let top = probe(&["rev-parse", "--show-toplevel"])?;
+    if !top.status.success() && !dir.join(".git").try_exists().map_err(Error::io)? {
+        return Err(Error::Request("Для очереди нужен репозиторий Git".into()));
     }
+    if check(top, &["rev-parse", "--show-toplevel"])
+        .map_err(Error::Git)?
+        .trim_end_matches('\n')
+        != root
+    {
+        return Err(Error::Request("open queue at repository root".into()));
+    }
+
     let repository = git(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let branch = git(dir, &["symbolic-ref", "-q", "HEAD"])
-        .map_err(|e| format!("queue needs local branch, detached HEAD: {e}"))?;
+    )
+    .map_err(Error::Git)?;
+    let args = ["symbolic-ref", "-q", "HEAD"];
+    let head = probe(&args)?;
+    if head.status.code() == Some(1) {
+        return Err(Error::Request(
+            "queue needs local branch, detached HEAD. Select --run ID".into(),
+        ));
+    }
+    let branch = check(head, &args)
+        .map_err(Error::Git)?
+        .trim_end_matches('\n')
+        .to_owned();
     if !branch.starts_with("refs/heads/") {
-        return Err("queue needs local branch".into());
+        return Err(Error::Request("queue needs local branch".into()));
     }
     Ok(Target { repository, branch })
 }
@@ -603,7 +637,7 @@ impl Attempt<'_> {
 
         let obstacle = |reason: &str| {
             Some(fact(Fact::Obstacle(format!(
-                "{reason} at {}. Preserve the checkout, inspect git worktree list and {}. Restore the reserved tree or stop --abandon and requeue after verifying ownership.",
+                "{reason} at {}. Preserve the checkout, inspect git worktree list and {}. Restore the reserved tree or stop --abandon --run ID and requeue after verifying ownership.",
                 self.dir.display(),
                 self.branch
             ))))
@@ -970,7 +1004,7 @@ impl Attempt<'_> {
     fn deliver(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
         let branch = &self.scope.queue.target.branch;
-        if scope(self.root.to_str().unwrap()).as_ref() != Ok(&self.scope.queue.target) {
+        if scope(self.root.to_str().unwrap()).ok().as_ref() != Some(&self.scope.queue.target) {
             return Ok(fact(Fact::Obstacle(format!(
                 "restore checkout {branch}, then resume"
             ))));

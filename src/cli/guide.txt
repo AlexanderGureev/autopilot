@@ -103,6 +103,7 @@ SHA. При true оно автоматическое. Приёмка крите�
 из JSON запуска. Для чтения по ID достаточно того же хранилища из любой папки.
   ap status --run ID --json
   ap wait --run ID
+  ap wait --run ID --for completed --timeout 10m --json
   ap watch --run ID
 У старого запуска своя закреплённая сборка. Сверьте data.build.sha256.
 В сводке state=succeeded и active=false означают успех. В полном отчёте это
@@ -110,7 +111,12 @@ data.status.state и data.status.active. Итог движка — data.state.re
 mode=normal означает обычную выдачу и допустим даже после завершения. Другие
 режимы — paused, stopped, abandon. В counts.nodes число шагов, в counts.attempts
 все выданные действия, включая служебные фазы. Выдача не гарантирует старт.
-Сверьте workspace и target. wait ждёт внимания или завершения. q закрывает watch.
+Сверьте workspace и target. До старта очереди wait ждёт запуска, затем внимания
+или завершения. --for completed ждёт закрытия даже при паузе и после отказа шага.
+Без --timeout срок не ограничен. Пример 10m задаёт срок только для наблюдателя.
+При wait_timeout проверьте ap status --run ID. В watch и wait Ctrl+C закрывает
+наблюдение. В ведущем run или resume Ctrl+C, SIGHUP и SIGTERM выполняют stop.
+Открытый запуск можно продолжить. Окончательная отмена — ap stop --abandon --run ID.
 Управляйте из workspace. Возьмите jobId и путь шага из плана, attemptId из
 executors или attemptIds из inspect. Для прямого checks это задача 1 и шаг format.
   ap inspect ЗАДАЧА --run ID
@@ -160,3 +166,11 @@ accepted подтверждает запись ответа. Пока есть r
 • Предпросмотр удаления истории → ap get clean
 С --json в stdout один документ версии 1 с data или error. У запуска есть runId.
 events, watch и logs --follow в машинном режиме выдают JSONL, по документу на строку.
+
+Код 0 означает успех, 1 — отказ, 2 — ошибку запроса или проекта, 3 — ожидание
+решения или продолжения, 4 — окончательную отмену запуска либо отказ от очистки.
+status при успешном чтении возвращает 0 при любом состоянии запуска.
+Проверяйте error.code. invalid_request относится к запросу, invalid_project к
+конфигурации, stale_request к вопросу, version_conflict к изменению версии.
+При missing_tool проверьте PATH. Сбои среды различаются по кодам git, io,
+storage, runtime и build. Для закреплённой сборки см. ap get update.

@@ -1,4 +1,5 @@
 mod agents;
+mod clients;
 mod queue;
 use std::collections::BTreeMap;
 
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::app::{
     Delivery, Diagnostics, Event, Intent, Journal, Map, Outcome, Plan, Poll, Record, Recovery,
-    Runtime, Session, Storage, protocol,
+    Runtime, Session, Storage, WriteError, protocol,
 };
 
 pub(crate) mod scenarios;
@@ -31,9 +32,20 @@ struct Simulation {
     missing: Option<Value>,
     run_id: String,
     receipts: Map<Event>,
+    submitted: Vec<String>,
+    interrupt_at: Option<usize>,
+    signal: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Runtime for Simulation {
+    fn interrupted(&mut self) -> bool {
+        self.signal.replace(false)
+            || self
+                .interrupt_at
+                .take_if(|n| *n == self.submitted.len())
+                .is_some()
+    }
+
     fn now(&self) -> Result<u64, String> {
         Ok(self.now)
     }
@@ -50,6 +62,7 @@ impl Runtime for Simulation {
             }
         };
 
+        self.submitted.push(action.attempt_id.clone());
         let request = protocol::request(plan, &self.run_id, action);
         let Some(reply) = self.replies.remove(&action.node_id) else {
             self.missing.get_or_insert_with(||json!({"action":action,
@@ -113,7 +126,7 @@ fn cancelled(attempt: &str) -> Event {
     }
 }
 
-pub(crate) fn preview(plan: Plan, run_id: String) -> Result<(u8, Value), String> {
+pub(crate) fn preview(plan: Plan, run_id: String) -> Result<(u8, Value), crate::app::Error> {
     let mut simulation = Simulation {
         run_id,
         ..Default::default()
@@ -128,7 +141,7 @@ pub(crate) fn preview(plan: Plan, run_id: String) -> Result<(u8, Value), String>
 }
 
 impl Simulation {
-    fn begin(&mut self, s: &mut Session) -> Result<(), String> {
+    fn begin(&mut self, s: &mut Session) -> Result<(), crate::app::Error> {
         let mut db = Memory::snapshot(s);
         let id = self.run_id.clone();
         s.execute(
@@ -150,10 +163,18 @@ impl Recovery for Simulation {
     }
 }
 
+enum BeforeAdmission {
+    Pause,
+    Stop,
+    Failure,
+    Interrupt(std::rc::Rc<std::cell::Cell<bool>>),
+}
+
 struct Memory {
     plan: Plan,
     records: Vec<Record>,
     reject: bool,
+    before_admission: Option<BeforeAdmission>,
     answer_during_notification: Option<String>,
     receipts: Map<Delivery>,
 }
@@ -185,6 +206,7 @@ impl Memory {
             plan: session.plan.clone(),
             records: session.history.clone(),
             reject: false,
+            before_admission: None,
             answer_during_notification: None,
             receipts: session.receipts.clone(),
         }
@@ -229,12 +251,47 @@ impl Storage for Memory {
         Ok(())
     }
 
-    fn append(&mut self, _: &str, _: &Plan, v: usize, r: &Record, _: bool) -> Result<(), String> {
+    fn append(
+        &mut self,
+        _: &str,
+        _: &Plan,
+        v: usize,
+        r: &Record,
+        _: bool,
+        interrupted: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), WriteError> {
+        if matches!(r.event, Event::Admit { .. })
+            && let Some(race) = self.before_admission.take()
+        {
+            match race {
+                BeforeAdmission::Interrupt(signal) => signal.set(true),
+                BeforeAdmission::Failure => {
+                    return Err(WriteError::Storage("admission not saved".into()));
+                }
+                BeforeAdmission::Pause | BeforeAdmission::Stop => {
+                    let event = if matches!(race, BeforeAdmission::Pause) {
+                        Event::Pause
+                    } else {
+                        Event::Stop
+                    };
+                    let mut client = self.read("simulation")?;
+                    client
+                        .apply(&mut self.journal(), "simulation", event, r.time)
+                        .map_err(String::from)?;
+                }
+            }
+        }
+
         if self.reject {
-            return Err("write refused".into());
+            return Err(WriteError::Storage("write refused".into()));
         }
         if v != self.records.len() {
-            return Err("version conflict".into());
+            return Err(WriteError::Conflict(
+                "Курсор изменён другим клиентом".into(),
+            ));
+        }
+        if interrupted.is_some_and(|check| check()) {
+            return Err(WriteError::Interrupted);
         }
         self.records.push(r.clone());
         Ok(())

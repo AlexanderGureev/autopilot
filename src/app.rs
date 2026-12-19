@@ -1,10 +1,14 @@
 pub(crate) mod activity;
 pub(crate) mod cleanup;
+pub(crate) mod control;
+mod error;
 pub(crate) mod events;
+pub(crate) use error::{Error, WriteError};
 pub(crate) mod history;
 mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;
+pub(crate) mod reading;
 pub(crate) mod receipt;
 pub(crate) mod runs;
 pub(crate) mod specs;
@@ -25,7 +29,8 @@ pub(crate) trait Storage {
         version: usize,
         record: &Record,
         closed: bool,
-    ) -> Result<(), String>;
+        interrupted: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), WriteError>;
 }
 
 pub(crate) const FORMAT: u32 = 5;
@@ -72,6 +77,10 @@ pub(crate) fn now() -> Result<u64, String> {
 }
 
 pub(crate) trait Runtime {
+    fn interrupted(&mut self) -> bool {
+        false
+    }
+
     fn now(&self) -> Result<u64, String>;
     fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String>;
     fn next(&mut self) -> Result<Poll, String>;
@@ -124,12 +133,17 @@ impl Session {
         let mut session = Self::new(plan);
 
         for record in records {
-            session.commit(record.time, record.event.clone(), |_, _, actual, _| {
-                if *actual != record {
-                    return Err(format!("replay mismatch at {}", record.time));
-                }
-                Ok(())
-            })?;
+            session
+                .commit(record.time, record.event.clone(), |_, _, actual, _| {
+                    if *actual != record {
+                        return Err(WriteError::Storage(format!(
+                            "replay mismatch at {}",
+                            record.time
+                        )));
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("replay failed: {}", String::from(e)))?;
         }
 
         Ok(session)
@@ -151,8 +165,12 @@ impl Session {
         }
     }
 
+    fn executing(&self, status: &Status) -> bool {
+        matches!(status, Status::Running {attempt_id} if !self.state.pending(attempt_id))
+    }
+
     fn active_delta(&self, now: u64) -> u64 {
-        if self.state.paused() || self.state.finished() {
+        if self.state.paused() || !self.state.nodes.values().any(|s| self.executing(s)) {
             0
         } else {
             now.saturating_sub(self.time())
@@ -164,7 +182,7 @@ impl Session {
         let delta = self.active_delta(now);
         if delta != 0 {
             for (node, status) in &self.state.nodes {
-                if matches!(status, Status::Running { .. }) {
+                if self.executing(status) {
                     *durations.entry(node.clone()).or_default() += delta;
                 }
             }
@@ -176,10 +194,10 @@ impl Session {
         &mut self,
         time: u64,
         event: Event,
-        save: impl FnOnce(&Plan, usize, &Record, bool) -> Result<(), String>,
-    ) -> Result<(), String> {
+        save: impl FnOnce(&Plan, usize, &Record, bool) -> Result<(), WriteError>,
+    ) -> Result<(), Error> {
         if self.history.last().is_some_and(|r| r.time > time) {
-            return Err("non-monotonic time".into());
+            return Err(Error::Runtime("non-monotonic time".into()));
         }
 
         let (state, mut record) = decide(&self.plan, &self.state, time, event)?;
@@ -187,7 +205,9 @@ impl Session {
         let busy_ms = self.busy_ms + self.active_delta(time);
         record.notifications = self.notices(&state, &record, &durations, busy_ms);
 
-        self.history.try_reserve(1).map_err(|e| e.to_string())?;
+        self.history
+            .try_reserve(1)
+            .map_err(|e| Error::Runtime(e.to_string()))?;
         save(&self.plan, self.history.len(), &record, state.closed())?;
 
         self.active_ms = durations;
@@ -201,13 +221,78 @@ impl Session {
         Ok(())
     }
 
-    fn dispatch(&self, runtime: &mut impl Runtime, from: usize) -> Result<(), String> {
+    fn dispatch_stops(&self, runtime: &mut impl Runtime, from: usize) -> Result<(), Error> {
         for record in &self.history[from..] {
             for intent in &record.actions {
-                runtime.submit(&self.plan, intent)?;
+                if matches!(intent, Intent::Stop { .. }) {
+                    runtime.submit(&self.plan, intent).map_err(Error::Runtime)?;
+                }
             }
         }
         Ok(())
+    }
+
+    // Recheck both the signal and the journal between any two submissions,
+    // even when they came from the same decision. A lost CAS grants nothing.
+    fn dispatch_one(
+        &mut self,
+        runtime: &mut impl Runtime,
+        db: &mut Journal,
+        id: &str,
+    ) -> Result<bool, Error> {
+        if runtime.interrupted() {
+            self.apply(db, id, Event::Stop, runtime.now().map_err(Error::Runtime)?)?;
+            return Ok(true);
+        }
+
+        let Some(action) = self.state.reservation() else {
+            return Ok(false);
+        };
+        let attempt_id = action.attempt_id.clone();
+        if self.state.withdrawn(&attempt_id) {
+            self.release_reservation(db, id, attempt_id, runtime.now().map_err(Error::Runtime)?)?;
+            return Ok(true);
+        }
+        if self.state.paused() {
+            return Ok(false);
+        }
+
+        let intent = Intent::Start(Box::new(action.clone()));
+        let now = runtime.now().map_err(Error::Runtime)?;
+        match self.apply_checked(
+            db,
+            id,
+            Event::Admit { attempt_id },
+            now,
+            Some(&mut || runtime.interrupted()),
+        ) {
+            Err(Error::Interrupted) => self.apply(db, id, Event::Stop, now)?,
+
+            Ok(()) => runtime
+                .submit(&self.plan, &intent)
+                .map_err(Error::Runtime)?,
+            Err(Error::Conflict(_)) => *self = db.storage.read(id).map_err(Error::Storage)?,
+            Err(error) => return Err(error),
+        }
+        Ok(true)
+    }
+
+    fn release_reservation(
+        &mut self,
+        db: &mut Journal,
+        id: &str,
+        attempt_id: String,
+        now: u64,
+    ) -> Result<(), Error> {
+        let fact = Event::Reconciled {
+            attempt_id,
+            outcome: Outcome::Unstarted {
+                message: "Отозвано до допуска".into(),
+                temporary: false,
+            },
+            diagnostics: Diagnostics::default(),
+        };
+        self.apply(db, id, fact, now)
     }
 
     pub fn replay(&self) -> Result<(), String> {
@@ -250,7 +335,18 @@ impl Session {
         id: &str,
         event: Event,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
+        self.apply_checked(db, id, event, now, None)
+    }
+
+    fn apply_checked(
+        &mut self,
+        db: &mut Journal,
+        id: &str,
+        event: Event,
+        now: u64,
+        mut interrupted: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), Error> {
         loop {
             if self.state.redundant(&event)? || event == Event::Activity && !self.due(now) {
                 return Ok(());
@@ -258,14 +354,17 @@ impl Session {
 
             let time = self.time().max(now);
             match self.commit(time, event.clone(), |plan, v, record, closed| {
-                db.storage.append(id, plan, v, record, closed)
+                db.storage
+                    .append(id, plan, v, record, closed, interrupted.take())
             }) {
-                Err(e)
-                    if e == "version conflict"
-                        && !self.history.is_empty()
-                        && !matches!(event, Event::Revise { .. } | Event::Begin { .. }) =>
+                Err(Error::Conflict(_))
+                    if !self.history.is_empty()
+                        && !matches!(
+                            event,
+                            Event::Revise { .. } | Event::Begin { .. } | Event::Admit { .. }
+                        ) =>
                 {
-                    *self = db.storage.read(id)?
+                    *self = db.storage.read(id).map_err(Error::Storage)?
                 }
                 Ok(()) => {
                     self.deliver(db, id);
@@ -276,13 +375,19 @@ impl Session {
         }
     }
 
+    fn admitted_at(&self, attempt: &str) -> Option<u64> {
+        self.history.iter().rev().find_map(|r| {
+            matches!(&r.event,Event::Admit{attempt_id} if attempt_id == attempt).then_some(r.time)
+        })
+    }
+
     fn reconcile(
         &mut self,
         runtime: &impl Recovery,
         db: &mut Journal,
         id: &str,
         attempts: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         // Process receipts may have been persisted in a different order
         // from the node IDs. Credit only confirmed intervals before restart.
         let mut facts = Vec::new();
@@ -292,28 +397,23 @@ impl Session {
                 .latest
                 .values()
                 .find(|a| &a.attempt_id == attempt)
-                .ok_or("missing action")?;
-            let Some(fact) = runtime.reconcile(&self.plan, action)? else {
+                .ok_or_else(|| Error::Runtime("missing action".into()))?;
+            let Some(fact) = runtime
+                .reconcile(&self.plan, action)
+                .map_err(Error::Runtime)?
+            else {
                 continue;
             };
             let Event::Reconciled { diagnostics, .. } = &fact else {
-                return Err("expected reconciliation receipt".into());
+                return Err(Error::Runtime("expected reconciliation receipt".into()));
             };
 
             let started = self
-                .history
-                .iter()
-                .rev()
-                .find(|r| {
-                    r.actions
-                        .iter()
-                        .any(|intent| matches!(intent,Intent::Start(a) if &a.attempt_id == attempt))
-                })
-                .ok_or("missing issued attempt")?
-                .time;
+                .admitted_at(attempt)
+                .ok_or_else(|| Error::Runtime("missing admission".into()))?;
             let confirmed = started
                 .checked_add(diagnostics.duration_ms)
-                .ok_or("receipt time overflow")?;
+                .ok_or_else(|| Error::Runtime("receipt time overflow".into()))?;
             facts.push((confirmed, fact));
         }
 
@@ -330,7 +430,7 @@ impl Session {
         db: &mut Journal,
         id: &str,
         command: Event,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         self.execute_observed(runtime, db, id, command, |_| false)
     }
 
@@ -341,7 +441,7 @@ impl Session {
         id: &str,
         command: Event,
         observe: impl FnMut(&Session) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         db.pending = Some(Vec::new());
         let result = self.drive(runtime, db, id, command, observe);
         self.collect(db, id, true);
@@ -355,23 +455,61 @@ impl Session {
         id: &str,
         command: Event,
         mut observe: impl FnMut(&Session) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let mut cursor = self.history.len();
-        let old: Vec<_> = self.state.running().cloned().collect();
+        let old: Vec<_> = self
+            .state
+            .running()
+            .filter(|a| !self.state.pending(a))
+            .cloned()
+            .collect();
         if !old.is_empty() {
             self.reconcile(runtime, db, id, &old)?;
+        }
+
+        // A crash before admission is proof of non-execution. Only a
+        // deliberately paused reservation survives for the next driver.
+        if command == Event::Resume && self.state.mode == Mode::Normal {
+            while let Some(action) = self.state.reservation() {
+                self.release_reservation(
+                    db,
+                    id,
+                    action.attempt_id.clone(),
+                    runtime.now().map_err(Error::Runtime)?,
+                )?;
+            }
         }
 
         if self.closed() {
             return Ok(());
         }
-        self.apply(db, id, command.clone(), runtime.now()?)?;
+        let command =
+            if runtime.interrupted() && matches!(command, Event::Begin { .. } | Event::Resume) {
+                if !self.state.begun() {
+                    return Err(Error::Interrupted);
+                }
+                Event::Stop
+            } else {
+                command
+            };
+        let now = runtime.now().map_err(Error::Runtime)?;
+        if matches!(command, Event::Begin { .. }) {
+            self.apply_checked(
+                db,
+                id,
+                command.clone(),
+                now,
+                Some(&mut || runtime.interrupted()),
+            )?;
+        } else {
+            self.apply(db, id, command.clone(), now)?;
+        }
 
         let mut wake = matches!(command, Event::Resume);
         loop {
             self.collect(db, id, false);
-            if db.storage.version(id)? != self.history.len() {
-                *self = db.storage.read(id)?;
+            if db.storage.version(id).map_err(Error::Storage)? != self.history.len() {
+                *self = db.storage.read(id).map_err(Error::Storage)?;
             }
 
             wake |= self.history[cursor..].iter().any(|r| {
@@ -380,12 +518,15 @@ impl Session {
                     Event::Answer { .. } | Event::Resume | Event::Revise { .. }
                 )
             });
-            self.dispatch(runtime, cursor)?;
+            self.dispatch_stops(runtime, cursor)?;
             cursor = self.history.len();
 
             let interactive = observe(self);
             if self.closed() {
                 return Ok(());
+            }
+            if self.dispatch_one(runtime, db, id)? {
+                continue;
             }
             if wake && !self.state.paused() {
                 let pending: Vec<_> = self
@@ -395,12 +536,15 @@ impl Session {
                     .map(|node| self.state.unknown[node].clone())
                     .collect();
                 self.reconcile(runtime, db, id, &pending)?;
-                self.apply(db, id, Event::Wake, runtime.now()?)?;
+                self.apply(db, id, Event::Wake, runtime.now().map_err(Error::Runtime)?)?;
                 wake = false;
                 continue;
             }
 
-            let idle = self.state.running().all(|attempt| old.contains(attempt));
+            let idle = self
+                .state
+                .running()
+                .all(|a| old.contains(a) || self.state.pending(a));
             // An attached operator can answer or resume in this session. Keep
             // processing committed commands and cancellation even with no child.
             let listening = interactive
@@ -415,12 +559,14 @@ impl Session {
             let poll = if idle && !listening {
                 Poll::Pending
             } else {
-                runtime.next()?
+                runtime.next().map_err(Error::Runtime)?
             };
             match poll {
-                Poll::Ready(event) => self.apply(db, id, *event, runtime.now()?)?,
+                Poll::Ready(event) => {
+                    self.apply(db, id, *event, runtime.now().map_err(Error::Runtime)?)?
+                }
                 Poll::Pending => {
-                    let now = runtime.now()?;
+                    let now = runtime.now().map_err(Error::Runtime)?;
                     if self.due(now) {
                         self.apply(db, id, Event::Activity, now)?;
                     } else {
