@@ -1906,20 +1906,31 @@ def older_index():
 
 
 def interrupted_creation():
-    # Hold the writer until another directory occupies the publication name.
-    # A committed queue must remain recoverable without replacing that path.
+    # A busy SQLite writer makes add fail immediately. Occupy the publication
+    # path during the final Git check, after staging and before the commit.
     path = project("interrupted-creation", True)
-    with sqlite3.connect(site.database) as db:
-        db.execute("BEGIN IMMEDIATE")
-        child = start(path, "add", "--workflow", "checks")
-        wait(lambda: list(site.state.glob(".new-*/work")))
-        stage, = site.state.glob(".new-*")
-        rid = stage.name[len(".new-"):]
-        destination = site.state / rid
-        destination.mkdir()
-        db.rollback()
+    shim = root / "git"
+    shim.write_text("""#!/bin/sh
+set -eu
+state="$HOME/.local/state/autopilot"
+case "$*" in
+  *--show-toplevel*)
+    for stage in "$state"/.new-*; do
+        if [ -d "$stage/work" ]; then mkdir "$state/${stage##*.new-}"; fi
+    done ;;
+esac
+exec /usr/bin/git "$@"
+""")
+    shim.chmod(0o755)
+    try:
+        result = run(path, "add", "--workflow", "checks", code=1)
+        assert result["error"]["code"] == "storage", result
+    finally:
+        shim.unlink()
 
-    check(child, 1)
+    stage, = site.state.glob(".new-*")
+    rid = stage.name[len(".new-"):]
+    destination = site.state / rid
     assert stage.is_dir() and not list(destination.iterdir())
     destination.rmdir()
     before = snapshot()
