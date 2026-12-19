@@ -1,14 +1,14 @@
 use schemars::JsonSchema;
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, MapAccess, Visitor},
+    de::{MapAccess, Visitor},
 };
 use std::fmt;
 
-use crate::core::{
-    Action, Diagnostics, Event, Feedback, Map, Operation, Outcome, Plan, Turn, Values,
-};
+use crate::core::{Action, Diagnostics, Event, Feedback, Map, Operation, Outcome, Turn, Values};
 use serde_json::Value;
+
+pub(crate) const RESPONSE: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -56,7 +56,7 @@ pub(crate) enum Response {
     Completed {
         #[schemars(regex(pattern = r"\S"))]
         message: String,
-        #[serde(default, deserialize_with = "unique_object")]
+        #[serde(default)]
         #[schemars(with = "Values")]
         outputs: Values,
     },
@@ -70,56 +70,76 @@ pub(crate) enum Response {
     },
 }
 
-// Value and BTreeMap normally keep the last occurrence of a duplicate key.
-// Check each map, including maps inside arrays, before that information is lost.
-fn unique_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Values, D::Error> {
-    #[derive(Deserialize, Serialize)]
-    #[serde(untagged)]
-    enum Field {
-        Number(serde_json::Number),
-        Object(#[serde(deserialize_with = "unique_object")] Values),
-        Array(Vec<Field>),
-        Text(String),
-        Bool(bool),
-        Null,
-    }
+// Keep pairs until the complete JSON has been decoded. An error raised
+// inside an untagged alternative would lose the reason for a duplicate.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Field {
+    Number(serde_json::Number),
+    Object(#[serde(deserialize_with = "pairs")] Vec<(String, Field)>),
+    Array(Vec<Field>),
+    Text(String),
+    Bool(bool),
+    Null,
+}
 
+fn pairs<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<(String, Field)>, D::Error> {
     struct Object;
 
     impl<'de> Visitor<'de> for Object {
-        type Value = Values;
+        type Value = Vec<(String, Field)>;
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("object with unique keys")
+            f.write_str("JSON object")
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Values, A::Error> {
-            let mut result = Values::new();
-
-            while let Some((key, value)) = map.next_entry::<String, Field>()? {
-                if result.contains_key(&key) {
-                    return Err(de::Error::custom(format!("duplicate key {key}")));
-                }
-
-                result.insert(key, serde_json::to_value(value).map_err(de::Error::custom)?);
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = Vec::new();
+            while let Some(pair) = map.next_entry()? {
+                fields.push(pair);
             }
-
-            Ok(result)
+            Ok(fields)
         }
     }
 
-    deserializer.deserialize_map(Object)
+    decoder.deserialize_map(Object)
+}
+
+impl Field {
+    fn checked(self) -> Result<Value, String> {
+        Ok(match self {
+            Field::Number(n) => Value::Number(n),
+            Field::Bool(b) => Value::Bool(b),
+            Field::Text(s) => Value::String(s),
+            Field::Null => Value::Null,
+            Field::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(Self::checked)
+                    .collect::<Result<_, _>>()?,
+            ),
+            Field::Object(fields) => {
+                let mut object = serde_json::Map::new();
+                for (key, field) in fields {
+                    if object.insert(key, field.checked()?).is_some() {
+                        return Err("duplicate JSON field".into());
+                    }
+                }
+                Value::Object(object)
+            }
+        })
+    }
 }
 
 pub(crate) fn object(text: &str) -> Result<Value, String> {
     let mut decoder = serde_json::Deserializer::from_str(text);
-    let items = unique_object(&mut decoder).map_err(|e| format!("provider JSON: {e}"))?;
-    decoder.end().map_err(|e| format!("provider JSON: {e}"))?;
-    Ok(Value::Object(items.into_iter().collect()))
+    let fields = pairs(&mut decoder).map_err(|_| "malformed JSON object")?;
+    decoder.end().map_err(|_| "unexpected trailing JSON")?;
+    Field::Object(fields).checked()
 }
 
-pub(crate) fn request(plan: &Plan, run_id: &str, action: &Action) -> Option<Vec<u8>> {
-    let operation = &plan.definitions[&plan.nodes[&action.node_id].uses].operation;
+pub(crate) fn request(workspace: &str, run_id: &str, action: &Action) -> Option<Vec<u8>> {
+    let operation = &action.assignment.operation;
 
     if !matches!(
         operation,
@@ -131,10 +151,10 @@ pub(crate) fn request(plan: &Plan, run_id: &str, action: &Action) -> Option<Vec<
     let data = Request {
         version: 1,
         run_id,
-        job_id: plan.job(&action.node_id),
+        job_id: &action.job_id,
         node_id: &action.node_id,
         attempt_id: &action.attempt_id,
-        workspace: &plan.workspace,
+        workspace,
         continuation: match &action.turn {
             Turn::Answer { request_id, answer } => Continuation::Answer { request_id, answer },
             Turn::Initial => Continuation::Initial {},
@@ -168,8 +188,9 @@ pub(crate) fn request(plan: &Plan, run_id: &str, action: &Action) -> Option<Vec<
 }
 
 fn parse(text: &str) -> Result<Outcome, String> {
-    let response = serde_json::from_str::<Response>(text)
-        .map_err(|e| format!("expected one external response: {e}"))?;
+    let value = object(text).map_err(|e| format!("expected one external response: {e}"))?;
+    let response = serde_json::from_value::<Response>(value)
+        .map_err(|_| "expected one external response: unknown variant or invalid fields")?;
 
     let message = match &response {
         Response::Completed { message, .. }

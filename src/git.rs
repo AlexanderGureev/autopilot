@@ -227,9 +227,9 @@ use crate::app::work::{Inspection, Workspace};
 use crate::app::{Action, Fact, Map, Names, Outcome, Phase, Plan};
 use serde_json::json;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+#[derive(Clone)]
 pub(crate) struct Git {
     pub run: String,
     pub root: PathBuf,
@@ -239,9 +239,7 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn key(value: &str) -> String {
-    receipt::digest(value.as_bytes())
-}
+use receipt::key;
 
 fn completed(message: &str) -> Outcome {
     Outcome::Completed {
@@ -339,11 +337,7 @@ fn snapshot_excluding(dir: &Path, base: &str, exclude: &[&str]) -> Result<String
 }
 
 fn identity(path: &Path) -> Result<String, String> {
-    let m = path.symlink_metadata().map_err(error)?;
-    if !m.is_dir() {
-        return Err(format!("not an owned directory: {}", path.display()));
-    }
-    Ok(format!("{}:{}", m.dev(), m.ino()))
+    receipt::identity(path).map_err(error)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -364,21 +358,25 @@ struct Attempt<'a> {
 }
 
 impl Git {
-    fn attempt<'a>(&'a self, plan: &'a Plan, a: &'a Action) -> Attempt<'a> {
-        let queue = plan.queue.as_ref().unwrap();
-        let job = plan.job(&a.node_id);
+    fn attempt<'a>(
+        &'a self,
+        root: &'a str,
+        queue: &'a crate::app::Queue,
+        a: &'a Action,
+    ) -> Attempt<'a> {
+        let job = &a.job_id;
         let work = a.work.as_ref().unwrap();
         let generation = queue
             .jobs
             .iter()
-            .find(|j| j.job_id == job)
+            .find(|j| j.job_id == *job)
             .map_or(0, |j| j.generation);
         let assignment = format!("{job}-{generation}");
         let folder = self.root.join("work").join(&assignment);
         let dir = folder.join(&work.slot);
         let branch = format!("autopilot/{}/{assignment}", self.run);
         Attempt {
-            root: Path::new(&plan.workspace),
+            root: Path::new(root),
             scope: Inspection { queue, job, work },
             git: self,
             action: a,
@@ -390,8 +388,8 @@ impl Git {
 }
 
 impl Workspace for Git {
-    fn path(&self, plan: &Plan, action: &Action) -> Result<String, String> {
-        let ctx = self.attempt(plan, action);
+    fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String> {
+        let ctx = self.attempt(&plan.workspace, plan.queue.as_ref().unwrap(), action);
         for path in [
             self.root.join("work"),
             self.root.join("git"),
@@ -405,12 +403,42 @@ impl Workspace for Git {
                 return Err(format!("unsafe Git materials {}", path.display()));
             }
         }
-        Ok(ctx.dir.display().to_string())
+        let w = ctx.scope.work;
+        let existing = !action.assignment.git()
+            || matches!(
+                w.phase,
+                Phase::CheckCopy
+                    | Phase::AcceptCopy
+                    | Phase::Capture
+                    | Phase::Inspect
+                    | Phase::Commit
+                    | Phase::Seal
+            )
+            || w.phase == Phase::Confirm && w.candidate != w.target;
+        let owner = if existing {
+            let owned = fs::read_to_string(ctx.dir.with_extension("owned")).map_err(error)?;
+            let actual = identity(&ctx.dir)?;
+            if owned.lines().next() != Some(&actual) {
+                return Err(format!("worktree changed: {}", ctx.dir.display()));
+            }
+            Some(actual)
+        } else {
+            None
+        };
+
+        Ok((ctx.dir.display().to_string(), owner))
     }
 
-    fn perform(&self, plan: &Plan, a: &Action) -> Result<Outcome, String> {
-        let ctx = self.attempt(plan, a);
-        let result = ctx.perform()?;
+    fn perform(
+        &self,
+        root: &str,
+        queue: &crate::app::Queue,
+        a: &Action,
+    ) -> Result<Outcome, String> {
+        let ctx = self.attempt(root, queue, a);
+        let result = ctx
+            .perform()
+            .unwrap_or_else(|message| Outcome::Failed { message });
         receipt::publish(
             &ctx.receipt(),
             &(&self.run, &a.attempt_id, ctx.scope.work.phase, &result),
@@ -419,8 +447,13 @@ impl Workspace for Git {
         Ok(result)
     }
 
-    fn recover(&self, plan: &Plan, a: &Action) -> Result<Option<Outcome>, String> {
-        let ctx = self.attempt(plan, a);
+    fn recover(
+        &self,
+        root: &str,
+        queue: &crate::app::Queue,
+        a: &Action,
+    ) -> Result<Option<Outcome>, String> {
+        let ctx = self.attempt(root, queue, a);
         if let Some((run, attempt, phase, result)) =
             receipt::read::<(String, String, Phase, Outcome)>(&ctx.receipt()).map_err(error)?
         {
@@ -921,7 +954,7 @@ impl Attempt<'_> {
                         self.dir.display()
                     ))));
                 }
-                Ok(completed("clean merge"))
+                Ok(fact(Fact::ReadyToSeal))
             }
             Phase::Seal => {
                 let current = head(&self.dir, "HEAD")?;

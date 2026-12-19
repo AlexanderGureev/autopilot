@@ -40,6 +40,7 @@ pub(crate) const NAMES: &[&str] = &[
     "missing-response",
     "foreign-attempt",
     "deadline",
+    "attempt-timeout",
 ];
 
 pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
@@ -49,6 +50,7 @@ pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
     if matches!(
         name,
         "operator"
+            | "attempt-timeout"
             | "material"
             | "external-repair"
             | "parallel-review"

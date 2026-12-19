@@ -66,7 +66,7 @@ fn result(record: &Record) -> Option<&str> {
 }
 
 fn matches_attempt(record: &Record, key: &str, questions: &[Value]) -> bool {
-    matches!(&record.event, Event::Admit {attempt_id} if attempt_id == key)
+    matches!(&record.event, Event::Admit {attempt_id, ..} | Event::AttemptTimeout{attempt_id,..} if attempt_id == key)
         || result(record) == Some(key)
         || questions.iter().any(|q| q["attemptId"] == key)
         || record.actions.iter().any(|intent| match intent {
@@ -198,6 +198,10 @@ impl Session {
         mut emit: impl FnMut(Value) -> bool,
     ) {
         let questions = self.question_events();
+        let run = self.history.iter().find_map(|r| match &r.event {
+            Event::Begin { run_id } => Some(run_id),
+            _ => None,
+        });
         let mut streams = Vec::new();
         let mut agents = super::Names::new();
         if let Some(t) = &timeline {
@@ -219,6 +223,13 @@ impl Session {
             }
             let mut data = json!(r);
             data["cursor"] = json!(index + 1);
+            if let Some(id) = result(r)
+                && self.state.expired.contains(id)
+            {
+                data["stopReason"] = json!("attempt_timeout");
+                data["resultKnown"] = json!(data["event"]["outcome"]["status"] != "unknown");
+                data["nextRead"] = json!(["inspect", "--run", run, "--attempt", id, "--json"]);
+            }
             if r.event == Event::Cancel {
                 data["reason"] = json!("run abandoned");
             }

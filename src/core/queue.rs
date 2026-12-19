@@ -408,6 +408,16 @@ impl Plan {
         plan.predecessors().map_err(Rejection::Project)?;
         super::development::routes(&plan, &mut q);
         plan.queue = Some(q);
+        for (id, phases) in &plan.queue.as_ref().unwrap().routes {
+            if plan.nodes[id].timeout_ms.is_some() {
+                let timed = phases
+                    .iter()
+                    .copied()
+                    .filter(|p| !plan.assignment(id, Some(*p)).git())
+                    .collect();
+                plan.nodes.get_mut(id).unwrap().timed_phases = timed;
+            }
+        }
         Ok(plan)
     }
 

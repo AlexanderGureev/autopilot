@@ -1,0 +1,186 @@
+use super::message;
+use super::{
+    Action, Activity, Adapter, Command, File, Path, Reply, Value, events, io, reply, schema,
+    supports, visible_message,
+};
+
+pub(crate) struct Claude;
+
+// The raw result may contain account details. Only expose a known reason
+// and a numeric status. The complete response stays in the attempt directory.
+fn claude_error(value: &Value, exit_code: i32) -> String {
+    let status = value["api_error_status"].as_u64();
+    let missing = value["api_error"] == "no_credential"
+        || value["result"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Not logged in"));
+
+    let reason = match status {
+        _ if missing => "Not logged in. Выполните claude auth login.",
+        Some(401) => "HTTP 401. Проверьте claude auth status и выполните claude auth login.",
+        Some(403) => "HTTP 403. Проверьте права доступа к модели.",
+        Some(429) => "HTTP 429. Превышен лимит запросов.",
+        Some(code @ 400..=599) => {
+            return format!(
+                "Claude Code (exit {exit_code}). HTTP {code}. Подробности в каталоге попытки."
+            );
+        }
+        _ if value["api_error"] == "authentication_error" => {
+            "Ошибка авторизации. Проверьте claude auth status и выполните claude auth login."
+        }
+        _ => "Ошибка CLI. Подробности в stdout и stderr каталога попытки.",
+    };
+
+    format!("Claude Code (exit {exit_code}). {reason}")
+}
+
+impl Adapter for Claude {
+    fn program(&self) -> &'static str {
+        "claude"
+    }
+
+    fn isolate(&self, cmd: &mut Command) {
+        super::super::command::isolate(cmd);
+        // On macOS the CLI uses USER to locate the signed-in account.
+        if cfg!(target_os = "macos")
+            && let Some(user) = std::env::var_os("USER")
+        {
+            cmd.env("USER", user);
+        }
+    }
+
+    fn arguments(&self, cmd: &mut Command, _folder: &Path, action: &Action) -> io::Result<()> {
+        cmd.args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--json-schema",
+        ])
+        .arg(schema(&action.assignment.outputs).to_string());
+        if let Some(session) = &action.session {
+            cmd.arg("--resume").arg(session);
+        }
+        Ok(())
+    }
+
+    fn probe(&self, program: &str, _args: &mut Vec<String>) -> io::Result<()> {
+        supports(
+            self,
+            program,
+            &[],
+            &[
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--json-schema",
+                "--resume",
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn parse(
+        &self,
+        stdout: &File,
+        expected: Option<&str>,
+        exit_code: i32,
+    ) -> Result<Reply, String> {
+        let mut result = Value::Null;
+        let mut lost = false;
+        events(stdout, |event| {
+            if expected.is_some()
+                && matches!(event["type"].as_str(), Some("result" | "error"))
+                && event["error"]["code"] == "session_not_found"
+            {
+                if event
+                    .get("session_id")
+                    .is_some_and(|id| id.as_str() != expected)
+                {
+                    return Err("different provider session".into());
+                }
+                lost = true;
+            } else if event["type"] == "result" {
+                if !result.is_null() {
+                    return Err("ambiguous Claude result".into());
+                }
+                result = event;
+            }
+            Ok(())
+        })?;
+
+        if lost {
+            if !result.is_null() {
+                return Err("inconsistent provider session loss".into());
+            }
+            return Ok(Reply::Lost);
+        }
+        if exit_code != 0 || result["is_error"] == true {
+            return Err(claude_error(&result, exit_code));
+        }
+        if result.is_null() {
+            return Err("missing Claude result".into());
+        }
+
+        let payload = result["structured_output"].take();
+        reply(&result["session_id"], expected, payload)
+    }
+
+    fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {
+        if event["error"].is_string() || event["is_error"] == true {
+            return;
+        }
+        if let Some(id) = event["session_id"].as_str() {
+            *session = Some(id.into());
+        }
+
+        let kind = event["type"].as_str();
+        if kind == Some("result")
+            && let Some(text) = message(&event["structured_output"])
+        {
+            entries.push(Activity::Message(text.into()));
+        }
+
+        for block in event["message"]["content"].as_array().into_iter().flatten() {
+            match (kind, block["type"].as_str()) {
+                (Some("assistant"), Some("text")) => {
+                    if let Some(text) = block["text"].as_str() {
+                        visible_message(text, entries);
+                    }
+                }
+                (Some("assistant"), Some("tool_use")) => {
+                    let Some(name) = block["name"].as_str().filter(|&s| s != "StructuredOutput")
+                    else {
+                        continue;
+                    };
+                    let target = [
+                        "command",
+                        "file_path",
+                        "pattern",
+                        "query",
+                        "description",
+                        "path",
+                    ]
+                    .iter()
+                    .find_map(|k| block["input"][*k].as_str())
+                    .unwrap_or_default();
+
+                    entries.push(Activity::Tool {
+                        id: block["id"].as_str().map(str::to_owned),
+                        name: name.into(),
+                        target: target.into(),
+                    });
+                }
+                (Some("user"), Some("tool_result")) => {
+                    entries.push(Activity::Result {
+                        id: block["tool_use_id"].as_str().map(str::to_owned),
+                        success: block["is_error"].as_bool().map(|error| !error),
+                        output: block["content"].as_str().unwrap_or_default().into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+}

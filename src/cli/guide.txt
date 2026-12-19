@@ -35,7 +35,10 @@ data.build.sha256 в ap status --run ID --json. Его обслуживает з
 executor и instruction или skill. Проверьте карточку операции, например
   ap get operations project.test@1
 В workflows/checks.toml задайте version = 1 и по [[nodes]] с уникальным id и uses
-для каждого шага. after = ["format"] требует успеха без передачи данных.
+для каждого шага. Необязательный timeout = "10m" ограничивает каждый запуск
+программы этого узла с момента допуска, включая проверку CLI. Истечение
+attempt_timeout видно в inspect и events. wait --timeout ограничивает наблюдение.
+Связь after = ["format"] требует успеха без передачи данных.
 Чтобы собрать другой граф, сохраните файлы одного примера в отдельной папке.
 Условные шаги и порядок
   ap get examples conditions

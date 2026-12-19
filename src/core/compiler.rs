@@ -27,6 +27,7 @@ pub(crate) struct Catalog {
 }
 
 pub(crate) struct Graph {
+    timeouts: Map<u64>,
     pub source: Workflow,
     pub contract: Contract,
     order: Vec<usize>,
@@ -214,11 +215,29 @@ impl Catalog {
             schema.ok_or_else(|| format!("expected local node.output, got {reference:?}"))
         };
 
+        let mut timeouts = Map::new();
         let mut incoming = Map::new();
 
         for node in &source.nodes {
             let id = &node.id;
             let def = &self.definitions[&node.uses];
+            if let Some(value) = &node.timeout {
+                if !matches!(
+                    def.operation,
+                    Operation::Command { .. }
+                        | Operation::External { .. }
+                        | Operation::Agent { .. }
+                ) && !matches!(
+                    node.uses.as_str(),
+                    super::development::VERIFY | super::development::CANDIDATE
+                ) {
+                    return Err(format!("{id}.timeout requires a managed program"));
+                }
+                let ms = duration_ms(value).ok_or_else(|| {
+                    format!("{id}.timeout: expected positive duration with s, m or h")
+                })?;
+                timeouts.insert(id.clone(), ms);
+            }
             let expected = &def.contract.inputs;
             let external = matches!(
                 def.operation,
@@ -339,6 +358,7 @@ impl Catalog {
         }
 
         Ok(Graph {
+            timeouts,
             source,
             contract,
             order,
@@ -488,6 +508,8 @@ impl Catalog {
             plan.nodes.insert(
                 id,
                 Step {
+                    timeout_ms: graph.timeouts.get(&node.id).copied(),
+                    timed_phases: Vec::new(),
                     parent: parent.map(String::from),
                     check: node.check,
                     max_repairs: node.max_repairs.unwrap_or_default(),

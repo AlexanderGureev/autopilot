@@ -97,6 +97,9 @@ pub(crate) struct Workflow {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Node {
     pub id: String,
+    #[schemars(regex(pattern = "^[1-9][0-9]*[smh]$"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
     #[serde(default)]
     pub check: bool,
     #[serde(rename = "maxRepairs")]

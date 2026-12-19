@@ -89,14 +89,12 @@ pub(super) fn register(
         &["tree"],
         "Только назначение spec и base. Работа в отдельном дереве, проверка сдачи и снимок до коммита.",
     );
-    author.operation = Operation::Agent {
-        executor: p
-            .implementation
-            .as_ref()
-            .map_or("codex", |i| &i.executor)
-            .into(),
-        task: Task::Instruction(instruction.into()),
-    };
+    if let Some(settings) = &p.implementation {
+        author.operation = Operation::Agent {
+            executor: settings.executor.clone(),
+            task: Task::Instruction(instruction.into()),
+        };
+    }
 
     for (key, def) in [
         (AUTHOR, author),
@@ -454,6 +452,10 @@ pub(super) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
     let (outputs, message) = match outcome {
         Outcome::Fact { fact } => {
             return match fact {
+                Fact::ReadyToSeal if phase == Integrate => next(&w, Seal),
+                Fact::ReadyToSeal => Next::Finish(Outcome::Failed {
+                    message: format!("unexpected merge during {phase:?}"),
+                }),
                 Fact::Partial if !matches!(phase, FastForward | FinishUpdate) => {
                     Next::Finish(Outcome::Failed {
                         message: format!("unexpected partial delivery during {phase:?}"),
@@ -562,15 +564,7 @@ pub(super) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                 route[route.iter().position(|p| *p == phase).unwrap() + 1],
             )
         }
-        Integrate => {
-            if let Some(commit) = outputs.get("commit").and_then(|v| v.as_str()) {
-                w.candidate = commit.into();
-                prepare(&w)
-            } else {
-                next(&w, Seal)
-            }
-        }
-        Seal => {
+        Integrate | Seal => {
             w.candidate = outputs["commit"].as_str().unwrap().into();
             prepare(&w)
         }
@@ -647,14 +641,60 @@ pub(super) fn author<'a>(plan: &'a Plan, id: &str) -> Option<&'a String> {
     Some(&plan.queue.as_ref()?.chains.get(plan.job(id))?.author)
 }
 
-pub(super) fn executor<'a>(plan: &'a Plan, id: &str) -> Option<&'a String> {
-    let mut uses = &plan.nodes[id].uses;
-    if uses == CANDIDATE {
-        uses = plan.queue.as_ref()?.resolve.as_ref()?
-    }
-    match &plan.definitions[uses].operation {
-        Operation::Agent { executor, .. } => Some(executor),
-        _ => None,
+impl Plan {
+    // A logical output such as the submitted tree may be produced by a
+    // later Git action. Only ask the program for its own ports.
+    pub fn assignment(&self, id: &str, phase: Option<Phase>) -> Assignment {
+        let step = &self.nodes[id];
+        let declared = |uses: &str| {
+            let def = &self.definitions[uses];
+            Assignment {
+                uses: uses.into(),
+                operation: def.operation.clone(),
+                outputs: def.contract.outputs.clone(),
+            }
+        };
+        let Some(phase) = phase else {
+            return declared(&step.uses);
+        };
+
+        let queue = self.queue.as_ref().unwrap();
+        let implementation = || queue.implementation.as_ref().unwrap();
+        let command = |uses: &str, argv: &[String]| Assignment {
+            uses: uses.into(),
+            operation: Operation::Command {
+                argv: argv.to_vec(),
+            },
+            outputs: Map::new(),
+        };
+
+        match phase {
+            Prepare | PrepareBase | PrepareResolve => command(
+                "implementation.prepare",
+                implementation().prepare.as_ref().unwrap(),
+            ),
+            Verify | Recheck => command("implementation.verify", &implementation().verify),
+            Resolve => declared(queue.resolve.as_ref().unwrap()),
+            Execute => declared(&step.uses),
+            Author => Assignment {
+                uses: step.uses.clone(),
+                operation: self.definitions[&step.uses].operation.clone(),
+                outputs: Map::new(),
+            },
+            _ => Assignment {
+                uses: step.uses.clone(),
+                operation: Operation::Local,
+                outputs: match phase {
+                    Checkout | Capture | Commit => {
+                        self.definitions[&step.uses].contract.outputs.clone()
+                    }
+                    Integrate | Seal => {
+                        Map::from([("commit".into(), json!({"type":"string","minLength":1}))])
+                    }
+                    _ => Map::new(),
+                },
+            },
+        }
     }
 }
 

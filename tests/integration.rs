@@ -1,6 +1,7 @@
 mod common;
 mod delivery;
 mod observation;
+mod runtime;
 mod terminal;
 
 use std::fs;
@@ -173,7 +174,7 @@ my $child = fork();
 die unless defined $child;
 if ($child) {
     open(my $f, ">", "pids") or die;
-    print $f "$$ $child";
+    print $f "$$ $child " . getpgrp(0);
     close $f;
     rename "pids", "ready" or die;
 }
@@ -197,7 +198,7 @@ sleep 120;
     // Only a real process group can reproduce macOS returning EPERM when
     // a second SIGKILL finds only zombies. Keep one member unreaped until exit.
     let ids = fs::read_to_string(ready).unwrap();
-    let leader = ids.split_whitespace().next().unwrap().parse().unwrap();
+    let leader = ids.split_whitespace().last().unwrap().parse().unwrap();
     let mut member = std::process::Command::new("/usr/bin/true")
         .env_clear()
         .process_group(leader)
@@ -221,7 +222,7 @@ sleep 120;
     assert_eq!(output["data"]["status"]["unknown"]["long"], "1:long:1");
     let id = output["runId"].as_str().unwrap();
 
-    assert_eq!(ids.split_whitespace().count(), 2);
+    assert_eq!(ids.split_whitespace().count(), 3);
 
     for id in ids.split_whitespace() {
         let pid = Pid::from_raw(id.parse().unwrap());
@@ -319,6 +320,10 @@ fn controls() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("runtime") {
+        managed();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("control") {
         controls();
         return;
@@ -388,12 +393,21 @@ fn processes() {
     terminals();
     quickstart(&Sandbox::new());
     release(&Sandbox::new());
-    checks(&Sandbox::new());
-    pipes(&Sandbox::new());
     stalled_terminal(&Sandbox::new());
     controls();
-    agents(&Sandbox::new());
     article(&Sandbox::new());
+    managed();
+}
+
+fn managed() {
+    delivery::swapped(&Sandbox::new());
+    delivery::verify_timeout(&Sandbox::new());
+    delivery::lost_receipt(&Sandbox::new());
+    runtime::boundaries();
+    delivery::timeout(&Sandbox::new());
+    checks(&Sandbox::new());
+    pipes(&Sandbox::new());
+    agents(&Sandbox::new());
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
 
@@ -466,7 +480,13 @@ fn agents(dir: &Sandbox) {
     .unwrap();
     for name in ["codex", "claude"] {
         let relative = format!("no-tools/{name}");
-        dir.write(&relative, include_str!("provider.pl"));
+        dir.write(
+            &relative,
+            concat!(
+                include_str!("common/provider.pl"),
+                include_str!("provider.pl")
+            ),
+        );
         fs::set_permissions(
             dir.root.path().join(relative),
             fs::Permissions::from_mode(0o700),
@@ -1173,6 +1193,21 @@ fn invalid_provider(dir: &Sandbox) {
 use JSON::PP;
 if ($ARGV[0] eq "--help") { print "--print --output-format stream-json --verbose --json-schema --resume";exit }
 my $q=decode_json(do {local $/;<STDIN>})->{request};
+my $node=$q->{nodeId};
+if ($node eq "oversized"){ $|=1; print "x" x (8*1024*1024+1); sleep 60; exit; }
+if ($node eq "broken"){ print "not-json";exit; }
+if ($node eq "different" && !exists $q->{answer}){
+    print encode_json({type=>"result",session_id=>"previous",structured_output=>{status=>"blocked",message=>"next?"}});
+    exit;
+}
+if ($node=~/^(different|extra|wrong|empty)$/){
+    my $id=$node eq "empty" ? " " : $node;
+    my $outputs={accepted=>JSON::PP::true};
+    $outputs->{extra}=1 if $node eq "extra";
+    $outputs->{accepted}="1" if $node eq "wrong";
+    print encode_json({type=>"result",session_id=>$id,structured_output=>{status=>"completed",message=>"test",outputs=>$outputs}});
+    exit;
+}
 if ($q->{nodeId} eq "malformed") {
     print encode_json({type=>"result",session_id=>"bad-reply",structured_output=>{response=>{status=>"invalid",message=>"visible-marker"}}});
     exit 0;
@@ -1352,6 +1387,62 @@ uses="other@1"
         &["stop", "--abandon", "--run", run["runId"].as_str().unwrap()],
         4,
     );
+    let cases = [
+        ("empty", "invalid provider session ID"),
+        ("broken", "malformed JSON"),
+        ("extra", "expected outputs"),
+        ("wrong", "expected boolean"),
+        ("oversized", "exceeds"),
+        ("bad", "duplicate JSON field"),
+    ];
+    let mut graph = String::from("version=1\n");
+    for (node, _) in cases {
+        graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='provider@1'\n"));
+    }
+    dir.write("workflows/invalid.toml", &graph);
+    let bad = dir.cli(&["run", "--workflow", "invalid"], 1);
+    let empty = dir.cli(
+        &[
+            "inspect",
+            "--run",
+            bad["runId"].as_str().unwrap(),
+            "--attempt",
+            "1:empty:1",
+        ],
+        0,
+    );
+    assert_eq!(empty["data"]["session"]["status"], "unknown");
+    for (node, cause) in cases {
+        let reason = &bad["data"]["state"]["nodes"][node]["reason"];
+        assert!(
+            reason.as_str().is_some_and(|s| s.contains(cause)),
+            "{node}: {reason}"
+        );
+    }
+    dir.cli(
+        &["stop", "--abandon", "--run", bad["runId"].as_str().unwrap()],
+        4,
+    );
+    dir.write(
+        "workflows/different.toml",
+        "version=1\n[[nodes]]\nid='different'\nuses='provider@1'",
+    );
+    let blocked = dir.cli(&["run", "--workflow", "different"], 3);
+    let id = blocked["runId"].as_str().unwrap();
+    let key = blocked["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    dir.cli(&["answer", key, "--text", "ok", "--run", id], 0);
+    let bad = dir.cli(&["resume", "--run", id], 1);
+    assert_eq!(
+        bad["data"]["state"]["nodes"]["different"]["reason"],
+        "different provider session"
+    );
+    let refused = dir.cli(&["inspect", "--run", id, "--attempt", "1:different:2"], 0);
+    assert_eq!(refused["data"]["requestedSession"], "previous");
+    assert_eq!(refused["data"]["session"]["status"], "unknown");
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
     dir.write(
         "workflows/duplicate.toml",
         "version=1\n[[nodes]]\nid='bad'\nuses='provider@1'",

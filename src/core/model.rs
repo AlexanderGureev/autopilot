@@ -51,6 +51,10 @@ pub(crate) enum Resolved {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 pub(crate) struct Step {
+    #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(rename = "timedPhases", default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_phases: Vec<Phase>,
     pub parent: Option<String>,
     pub check: bool,
     #[serde(rename = "maxRepairs")]
@@ -142,7 +146,47 @@ pub(crate) struct Material {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Assignment {
+    pub uses: String,
+    pub operation: Operation,
+    pub outputs: Values,
+}
+
+impl Assignment {
+    pub fn provider(&self) -> Option<&str> {
+        match &self.operation {
+            Operation::Agent { executor, .. } => Some(executor),
+            _ => None,
+        }
+    }
+
+    pub fn git(&self) -> bool {
+        matches!(self.operation, Operation::Local)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Site {
+    pub workspace: String,
+    #[serde(flatten)]
+    pub launch: Launch,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Launch {
+    Git { identity: Option<String> },
+    Program { program: String, identity: String },
+    Unavailable { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Action {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    pub job_id: String,
+    pub assignment: Assignment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<Work>,
     pub node_id: String,
@@ -204,6 +248,14 @@ pub(crate) enum Event {
     Admit {
         #[serde(rename = "attemptId")]
         attempt_id: String,
+        site: Site,
+    },
+    #[serde(rename = "attempt_timeout")]
+    AttemptTimeout {
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
     },
     Pause,
     Stop,
@@ -243,9 +295,23 @@ pub(crate) enum Outcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProgramStart {
+    Confirmed,
+    NotStarted,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Diagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_start: Option<ProgramStart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_stopped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipe_errors: Vec<String>,
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
     pub stdout: String,
@@ -461,6 +527,7 @@ pub(crate) struct Work {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Fact {
+    ReadyToSeal,
     Partial,
     Changed(String),
     Obstacle(String),

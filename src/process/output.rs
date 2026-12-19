@@ -8,7 +8,7 @@ use std::path::Path;
 use super::{Provider, files};
 use crate::app::Map;
 use crate::app::activity::{Activity, Batch, Entry, Range, Read};
-use crate::app::steps::{Attempt, Source};
+use crate::app::steps::Source;
 
 use super::marks::WINDOW;
 
@@ -16,14 +16,13 @@ const RECORD: usize = 32 * 1024;
 
 pub(crate) fn reader(
     root: &Path,
-    attempt: &Attempt,
+    attempt: &str,
+    source: Source,
     providers: &Map<Provider>,
     range: Range,
 ) -> Result<Read, String> {
-    let path = root
-        .join("attempts")
-        .join(files::key(&attempt.action.attempt_id));
-    let format = match attempt.source {
+    let path = crate::app::receipt::attempt_dir(root, attempt);
+    let format = match source {
         Source::Git => return Err("Git не имеет потоков процесса".into()),
         Source::Command(_) => Format::Text,
         Source::External(_) => Format::Hidden,
@@ -235,7 +234,7 @@ impl Reader {
         };
 
         for (i, name) in ["stdout", "stderr"].into_iter().enumerate() {
-            let (file, meta) = match files::regular(&dir, name) {
+            let (file, meta) = match crate::app::receipt::regular(&dir, name) {
                 Ok(pair) => pair,
                 Err(e) => {
                     batch.error = Some(format!("{name} · {e}"));

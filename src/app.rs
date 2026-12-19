@@ -17,6 +17,7 @@ pub(crate) mod view;
 pub(crate) mod work;
 
 use crate::core::{Mode, State, decide};
+use std::time::Instant;
 
 pub(crate) trait Storage {
     fn read(&self, id: &str) -> Result<Session, String>;
@@ -54,16 +55,47 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, Answer, Archive, Catalog, Diagnostics, Edit, Edition, Event, Fact, InputSchema, Intent,
-    Map, Material, Names, Operation, Outcome, Phase, Plan, Project, Queue, Record, Resolved,
-    Status, Target, Task as AgentTask, Turn, Work, Workflow, example,
+    Action, Answer, Archive, Assignment, Catalog, Diagnostics, Edit, Edition, Event, Fact,
+    InputSchema, Intent, Launch, Map, Material, Names, Operation, Outcome, Phase, Plan,
+    ProgramStart, Project, Queue, Record, Resolved, Site, Status, Target, Task as AgentTask, Turn,
+    Work, Workflow, example,
 };
 
 pub(crate) trait Recovery {
-    fn reconcile(&self, plan: &Plan, action: &Action) -> Result<Option<Event>, String>;
+    fn reconcile(
+        &mut self,
+        plan: &Plan,
+        action: &Action,
+        site: &Site,
+        retry: bool,
+    ) -> Result<Option<Event>, String>;
+
+    fn working(&self) -> bool {
+        false
+    }
+}
+
+impl Site {
+    fn refusal(&self) -> Option<(Outcome, Diagnostics)> {
+        let Launch::Unavailable { message } = &self.launch else {
+            return None;
+        };
+        Some((
+            Outcome::Unstarted {
+                message: message.clone(),
+                temporary: false,
+            },
+            Diagnostics {
+                workspace: Some(self.workspace.clone()),
+                program_start: Some(ProgramStart::NotStarted),
+                ..Default::default()
+            },
+        ))
+    }
 }
 
 pub(crate) enum Poll {
+    Gate(String),
     Ready(Box<Event>),
     Pending,
     Yield,
@@ -82,8 +114,21 @@ pub(crate) trait Runtime {
     }
 
     fn now(&self) -> Result<u64, String>;
-    fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String>;
-    fn next(&mut self) -> Result<Poll, String>;
+    fn site(&self, plan: &Plan, action: &Action) -> Result<Site, String>;
+    fn available(&self, _: &Action) -> bool {
+        true
+    }
+    fn start(
+        &mut self,
+        plan: &Plan,
+        action: &Action,
+        site: &Site,
+        admitted: Instant,
+    ) -> Result<(), String>;
+    fn release(&mut self, attempt_id: &str) -> Result<(), String>;
+    fn stop(&mut self, attempt_id: &str) -> Result<(), String>;
+    // Simulation may advance its clock only after all immediate work.
+    fn next(&mut self, can_wait: bool) -> Result<Poll, String>;
 }
 
 pub(crate) struct Question {
@@ -195,7 +240,7 @@ impl Session {
         time: u64,
         event: Event,
         save: impl FnOnce(&Plan, usize, &Record, bool) -> Result<(), WriteError>,
-    ) -> Result<(), Error> {
+    ) -> Result<Instant, Error> {
         if self.history.last().is_some_and(|r| r.time > time) {
             return Err(Error::Runtime("non-monotonic time".into()));
         }
@@ -209,6 +254,7 @@ impl Session {
             .try_reserve(1)
             .map_err(|e| Error::Runtime(e.to_string()))?;
         save(&self.plan, self.history.len(), &record, state.closed())?;
+        let committed = Instant::now();
 
         self.active_ms = durations;
         self.busy_ms = busy_ms;
@@ -218,14 +264,14 @@ impl Session {
         self.track_questions(&state, &record);
         self.history.push(record);
         self.state = state;
-        Ok(())
+        Ok(committed)
     }
 
     fn dispatch_stops(&self, runtime: &mut impl Runtime, from: usize) -> Result<(), Error> {
         for record in &self.history[from..] {
             for intent in &record.actions {
-                if matches!(intent, Intent::Stop { .. }) {
-                    runtime.submit(&self.plan, intent).map_err(Error::Runtime)?;
+                if let Intent::Stop { attempt_id } = intent {
+                    runtime.stop(attempt_id).map_err(Error::Runtime)?;
                 }
             }
         }
@@ -245,7 +291,11 @@ impl Session {
             return Ok(true);
         }
 
-        let Some(action) = self.state.reservation() else {
+        let Some(action) = self
+            .state
+            .reservations()
+            .find(|a| self.state.withdrawn(&a.attempt_id) || runtime.available(a))
+        else {
             return Ok(false);
         };
         let attempt_id = action.attempt_id.clone();
@@ -257,20 +307,39 @@ impl Session {
             return Ok(false);
         }
 
-        let intent = Intent::Start(Box::new(action.clone()));
+        let action = action.clone();
+        let site = runtime.site(&self.plan, &action).map_err(Error::Runtime)?;
         let now = runtime.now().map_err(Error::Runtime)?;
         match self.apply_checked(
             db,
             id,
-            Event::Admit { attempt_id },
+            Event::Admit {
+                attempt_id,
+                site: site.clone(),
+            },
             now,
             Some(&mut || runtime.interrupted()),
         ) {
             Err(Error::Interrupted) => self.apply(db, id, Event::Stop, now)?,
 
-            Ok(()) => runtime
-                .submit(&self.plan, &intent)
-                .map_err(Error::Runtime)?,
+            Ok(admitted) => {
+                if let Some((outcome, diagnostics)) = site.refusal() {
+                    self.apply(
+                        db,
+                        id,
+                        Event::Finished {
+                            attempt_id: action.attempt_id,
+                            outcome,
+                            diagnostics,
+                        },
+                        now,
+                    )?;
+                } else {
+                    runtime
+                        .start(&self.plan, &action, &site, admitted)
+                        .map_err(Error::Runtime)?;
+                }
+            }
             Err(Error::Conflict(_)) => *self = db.storage.read(id).map_err(Error::Storage)?,
             Err(error) => return Err(error),
         }
@@ -290,7 +359,10 @@ impl Session {
                 message: "Отозвано до допуска".into(),
                 temporary: false,
             },
-            diagnostics: Diagnostics::default(),
+            diagnostics: Diagnostics {
+                program_start: Some(ProgramStart::NotStarted),
+                ..Default::default()
+            },
         };
         self.apply(db, id, fact, now)
     }
@@ -336,7 +408,7 @@ impl Session {
         event: Event,
         now: u64,
     ) -> Result<(), Error> {
-        self.apply_checked(db, id, event, now, None)
+        self.apply_checked(db, id, event, now, None).map(|_| ())
     }
 
     fn apply_checked(
@@ -346,10 +418,10 @@ impl Session {
         event: Event,
         now: u64,
         mut interrupted: Option<&mut dyn FnMut() -> bool>,
-    ) -> Result<(), Error> {
+    ) -> Result<Instant, Error> {
         loop {
             if self.state.redundant(&event)? || event == Event::Activity && !self.due(now) {
-                return Ok(());
+                return Ok(Instant::now());
             }
 
             let time = self.time().max(now);
@@ -366,24 +438,29 @@ impl Session {
                 {
                     *self = db.storage.read(id).map_err(Error::Storage)?
                 }
-                Ok(()) => {
+                Ok(committed) => {
                     self.deliver(db, id);
-                    return Ok(());
+                    return Ok(committed);
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    fn admitted_at(&self, attempt: &str) -> Option<u64> {
-        self.history.iter().rev().find_map(|r| {
-            matches!(&r.event,Event::Admit{attempt_id} if attempt_id == attempt).then_some(r.time)
+    fn admission(&self, attempt: &str) -> Option<(u64, &Site)> {
+        self.history.iter().rev().find_map(|r| match &r.event {
+            Event::Admit { attempt_id, site } if attempt_id == attempt => Some((r.time, site)),
+            _ => None,
         })
+    }
+
+    fn admitted_at(&self, attempt: &str) -> Option<u64> {
+        self.admission(attempt).map(|(time, _)| time)
     }
 
     fn reconcile(
         &mut self,
-        runtime: &impl Recovery,
+        runtime: &mut impl Recovery,
         db: &mut Journal,
         id: &str,
         attempts: &[String],
@@ -398,8 +475,27 @@ impl Session {
                 .values()
                 .find(|a| &a.attempt_id == attempt)
                 .ok_or_else(|| Error::Runtime("missing action".into()))?;
+            let (started, site) = self
+                .admission(attempt)
+                .ok_or_else(|| Error::Runtime("missing admission".into()))?;
+            if let Some((outcome, diagnostics)) = site.refusal() {
+                facts.push((
+                    started,
+                    Event::Reconciled {
+                        attempt_id: attempt.clone(),
+                        outcome,
+                        diagnostics,
+                    },
+                ));
+                continue;
+            }
             let Some(fact) = runtime
-                .reconcile(&self.plan, action)
+                .reconcile(
+                    &self.plan,
+                    action,
+                    site,
+                    self.state.verify.contains(&action.node_id),
+                )
                 .map_err(Error::Runtime)?
             else {
                 continue;
@@ -408,9 +504,6 @@ impl Session {
                 return Err(Error::Runtime("expected reconciliation receipt".into()));
             };
 
-            let started = self
-                .admitted_at(attempt)
-                .ok_or_else(|| Error::Runtime("missing admission".into()))?;
             let confirmed = started
                 .checked_add(diagnostics.duration_ms)
                 .ok_or_else(|| Error::Runtime("receipt time overflow".into()))?;
@@ -525,44 +618,64 @@ impl Session {
             if self.closed() {
                 return Ok(());
             }
-            if self.dispatch_one(runtime, db, id)? {
-                continue;
-            }
-            if wake && !self.state.paused() {
-                let pending: Vec<_> = self
+            let idle = !runtime.working()
+                && self
                     .state
-                    .verify
-                    .iter()
-                    .map(|node| self.state.unknown[node].clone())
-                    .collect();
-                self.reconcile(runtime, db, id, &pending)?;
-                self.apply(db, id, Event::Wake, runtime.now().map_err(Error::Runtime)?)?;
-                wake = false;
-                continue;
-            }
-
-            let idle = self
-                .state
-                .running()
-                .all(|a| old.contains(a) || self.state.pending(a));
+                    .running()
+                    .all(|a| old.contains(a) || self.state.pending(a));
             // An attached operator can answer or resume in this session. Keep
             // processing committed commands and cancellation even with no child.
             let listening = interactive
                 && (self.state.mode == Mode::Paused
                     || self.state.mode == Mode::Normal && !self.state.requests.is_empty());
-            if idle && !listening && db.pending.as_ref().is_none_or(Vec::is_empty) {
-                return Ok(());
-            }
-
-            // While a channel is finishing, the lease still promises that
-            // answers from another terminal will be picked up by this driver.
+            // Service completions and deadlines between admissions, including
+            // when a decision reserved many actions at once.
+            let immediate = wake && !self.state.paused() || self.state.reservation().is_some();
             let poll = if idle && !listening {
                 Poll::Pending
             } else {
-                runtime.next().map_err(Error::Runtime)?
+                runtime.next(!immediate).map_err(Error::Runtime)?
             };
+            if matches!(poll, Poll::Pending) {
+                if self.dispatch_one(runtime, db, id)? {
+                    continue;
+                }
+                if wake && !self.state.paused() {
+                    let pending: Vec<_> = self
+                        .state
+                        .verify
+                        .iter()
+                        .map(|node| self.state.unknown[node].clone())
+                        .collect();
+                    self.reconcile(runtime, db, id, &pending)?;
+                    self.apply(db, id, Event::Wake, runtime.now().map_err(Error::Runtime)?)?;
+                    wake = false;
+                    continue;
+                }
+
+                if idle && !listening && db.pending.as_ref().is_none_or(Vec::is_empty) {
+                    return Ok(());
+                }
+            }
+
             match poll {
+                Poll::Gate(attempt) => {
+                    // Admit permits preparation. A completed probe cannot itself
+                    // release the program, even if it finished while paused.
+                    if runtime.interrupted() {
+                        self.apply(db, id, Event::Stop, runtime.now().map_err(Error::Runtime)?)?;
+                    } else if !self.state.withdrawn(&attempt)
+                        && db.storage.version(id).map_err(Error::Storage)? == self.history.len()
+                    {
+                        runtime.release(&attempt).map_err(Error::Runtime)?;
+                    }
+                }
                 Poll::Ready(event) => {
+                    // A verified retry may now enter scheduling. Other Git
+                    // verifications were queued behind this worker.
+                    wake |= matches!(*event, Event::Reconciled { .. })
+                        || !self.state.verify.is_empty()
+                            && matches!(*event, Event::Finished { .. });
                     self.apply(db, id, *event, runtime.now().map_err(Error::Runtime)?)?
                 }
                 Poll::Pending => {

@@ -281,6 +281,10 @@ impl Host for Invocation {
         Error::build(owner_error(&a.id, &a.build, error))
     }
 
+    fn program(&self, executor: &str) -> Option<&'static str> {
+        Some(providers().get(executor)?.program())
+    }
+
     fn channels(&self) -> app::Map<app::Channel> {
         channels()
     }
@@ -371,7 +375,8 @@ fn read_output(
 ) -> Result<app::activity::Read, String> {
     process::output::reader(
         &storage::directory()?.join(run),
-        attempt,
+        &attempt.action.attempt_id,
+        attempt.source,
         &providers(),
         range,
     )
@@ -379,8 +384,14 @@ fn read_output(
 
 fn providers() -> app::Map<process::Provider> {
     app::Map::from([
-        ("codex".into(), process::Provider::Codex),
-        ("claude".into(), process::Provider::Claude),
+        (
+            "codex".into(),
+            &process::provider::codex::Codex as process::Provider,
+        ),
+        (
+            "claude".into(),
+            &process::provider::claude::Claude as process::Provider,
+        ),
     ])
 }
 

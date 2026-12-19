@@ -599,6 +599,39 @@ fn compilation() {
         );
     };
 
+    dir.write(
+        "autopilot.toml",
+        &format!(
+            r#"{PROJECT}
+[operations."owner@1"]
+kind="approval"
+[operations."nested@1"]
+kind="workflow"
+workflow="child"
+"#
+        ),
+    );
+    dir.write("workflows/child.toml", GRAPH);
+    for uses in ["owner@1", "nested@1", "git.deliver@1"] {
+        check(
+            &format!("version=1\n[[nodes]]\nid='a'\nuses='{uses}'\ntimeout='1h'"),
+            "a.timeout",
+        );
+    }
+    fs::remove_file(dir.root.path().join("workflows/child.toml")).unwrap();
+    dir.write("autopilot.toml", PROJECT);
+    let timed = GRAPH.replace("[[nodes]]", "[[nodes]]\ntimeout='10m'");
+    dir.write("workflows/graph.toml", &timed);
+    let timed_plan = dir.cli(PLAN, 0);
+    assert_eq!(timed_plan["data"]["nodes"]["001"]["timeoutMs"], 600_000);
+    assert!(dir.start(PLAN).wait(0).contains("timeout = 600s"));
+    let schemas = dir.cli(&["get", "plan"], 0);
+    validate(&schemas["data"]["schemas"]["plan"], &timed_plan["data"]);
+    validate(
+        &schemas["data"]["schemas"]["workflow"],
+        &toml::from_str::<serde_json::Value>(&timed).unwrap(),
+    );
+
     dir.write("workflows/graph.toml", GRAPH);
     let valid = dir.cli(PLAN, 0);
     assert_eq!(valid["data"]["nodes"]["001"]["uses"], "probe@1");
@@ -1060,6 +1093,7 @@ fn scenarios() {
         "checks",
         "foreign-attempt",
         "deadline",
+        "attempt-timeout",
         "missing-response",
     ] {
         assert!(

@@ -22,14 +22,36 @@ fn setup(s: &Sandbox) {
     s.copy("examples/development");
     fs::create_dir_all(s.root.path().join("spec/actual")).unwrap();
     fs::create_dir(s.root.path().join("no-tools")).unwrap();
+    let provider = concat!(
+        include_str!("../common/provider.pl"),
+        include_str!("provider.pl")
+    );
     for (name, text) in [
-        ("codex", include_str!("provider.pl")),
-        ("claude", include_str!("provider.pl")),
+        ("codex", provider),
+        ("claude", provider),
         (
             "git",
             r#"#!/bin/sh
 case " $* " in
+  *" update-ref refs/autopilot/"*)
+    if [ -f "$HOME/before-ref" ]; then
+        /bin/rm "$HOME/before-ref"
+        kill -KILL "$PPID"
+        exit 1
+    fi;;
+  *" for-each-ref "*)
+    if [ -p "$HOME/hold-recovery" ] && [ ! -f "$HOME/recovering" ]; then
+        echo blocked > "$HOME/recovering"
+        read line < "$HOME/hold-recovery" || exit 2
+    fi;;
   *" worktree add "*)
+    case " $* " in
+      *"/J2-"*)
+        if [ -p "$HOME/hold-second" ]; then
+          echo blocked > "$HOME/git-waiting"
+          read line < "$HOME/hold-second" || exit 2
+        fi;;
+    esac
     if [ -p "$HOME/gate" ]; then
         if [ ! -f "$HOME/adds" ]; then
             echo add > "$HOME/adds"
@@ -78,6 +100,11 @@ case " $* " in
         /usr/bin/touch "$HOME/checkout-exited"
      fi;;
   *" update-ref refs/autopilot/"*)
+     if [ -f "$HOME/deny-commit" ] && [ "$(/usr/bin/git cat-file -t "$7")" = commit ]; then
+       read location < "$HOME/deny-commit"
+       /bin/mkdir "$location" || exit 1
+       /bin/rm "$HOME/deny-commit"
+     fi
      if [ -f "$HOME/crash-commit" ] && [ "$(/usr/bin/git cat-file -t "$7")" = commit ]; then
        /bin/rm "$HOME/crash-commit"
        kill -KILL "$PPID"
@@ -711,4 +738,233 @@ pub(super) fn diagnostics(s: &Sandbox) {
     git(s, &["commit", "-am", "fixture schema"]);
     s.cli(&["add", "010"], 0);
     super::terminal::queue_errors(s, &project);
+}
+
+// Only a blocked Git child and live descendants can demonstrate that
+// neither the driver nor the attempt clock waits for the Git worker.
+pub(super) fn timeout(s: &Sandbox) {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    setup(s);
+    let home = s.home.path();
+    let fifo = home.join("hold-second");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .env_clear()
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    s.write(
+        "autopilot.toml",
+        &format!(
+            r#"{}
+[operations."hang@1"]
+kind="command"
+argv=["/usr/bin/perl","hang.pl"]
+"#,
+            cfg.replace("prepare = [\"/usr/bin/true\"]", "")
+        ),
+    );
+    s.write(
+        "workflows/slow.toml",
+        "version=1\n[[nodes]]\nid='slow'\nuses='hang@1'\ntimeout='4s'",
+    );
+    s.write(
+        "hang.pl",
+        r#"
+my $child=fork();
+die unless defined $child;
+if ($child) {
+  open(my $f,">>","$ENV{HOME}/waiting") or die;
+  print $f "$$ $child\n";
+  close $f;
+}
+sleep 60;
+"#,
+    );
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "concurrent work"]);
+    let saved = s.cli(&["add", "--workflow", "slow"], 0);
+    let run = saved["runId"].as_str().unwrap();
+    s.cli(&["add", "010"], 0);
+    let running = s.start(&["run", "--json"]);
+    let path = home.join("waiting");
+    until(|| {
+        home.join("git-waiting").exists()
+            && fs::read_to_string(&path).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let pids: Vec<_> = fs::read_to_string(&path)
+        .unwrap()
+        .split_whitespace()
+        .map(|s| Pid::from_raw(s.parse().unwrap()))
+        .collect();
+    assert_eq!(pids.len(), 2);
+    let wait = s.cli(
+        &[
+            "wait",
+            "--run",
+            run,
+            "--timeout",
+            "1s",
+            "--for",
+            "completed",
+        ],
+        1,
+    );
+    assert_eq!(wait["error"]["code"], "wait_timeout");
+    for p in &pids {
+        kill(*p, None).unwrap();
+    }
+    until(|| pids.iter().all(|p| kill(*p, None) == Err(Errno::ESRCH)));
+
+    let key = "J1:J1/slow:1";
+    let info = s.cli(&["inspect", "--attempt", key, "--run", run], 0)["data"].take();
+    assert_eq!(info["stopReason"], "attempt_timeout", "{info}");
+    assert_eq!(info["programStart"], "confirmed");
+    assert_eq!(info["groupStopped"], true);
+    assert_eq!(info["resultKnown"], false);
+    assert_eq!(info["nextRead"][0], "show");
+
+    let stop = s.start(&["stop", "--run", run]);
+    until(|| s.cli(&["status", "--run", run], 0)["data"]["mode"] == "stopped");
+    fs::write(fifo, "go\n").unwrap();
+    stop.wait(0);
+    let report: Value = serde_json::from_str(&running.wait(3)).unwrap();
+    let history = report["data"]["history"].as_array().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .flat_map(|r| r["actions"].as_array().unwrap())
+            .filter(|a| a["type"] == "stop" && a["attemptId"] == key)
+            .count(),
+        1
+    );
+    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 1);
+}
+
+// A virtual store cannot fail a filesystem receipt after update-ref has
+// already installed the exact object that recovery needs to confirm.
+pub(super) fn lost_receipt(s: &Sandbox) {
+    setup(s);
+    fs::write(s.home.path().join("go"), "").unwrap();
+    let added = s.cli(&["add", "one"], 0);
+    let id = added["runId"].as_str().unwrap();
+    let key = "J1:J1/verify:4";
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(key.as_bytes());
+    let path = s
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(id)
+        .join("git")
+        .join(hash.iter().map(|n| format!("{n:02x}")).collect::<String>());
+    fs::write(
+        s.home.path().join("deny-commit"),
+        format!("{}\n", path.display()),
+    )
+    .unwrap();
+    s.cli(&["run"], 1);
+    assert!(path.is_dir());
+    let detail = || s.cli(&["inspect", "--attempt", key, "--run", id], 0)["data"].take();
+    assert_eq!(detail()["state"], "needsReconciliation");
+    fs::remove_dir(path).unwrap();
+    let result = s.cli(&["resume", "--run", id], 0);
+    assert_eq!(detail()["outcome"]["status"], "completed");
+    assert_eq!(result["data"]["state"]["attempts"]["J1/verify"], 4);
+    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "2");
+}
+
+// Force recovery to consult real refs twice. The second read is behind
+// a FIFO while a program in an unrelated worktree needs its group stopped.
+pub(super) fn verify_timeout(s: &Sandbox) {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::time::{Duration, Instant};
+    setup(s);
+    let home = s.home.path();
+    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    s.write(
+        "autopilot.toml",
+        &format!(
+            r#"{cfg}
+[operations."hang@1"]
+kind="command"
+argv=["/bin/sh","-c",'echo $$ > "$HOME/live"; exec /bin/sleep 45']
+"#
+        ),
+    );
+    s.write(
+        "workflows/slow.toml",
+        "version=1\n[[nodes]]\nid='slow'\nuses='hang@1'\ntimeout='4s'",
+    );
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "verify during timeout"]);
+    fs::write(home.join("go"), "").unwrap();
+    fs::write(home.join("before-ref"), "").unwrap();
+    let added = s.cli(&["add", "one"], 0);
+    let id = added["runId"].as_str().unwrap();
+    let mut run = s.start(&["run"]);
+    run.wait_for_exit();
+    assert!(!home.join("before-ref").exists());
+    s.cli(&["add", "--workflow", "slow"], 0);
+    let active = s.start(&["resume", "--run", id, "--json"]);
+    until(|| home.join("live").exists());
+    let pid = Pid::from_raw(
+        fs::read_to_string(home.join("live"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    );
+    let inbox = s.cli(&["inbox", "--run", id], 0);
+    let key = inbox["data"][0]["requestId"].as_str().unwrap();
+    let fifo = home.join("hold-recovery");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .env_clear()
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    s.cli(&["answer", key, "--approve", "--run", id], 0);
+    until(|| home.join("recovering").exists());
+    let before = Instant::now();
+    while kill(pid, None) != Err(Errno::ESRCH) && before.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stopped = kill(pid, None) == Err(Errno::ESRCH);
+    fs::write(fifo, "go\n").unwrap();
+    let result: Value = serde_json::from_str(&active.wait(3)).unwrap();
+    assert!(stopped, "Git recovery delayed timeout");
+    assert_eq!(
+        result["data"]["status"]["unknown"]["J2/slow"],
+        "J2:J2/slow:1"
+    );
+    assert_eq!(result["data"]["state"]["attempts"]["J1/impl"], 4);
+}
+
+// Only the filesystem can replace the worktree name while the author
+// still has its original current directory open.
+pub(super) fn swapped(s: &Sandbox) {
+    setup(s);
+    s.cli(&["add", "one"], 0);
+    let run = s.start(&["run", "--json"]);
+    let marker = s.home.path().join("J1");
+    until(|| fs::read_to_string(&marker).is_ok_and(|s| !s.is_empty()));
+    let path = fs::read_to_string(marker).unwrap();
+    fs::rename(&path, s.home.path().join("saved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(s.home.path().join("go"), "").unwrap();
+    let result: Value = serde_json::from_str(&run.wait(1)).unwrap();
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("worktree changed")),
+        "{}",
+        result["error"]
+    );
+    assert!(fs::read_dir(path).unwrap().next().is_none());
 }

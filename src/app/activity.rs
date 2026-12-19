@@ -293,7 +293,7 @@ impl Attempt<'_> {
         }
         if !data["session"].is_string()
             && data.get("session").is_some()
-            && let Some(session) = batch.session
+            && let Some(session) = self.session(batch.session.as_deref())
         {
             data["session"] = json!(session);
         }

@@ -62,6 +62,8 @@ pub(crate) trait Host {
 
     fn runtime<'a>(&'a self, id: &'a str) -> Result<impl Runtime + Recovery + 'a, Error>;
 
+    fn program(&self, executor: &str) -> Option<&'static str>;
+
     fn channels(&self) -> Map<Channel>;
 
     fn output(&self) -> Open;
@@ -465,7 +467,7 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let mut runtime = self.host.runtime(id)?;
-        runs::preflight(&session.plan).map_err(Error::MissingTool)?;
+        runs::preflight(&session.plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
         observe(id, &session);
 
         let started = session.execute_observed(
@@ -677,7 +679,7 @@ impl<H: Host> Operator<'_, H> {
             (plan.queue.unwrap(), data)
         } else {
             if adding && started && plan != session.plan {
-                runs::preflight(&plan).map_err(Error::MissingTool)?;
+                runs::preflight(&plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
             }
             if session.history.is_empty() {
                 self.create(&mut db, &id, &mut session, selected.previous)?;

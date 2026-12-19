@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app::{
-    Delivery, Diagnostics, Event, Intent, Journal, Map, Outcome, Plan, Poll, Record, Recovery,
-    Runtime, Session, Storage, WriteError, protocol,
+    Delivery, Diagnostics, Event, Journal, Map, Outcome, Plan, Poll, Record, Recovery, Runtime,
+    Session, Storage, WriteError, protocol,
 };
 
 pub(crate) mod scenarios;
@@ -28,6 +28,7 @@ struct Reply {
 struct Simulation {
     now: u64,
     replies: Map<Reply>,
+    programs: Map<String>,
     pending: BTreeMap<(u64, String), Event>,
     missing: Option<Value>,
     run_id: String,
@@ -50,24 +51,40 @@ impl Runtime for Simulation {
         Ok(self.now)
     }
 
-    fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
-        let action = match intent {
-            Intent::Start(action) => action,
-            Intent::Stop { attempt_id } => {
-                self.pending.retain(|(_, id), _| id != attempt_id);
-                self.pending
-                    .insert((self.now, attempt_id.clone()), cancelled(attempt_id));
+    fn site(&self, plan: &Plan, action: &crate::app::Action) -> Result<crate::app::Site, String> {
+        let mut place = site(plan, action);
+        if let crate::app::Launch::Program { program, .. } = &mut place.launch
+            && let Some(path) = self.programs.get(program)
+        {
+            program.clone_from(path);
+        }
+        Ok(place)
+    }
 
-                return Ok(());
-            }
-        };
+    fn release(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected process gate in simulation".into())
+    }
 
+    fn stop(&mut self, attempt_id: &str) -> Result<(), String> {
+        self.pending.retain(|(_, id), _| id != attempt_id);
+        self.pending
+            .insert((self.now, attempt_id.into()), cancelled(attempt_id));
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        _plan: &Plan,
+        action: &crate::app::Action,
+        site: &crate::app::Site,
+        _admitted: std::time::Instant,
+    ) -> Result<(), String> {
         self.submitted.push(action.attempt_id.clone());
-        let request = protocol::request(plan, &self.run_id, action);
+        let request = protocol::request(&site.workspace, &self.run_id, action);
         let Some(reply) = self.replies.remove(&action.node_id) else {
             self.missing.get_or_insert_with(||json!({"action":action,
                 "expected": if request.is_some(){"external response and exit code"}else{"exit code, stdout and stderr"},
-                "outputs":plan.definitions[&plan.nodes[&action.node_id].uses].contract.outputs}));
+                "outputs":action.assignment.outputs}));
 
             return Ok(());
         };
@@ -77,6 +94,8 @@ impl Runtime for Simulation {
             cancelled(attempt)
         } else {
             let diagnostics = Diagnostics {
+                program_start: Some(crate::app::ProgramStart::Confirmed),
+                group_stopped: Some(true),
                 duration_ms: reply.delay,
                 exit_code: Some(reply.exit),
                 stdout: reply.stdout,
@@ -95,11 +114,25 @@ impl Runtime for Simulation {
             .now
             .checked_add(reply.delay)
             .ok_or("virtual clock overflow")?;
+        if let Some(ms) = action.timeout_ms
+            && ms < reply.delay
+        {
+            self.pending.insert(
+                (self.now + ms, attempt.clone()),
+                Event::AttemptTimeout {
+                    attempt_id: attempt.clone(),
+                    elapsed_ms: ms,
+                },
+            );
+        }
         self.pending.insert((time, attempt.clone()), event);
         Ok(())
     }
 
-    fn next(&mut self) -> Result<Poll, String> {
+    fn next(&mut self, can_wait: bool) -> Result<Poll, String> {
+        if !can_wait {
+            return Ok(Poll::Pending);
+        }
         if self.missing.is_some() {
             return Ok(Poll::Yield);
         }
@@ -116,6 +149,28 @@ impl Runtime for Simulation {
         self.now = time;
         Ok(Poll::Ready(Box::new(event)))
     }
+}
+
+fn site(plan: &Plan, action: &crate::app::Action) -> crate::app::Site {
+    use crate::app::{Launch, Site};
+    let workspace = action.work.as_ref().map_or_else(
+        || plan.workspace.clone(),
+        |w| format!("/virtual/{}", w.slot),
+    );
+    let launch = if action.assignment.git() {
+        Launch::Git { identity: None }
+    } else {
+        let program = action
+            .assignment
+            .provider()
+            .unwrap_or_else(|| &action.assignment.operation.argv().unwrap()[0]);
+        Launch::Program {
+            program: program.into(),
+            identity: workspace.clone(),
+        }
+    };
+
+    Site { workspace, launch }
 }
 
 fn cancelled(attempt: &str) -> Event {
@@ -155,9 +210,11 @@ impl Simulation {
 
 impl Recovery for Simulation {
     fn reconcile(
-        &self,
+        &mut self,
         _plan: &Plan,
         action: &crate::app::Action,
+        _site: &crate::app::Site,
+        _retry: bool,
     ) -> Result<Option<Event>, String> {
         Ok(self.receipts.get(&action.attempt_id).cloned())
     }

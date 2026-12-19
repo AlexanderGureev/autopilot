@@ -159,6 +159,19 @@ fn action(operation: &Operation) -> String {
 fn details(plan: &Plan, id: &str) -> String {
     let step = &plan.nodes[id];
     let mut lines = String::new();
+    if let Some(limit) = step.timeout_ms {
+        write!(
+            lines,
+            "    timeout = {}s на каждый запуск программы",
+            limit / 1000
+        )
+        .unwrap();
+        for phase in &step.timed_phases {
+            let assignment = plan.assignment(id, Some(*phase));
+            write!(lines, " · {phase:?} ({})", action(&assignment.operation)).unwrap();
+        }
+        lines.push('\n');
+    }
     let mut implicit = step.needs.clone();
     for (port, binding) in &step.inputs {
         let value = match binding {

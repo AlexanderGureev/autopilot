@@ -61,10 +61,10 @@ fn notes(topic: &str) -> Value {
                 "sensitive":"Обычный events включает полные записи, в том числе входы и stderr агентов. Не публикуйте без проверки. В --timeline служебная диагностика агента скрыта, но команды и пользовательские сообщения могут содержать секреты.",
                 "cursor":"JSONL, один документ версии 1 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions. notifications содержит зафиксированные сигналы, status показывает доставку.",
-                "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии","cancel":"окончательная отмена","pause":"запрет новых выдач",
+                "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии, site с каталогом и выбранной программой","attempt_timeout":"достигнут предел timeoutMs от допуска, остановка только указанной попытки","cancel":"окончательная отмена","pause":"запрет новых выдач",
                     "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
                     "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
-                "actions.type":{"start":"Назначение до допуска. nodeId, attemptId, inputs с источником и версией, reason","stop":"attemptId"},
+                "actions.type":{"start":"Назначение до допуска. nodeId, attemptId, inputs с источником и версией, assignment с программой и выходами, session, timeoutMs при наличии, reason","stop":"attemptId"},
                 "outcome.status":["fact","completed","failed","blocked","cancelled","unstarted","unknown","lost"],
                 "state":"nodes, waits и result. Успех содержит outputs, отказ содержит reason.",
                 "status":{"waiting":"ожидание","active":"открытый граф","running":"получена попытка",
@@ -76,7 +76,7 @@ fn notes(topic: &str) -> Value {
             "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations implementation@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
-            "result":"Проверяет проект и показывает команды и связи без запуска программ. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
+            "result":"Проверяет проект и показывает команды и связи без запуска программ. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
             "errors":"При ошибке проверьте имена и версии через autopilot get operations. Для просмотра вложенных шагов в Markdown добавьте --graph.",
         }),
         "status" => {
@@ -85,7 +85,7 @@ fn notes(topic: &str) -> Value {
         }
         "inspect" => {
             json!({
-            "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. Смена фазы с author на capture означает снимок Git. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
+            "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Смена фазы с author на capture означает снимок Git. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
         }
         "logs" => json!({
             "result":"Команда — stdout и stderr, external — stderr, агент — сообщения, инструменты и результаты. У Git нет потока. В data массив, при --follow JSONL. kind=notice поясняет, gap отмечает пропуск. Они не расходуют --tail и сохраняют место среди попыток. historical отмечает прошлые попытки, attemptIds перечисляет объединённые фазы Git.",
@@ -113,7 +113,7 @@ fn notes(topic: &str) -> Value {
             "result":"В терминале открывает очередь с прогрессом всех задач или граф одной задачи. Вне TTY выводит текст. С --json пишет план в stderr и один итоговый документ в stdout. Успех виден по data.status.state=succeeded, active=false и data.state.result.status=succeeded. В обоих объектах mode=normal означает обычную выдачу. Старый запуск обслуживает закреплённая за ним сборка. См. ap get status.",
             "queue":"Без --workflow запускает очередь на сборке первого сохраняющего add. Для нового прямого графа используется текущая версия. Для просмотра до запуска используйте autopilot plan.",
             "keys":"↑↓ выбор, Enter открывает граф задачи или сессию шага, на группе меняет раскрытие. [ и ] выбирают попытку, G следит за последним процессом или операцией, d детали, ←→ переключить вкладку, Esc назад, o очередь или сводка, h помощь, ? вопросы, p пауза или продолжение, Ctrl+C, SIGHUP и SIGTERM останавливают с возможностью resume. q скрывает экран, команда остаётся на переднем плане до завершения или ожидания ввода. Подробнее — autopilot get watch.",
-            "errors":"Программы могут изменять файлы проекта. Проверьте PATH и права запуска. При остановке откройте запрос через show или причину через inspect. Для продолжения см. autopilot get resume.",
+            "errors":"Доверенные программы работают с правами пользователя и должны оставаться в своей группе. Проверьте PATH и права запуска. timeout узла включает проверку CLI и паузу выдачи. longRunningAfter только уведомляет. При остановке откройте запрос через show или причину через inspect. Для продолжения см. autopilot get resume.",
         }),
         "simulate" => json!({
             "result":format!("Без запуска программ показывает, какой ответ нужен для продолжения. Код 3 означает ожидание ответа. Итог движка в data.state.result.status. {MODE}"),
@@ -528,7 +528,7 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
 В repair указан attemptId автора проверенной редакции. Текущий attemptId новый. Для артефакта previousOutputs.draft.value — относительный путь к выданной копии. Ответ и доработка не совмещаются."#
         );
         entry["response"] = json!(
-            r#"external завершает процесс с кодом 0 и пишет один JSON в stdout. Пример для проверки с единственным выходом accepted — {"status":"completed","message":"Отклонён пустой ввод","outputs":{"accepted":true}}. Другие статусы — blocked с вопросом и failed с причиной, без outputs. approval — отдельный узел. Агент отвечает по схеме провайдера в поле response. У встроенного автора outputs пуст, дерево фиксирует Autopilot."#
+            r#"external завершает процесс с кодом 0 и пишет один JSON в stdout. Пример для проверки с единственным выходом accepted — {"status":"completed","message":"Отклонён пустой ввод","outputs":{"accepted":true}}. Другие статусы — blocked с вопросом и failed с причиной, без outputs. approval — отдельный узел. Агент отвечает по схеме провайдера в поле response. Верните ровно объявленные выходы, без дублей ключей. У встроенного автора outputs пуст, дерево фиксирует Git."#
         );
     }
 
@@ -558,7 +558,7 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
     } else if let Operation::Agent { executor, .. } = &def.operation {
         entry["executor"] = json!(executor);
         entry["permissions"] = json!(
-            "Отдельная сессия в выданной рабочей папке с защитой выбранного CLI. Обычный агент получает instruction или skill из проекта."
+            "Ключ executor выбирает адаптер и программу. Отдельная сессия в выданной рабочей папке, права текущего пользователя. Обычный агент получает instruction или skill из проекта."
         );
     } else if let Operation::Workflow { workflow } = &def.operation {
         entry["workflow"] = json!(workflow);

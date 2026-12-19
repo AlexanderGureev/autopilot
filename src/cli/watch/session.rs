@@ -221,6 +221,7 @@ fn preview(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn git_fact(fact: &Fact) -> String {
     let (kind, text) = match fact {
+        Fact::ReadyToSeal => return "Git · чистое слияние, требуется коммит".into(),
         Fact::Partial => return "Git · частичное обновление".into(),
         Fact::Comparison {
             target,
@@ -422,11 +423,7 @@ impl Transcript {
             ));
             intro = introduction(s, a);
             if let Source::Agent(_) = a.source
-                && let Some(session) = a
-                    .result
-                    .and_then(|r| r.diagnostics.session.as_ref())
-                    .or(self.feed.session.as_ref())
-                    .or(a.action.session.as_ref())
+                && let Some(session) = a.session(self.feed.session.as_deref())
             {
                 intro.push(Item::Text(BLUE, format!("Сеанс  {}", preview(session))));
             }

@@ -1,20 +1,88 @@
 // Publish an immutable action receipt before acknowledging its effect to the
 // engine. Both adapters use the same checksum, no-clobber and fsync rules.
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+pub(crate) const FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
+// Reject special files before opening them. Recheck the opened
+// descriptor as the entry can change between statat and openat.
+pub(crate) fn regular(
+    dir: &File,
+    name: impl AsRef<std::ffi::OsStr>,
+) -> io::Result<(File, fs::Metadata)> {
+    let name = name.as_ref();
+    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+        return Err(io::Error::other("не обычный файл"));
+    }
+
+    let file = File::from(openat(dir, name, FLAGS, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.dev() != stat.st_dev as u64
+        || meta.ino() != stat.st_ino
+    {
+        return Err(io::Error::other("файл подменён"));
+    }
+    Ok((file, meta))
+}
+
+pub(crate) fn identity(path: &Path) -> io::Result<String> {
+    let m = path.symlink_metadata()?;
+    if !m.is_dir() {
+        return Err(io::Error::other(format!(
+            "not an owned directory: {}",
+            path.display()
+        )));
+    }
+
+    Ok(format!("{}:{}", m.dev(), m.ino()))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    for byte in bytes {
+        write!(s, "{byte:02x}").unwrap();
+    }
+    s
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|n| format!("{n:02x}"))
-        .collect()
+    hex(&Sha256::digest(bytes))
+}
+
+pub(crate) fn key(value: &str) -> String {
+    digest(value.as_bytes())
+}
+
+pub(crate) fn attempt_dir(root: &Path, attempt: &str) -> std::path::PathBuf {
+    root.join("attempts").join(key(attempt))
 }
 
 pub(crate) fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let data = serde_json::to_string(value)?;
+    publish_file(path, |file| {
+        serde_json::to_writer(file, &(digest(data.as_bytes()), data))?;
+        Ok(())
+    })
+}
+
+pub(crate) fn publish_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("missing receipt directory"))?;
@@ -22,22 +90,30 @@ pub(crate) fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
 
-    let data = serde_json::to_string(value)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, &(digest(data.as_bytes()), data))?;
+    write(file.as_file_mut())?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path)?;
     File::open(dir)?.sync_all()
 }
 
 pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    if path.is_symlink() {
-        return Err(io::Error::other(format!(
-            "unsafe receipt {}",
-            path.display()
-        )));
-    }
-    let data = match fs::read(path) {
+    let read = || -> io::Result<_> {
+        let dir = File::from(rustix::fs::open(
+            path.parent().unwrap(),
+            FLAGS | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?);
+        let (mut file, before) = regular(&dir, path.file_name().unwrap())?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        let after = file.metadata()?;
+        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+            return Err(io::Error::other("receipt changed while reading"));
+        }
+        Ok(data)
+    };
+    let data = match read() {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

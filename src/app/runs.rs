@@ -154,7 +154,7 @@ impl Entry {
     }
 }
 
-fn executable(workspace: &str, uses: &str, program: &str) -> Result<(), String> {
+fn executable(workspace: &str, uses: &str, program: &str) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
@@ -164,54 +164,89 @@ fn executable(workspace: &str, uses: &str, program: &str) -> Result<(), String> 
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
 
+    let root = Path::new(workspace);
     let found = if program.contains('/') {
-        executable(&Path::new(workspace).join(program))
+        Some(root.join(program)).filter(|p| executable(p))
     } else {
-        std::env::split_paths(&path).any(|p| executable(&p.join(program)))
+        std::env::split_paths(&path)
+            .map(|p| root.join(p).join(program))
+            .find(|p| executable(p))
     };
-    if !found {
-        return Err(format!(
-            "{uses}: executable {program:?} unavailable. Check argv and PATH"
-        ));
-    }
-    Ok(())
+
+    found
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .ok_or_else(|| format!("{uses}: executable {program:?} unavailable. Check argv and PATH"))
+}
+
+pub(super) fn launch(
+    workspace: &str,
+    identity: String,
+    action: &super::Action,
+    provider: impl Fn(&str) -> Option<&'static str>,
+) -> Result<super::Launch, String> {
+    let a = &action.assignment;
+    let program = program(a, &provider)?;
+
+    Ok(super::Launch::Program {
+        program: executable(workspace, &a.uses, program)?,
+        identity,
+    })
 }
 
 fn relative(program: &str) -> bool {
     program.contains('/') && std::path::Path::new(program).is_relative()
 }
 
-pub(crate) fn preflight(plan: &Plan) -> Result<(), String> {
-    let check = |uses: &str, argv: &[String], prepared: bool| {
-        if prepared && relative(&argv[0]) {
-            return Ok(());
+fn program<'a>(
+    a: &'a super::Assignment,
+    provider: &impl Fn(&str) -> Option<&'static str>,
+) -> Result<&'a str, String> {
+    match a.provider() {
+        Some(key) => provider(key).ok_or_else(|| format!("unknown executor {key}")),
+        None => Ok(&a.operation.argv().unwrap()[0]),
+    }
+}
+
+pub(crate) fn preflight(
+    plan: &Plan,
+    provider: impl Fn(&str) -> Option<&'static str>,
+) -> Result<(), String> {
+    use super::Phase::{Prepare, PrepareBase, PrepareResolve};
+    let prepared = plan
+        .queue
+        .as_ref()
+        .and_then(|q| q.implementation.as_ref())
+        .is_some_and(|c| c.prepare.is_some());
+    let mut checked = super::Names::new();
+    for id in plan.nodes.keys() {
+        let route = plan.queue.as_ref().and_then(|q| q.routes.get(id));
+        let phases = route.map_or(&[super::Phase::Execute][..], Vec::as_slice);
+        for &phase in phases {
+            let action = plan.assignment(id, route.map(|_| phase));
+            if !matches!(
+                action.operation,
+                super::Operation::Agent { .. }
+                    | super::Operation::External { .. }
+                    | super::Operation::Command { .. }
+            ) || !checked.insert(action.uses.clone())
+            {
+                continue;
+            }
+
+            let program = program(&action, &provider)?;
+            if prepared
+                && !matches!(phase, Prepare | PrepareBase | PrepareResolve)
+                && relative(program)
+            {
+                continue;
+            }
+            executable(&plan.workspace, &action.uses, program)?;
         }
-
-        executable(&plan.workspace, uses, &argv[0])
-    };
-
-    let settings = plan.queue.as_ref().and_then(|q| q.implementation.as_ref());
-    let prepare = settings.and_then(|cfg| cfg.prepare.as_deref());
-    if let Some(argv) = prepare {
-        check("implementation.prepare", argv, false)?;
     }
-    if let Some(cfg) = settings
-        && plan.queue.as_ref().is_some_and(|q| !q.chains.is_empty())
-    {
-        check("implementation.verify", &cfg.verify, prepare.is_some())?;
-    }
-    for (uses, def) in &plan.definitions {
-        if let Some(argv) = def.operation.argv() {
-            check(uses, argv, prepare.is_some())?;
-        } else if let super::Operation::Agent { executor, .. } = &def.operation {
-            executable(&plan.workspace, uses, executor)?;
-        }
-    }
-
     Ok(())
 }
 
-pub(super) struct PreparedTools {
+pub(crate) struct PreparedTools {
     workspace: String,
     programs: super::Map<String>,
 }
@@ -265,7 +300,7 @@ impl PreparedTools {
         })
     }
 
-    pub(super) fn check(self, outcome: &mut super::Outcome) {
+    pub(crate) fn check(self, outcome: &mut super::Outcome) {
         if !matches!(outcome, super::Outcome::Completed { .. }) {
             return;
         }

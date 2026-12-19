@@ -90,11 +90,9 @@ fn folder(dir: &File) -> io::Result<Mark> {
 }
 
 fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Result<Mark> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut file = File::from(openat(dir, name, flags, Mode::empty())?);
-    let before = file.metadata()?;
-    if !before.is_file() || before.nlink() != 1 || before.dev() != dir.metadata()?.dev() {
-        return Err(io::Error::other("Проверьте тип файла и жёсткие ссылки"));
+    let (mut file, before) = crate::app::receipt::regular(dir, name)?;
+    if before.dev() != dir.metadata()?.dev() {
+        return Err(io::Error::other("Проверьте устройство файла"));
     }
 
     let mut hash = Sha256::new();
@@ -125,11 +123,7 @@ fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Resul
         inode: meta.ino(),
         changed,
         length: meta.len(),
-        sha256: hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        sha256: crate::app::receipt::hex(&hash.finalize()),
     })
 }
 
@@ -146,8 +140,8 @@ fn known(path: &Path, mark: &Mark) -> bool {
             [
                 "attempts",
                 id,
-                "stdout" | "stderr" | "activity" | "pid" | "result" | "unstarted" | "copies"
-                | "schema.json" | "owner",
+                "stdout" | "stderr" | "activity" | "pid" | "result" | "pending" | "released"
+                | "started" | "ready" | "copies" | "schema.json" | "owner",
             ],
             Mark::File { .. },
         ) => hash(id),

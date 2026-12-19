@@ -3,23 +3,12 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, statat};
+use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use sha2::{Digest, Sha256};
 
 use crate::app::{Action, Map, Material};
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::new();
-    for byte in bytes {
-        write!(s, "{byte:02x}").unwrap();
-    }
-    s
-}
-
-pub(super) fn key(value: &str) -> String {
-    crate::app::receipt::digest(value.as_bytes())
-}
+use crate::app::receipt::{FLAGS, hex, key, regular};
 
 pub(super) fn new_attempt(root: &Path, run: &str, attempt: &str) -> io::Result<PathBuf> {
     let key = key(attempt);
@@ -136,11 +125,7 @@ impl Copies {
         action: &mut Action,
     ) -> io::Result<()> {
         let node = key(&format!("{run}/{}", action.node_id));
-        let receipt = store
-            .parent()
-            .unwrap()
-            .join("attempts")
-            .join(key(&action.attempt_id))
+        let receipt = crate::app::receipt::attempt_dir(store.parent().unwrap(), &action.attempt_id)
             .join("copies");
         if let crate::app::Turn::Repair {
             previous_outputs, ..
@@ -252,11 +237,6 @@ pub(super) fn recover_copies(dir: &Path, workspace: &Path) -> io::Result<()> {
     Ok(())
 }
 
-const FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
-
 pub(super) fn attempt(path: &Path) -> io::Result<File> {
     let flags = FLAGS | OFlags::DIRECTORY;
     let parent = path.parent().unwrap();
@@ -268,20 +248,4 @@ pub(super) fn attempt(path: &Path) -> io::Result<File> {
         flags,
         Mode::empty(),
     )?))
-}
-
-// Reject special files before opening them. Recheck the opened
-// descriptor as the entry can change between statat and openat.
-pub(super) fn regular(dir: &File, name: &str) -> io::Result<(File, fs::Metadata)> {
-    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
-        return Err(io::Error::other("не обычный файл"));
-    }
-
-    let file = File::from(openat(dir, name, FLAGS, Mode::empty())?);
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(io::Error::other("файл подменён"));
-    }
-    Ok((file, meta))
 }

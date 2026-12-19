@@ -3,7 +3,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::marks::{Mark, SLOT, mark};
 use super::paint::*;
-use crate::app::{Map, Operation, Phase, Session, Status, work};
+use crate::app::{Map, Operation, Phase, Session, Status};
 use crate::cli::command_line;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -165,13 +165,21 @@ impl Actor {
 }
 
 pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
-    let phase = s
+    let operation = s
         .state
         .latest
         .get(id)
-        .filter(|_| matches!(s.state.nodes.get(id), Some(Status::Running { .. })))
-        .and_then(|a| a.work.as_ref())
-        .map(|w| w.phase);
+        .filter(|_| {
+            matches!(
+                s.state.nodes.get(id),
+                Some(Status::Running { .. })
+                    | Some(Status::Blocked { .. })
+                    | Some(Status::Failed { .. })
+            )
+        })
+        .map_or(&s.plan.definitions[&s.plan.nodes[id].uses].operation, |a| {
+            &a.assignment.operation
+        });
     let command = |argv: &[String]| {
         if full {
             command_line(argv)
@@ -185,22 +193,16 @@ pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
         mark: None,
     };
 
-    match work::executor(&s.plan, id, phase) {
-        work::Executor::Git => plain(BLUE, "Git".into()),
-        work::Executor::Command(argv) => plain(PLAIN, command(argv)),
-        work::Executor::Operation(uses) => match &s.plan.definitions[uses].operation {
-            Operation::Command { argv } | Operation::External { argv } => {
-                plain(PLAIN, command(argv))
-            }
-            Operation::Agent { executor, .. } => Actor {
-                style: VIOLET,
-                name: executor.clone(),
-                mark: mark(executor),
-            },
-            Operation::Approval => plain(GOLD, "Владелец".into()),
-            Operation::Workflow { .. } => plain(MUTED, "Процесс".into()),
-            Operation::Local => plain(BLUE, "Git".into()),
+    match operation {
+        Operation::Command { argv } | Operation::External { argv } => plain(PLAIN, command(argv)),
+        Operation::Agent { executor, .. } => Actor {
+            style: VIOLET,
+            name: executor.clone(),
+            mark: mark(executor),
         },
+        Operation::Approval => plain(GOLD, "Владелец".into()),
+        Operation::Workflow { .. } => plain(MUTED, "Процесс".into()),
+        Operation::Local => plain(BLUE, "Git".into()),
     }
 }
 

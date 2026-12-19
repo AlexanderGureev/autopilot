@@ -666,6 +666,10 @@ impl Session {
             }
             if let Some(a) = attempts.last() {
                 info["executor"] = a.source.executor();
+                info["site"] = json!(a.site);
+                if a.expired {
+                    info["stopReason"] = json!("attempt_timeout");
+                }
                 if let Some(result) = a.result {
                     info["diagnostics"] = a.diagnostics(result);
                     let report = attempts

@@ -1,11 +1,10 @@
-mod activity;
 mod command;
 pub(crate) mod output;
 pub(crate) mod transfer;
 use command::isolate;
 mod files;
 mod marks;
-mod provider;
+pub(crate) mod provider;
 pub(crate) use provider::Provider;
 
 use std::collections::VecDeque;
@@ -27,20 +26,35 @@ use signal_hook::{
 };
 
 use crate::app::{
-    Action, Diagnostics, Event, Intent, Map, Operation, Outcome, Plan, Poll, Runtime, protocol,
-    receipt,
+    Action, Diagnostics, Event, Launch, Map, Operation, Outcome, Poll, ProgramStart, Site,
+    protocol, receipt, runs::PreparedTools, work::Programs,
 };
 
 const PREVIEW: usize = 32 * 1024;
-const RESPONSE: usize = 8 * 1024 * 1024;
+use protocol::RESPONSE;
 
 type Pipe = JoinHandle<io::Result<()>>;
 
+enum Stage {
+    Opening,
+    Probing,
+    Ready(Vec<String>),
+    Running(Child),
+    Refused(Outcome),
+}
+
 struct Running {
-    child: Child,
+    anchor: Child,
+    stage: Stage,
+    program: String,
+    identity: String,
+    request: Option<Vec<u8>>,
+    errors: Vec<String>,
+    revoked: bool,
     group_to_kill: Option<Pid>,
     guard: Option<Child>,
-    started: Instant,
+    admitted: Instant,
+    timeout_ms: Option<u64>,
     directory: PathBuf,
     pipes: Vec<Pipe>,
     stdout: File,
@@ -52,6 +66,7 @@ struct Running {
     store: PathBuf,
     artifacts: Vec<String>,
     _copies: files::Copies,
+    tools: Option<PreparedTools>,
 }
 
 fn drain(
@@ -59,9 +74,12 @@ fn drain(
     mut file: File,
     marks: marks::Shared,
     stream: usize,
+    protocol: bool,
+    lines: bool,
 ) -> io::Result<Pipe> {
     thread::Builder::new().spawn(move || {
         let mut bytes = [0; 16384];
+        let mut length = 0;
         loop {
             let n = match pipe.read(&mut bytes) {
                 Ok(0) => break,
@@ -70,6 +88,19 @@ fn drain(
             };
             file.write_all(&bytes[..n])?;
             marks::received(&marks, stream, n);
+            if protocol {
+                for &byte in &bytes[..n] {
+                    length += 1;
+                    if length > RESPONSE {
+                        return Err(io::Error::other(format!(
+                            "response exceeds {RESPONSE} bytes"
+                        )));
+                    }
+                    if lines && byte == b'\n' {
+                        length = 0;
+                    }
+                }
+            }
         }
         Ok(())
     })
@@ -111,23 +142,29 @@ fn tail(file: &File) -> io::Result<Option<String>> {
 
 impl Running {
     fn spawn(
-        plan: &Plan,
+        site: &Site,
+        tools: Option<PreparedTools>,
         action: &Action,
         runtime: &Processes,
         directory: PathBuf,
+        admitted: Instant,
     ) -> io::Result<Self> {
-        let started = Instant::now();
         let store = runtime.root.join("artifacts");
 
-        let workspace = PathBuf::from(&plan.workspace);
+        let workspace = PathBuf::from(&site.workspace);
+        let Launch::Program { program, identity } = &site.launch else {
+            return Err(io::Error::other("expected program"));
+        };
+        if receipt::identity(&workspace)? != *identity {
+            return Err(io::Error::other("workspace identity changed"));
+        }
         let mut copies = files::Copies::default();
         let mut prepared = action.clone();
         copies.prepare(&workspace, &store, &runtime.run_id, &mut prepared)?;
-        let mut request = protocol::request(plan, &runtime.run_id, &prepared);
+        let mut request = protocol::request(&site.workspace, &runtime.run_id, &prepared);
 
-        let def = &plan.definitions[&plan.nodes[&action.node_id].uses];
+        let def = &action.assignment;
         let artifacts = def
-            .contract
             .outputs
             .iter()
             .filter(|(_, s)| s["format"] == "artifact")
@@ -138,8 +175,12 @@ impl Running {
         // moves or replaces a name in AUTOPILOT_OUTPUT_DIR.
         let stdout = File::create_new(directory.join("stdout"))?;
         let stderr = File::create_new(directory.join("stderr"))?;
-        let out = stdout.try_clone()?;
-        let err = stderr.try_clone()?;
+        // This positive marker is removed durably *before* spawn. A missing
+        // marker alone cannot prove that a program did or did not start.
+        receipt::publish(
+            &directory.join("pending"),
+            &(&runtime.run_id, &action.attempt_id),
+        )?;
 
         let mut provider = None;
         let command = if let Operation::Agent { executor, .. } = &def.operation {
@@ -148,10 +189,10 @@ impl Running {
                 .get(executor)
                 .ok_or_else(|| io::Error::other(format!("unsupported executor {executor}")))?;
             provider = Some(selected);
-            selected.command(plan, action, &directory, request.as_mut().unwrap())?
+            selected.command(program, action, &directory, request.as_mut().unwrap())?
         } else {
             let argv = def.operation.argv().unwrap();
-            let mut cmd = Command::new(&argv[0]);
+            let mut cmd = Command::new(program);
             cmd.args(&argv[1..]);
             cmd
         };
@@ -159,7 +200,7 @@ impl Running {
         // Register the process group before allowing either probes or exec.
         let mut gate = Command::new((runtime.executable)()?);
         gate.arg0(LAUNCHER)
-            .arg(if provider.is_some() { "agent" } else { "argv" })
+            .arg(action.assignment.provider().unwrap_or(""))
             .arg(command.get_program())
             .args(command.get_args());
         match provider {
@@ -167,20 +208,28 @@ impl Running {
             None => isolate(&mut gate),
         }
 
-        gate.current_dir(&plan.workspace)
+        gate.current_dir(&site.workspace)
             .process_group(0)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .env("AUTOPILOT_OUTPUT_DIR", &directory);
 
         let child = gate.spawn()?;
         let group = Pid::from_raw(child.id() as i32);
         let mut running = Self {
-            child,
+            anchor: child,
+            stage: Stage::Opening,
+            program: program.clone(),
+            identity: identity.clone(),
+            external: request.is_some(),
+            request,
+            errors: Vec::new(),
+            revoked: false,
             group_to_kill: Some(group),
             guard: None,
-            started,
+            admitted,
+            timeout_ms: action.timeout_ms,
             directory,
             provider,
             workspace,
@@ -188,22 +237,11 @@ impl Running {
             artifacts,
             expected: action.session.clone(),
             _copies: copies,
+            tools,
             pipes: Vec::new(),
             stdout,
             stderr,
-            external: request.is_some(),
         };
-
-        let marks = marks::create(&running.directory);
-        running.pipes.push(drain(
-            running.child.stdout.take().unwrap(),
-            out,
-            marks.clone(),
-            0,
-        )?);
-        running
-            .pipes
-            .push(drain(running.child.stderr.take().unwrap(), err, marks, 1)?);
 
         // A pipe owned only by this driver closes even on SIGKILL. The
         // guardian can then stop its own attempt without trusting a saved PID.
@@ -224,21 +262,129 @@ impl Running {
                 .spawn()?,
         );
 
-        let mut stdin = running.child.stdin.take().unwrap();
-        let mut pid = File::create_new(running.directory.join("pid"))?;
-        writeln!(pid, "{group}")?;
-        pid.sync_all()?;
-        File::open(&running.directory)?.sync_all()?;
-
-        running.pipes.push(thread::Builder::new().spawn(move || {
-            stdin.write_all(b"\n")?;
-            if let Some(bytes) = request {
-                stdin.write_all(&bytes)?;
-            }
-            Ok(())
-        })?);
+        receipt::publish_file(&running.directory.join("pid"), |file| {
+            writeln!(file, "{group}")
+        })?;
 
         Ok(running)
+    }
+
+    fn mark(&self, old: &str, new: &str) -> io::Result<()> {
+        fs::rename(self.directory.join(old), self.directory.join(new))?;
+        File::open(&self.directory)?.sync_all()
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.admitted.elapsed().as_millis() as u64
+    }
+
+    fn expired(&self) -> bool {
+        self.group_to_kill.is_some()
+            && self
+                .timeout_ms
+                .is_some_and(|limit| self.elapsed_ms() >= limit)
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        if self.expired() {
+            return Ok(());
+        }
+        if matches!(self.stage, Stage::Opening) {
+            self.anchor.stdin.as_mut().unwrap().write_all(b"\n")?;
+            self.stage = Stage::Probing;
+            return Ok(());
+        }
+        let Stage::Ready(args) = &self.stage else {
+            return Err(io::Error::other("program not ready"));
+        };
+        let mut cmd = Command::new(&self.program);
+        match self.provider {
+            Some(p) => p.isolate(&mut cmd),
+            None => isolate(&mut cmd),
+        }
+        cmd.args(args)
+            .current_dir(&self.workspace)
+            .process_group(self.anchor.id() as i32)
+            .env("AUTOPILOT_OUTPUT_DIR", &self.directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if receipt::identity(&self.workspace)? != self.identity {
+            return Err(io::Error::other("workspace identity changed"));
+        }
+
+        self.mark("pending", "released")?;
+        if self.expired() {
+            self.mark("released", "pending")?;
+            return Ok(());
+        }
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                self.mark("released", "pending")?;
+                self.stage = Stage::Refused(unstarted(e));
+                return Ok(());
+            }
+        };
+        self.stage = Stage::Running(child);
+        self.mark("released", "started")?;
+
+        let Stage::Running(child) = &mut self.stage else {
+            unreachable!()
+        };
+        let marks = marks::create(&self.directory);
+        self.pipes.push(drain(
+            child.stdout.take().unwrap(),
+            self.stdout.try_clone()?,
+            marks.clone(),
+            0,
+            self.external,
+            self.provider.is_some(),
+        )?);
+        self.pipes.push(drain(
+            child.stderr.take().unwrap(),
+            self.stderr.try_clone()?,
+            marks,
+            1,
+            false,
+            false,
+        )?);
+
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(bytes) = self.request.take() {
+            self.pipes
+                .push(thread::Builder::new().spawn(move || stdin.write_all(&bytes))?);
+        }
+
+        Ok(())
+    }
+
+    fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+        // Do not wait for a blocked writer after its consumer has failed.
+        while let Some(i) = self.pipes.iter().position(JoinHandle::is_finished) {
+            if let Err(e) = join(self.pipes.swap_remove(i)) {
+                self.errors.push(e);
+                self.kill_group()?;
+            }
+        }
+
+        if let Stage::Running(child) = &mut self.stage {
+            return child.try_wait();
+        }
+        if matches!(self.stage, Stage::Probing)
+            && let Some(result) =
+                receipt::read::<Result<Vec<String>, String>>(&self.directory.join("ready"))?
+        {
+            self.stage = match result {
+                Ok(args) => Stage::Ready(args),
+                Err(message) => Stage::Refused(unstarted(io::Error::other(message))),
+            };
+        }
+        if matches!(self.stage, Stage::Refused(_)) {
+            self.kill_group()?;
+        }
+        self.anchor.try_wait()
     }
 
     fn finish_guard(&mut self) -> io::Result<()> {
@@ -272,23 +418,28 @@ impl Running {
     fn finish(mut self, attempt: String, status: ExitStatus) -> io::Result<Event> {
         // A helper retaining a pipe after its parent exits must not stall join.
         self.kill_group()?;
+        self.anchor.wait()?;
         self.finish_guard()?;
-        let mut errors = Vec::new();
-
+        let mut errors = std::mem::take(&mut self.errors);
         for pipe in self.pipes.drain(..) {
-            match pipe.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => errors.push(e.to_string()),
-                Err(_) => errors.push("pipe worker panicked".into()),
+            if let Err(e) = join(pipe) {
+                errors.push(e);
             }
         }
 
+        let started = matches!(self.stage, Stage::Running(_));
         self.stdout.rewind()?;
         self.stderr.rewind()?;
 
         let mut diagnostics = Diagnostics {
-            duration_ms: self.started.elapsed().as_millis() as u64,
-            exit_code: status.code(),
+            duration_ms: self.elapsed_ms(),
+            exit_code: if started { status.code() } else { None },
+            program_start: Some(if started {
+                ProgramStart::Confirmed
+            } else {
+                ProgramStart::NotStarted
+            }),
+            group_stopped: Some(true),
             workspace: Some(self.workspace.display().to_string()),
             directory: Some(self.directory.display().to_string()),
             stderr_tail: tail(&self.stderr)?,
@@ -305,7 +456,24 @@ impl Running {
             Err(e) => errors.push(e.to_string()),
         }
 
-        if let Some(outcome) = launch_failure(&self.directory)? {
+        if !started {
+            let outcome = match &self.stage {
+                Stage::Refused(failure) => failure.clone(),
+                _ => Outcome::Unstarted {
+                    message: "stopped before program start".into(),
+                    temporary: false,
+                },
+            };
+            return Ok(Event::Finished {
+                attempt_id: attempt,
+                outcome,
+                diagnostics,
+            });
+        }
+        if !errors.is_empty() && (!self.revoked || status.code().is_some()) {
+            let outcome = Outcome::Failed {
+                message: errors.join(", "),
+            };
             return Ok(Event::Finished {
                 attempt_id: attempt,
                 outcome,
@@ -314,6 +482,9 @@ impl Running {
         }
 
         let Some(exit_code) = status.code() else {
+            // Killing a reader may break a pending write to stdin. Keep
+            // that diagnostic separate from the unknown external effect.
+            diagnostics.pipe_errors = errors;
             return Ok(Event::Finished {
                 attempt_id: attempt,
                 outcome: Outcome::Unknown {
@@ -324,7 +495,7 @@ impl Running {
         };
 
         if let Some(provider) = self.provider {
-            match provider.parse(&self.stdout, RESPONSE, self.expected.as_deref(), exit_code) {
+            match provider.parse(&self.stdout, self.expected.as_deref(), exit_code) {
                 Ok(provider::Reply::Lost) => {
                     return Ok(Event::Finished {
                         attempt_id: attempt,
@@ -375,27 +546,51 @@ impl Running {
             }
         }
 
+        if let Some(tools) = self.tools.take()
+            && let Event::Finished { outcome, .. } = &mut event
+        {
+            tools.check(outcome);
+        }
+
         Ok(event)
     }
 }
 
+fn unstarted(e: io::Error) -> Outcome {
+    Outcome::Unstarted {
+        message: format!("start: {e}"),
+        temporary: matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+fn join(pipe: Pipe) -> Result<(), String> {
+    pipe.join()
+        .map_err(|_| "pipe worker panicked")?
+        .map_err(|e| e.to_string())
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
+        if let Err(e) = self.kill_group() {
+            eprintln!("stop process group: {e}");
+        }
+        if let Stage::Running(child) = &mut self.stage
+            && let Err(e) = child.wait()
+        {
+            eprintln!("wait for program: {e}");
+        }
+        if let Err(e) = self.anchor.wait() {
+            eprintln!("wait for group leader: {e}");
+        }
         if let Err(e) = self.finish_guard() {
             eprintln!("process guardian: {e}");
         }
-        if !self.pipes.is_empty() || !matches!(self.child.try_wait(), Ok(Some(_))) {
-            if let Err(e) = self.kill_group() {
-                eprintln!("stop process group: {e}");
-            }
-            if let Err(e) = self.child.wait() {
-                eprintln!("wait for process: {e}");
-            }
-
-            for worker in self.pipes.drain(..) {
-                if let Err(e) = worker.join() {
-                    eprintln!("pipe worker panicked: {e:?}");
-                }
+        for worker in self.pipes.drain(..) {
+            if let Err(e) = join(worker) {
+                eprintln!("pipe worker: {e}");
             }
         }
     }
@@ -429,96 +624,107 @@ impl<'a> Processes<'a> {
         })
     }
 
-    fn receive(&mut self) -> io::Result<Option<Event>> {
-        'receive: loop {
-            if self.interrupted() {
-                return Ok(Some(Event::Stop));
-            }
-
-            if let Some(event) = self.ready.pop_front() {
-                return Ok(Some(event));
-            }
-
-            for (id, process) in &mut self.running {
-                if let Some(status) = process.child.try_wait()? {
-                    let id = id.clone();
-                    let result = self
-                        .running
-                        .remove(&id)
-                        .unwrap()
-                        .finish(id.clone(), status)
-                        .map_err(|e| io::Error::other(format!("finish {id}: {e}")))?;
-                    self.ready.push_back(result);
-                    continue 'receive;
-                }
-            }
-
-            return Ok(None);
+    fn receive(&mut self) -> io::Result<Poll> {
+        if self.interrupted() {
+            return Ok(Poll::Ready(Box::new(Event::Stop)));
         }
+        if let Some(event) = self.ready.pop_front() {
+            return Ok(Poll::Ready(Box::new(event)));
+        }
+
+        let mut gate = None;
+        for (id, process) in &mut self.running {
+            if let Some(status) = process.poll()? {
+                let id = id.clone();
+                let result = self
+                    .running
+                    .remove(&id)
+                    .unwrap()
+                    .finish(id.clone(), status)
+                    .map_err(|e| io::Error::other(format!("finish {id}: {e}")))?;
+                return Ok(Poll::Ready(Box::new(result)));
+            }
+            if process.expired() && !matches!(process.stage, Stage::Refused(_)) {
+                return Ok(Poll::Ready(Box::new(Event::AttemptTimeout {
+                    attempt_id: id.clone(),
+                    elapsed_ms: process.elapsed_ms(),
+                })));
+            }
+            if matches!(process.stage, Stage::Opening | Stage::Ready(_))
+                && process.group_to_kill.is_some()
+            {
+                gate.get_or_insert_with(|| id.clone());
+            }
+        }
+        Ok(gate.map_or(Poll::Pending, Poll::Gate))
     }
 }
 
-impl Runtime for Processes<'_> {
+impl Programs for Processes<'_> {
     fn interrupted(&mut self) -> bool {
         self.signals
             .pending()
             .any(|s| matches!(s, SIGINT | SIGTERM | SIGHUP))
     }
 
-    fn now(&self) -> Result<u64, String> {
-        crate::app::now()
+    fn program(&self, key: &str) -> Option<&'static str> {
+        Some(self.providers.get(key)?.program())
     }
 
-    fn submit(&mut self, plan: &Plan, intent: &Intent) -> Result<(), String> {
-        match intent {
-            Intent::Start(action) => {
-                if self.root.join("artifacts").is_symlink() {
-                    return Err("unsafe process storage".into());
-                }
-
-                let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
-                    .map_err(|e| e.to_string())?;
-                match Running::spawn(plan, action, self, directory) {
-                    Ok(running) => {
-                        self.running.insert(action.attempt_id.clone(), running);
-                    }
-                    Err(e) => self.ready.push_back(Event::Finished {
-                        attempt_id: action.attempt_id.clone(),
-                        outcome: Outcome::Unstarted {
-                            message: format!("start {}: {e}", action.node_id),
-                            temporary: matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ),
-                        },
-                        diagnostics: Diagnostics::default(),
-                    }),
-                }
-            }
-            Intent::Stop { attempt_id } => {
-                if let Some(process) = self.running.get_mut(attempt_id)
-                    && process
-                        .child
-                        .try_wait()
-                        .map_err(|e| e.to_string())?
-                        .is_none()
-                {
-                    process
-                        .kill_group()
-                        .map_err(|e| format!("stop {attempt_id}: {e}"))?;
-                }
-            }
+    fn start(
+        &mut self,
+        action: &Action,
+        site: &Site,
+        tools: Option<PreparedTools>,
+        admitted: Instant,
+    ) -> Result<(), String> {
+        if self.root.join("artifacts").is_symlink() {
+            return Err("unsafe process storage".into());
         }
 
+        let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
+            .map_err(|e| e.to_string())?;
+        match Running::spawn(site, tools, action, self, directory, admitted) {
+            Ok(running) => {
+                self.running.insert(action.attempt_id.clone(), running);
+            }
+            Err(e) => self.ready.push_back(Event::Finished {
+                attempt_id: action.attempt_id.clone(),
+                outcome: unstarted(e),
+                diagnostics: Diagnostics {
+                    program_start: Some(ProgramStart::NotStarted),
+                    workspace: Some(site.workspace.clone()),
+                    ..Default::default()
+                },
+            }),
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, attempt_id: &str) -> Result<(), String> {
+        self.running
+            .get_mut(attempt_id)
+            .ok_or("missing program")?
+            .release()
+            .map_err(|e| e.to_string())
+    }
+
+    fn stop(&mut self, attempt_id: &str) -> Result<(), String> {
+        if let Some(process) = self.running.get_mut(attempt_id) {
+            process.revoked = true;
+            process
+                .kill_group()
+                .map_err(|e| format!("stop {attempt_id}: {e}"))?;
+        }
         Ok(())
     }
 
     fn next(&mut self) -> Result<Poll, String> {
-        let Some(event) = self.receive().map_err(|e| e.to_string())? else {
-            return Ok(Poll::Pending);
-        };
-        if let Event::Finished { attempt_id, .. } = &event {
-            let directory = self.root.join("attempts").join(files::key(attempt_id));
+        let poll = self.receive().map_err(|e| e.to_string())?;
+        if let Poll::Ready(event) = &poll
+            && let Event::Finished { attempt_id, .. } = event.as_ref()
+        {
+            let directory = receipt::attempt_dir(&self.root, attempt_id);
             if self.root.join("attempts").is_symlink() || directory.is_symlink() {
                 return Err("unsafe attempt directory".into());
             }
@@ -526,18 +732,17 @@ impl Runtime for Processes<'_> {
                 .map_err(|e| e.to_string())?;
         }
 
-        Ok(Poll::Ready(Box::new(event)))
+        Ok(poll)
     }
-}
 
-impl crate::app::Recovery for Processes<'_> {
-    fn reconcile(&self, plan: &Plan, action: &Action) -> Result<Option<Event>, String> {
-        let workspace = &plan.workspace;
+    fn reconcile(&self, action: &Action, site: &Site) -> Result<Option<Event>, String> {
+        let workspace = &site.workspace;
         let attempt = action.attempt_id.as_str();
-        let directory = self.root.join("attempts").join(files::key(attempt));
+        let directory = receipt::attempt_dir(&self.root, attempt);
         let error = |e: io::Error| format!("reconcile {attempt}: {e}");
-        if directory.is_symlink()
-            || ["pid", "result", "copies", "unstarted"]
+        if self.root.join("attempts").is_symlink()
+            || directory.is_symlink()
+            || ["pid", "result", "copies", "pending", "started", "released"]
                 .iter()
                 .any(|name| directory.join(name).is_symlink())
         {
@@ -546,11 +751,14 @@ impl crate::app::Recovery for Processes<'_> {
         let pid = directory.join("pid");
 
         if pid.try_exists().map_err(error)? {
-            let group: i32 = fs::read_to_string(pid)
+            let dir = files::attempt(&directory).map_err(error)?;
+            let mut contents = String::new();
+            receipt::regular(&dir, "pid")
                 .map_err(error)?
-                .trim()
-                .parse()
-                .map_err(|_| "invalid saved pid")?;
+                .0
+                .read_to_string(&mut contents)
+                .map_err(error)?;
+            let group: i32 = contents.trim().parse().map_err(|_| "invalid saved pid")?;
             if group <= 1 {
                 return Err("invalid process group".into());
             }
@@ -562,13 +770,14 @@ impl crate::app::Recovery for Processes<'_> {
             }
         }
 
-        files::recover_copies(&directory, Path::new(workspace)).map_err(error)?;
-        if let Some(outcome) = launch_failure(&directory).map_err(error)? {
-            return Ok(Some(Event::Reconciled {
-                attempt_id: attempt.into(),
-                outcome,
-                diagnostics: Diagnostics::default(),
-            }));
+        if directory.join("copies").try_exists().map_err(error)? {
+            let Launch::Program { identity, .. } = &site.launch else {
+                return Err("missing workspace identity".into());
+            };
+            if receipt::identity(Path::new(workspace)).map_err(error)? != *identity {
+                return Err("workspace changed during recovery".into());
+            }
+            files::recover_copies(&directory, Path::new(workspace)).map_err(error)?;
         }
         if let Some((run, result)) =
             receipt::read::<(String, Event)>(&directory.join("result")).map_err(error)?
@@ -592,14 +801,43 @@ impl crate::app::Recovery for Processes<'_> {
             return Err("wrong result receipt".into());
         }
 
-        Ok(Some(Event::Reconciled {
-            attempt_id: attempt.into(),
-            outcome: Outcome::Unknown {
+        let evidence = |name: &str| -> Result<bool, String> {
+            let marker = receipt::read::<(String, String)>(&directory.join(name)).map_err(error)?;
+            match marker {
+                Some((run, id)) if run == self.run_id && id == attempt => Ok(true),
+                Some(_) => Err("wrong execution marker".into()),
+                None => Ok(false),
+            }
+        };
+        let start = match (
+            evidence("started")?,
+            evidence("pending")?,
+            evidence("released")?,
+        ) {
+            (true, false, false) => ProgramStart::Confirmed,
+            (false, true, false) => ProgramStart::NotStarted,
+            _ => ProgramStart::Unknown,
+        };
+        let outcome = if start == ProgramStart::NotStarted {
+            Outcome::Unstarted {
+                message: "interrupted before program start".into(),
+                temporary: false,
+            }
+        } else {
+            Outcome::Unknown {
                 message: format!(
                     "{attempt}: no confirmed result after interruption, effects unknown"
                 ),
-            },
+            }
+        };
+
+        Ok(Some(Event::Reconciled {
+            attempt_id: attempt.into(),
+            outcome,
             diagnostics: Diagnostics {
+                program_start: Some(start),
+                group_stopped: Some(true),
+                workspace: Some(workspace.clone()),
                 directory: Some(directory.display().to_string()),
                 ..Default::default()
             },
@@ -609,18 +847,8 @@ impl crate::app::Recovery for Processes<'_> {
 
 pub(crate) const LAUNCHER: &str = "autopilot:exec";
 
-fn launch_failure(directory: &Path) -> io::Result<Option<Outcome>> {
-    let path = directory.join("unstarted");
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let file = files::regular(&files::attempt(directory)?, "unstarted")?.0;
-    let (message, temporary): (String, bool) = serde_json::from_reader(file)?;
-    Ok(Some(Outcome::Unstarted { message, temporary }))
-}
-
-// A private child entry point. exec preserves the registered PID, process
-// group and channels. Only a failed exec returns to write a launch failure.
+// The private child leads the group and probes its provider. Only the
+// driver can start the main program, which joins this already guarded group.
 pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
     let start = || -> io::Result<()> {
         let mut go = [0];
@@ -636,33 +864,28 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
             .next()
             .ok_or_else(|| io::Error::other("missing program"))?;
         let mut args: Vec<_> = args.collect();
-        if kind == "agent" {
+        let dir = PathBuf::from(
+            std::env::var_os("AUTOPILOT_OUTPUT_DIR")
+                .ok_or_else(|| io::Error::other("missing directory"))?,
+        );
+        let result = if kind.is_empty() {
+            Ok(args)
+        } else {
             providers
-                .get(&program)
+                .get(&kind)
                 .ok_or_else(|| io::Error::other("unknown executor"))?
-                .probe(&program, &mut args)?;
-        }
-        Err(Command::new(&program).args(args).exec())
+                .probe(&program, &mut args)
+                .map(|()| args)
+                .map_err(|e| e.to_string())
+        };
+        receipt::publish(&dir.join("ready"), &result)?;
+        nix::unistd::read(io::stdin(), &mut go)?;
+        Ok(())
     };
 
     if let Err(e) = start() {
-        let message = format!("start: {e}");
-        let temporary = matches!(
-            e.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        );
-        eprintln!("{message}");
-
-        if let Some(dir) = std::env::var_os("AUTOPILOT_OUTPUT_DIR") {
-            let path = PathBuf::from(dir).join("unstarted");
-            let result = File::create_new(path).and_then(|file| {
-                serde_json::to_writer(&file, &(message, temporary))?;
-                file.sync_all()
-            });
-            if let Err(e) = result {
-                eprintln!("launch evidence: {e}")
-            }
-        }
+        eprintln!("launch: {e}");
+        return std::process::ExitCode::FAILURE;
     }
-    std::process::ExitCode::FAILURE
+    std::process::ExitCode::SUCCESS
 }

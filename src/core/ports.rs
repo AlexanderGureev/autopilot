@@ -51,7 +51,11 @@ pub(super) fn validate_value(schema: &Value, value: &Value) -> Result<(), String
     })
 }
 
-pub(super) fn validate_outputs(schemas: &Values, values: &Values) -> Result<(), String> {
+pub(super) fn validate_outputs(
+    schemas: &Values,
+    values: &Values,
+    artifacts: &super::model::Map<String>,
+) -> Result<(), String> {
     if schemas.keys().ne(values.keys()) {
         return Err(format!(
             "expected outputs {:?}, got {:?}",
@@ -62,6 +66,9 @@ pub(super) fn validate_outputs(schemas: &Values, values: &Values) -> Result<(), 
 
     for (port, schema) in schemas {
         validate_value(schema, &values[port]).map_err(|e| format!("outputs.{port}: {e}"))?;
+        if schema["format"] == "artifact" && !artifacts.contains_key(port) {
+            return Err(format!("outputs.{port}: missing artifact revision"));
+        }
     }
 
     Ok(())

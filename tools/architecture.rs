@@ -134,6 +134,32 @@ impl Imports<'_> {
 
         // Keep the item name until after the contract check. The graph
         // below reduces each path to the module that defines the item.
+        if owner == "process" {
+            assert!(
+                !matches!(base.as_slice(), ["app", "steps", "Attempt", ..]),
+                "{}: read output by attempt ID and source",
+                self.module
+            );
+            assert!(
+                !matches!(
+                    base.as_slice(),
+                    [
+                        "app",
+                        "Plan"
+                            | "Queue"
+                            | "Session"
+                            | "Runtime"
+                            | "Recovery"
+                            | "Storage"
+                            | "Intent",
+                        ..
+                    ]
+                ),
+                "{}: process adapters take one assigned action, got {parts:?}",
+                self.module
+            );
+        }
+
         if owner == "cli" {
             assert!(
                 !matches!(
@@ -142,7 +168,7 @@ impl Imports<'_> {
                         "app",
                         "Storage" | "Journal" | "Runtime" | "Recovery" | "Intent",
                         ..
-                    ] | ["app", "work", "Environment" | "Workspace", ..]
+                    ] | ["app", "work", "Environment" | "Workspace" | "Programs", ..]
                 ),
                 "{}: use application operations, not {parts:?}",
                 self.module

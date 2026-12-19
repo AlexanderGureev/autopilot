@@ -270,6 +270,10 @@ impl Host for Client<'_> {
         Ok(Simulation::default())
     }
 
+    fn program(&self, _: &str) -> Option<&'static str> {
+        None
+    }
+
     fn channels(&self) -> Map<Channel> {
         Map::new()
     }

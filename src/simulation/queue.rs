@@ -395,7 +395,13 @@ fn at(s: &mut Session, time: u64, event: Event) -> Result<(), String> {
         && let Some(a) = s.state.reservation()
     {
         let attempt_id = a.attempt_id.clone();
-        s.apply(&mut db.journal(), "run", Event::Admit { attempt_id }, time)?;
+        let site = super::site(&s.plan, a);
+        s.apply(
+            &mut db.journal(),
+            "run",
+            Event::Admit { attempt_id, site },
+            time,
+        )?;
     }
     Ok(())
 }
@@ -461,6 +467,7 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
             reusable: false,
         }),
         Integrate if w.base == w.target => out("commit", json!(w.source)),
+        Integrate => fact(Fact::ReadyToSeal),
         Seal => out("commit", json!(format!("C{}", actions(s, Seal).len()))),
         Execute if s.plan.nodes[&a.node_id].check => out("accepted", json!(true)),
         _ => ok(),
@@ -469,6 +476,14 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
 
 fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
     let phase = a.work.as_ref().unwrap().phase;
+    if phase == Integrate
+        && let Outcome::Completed { outputs, .. } = &outcome
+    {
+        ensure(
+            outputs.keys().eq(a.assignment.outputs.keys()),
+            "Integrate response violates its contract",
+        )?;
+    }
     let mut diagnostics = Diagnostics {
         workspace: Some(format!("/virtual/{}", a.work.as_ref().unwrap().slot)),
         ..Default::default()
@@ -602,12 +617,30 @@ fn reviews(seed: u64) -> Result<Session, String> {
     let mut files = workflows();
     files.insert(
         "implement-heavy".into(),
-        HEAVY.replace("maxRepairs = 1", "maxRepairs = 2"),
+        HEAVY
+            .replace("maxRepairs = 1", "maxRepairs = 2")
+            .replace("[[nodes]]", "[[nodes]]\ntimeout='10m'")
+            .replace("timeout='10m'\nid = \"deliver\"", "id = \"deliver\""),
     );
     let c = Catalog::read(
         &PROJECT.replace("autoMerge = true", "autoMerge = false"),
         &files,
     )?;
+    let mut invalid = begin(&c, heavy())?;
+    drive(&mut invalid, seed, |s, a, p| {
+        Some(if p == Author {
+            out("tree", json!("invented"))
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        invalid.exit_code() == 1
+            && actions(&invalid, Capture).is_empty()
+            && actions(&invalid, Verify).is_empty(),
+        "author supplied a Git tree",
+    )?;
+
     let mut s = begin(&c, heavy())?;
     drive(&mut s, seed, |s, a, p| {
         Some(match p {
@@ -618,6 +651,43 @@ fn reviews(seed: u64) -> Result<Session, String> {
             _ => automatic(s, a),
         })
     })?;
+    s.replay()?;
+    for attempt in s.attempts() {
+        let a = attempt.action;
+        let detail = s.inspect_attempt(&attempt, "run", false, s.time());
+        let phase = a.work.as_ref().unwrap().phase;
+        let expected = match phase {
+            Prepare | Verify | Recheck => "command",
+            Author | Execute => "agent",
+            _ => "git",
+        };
+        ensure(
+            detail["executor"]["kind"] == expected
+                && if expected == "git" {
+                    a.timeout_ms.is_none()
+                } else {
+                    a.timeout_ms == Some(600_000)
+                        && detail["timeoutMs"] == 600_000
+                        && s.plan.nodes[&a.node_id].timed_phases.contains(&phase)
+                }
+                && detail["requestedOutputs"] == json!(a.assignment.outputs)
+                && detail["site"]["workspace"]
+                    == json!(attempt.result.unwrap().diagnostics.workspace)
+                && (expected == "agent" || a.session.is_none() && a.recovery.is_empty())
+                && match phase {
+                    Author | Verify | Prepare | AcceptCopy => a.assignment.outputs.is_empty(),
+                    Capture => a.assignment.outputs.contains_key("tree"),
+                    Execute if s.plan.nodes[&a.node_id].check => {
+                        a.assignment.outputs.contains_key("accepted")
+                    }
+                    _ => true,
+                },
+            &format!(
+                "{} {phase:?}: inspect and issued action disagree",
+                a.attempt_id
+            ),
+        )?;
+    }
     let authors = actions(&s, Author);
     let crate::app::Operation::Agent {
         task: crate::app::AgentTask::Instruction(task),
@@ -859,6 +929,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
         "question",
         "drift",
         "changed-author",
+        "retry-command",
         "stopped",
     ] {
         let mut project = PROJECT.to_owned();
@@ -886,9 +957,17 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 {
                     failed()
                 }
-                Integrate if matches!(mode, "conflict" | "manual" | "exhaust" | "question") => {
+                Integrate
+                    if matches!(
+                        mode,
+                        "conflict" | "manual" | "exhaust" | "question" | "retry-command"
+                    ) =>
+                {
                     fact(Fact::Conflict("file in integration workspace".into()))
                 }
+                Recheck if mode == "retry-command" => Outcome::Unknown {
+                    message: "interrupted".into(),
+                },
                 Resolve if mode == "question" => Outcome::Blocked {
                     message: "resolve?".into(),
                 },
@@ -979,6 +1058,15 @@ fn candidates(seed: u64) -> Result<Session, String> {
                     "shared repair limit",
                 )?;
             }
+            "retry-command" => {
+                let q = s.state.requests.values().next().ok_or("missing retry")?;
+                ensure(
+                    q.session.is_none()
+                        && q.operation == "implementation.verify"
+                        && q.message.contains("implementation.verify"),
+                    "retry inherited resolver identity",
+                )?;
+            }
             "question" => {
                 let key = actions(&s, Resolve)[0].attempt_id.clone();
                 let a = s.inspect_attempt(&s.attempt(&key)?, "run", false, s.time());
@@ -996,6 +1084,11 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
             }
             "drift" | "changed-author" => {
+                let request = s.state.requests.values().next().unwrap();
+                ensure(
+                    request.session.is_none() && request.log.is_none(),
+                    "Git inherited session or log",
+                )?;
                 ensure(
                     s.state
                         .requests

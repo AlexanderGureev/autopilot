@@ -333,6 +333,14 @@ pub(super) fn inspect(data: &Value, run: &str) -> String {
             "generation",
             "operation",
             "phase",
+            "site",
+            "timeoutMs",
+            "stopReason",
+            "programStart",
+            "groupStopped",
+            "resultKnown",
+            "requestedSession",
+            "requestedOutputs",
             "session",
             "issuedAt",
             "finishedAt",
@@ -400,7 +408,18 @@ pub(super) fn line(v: &Value) -> String {
         )
         .unwrap();
         if let Some(id) = v["event"]["attemptId"].as_str() {
-            write!(text, "  {id}  {}", value(&v["event"]["outcome"]["status"])).unwrap();
+            write!(text, "  {id}").unwrap();
+            if let Some(status) = v["event"]["outcome"]["status"].as_str() {
+                write!(text, "  {status}").unwrap();
+            }
+            for field in ["programStart", "groupStopped"] {
+                if let Some(fact) = v["event"]["diagnostics"].get(field) {
+                    write!(text, "  {field}={}", value(fact)).unwrap();
+                }
+            }
+            if let Some(next) = v["nextRead"].as_array() {
+                write!(text, "  → {}", hint(next)).unwrap();
+            }
         }
         for action in v["actions"].as_array().unwrap() {
             write!(
@@ -410,6 +429,9 @@ pub(super) fn line(v: &Value) -> String {
                 value(&action["attemptId"])
             )
             .unwrap();
+            if let Some(limit) = action["timeoutMs"].as_u64() {
+                write!(text, "  timeout={}", duration(limit)).unwrap();
+            }
         }
         for q in v["questions"].as_array().into_iter().flatten() {
             write!(

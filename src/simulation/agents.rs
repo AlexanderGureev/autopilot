@@ -27,7 +27,10 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
             ("report".into(), REPORT.into()),
             (
                 "submission".into(),
-                SUBMISSION.replace("maxRepairs = 1", &format!("maxRepairs = {limit}")),
+                SUBMISSION.replace(
+                    "maxRepairs = 1",
+                    &format!("maxRepairs = {limit}\ntimeout=\"1s\""),
+                ),
             ),
         ]),
     )?
@@ -452,8 +455,9 @@ fn blocked() -> Result<Session, String> {
     check_cause(&s, "left", "ответ на вопрос")?;
     let a = action(&s, "left")?;
     require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts["right"] == 1);
-    let raw: Value = serde_json::from_slice(&protocol::request(&s.plan, "run", a).unwrap())
-        .map_err(|e| e.to_string())?;
+    let raw: Value =
+        serde_json::from_slice(&protocol::request(&s.plan.workspace, "run", a).unwrap())
+            .map_err(|e| e.to_string())?;
     require!(
         raw["answer"] == text && raw["requestId"] == "Q1-simulation" && raw.get("repair").is_none()
     );
@@ -487,7 +491,16 @@ fn blocked() -> Result<Session, String> {
     )?;
     check_cause(&s, "left", "восстановление сессии")?;
     let restored = action(&s, "left")?;
-    require!(restored.session.is_none() && !restored.recovery.is_empty());
+    let attempt = s.attempt(&restored.attempt_id)?;
+    let view = s.inspect_attempt(&attempt, "run", true, s.time());
+    require!(
+        restored.session.is_none()
+            && !restored.recovery.is_empty()
+            && view["requestedSession"].is_null()
+            && view["requestedOutputs"] == json!(restored.assignment.outputs)
+            && view["site"] == json!(attempt.site)
+            && view["recovery"].to_string().contains("2. plain")
+    );
     require!(
         json!(restored.recovery)
             .to_string()
@@ -611,6 +624,7 @@ fn admission() -> Result<(), String> {
 
 fn recovery(seed: u64) -> Result<Session, String> {
     admission()?;
+    changed_path()?;
     let mut s = Session::new(plan(2, 1)?);
     let mut db = super::Memory::snapshot(&s);
     let mut runtime = super::Simulation::default();
@@ -816,6 +830,7 @@ fn interruptions(seed: u64) -> Result<Session, String> {
 pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     let s = match name {
         "operator" => operator(),
+        "attempt-timeout" => attempt_timeout(),
         "material" => material(seed),
         "external-repair" => external(seed),
         "parallel-review" => reviews(seed),
@@ -973,7 +988,7 @@ inputs.text={from="write.summary"}
         },
     )?;
     let request = |s: &Session| -> Result<Value, String> {
-        let bytes = protocol::request(&s.plan, "r", action(s, "write")?).unwrap();
+        let bytes = protocol::request(&s.plan.workspace, "r", action(s, "write")?).unwrap();
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     };
     let before = request(&s)?;
@@ -1690,4 +1705,338 @@ fn material(seed: u64) -> Result<Session, String> {
     );
     restart(&mut s)?;
     Ok(s)
+}
+
+fn attempt_timeout() -> Result<Session, String> {
+    use super::{Memory, Reply, Simulation};
+    use crate::app::{Intent, ProgramStart, Status};
+
+    let project = r#"version=1
+[execution]
+maxParallel=2
+maxRetries=2
+[resources]
+slot=1
+[operations."run@1"]
+kind="command"
+argv=["tool"]
+[operations."ask@1"]
+kind="external"
+argv=["ask"]
+"#;
+    let graph = r#"version=1
+[[nodes]]
+id="a"
+uses="run@1"
+timeout="1s"
+resources=["slot"]
+[[nodes]]
+id="b"
+uses="run@1"
+[[nodes]]
+id="c"
+uses="run@1"
+after=["a"]
+[[nodes]]
+id="d"
+uses="run@1"
+resources=["slot"]
+timeout="1s"
+"#;
+    let compile = |graph: &str| -> Result<Plan, String> {
+        Catalog::read(project, &Map::from([("work".into(), graph.into())]))?
+            .plan("/simulation".into(), "work", None)
+            .map_err(String::from)
+    };
+    for bad in ["0s", "01m", "1", "1ms", "18446744073709551615h"] {
+        require!(compile(&graph.replace("1s", bad)).is_err());
+    }
+
+    let plan = compile(graph)?;
+    for delay in [999, 1000, 1001] {
+        let mut runtime = Simulation {
+            run_id: "deadline".into(),
+            ..Default::default()
+        };
+        for (name, elapsed) in [("a", delay), ("b", 1500), ("c", 10), ("d", 999)] {
+            runtime.replies.insert(
+                name.into(),
+                Reply {
+                    delay: elapsed,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut s = Session::new(plan.clone());
+        runtime.begin(&mut s)?;
+        s.replay()?;
+        require!(
+            matches!(s.state.nodes["b"], Status::Succeeded { .. })
+                && matches!(s.state.nodes["d"], Status::Succeeded { .. })
+        );
+        require!(s.state.attempts["a"] == 1 && s.state.attempts["d"] == 1);
+        if delay <= 1000 {
+            require!(s.closed() && s.state.expired.is_empty() && s.state.attempts["c"] == 1);
+        } else {
+            require!(
+                !s.state.attempts.contains_key("c")
+                    && s.state.requests.len() == 1
+                    && s.state.expired.contains("1:a:1")
+            );
+        }
+    }
+
+    let mut s = Session::new(plan);
+    let mut db = Memory::snapshot(&s);
+    let mut apply = |s: &mut Session, t, event| {
+        s.apply(&mut db.journal(), "r", event, t)
+            .map_err(String::from)
+    };
+    apply(&mut s, 0, Event::Begin { run_id: "r".into() })?;
+    let a = action(&s, "a")?.clone();
+    let id = &a.attempt_id;
+    let site = super::site(&s.plan, &a);
+    let expire = |elapsed_ms| Event::AttemptTimeout {
+        attempt_id: id.clone(),
+        elapsed_ms,
+    };
+    require!(apply(&mut s, 1000, expire(1000)).is_err());
+    apply(
+        &mut s,
+        2000,
+        Event::Admit {
+            attempt_id: id.clone(),
+            site: site.clone(),
+        },
+    )?;
+    apply(&mut s, 2100, Event::Pause)?;
+    require!(apply(&mut s, 2999, expire(999)).is_err());
+    apply(&mut s, 3000, expire(1000))?;
+    require!(s.state.running().any(|v| v == id) && !s.state.attempts.contains_key("d"));
+    restart(&mut s)?;
+    apply(&mut s, 3001, expire(1001))?;
+    apply(&mut s, 3002, Event::Stop)?;
+    apply(&mut s, 3003, Event::Stop)?;
+    let late = Event::Reconciled {
+        attempt_id: id.clone(),
+        outcome: Outcome::Completed {
+            message: "late".into(),
+            outputs: Map::new(),
+        },
+        diagnostics: Diagnostics {
+            program_start: Some(ProgramStart::Confirmed),
+            group_stopped: Some(true),
+            ..Default::default()
+        },
+    };
+    apply(&mut s, 3004, late.clone())?;
+    require!(apply(&mut s, 3005, late).is_err());
+    require!(
+        s.state.unknown["a"] == *id
+            && !s.state.attempts.contains_key("c")
+            && s.state.attempts["a"] == 1
+    );
+    let mut events = Vec::new();
+    s.events(Some(id), 0, None, |event| {
+        events.push(event);
+        true
+    });
+    require!(
+        events
+            .iter()
+            .filter(|v| v["event"]["type"] == "attempt_timeout")
+            .count()
+            == 1
+    );
+    require!(
+        s.history
+            .iter()
+            .flat_map(|r| &r.actions)
+            .filter(|i| matches!(i,Intent::Stop{attempt_id} if attempt_id==id))
+            .count()
+            == 1
+    );
+    let detail = s.inspect_attempt(&s.attempt(id)?, "r", false, s.time());
+    require!(
+        detail["site"] == json!(site)
+            && detail["stopReason"] == "attempt_timeout"
+            && detail["timeoutMs"] == 1000
+            && detail["outcome"]["status"] == "completed"
+            && detail["decision"]["status"] == "blocked"
+    );
+
+    let mut question = Session::new(compile(
+        "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'\ntimeout='1s'",
+    )?);
+    send(&mut question, Event::Begin { run_id: "r".into() })?;
+    respond(
+        &mut question,
+        "ask",
+        Outcome::Blocked {
+            message: "question".into(),
+        },
+    )?;
+    let mut runtime = Simulation {
+        now: 20_000,
+        run_id: "r".into(),
+        ..Default::default()
+    };
+    runtime.replies.insert(
+        "ask".into(),
+        Reply {
+            delay: 1000,
+            stdout: r#"{"status":"completed","message":"ok"}"#.into(),
+            ..Default::default()
+        },
+    );
+    decide(&mut question, "ask", Answer::Text("ok".into()))?;
+    let mut store = Memory::snapshot(&question);
+    question.execute(&mut runtime, &mut store.journal(), "r", Event::Resume)?;
+    require!(
+        question.closed()
+            && question.state.expired.is_empty()
+            && question.state.attempts["ask"] == 2
+    );
+
+    for started in [false, true] {
+        let mut repair = submission(2, 1)?;
+        finish(&mut repair, "facts", json!({"accepted":false}))?;
+        finish(&mut repair, "review", json!({"accepted":true}))?;
+        let key = action(&repair, AUTHOR)?.attempt_id.clone();
+        send(
+            &mut repair,
+            Event::AttemptTimeout {
+                attempt_id: key.clone(),
+                elapsed_ms: 1000,
+            },
+        )?;
+        let outcome = if started {
+            Outcome::Unknown {
+                message: "interrupted".into(),
+            }
+        } else {
+            temporary()
+        };
+        send(
+            &mut repair,
+            Event::Finished {
+                attempt_id: key,
+                outcome,
+                diagnostics: Diagnostics {
+                    program_start: Some(if started {
+                        ProgramStart::Confirmed
+                    } else {
+                        ProgramStart::NotStarted
+                    }),
+                    group_stopped: Some(true),
+                    ..Default::default()
+                },
+            },
+        )?;
+        require!(
+            repair.state.repairs[AUTHOR] == usize::from(started)
+                && repair.state.attempts[AUTHOR] == 2
+                && repair.state.finished()
+        );
+        repair.replay()?;
+    }
+    Ok(s)
+}
+
+fn changed_path() -> Result<(), String> {
+    let catalog = Catalog::read(
+        r#"version=1
+[operations."write@1"]
+kind="agent"
+executor="fixture"
+instruction="editor"
+"#,
+        &Map::from([(
+            "one".into(),
+            "version=1\n[[nodes]]\nid='write'\nuses='write@1'".into(),
+        )]),
+    )?;
+    let mut s = Session::new(catalog.plan("/simulation".into(), "one", None)?);
+    // A driver can die after saving an unavailable program and before
+    // submitting anything. There is no process receipt to read.
+    let mut absent = Session::new(s.plan.clone());
+    let mut store = super::Memory::snapshot(&absent);
+    absent.apply(
+        &mut store.journal(),
+        "r",
+        Event::Begin { run_id: "r".into() },
+        0,
+    )?;
+    absent.apply(
+        &mut store.journal(),
+        "r",
+        Event::Admit {
+            attempt_id: "1:write:1".into(),
+            site: crate::app::Site {
+                workspace: "/simulation".into(),
+                launch: crate::app::Launch::Unavailable {
+                    message: "missing executable".into(),
+                },
+            },
+        },
+        1,
+    )?;
+    restart(&mut absent)?;
+    let mut probe = super::Simulation::default();
+    absent.execute(&mut probe, &mut store.journal(), "r", Event::Resume)?;
+    require!(
+        probe.submitted.is_empty() && absent.state.finished() && absent.state.unknown.is_empty()
+    );
+    require!(matches!(
+        absent.attempt("1:write:1")?.result.unwrap().outcome,
+        Outcome::Unstarted { .. }
+    ));
+    let mut runtime = super::Simulation {
+        run_id: "path".into(),
+        ..Default::default()
+    };
+    runtime
+        .programs
+        .insert("fixture".into(), "/original/model".into());
+    runtime.begin(&mut s)?;
+    let original = "1:write:1";
+    let inspect = |s: &Session, id: &str| -> Result<Value, String> {
+        Ok(s.inspect_attempt(&s.attempt(id)?, "path", false, s.time()))
+    };
+    let before = inspect(&s, original)?;
+    require!(before["site"]["program"] == "/original/model");
+    restart(&mut s)?;
+
+    let mut driver = super::Simulation {
+        run_id: "path".into(),
+        ..Default::default()
+    };
+    driver
+        .programs
+        .insert("fixture".into(), "/replacement/model".into());
+    driver.receipts.insert(
+        original.into(),
+        Event::Reconciled {
+            attempt_id: original.into(),
+            outcome: Outcome::Unknown {
+                message: "no receipt".into(),
+            },
+            diagnostics: Diagnostics {
+                program_start: Some(crate::app::ProgramStart::Unknown),
+                ..Default::default()
+            },
+        },
+    );
+    let mut db = super::Memory::snapshot(&s);
+    s.execute(&mut driver, &mut db.journal(), "path", Event::Resume)?;
+    require!(driver.submitted.is_empty() && inspect(&s, original)?["site"] == before["site"]);
+    decide(&mut s, "write", Answer::Approve)?;
+    let mut db = super::Memory::snapshot(&s);
+    s.execute(&mut driver, &mut db.journal(), "path", Event::Resume)?;
+    require!(
+        driver.submitted == ["1:write:2"]
+            && inspect(&s, "1:write:2")?["site"]["program"] == "/replacement/model"
+            && inspect(&s, original)?["site"] == before["site"]
+    );
+    s.replay()
 }

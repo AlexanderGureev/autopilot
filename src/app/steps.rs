@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Action, Answer, Diagnostics, Event, Intent, Map, Operation, Outcome, Plan, Question, Record,
-    Session, State, Status, Turn, work,
+    Session, State, Status, Turn,
 };
 use crate::core::RequestKind;
 
@@ -47,17 +47,13 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn issued(plan: &'a Plan, action: &Action) -> Self {
-        let phase = action.work.as_ref().map(|w| w.phase);
-        match work::executor(plan, &action.node_id, phase) {
-            work::Executor::Git => Self::Git,
-            work::Executor::Command(argv) => Self::Command(argv),
-            work::Executor::Operation(uses) => match &plan.definitions[uses].operation {
-                Operation::Command { argv } => Self::Command(argv),
-                Operation::External { argv } => Self::External(argv),
-                Operation::Agent { executor, .. } => Self::Agent(executor),
-                _ => unreachable!("only executable operations issue actions"),
-            },
+    fn issued(action: &'a Action) -> Self {
+        match &action.assignment.operation {
+            Operation::Local => Self::Git,
+            Operation::Command { argv } => Self::Command(argv),
+            Operation::External { argv } => Self::External(argv),
+            Operation::Agent { executor, .. } => Self::Agent(executor),
+            _ => unreachable!("only executable operations issue actions"),
         }
     }
 }
@@ -66,11 +62,13 @@ pub(crate) struct Attempt<'a> {
     pub plan: &'a Plan,
     pub issued: usize,
     pub action: &'a Action,
+    pub site: Option<&'a super::Site>,
     pub source: Source<'a>,
     pub start: u64,
     pub result: Option<Completion<'a>>,
     pub(super) confirmation: Option<Completion<'a>>,
     pub unknown: bool,
+    pub expired: bool,
     pub(super) historical: bool,
 }
 
@@ -234,15 +232,22 @@ impl Session {
                 action,
                 plan,
                 issued: index,
-                source: Source::issued(plan, action),
+                source: Source::issued(action),
+                site: None,
                 start: self.history[index].time,
                 result: None,
                 confirmation: None,
                 historical: false,
+                expired: self.state.expired.contains(&action.attempt_id),
                 unknown: self.state.unknown.get(&action.node_id) == Some(&action.attempt_id),
             });
         }
 
+        for record in &self.history {
+            if let Event::Admit { attempt_id, site } = &record.event {
+                attempts[issued[attempt_id.as_str()]].site = Some(site);
+            }
+        }
         for mut result in self.completions() {
             let attempt = &mut attempts[issued[result.id]];
             // A later reconciliation cannot extend an observed interval.
@@ -369,6 +374,17 @@ impl Attempt<'_> {
                 }))
     }
 
+    pub fn session<'a>(&'a self, observed: Option<&'a str>) -> Option<&'a str> {
+        if let Some(result) = self.result {
+            return result.diagnostics.session.as_deref();
+        }
+        observed
+            .filter(|s| {
+                !s.trim().is_empty() && self.action.session.as_deref().is_none_or(|id| id == *s)
+            })
+            .or(self.action.session.as_deref())
+    }
+
     pub fn output_done(&self, live: bool) -> bool {
         self.result.is_some() || !live || matches!(self.source, Source::Git)
     }
@@ -384,10 +400,6 @@ impl Attempt<'_> {
         let node = &action.node_id;
         let job = self.plan.job(node);
         let phase = action.work.as_ref().map(|w| w.phase);
-        let operation = match work::executor(self.plan, node, phase) {
-            work::Executor::Operation(uses) => uses,
-            _ => &self.plan.nodes[node].uses,
-        };
         let state = if self.result.is_some() {
             "finished"
         } else if live {
@@ -398,11 +410,24 @@ impl Attempt<'_> {
         let unknown = json!({"status":"unknown","reason":"Время окончания не подтверждено"});
         let mut data = json!({
             "jobId":job,"nodeId":node,"attemptId":action.attempt_id,
-            "operation":operation, "executor":self.source.executor(),"state":state,
+            "operation":action.assignment.uses, "executor":self.source.executor(),"state":state,"site":self.site,
             "issuedAt":self.start,
             "finishedAt":self.end().map_or_else(||if state=="issued" {json!({"status":"pending"})}else{unknown.clone()},|t|json!(t)),
             "attemptDurationMs":self.duration(live,now).map_or(unknown, |ms|json!(ms)),
         });
+        if let Some(ms) = action.timeout_ms {
+            data["timeoutMs"] = json!(ms);
+        }
+        if self.expired {
+            data["stopReason"] = json!("attempt_timeout");
+        } else if self.result.is_some_and(|r| r.withdrawn) {
+            data["stopReason"] = json!("stopped");
+        }
+        if let Some(result) = self.result {
+            data["programStart"] = json!(result.diagnostics.program_start);
+            data["groupStopped"] = json!(result.diagnostics.group_stopped);
+            data["resultKnown"] = json!(!matches!(result.outcome, Outcome::Unknown { .. }));
+        }
         if self.result.is_none() {
             data["observedAt"] = json!(now);
         }
@@ -506,13 +531,14 @@ impl Session {
         );
         data["resources"] = json!(step.resources);
         data["inputs"] = json!(action.inputs);
+        data["requestedOutputs"] = json!(action.assignment.outputs);
+        data["requestedSession"] = json!(action.session);
         data["turn"] = json!(action.turn);
         if let Some(w) = &action.work {
             data["work"] = json!(w);
         }
         if matches!(a.source, Source::Agent(_)) {
-            let operation = data["operation"].as_str().unwrap();
-            data["executor"] = json!(plan.definitions[operation].operation);
+            data["executor"] = json!(action.assignment.operation);
         }
         if !action.recovery.is_empty() {
             data["recovery"] = json!(action.recovery);
@@ -555,20 +581,16 @@ impl Session {
         };
         let na = json!({"status":"notApplicable"});
         data["session"] = match a.source {
-            Source::Agent(_) => a
-                .result
-                .and_then(|r| r.diagnostics.session.as_deref())
-                .or(action.session.as_deref())
-                .map_or_else(
-                    || {
-                        if a.result.is_none() {
-                            pending.clone()
-                        } else {
-                            json!({"status":"unknown","reason":"Нет подтверждения провайдера"})
-                        }
-                    },
-                    |id| json!(id),
-                ),
+            Source::Agent(_) => a.session(None).map_or_else(
+                || {
+                    if a.result.is_none() {
+                        pending.clone()
+                    } else {
+                        json!({"status":"unknown","reason":"Нет подтверждения провайдера"})
+                    }
+                },
+                |id| json!(id),
+            ),
             _ => na.clone(),
         };
         if let Some(result) = a.result {
