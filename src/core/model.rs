@@ -1,3 +1,4 @@
+pub(crate) use crate::contract::{Counts, Fact, Phase, Role, Submission, Work};
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -43,6 +44,7 @@ pub(crate) struct Plan {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Review {
+    pub owner: String,
     pub max_repairs: usize,
     pub groups: Vec<Map<String>>,
     pub repeat: Names,
@@ -83,6 +85,8 @@ pub(crate) struct Step {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Definition {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
     #[serde(flatten)]
     pub operation: Operation,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,7 +441,11 @@ pub(crate) enum RequestKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Chain {
-    pub author: String,
+    pub snapshot: String,
+    pub output: String,
+    pub writers: Names,
+    pub author: Option<String>,
+    pub budget: usize,
     pub verify: String,
     pub candidate: String,
     pub deliver: String,
@@ -524,86 +532,18 @@ pub(crate) struct Queue {
     pub chains: Map<Chain>,
     pub routes: Map<Vec<Phase>>,
     pub audits: Map<Audit>,
-    pub auto_merge: bool,
-    pub implementation: Option<super::source::Implementation>,
-    pub resolve: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Phase {
-    Checkout,
-    Prepare,
-    PrepareBase,
-    PrepareResolve,
-    Author,
-    Capture,
-    Copy,
-    CheckCopy,
-    Execute,
-    AcceptCopy,
-    Inspect,
-    Verify,
-    Commit,
-    Compare,
-    Integrate,
-    Resolve,
-    Seal,
-    Recheck,
-    Confirm,
-    CheckCriteria,
-    CheckTarget,
-    FastForward,
-    FinishUpdate,
-    Cleanup,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Work {
-    pub phase: Phase,
-    pub answers: Map<String>,
-    pub dependencies: Map<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub report: Option<Submission>,
-    pub slot: String,
-    pub base: String,
-    pub target: String,
-    pub source: String,
-    pub candidate: String,
-    pub tree: String,
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Fact {
-    ReadyToSeal,
-    Partial,
-    Changed(String),
-    Obstacle(String),
-    Defect(String),
-    Moved(String),
-    Comparison {
-        target: String,
-        integrated: bool,
-        reusable: bool,
-    },
-    Conflict(String),
-    DependencyConflict(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Submission {
-    pub message: String,
-    pub outputs: Values,
-    pub artifacts: Map<String>,
+    pub settings: Option<crate::contract::Delivery>,
 }
 
 pub(crate) enum Next {
     Finish(Outcome),
     Continue(Work),
     Repair(String, String),
-    Invalidate(String),
+    Accept {
+        base: String,
+        commit: String,
+        message: String,
+    },
     Wait(String),
     Approval {
         subject: String,
@@ -614,7 +554,28 @@ pub(crate) enum Next {
     Resolve(Work, String),
 }
 
-pub(crate) type ProcessRule = fn(&Plan, &Action, &Outcome, &Diagnostics) -> Next;
+type InitialWork = for<'a> fn(
+    &Plan,
+    &dyn Fn(&str) -> &'a Status,
+    &dyn Fn(&str) -> Option<&'a Work>,
+    &str,
+    &Map<Material>,
+    usize,
+) -> Option<Work>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessRule {
+    pub initial: InitialWork,
+    pub assignment: fn(&Plan, &str, Option<Phase>) -> Assignment,
+    pub transition: fn(&Plan, &Action, &Outcome, &Diagnostics) -> Next,
+    pub reject: fn(&Plan, &str, &Work, String) -> Next,
+}
+
+impl Chain {
+    pub fn owner(&self) -> &str {
+        self.author.as_deref().unwrap_or(&self.snapshot)
+    }
+}
 
 impl Plan {
     pub(crate) fn is_call(&self, node: &str) -> bool {
@@ -624,7 +585,7 @@ impl Plan {
         )
     }
 
-    pub(super) fn affected(&self, root: &str) -> Names {
+    pub(crate) fn affected(&self, root: &str) -> Names {
         let mut repeat = Names::from([root.to_owned()]);
         let mut conditional = Names::new();
         loop {

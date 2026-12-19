@@ -1,8 +1,9 @@
+use crate::contract::{Git, Implementation, Integration, Milestone};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-pub(crate) type Map<T> = std::collections::BTreeMap<String, T>;
+pub(crate) use crate::contract::Map;
 pub(crate) type Values = Map<Value>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -15,6 +16,7 @@ pub(crate) struct Project {
     pub notifications: Option<NotificationSettings>,
     #[serde(default)]
     pub sources: Map<Source>,
+    #[serde(default, deserialize_with = "crate::contract::settings")]
     pub git: Option<Git>,
     pub implementation: Option<Implementation>,
     pub integration: Option<Integration>,
@@ -142,7 +144,7 @@ pub(crate) struct Condition {
     pub eq: Value,
 }
 
-pub(super) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, String> {
+pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, String> {
     let raw = toml::from_str::<toml::Value>(text)
         .map_err(|e| format!("{file}: expected TOML: {}", e.message()))?;
 
@@ -202,37 +204,6 @@ pub(crate) struct Source {
     pub workflow: String,
     #[serde(default)]
     pub inputs: Map<Binding>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Git {
-    #[serde(default)]
-    pub auto_merge: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Implementation {
-    pub executor: String,
-    pub prepare: Option<Vec<String>>,
-    pub verify: Vec<String>,
-    #[serde(default)]
-    pub max_repairs: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Integration {
-    pub resolve: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Milestone {
-    #[schemars(range(min = 1))]
-    pub every: usize,
-    pub workflow: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

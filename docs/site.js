@@ -139,9 +139,9 @@ const pin = find('.process-pin')
 const slides = findAll('.slides article')
 const dial = findAll('.dial li')
 const rooms = [
-  { x: 208, y: 396, span: 291, label: 'impl', uses: 'implementation@1' },
+  { x: 208, y: 396, span: 291, label: 'impl', uses: 'spec.author@1' },
   { x: 663, y: 405, span: 283, label: 'architecture ∥ review', uses: 'check = true' },
-  { x: 328, y: 658, span: 271, label: 'verify', uses: 'verification@1' },
+  { x: 328, y: 658, span: 271, label: 'verify', uses: 'git.verify@1' },
   { x: 660, y: 741, span: 299, label: 'deliver', uses: 'git.deliver@1' }
 ]
 const roomMap = find('.rooms')

@@ -12,13 +12,12 @@ maxParallel = 2
 maxRetries = 0
 
 [git]
-autoMerge = true
-
-[implementation]
-executor = "codex"
 prepare = ["npm", "ci"]
 verify = ["vp", "run", "verify"]
 maxRepairs = 2
+
+[implementation]
+executor = "codex"
 
 [integration]
 resolve = "project.resolve@1"
@@ -67,3 +66,6 @@ gpu = 1
 [[milestones]]
 every = 4
 workflow = "audit"
+
+[operations."project.approve@1"]
+kind = "approval"

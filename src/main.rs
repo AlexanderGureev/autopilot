@@ -2,7 +2,9 @@
 
 mod app;
 mod cli;
+mod contract;
 mod core;
+mod development;
 mod git;
 mod installation;
 mod notify;
@@ -22,7 +24,26 @@ use installation::Invocation;
 
 // Execution, replay and Simulation all enter through Session::commit.
 impl app::Session {
-    pub(crate) const PROCESS: app::ProcessRule = app::transition;
+    pub(crate) const PROCESS: app::ProcessRule = app::ProcessRule {
+        initial: development::initial,
+        transition: development::transition,
+        reject: development::reject,
+        assignment: app::Plan::assignment,
+    };
+}
+
+impl app::Catalog {
+    pub(crate) fn read(project: &str, files: &app::Map<String>) -> Result<Self, String> {
+        let catalog = Self::compile(
+            project,
+            files,
+            |p, d| development::register(p, d, app::specs::INSTRUCTION),
+            development::configure,
+            development::routes,
+        )?;
+        catalog.check_sources()?;
+        Ok(catalog)
+    }
 }
 
 fn execute(
@@ -396,7 +417,7 @@ impl app::sources::Adapter {
                 let archived = app::specs::archive(dir);
                 let root = std::path::Path::new(".");
                 let dirs = [dir.as_str(), archived.as_str()];
-                let docs = git::documents(root, base, &dirs).map_err(Error::Git)?;
+                let docs = git::documents(root, base, &dirs).map_err(|e| Error::Git(e.into()))?;
                 let dirty = if first {
                     git::uncommitted(root, &docs, &dirs).map_err(Error::Git)?
                 } else {

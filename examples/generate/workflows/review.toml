@@ -1,0 +1,35 @@
+version = 1
+
+[[nodes]]
+id = "edit"
+uses = "project.edit@1"
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["edit"]
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+
+[[nodes]]
+id = "candidate"
+uses = "git.candidate@1"
+inputs.source = { from = "verify.commit" }
+
+[[nodes]]
+id = "approve"
+uses = "project.approve@1"
+inputs.subject = { from = "candidate.commit" }
+inputs.question = { value = "Включить изменения в результат запуска?" }
+
+[[nodes]]
+id = "ship"
+uses = "git.deliver@1"
+inputs.candidate = { from = "candidate.commit" }
+after = ["approve"]
+
+[outputs]
+commit = { from = "ship.commit" }

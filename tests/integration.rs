@@ -326,6 +326,9 @@ fn controls() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("repro") {
+        return delivery::repro(&Sandbox::new());
+    }
     if std::env::args().nth(1).as_deref() == Some("runtime") {
         managed();
         return;
@@ -339,6 +342,13 @@ fn main() {
         agents(&Sandbox::new());
         return;
     }
+    delivery::invalid_log(&Sandbox::new());
+    delivery::retention();
+    delivery::conflicts();
+    if std::env::args().nth(1).as_deref() == Some("series") {
+        return;
+    }
+    delivery::repro(&Sandbox::new());
     delivery::preflight(&Sandbox::new());
     delivery::protected_checkout(&Sandbox::new());
     delivery::route(&Sandbox::new());

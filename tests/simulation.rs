@@ -59,8 +59,8 @@ fn requests() {
                 "ap get workflows implement",
             ),
             (
-                &["get", "operation", "implementation@1"],
-                "ap get operations implementation@1",
+                &["get", "operation", "spec.author@1"],
+                "ap get operations spec.author@1",
             ),
             (&["get", "plan", "extra"], "ap get plan"),
             (&["get", "unknown"], "get commands"),
@@ -322,7 +322,7 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 7);
+    assert_eq!(list["data"].as_array().unwrap().len(), 8);
     for name in [
         "checks",
         "documents",
@@ -330,6 +330,7 @@ fn examples() {
         "implement",
         "page",
         "implement-heavy",
+        "generate",
         "conditions",
     ] {
         let dir = Sandbox::new();
@@ -349,7 +350,7 @@ fn examples() {
 
             let config: toml::Value = toml::from_str(source).unwrap();
             assert_eq!(config["sources"]["specs"]["workflow"].as_str(), Some(name));
-            assert_eq!(config["git"]["autoMerge"].as_bool(), Some(false));
+            assert_eq!(config["git"]["verify"][0].as_str(), Some("./tools/check"));
         }
 
         let directory = sample["data"]["directory"].as_str().unwrap();
@@ -432,13 +433,13 @@ fn examples() {
                 prepare["data"]["permissions"]
                     .as_str()
                     .unwrap()
-                    .contains("Цель не меняется")
+                    .contains("повтор verify")
             );
             assert!(
                 delivery["data"]["permissions"]
                     .as_str()
                     .unwrap()
-                    .contains("fast-forward")
+                    .contains("журнал запуска")
             );
             assert!(!delivery.to_string().contains("project.report"));
         }
@@ -483,6 +484,12 @@ fn queue_guide() {
         get("workflows", "implement")["example"],
         "autopilot add СПЕКА --workflow implement --dry-run"
     );
+    assert!(
+        get("workflows", "develop")["example"]
+            .as_str()
+            .unwrap()
+            .contains("prompt=")
+    );
     let audit = get("workflows", "audit");
     assert_eq!(audit["direct"], true);
     assert!(audit["assignment"].as_str().unwrap().contains("head"));
@@ -498,7 +505,7 @@ fn queue_guide() {
             include_str!("../examples/development/autopilot.toml")
         ),
     );
-    dir.write("workflows/wrap.toml","version=1\ninputs=['spec','base']\noutputs.commit={from='inner.commit'}\n[[nodes]]\nid='inner'\nuses='wrapped@1'\ninputs.spec={from='input.spec'}\ninputs.base={from='input.base'}");
+    dir.write("workflows/wrap.toml","version=1\ninputs=['spec']\noutputs.commit={from='inner.commit'}\n[[nodes]]\nid='inner'\nuses='wrapped@1'\ninputs.spec={from='input.spec'}");
     assert_eq!(
         get("workflows", "wrap")["example"],
         "autopilot add СПЕКА --workflow wrap --dry-run"
@@ -519,7 +526,7 @@ fn queue_guide() {
     );
     assert!(check["usage"].as_str().unwrap().contains("ap plan"));
 
-    for operation in ["project.arch-review@1", "implementation@1"] {
+    for operation in ["project.arch-review@1", "spec.author@1"] {
         let card = get("operations", operation);
         let continuation = card["continuation"].as_str().unwrap();
         for key in [
@@ -532,15 +539,20 @@ fn queue_guide() {
             assert!(continuation.contains(key));
         }
     }
-    let verify = get("operations", "verification@1");
+    let verify = get("operations", "git.verify@1");
     assert_eq!(verify["inputs"]["subject"]["type"], "string");
-    assert!(verify["example"].as_str().unwrap().contains("impl.tree"));
+    assert!(
+        verify["example"]
+            .as_str()
+            .unwrap()
+            .contains("snapshot.tree")
+    );
     for op in ["git.candidate@1", "git.deliver@1"] {
         assert!(
             get("operations", op)["permissions"]
                 .as_str()
                 .unwrap()
-                .contains("назначение")
+                .contains("SHA")
         );
     }
     let help = dir.cli(&["get", "plan"], 0);
@@ -628,11 +640,13 @@ kind="approval"
 [operations."nested@1"]
 kind="workflow"
 workflow="child"
+[git]
+verify=["verify"]
 "#
         ),
     );
     dir.write("workflows/child.toml", GRAPH);
-    for uses in ["owner@1", "nested@1", "git.deliver@1"] {
+    for uses in ["owner@1", "nested@1", "git.snapshot@1", "git.deliver@1"] {
         check(
             &format!("version=1\n[[nodes]]\nid='a'\nuses='{uses}'\ntimeout='1h'"),
             "a.timeout",
@@ -882,7 +896,7 @@ fn generated_toml() {
     fs::remove_file(dir.root.path().join("workflows/-graph.toml")).unwrap();
     dir.write(
         "workflows/caller.toml",
-        "version=1\ninputs=['spec','base']\nnodes=[]",
+        "version=1\ninputs=['spec']\nnodes=[]",
     );
     let error = dir.cli(&["get", "workflows", "caller"], 2);
     assert!(
@@ -1092,6 +1106,7 @@ fn scenarios() {
         "documents",
         "queue-control",
         "queue-review",
+        "queue-delivery",
         "queue-editions",
         "engine-state",
         "queue-audit",
@@ -1488,7 +1503,7 @@ elsif($args!~/diff|ls-files/){die $args}
             "J1 → J2 → J3 → J4",
             "npm ci",
             "vp run verify",
-            "autoMerge = true",
+            "Приёмка в результат запуска",
         ] {
             assert!(view.contains(fact), "{fact}");
         }

@@ -12,10 +12,14 @@ sub write_file{
     close $f or die;
 }
 die if abs_path($q->{workspace}) ne getcwd();
-if ($q->{nodeId}=~m{/impl$}) {
+if ($q->{nodeId}=~m{/candidate$}) {
+    my $w=$payload->{work};
+    die unless $w->{target} && $w->{source} && $w->{diagnostic};
+    write_file("result.txt", $w->{candidate} ? "one two\n" : "two\n");
+}elsif ($q->{nodeId}=~m{/impl$}) {
     my $instruction=$payload->{assignment}->{instruction};
-    die unless $instruction=~/request\.inputs\.base\b/ && $instruction=~/request\.inputs\.spec\b/;
-    die unless $q->{inputs}->{base} && -f $q->{inputs}->{spec};
+    die unless $instruction=~/request\.inputs\.spec\b/;
+    die unless $payload->{work}->{base} && -f $q->{inputs}->{spec};
 
     my $spec=$q->{inputs}->{spec};
     my ($num)=$spec=~m{/([0-9]+)-};
@@ -31,6 +35,10 @@ if ($q->{nodeId}=~m{/impl$}) {
     rename($spec,$archive) or die;
     $archive=~s/.md$/-log.md/;
     write_file($archive,"# $num. task: лог\nСостояние — выполнена\n## Готовность\n| 1. Код | $verdict | smoke |\n| Общая проверка проекта | OK | verify |\n");
+    if (-f "$ENV{HOME}/invalid-log") {
+        write_file($archive,"\xff");
+        unlink "$ENV{HOME}/invalid-log";
+    }
     write_file("$id.txt",$session);
 }elsif ($q->{nodeId}=~/architecture|performance/){
     die unless -f "$id.txt" && $q->{inputs}->{subject};

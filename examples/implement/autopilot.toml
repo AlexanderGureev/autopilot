@@ -10,8 +10,7 @@ directory = "spec/actual"
 queueWorkspace = "git"
 
 [git]
-autoMerge = false
+verify = ["./tools/check"]
 
 [implementation]
 executor = "codex"
-verify = ["./tools/check"]

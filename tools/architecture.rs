@@ -65,7 +65,7 @@ impl Imports<'_> {
             );
         }
 
-        if owner == "core" {
+        if matches!(owner, "core" | "development" | "contract") {
             if first == "std" {
                 assert!(
                     matches!(
@@ -136,7 +136,7 @@ impl Imports<'_> {
         // below reduces each path to the module that defines the item.
         if matches!(
             self.module,
-            "core::scheduler" | "core::development" | "core::compiler"
+            "core::scheduler" | "development" | "core::compiler"
         ) {
             assert!(
                 !matches!(base.as_slice(), ["core", "engine" | "State" | "decide", ..]),
@@ -153,6 +153,12 @@ impl Imports<'_> {
             );
         }
 
+        if owner == "git" {
+            assert!(
+                !matches!(base.as_slice(), ["app", "specs", ..]),
+                "Git must only supply document facts"
+            );
+        }
         if owner == "process" {
             assert!(
                 !matches!(base.as_slice(), ["app", "steps", "Attempt", ..]),
@@ -211,6 +217,8 @@ impl Imports<'_> {
                         owner == "main"
                             || owner == layer
                             || owner == "app" && layer == "core"
+                            || owner == "core" && layer == "contract"
+                            || owner == "development" && matches!(layer, "core" | "contract")
                             || matches!(
                                 owner,
                                 "git"
@@ -234,7 +242,7 @@ impl Imports<'_> {
     }
 
     fn macro_name(&self, name: &str) {
-        if self.module.starts_with("core") {
+        if self.module.starts_with("core") || self.module == "contract" {
             assert!(
                 !matches!(
                     name,

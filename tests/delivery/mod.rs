@@ -33,7 +33,8 @@ fn setup(s: &Sandbox) {
             "git",
             r#"#!/bin/sh
 case " $* " in
-  *" update-ref refs/autopilot/"*)
+  *" update-ref --no-deref refs/autopilot/bases/"*) ;;
+  *" update-ref --no-deref refs/autopilot/"*)
     if [ -f "$HOME/before-ref" ]; then
         /bin/rm "$HOME/before-ref"
         kill -KILL "$PPID"
@@ -60,20 +61,10 @@ case " $* " in
             echo add >> "$HOME/adds"
         fi
     fi;;
-  *" checkout --no-overwrite-ignore "*)
-    if [ -f "$HOME/stage" ]; then
-        /bin/rm "$HOME/stage"
-        echo STAGED > unrelated
-        /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/git add unrelated || exit $?
-    fi
-    if [ -f "$HOME/late" ]; then
-        /bin/rm "$HOME/late"
-        echo draft > J1.txt
-    fi;;
-  *" update-ref --no-deref --stdin "*)
-    if [ -f "$HOME/divert" ]; then
-       /bin/rm "$HOME/divert"
-       /usr/bin/git switch diversion || exit 1
+  *" worktree remove "*)
+    if [ -f "$HOME/after-accept" ]; then
+        /bin/rm "$HOME/after-accept"
+        kill -KILL "$PPID"; exit 1
     fi;;
 esac
 
@@ -86,34 +77,22 @@ case " $* " in
         /bin/rm "$HOME/crash-checkout"
         kill -KILL "$PPID"
      fi;;
-  *" checkout --no-overwrite-ignore "*)
-     if [ -f "$HOME/crash-partial" ]; then
-        /bin/rm "$HOME/crash-partial"
-        kill -KILL "$PPID"
-        # Hold the inherited index lease until the first recovery attempt.
-        count=0
-        while [ ! -e "$HOME/release-checkout" ] && [ "$count" -lt 200 ]; do
-            /bin/sleep 0.05
-            count=$((count + 1))
-        done
-        exec 0</dev/null
-        /usr/bin/touch "$HOME/checkout-exited"
-     fi;;
-  *" update-ref refs/autopilot/"*)
-     if [ -f "$HOME/deny-commit" ] && [ "$(/usr/bin/git cat-file -t "$7")" = commit ]; then
+  *" update-ref --no-deref refs/autopilot/bases/"*) ;;
+  *" update-ref --no-deref refs/autopilot/"*)
+     if [ -f "$HOME/deny-commit" ] && [ "$(/usr/bin/git cat-file -t "$8")" = commit ]; then
        read location < "$HOME/deny-commit"
        /bin/mkdir "$location" || exit 1
        /bin/rm "$HOME/deny-commit"
      fi
-     if [ -f "$HOME/crash-commit" ] && [ "$(/usr/bin/git cat-file -t "$7")" = commit ]; then
+     if [ -f "$HOME/crash-commit" ] && [ "$(/usr/bin/git cat-file -t "$8")" = commit ]; then
        /bin/rm "$HOME/crash-commit"
        kill -KILL "$PPID"
      fi;;
-  *" update-ref --no-deref --stdin "*)
-     if [ -f "$HOME/crash-delivery" ]; then
-       /bin/rm "$HOME/crash-delivery"
-       kill -KILL "$PPID"
-     fi;;
+  *" update-ref --no-deref -d refs/autopilot/"*)
+    if [ -f "$HOME/crash-clean" ]; then
+        /bin/rm "$HOME/crash-clean"
+        kill -KILL "$PPID"; exit 1
+    fi;;
 esac
 exit 0
 "#,
@@ -292,33 +271,61 @@ pub(super) fn route(s: &Sandbox) {
     assert!(more.contains("Изменения записаны") && more.contains("сразу выдать"));
     assert_eq!(s.cli(&["queue"], 0)["runId"], id);
     assert_eq!(s.cli(&["run"], 3)["runId"], id);
+    git(s, &["switch", "-c", "diversion"]);
     s.write("J1.txt", "owner content");
+    s.write("unrelated", "staged");
+    git(s, &["add", "unrelated"]);
     s.write("unrelated", "draft");
+    let index = git(s, &["write-tree"]);
     fs::write(s.home.path().join("go"), "").unwrap();
-    let (stdout, stderr) = run.streams(3);
-    assert!(stderr.contains("refs/heads/AIS-20"));
-    let held: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(held["runId"], id);
-    let why = s.cli(&["inspect", "J1/deliver"], 0);
-    assert!(why.to_string().contains("J1.txt"), "{why}");
+    let done: Value = serde_json::from_str(&run.wait(0)).unwrap();
+    let status = &done["data"]["status"];
+    let head = status["gitResult"]["resultSha"].as_str().unwrap();
+    assert_eq!(status["gitResult"]["baseSha"], base);
+    assert_eq!(status["gitResult"]["complete"], true);
+    assert_eq!(
+        status["jobs"][2]["base"]["outputs"]["base"]["value"],
+        status["jobs"][1]["accepted"]["candidateSha"]
+    );
+    for i in 1..=3 {
+        assert_eq!(
+            git(s, &["show", &format!("{head}:J{i}.txt")]),
+            format!("session-J{i}/impl")
+        );
+        let node = format!("J{i}/impl");
+        assert_eq!(done["data"]["state"]["attempts"][node], 1);
+    }
+    assert_eq!(
+        git(s, &["ls-tree", "-r", "--name-only", head, "spec/archive"])
+            .lines()
+            .count(),
+        6
+    );
+    assert_eq!(
+        git(s, &["rev-list", "--count", "--first-parent", head]),
+        "4"
+    );
+    assert_eq!(git(s, &["rev-parse", "main"]), base);
+    assert_eq!(git(s, &["rev-parse", "other"]), base);
     assert_eq!(git(s, &["rev-parse", "HEAD"]), owner);
-    let candidate = &held["data"]["state"]["nodes"]["J1/candidate"]["outputs"]["commit"]["value"];
-    git(s, &["cat-file", "-e", candidate.as_str().unwrap()]);
-    let work = fs::read_to_string(s.home.path().join("J1")).unwrap();
-    assert!(git(s, &["-C", &work, "status", "--short"]).contains("010-one.md"));
+    assert_eq!(git(s, &["branch", "--show-current"]), "diversion");
+    assert_eq!(git(s, &["write-tree"]), index);
+    assert_eq!(git(s, &["show", ":unrelated"]), "staged");
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("unrelated")).unwrap(),
+        "draft"
+    );
     assert_eq!(
         fs::read_to_string(s.root.path().join("J1.txt")).unwrap(),
         "owner content"
     );
-    // The same obstruction remains protected when it becomes ignored.
-    s.write(".git/info/exclude", "J1.txt\n");
-    s.cli(&["resume", "--run", id], 3);
-    assert_eq!(git(s, &["rev-parse", "HEAD"]), owner);
     assert_eq!(
-        fs::read_to_string(s.root.path().join("J1.txt")).unwrap(),
-        "owner content"
+        fs::read_to_string(foreign.join("note")).unwrap(),
+        "preserve"
     );
-    s.write(".git/info/exclude", "");
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 2);
+    assert!(git(s, &["branch", "--list", "autopilot/*"]).is_empty());
+    git(s, &["switch", "AIS-20"]);
 
     let logs = s.cli(&["logs", "J1", "--tail", "2"], 0);
     let rows = logs["data"].as_array().unwrap();
@@ -340,80 +347,11 @@ pub(super) fn route(s: &Sandbox) {
         assert_eq!(s.cli(&["inspect", name], 0)["data"]["jobId"], "J1");
     }
 
-    fs::remove_file(s.root.path().join("J1.txt")).unwrap();
-    let extra = format!("refs/autopilot/autopilot/{id}/J1-0/foreign");
-    git(s, &["update-ref", &extra, &base]);
-    git(s, &["add", "unrelated"]);
-    let staged = s.cli(&["resume", "--run", id], 3);
-    assert!(
-        staged["data"]["status"]["attention"]
-            .to_string()
-            .contains("staged")
-    );
-    assert_eq!(git(s, &["diff", "--cached", "--name-only"]), "unrelated");
-    git(s, &["restore", "--staged", "unrelated"]);
-    git(s, &["branch", "diversion"]);
-    fs::write(s.home.path().join("divert"), "").unwrap();
-    s.cli(&["resume", "--run", id], 3);
-    assert_eq!(
-        git(s, &["rev-parse", "diversion"]),
-        owner,
-        "foreign checkout updated"
-    );
-    git(s, &["switch", "AIS-20"]);
-    let done = s.cli(&["resume", "--run", id], 0);
-    assert_eq!(
-        done["data"]["state"]["nodes"]["J1/deliver"]["outputs"]["commit"]["value"],
-        *candidate
-    );
-    let trace = done["data"]["history"].as_array().unwrap();
-    for i in 1..=3 {
-        let id = format!("J{i}");
-        assert_eq!(
-            fs::read_to_string(s.root.path().join(format!("{id}.txt"))).unwrap(),
-            format!("session-{id}/impl")
-        );
-        assert_eq!(
-            trace
-                .iter()
-                .filter(|r| r["event"]["diagnostics"]["session"] == format!("session-{id}/impl"))
-                .count(),
-            1
-        );
-        let sha =
-            done["data"]["state"]["nodes"][format!("{id}/deliver")]["outputs"]["commit"]["value"]
-                .as_str()
-                .unwrap();
-        assert_eq!(
-            git(s, &["rev-list", "HEAD"])
-                .lines()
-                .filter(|line| line == &sha)
-                .count(),
-            1
-        );
-    }
-    assert_eq!(git(s, &["rev-parse", "main"]), base);
-    assert_eq!(git(s, &["rev-parse", "other"]), base);
-    assert_eq!(git(s, &["rev-parse", &extra]), base);
-    assert_eq!(
-        git(s, &["rev-list", "--count", "--first-parent", "HEAD"]),
-        "5"
-    );
-    git(s, &["merge-base", "--is-ancestor", &owner, "HEAD"]);
-    assert_eq!(git(s, &["ls-files", "spec/archive"]).lines().count(), 6);
-    assert!(git(s, &["diff", "--cached", "--name-only"]).is_empty());
-    assert_eq!(git(s, &["status", "--porcelain"]), "?? unrelated");
-    assert_eq!(
-        fs::read_to_string(foreign.join("note")).unwrap(),
-        "preserve"
-    );
-    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 2);
-    assert!(git(s, &["branch", "--list", "autopilot/*"]).is_empty());
     assert_eq!(s.cli(&["status"], 0)["data"]["state"], "succeeded");
-
     super::terminal::completed_queue(s);
 }
 
+// Only the actual executable search path can expose a missing program.
 pub(super) fn preflight(s: &Sandbox) {
     setup(s);
     // Only the real command adapter can leave this side effect before a
@@ -505,11 +443,6 @@ after = ["first"]
 // files, particularly those created between the final check and the write.
 pub(super) fn protected_checkout(s: &Sandbox) {
     setup(s);
-    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
-    s.write(
-        "autopilot.toml",
-        &cfg.replace("autoMerge = true", "autoMerge = false"),
-    );
     s.write(
         "spec/actual/010-one.md",
         "# 010. task\n## Критерии готовности\n1. [владелец] Код\n",
@@ -542,61 +475,32 @@ pub(super) fn protected_checkout(s: &Sandbox) {
     fs::rename(&slot, s.home.path().join("foreign")).unwrap();
     s.cli(&["resume", "--run", run], 3);
 
-    for subject in ["accept-criteria", "deliver"] {
-        let inbox = s.cli(&["inbox"], 0);
-        assert_eq!(inbox["data"][0]["subject"], subject);
-        let question = inbox["data"][0]["requestId"].as_str().unwrap();
-        assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
-        s.cli(&["answer", question, "--approve"], 0);
-        if subject == "accept-criteria" {
-            s.cli(&["resume", "--run", run], 3);
-        }
-    }
-
-    let draft = s.root.path().join("J1.txt");
-    s.write(".git/info/exclude", "J1.txt\n");
-    s.write("J1.txt", "draft\n");
-
-    for late in [false, true] {
-        if late {
-            fs::write(s.home.path().join("late"), "").unwrap();
-        }
-
-        let held = s.cli(&["resume", "--run", run], 3);
-        assert!(
-            held["data"]["status"]["attention"]
-                .to_string()
-                .contains("J1.txt")
-        );
-        assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
-        assert_eq!(git(s, &["diff", "--cached", "--name-only"]), "");
-        assert_eq!(fs::read_to_string(&draft).unwrap(), "draft\n");
-        fs::remove_file(&draft).unwrap();
-    }
-
-    // A second real Git writer races the final checkout after all early checks.
-    fs::write(s.home.path().join("stage"), "").unwrap();
-    s.cli(&["resume", "--run", run], 3);
-    assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
-    assert_eq!(git(s, &["diff", "--cached", "--name-only"]), "");
+    let inbox = s.cli(&["inbox"], 0);
+    assert_eq!(inbox["data"][0]["subject"], "accept-criteria");
+    let question = inbox["data"][0]["requestId"].as_str().unwrap();
+    s.write("J1.txt", "draft");
+    s.cli(&["answer", question, "--approve"], 0);
+    let done = s.cli(&["resume", "--run", run], 0);
+    let head = done["data"]["status"]["gitResult"]["resultSha"]
+        .as_str()
+        .unwrap();
     assert_eq!(
-        fs::read_to_string(s.root.path().join("unrelated")).unwrap(),
-        "STAGED\n"
+        git(s, &["show", &format!("{head}:J1.txt")]),
+        "session-J1/impl"
+    );
+    assert_eq!(git(s, &["rev-parse", "HEAD"]), old);
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("J1.txt")).unwrap(),
+        "draft"
     );
     assert!(s.root.path().join("spec/actual/010-one.md").exists());
-    assert!(!draft.exists());
-    assert!(!s.root.path().join(".git/index.lock").exists());
-
-    s.cli(&["resume", "--run", run], 0);
-    assert_eq!(fs::read_to_string(draft).unwrap(), "session-J1/impl");
-    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "3");
 }
 
 // SQLite cannot atomically move Git refs. Kill after the real effect but
 // before a receipt is available and race two new drivers on the same DB.
 pub(super) fn crash(s: &Sandbox) {
     setup(s);
-    for f in ["go", "crash-checkout", "crash-commit", "crash-partial"] {
+    for f in ["go", "crash-checkout", "crash-commit"] {
         fs::write(s.home.path().join(f), "").unwrap();
     }
     let added = s.cli(&["add", "one"], 0);
@@ -684,39 +588,6 @@ pub(super) fn crash(s: &Sandbox) {
     let unrelated = "no-tools/\n# unrelated owner draft\n";
     s.write(".gitignore", unrelated);
     let resume = ["resume", "--run", id, "--json"];
-    let mut partial = s.start(&resume);
-    partial.wait_for_exit();
-    assert!(!s.home.path().join("crash-partial").exists());
-    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
-    let still_live = s.cli(&["resume", "--run", id], 1);
-    assert!(
-        still_live["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("still in use")
-    );
-    assert!(s.root.path().join(".git/index.lock").exists());
-    assert!(git(s, &["diff", "--cached", "--name-only"]).is_empty());
-
-    fs::write(s.home.path().join("release-checkout"), "").unwrap();
-    until(|| s.home.path().join("checkout-exited").exists());
-
-    let held = s.cli(&["resume", "--run", id], 3);
-    assert!(git(s, &["diff", "--cached", "--name-only"]).contains("J1.txt"));
-    assert!(!s.root.path().join(".git/index.lock").exists());
-    let request = held["data"]["status"]["attention"][0]["requestId"]
-        .as_str()
-        .unwrap();
-    assert_eq!(
-        s.cli(&["show", request, "--run", id], 0)["data"]["subject"],
-        "finish-delivery"
-    );
-    s.cli(&["answer", request, "--approve", "--run", id], 0);
-    fs::write(s.home.path().join("crash-delivery"), "").unwrap();
-    let mut delivery = s.start(&resume);
-    delivery.wait_for_exit();
-    assert!(!s.home.path().join("crash-delivery").exists());
-
     let first = s.start(&resume);
     let second = s.start(&resume);
     for mut inv in [first, second] {
@@ -727,22 +598,19 @@ pub(super) fn crash(s: &Sandbox) {
     }
     assert_eq!(s.cli(&["status"], 0)["data"]["state"], "succeeded");
     assert!(!s.root.path().join(".git/index.lock").exists());
-    assert_eq!(git(s, &["rev-list", "--count", "--all"]), "2");
-    assert_eq!(
-        git(s, &["reflog", "show", "--format=%H", "main"])
-            .lines()
-            .count(),
-        2
-    );
+    let summary = s.cli(&["status"], 0);
+    let result = summary["data"]["gitResult"]["resultSha"].as_str().unwrap();
+    assert_eq!(git(s, &["rev-list", "--count", result]), "2");
+    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
     assert_eq!(
         fs::read_to_string(s.root.path().join(".gitignore")).unwrap(),
         unrelated
     );
-    assert_eq!(git(s, &["diff", "--name-only"]), ".gitignore");
-    let history = s.start(&["events", "--run", id, "--json"]).wait(0);
-    assert_eq!(history.matches("\"type\":\"reconciled\"").count(), 4);
-    assert!(s.root.path().join("spec/archive/010-one-log.md").exists());
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(
+        git(s, &["show", &format!("{result}:J1.txt")]),
+        "session-J1/impl"
+    );
 }
 
 pub(super) fn diagnostics(s: &Sandbox) {
@@ -892,7 +760,7 @@ pub(super) fn lost_receipt(s: &Sandbox) {
     let result = s.cli(&["resume", "--run", id], 0);
     assert_eq!(detail()["outcome"]["status"], "completed");
     assert_eq!(result["data"]["state"]["attempts"]["J1/verify"], 4);
-    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(git(s, &["rev-list", "--count", "HEAD"]), "1");
 }
 
 // Force recovery to consult real refs twice. The second read is behind
@@ -961,7 +829,7 @@ argv=["/bin/sh","-c",'echo $$ > "$HOME/live"; exec /bin/sleep 45']
         result["data"]["status"]["unknown"]["J2/slow"],
         "J2:J2/slow:1"
     );
-    assert_eq!(result["data"]["state"]["attempts"]["J1/impl"], 4);
+    assert_eq!(result["data"]["state"]["attempts"]["J1/snapshot"], 2);
 }
 
 // Only the filesystem can replace the worktree name while the author
@@ -985,4 +853,392 @@ pub(super) fn swapped(s: &Sandbox) {
         result["error"]
     );
     assert!(fs::read_dir(path).unwrap().next().is_none());
+}
+
+// An identical external A → C reflog must not decide whether H → B was accepted.
+// Interrupt on both sides of SQLite acceptance using real Git children.
+pub(super) fn repro(s: &Sandbox) {
+    for accepted in [false, true] {
+        let other = Sandbox::new();
+        let s = if accepted { &other } else { s };
+        setup(s);
+        let text =
+            fs::read_to_string(s.root.path().join("workflows/implement-heavy.toml")).unwrap();
+        s.write("workflows/implement-heavy.toml",&format!("{text}\n[[nodes]]\nid='optional'\nuses='project.report@1'\ninputs.topic={{value='note'}}\nwhen={{from='architecture.accepted',eq=true}}"));
+        s.cli(
+            &["add", "one", "--workflow", "implement-heavy", "--dry-run"],
+            0,
+        );
+        let home = s.home.path();
+        fs::write(home.join("go"), "").unwrap();
+        fs::write(
+            home.join(if accepted {
+                "after-accept"
+            } else {
+                "crash-commit"
+            }),
+            "",
+        )
+        .unwrap();
+        let cfg=fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap().replace("maxRepairs = 2","maxRepairs = 0").replace(r#"["/usr/bin/git", "rev-parse", "HEAD"]"#,r#"["/bin/sh", "-c", 'test ! -f "$HOME/reject" && test x$(/usr/bin/git log -1 --format=%s | /usr/bin/cut -d" " -f1) != xexternal']"#);
+        s.write("autopilot.toml", &cfg);
+        let a = git(s, &["rev-parse", "HEAD"]);
+        let add = s.cli(&["add", "one"], 0);
+        let id = add["runId"].as_str().unwrap();
+        let mut run = s.start(&["run", "--json"]);
+        assert!(run.wait_for_exit().code().is_none());
+        let b = git(s, &["rev-list", "--all", "--max-count=1", "--topo-order"]);
+        assert_ne!(b, a);
+        let c = git(
+            s,
+            &[
+                "commit-tree",
+                &format!("{b}^{{tree}}"),
+                "-p",
+                &b,
+                "-m",
+                "external C",
+            ],
+        );
+        git(s, &["update-ref", "refs/heads/main", &c]);
+        fs::write(home.join("reject"), "").unwrap();
+        let status = s.cli(&["status", "--run", id], 0);
+        assert_eq!(
+            status["data"]["gitResult"]["resultSha"],
+            if accepted {
+                Value::String(b.clone())
+            } else {
+                Value::Null
+            }
+        );
+        let p = s.cli(&["resume", "--run", id], if accepted { 0 } else { 1 });
+        let series = &p["data"]["status"]["gitResult"];
+        assert_eq!(
+            series["resultSha"],
+            if accepted {
+                Value::String(b.clone())
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(series["baseSha"], a);
+        assert_eq!(series["complete"], accepted);
+        assert_eq!(git(s, &["rev-parse", "HEAD"]), c);
+        assert_eq!(
+            p["data"]["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["changes"]["J1/deliver"]["status"] == "succeeded")
+                .count(),
+            usize::from(accepted)
+        );
+    }
+}
+
+fn generate(s: &Sandbox) {
+    setup(s);
+    s.copy("examples/generate");
+    for name in ["audit", "report", "implement-heavy"] {
+        fs::remove_file(s.root.path().join(format!("workflows/{name}.toml"))).unwrap();
+    }
+    fs::create_dir(s.root.path().join("tools")).unwrap();
+    for tool in ["generate", "check"] {
+        let path = format!("tools/{tool}");
+        fs::copy(
+            format!("examples/generate/{path}"),
+            s.root.path().join(path),
+        )
+        .unwrap();
+    }
+}
+
+fn git_fails(s: &Sandbox, args: &[&str]) {
+    assert!(
+        !Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", s.home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(s.root.path())
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "{args:?}"
+    );
+}
+
+// Git alone exposes unreachable tree collection and compare-and-delete refs.
+pub(super) fn retention() {
+    for flow in ["generate", "review", "trees"] {
+        let s = &Sandbox::new();
+        generate(s);
+        let body = include_str!("../../examples/generate/workflows/review.toml")
+            .replace(
+                "inputs.subject = { from = \"candidate.commit\" }",
+                "inputs.subject = { from = \"snapshot.tree\" }",
+            )
+            .replace("id = \"verify\"", "id = \"verify\"\nafter=['approve']");
+        s.write("workflows/trees.toml", &body);
+        git(s, &["add", "-A"]);
+        git(s, &["commit", "-m", "fixture"]);
+        let a = git(s, &["rev-parse", "HEAD"]);
+        let add = s.cli(&["add", "--workflow", flow], 0);
+        let id = add["runId"].as_str().unwrap();
+        let done = if flow == "generate" {
+            fs::write(s.home.path().join("before-ref"), "").unwrap();
+            assert!(s.start(&["run"]).wait_for_exit().code().is_none());
+            s.cli(&["resume", "--run", id], 3);
+            let inbox = s.cli(&["inbox"], 0);
+            s.cli(
+                &[
+                    "answer",
+                    inbox["data"][0]["requestId"].as_str().unwrap(),
+                    "--approve",
+                ],
+                0,
+            );
+            s.cli(&["resume", "--run", id], 0)
+        } else {
+            let waiting = s.cli(&["run"], 3);
+            let question = s.cli(&["inbox"], 0);
+            let key = question["data"][0]["requestId"].as_str().unwrap();
+            let tree = waiting["data"]["state"]["nodes"]["J1/snapshot"]["outputs"]["tree"]["value"]
+                .as_str()
+                .unwrap();
+            if flow == "trees" {
+                assert!(waiting["data"]["state"]["nodes"]["J1/verify"]["outputs"].is_null());
+                let name = git(
+                    s,
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)",
+                        &format!("refs/autopilot/{id}/"),
+                    ],
+                );
+                assert_eq!(git(s, &["rev-parse", &name]), tree);
+                git_fails(s, &["switch", &name]);
+                git(s, &["gc", "--prune=now"]);
+                let viewer = s.home.path().join("view");
+                let view = viewer.to_str().unwrap();
+                git(s, &["worktree", "add", "--detach", view, &a]);
+                git(
+                    s,
+                    &[
+                        "-C",
+                        view,
+                        "restore",
+                        "--worktree",
+                        "--source",
+                        tree,
+                        "--",
+                        ".",
+                    ],
+                );
+                assert_eq!(
+                    fs::read_to_string(viewer.join("result.txt")).unwrap(),
+                    "Generated by the project\n"
+                );
+                git(s, &["worktree", "remove", "--force", view]);
+                git(s, &["update-ref", &name, &a, tree]);
+                s.cli(&["answer", key, "--approve"], 0);
+                let blocked = s.cli(&["resume", "--run", id], 1);
+                assert!(blocked.to_string().contains("unconfirmed reference"));
+                assert_eq!(
+                    s.cli(&["status"], 0)["data"]["gitResult"]["resultSha"],
+                    Value::Null
+                );
+                git(s, &["update-ref", &name, tree, &a]);
+            } else {
+                s.cli(&["answer", key, "--approve"], 0);
+            }
+            s.cli(&["resume", "--run", id], 0)
+        };
+        let status = &done["data"]["status"];
+        let b = status["gitResult"]["resultSha"].as_str().unwrap();
+        assert_ne!(b, a);
+        assert_eq!(git(s, &["rev-parse", "HEAD"]), a);
+        assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+        git(s, &["gc", "--prune=now"]);
+        assert_eq!(git(s, &["diff", "--name-only", &a, b]), "result.txt");
+        assert_eq!(
+            git(s, &["show", &format!("{b}:result.txt")]),
+            "Generated by the project"
+        );
+        assert_eq!(
+            status["jobs"][0]["accepted"]["diff"],
+            format!(
+                "git --no-replace-objects --attr-source={b} diff --no-renames --no-ext-diff --no-textconv {a} {b} --"
+            )
+        );
+        assert!(
+            s.start(&["clean", "--run", id, "--dry-run"])
+                .wait(0)
+                .contains(&format!("git branch ИМЯ {b}"))
+        );
+        git(s, &["branch", "saved", b]);
+        if flow == "review" {
+            git(s, &["commit", "--allow-empty", "-m", "independent"]);
+            git_fails(s, &["merge", "--ff-only", b]);
+        } else {
+            git(s, &["merge", "--ff-only", b]);
+            assert_eq!(git(s, &["rev-parse", "HEAD"]), b);
+        }
+        if flow == "trees" {
+            fs::write(s.home.path().join("crash-clean"), "").unwrap();
+            assert!(
+                s.start(&["clean", "--run", id])
+                    .wait_for_exit()
+                    .code()
+                    .is_none()
+            );
+        }
+        assert!(
+            s.start(&["clean", "--run", id, "--dry-run"])
+                .wait(0)
+                .contains(&format!("git branch ИМЯ {b}"))
+        );
+        s.cli(&["clean", "--run", id], 0);
+        assert!(git(s, &["for-each-ref", "refs/autopilot/"]).is_empty());
+        assert_eq!(git(s, &["rev-parse", "saved"]), b);
+    }
+}
+
+// The Git merge index and the final bytes on the verified SHA are real.
+pub(super) fn conflicts() {
+    for automatic in [false, true] {
+        let s = &Sandbox::new();
+        generate(s);
+        let home = s.home.path();
+        let mut project = include_str!("../../examples/generate/autopilot.toml")
+            .replace("[execution]", "[execution]\nmaxParallel=2");
+        if automatic {
+            project = project.replace("[git]", "[git]\nmaxRepairs=2");
+            project.push_str("\n[integration]\nresolve='resolve@1'\n[operations.'resolve@1']\nkind='agent'\nexecutor='codex'\ninstruction='resolve'");
+        }
+        s.write("autopilot.toml", &project);
+        s.write("result.txt", "original\n");
+        s.write(
+            "tools/generate",
+            r#"#!/bin/sh
+set -eu
+case "$PWD" in */J1-*/author) edit=one;; *) edit=two;; esac
+echo "$edit" > result.txt
+echo "$PWD" > "$HOME/$edit"
+while ! test -f "$HOME/go"; do /bin/sleep 0.05; done
+"#,
+        );
+        s.write(
+            "tools/check",
+            r#"#!/bin/sh
+set -eu
+if /usr/bin/git rev-parse --verify -q HEAD^2 >/dev/null; then
+    echo "$(/usr/bin/git rev-parse HEAD)" >> "$HOME/checked"
+    test "$(/bin/cat result.txt)" = 'one two'
+else
+    /usr/bin/grep -Eq '^(one|two)$' result.txt
+fi
+"#,
+        );
+        git(s, &["add", "-A"]);
+        git(s, &["commit", "-m", "conflict"]);
+        let a = git(s, &["rev-parse", "HEAD"]);
+        let added = s.cli(&["add", "--workflow", "generate"], 0);
+        let id = added["runId"].as_str().unwrap();
+        s.cli(&["add", "--workflow", "generate"], 0);
+        let mut run = s.start(&["run", "--json"]);
+        run.wait_until(|child| {
+            assert!(child.try_wait().unwrap().is_none());
+            home.join("one").exists() && home.join("two").exists()
+        });
+        assert_ne!(
+            fs::read_to_string(home.join("one")).unwrap(),
+            fs::read_to_string(home.join("two")).unwrap()
+        );
+        fs::write(home.join("go"), "").unwrap();
+        let result: Value = serde_json::from_str(&run.wait(if automatic { 0 } else { 3 })).unwrap();
+        let done = if automatic {
+            result
+        } else {
+            let h = &result["data"]["status"]["gitResult"]["resultSha"];
+            assert_ne!(h, &a);
+            let mut result = result.clone();
+            for value in ["two", "one two"] {
+                let request = result["data"]["state"]["requests"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .unwrap();
+                assert_eq!(request["subject"], "recheck-integration");
+                let dir = std::path::Path::new(request["workspace"].as_str().unwrap());
+                assert_eq!(result["data"]["status"]["gitResult"]["resultSha"], *h);
+                assert_eq!(
+                    git(s, &["show", &format!("{}:result.txt", h.as_str().unwrap())]),
+                    "one"
+                );
+                fs::write(dir.join("result.txt"), format!("{value}\n")).unwrap();
+                s.cli(
+                    &[
+                        "answer",
+                        request["requestId"].as_str().unwrap(),
+                        "--approve",
+                    ],
+                    0,
+                );
+                result = s.cli(&["resume", "--run", id], if value == "two" { 3 } else { 0 });
+            }
+            result
+        };
+        let status = &done["data"]["status"];
+        let b = status["gitResult"]["resultSha"].as_str().unwrap();
+        let verified = fs::read_to_string(home.join("checked")).unwrap();
+        let acceptance = &status["jobs"][1]["accepted"];
+        assert_eq!(
+            acceptance["resolution"],
+            if automatic { "agent" } else { "manual" }
+        );
+        assert_eq!(
+            acceptance["conflictPaths"],
+            serde_json::json!(["result.txt"])
+        );
+        if status["gitResult"]["unavailable"].is_null() {
+            assert_eq!(status["gitResult"]["additions"], 1);
+            assert_eq!(status["gitResult"]["deletions"], 1);
+            assert_eq!(acceptance["filesChanged"], 1);
+        }
+        assert_eq!(verified.lines().count(), 2);
+        assert_ne!(verified.lines().next().unwrap(), b);
+        assert_eq!(verified.lines().last().unwrap(), b);
+        assert_eq!(git(s, &["show", &format!("{b}:result.txt")]), "one two");
+        assert_eq!(git(s, &["rev-parse", "HEAD"]), a);
+        assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+        assert_eq!(status["jobs"][1]["base"]["outputs"]["base"]["value"], a);
+        assert_eq!(
+            status["jobs"][1]["accepted"]["baseSha"],
+            status["jobs"][0]["accepted"]["candidateSha"]
+        );
+        assert!(done["data"]["history"].to_string().contains("result.txt"));
+    }
+}
+
+// Only an actual Git blob can carry a malformed Markdown byte sequence.
+pub(super) fn invalid_log(s: &Sandbox) {
+    setup(s);
+    let home = s.home.path();
+    for name in ["go", "invalid-log"] {
+        fs::write(home.join(name), "").unwrap();
+    }
+    let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    s.write(
+        "autopilot.toml",
+        &cfg.replace("maxRepairs = 2", "maxRepairs = 0"),
+    );
+    s.cli(&["add", "one"], 0);
+    let result = s.cli(&["run"], 1);
+    let state = &result["data"]["state"];
+    assert_eq!(state["attempts"]["J1/impl"], 1, "{result}");
+    assert!(state["nodes"]["J1/impl"].to_string().contains("UTF-8"));
+    assert!(state["attempts"]["J1/verify"].is_null());
 }

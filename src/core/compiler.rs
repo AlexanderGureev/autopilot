@@ -5,6 +5,25 @@ use super::ports::{segment, validate_schema, validate_value};
 use super::source::{Binding, Condition, Declaration, Project, Workflow, parse};
 
 impl Definition {
+    pub fn local(inputs: &[&str], outputs: &[&str], description: &str, role: Option<Role>) -> Self {
+        let schema = json!({"type":"string","minLength":1});
+        Self {
+            role,
+            description: Some(description.into()),
+            operation: Operation::Local,
+            contract: Contract {
+                inputs: inputs
+                    .iter()
+                    .map(|&s| (s.into(), InputSchema::Single(schema.clone())))
+                    .collect(),
+                outputs: outputs
+                    .iter()
+                    .map(|&s| (s.into(), schema.clone()))
+                    .collect(),
+            },
+        }
+    }
+
     pub fn can_check(&self) -> bool {
         matches!(
             self.operation,
@@ -19,6 +38,8 @@ impl Definition {
 }
 
 pub(crate) struct Catalog {
+    pub configure: fn(&Catalog, &mut Plan, &mut Queue, &Map<Names>) -> Result<(), String>,
+    pub routes: fn(&mut Plan),
     pub config: Project,
     pub notifications: Notifications,
     pub sources: Sources,
@@ -146,7 +167,9 @@ impl Catalog {
     pub(crate) fn compile(
         project: &str,
         files: &Map<String>,
-        instruction: &str,
+        register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
+        configure: fn(&Catalog, &mut Plan, &mut Queue, &Map<Names>) -> Result<(), String>,
+        routes: fn(&mut Plan),
     ) -> Result<Self, String> {
         let sources = Sources {
             project: project.into(),
@@ -163,6 +186,8 @@ impl Catalog {
         }
 
         let mut catalog = Self {
+            configure,
+            routes,
             notifications: notifications(&project)
                 .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
             config: project.clone(),
@@ -171,7 +196,6 @@ impl Catalog {
             graphs: Map::new(),
         };
 
-        let mut pending = super::development::supplied(&project)?;
         for (uses, decl) in project.operations {
             let Some((name, version)) = uses.split_once('@') else {
                 return Err(format!("autopilot.toml: expected name@version, got {uses}"));
@@ -184,19 +208,10 @@ impl Catalog {
             let def =
                 definition(decl).map_err(|e| format!("autopilot.toml operations.{uses}: {e}"))?;
 
-            if let Operation::Workflow { workflow } = &def.operation
-                && !files.contains_key(workflow)
-                && !pending.contains_key(workflow)
-            {
-                return Err(format!(
-                    "autopilot.toml {uses}: missing workflows/{workflow}.toml"
-                ));
-            }
-
             catalog.definitions.insert(uses, def);
         }
 
-        super::development::register(&catalog.config, &mut catalog.definitions, instruction)?;
+        let mut pending = register(&catalog.config, &mut catalog.definitions)?;
         for (name, text) in files {
             let file = format!("workflows/{name}.toml");
             let source: Workflow = parse(&file, text)?;
@@ -207,7 +222,18 @@ impl Catalog {
                 ));
             }
 
-            pending.insert(name.clone(), source);
+            if pending.insert(name.clone(), source).is_some() {
+                return Err(format!("{file}: workflow name already registered"));
+            }
+        }
+        for (uses, def) in &catalog.definitions {
+            if let Operation::Workflow { workflow } = &def.operation
+                && !pending.contains_key(workflow)
+            {
+                return Err(format!(
+                    "autopilot.toml {uses}: missing workflows/{workflow}.toml"
+                ));
+            }
         }
 
         // Resolve the contracts of callees before checking their callers.
@@ -314,10 +340,8 @@ impl Catalog {
                     Operation::Command { .. }
                         | Operation::External { .. }
                         | Operation::Agent { .. }
-                ) && !matches!(
-                    node.uses.as_str(),
-                    super::development::VERIFY | super::development::CANDIDATE
-                ) {
+                ) && !def.role.is_some_and(Role::timed)
+                {
                     return Err(format!("{id}.timeout requires a managed program"));
                 }
                 let ms = duration_ms(value).ok_or_else(|| {
@@ -464,7 +488,7 @@ impl Catalog {
         self.graphs[name].source.nodes.iter().any(|node| {
             match &self.definitions[&node.uses].operation {
                 Operation::Workflow { workflow } => self.requires_assignment(workflow),
-                _ => super::development::assigned(&node.uses),
+                _ => self.definitions[&node.uses].role.is_some(),
             }
         })
     }
@@ -503,7 +527,11 @@ impl Catalog {
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
         approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
         reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
-        super::development::standalone(&plan, None).map_err(Rejection::Project)?;
+        if self.requires_assignment(name) {
+            return Err(Rejection::Project(format!(
+                "{name}: requires Git queue, use add --workflow {name}"
+            )));
+        }
         Ok(plan)
     }
 
@@ -684,6 +712,7 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
     }
 
     Ok(Definition {
+        role: None,
         description,
         operation,
         contract,
@@ -705,6 +734,20 @@ fn ports(inputs: Values, outputs: Values) -> Result<Contract, String> {
 }
 
 impl Plan {
+    pub fn origin<'a>(&'a self, from: &'a str) -> Result<&'a str, String> {
+        let mut source = from;
+        while let Some((producer, _)) = source.split_once('.')
+            && let Some(step) = self.nodes.get(producer)
+            && matches!(self.definitions[&step.uses].operation, Operation::Approval)
+        {
+            let Resolved::From { from } = &step.inputs["subject"] else {
+                return Err(format!("{producer}: approval needs result"));
+            };
+            source = from;
+        }
+        Ok(source)
+    }
+
     // Waiting for a call waits for all its children. Entering a child, on the
     // other hand, only waits for the prerequisites of that call.
     pub(crate) fn predecessors(&self) -> Result<Map<Names>, String> {
@@ -767,14 +810,18 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
         let Resolved::From { from } = &node.inputs["subject"] else {
             return Err(bad());
         };
+        let from = plan.origin(from)?;
         let (author, port) = from.split_once('.').ok_or_else(bad)?;
         let producer = plan.nodes.get(author).ok_or_else(bad)?;
 
         if producer.check
-            || !matches!(
-                plan.definitions[&producer.uses].operation,
-                Operation::Agent { .. } | Operation::External { .. }
-            )
+            || !plan.definitions[&producer.uses]
+                .role
+                .is_some_and(Role::reviewable)
+                && !matches!(
+                    plan.definitions[&producer.uses].operation,
+                    Operation::Agent { .. } | Operation::External { .. }
+                )
         {
             return Err(bad());
         }
@@ -805,19 +852,35 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
 
         // Only work consuming this edition and leading to a check is replayed.
         let mut repeat = checks.clone();
-        let affected = plan.affected(&author);
+        let recipient = plan
+            .queue
+            .as_ref()
+            .and_then(|q| q.chains.get(plan.job(&author)))
+            .filter(|chain| chain.snapshot == author)
+            .map_or(author.as_str(), Chain::owner);
+        let affected = plan.affected(recipient);
 
         for (id, node) in &plan.nodes {
-            if id == &author || checks.contains(id) || !affected.contains(id) {
+            if id == recipient || id == &author || checks.contains(id) || !affected.contains(id) {
                 continue;
             }
-            if !matches!(plan.definitions[&node.uses].operation, Operation::Approval)
+            if (!matches!(plan.definitions[&node.uses].operation, Operation::Approval)
+                || plan.definitions[&plan.nodes[&author].uses].role.is_some())
                 && checks
                     .iter()
                     .any(|check| before[check].contains(id) || check.starts_with(&format!("{id}/")))
             {
                 repeat.insert(id.clone());
-            } else if !checks.is_subset(&before[id]) {
+            } else if !checks.is_subset(&before[id])
+                && !(plan.definitions[&plan.nodes[&author].uses].role.is_some()
+                    && node
+                        .when
+                        .as_ref()
+                        .is_some_and(|w| checks.contains(owner(&w.from)))
+                    && !node.inputs.values().any(
+                        |v| matches!(v,Resolved::From{from} if affected.contains(owner(from))),
+                    ))
+            {
                 return Err(format!(
                     "{id}: bypasses checks {:?} for {author}",
                     checks.difference(&before[id]).collect::<Vec<_>>()
@@ -845,7 +908,8 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
         plan.reviews.insert(
             author.clone(),
             Review {
-                max_repairs: plan.nodes[&author].max_repairs.unwrap_or_default(),
+                owner: recipient.into(),
+                max_repairs: plan.nodes[recipient].max_repairs.unwrap_or_default(),
                 groups,
                 repeat,
             },
@@ -859,22 +923,11 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
 // An approval is polymorphic. At the call site the expanded reference
 // identifies the concrete schema, including through nested calls.
 fn approved_schema<'a>(plan: &'a Plan, from: &str) -> Result<Option<&'a Value>, String> {
-    let mut source = from;
-    loop {
-        let (producer, name) = source.split_once('.').unwrap();
-        let Some(step) = plan.nodes.get(producer) else {
-            return Ok(None);
-        };
-        let origin = &plan.definitions[&step.uses];
-
-        if !matches!(origin.operation, Operation::Approval) {
-            return Ok(Some(&origin.contract.outputs[name]));
-        }
-        let Resolved::From { from } = &step.inputs["subject"] else {
-            return Err(format!("{producer}: approval needs result"));
-        };
-        source = from;
-    }
+    let (producer, name) = plan.origin(from)?.split_once('.').unwrap();
+    Ok(plan
+        .nodes
+        .get(producer)
+        .map(|n| &plan.definitions[&n.uses].contract.outputs[name]))
 }
 
 pub(super) fn approvals(plan: &Plan) -> Result<(), String> {

@@ -1,5 +1,5 @@
 use super::compiler::{Catalog, approvals, reviews};
-use super::development::{assignment, builtin, standalone};
+
 use super::engine::State;
 use super::model::*;
 
@@ -33,6 +33,17 @@ pub(crate) struct Import {
 }
 
 impl Queue {
+    // The first gap is the acceptance boundary, including during replay.
+    pub fn accepted<'a, 's>(
+        &'a self,
+        status: impl Fn(&str) -> &'s Status + 'a,
+    ) -> impl Iterator<Item = &'a str> {
+        self.order
+            .iter()
+            .map(|id| self.chains[id].deliver.as_str())
+            .take_while(move |id| matches!(status(id), Status::Succeeded { .. }))
+    }
+
     pub fn label(&self) -> &str {
         self.target.as_ref().map_or("local", |g| &g.branch)
     }
@@ -162,7 +173,10 @@ impl Queue {
                                 origin.requires
                             )));
                         }
-                        if state.begun() && self.editions.contains_key(&id) != edition.is_some() {
+                        if state.begun()
+                            && catalog.requires_assignment(&job.workflow)
+                                != catalog.requires_assignment(&workflow)
+                        {
                             return Err(Rejection::Request(format!(
                                 "{id}: cannot change delivery after start"
                             )));
@@ -316,10 +330,19 @@ impl Queue {
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let deliveries: Names = self
+            .jobs
+            .iter()
+            .filter(|j| catalog.requires_assignment(&j.workflow))
+            .map(|j| j.job_id.clone())
+            .collect();
+        if !deliveries.is_empty() && self.target.is_none() {
+            return Err("delivery requires execution.queueWorkspace = git".into());
+        }
         let frozen: Vec<_> = self
             .order
             .iter()
-            .filter(|id| state.begun() && self.editions.contains_key(*id))
+            .filter(|id| state.begun() && deliveries.contains(*id))
             .cloned()
             .collect();
         self.order.clear();
@@ -327,8 +350,7 @@ impl Queue {
             let next = frozen.get(self.order.len());
             let Some(i) = pending.iter().position(|(j, deps)| {
                 deps.is_empty()
-                    && (!self.editions.contains_key(&j.job_id)
-                        || next.is_none_or(|id| id == &j.job_id))
+                    && (!deliveries.contains(&j.job_id) || next.is_none_or(|id| id == &j.job_id))
             }) else {
                 return Err(format!(
                     "cycle or fixed delivery order conflict: {:?}",
@@ -342,7 +364,7 @@ impl Queue {
             for (_, deps) in &mut pending {
                 deps.remove(&job.job_id);
             }
-            if self.editions.contains_key(&job.job_id) {
+            if deliveries.contains(&job.job_id) {
                 self.order.push(job.job_id.clone());
             }
         }
@@ -376,12 +398,7 @@ impl Plan {
             routes: Map::new(),
             order: vec![],
             audits: Map::new(),
-            auto_merge: target.is_some() && cfg.git.as_ref().is_some_and(|g| g.auto_merge),
-            implementation: target.as_ref().and(cfg.implementation.clone()),
-            resolve: target
-                .as_ref()
-                .and(cfg.integration.as_ref())
-                .map(|i| i.resolve.clone()),
+            settings: None,
             target,
         };
         Self {
@@ -433,10 +450,11 @@ impl Plan {
         if q.target.is_some() {
             plan.definitions.insert(
                 "@base".into(),
-                builtin(
+                Definition::local(
                     &[],
                     &["base"],
                     "Зафиксировать принятую базу, создать отдельное рабочее дерево",
+                    None,
                 ),
             );
         }
@@ -456,7 +474,7 @@ impl Plan {
                     })
                     .collect()
             });
-            let mut inputs = graph.assign(&mut plan, id, values, &mut total)?;
+            let inputs = graph.assign(&mut plan, id, values, &mut total)?;
             if let Some(origin) = &j.source {
                 for name in &j.inputs {
                     if graph.contract.inputs[name].artifact() {
@@ -464,41 +482,18 @@ impl Plan {
                             .insert(format!("{id}/{name}"), origin.revision.clone());
                     }
                 }
-                if graph.contract.inputs.contains_key("base") && !inputs.contains_key("base") {
-                    inputs.insert("base".into(), reference(format!("{id}/@base.base")));
-                }
             }
             plan.instance(
                 catalog,
                 id,
                 &j.workflow,
-                q.editions.contains_key(id),
                 inputs,
                 q.dependencies(j).map_err(Rejection::Request)?,
             )
             .map_err(Rejection::Project)?;
         }
         let before = plan.predecessors().map_err(Rejection::Project)?;
-        for j in &q.jobs {
-            let id = &j.job_id;
-            if q.editions.contains_key(id) {
-                let chain =
-                    assignment(&catalog.config, &plan, id, &before).map_err(Rejection::Project)?;
-                // Cleanup also uses the candidate workspace without a port.
-                plan.nodes
-                    .get_mut(&format!("@cleanup/{id}"))
-                    .unwrap()
-                    .revoke_with
-                    .insert(chain.candidate.clone());
-                q.chains.insert(id.clone(), chain);
-            }
-        }
-        if !q.chains.is_empty()
-            && let Some(resolve) = &q.resolve
-        {
-            plan.definitions
-                .insert(resolve.clone(), catalog.definitions[resolve].clone());
-        }
+        (catalog.configure)(catalog, &mut plan, &mut q, &before).map_err(Rejection::Project)?;
         for pair in q.order.windows(2) {
             let prev = &q.chains[&pair[0]].deliver;
             let next = &q.chains[&pair[1]].candidate;
@@ -506,6 +501,12 @@ impl Plan {
         }
 
         for (id, audit) in &q.audits {
+            catalog
+                .workflow(&audit.workflow)
+                .map_err(Rejection::Project)?;
+            if catalog.requires_assignment(&audit.workflow) {
+                return Err(Rejection::Project(format!("{id}: audit cannot deliver")));
+            }
             let first = &q.chains[&audit.group[0]].deliver;
             let last = audit.group.last().unwrap();
             let head = &q.chains[last].deliver;
@@ -517,9 +518,8 @@ impl Plan {
                 catalog,
                 id,
                 &audit.workflow,
-                false,
                 inputs,
-                Names::from([last.clone()]),
+                Names::from([head.clone()]),
             )
             .map_err(Rejection::Project)?;
             let index = q.order.iter().position(|j| j == last).unwrap();
@@ -537,6 +537,11 @@ impl Plan {
             }
         }
 
+        plan.queue = Some(q);
+        approvals(&plan).map_err(Rejection::Project)?;
+        reviews(&mut plan).map_err(Rejection::Project)?;
+        plan.predecessors().map_err(Rejection::Project)?;
+
         for (id, step) in &plan.nodes {
             if state.issued(plan.job(id))
                 && let Some(old) = self.nodes.get(id)
@@ -548,22 +553,8 @@ impl Plan {
                 )));
             }
         }
-        approvals(&plan).map_err(Rejection::Project)?;
-        reviews(&mut plan).map_err(Rejection::Project)?;
-        plan.predecessors().map_err(Rejection::Project)?;
-        if q.target.is_some() {
-            super::development::routes(&plan, &mut q);
-        }
-        plan.queue = Some(q);
-        for (id, phases) in &plan.queue.as_ref().unwrap().routes {
-            if plan.nodes[id].timeout_ms.is_some() {
-                let timed = phases
-                    .iter()
-                    .copied()
-                    .filter(|p| !plan.assignment(id, Some(*p)).git())
-                    .collect();
-                plan.nodes.get_mut(id).unwrap().timed_phases = timed;
-            }
+        if plan.queue.as_ref().unwrap().target.is_some() {
+            (catalog.routes)(&mut plan);
         }
         state.replacement(self, &plan).map_err(Rejection::Request)?;
         Ok(plan)
@@ -574,7 +565,6 @@ impl Plan {
         catalog: &Catalog,
         id: &str,
         workflow: &str,
-        assigned: bool,
         inputs: Map<Resolved>,
         deps: Names,
     ) -> Result<(), String> {
@@ -602,12 +592,10 @@ impl Plan {
         let base = format!("{id}/@base");
         let uses = format!("@workflow/{workflow}");
         let exports = catalog.expand(graph, Some(id), &inputs, &Names::new(), self);
-        if !assigned {
-            standalone(self, Some(id))?;
-        }
         self.definitions.insert(
             uses.clone(),
             Definition {
+                role: None,
                 description: graph.source.description.clone(),
                 operation: Operation::Workflow {
                     workflow: workflow.into(),
@@ -626,10 +614,11 @@ impl Plan {
             );
             self.definitions.insert(
                 "@cleanup".into(),
-                builtin(
+                Definition::local(
                     &[],
                     &[],
                     "Освободить собственные чистые деревья после приёмки",
+                    None,
                 ),
             );
             self.nodes.insert(

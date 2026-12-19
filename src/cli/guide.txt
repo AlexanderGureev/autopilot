@@ -18,7 +18,7 @@
 Список → карточка (подставьте имя из списка)
 • ap get examples → ap get examples checks
 • ap get workflows → ap get workflows implement
-• ap get operations → ap get operations implementation@1
+• ap get operations → ap get operations spec.author@1
 До создания проекта доступны ap get, команды, их карточки и examples.
 Для workflows и operations проверяется весь проект даже ради одной карточки.
 Сначала сохраните autopilot.toml в текущей папке и все упомянутые в нём
@@ -86,7 +86,7 @@ replace-assignment. После замены потребуется resume.
 Встроенный автор получает задание, базу и отдельное дерево. Укажите нужный навык
 в инструкциях проекта к заданию. У обычного agent выберите instruction или skill.
 Только источник specs задаёт Markdown и архив. Качество проверяют узлы проекта.
-В page операция external читает копию author.tree через inputs.subject, check = true
+В page операция external читает копию snapshot.tree через inputs.subject, check = true
 требует accepted = true до verify. Команда verify проверяет и кандидата.
 По поручению владельца зафиксируйте в Git согласованную спеку с критериями
 в spec/actual/ и нужные файлы проекта. Возьмите доступный ID из списка
@@ -101,8 +101,12 @@ replace-assignment. После замены потребуется resume.
   ap queue
   ap plan
 После проверки плана по отдельному поручению начните очередь командой ap run.
-При autoMerge = false обновление ветки требует решения deliver по конкретной паре
-SHA. При true оно автоматическое. Приёмка критериев владельцем остаётся отдельной.
+Принятые коммиты принадлежат запуску. Посмотрите git diff из ap status.
+Для собственного автора без модели и дополнительного approval откройте пример
+  ap get examples generate
+До clean сохраните результат через git branch ИМЯ ИТОГОВЫЙ_SHA.
+Чтобы применить проверенный SHA, на своей чистой ветке проверьте HEAD
+и выполните git merge --ff-only ИТОГОВЫЙ_SHA.
 
 Проверить до запуска · ap get simulate
 В проекте --workflow выбирает прямой процесс в корне. Для plan, simulate, run

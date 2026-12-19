@@ -88,11 +88,10 @@ fn header(plan: &Plan) -> String {
             q.revision
         ),
         Some(q) => format!(
-            "План очереди  ·  {}  ·  задач {}  ·  редакция {}  ·  autoMerge = {}",
+            "План очереди  ·  {}  ·  задач {}  ·  редакция {}",
             q.label(),
             q.jobs.len(),
             q.revision,
-            q.auto_merge
         ),
         None => format!(
             "План {}@{}  ·  задача {}",
@@ -117,12 +116,12 @@ fn header(plan: &Plan) -> String {
             writeln!(text, "Задача {}", task(q, i)).unwrap();
         }
         if !q.order.is_empty() {
-            let mode = if q.auto_merge {
-                "автоматически"
-            } else {
-                "с согласия владельца на пару SHA"
-            };
-            writeln!(text, "Доставка {mode}  ·  {}", q.order.join(" → ")).unwrap();
+            writeln!(
+                text,
+                "Приёмка в результат запуска  ·  {}",
+                q.order.join(" → ")
+            )
+            .unwrap();
         }
         for (id, audit) in &q.audits {
             writeln!(
@@ -133,7 +132,7 @@ fn header(plan: &Plan) -> String {
             )
             .unwrap();
         }
-        if let Some(config) = &q.implementation {
+        if let Some(config) = q.settings.as_ref().map(|s| &s.git) {
             if let Some(argv) = &config.prepare {
                 writeln!(text, "Подготовка  {}", command_line(argv)).unwrap();
             }
@@ -147,7 +146,7 @@ fn header(plan: &Plan) -> String {
                 .unwrap();
             }
         }
-        if let Some(key) = &q.resolve
+        if let Some(key) = q.resolver()
             && let Some(def) = plan.definitions.get(key)
         {
             writeln!(
@@ -226,6 +225,27 @@ fn details(plan: &Plan, id: &str) -> String {
     }
 
     if let Some(route) = plan.queue.as_ref().and_then(|q| q.routes.get(id)) {
+        if route.contains(&Phase::Recheck) {
+            writeln!(
+                lines,
+                "    Повтор verify на коммите кандидата и сверка файлов"
+            )
+            .unwrap();
+        }
+        if route.contains(&Phase::CheckTarget) {
+            writeln!(
+                lines,
+                "    Сверка объекта и приёмка пары SHA в журнал запуска"
+            )
+            .unwrap();
+        }
+        if route.contains(&Phase::Cleanup) {
+            writeln!(
+                lines,
+                "    Уборка собственных деревьев с сохранением ссылок"
+            )
+            .unwrap();
+        }
         if route.contains(&Phase::CheckCriteria) {
             writeln!(lines, "    Согласование критериев владельцем до доставки").unwrap();
         }
@@ -246,12 +266,33 @@ fn details(plan: &Plan, id: &str) -> String {
             .collect::<Vec<_>>()
             .join(" → ");
         writeln!(lines, "    Проверки одной редакции  {checks}").unwrap();
-        writeln!(
-            lines,
-            "    Замечания и предыдущий результат ↩ {id}  ·  maxRepairs = {}",
-            r.max_repairs
-        )
-        .unwrap();
+        let q = plan.queue.as_ref();
+        if let Some(chain) = q.and_then(|q| q.chains.get(plan.job(id)))
+            && chain.candidate == id
+        {
+            if let Some(resolver) = q.unwrap().resolver() {
+                writeln!(
+                    lines,
+                    "    Исправление интеграции ↩ {resolver}  ·  общий maxRepairs = {}",
+                    r.max_repairs
+                )
+                .unwrap();
+            } else {
+                writeln!(lines, "    Ручное исправление интеграции").unwrap();
+            }
+        } else if q
+            .and_then(|q| q.chains.get(plan.job(id)))
+            .is_some_and(|c| c.snapshot == id && c.author.is_none())
+        {
+            writeln!(lines, "    Повторный снимок после ручного исправления").unwrap();
+        } else {
+            writeln!(
+                lines,
+                "    Замечания и предыдущий результат ↩ {}  ·  maxRepairs = {}",
+                r.owner, r.max_repairs
+            )
+            .unwrap();
+        }
         writeln!(lines, "    После доработки заново  {}", names(&r.repeat)).unwrap();
     } else if let Some(max) = step.max_repairs {
         writeln!(lines, "    Предел возвратов  maxRepairs = {}", max).unwrap();

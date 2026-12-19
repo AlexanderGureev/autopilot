@@ -7,6 +7,7 @@ use super::{Build, history, runs::Entry};
 pub(crate) struct Target {
     pub entry: Entry,
     pub receipt: Option<Vec<u8>>,
+    pub result: Option<String>,
 }
 
 #[derive(PartialEq)]
@@ -48,7 +49,11 @@ pub(crate) trait Store {
     fn restore(&self, staged: Self::Staged) -> Result<(), String>;
 
     fn targets(&self) -> Result<Vec<Target>, String>;
-    fn lock(&mut self, target: &Target) -> Result<Checked<Self::Guard>, Error>;
+    fn lock(
+        &mut self,
+        target: &Target,
+        result: Option<&str>,
+    ) -> Result<Checked<Self::Guard>, Error>;
     fn commit(&mut self, guard: &Self::Guard) -> Result<PathBuf, String>;
     fn finish(&mut self, guard: &Self::Guard) -> Result<(), String>;
 }
@@ -72,6 +77,7 @@ pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result
 struct Candidate {
     target: Target,
     artifacts: Value,
+    result: Option<String>,
     snapshot: Snapshot,
 }
 
@@ -82,8 +88,8 @@ impl Candidate {
             "recovery": self.target.receipt.is_some()});
         if let super::runs::Scope::Git(target) = &a.scope {
             row["preserve"] = json!(format!(
-                "Ссылка на базу будет удалена. Чтобы сохранить её, выполните git branch ИМЯ {}",
-                target.base
+                "Служебные ссылки будут удалены. Можно потерять доступ к результату. До очистки выполните git branch ИМЯ {}",
+                self.result.as_ref().unwrap_or(&target.base)
             ));
         }
         row
@@ -95,7 +101,7 @@ pub(crate) fn clean<S: Store>(
     request: Request<'_>,
     status: impl Fn(&mut S, &Entry) -> Result<Value, String>,
     git: CheckGit,
-    release: fn(&Entry) -> Result<(), String>,
+    release: fn(&Entry, &Path) -> Result<(), String>,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
     confirm: impl FnOnce(&Value) -> Result<bool, Error>,
 ) -> Result<(u8, Value), Error> {
@@ -107,6 +113,7 @@ pub(crate) fn clean<S: Store>(
     let check = |store: &mut S, target: &Target| {
         let entry = &target.entry;
         let mut artifacts = json!([]);
+        let mut result = target.result.clone();
         if target.receipt.is_none() {
             if !entry.closed {
                 return Err(Error::Request("Запуск не закрыт".into()));
@@ -114,12 +121,15 @@ pub(crate) fn clean<S: Store>(
 
             let summary = status(store, entry)?;
             history::state(entry, &summary)?;
+            result = summary["gitResult"]["resultSha"]
+                .as_str()
+                .map(str::to_owned);
             artifacts = summary["artifacts"].clone();
         }
 
-        let checked = store.lock(target)?;
+        let checked = store.lock(target, result.as_deref())?;
         git(entry, &checked.path, target.receipt.is_some()).map_err(Error::Request)?;
-        Ok((checked, artifacts))
+        Ok((checked, artifacts, result))
     };
 
     let mut plan = Vec::new();
@@ -131,8 +141,9 @@ pub(crate) fn clean<S: Store>(
         }
 
         match check(store, &target) {
-            Ok((checked, artifacts)) => plan.push(Candidate {
+            Ok((checked, artifacts, result)) => plan.push(Candidate {
                 artifacts,
+                result,
                 target,
                 snapshot: checked.snapshot,
             }),
@@ -177,8 +188,10 @@ pub(crate) fn clean<S: Store>(
         let entry = &target.entry;
         let id = &entry.address.id;
         let checked = match check(store, target) {
-            Ok((c, artifacts))
-                if c.snapshot == candidate.snapshot && artifacts == candidate.artifacts =>
+            Ok((c, artifacts, result))
+                if c.snapshot == candidate.snapshot
+                    && artifacts == candidate.artifacts
+                    && result == candidate.result =>
             {
                 c
             }
@@ -195,12 +208,15 @@ pub(crate) fn clean<S: Store>(
         };
 
         let mut delete = || -> Result<(), String> {
-            if target.receipt.is_none() {
+            let path = if target.receipt.is_none() {
                 let path = store.commit(&checked.guard)?;
                 changed = true;
                 git(entry, &path, true)?;
-            }
-            release(entry)?;
+                path
+            } else {
+                checked.path.clone()
+            };
+            release(entry, &path)?;
             store.finish(&checked.guard)
         };
         match delete() {

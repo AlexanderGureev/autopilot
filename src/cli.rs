@@ -806,7 +806,7 @@ fn print_simulation(data: &Value) {
 }
 
 fn summary(data: &Value, full: bool) -> String {
-    let mut text = if full {
+    let mut text = if full || data["gitResult"].is_object() {
         observation::header(data)
     } else {
         String::new()

@@ -1,0 +1,849 @@
+// The compiler resolves calls and ports before the delivery rule sees a job.
+use crate::contract::Phase::*;
+use crate::core::*;
+use serde_json::json;
+
+pub(crate) fn register(
+    p: &Project,
+    defs: &mut Map<Definition>,
+    instruction: &str,
+) -> Result<Map<Workflow>, String> {
+    if p.milestones.iter().any(|m| m.every == 0) {
+        return Err("expected positive milestones.every".into());
+    }
+    let mut supplied = Map::new();
+    let Some(settings) = &p.git else {
+        if p.integration.is_some() || p.implementation.is_some() || !p.milestones.is_empty() {
+            return Err("development settings require [git] with verify".into());
+        }
+        return Ok(supplied);
+    };
+    for argv in settings.prepare.iter().chain([&settings.verify]) {
+        if argv.first().is_none_or(|s| s.trim().is_empty()) || argv.iter().any(|s| s.contains('\0'))
+        {
+            return Err("expected git.prepare and git.verify commands with non-empty argv".into());
+        }
+    }
+    let mut add = |key: &str, def: Definition| {
+        if defs.insert(key.into(), def).is_some() {
+            Err(format!("operation {key} already registered"))
+        } else {
+            Ok(())
+        }
+    };
+    for (name, role, inputs, outputs, description) in [
+        (
+            "git.snapshot@1",
+            Role::Snapshot,
+            &[][..],
+            &["tree"][..],
+            "Снимок подготовленного рабочего дерева задания",
+        ),
+        (
+            "git.verify@1",
+            Role::Verify,
+            &["subject"],
+            &["commit"],
+            "Проверка снимка и создание коммита автора",
+        ),
+        (
+            "git.candidate@1",
+            Role::Candidate,
+            &["source"],
+            &["commit"],
+            "Интеграция с предыдущим результатом и повтор verify на SHA кандидата",
+        ),
+        (
+            "git.deliver@1",
+            Role::Deliver,
+            &["candidate"],
+            &["base", "commit"],
+            "Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.",
+        ),
+    ] {
+        add(
+            name,
+            Definition::local(inputs, outputs, description, Some(role)),
+        )?;
+    }
+    supplied.insert(
+        "git-delivery".into(),
+        parse(
+            "git-delivery",
+            include_str!("development/git-delivery.toml"),
+        )?,
+    );
+    if let Some(implementation) = &p.implementation {
+        for (name, body, key, port, task) in [
+            (
+                "implement",
+                include_str!("development/implement.toml"),
+                "spec.author@1",
+                "spec",
+                instruction,
+            ),
+            (
+                "develop",
+                include_str!("development/develop.toml"),
+                "prompt.author@1",
+                "prompt",
+                "Выполни request.inputs.prompt в request.workspace. Не меняй индекс и HEAD. При доработке учти request.repair.",
+            ),
+        ] {
+            let mut def = Definition::local(&[port], &[], "Автор в дереве задания", None);
+            def.operation = Operation::Agent {
+                executor: implementation.executor.clone(),
+                task: Task::Instruction(task.into()),
+            };
+            add(key, def)?;
+            let mut graph: Workflow = parse(name, body)?;
+            graph.nodes[0].max_repairs = Some(settings.max_repairs);
+            supplied.insert(name.into(), graph);
+        }
+    }
+    if let Some(i) = &p.integration
+        && !defs.get(&i.resolve).is_some_and(|d| {
+            matches!(d.operation, Operation::Agent { .. })
+                && d.contract.inputs.is_empty()
+                && d.contract.outputs.is_empty()
+        })
+    {
+        return Err("integration.resolve requires registered agent without ports".into());
+    }
+    Ok(supplied)
+}
+
+fn unconditional(plan: &Plan, id: &str) -> Result<(), String> {
+    let mut current = Some(id);
+    while let Some(node) = current {
+        if plan.nodes[node].when.is_some() {
+            return Err(format!(
+                "{id}: conditional {node}.when can skip required step"
+            ));
+        }
+        current = plan.nodes[node].parent.as_deref();
+    }
+    Ok(())
+}
+
+impl Queue {
+    pub fn resolver(&self) -> Option<&str> {
+        self.settings.as_ref()?.resolve.as_deref()
+    }
+}
+
+pub(crate) fn configure(
+    catalog: &Catalog,
+    plan: &mut Plan,
+    q: &mut Queue,
+    before: &Map<Names>,
+) -> Result<(), String> {
+    q.settings = q
+        .target
+        .as_ref()
+        .and(catalog.config.git.clone())
+        .map(|git| crate::contract::Delivery {
+            git,
+            resolve: catalog
+                .config
+                .integration
+                .as_ref()
+                .map(|i| i.resolve.clone()),
+        });
+    if !q.order.is_empty()
+        && let Some(resolve) = q.resolver()
+    {
+        plan.definitions
+            .insert(resolve.into(), catalog.definitions[resolve].clone());
+    }
+    for job in &q.order {
+        let chain = assignment(plan, q, job, before)?;
+        // Reopening a parent call does not evaluate its dependencies again.
+        let mut inherited = Names::new();
+        let mut parent = plan.nodes[&chain.snapshot].parent.as_ref();
+        while let Some(p) = parent {
+            inherited.extend(plan.nodes[p].needs.iter().cloned());
+            parent = plan.nodes[p].parent.as_ref();
+        }
+        let snapshot = plan.nodes.get_mut(&chain.snapshot).unwrap();
+        snapshot.needs.extend(inherited);
+        snapshot.revoke_with.extend(chain.author.iter().cloned());
+
+        // Conditional observers that only read the verdict can wait until
+        // the last check which could withdraw it, unless explicitly earlier.
+        let affected = plan.affected(chain.owner());
+        for (id, n) in &mut plan.nodes {
+            if n.when.is_none() || !affected.contains(id) || !id.starts_with(&format!("{job}/")) {
+                continue;
+            }
+            for gate in [&chain.candidate, &chain.verify] {
+                if !before[gate].contains(id)
+                    && !before[id].contains(gate)
+                    && !gate.starts_with(&format!("{id}/"))
+                {
+                    n.needs.insert(gate.clone());
+                    break;
+                }
+            }
+        }
+        plan.nodes
+            .get_mut(&format!("@cleanup/{job}"))
+            .unwrap()
+            .revoke_with
+            .insert(chain.candidate.clone());
+        q.chains.insert(job.clone(), chain);
+    }
+    Ok(())
+}
+
+fn assignment(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Result<Chain, String> {
+    let budget = q
+        .settings
+        .as_ref()
+        .ok_or("delivery requires [git]")?
+        .git
+        .max_repairs;
+    let prefix = format!("{job}/");
+    let members = || plan.nodes.iter().filter(|(id, _)| id.starts_with(&prefix));
+    let role = |n: &Step| plan.definitions[&n.uses].role;
+    let unique = |expected| -> Result<String, String> {
+        let ids: Vec<_> = members()
+            .filter(|(_, n)| role(n) == Some(expected))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.len() != 1 {
+            return Err(format!(
+                "{job}: expected exactly one {expected:?}, got {ids:?}"
+            ));
+        }
+        unconditional(plan, &ids[0])?;
+        Ok(ids[0].clone())
+    };
+    let snapshot = unique(Role::Snapshot)?;
+    let verify = unique(Role::Verify)?;
+    let candidate = unique(Role::Candidate)?;
+    let deliver = unique(Role::Deliver)?;
+    for (id, port, expected) in [
+        (&verify, "subject", format!("{snapshot}.tree")),
+        (&candidate, "source", format!("{verify}.commit")),
+        (&deliver, "candidate", format!("{candidate}.commit")),
+    ] {
+        if !matches!(&plan.nodes[id].inputs[port],Resolved::From{from} if *from==expected) {
+            return Err(format!("{id}.{port}: expected from {expected}"));
+        }
+    }
+
+    if let Some(export) = plan.nodes[job].exports.get("commit")
+        && export != &format!("{deliver}.commit")
+    {
+        return Err(format!(
+            "{job}: outputs.commit must come from {deliver}.commit"
+        ));
+    }
+    let writers: Names = members()
+        .filter(|(id, n)| {
+            !n.check
+                && before[&snapshot].contains(*id)
+                && matches!(
+                    plan.definitions[&n.uses].operation,
+                    Operation::Command { .. }
+                        | Operation::Agent { .. }
+                        | Operation::External { .. }
+                )
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for (id, n) in members() {
+        let op = &plan.definitions[&n.uses].operation;
+        if matches!(op, Operation::Workflow { .. } | Operation::Local) {
+            continue;
+        }
+        let approval = matches!(op, Operation::Approval);
+        if writers.contains(id) && n.max_repairs.unwrap_or_default() > budget {
+            return Err(format!("{id}: maxRepairs exceeds git.maxRepairs={budget}"));
+        }
+        let mut versions = Map::new();
+        for (port, input) in &n.inputs {
+            let Resolved::From { from } = input else {
+                continue;
+            };
+            let source = plan.origin(from)?;
+            let producer = source.split_once('.').unwrap().0;
+            if n.check && port == "subject" && writers.contains(producer) {
+                for other in writers.iter().chain([&snapshot]) {
+                    if before[other].contains(producer) && !before[other].contains(id) {
+                        return Err(format!(
+                            "{id}: return to {producer} must finish before {other}"
+                        ));
+                    }
+                }
+            }
+            if ![&snapshot, &verify, &candidate, &deliver]
+                .iter()
+                .any(|x| x.as_str() == producer)
+            {
+                continue;
+            }
+            versions.insert(port.clone(), source);
+            let required = if producer == snapshot && n.check && port == "subject" {
+                Some(&verify)
+            } else if producer == candidate || approval && producer != deliver {
+                Some(&deliver)
+            } else {
+                None
+            };
+            if let Some(gate) = required {
+                unconditional(plan, id)?;
+                if !before[gate].contains(id) {
+                    return Err(format!("{gate} must wait for {id} consuming {source}"));
+                }
+            }
+        }
+        if !n.check
+            && versions
+                .values()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1
+        {
+            return Err(format!("{id}: ambiguous workspace versions {versions:?}"));
+        }
+    }
+    for a in &writers {
+        for b in writers.range(..a.clone()) {
+            if !before[a].contains(b) && !before[b].contains(a) {
+                return Err(format!("{a}, {b}: unordered writers before {snapshot}"));
+            }
+        }
+    }
+    let mut direct = plan.nodes[&snapshot].after.clone();
+    if let Some(call) = &plan.nodes[&snapshot].parent
+        && matches!(&plan.definitions[&plan.nodes[call].uses].operation,Operation::Workflow{workflow} if workflow=="git-delivery")
+    {
+        direct.extend(plan.nodes[call].after.iter().cloned());
+    }
+    let mut authors = direct
+        .intersection(&writers)
+        .filter(|id| plan.nodes[*id].max_repairs.is_some());
+    let author = authors.next().cloned();
+    if let Some(a) = &author {
+        unconditional(plan, a)?;
+        if let Some(b) = authors.next() {
+            return Err(format!("{snapshot}: ambiguous repair authors {a}, {b}"));
+        }
+        if let Some(b) = writers.iter().find(|b| *b != a && !before[a].contains(*b)) {
+            return Err(format!(
+                "{snapshot}: author {a} must be last writer after {b}"
+            ));
+        }
+    }
+    // A command verdict can return the whole submission. Include indirect
+    // consumers of the author's own ports, even when snapshot only has after.
+    let mut affected = plan.affected(&snapshot);
+    if let Some(a) = &author {
+        affected.extend(plan.affected(a));
+    }
+    let mut gates = vec![&verify, &candidate];
+    if q.editions.contains_key(job) {
+        gates.push(&snapshot);
+    }
+    for gate in gates {
+        for (id, node) in members() {
+            if id == gate
+                || !affected.contains(id)
+                || before[id].contains(gate)
+                || before[gate].contains(id)
+                || gate.starts_with(&format!("{id}/"))
+            {
+                continue;
+            }
+            // A notification conditioned on a verdict is ordered below,
+            // without requiring the delivery to wait for it.
+            if node.when.is_some() && !node.inputs.values().any(|binding|matches!(binding,Resolved::From{from} if affected.contains(from.split_once('.').unwrap().0))){
+                continue;
+            }
+            return Err(format!(
+                "{id}: order material consumer before or after {gate}"
+            ));
+        }
+    }
+    if let Some(edition) = q.editions.get(job) {
+        let origin = q
+            .jobs
+            .iter()
+            .find(|j| j.job_id == job)
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap();
+        let paths: Names = origin
+            .fields
+            .iter()
+            .filter_map(|(port, key)| {
+                let input = format!("{job}/{port}");
+                (key == "path" && plan.inputs[&input] == edition.path)
+                    .then(|| format!("input.{input}"))
+            })
+            .collect();
+        let assigned = writers.iter().any(|id| {
+            unconditional(plan, id).is_ok()
+                && plan.nodes[id]
+                    .inputs
+                    .values()
+                    .any(|input| matches!(input,Resolved::From{from} if paths.contains(from)))
+        });
+        if !assigned {
+            return Err(format!(
+                "{snapshot}: required writer must consume assigned spec path {} at revision {}",
+                edition.path, origin.revision
+            ));
+        }
+    }
+    Ok(Chain {
+        output: format!("{snapshot}.tree"),
+        snapshot,
+        verify,
+        candidate,
+        deliver,
+        writers,
+        author,
+        budget,
+    })
+}
+
+pub(crate) fn routes(plan: &mut Plan) {
+    let q = plan.queue.as_ref().unwrap();
+    let prepare = q.settings.as_ref().is_some_and(|s| s.git.prepare.is_some());
+    for c in q.chains.values() {
+        if let Some(review) = plan.reviews.get_mut(&c.candidate) {
+            review.max_repairs = if q.resolver().is_some() { c.budget } else { 0 };
+        }
+    }
+    let mut routes = Map::new();
+    for (id, n) in &plan.nodes {
+        let def = &plan.definitions[&n.uses];
+        if matches!(
+            def.operation,
+            Operation::Workflow { .. } | Operation::Approval
+        ) {
+            continue;
+        }
+        let job = plan.job(id);
+        let mut route = match def.role {
+            Some(Role::Snapshot) => vec![Capture],
+            Some(Role::Verify) => vec![Prepare, Inspect, Verify, Commit],
+            Some(Role::Candidate) => vec![
+                Integrate,
+                PrepareResolve,
+                Resolve,
+                Seal,
+                InspectCandidate,
+                Prepare,
+                Recheck,
+                Confirm,
+            ],
+            Some(Role::Deliver) => vec![CheckCriteria, CheckTarget],
+            None if id == &format!("{job}/@base") => vec![Checkout, PrepareBase],
+            None if id == &format!("@cleanup/{job}") => vec![Cleanup],
+            None if q.chains.get(job).is_some_and(|c| !c.writers.contains(id)) => {
+                vec![Copy, Prepare, CheckCopy, Execute, AcceptCopy]
+            }
+            None if q.chains.contains_key(job) => vec![Author],
+            None => vec![Execute],
+        };
+        route.retain(|p| match p {
+            CheckCriteria => q
+                .editions
+                .get(job)
+                .is_some_and(|s| !s.owner_criteria.is_empty()),
+            Prepare | PrepareBase => prepare,
+            PrepareResolve => prepare && q.resolver().is_some(),
+            Resolve => q.resolver().is_some(),
+            _ => true,
+        });
+        routes.insert(id.clone(), route);
+    }
+    plan.queue.as_mut().unwrap().routes = routes;
+    for (id, phases) in &plan.queue.as_ref().unwrap().routes {
+        if plan.nodes[id].timeout_ms.is_some() {
+            let timed = phases
+                .iter()
+                .copied()
+                .filter(|p| !plan.assignment(id, Some(*p)).git())
+                .collect();
+            plan.nodes.get_mut(id).unwrap().timed_phases = timed;
+        }
+    }
+}
+
+pub(crate) fn initial<'a>(
+    plan: &Plan,
+    status: &dyn Fn(&str) -> &'a Status,
+    workspace: &dyn Fn(&str) -> Option<&'a Work>,
+    id: &str,
+    inputs: &Map<Material>,
+    attempt: usize,
+) -> Option<Work> {
+    let q = plan.queue.as_ref()?;
+    let phase = q.routes.get(id)?[0];
+    let job = plan.job(id);
+    let mut w = Work {
+        phase,
+        pins: Map::new(),
+        answers: Map::new(),
+        dependencies: Map::new(),
+        report: None,
+        slot: "author".into(),
+        base: String::new(),
+        target: String::new(),
+        source: String::new(),
+        candidate: String::new(),
+        tree: String::new(),
+        detail: String::new(),
+        conflicts: vec![],
+    };
+    // Only journaled acceptance changes the frontier. Include its object
+    // witnesses even for a program about to open a dependent workspace.
+    let mut head = q.git().base.clone();
+    for delivered in q.accepted(status) {
+        let accepted = workspace(delivered).unwrap();
+        head.clone_from(&accepted.candidate);
+        w.pins.extend(
+            accepted
+                .pins
+                .iter()
+                .filter(|(_, oid)| **oid == head)
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+    }
+    if let Some(source) = q
+        .jobs
+        .iter()
+        .find(|j| j.job_id == job)
+        .and_then(|j| j.source.as_ref())
+    {
+        for key in source.requires.keys() {
+            let producer = q.producer(&source.name, key).unwrap();
+            if let Some(c) = q.chains.get(&producer.job_id) {
+                w.dependencies.insert(
+                    key.clone(),
+                    workspace(&c.deliver).unwrap().candidate.clone(),
+                );
+            }
+        }
+    }
+    if phase == Checkout {
+        w.base = if let Some(audit) = q.audits.get(job) {
+            workspace(&q.chains[audit.group.last().unwrap()].deliver)
+                .unwrap()
+                .candidate
+                .clone()
+        } else if q.chains.contains_key(job) {
+            head
+        } else {
+            q.git().base.clone()
+        };
+        return Some(w);
+    }
+    if let Status::Succeeded { outputs } = status(&format!("{job}/@base")) {
+        w.base = outputs["base"].value.as_str().unwrap().into();
+    }
+    if let Some(c) = q.chains.get(job) {
+        for (producer, port) in [(&c.snapshot, "tree"), (&c.verify, "commit")] {
+            if let Status::Succeeded { outputs } = status(producer) {
+                let m = &outputs[port];
+                w.pins.insert(
+                    m.attempt_id.clone().unwrap(),
+                    m.value.as_str().unwrap().into(),
+                );
+            }
+        }
+        if let Some(candidate) = workspace(&c.candidate)
+            && matches!(status(&c.candidate), Status::Succeeded { .. })
+        {
+            w.pins.extend(
+                candidate
+                    .pins
+                    .iter()
+                    .filter(|(_, oid)| **oid == candidate.candidate)
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        if id == c.candidate {
+            w.target = head;
+            w.source = inputs["source"].value.as_str().unwrap().into();
+            w.slot = format!("integration-{attempt}");
+        } else if id == c.deliver || phase == Cleanup {
+            let candidate = workspace(&c.candidate).unwrap();
+            w.target = candidate.target.clone();
+            w.candidate = candidate.candidate.clone();
+            w.source = candidate.source.clone();
+            w.tree = workspace(&c.verify).unwrap().tree.clone();
+        } else if id == c.verify {
+            w.tree = inputs["subject"].value.as_str().unwrap().into();
+        } else if phase == Copy {
+            w.slot = format!("copy-{id}-{attempt}").replace('/', "+");
+            for (port, m) in inputs {
+                if plan.nodes[id].check && port != "subject" {
+                    continue;
+                }
+                if m.source == format!("{}.tree", c.snapshot) {
+                    w.tree = m.value.as_str().unwrap().into();
+                } else if [&c.candidate, &c.verify, &c.deliver]
+                    .iter()
+                    .any(|p| m.source == format!("{p}.commit"))
+                    || m.source == format!("{}.base", c.deliver)
+                {
+                    w.base = m.value.as_str().unwrap().into();
+                }
+            }
+        }
+    }
+    Some(w)
+}
+
+fn resolve(q: &Queue, job: &str, mut w: Work, why: String) -> Next {
+    w.detail = why.clone();
+    if q.resolver().is_some() {
+        w.phase = Resolve;
+        Next::Resolve(w, q.chains[job].owner().into())
+    } else {
+        w.phase = Seal;
+        Next::Approval {
+            subject: "recheck-integration".into(),
+            revision: format!("{},{},{}", w.target, w.source, w.candidate),
+            message: format!(
+                "{}: {why}. Исправьте без коммита и подтвердите сверку.",
+                w.slot
+            ),
+            approved: w,
+        }
+    }
+}
+
+pub(crate) fn reject(plan: &Plan, id: &str, work: &Work, message: String) -> Next {
+    let q = plan.queue.as_ref().unwrap();
+    let job = plan.job(id);
+    if id == q.chains[job].candidate {
+        return resolve(q, job, work.clone(), message);
+    }
+    Next::Approval {
+        subject: "recheck-snapshot".into(),
+        revision: format!("{id} {}", work.base),
+        message: format!(
+            "{message}. Исправьте файлы в рабочем дереве задания без коммита и подтвердите новый снимок."
+        ),
+        approved: work.clone(),
+    }
+}
+
+fn completed(key: &str, value: &str, message: &str) -> Next {
+    Next::Finish(Outcome::Completed {
+        message: message.into(),
+        outputs: Map::from([(key.into(), json!(value))]),
+    })
+}
+
+pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Diagnostics) -> Next {
+    let Some(mut w) = action.work.clone() else {
+        return Next::Finish(outcome.clone());
+    };
+    let q = plan.queue.as_ref().unwrap();
+    let id = &action.node_id;
+    let job = plan.job(id);
+    let chain = || &q.chains[job];
+    let next = |w: &Work, phase| Next::Continue(Work { phase, ..w.clone() });
+    let prepare = |w: &Work| {
+        next(
+            w,
+            if q.routes[id].contains(&Prepare) {
+                Prepare
+            } else {
+                Recheck
+            },
+        )
+    };
+    let resolve = |w: Work, why: String| resolve(q, job, w, why);
+    let repair = |why: String| Next::Repair(chain().snapshot.clone(), why);
+    let phase = w.phase;
+    let (outputs, message) = match outcome {
+        Outcome::Fact { fact } => {
+            return match fact {
+                Fact::Verified { .. } => {
+                    completed("commit", &w.candidate, "verified on candidate commit")
+                }
+                Fact::MergeConflict {
+                    paths,
+                    message,
+                    dependency,
+                } => {
+                    w.conflicts.clone_from(paths);
+                    if !dependency && q.routes[id].contains(&PrepareResolve) {
+                        w.detail.clone_from(message);
+                        next(&w, PrepareResolve)
+                    } else {
+                        resolve(w, message.clone())
+                    }
+                }
+                Fact::ReadyToSeal if phase == Integrate => next(&w, Seal),
+                Fact::ReadyToSeal => Next::Finish(Outcome::Failed {
+                    message: format!("unexpected merge during {phase:?}"),
+                }),
+                Fact::Changed(message) => Next::Wait(format!(
+                    "{message}. Восстановите назначенные материалы и продолжите запуск или закройте его и создайте новую очередь от исправленной базы."
+                )),
+                Fact::Obstacle(reason) => Next::Wait(reason.clone()),
+                Fact::Defect(reason) => repair(reason.clone()),
+                Fact::Conflict(why)
+                    if phase == Integrate && q.routes[id].contains(&PrepareResolve) =>
+                {
+                    w.detail = why.clone();
+                    next(&w, PrepareResolve)
+                }
+                Fact::Conflict(why) => resolve(w, why.clone()),
+            };
+        }
+        Outcome::Failed { message }
+            if matches!(phase, Verify | Recheck) && d.exit_code.is_some_and(|n| n != 0) =>
+        {
+            let reason = format!(
+                "{phase:?} {} {}{}: {message}, exit {}\nstdout: {}\nstderr: {}\nworkspace: {}",
+                action.attempt_id,
+                w.tree,
+                w.candidate,
+                d.exit_code.unwrap(),
+                d.stdout,
+                d.stderr,
+                d.workspace.as_deref().unwrap_or("")
+            );
+            return if phase == Recheck && w.source != w.candidate {
+                resolve(w, reason)
+            } else {
+                repair(reason)
+            };
+        }
+        Outcome::Completed { outputs, message } => (outputs, message),
+        _ => return Next::Finish(outcome.clone()),
+    };
+    match phase {
+        Checkout if q.routes[id].contains(&PrepareBase) => {
+            w.base = outputs["base"].as_str().unwrap().into();
+            next(&w, PrepareBase)
+        }
+        PrepareBase => completed("base", &w.base, "prepared checkout"),
+        PrepareResolve => {
+            let detail = w.detail.clone();
+            resolve(w, detail)
+        }
+        Execute if q.routes[id].contains(&AcceptCopy) => {
+            w.report = Some(Submission {
+                message: message.clone(),
+                outputs: outputs.clone(),
+                artifacts: d.artifacts.clone(),
+            });
+            next(&w, AcceptCopy)
+        }
+        AcceptCopy => {
+            let Submission {
+                message, outputs, ..
+            } = w.report.unwrap();
+            Next::Finish(Outcome::Completed { message, outputs })
+        }
+        Prepare | Copy | CheckCopy | Inspect | Verify | Resolve | Recheck => {
+            let route = &q.routes[id];
+            next(
+                &w,
+                route[route.iter().position(|p| *p == phase).unwrap() + 1],
+            )
+        }
+        Integrate | Seal => {
+            w.candidate = outputs["commit"].as_str().unwrap().into();
+            if phase == Seal {
+                w.pins
+                    .insert(action.attempt_id.clone(), w.candidate.clone());
+            }
+            next(&w, InspectCandidate)
+        }
+        InspectCandidate => prepare(&w),
+        Confirm => completed("commit", &w.candidate, message),
+        CheckCriteria => {
+            let assignment = q.jobs.iter().find(|j| j.job_id == job).unwrap();
+            let spec = &q.editions[job];
+
+            Next::Approval {
+                subject: "accept-criteria".into(),
+                revision: format!(
+                    "{job}/{}/{},{},{}",
+                    assignment.generation, spec.id, w.target, w.candidate
+                ),
+                message: format!(
+                    "Принять критерии {} для кандидата {} на базе {}?\n{}",
+                    spec.path,
+                    w.candidate,
+                    w.target,
+                    spec.owner_criteria.join("\n")
+                ),
+                approved: Work {
+                    phase: CheckTarget,
+                    ..w
+                },
+            }
+        }
+        CheckTarget => Next::Accept {
+            base: w.target,
+            commit: w.candidate,
+            message: message.clone(),
+        },
+        _ => Next::Finish(outcome.clone()),
+    }
+}
+
+impl Plan {
+    // Request only the ports produced by this action.
+    pub fn assignment(&self, id: &str, phase: Option<Phase>) -> Assignment {
+        let step = &self.nodes[id];
+        let declared = |uses: &str| {
+            let def = &self.definitions[uses];
+            Assignment {
+                uses: uses.into(),
+                operation: def.operation.clone(),
+                outputs: def.contract.outputs.clone(),
+            }
+        };
+        let Some(phase) = phase else {
+            return declared(&step.uses);
+        };
+
+        let queue = self.queue.as_ref().unwrap();
+        let settings = || &queue.settings.as_ref().unwrap().git;
+        let command = |uses: &str, argv: &[String]| Assignment {
+            uses: uses.into(),
+            operation: Operation::Command {
+                argv: argv.to_vec(),
+            },
+            outputs: Map::new(),
+        };
+
+        match phase {
+            Prepare | PrepareBase | PrepareResolve => {
+                command("git.prepare", settings().prepare.as_ref().unwrap())
+            }
+            Verify | Recheck => command("git.verify", &settings().verify),
+            Resolve => declared(queue.resolver().unwrap()),
+            Execute | Author => declared(&step.uses),
+            _ => Assignment {
+                uses: step.uses.clone(),
+                operation: Operation::Local,
+                outputs: match phase {
+                    Checkout | Capture | Commit => {
+                        self.definitions[&step.uses].contract.outputs.clone()
+                    }
+                    Integrate | Seal => {
+                        Map::from([("commit".into(), json!({"type":"string","minLength":1}))])
+                    }
+                    _ => Map::new(),
+                },
+            },
+        }
+    }
+}

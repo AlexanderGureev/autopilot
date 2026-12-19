@@ -1,0 +1,25 @@
+version = 1
+description = "Снимок задания, проверка и приёмка в результат запуска"
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+
+[[nodes]]
+id = "candidate"
+uses = "git.candidate@1"
+inputs.source = { from = "verify.commit" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "candidate.commit" }
+
+[outputs]
+commit = { from = "deliver.commit" }
+base = { from = "deliver.base" }

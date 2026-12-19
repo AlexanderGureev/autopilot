@@ -17,6 +17,7 @@ use crate::app::runs::Entry;
 struct Receipt {
     entry: Entry,
     files: Manifest,
+    result: Option<String>,
 }
 
 pub(crate) struct Guard {
@@ -35,13 +36,14 @@ fn pending(db: &Connection) -> Result<Vec<Target>, String> {
     while let Some(row) = rows.next().map_err(error)? {
         let id: String = row.get(0).map_err(error)?;
         let checksum: Vec<u8> = row.get(2).map_err(error)?;
-        let Receipt { entry, .. } = decode(row.get(1).map_err(error)?, checksum.clone())?;
+        let Receipt { entry, result, .. } = decode(row.get(1).map_err(error)?, checksum.clone())?;
         if !valid_id(&id) || entry.address.id != id || !entry.closed {
             return Err(error("Повреждено свидетельство удаления"));
         }
         targets.push(Target {
             entry,
             receipt: Some(checksum),
+            result,
         });
     }
     Ok(targets)
@@ -118,13 +120,14 @@ impl Store for Database {
             .map(|entry| Target {
                 entry,
                 receipt: None,
+                result: None,
             })
             .collect();
         targets.extend(receipts);
         Ok(targets)
     }
 
-    fn lock(&mut self, target: &Target) -> Result<Checked<Guard>, Error> {
+    fn lock(&mut self, target: &Target, result: Option<&str>) -> Result<Checked<Guard>, Error> {
         let entry = &target.entry;
         let id = &entry.address.id;
         let dir = directory()?;
@@ -170,6 +173,7 @@ impl Store for Database {
 
         let receipt = Receipt {
             entry: entry.clone(),
+            result: result.map(str::to_owned),
             files,
         };
         let snapshot = Snapshot {

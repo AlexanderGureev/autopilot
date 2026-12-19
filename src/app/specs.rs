@@ -5,15 +5,7 @@ use super::{Edition, Map, Names};
 
 const OWNER: &str = "[владелец]";
 
-impl super::Catalog {
-    pub(crate) fn read(project: &str, files: &Map<String>) -> Result<Self, String> {
-        let catalog = Self::compile(project, files, INSTRUCTION)?;
-        catalog.check_sources()?;
-        Ok(catalog)
-    }
-}
-
-const INSTRUCTION: &str = r#"Выполни задание из request.inputs.spec на базе request.inputs.base в request.workspace. Следуй инструкциям проекта для этой задачи. Индекс, коммиты, очередь и доставку оставь Autopilot. Не создавай выход tree самостоятельно.
+pub(crate) const INSTRUCTION: &str = r#"Выполни задание из request.inputs.spec в request.workspace. Следуй инструкциям проекта для этой задачи. Индекс, коммиты, очередь и доставку оставь Autopilot. Не создавай выход tree самостоятельно.
 
 При необходимости ответа владельца или дополнительных прав сохрани прогресс в логе и верни blocked с вопросами в message. При окончательной ошибке верни failed с причиной.
 Для каждого request.requestId запиши request.answer один раз в «## Решения». При необходимости добавь этот заголовок.

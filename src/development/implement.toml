@@ -1,0 +1,31 @@
+version = 1
+inputs = ["spec"]
+
+[[nodes]]
+id = "impl"
+uses = "spec.author@1"
+inputs.spec = { from = "input.spec" }
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+
+[[nodes]]
+id = "candidate"
+uses = "git.candidate@1"
+inputs.source = { from = "verify.commit" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "candidate.commit" }
+
+[outputs]
+commit = { from = "deliver.commit" }
+base = { from = "deliver.base" }

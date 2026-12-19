@@ -135,13 +135,13 @@
 
             <ol class="thread" aria-label="Переписка с агентом">
               <li class="msg request">
-                <p class="said">Собери конвейер: <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">коммит в&nbsp;мою ветку</b>. Поставь в&nbsp;очередь <b class="word" data-to="tasks">спеки 010–014</b>, <b class="word" data-to="slots">до&nbsp;трёх агентов одновременно</b>. <b class="word" data-to="notify">Если понадобится решение, пусть придёт уведомление</b>.</p>
+                <p class="said">Собери конвейер: <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">проверенный коммит запуска</b>. Поставь в&nbsp;очередь <b class="word" data-to="tasks">спеки 010–014</b>, <b class="word" data-to="slots">до&nbsp;трёх агентов одновременно</b>. <b class="word" data-to="notify">Если понадобится решение, пусть придёт уведомление</b>.</p>
               </li>
               <li class="msg tools">
                 <button type="button" class="tools-head" aria-expanded="true"><i class="tick"></i><span class="tools-title">4 шага: справка, граф, план, очередь</span><svg><use href="#arrow"/></svg></button>
                 <ol class="steps">
                   <li><i class="tick"></i><code>autopilot get</code><span>прочитал руководство</span></li>
-                  <li><i class="tick"></i><code>✎ autopilot.toml, workflows/develop.toml</code><span>граф, лимит и&nbsp;уведомления</span></li>
+                  <li><i class="tick"></i><code>✎ autopilot.toml, workflows/implement-heavy.toml</code><span>граф, лимит и&nbsp;уведомления</span></li>
                   <li><i class="tick"></i><code>autopilot add 010 011 012 013 014 <span>--dry-run</span></code><span>план проверен, задач 0&nbsp;→&nbsp;5, ничего не&nbsp;записано</span></li>
                   <li><i class="tick"></i><code>autopilot add 010 011 012 013 014</code><span>5 задач в&nbsp;очереди</span></li>
                 </ol>
@@ -158,7 +158,7 @@
           <div class="board">
             <p class="sr-only">Граф из пяти шагов: Codex пишет код, затем Codex и Claude Code параллельно проверяют его, потом тесты и коммит. Пять задач стоят в очереди, одновременно работают до трёх агентов. Если понадобится решение, придёт уведомление на рабочий стол.</p>
             <div class="board-top" aria-hidden="true">
-              <span class="file">workflows/develop.toml</span>
+              <span class="file">workflows/implement-heavy.toml</span>
               <span class="bell" data-key="notify"><svg><use href="#bell"/></svg>desktop</span>
               <span class="branch"><svg><use href="#branch"/></svg>main</span>
             </div>
@@ -261,40 +261,43 @@
               <article>
                 <h2>Агент пишет код<i>.</i></h2>
                 <p>Задача&nbsp;— спека в&nbsp;Markdown. Codex реализует её в&nbsp;отдельной копии репозитория. Если в&nbsp;спеке пробел, агент не гадает, а&nbsp;спрашивает вас, и&nbsp;ответ записывается в&nbsp;спеку.</p>
-                <div class="source">workflows/develop.toml</div>
+                <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"impl"</em>
-<mark>uses = <em>"implementation@1"</em></mark>
+<mark>uses = <em>"spec.author@1"</em></mark>
 inputs.spec = { from = <em>"input.spec"</em> }
-maxRepairs = <strong>1</strong></code></pre>
+maxRepairs = <strong>1</strong>
+<b>[[nodes]]</b>
+id = <em>"snapshot"</em>
+uses = <em>"git.snapshot@1"</em>
+after = [<em>"impl"</em>]</code></pre>
               </article>
               <article hidden>
                 <h2>Два ревью сразу<i>.</i></h2>
                 <p>Codex проверяет архитектуру, Claude Code&nbsp;— код и&nbsp;тесты. Замечания уходят обратно агенту, который писал код, и&nbsp;он дорабатывает его без вашего участия.</p>
-                <div class="source">workflows/develop.toml</div>
+                <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"review"</em>
 uses = <em>"project.review@1"</em>
-inputs.subject = { from = <em>"impl.tree"</em> }
+inputs.subject = { from = <em>"snapshot.tree"</em> }
 <mark>check = <strong>true</strong></mark></code></pre>
               </article>
               <article hidden>
                 <h2>Тесты после «да»<i>.</i></h2>
                 <p>Пока оба рецензента не согласны, тесты не запустятся. Они проверят ровно ту версию кода, которую одобрили. Порядок задаёт одна строка.</p>
-                <div class="source">workflows/develop.toml</div>
+                <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"verify"</em>
-uses = <em>"verification@1"</em>
-inputs.subject = { from = <em>"impl.tree"</em> }
+uses = <em>"git.verify@1"</em>
+inputs.subject = { from = <em>"snapshot.tree"</em> }
 <mark>after = [<em>"architecture"</em>, <em>"review"</em>]</mark></code></pre>
               </article>
               <article hidden>
-                <h2>Коммит в вашу ветку<i>.</i></h2>
-                <p>Когда тесты пройдут, Autopilot проверит кандидата и&nbsp;добавит коммит в&nbsp;локальную ветку. Без push и&nbsp;без сюрпризов. Хотите подтверждать каждый коммит сами&nbsp;— выключите <code>autoMerge</code>.</p>
+                <h2>Проверенный коммит<i>.</i></h2>
+                <p>Autopilot повторит проверку на SHA кандидата и сохранит результат запуска. Сравните изменения и решите, применять ли их к своей ветке.</p>
                 <div class="source">autopilot.toml</div>
                 <pre><code><b>[git]</b>
-target = <em>"current"</em>
-<mark>autoMerge = <strong>true</strong></mark></code></pre>
+<mark>verify = [<em>"npm"</em>, <em>"test"</em>]</mark></code></pre>
               </article>
             </div>
             <div class="slide-nav">
@@ -513,7 +516,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
             <p>Откройте свой репозиторий и&nbsp;отправьте агенту одно сообщение, как в&nbsp;шаге&nbsp;1. Он прочитает справку, соберёт конвейер и&nbsp;поставит спеки в&nbsp;очередь. Потом запустите <code>ap run</code>.</p>
           </div>
           <figure class="brief">
-            <blockquote id="brief">Прочитай <code>autopilot get</code> и&nbsp;собери конвейер Autopilot для этого репозитория: Codex пишет код, Claude Code его проверяет, потом тесты и&nbsp;коммит в&nbsp;мою ветку. Проверь план и&nbsp;поставь в&nbsp;очередь спеки из&nbsp;<code>spec/actual</code>.</blockquote>
+            <blockquote id="brief">Прочитай <code>autopilot get</code> и&nbsp;собери конвейер Autopilot для этого репозитория: Codex пишет код, Claude Code его проверяет, потом тесты и&nbsp;проверенный коммит запуска. Проверь план и&nbsp;поставь в&nbsp;очередь спеки из&nbsp;<code>spec/actual</code>.</blockquote>
             <figcaption><button type="button" class="brief-copy"><svg><use href="#copy"/></svg><span>Скопировать сообщение</span></button></figcaption>
           </figure>
         </div>
@@ -523,7 +526,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
     <footer class="finale frame">
       <div class="dock" aria-hidden="true">
         <canvas width="1200" height="300"></canvas>
-        <p class="dock-note"><b>✓ Completed</b><span>коммит в&nbsp;локальной ветке</span></p>
+        <p class="dock-note"><b>✓ Completed</b><span>коммит в&nbsp;результате запуска</span></p>
       </div>
       <div class="finale-top">
         <div class="finale-brand">

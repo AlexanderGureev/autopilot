@@ -531,6 +531,9 @@ impl Session {
         );
         data["resources"] = json!(step.resources);
         data["inputs"] = json!(action.inputs);
+        if let Some(info) = self.comparison(action, false) {
+            data["delivery"] = info;
+        }
         data["requestedOutputs"] = json!(action.assignment.outputs);
         data["requestedSession"] = json!(action.session);
         data["turn"] = json!(action.turn);

@@ -10,15 +10,17 @@ directory = "spec/actual"
 queueWorkspace = "git"
 
 [git]
-autoMerge = false
+verify = ["/bin/test", "-s", "index.html"]
+maxRepairs = 1
 
 [implementation]
 executor = "codex"
-verify = ["/bin/test", "-s", "index.html"]
-maxRepairs = 1
 
 [operations."project.language@1"]
 kind = "external"
 argv = ["/usr/bin/perl", "bin/check-page"]
 inputs.subject = { type = "string" }
 outputs.accepted = { type = "boolean" }
+
+[operations."project.approve@1"]
+kind = "approval"

@@ -282,6 +282,7 @@ workflow='implement'
 inputs.spec={from='path'}
 [implementation]
 executor='codex'
+[git]
 verify=['/usr/bin/true']
 """)
     marker = home / "filter"

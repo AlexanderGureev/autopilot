@@ -1,0 +1,18 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+
+[git]
+verify = ["./tools/check"]
+
+[operations."project.edit@1"]
+kind = "command"
+argv = ["./tools/generate"]
+
+[operations."project.ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+
+[operations."project.approve@1"]
+kind = "approval"

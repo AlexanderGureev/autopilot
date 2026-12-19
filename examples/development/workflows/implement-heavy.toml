@@ -1,30 +1,34 @@
 version = 1
 description = "Две рецензии дерева до проверки, аудит кандидата до доставки"
-inputs = ["spec", "base"]
+inputs = ["spec"]
 
 [[nodes]]
 id = "impl"
-uses = "implementation@1"
+uses = "spec.author@1"
 inputs.spec = { from = "input.spec" }
-inputs.base = { from = "input.base" }
 maxRepairs = 1
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
 
 [[nodes]]
 id = "architecture"
 uses = "project.arch-review@1"
-inputs.subject = { from = "impl.tree" }
+inputs.subject = { from = "snapshot.tree" }
 check = true
 
 [[nodes]]
 id = "performance"
 uses = "project.perf-review@1"
-inputs.subject = { from = "impl.tree" }
+inputs.subject = { from = "snapshot.tree" }
 check = true
 
 [[nodes]]
 id = "verify"
-uses = "verification@1"
-inputs.subject = { from = "impl.tree" }
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
 after = ["architecture", "performance"]
 
 [[nodes]]

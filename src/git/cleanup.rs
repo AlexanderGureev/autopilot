@@ -33,16 +33,7 @@ pub(crate) fn check(entry: &Entry, materials: &Path, recovery: bool) -> Result<(
             }
         }
 
-        if !read(&[
-            "for-each-ref",
-            "--format=%(refname)",
-            &format!("refs/heads/autopilot/{id}/"),
-            &format!("refs/autopilot/autopilot/{id}/"),
-        ])?
-        .is_empty()
-        {
-            return Err(format!("Остались ссылки запуска. {problem}"));
-        }
+        references(entry, materials, recovery)?;
     }
 
     // After commit the exact marker set is covered by the receipt. Some
@@ -92,11 +83,7 @@ fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
         // recorded. Before commit both files must be present and agree.
         let reservation =
             receipt::read::<Reservation>(&folder.join("author.reserved"))?.ok_or_else(invalid)?;
-        if reservation
-            .branch
-            .is_some_and(|branch| branch != format!("autopilot/{id}/{assignment}"))
-            || !folder.join("author.owned").symlink_metadata()?.is_file()
-        {
+        if !folder.join("author.owned").symlink_metadata()?.is_file() {
             return Err(invalid());
         }
 
@@ -130,15 +117,21 @@ fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
             let slot = name.strip_suffix(".owned").ok_or_else(invalid)?;
             let marker = fs::read_to_string(path)?;
             if slot == "author"
-                && marker != format!("{}\n{}", reservation.identity, reservation.base)
+                && marker
+                    != format!(
+                        "{}\n{}\n{}",
+                        reservation.identity, reservation.base, reservation.base
+                    )
             {
                 return Err(invalid());
             }
-            let (owner, commit) = marker.split_once('\n').ok_or_else(invalid)?;
+            let (owner, rest) = marker.split_once('\n').ok_or_else(invalid)?;
+            let (head, commit) = rest.split_once('\n').ok_or_else(invalid)?;
             if !(slot == "author" || slot.starts_with("integration-") || slot.starts_with("copy-"))
                 || !owner
                     .split_once(':')
                     .is_some_and(|(d, i)| d.parse::<u64>().is_ok() && i.parse::<u64>().is_ok())
+                || !object(head)
                 || !object(commit)
             {
                 return Err(invalid());
@@ -148,12 +141,86 @@ fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn release(entry: &Entry) -> Result<(), String> {
+// A stored marker and the exact direct ref must agree. A foreign name
+// in the namespace never expands the set of references we own.
+fn references(
+    entry: &Entry,
+    materials: &Path,
+    recovery: bool,
+) -> Result<Vec<(String, String)>, String> {
     let a = &entry.address;
     let root = Path::new(&a.workspace);
-    if let Scope::Git(target) = &a.scope
-        && super::check_base(root, &a.id, target)?
-    {
+    let prefix = format!("refs/autopilot/{}/", a.id);
+    let mut refs = Vec::new();
+    let listing = git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            &prefix,
+        ],
+    )?;
+    for line in listing.lines() {
+        let parts: Vec<_> = line.split_whitespace().collect();
+        let [reference, oid] = parts.as_slice() else {
+            return Err("indirect or malformed reference".into());
+        };
+        let (assignment, key) = reference
+            .strip_prefix(&prefix)
+            .and_then(|s| s.split_once('/'))
+            .ok_or("foreign reference")?;
+        let path = materials
+            .join("work")
+            .join(assignment)
+            .join("refs")
+            .join(key);
+        if !object(key)
+            || key.len() != 64
+            || path.is_symlink()
+            || fs::read_to_string(path).as_deref().ok() != Some(*oid)
+        {
+            return Err(format!("unconfirmed reference {reference}"));
+        }
+        refs.push((reference.to_string(), oid.to_string()));
+    }
+    if !recovery {
+        for item in fs::read_dir(materials.join("work")).map_err(super::error)? {
+            let item = item.map_err(super::error)?;
+            let markers = item.path().join("refs");
+            if markers.is_symlink() {
+                return Err("unsafe reference markers".into());
+            }
+            if !markers.try_exists().map_err(super::error)? {
+                continue;
+            }
+            for marker in fs::read_dir(markers).map_err(super::error)? {
+                let marker = marker.map_err(super::error)?;
+                let reference = format!(
+                    "{prefix}{}/{}",
+                    item.file_name().to_string_lossy(),
+                    marker.file_name().to_string_lossy()
+                );
+                if !refs.iter().any(|(r, _)| r == &reference) {
+                    return Err(format!("missing reference {reference}"));
+                }
+            }
+        }
+    }
+    Ok(refs)
+}
+
+pub(crate) fn release(entry: &Entry, materials: &Path) -> Result<(), String> {
+    let a = &entry.address;
+    let root = Path::new(&a.workspace);
+    if let Scope::Git(target) = &a.scope {
+        let pinned = super::check_base(root, &a.id, target)?;
+        for (reference, oid) in references(entry, materials, true)? {
+            git(root, &["update-ref", "--no-deref", "-d", &reference, &oid])?;
+        }
+        if !pinned {
+            return Ok(());
+        }
+
         git(
             root,
             &[

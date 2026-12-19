@@ -1,5 +1,4 @@
 pub(crate) mod cleanup;
-mod index;
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -179,18 +178,7 @@ pub(crate) struct Documents {
     blobs: Map<String>,
 }
 
-impl Documents {
-    fn validate_against(&self, prior: &Self, scope: &Inspection<'_>) -> Result<(), String> {
-        for path in self.executable.symmetric_difference(&prior.executable) {
-            if self.files.contains_key(path) && prior.files.contains_key(path) {
-                return Err(format!("preserve file mode of {path}"));
-            }
-        }
-        scope.validate_changes(&prior.files, &self.files)
-    }
-}
-
-pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documents, String> {
+pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documents, DocumentError> {
     use std::io::{BufRead, Seek, Write};
 
     let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", rev, "--"];
@@ -200,17 +188,24 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
     let mut docs = Documents::default();
 
     for entry in listing.split_terminator('\0') {
-        let (meta, path) = entry.split_once('\t').ok_or("invalid ls-tree")?;
+        let (meta, path) = entry
+            .split_once('\t')
+            .ok_or_else(|| "invalid ls-tree".to_owned())?;
         if !path.ends_with(".md") {
             continue;
         }
         if meta.starts_with("100755 ") {
             docs.executable.insert(path.into());
         } else if !meta.starts_with("100644 ") {
-            return Err(format!("expected regular Markdown file {path}"));
+            return Err(DocumentError::Invalid(format!(
+                "expected regular Markdown file {path}"
+            )));
         }
 
-        let blob = meta.split_whitespace().last().ok_or("missing blob")?;
+        let blob = meta
+            .split_whitespace()
+            .last()
+            .ok_or_else(|| "missing blob".to_owned())?;
         docs.blobs.insert(path.into(), blob.into());
         entries.push((path, blob));
     }
@@ -232,8 +227,12 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
         .stdin(input)
         .output()
         .map_err(error)?;
-    let batch = check(output, &args)?;
-    let mut data = batch.as_bytes();
+    if !output.status.success() {
+        return check(output, &args)
+            .map(|_| docs)
+            .map_err(DocumentError::Read);
+    }
+    let mut data = output.stdout.as_slice();
 
     for (path, blob) in entries {
         let mut header = String::new();
@@ -251,11 +250,13 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
             .ok_or_else(|| format!("missing delimiter for {blob} at {path}"))?;
         docs.files.insert(
             path.into(),
-            std::str::from_utf8(bytes).map_err(error)?.to_owned(),
+            std::str::from_utf8(bytes)
+                .map_err(|_| DocumentError::Invalid(format!("{path}: expected UTF-8")))?
+                .to_owned(),
         );
     }
     if !data.is_empty() {
-        return Err("unexpected trailing Git data".into());
+        return Err(DocumentError::Read("unexpected trailing Git data".into()));
     }
 
     Ok(docs)
@@ -301,30 +302,8 @@ pub(crate) fn uncommitted(root: &Path, docs: &Documents, dirs: &[&str]) -> Resul
     Ok(dirty)
 }
 
-fn changed(root: &Path, rev: &str, dirs: &[&str]) -> Result<crate::app::Names, String> {
-    let mut paths = crate::app::Names::new();
-    for mut args in [
-        vec!["diff", "--no-renames", "--name-only", "-z", rev, "--"],
-        vec!["ls-files", "--others", "-z", "--"],
-        vec![
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            rev,
-            "--",
-        ],
-    ] {
-        args.insert(0, "--literal-pathspecs");
-        args.extend(dirs);
-        paths.extend(git(root, &args)?.split_terminator('\0').map(String::from));
-    }
-    Ok(paths)
-}
-
 use crate::app::receipt;
-use crate::app::work::{Inspection, Workspace};
+use crate::app::work::{DocumentError, Inspection, Workspace};
 use crate::app::{Action, Fact, Map, Names, Outcome, Phase, Plan};
 use serde_json::json;
 use std::fs;
@@ -358,6 +337,50 @@ fn output(name: &str, value: &str) -> Outcome {
 
 fn fact(fact: Fact) -> Outcome {
     Outcome::Fact { fact }
+}
+
+fn changes(root: &Path, from: &str, to: &str) -> Result<crate::app::Counts, String> {
+    let args = [
+        "--no-replace-objects",
+        &format!("--attr-source={to}"),
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        from,
+        to,
+        "--",
+    ];
+    let result = invoke(root, &args)?;
+    if !result.status.success() {
+        return Err(format!(
+            "git diff --numstat: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    let mut counts = crate::app::Counts::default();
+    for record in result.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let mut parts = record.splitn(3, |&b| b == b'\t');
+        let (Some(add), Some(del), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err("invalid numstat".into());
+        };
+        counts.files_changed += 1;
+        if add == b"-" && del == b"-" {
+            counts.binary_files += 1;
+        } else {
+            let count = |bytes: &[u8]| {
+                std::str::from_utf8(bytes)
+                    .map_err(error)?
+                    .parse::<u64>()
+                    .map_err(error)
+            };
+            counts.additions += count(add)?;
+            counts.deletions += count(del)?;
+        }
+    }
+    Ok(counts)
 }
 
 fn ancestor(root: &Path, old: &str, new: &str) -> Result<bool, String> {
@@ -445,7 +468,6 @@ fn identity(path: &Path) -> Result<String, String> {
 struct Reservation {
     identity: String,
     base: String,
-    branch: Option<String>,
 }
 
 struct Attempt<'a> {
@@ -455,7 +477,7 @@ struct Attempt<'a> {
     action: &'a Action,
     folder: PathBuf,
     dir: PathBuf,
-    branch: String,
+    namespace: String,
 }
 
 impl Git {
@@ -475,7 +497,7 @@ impl Git {
         let assignment = format!("{job}-{generation}");
         let folder = self.root.join("work").join(&assignment);
         let dir = folder.join(&work.slot);
-        let branch = format!("autopilot/{}/{assignment}", self.run);
+        let namespace = format!("{}/{assignment}", self.run);
         Attempt {
             root: Path::new(root),
             scope: Inspection { queue, job, work },
@@ -483,12 +505,31 @@ impl Git {
             action: a,
             folder,
             dir,
-            branch,
+            namespace,
         }
     }
 }
 
+fn verify_ref(root: &Path, reference: &str, oid: &str) -> Result<(), String> {
+    let args = ["symbolic-ref", "-q", reference];
+    if invoke(root, &args)?.status.code() != Some(1) || head(root, reference)? != oid {
+        return Err(format!("unconfirmed reference {reference}, expected {oid}"));
+    }
+    git(root, &["cat-file", "-e", oid])?;
+    Ok(())
+}
+
 impl Workspace for Git {
+    fn documents(
+        &self,
+        root: &str,
+        rev: &str,
+        dirs: &[&str],
+    ) -> Result<(Map<String>, Names), DocumentError> {
+        let docs = documents(Path::new(root), rev, dirs)?;
+        Ok((docs.files, docs.executable))
+    }
+
     fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String> {
         let queue = plan.queue.as_ref().unwrap();
         if !check_base(Path::new(&plan.workspace), &self.run, queue.git())? {
@@ -509,6 +550,21 @@ impl Workspace for Git {
             }
         }
         let w = ctx.scope.work;
+        for (attempt, oid) in &w.pins {
+            let job = attempt.split_once(':').unwrap().0;
+            let generation = queue
+                .jobs
+                .iter()
+                .find(|j| j.job_id == job)
+                .ok_or("unknown pin owner")?
+                .generation;
+            let r = format!(
+                "refs/autopilot/{}/{job}-{generation}/{}",
+                self.run,
+                key(attempt)
+            );
+            verify_ref(ctx.root, &r, oid)?;
+        }
         let existing = !action.assignment.git()
             || matches!(
                 w.phase,
@@ -525,6 +581,12 @@ impl Workspace for Git {
             let actual = identity(&ctx.dir)?;
             if owned.lines().next() != Some(&actual) {
                 return Err(format!("worktree changed: {}", ctx.dir.display()));
+            }
+            if !ctx.registered_slot(&ctx.dir)? {
+                return Err(format!(
+                    "not an owned detached worktree: {}",
+                    ctx.dir.display()
+                ));
             }
             Some(actual)
         } else {
@@ -570,6 +632,21 @@ impl Workspace for Git {
             {
                 return ctx.recover_checkout();
             }
+            if matches!(
+                ctx.scope.work.phase,
+                Phase::CheckTarget | Phase::CheckCriteria
+            ) && matches!(result, Outcome::Completed { .. })
+            {
+                return ctx.perform().map(Some);
+            }
+            if ctx.scope.work.protected() && matches!(result, Outcome::Completed { .. }) {
+                let confirmed = ctx
+                    .recover()?
+                    .ok_or("missing reference of completed attempt")?;
+                if result != confirmed {
+                    return Err("receipt does not match retained object".into());
+                }
+            }
             return Ok(Some(result));
         }
 
@@ -580,99 +657,6 @@ impl Workspace for Git {
 impl Attempt<'_> {
     fn receipt(&self) -> PathBuf {
         self.git.root.join("git").join(key(&self.action.attempt_id))
-    }
-
-    fn target(&self) -> Result<String, String> {
-        head(self.root, &self.scope.queue.git().branch)
-    }
-
-    fn matches_delivery(&self, accepted: &str, current: &str) -> Result<bool, String> {
-        let w = self.scope.work;
-        if self.check(current, true)?.is_some() {
-            return Ok(false);
-        }
-        if accepted == current {
-            return Ok(true);
-        }
-
-        // Reachability alone also holds after a revert or an "ours" merge.
-        // Require unchanged delivered paths; unrelated later commits are fine.
-        let paths = git(
-            self.root,
-            &[
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &w.base,
-                accepted,
-            ],
-        )?;
-        let mut args = vec![
-            "--literal-pathspecs",
-            "diff",
-            "--name-only",
-            "-z",
-            accepted,
-            current,
-            "--",
-        ];
-        args.extend(paths.split_terminator('\0'));
-        Ok(git(self.root, &args)?.is_empty())
-    }
-
-    fn affected_paths(&self) -> Result<String, String> {
-        let work = self.scope.work;
-        git(
-            self.root,
-            &[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &work.target,
-                &work.candidate,
-            ],
-        )
-    }
-
-    fn delivered_files_match(
-        &self,
-        run: impl Fn(&[&str]) -> Result<String, String>,
-    ) -> Result<bool, String> {
-        let paths = self.affected_paths()?;
-        let affected = paths.split_terminator('\0').collect::<Vec<_>>();
-        for chunk in affected.chunks(128) {
-            for mut args in [
-                vec![
-                    "--literal-pathspecs",
-                    "diff",
-                    "--name-only",
-                    "-z",
-                    &self.scope.work.candidate,
-                    "--",
-                ],
-                vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"],
-            ] {
-                args.extend(chunk);
-                if !run(&args)?.is_empty() {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn partial(&self) -> Result<bool, String> {
-        let w = self.scope.work;
-        Ok(w.target != w.candidate
-            && self.target()? == w.target
-            && git(
-                self.root,
-                &["diff", "--cached", "--name-only", &w.candidate],
-            )?
-            .is_empty()
-            && self.delivered_files_match(|args| git(self.root, args))?)
     }
 
     fn own_reference(&self, id: &str) -> Result<(), String> {
@@ -687,7 +671,11 @@ impl Attempt<'_> {
                 return Err("changed owned reference".into());
             }
         } else {
-            fs::write(file, id).map_err(error)?;
+            receipt::publish_file(&file, |f| {
+                use std::io::Write;
+                f.write_all(id.as_bytes())
+            })
+            .map_err(error)?;
         }
         Ok(())
     }
@@ -695,61 +683,21 @@ impl Attempt<'_> {
     fn reference(&self) -> String {
         format!(
             "refs/autopilot/{}/{}",
-            self.branch,
+            self.namespace,
             key(&self.action.attempt_id)
         )
-    }
-
-    fn check(&self, rev: &str, submitted: bool) -> Result<Option<Outcome>, String> {
-        let Some(folders) = self.scope.folders() else {
-            return Ok(None);
-        };
-        let dirs = [folders[0].as_str(), folders[1].as_str()];
-        let files = documents(self.root, rev, &dirs)?;
-        if submitted {
-            let work = self.scope.work;
-            let base = match work.phase {
-                Phase::Capture => Some(&work.base),
-                Phase::Seal => Some(&work.target),
-                _ => None,
-            };
-            if let Some(base) = base {
-                let prior = documents(self.root, base, &dirs)?;
-                if let Err(message) = files.validate_against(&prior, &self.scope) {
-                    return Ok(Some(fact(Fact::Defect(message))));
-                }
-            }
-        }
-
-        let dirty = if submitted {
-            Names::new()
-        } else {
-            changed(self.root, rev, &dirs)?
-        };
-        let mut deliveries = Map::new();
-        for (id, commit) in &self.scope.work.dependencies {
-            deliveries.insert(id.clone(), documents(self.root, commit, &dirs)?.files);
-        }
-        match self
-            .scope
-            .validate(&files.files, &dirty, submitted, &deliveries)
-        {
-            Ok(()) => Ok(None),
-            Err(e) if submitted => Ok(Some(fact(Fact::Defect(e)))),
-            Err(e) => Ok(Some(fact(Fact::Changed(e)))),
-        }
     }
 
     fn reservation(&self) -> PathBuf {
         self.dir.with_extension("reserved")
     }
 
-    fn registered_slot(&self, slot: &Reservation) -> Result<bool, String> {
-        let pointer = self.dir.join(".git");
+    fn registered_slot(&self, dir: &Path) -> Result<bool, String> {
+        let pointer = dir.join(".git");
         if !pointer.is_file() || pointer.is_symlink() {
             return Ok(false);
         }
-        let git_dir = PathBuf::from(git(&self.dir, &["rev-parse", "--absolute-git-dir"])?);
+        let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
         let backlink = fs::read_to_string(git_dir.join("gitdir")).map_err(error)?;
         let linked = git_dir.join(backlink.trim_end_matches('\n'));
         if linked.canonicalize().map_err(error)? != pointer.canonicalize().map_err(error)? {
@@ -757,13 +705,13 @@ impl Attempt<'_> {
         }
 
         let args = ["symbolic-ref", "-q", "HEAD"];
-        let out = invoke(&self.dir, &args)?;
+        let out = invoke(dir, &args)?;
         match out.status.code() {
-            Some(0) => Ok(slot
-                .branch
-                .as_ref()
-                .is_some_and(|b| out.stdout == format!("refs/heads/{b}\n").as_bytes())),
-            Some(1) => Ok(slot.branch.is_none()),
+            Some(0) => Ok(false),
+            Some(1) => Ok(git(
+                dir,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )? == self.scope.queue.git().repository),
             _ => check(out, &args).map(|_| false),
         }
     }
@@ -777,24 +725,17 @@ impl Attempt<'_> {
             Some(fact(Fact::Obstacle(format!(
                 "{reason} at {}. Preserve the checkout, inspect git worktree list and {}. Restore the reserved tree or stop --abandon --run ID and requeue after verifying ownership.",
                 self.dir.display(),
-                self.branch
+                self.namespace
             ))))
         };
-        let branch = self.scope.folders().is_some().then_some(&self.branch);
-        if slot.branch.as_ref() != branch
-            || !self.scope.work.base.is_empty() && slot.base != self.scope.work.base
-            || identity(&self.dir).as_ref() != Ok(&slot.identity)
-        {
+        if slot.base != self.scope.work.base || identity(&self.dir).as_ref() != Ok(&slot.identity) {
             return Ok(obstacle("unconfirmed worktree ownership"));
         }
 
         let location = self.dir.canonicalize().map_err(error)?;
         let entry = format!("worktree {}", location.display());
         let expected = format!("HEAD {}", slot.base);
-        let reference = slot
-            .branch
-            .as_ref()
-            .map_or("detached".into(), |b| format!("branch refs/heads/{b}"));
+        let reference = String::from("detached");
         let listing = git(self.root, &["worktree", "list", "--porcelain", "-z"])?;
         let registered = listing.split("\0\0").any(|record| {
             record
@@ -803,7 +744,7 @@ impl Attempt<'_> {
         });
 
         if !registered
-            || !self.registered_slot(&slot)?
+            || !self.registered_slot(&self.dir)?
             || git(
                 &self.dir,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -827,14 +768,11 @@ impl Attempt<'_> {
             ));
         }
 
-        if let Some(issue) = self.check(&self.target()?, false)? {
-            return Ok(Some(issue));
-        }
         self.record(&slot.base)?;
         Ok(Some(output("base", &slot.base)))
     }
 
-    fn create(&self, base: &str, branch: bool, expected: &str) -> Result<(), String> {
+    fn create(&self, base: &str) -> Result<(), String> {
         fs::create_dir_all(&self.folder).map_err(error)?;
         let dir = self.dir.to_str().ok_or("invalid path")?;
         if self.dir.try_exists().map_err(error)? {
@@ -847,26 +785,23 @@ impl Attempt<'_> {
             let reservation = Reservation {
                 identity: identity(&self.dir)?,
                 base: base.into(),
-                branch: branch.then(|| self.branch.clone()),
             };
             receipt::publish(&self.reservation(), &reservation).map_err(error)?;
         }
 
-        let mut args = vec!["worktree", "add"];
-        if branch {
-            args.extend(["-b", self.branch.as_str()])
-        } else {
-            args.push("--detach")
-        }
-        args.extend([dir, base]);
-        git(self.root, &args)?;
-        self.record(expected)
+        git(self.root, &["worktree", "add", "--detach", dir, base])?;
+        self.record(base)
     }
 
     fn record(&self, expected: &str) -> Result<(), String> {
         fs::write(
             self.dir.with_extension("owned"),
-            format!("{}\n{}", identity(&self.dir)?, expected),
+            format!(
+                "{}\n{}\n{}",
+                identity(&self.dir)?,
+                head(&self.dir, "HEAD")?,
+                expected
+            ),
         )
         .map_err(error)
     }
@@ -874,7 +809,7 @@ impl Attempt<'_> {
     fn author(&self) -> Result<String, String> {
         let w = self.scope.work;
         if head(&self.dir, "HEAD")? != w.base
-            || git(&self.dir, &["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.branch)
+            || !self.registered_slot(&self.dir)?
             || !git(&self.dir, &["diff", "--cached", "--name-only", &w.base])?.is_empty()
         {
             return Err("author changed HEAD or index".into());
@@ -884,15 +819,21 @@ impl Attempt<'_> {
 
     fn commit(&self, tree_id: &str, parents: &[&str]) -> Result<String, String> {
         let reference = self.reference();
-        let message = format!("Autopilot {} {}", self.branch, self.action.attempt_id);
+        let message = format!("Autopilot {} {}", self.namespace, self.action.attempt_id);
         let mut args = vec!["commit-tree", tree_id, "-m", &message];
         for parent in parents {
             args.extend(["-p", parent]);
         }
         let commit = git(self.root, &args)?;
-        git(self.root, &["update-ref", &reference, &commit, ""])?;
+        git(
+            self.root,
+            &["update-ref", "--no-deref", &reference, &commit, ""],
+        )?;
+        verify_ref(self.root, &reference, &commit)?;
         self.own_reference(&commit)?;
-        if tree(self.root, &commit)? != tree_id {
+        if tree(self.root, &commit)? != tree_id
+            || git(self.root, &["log", "-1", "--format=%P", &commit])? != parents.join(" ")
+        {
             return Err("created tree differs from verification".into());
         }
         Ok(commit)
@@ -903,14 +844,7 @@ impl Attempt<'_> {
         let w = self.scope.work;
         match w.phase {
             Checkout => {
-                let base = if w.base.is_empty() {
-                    self.target()?
-                } else {
-                    w.base.clone()
-                };
-                if let Some(problem) = self.check(&base, false)? {
-                    return Ok(problem);
-                }
+                let base = &w.base;
                 if let Some(result) = self.recover_checkout()? {
                     return Ok(result);
                 }
@@ -919,15 +853,15 @@ impl Attempt<'_> {
                     return Ok(fact(Fact::Obstacle(format!(
                         "worktree collision {}. Inspect git worktree list and {}, preserve foreign files, free the path and resume",
                         self.dir.display(),
-                        self.branch
+                        self.namespace
                     ))));
                 }
 
-                self.create(&base, self.scope.folders().is_some(), &base)?;
-                Ok(output("base", &base))
+                self.create(base)?;
+                Ok(output("base", base))
             }
             Copy => {
-                self.create(&w.base, false, &w.base)?;
+                self.create(&w.base)?;
                 if !w.tree.is_empty() {
                     git(
                         &self.dir,
@@ -960,7 +894,9 @@ impl Attempt<'_> {
                         exclude.push(path);
                     }
                 }
-                if head(&self.dir, "HEAD")? != w.base
+                if !self.registered_slot(&self.dir)?
+                    || head(&self.dir, "HEAD")? != w.base
+                    || tree(&self.dir, &w.base)? != git(&self.dir, &["write-tree"])?
                     || snapshot_excluding(&self.dir, &w.base, &exclude)? != expected
                 {
                     return Err(format!("copy differs from {expected}"));
@@ -970,13 +906,11 @@ impl Attempt<'_> {
             Capture | Inspect | Commit => {
                 let actual = self.author()?;
                 if w.phase == Capture {
-                    if let Some(problem) = self.check(&self.target()?, false)? {
-                        return Ok(problem);
-                    }
-                    if let Some(problem) = self.check(&actual, true)? {
-                        return Ok(problem);
-                    }
-                    git(self.root, &["update-ref", &self.reference(), &actual, ""])?;
+                    git(
+                        self.root,
+                        &["update-ref", "--no-deref", &self.reference(), &actual, ""],
+                    )?;
+                    verify_ref(self.root, &self.reference(), &actual)?;
                     self.own_reference(&actual)?;
                     return Ok(output("tree", &actual));
                 }
@@ -991,8 +925,20 @@ impl Attempt<'_> {
                 }
                 Ok(output("commit", &self.commit(&actual, &[&w.base])?))
             }
-            Compare | Integrate | Seal | Confirm => self.candidate(),
-            CheckCriteria | CheckTarget | FastForward | FinishUpdate => self.deliver(),
+            Integrate | Seal | Confirm => self.candidate(),
+            InspectCandidate => Ok(completed(&format!("inspect {}", w.candidate))),
+            CheckCriteria | CheckTarget => {
+                if !w.pins.values().any(|oid| oid == &w.candidate)
+                    || !ancestor(self.root, &w.target, &w.candidate)?
+                    || !ancestor(self.root, &w.source, &w.candidate)?
+                {
+                    return Err("unconfirmed candidate or parent".into());
+                }
+                Ok(completed(&format!(
+                    "confirmed {} → {}",
+                    w.target, w.candidate
+                )))
+            }
             Cleanup => self.cleanup(),
             _ => Err("unexpected Git phase".into()),
         }
@@ -1002,62 +948,44 @@ impl Attempt<'_> {
 impl Attempt<'_> {
     fn candidate(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
-        let target = self.target()?;
-        if w.phase == Phase::Compare {
-            let integrated = ancestor(self.root, &w.source, &target)?;
-            if integrated && !self.matches_delivery(&w.source, &target)? {
-                return Ok(fact(Fact::Changed(format!(
-                    "{} contains {} but its material or proofs differ",
-                    target, w.source
-                ))));
-            }
-            if !integrated && let Some(issue) = self.check(&target, false)? {
-                return Ok(issue);
-            }
-            // An opaque argv can inspect HEAD or the environment. Equality of
-            // tree IDs alone is never proof of independence.
-            return Ok(fact(Fact::Comparison {
-                target,
-                integrated,
-                reusable: false,
-            }));
-        }
-        if target != w.target {
-            return Ok(fact(Fact::Moved(target)));
-        }
+        let target = w.target.clone();
         match w.phase {
             Phase::Integrate => {
                 if ancestor(self.root, &target, &w.source)? {
-                    self.create(&w.source, false, &w.source)?;
+                    self.create(&w.source)?;
                     return Ok(output("commit", &w.source));
                 }
-                self.create(&target, false, &target)?;
+                self.create(&target)?;
                 let args = ["merge", "--no-edit", "--no-ff", "--no-commit", &w.source];
                 let result = invoke(&self.dir, &args)?;
                 if !result.status.success() {
-                    let paths = git(&self.dir, &["diff", "--name-only", "--diff-filter=U"])?;
+                    let paths: Vec<_> =
+                        git(&self.dir, &["diff", "--name-only", "--diff-filter=U", "-z"])?
+                            .split_terminator('\0')
+                            .map(str::to_owned)
+                            .collect();
                     if paths.is_empty() {
                         return check(result, &args).map(|msg| completed(&msg));
                     }
                     let diff = git(&self.dir, &["diff", "--cc"])?;
-                    let conflict = if paths.lines().any(|p| {
+                    let dependency = paths.iter().any(|p| {
                         p.ends_with(".lock")
                             || p.ends_with(".toml")
                             || p.ends_with("lock.json")
                             || p.ends_with("package.json")
                             || p.ends_with("lock.yaml")
                             || p.ends_with("requirements.txt")
-                    }) {
-                        Fact::DependencyConflict
-                    } else {
-                        Fact::Conflict
-                    };
-                    return Ok(fact(conflict(format!(
-                        "{} + {} in {}\n{paths}\n{diff}",
-                        target,
+                    });
+                    let message = format!(
+                        "{target} + {} in {}\n{paths:?}\n{diff}",
                         w.source,
                         self.dir.display()
-                    ))));
+                    );
+                    return Ok(fact(Fact::MergeConflict {
+                        paths,
+                        message,
+                        dependency,
+                    }));
                 }
                 Ok(fact(Fact::ReadyToSeal))
             }
@@ -1081,33 +1009,14 @@ impl Attempt<'_> {
                     }
                 }
                 let actual = snapshot(&self.dir, &target)?;
-                if let Some(problem) = self.check(&actual, true)? {
-                    return Ok(fact(Fact::Conflict(format!(
-                        "{}: {problem:?}",
-                        self.dir.display()
-                    ))));
-                }
-                if let Some(dirs) = self.scope.folders() {
-                    let archives = [dirs[1].as_str()];
-                    let final_docs = documents(self.root, &actual, &archives)?.files;
-                    for rev in [&target, &w.source] {
-                        for (path, text) in documents(self.root, rev, &archives)?.files {
-                            if final_docs.get(&path) != Some(&text) {
-                                return Ok(fact(Fact::Conflict(format!(
-                                    "preserve {path} from {rev} in {}",
-                                    self.dir.display()
-                                ))));
-                            }
-                        }
-                    }
-                }
-                let commit = self.commit(&actual, &[&target, &w.source])?;
+                let commit = self.commit(&actual, &self.parents())?;
                 self.align(&commit, &current)?;
                 Ok(output("commit", &commit))
             }
             Phase::Confirm => {
-                if w.candidate != target
-                    && (head(&self.dir, "HEAD")? != w.candidate
+                if !self.registered_slot(&self.dir)?
+                    || git(&self.dir, &["write-tree"])? != tree(self.root, &w.candidate)?
+                    || (head(&self.dir, "HEAD")? != w.candidate
                         || snapshot(&self.dir, &w.candidate)? != tree(self.root, &w.candidate)?)
                 {
                     return Err(format!(
@@ -1115,16 +1024,14 @@ impl Attempt<'_> {
                         w.candidate
                     ));
                 }
-                Ok(completed(&format!(
-                    "confirmed {} for {} ({})",
-                    w.candidate,
-                    w.target,
-                    if w.candidate == target {
-                        "already integrated"
-                    } else {
-                        "verified on commit"
-                    }
-                )))
+                let base = &self.scope.queue.git().base;
+                let job = changes(self.root, &target, &w.candidate);
+                let series = if *base == target {
+                    job.clone()
+                } else {
+                    changes(self.root, base, &w.candidate)
+                };
+                Ok(fact(Fact::Verified { job, series }))
             }
             _ => unreachable!(),
         }
@@ -1132,151 +1039,37 @@ impl Attempt<'_> {
 
     fn align(&self, commit: &str, old: &str) -> Result<(), String> {
         git(&self.dir, &["read-tree", commit])?;
-        if old == self.scope.work.target && self.scope.work.candidate.is_empty() {
+        if self.dir.join(".git").is_file()
+            && invoke(&self.dir, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])?
+                .status
+                .success()
+        {
             git(&self.dir, &["merge", "--quit"])?;
         }
-        git(&self.dir, &["update-ref", "HEAD", commit, old])?;
+        git(
+            &self.dir,
+            &["update-ref", "--no-deref", "HEAD", commit, old],
+        )?;
         self.record(commit)
     }
 
-    fn deliver(&self) -> Result<Outcome, String> {
+    fn parents(&self) -> Vec<&str> {
         let w = self.scope.work;
-        let branch = &self.scope.queue.git().branch;
-        if !scope(self.root.to_str().unwrap())
-            .is_ok_and(|t| t.repository == self.scope.queue.git().repository && &t.branch == branch)
-        {
-            return Ok(fact(Fact::Obstacle(format!(
-                "restore checkout {branch}, then resume"
-            ))));
-        }
-        let target = self.target()?;
-        if target != w.target {
-            return Ok(fact(Fact::Moved(target)));
-        }
-        if !ancestor(self.root, &target, &w.candidate)?
-            || !ancestor(self.root, &w.source, &w.candidate)?
-        {
-            return Err(format!("candidate {} lacks verified ancestry", w.candidate));
-        }
-        if target == w.candidate {
-            return Ok(completed("already delivered"));
-        }
-        let operations = [
-            "MERGE_HEAD",
-            "REBASE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-apply",
-            "rebase-merge",
-            "sequencer",
-            "index.lock",
-            "BISECT_LOG",
-        ];
-        let mut paths = vec!["rev-parse"];
-        for name in operations {
-            paths.extend(["--git-path", name]);
-        }
-        let paths = git(self.root, &paths)?;
-        if paths.lines().count() != operations.len() {
-            return Err("cannot resolve checkout operation paths".into());
-        }
-        for (name, path) in operations.into_iter().zip(paths.lines()) {
-            if self.root.join(path).try_exists().map_err(error)? {
-                return Ok(fact(Fact::Obstacle(format!(
-                    "unfinished Git operation {name}, then resume"
-                ))));
-            }
-        }
-        if matches!(w.phase, Phase::FastForward | Phase::FinishUpdate)
-            && let Some(folders) = self.scope.folders()
-        {
-            let dirs = [folders[0].as_str(), folders[1].as_str()];
-            let before = documents(self.root, &target, &dirs)?;
-            let after = documents(self.root, &w.candidate, &dirs)?;
-            if let Err(message) = after.validate_against(&before, &self.scope) {
-                return Ok(fact(Fact::Changed(message)));
-            }
-        }
-
-        if w.phase == Phase::FinishUpdate {
-            if !self.partial()? {
-                return Ok(fact(Fact::Obstacle(
-                    "index or checkout differs from confirmed update".into(),
-                )));
-            }
+        if w.phase == Phase::Commit {
+            vec![&w.base]
+        } else if w.base == w.target {
+            vec![&w.source]
         } else {
-            if !git(self.root, &["diff", "--cached", "--name-only", &target])?.is_empty() {
-                return Ok(fact(Fact::Obstacle(
-                    "staged changes in owner index, then resume".into(),
-                )));
-            }
-            let affected = self.affected_paths()?;
-            // Restrict the untracked scan to destinations so unrelated ignored
-            // build directories do not have to be enumerated. A symlinked
-            // parent must never be followed into another checkout.
-            let paths = affected.split_terminator('\0').collect::<Vec<_>>();
-            for path in &paths {
-                for ancestor in Path::new(path).ancestors().skip(1) {
-                    if self.root.join(ancestor).is_symlink() {
-                        return Ok(fact(Fact::Obstacle(format!("symlink ancestor of {path}"))));
-                    }
-                }
-            }
-
-            for chunk in paths.chunks(128) {
-                if let Some(path) = changed(self.root, &target, chunk)?.first() {
-                    return Ok(fact(Fact::Obstacle(format!(
-                        "local changes to {path}, remove obstruction then resume"
-                    ))));
-                }
-            }
-            if let Some(issue) = self.check(&target, false)? {
-                return Ok(issue);
-            }
+            vec![&w.target, &w.source]
         }
-        if matches!(w.phase, Phase::CheckCriteria | Phase::CheckTarget) {
-            return Ok(completed("target and material checked"));
-        }
-        if self.target()? != target {
-            return Ok(fact(Fact::Moved(self.target()?)));
-        }
-        let result = self.advance(branch, &target, &w.candidate);
-        let after = self.target()?;
-        if after == w.candidate {
-            return Ok(completed(&format!("delivered {branch} {target} → {after}")));
-        }
-        if after != target {
-            return Ok(fact(Fact::Moved(after)));
-        }
-        if self.partial()? {
-            return Ok(fact(Fact::Partial));
-        }
-        Ok(fact(Fact::Obstacle(format!(
-            "fast-forward blocked: {result:?}"
-        ))))
     }
 
     fn recover(&self) -> Result<Option<Outcome>, String> {
         let w = self.scope.work;
-        if matches!(w.phase, Phase::FastForward | Phase::FinishUpdate) {
-            self.recover_index()?;
-        }
-
         match w.phase {
             Phase::Checkout => self.recover_checkout(),
-            Phase::FastForward | Phase::FinishUpdate
-                if ancestor(self.root, &w.candidate, &self.target()?)? =>
-            {
-                if !self.matches_delivery(&w.candidate, &self.target()?)? {
-                    return Ok(Some(fact(Fact::Changed(
-                        "delivery history and material disagree".into(),
-                    ))));
-                }
-                Ok(Some(completed("reconciled delivery")))
-            }
-            Phase::FastForward | Phase::FinishUpdate if self.partial()? => {
-                Ok(Some(fact(Fact::Partial)))
-            }
+            Phase::Cleanup => self.cleanup().map(Some),
+            Phase::CheckTarget | Phase::CheckCriteria => self.perform().map(Some),
             Phase::Capture | Phase::Commit | Phase::Seal => {
                 let reference = self.reference();
                 let rev = git(
@@ -1286,24 +1079,39 @@ impl Attempt<'_> {
                 if rev.is_empty() {
                     return Ok(None);
                 }
+                verify_ref(self.root, &reference, &rev)?;
                 if w.phase == Phase::Capture {
-                    if self.author()? != rev || self.check(&rev, true)?.is_some() {
-                        return Ok(None);
+                    if self.author()? != rev {
+                        return Err("mismatched recovered snapshot".into());
                     }
                     self.own_reference(&rev)?;
                     return Ok(Some(output("tree", &rev)));
                 }
-                if w.phase == Phase::Commit && tree(self.root, &rev)? != w.tree {
-                    return Err("mismatched recovered tree".into());
-                }
-                if w.phase == Phase::Seal && head(&self.dir, "HEAD")? != rev {
-                    return Ok(None);
-                }
-                let expected = format!("Autopilot {} {}", self.branch, self.action.attempt_id);
-                if git(self.root, &["log", "-1", "--format=%s", &rev])? != expected {
-                    return Ok(None);
+                let actual = if w.phase == Phase::Commit {
+                    w.tree.clone()
+                } else {
+                    snapshot(&self.dir, &w.target)?
+                };
+                let message = format!("Autopilot {} {}", self.namespace, self.action.attempt_id);
+                if tree(self.root, &rev)? != actual
+                    || git(self.root, &["log", "-1", "--format=%P", &rev])?
+                        != self.parents().join(" ")
+                    || git(self.root, &["log", "-1", "--format=%s", &rev])? != message
+                {
+                    return Err("mismatched recovered commit".into());
                 }
                 self.own_reference(&rev)?;
+                if w.phase == Phase::Seal {
+                    let old = head(&self.dir, "HEAD")?;
+                    if old != rev && old != w.target && old != w.candidate {
+                        return Err("integration HEAD changed".into());
+                    }
+                    if old != rev {
+                        self.align(&rev, &old)?;
+                    } else {
+                        self.record(&rev)?;
+                    }
+                }
                 Ok(Some(output("commit", &rev)))
             }
             _ => Ok(None),
@@ -1313,7 +1121,6 @@ impl Attempt<'_> {
     fn cleanup(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
         let mut preserved = Vec::new();
-        let branch = format!("refs/heads/{}", self.branch);
         for item in fs::read_dir(&self.folder).map_err(error)? {
             let marker = item.map_err(error)?.path();
             if marker.extension().is_none_or(|s| s != "owned") {
@@ -1324,7 +1131,10 @@ impl Attempt<'_> {
                 return Err("unsafe worktree marker".into());
             }
             let data = fs::read_to_string(&marker).map_err(error)?;
-            let (owner, expected) = data.split_once('\n').ok_or("missing ownership")?;
+            let mut lines = data.lines();
+            let owner = lines.next().ok_or("missing ownership")?;
+            let expected_head = lines.next().ok_or("missing HEAD")?;
+            let expected = lines.next().ok_or("missing expected object")?;
             if !dir.try_exists().map_err(error)? {
                 continue;
             }
@@ -1332,6 +1142,15 @@ impl Attempt<'_> {
                 return Err(format!("changed owner {}", dir.display()));
             }
             let old = head(&dir, "HEAD")?;
+            let admin = PathBuf::from(git(&dir, &["rev-parse", "--absolute-git-dir"])?);
+            if old != expected_head
+                || !self.registered_slot(&dir)?
+                || admin.join("locked").try_exists().map_err(error)?
+                || admin.join("index.lock").try_exists().map_err(error)?
+            {
+                preserved.push(dir);
+                continue;
+            }
             let is_author = dir == self.dir && !w.source.is_empty();
             let material = if is_author { &w.source } else { expected };
             let exact = tree(self.root, material)?;
@@ -1341,16 +1160,7 @@ impl Attempt<'_> {
                 preserved.push(dir);
                 continue;
             }
-            if is_author {
-                if old != w.base
-                    || git(&dir, &["symbolic-ref", "HEAD"])? != branch
-                    || !ancestor(self.root, &w.source, &self.target()?)?
-                {
-                    return Err("author branch not confirmed".into());
-                }
-                git(&dir, &["read-tree", &w.source])?;
-                git(&dir, &["update-ref", "HEAD", &w.source, &old])?;
-            } else if tree(self.root, &old)? != exact {
+            if tree(self.root, &old)? != exact {
                 git(&dir, &["read-tree", &exact])?;
                 git(
                     &dir,
@@ -1365,28 +1175,6 @@ impl Attempt<'_> {
                 )?;
             }
             git(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;
-            if is_author {
-                git(self.root, &["update-ref", "-d", &branch, &w.source])?;
-            }
-        }
-        let references = self.folder.join("refs");
-        if preserved.is_empty() && references.try_exists().map_err(error)? {
-            for item in fs::read_dir(references).map_err(error)? {
-                let marker = item.map_err(error)?.path();
-                if marker.is_symlink() {
-                    return Err("unsafe reference marker".into());
-                }
-                let id = fs::read_to_string(&marker).map_err(error)?;
-                let name = marker
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .ok_or("invalid ref name")?;
-                let r = format!("refs/autopilot/{}/{name}", self.branch);
-                if git(self.root, &["for-each-ref", "--format=%(objectname)", &r])? == id {
-                    git(self.root, &["update-ref", "--no-deref", "-d", &r, &id])?;
-                }
-            }
         }
         Ok(completed(&format!(
             "released clean worktrees, retained {preserved:?}"

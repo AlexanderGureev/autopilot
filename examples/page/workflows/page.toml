@@ -1,24 +1,28 @@
 version = 1
 description = "Проверка языка страницы на копии дерева перед проверкой проекта"
-inputs = ["spec", "base"]
+inputs = ["spec"]
 
 [[nodes]]
 id = "author"
-uses = "implementation@1"
+uses = "spec.author@1"
 inputs.spec = { from = "input.spec" }
-inputs.base = { from = "input.base" }
 maxRepairs = 1
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["author"]
 
 [[nodes]]
 id = "language"
 uses = "project.language@1"
-inputs.subject = { from = "author.tree" }
+inputs.subject = { from = "snapshot.tree" }
 check = true
 
 [[nodes]]
 id = "verify"
-uses = "verification@1"
-inputs.subject = { from = "author.tree" }
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
 after = ["language"]
 
 [[nodes]]
@@ -27,7 +31,14 @@ uses = "git.candidate@1"
 inputs.source = { from = "verify.commit" }
 
 [[nodes]]
+id = "approve"
+uses = "project.approve@1"
+inputs.subject = { from = "candidate.commit" }
+inputs.question = { value = "Включить страницу в результат запуска?" }
+
+[[nodes]]
 id = "deliver"
+after = ["approve"]
 uses = "git.deliver@1"
 inputs.candidate = { from = "candidate.commit" }
 

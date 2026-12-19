@@ -124,7 +124,12 @@ impl State {
             if let Some(repair) = &attempt.repair
                 && (!personal || repair.personal)
             {
-                let used = rounds.entry(repair.owner.clone()).or_default();
+                let key = if personal {
+                    &attempt.action.node_id
+                } else {
+                    &repair.owner
+                };
+                let used = rounds.entry(key.clone()).or_default();
                 if attempt.consumes_repair() {
                     used.insert(repair.round);
                 }
@@ -613,7 +618,7 @@ impl State {
                 Status::Waiting
             }
             (RequestKind::Approval { .. }, Answer::Reject, Gate::Approval(work))
-                if super::development::manual(&work) =>
+                if work.manual() =>
             {
                 self.revision(id).gate = Gate::Reconsider(work, Box::new(request.clone()));
                 Status::Blocked {
@@ -684,7 +689,12 @@ impl State {
                 .attempt_id
                 .as_ref()
                 .ok_or("approval requires versioned material")?;
-            let revision = format!("{attempt}:{}:{}", subject.source, subject.version);
+            let mut revision = format!("{attempt}:{}:{}", subject.source, subject.version);
+            let (producer, _) = subject.source.split_once('.').unwrap();
+            if let Some(role) = plan.definitions[&plan.nodes[producer].uses].role {
+                let work = self.nodes[producer].revision.operation.as_ref().unwrap();
+                revision.push_str(&role.revision(work, subject.value.as_str().unwrap()));
+            }
             return self
                 .ask(
                     plan,
@@ -710,7 +720,7 @@ impl State {
         Ok(None)
     }
 
-    fn advance(&mut self, plan: &Plan, actions: &mut Vec<Intent>) {
+    fn advance(&mut self, rule: ProcessRule, plan: &Plan, actions: &mut Vec<Intent>) {
         loop {
             let mut changed = false;
 
@@ -749,22 +759,29 @@ impl State {
                         break;
                     }
                 };
-                self.issue(plan, id, inputs, actions);
+                self.issue(rule, plan, id, inputs, actions);
             }
         }
 
         self.result = self.close(plan, None, &plan.outputs);
     }
 
-    fn issue(&mut self, plan: &Plan, id: String, inputs: Map<Material>, actions: &mut Vec<Intent>) {
+    fn issue(
+        &mut self,
+        rule: ProcessRule,
+        plan: &Plan,
+        id: String,
+        inputs: Map<Material>,
+        actions: &mut Vec<Intent>,
+    ) {
         let number = self.run.attempts.get(&id).map_or(0, Vec::len) + 1;
         let attempt_id = format!("{}:{id}:{number}", plan.job(&id));
         let node = &self.nodes[&id];
         let mut work = node.revision.operation.as_deref().cloned().or_else(|| {
-            super::development::initial(
+            (rule.initial)(
                 plan,
-                |id| &self.nodes[id].revision.status,
-                |id| self.nodes[id].revision.operation.as_deref().unwrap(),
+                &|id| &self.nodes[id].revision.status,
+                &|id| self.nodes[id].revision.operation.as_deref(),
                 &id,
                 &inputs,
                 number,
@@ -772,12 +789,17 @@ impl State {
         });
 
         if let Some(w) = &mut work
-            && let Some(author) = super::development::author(plan, &id)
+            && let Some(chain) = plan
+                .queue
+                .as_ref()
+                .and_then(|q| q.chains.get(plan.job(&id)))
         {
-            w.answers.clone_from(&self.nodes[author].context.answers);
+            for writer in &chain.writers {
+                w.answers.extend(self.nodes[writer].context.answers.clone());
+            }
         }
 
-        let assignment = plan.assignment(&id, work.as_ref().map(|w| w.phase));
+        let assignment = (rule.assignment)(plan, &id, work.as_ref().map(|w| w.phase));
         let provider = assignment.provider();
         let session = node
             .context
@@ -790,8 +812,8 @@ impl State {
         } else {
             Vec::new()
         };
-        let charge = super::development::producer(work.as_ref())
-            || work.as_ref().is_some_and(super::development::resolving);
+        let charge =
+            work.as_ref().is_none_or(Work::producer) || work.as_ref().is_some_and(Work::resolving);
 
         let action = Action {
             timeout_ms: if assignment.git() {
@@ -911,7 +933,7 @@ impl State {
             }));
         }
 
-        if plan.nodes[&id].check && super::development::producer(action.work.as_ref()) {
+        if plan.nodes[&id].check && action.work.as_ref().is_none_or(Work::producer) {
             self.nodes.get_mut(&id).unwrap().revision.verdict = Some(attempt.into());
         }
 
@@ -927,7 +949,58 @@ impl State {
             return Ok(());
         }
 
-        let next = rule(plan, action, outcome, diagnostics);
+        let next = (rule.transition)(plan, action, outcome, diagnostics);
+        let next = match next {
+            Next::Accept {
+                base,
+                commit,
+                message,
+            } => {
+                let q = plan.queue.as_ref().unwrap();
+                let chain = &q.chains[&action.job_id];
+                let mut accepted = q.accepted(|id| &self.nodes[id].revision.status);
+                let mut head = q.git().base.as_str();
+                for job in &q.order {
+                    if job == &action.job_id {
+                        break;
+                    }
+                    let prior = accepted.next().ok_or("previous result missing")?;
+                    let Status::Succeeded { outputs } = &self.nodes[prior].revision.status else {
+                        unreachable!()
+                    };
+                    head = outputs["commit"].value.as_str().unwrap();
+                }
+                let Status::Succeeded { outputs } = &self.nodes[&chain.candidate].revision.status
+                else {
+                    return Err("missing candidate".into());
+                };
+                if chain.deliver != id
+                    || head != base
+                    || outputs["commit"] != action.inputs["candidate"]
+                    || outputs["commit"].value != commit
+                {
+                    return Err(format!("{id}: stale acceptance for {base} → {commit}"));
+                }
+                Next::Finish(Outcome::Completed {
+                    message,
+                    outputs: Map::from([
+                        ("base".into(), json!(base)),
+                        ("commit".into(), json!(commit)),
+                    ]),
+                })
+            }
+            Next::Repair(root, message) if self.mode != Mode::Abandon => {
+                let feedback = Feedback {
+                    attempt_id: self.latest(&root).unwrap().attempt_id.clone(),
+                    output: root.clone(),
+                    node_id: id.clone(),
+                    message,
+                };
+                self.revision(&id).status = Status::Waiting;
+                return self.return_material(plan, rule, &root, vec![feedback]);
+            }
+            other => other,
+        };
         let Next::Finish(outcome) = next else {
             if self.mode == Mode::Abandon {
                 self.revision(&id).status = Status::Cancelled;
@@ -1064,6 +1137,12 @@ impl State {
     ) {
         self.reopen(plan, id);
         let round = self.run.version;
+        let owner = plan
+            .queue
+            .as_ref()
+            .and_then(|q| q.chains.get(plan.job(id)))
+            .filter(|c| c.writers.contains(id))
+            .map_or(id, Chain::owner);
         *self.revision(id) = Revision {
             turn: Some(Turn::Repair {
                 previous_outputs,
@@ -1071,26 +1150,32 @@ impl State {
             }),
             batch: round,
             repair: Some(Repair {
-                owner: id.into(),
+                owner: owner.into(),
                 round,
                 personal: true,
             }),
             ..Default::default()
         };
-        self.limit(plan, id, id);
+        self.limit(plan, id, owner);
     }
 
     fn limit(&mut self, plan: &Plan, id: &str, owner: &str) {
-        let personal = plan.nodes[owner].max_repairs.unwrap_or_default();
-        let shared = super::development::budget(plan, owner);
-        let limit = if id == owner && self.author_repairs(owner) >= personal {
+        let is_author = self.nodes[id].revision.repair.as_ref().unwrap().personal;
+        let personal = plan.nodes[id].max_repairs.unwrap_or_default();
+        let shared = plan
+            .queue
+            .as_ref()
+            .and_then(|q| q.chains.get(plan.job(owner)))
+            .filter(|c| c.owner() == owner)
+            .map(|c| c.budget);
+        let limit = if is_author && self.author_repairs(id) >= personal {
             Some(personal)
         } else {
             shared.filter(|&max| self.repairs().get(owner).copied().unwrap_or_default() >= max)
         };
 
         if let Some(max) = limit {
-            let cause = if id == owner {
+            let cause = if is_author {
                 let Turn::Repair {
                     repair,
                     previous_outputs,
@@ -1174,27 +1259,7 @@ impl State {
                 current.gate = Gate::Approval(Box::new(approved));
                 current.status = status;
             }
-            Next::Invalidate(root) => self.invalidate(plan, &root, false)?,
-            Next::Repair(author, message) => {
-                let prior = match &self.nodes[&author].revision.status {
-                    Status::Succeeded { outputs } => outputs.clone(),
-                    _ => Map::new(),
-                };
-                let feedback = Feedback {
-                    attempt_id: self.latest(&author).unwrap().attempt_id.clone(),
-                    output: plan.definitions[&plan.nodes[&author].uses]
-                        .contract
-                        .outputs
-                        .keys()
-                        .next()
-                        .ok_or("missing repair output")?
-                        .clone(),
-                    node_id: id.into(),
-                    message,
-                };
-                self.repair(plan, &author, prior, vec![feedback]);
-                self.invalidate(plan, &author, true)?;
-            }
+            Next::Accept { .. } | Next::Repair(..) => unreachable!(),
             Next::Resolve(work, owner) => {
                 let round = self.run.version;
                 let revision = self.revision(id);
@@ -1222,7 +1287,42 @@ impl State {
         }
     }
 
-    fn reviews(&mut self, plan: &Plan) -> Result<(), String> {
+    fn return_material(
+        &mut self,
+        plan: &Plan,
+        rule: ProcessRule,
+        root: &str,
+        mut feedback: Vec<Feedback>,
+    ) -> Result<(), String> {
+        let chain = &plan.queue.as_ref().unwrap().chains[plan.job(root)];
+        if root == chain.snapshot
+            && let Some(author) = &chain.author
+        {
+            let Status::Succeeded { outputs } = &self.nodes[author].revision.status else {
+                return Err(format!("{root}: missing author {author}"));
+            };
+            for entry in &mut feedback {
+                entry.attempt_id = self.latest(author).unwrap().attempt_id.clone();
+                entry.output.clone_from(&chain.output);
+            }
+            self.repair(plan, author, outputs.clone(), feedback);
+            self.invalidate(plan, author, true)?;
+        } else {
+            let work = self.nodes[root].revision.operation.as_deref().unwrap();
+            let detail = feedback
+                .iter()
+                .map(|f| format!("{}: {}", f.node_id, f.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let next = (rule.reject)(plan, root, work, detail);
+            self.invalidate(plan, root, true)?;
+            self.reopen(plan, root);
+            self.progress(plan, root, next)?;
+        }
+        Ok(())
+    }
+
+    fn reviews(&mut self, rule: ProcessRule, plan: &Plan) -> Result<(), String> {
         for (author, review) in &plan.reviews {
             let Status::Succeeded { outputs } = &self.nodes[author].revision.status else {
                 continue;
@@ -1257,9 +1357,12 @@ impl State {
                     continue;
                 }
 
-                self.repair(plan, author, previous_outputs, repair);
-
-                self.repeat(plan, &review.repeat)?;
+                if plan.definitions[&plan.nodes[author].uses].role.is_some() {
+                    self.return_material(plan, rule, author, repair)?;
+                } else {
+                    self.repair(plan, author, previous_outputs, repair);
+                    self.repeat(plan, &review.repeat)?;
+                }
                 break;
             }
         }
@@ -1595,14 +1698,14 @@ pub(crate) fn decide(
     } else if !state.begun() {
         state.result = Status::Waiting;
     } else {
-        state.reviews(plan).map_err(Rejection::Request)?;
+        state.reviews(rule, plan).map_err(Rejection::Request)?;
         if !state.paused()
             && matches!(
                 event,
                 Event::Begin { .. } | Event::Finished { .. } | Event::Wake
             )
         {
-            state.advance(plan, &mut actions);
+            state.advance(rule, plan, &mut actions);
         } else {
             state.result = state.close(plan, None, &plan.outputs);
         }

@@ -18,8 +18,8 @@ pub(crate) mod steps;
 pub(crate) mod view;
 pub(crate) mod work;
 
+pub(crate) use crate::core::ProcessRule;
 use crate::core::{Mode, State, decide};
-pub(crate) use crate::core::{ProcessRule, transition};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -67,10 +67,10 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, Answer, Archive, Assignment, Binding, Catalog, Diagnostics, Document, Edit, Edition,
-    Event, Fact, Import, InputSchema, Intent, Launch, Map, Material, Names, Operation, Origin,
-    Outcome, Phase, Plan, ProgramStart, Project, Queue, QueueWorkspace, Record, Resolved, Site,
-    Source, Sources, Status, Target, Task as AgentTask, Turn, Values, Work, Workflow, example,
+    Action, Answer, Archive, Assignment, Binding, Catalog, Counts, Diagnostics, Document, Edit,
+    Edition, Event, Fact, Import, InputSchema, Intent, Launch, Map, Material, Names, Operation,
+    Origin, Outcome, Phase, Plan, ProgramStart, Project, Queue, QueueWorkspace, Record, Resolved,
+    Site, Source, Sources, Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
 };
 
 pub(crate) trait Recovery {

@@ -391,6 +391,9 @@ impl<H: Host> Operator<'_, H> {
             super::now().map_err(Error::Runtime)?,
             Some(self.host.output()),
         );
+        if let Some(result) = data["status"].get("gitResult").cloned() {
+            data["gitResult"] = result;
+        }
         Ok(Reply::Report(session.exit_code(), data))
     }
 

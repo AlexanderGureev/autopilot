@@ -126,14 +126,7 @@ impl State {
                         "{key}: reconcile unresolved outcome or resource first"
                     ));
                 }
-                if receipt.diagnostics.irreversible_effect
-                    || matches!(
-                        receipt.outcome,
-                        Outcome::Fact {
-                            fact: Fact::Moved(_)
-                        }
-                    )
-                {
+                if receipt.diagnostics.irreversible_effect {
                     return Err(format!("{key}: irreversible effect"));
                 }
                 started |= receipt.diagnostics.program_start != Some(ProgramStart::NotStarted);

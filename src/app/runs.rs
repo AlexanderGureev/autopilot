@@ -285,6 +285,10 @@ impl PreparedTools {
             Phase::PrepareBase => {
                 for (id, node) in &plan.nodes {
                     if plan.job(id) == job
+                        && queue
+                            .chains
+                            .get(job)
+                            .is_none_or(|chain| chain.writers.contains(id))
                         && let Some(argv) = plan.definitions[&node.uses].operation.argv()
                     {
                         add(&node.uses, argv);
@@ -297,11 +301,8 @@ impl PreparedTools {
                     add(uses, argv);
                 }
                 let chain = queue.chains.get(job)?;
-                if [&chain.author, &chain.verify, &chain.candidate].contains(&&action.node_id) {
-                    add(
-                        "implementation.verify",
-                        &queue.implementation.as_ref()?.verify,
-                    );
+                if [&chain.verify, &chain.candidate].contains(&&action.node_id) {
+                    add("git.verify", &queue.settings.as_ref()?.git.verify);
                 }
             }
             _ => return None,

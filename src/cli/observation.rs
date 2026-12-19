@@ -205,6 +205,43 @@ pub(super) fn header(data: &Value) -> String {
     {
         write!(text, "  {branch}").unwrap();
     }
+    let result = &data["gitResult"];
+    if let Some(sha) = result["resultSha"].as_str() {
+        let diff = result["diff"].as_str().unwrap_or("Статистика недоступна");
+        let kind = if data["gitResult"]["complete"] == true {
+            "полная"
+        } else {
+            "неполная"
+        };
+        writeln!(
+            text,
+            "\nСерия {kind} · {} → {sha}",
+            value(&result["baseSha"])
+        )
+        .unwrap();
+        if let Some(n) = result["filesChanged"].as_u64() {
+            writeln!(
+                text,
+                "Файлов {n} · +{} −{}",
+                result["additions"], result["deletions"]
+            )
+            .unwrap();
+        }
+        writeln!(text, "{diff}").unwrap();
+        for job in data["jobs"].as_array().unwrap() {
+            if let Some(pair) = job["accepted"]["diff"].as_str() {
+                writeln!(text, "  {}  {pair}", value(&job["jobId"])).unwrap();
+            }
+        }
+        write!(text,"Сохранить до clean · {}\nПосмотреть отдельно · {}\nНа своей чистой ветке после проверки · {}",value(&data["gitResult"]["save"]),value(&data["gitResult"]["view"]),value(&data["gitResult"]["apply"])).unwrap();
+    } else if result.is_object() {
+        write!(
+            text,
+            "\nБаза {} · принятых коммитов пока нет",
+            value(&result["baseSha"])
+        )
+        .unwrap();
+    }
     let counts = &data["counts"];
     write!(
         text,

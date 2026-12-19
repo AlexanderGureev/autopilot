@@ -25,7 +25,7 @@ fn notes(topic: &str) -> Value {
         "clean" => json!({
             "preview":"Начните с autopilot history и autopilot clean --dry-run из корня проекта. План охватывает только эту рабочую папку. Список artifacts покажет, какие выходы будут утрачены. Размер материалов в байтах не гарантирует прироста свободного места.",
             "result":"Необратимо удаляет историю и материалы свободных закрытых запусков. С --run ID удаление без вопроса. Для общего плана в терминале введите yes, по умолчанию отказ. Вне терминала используйте --dry-run или --run ID.",
-            "protection":"remove снимает задачу. stop --abandon --run ID окончательно отменяет запуск и сохраняет историю. Закройте watch, проверьте git worktree list и оставленные изменения. Очистка закрытой очереди git снимает её проверенную ссылку на базу. Сохраните нужную версию до удаления.",
+            "protection":"remove снимает задачу. stop --abandon --run ID окончательно отменяет запуск и сохраняет историю. Закройте watch, проверьте git worktree list и оставленные изменения. Очистка закрытой очереди git удаляет служебные ссылки. До удаления выполните git branch ИМЯ ИТОГОВЫЙ_SHA.",
             "recovery":"После сбоя повторите просмотр. При сохранённой записи проверьте status --run ID. Для остатков с recovery=true повторите clean --run ID. Освобождаются только свободные сборки без ссылок во всех проектах. Повторная проверка сборок — ap update."
         }),
         "update" => json!({
@@ -73,7 +73,7 @@ fn notes(topic: &str) -> Value {
             })
         }
         "get" => json!({
-            "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations implementation@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
+            "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations spec.author@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
             "result":"Проверяет проект версии 2 и показывает план версии 2 без запуска программ. В local Git не нужен. Для --workflow передайте по одному --input имя=значение на порт. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
@@ -81,12 +81,12 @@ fn notes(topic: &str) -> Value {
         }),
         "status" => {
             json!({"storageVersion":crate::app::FORMAT,"build":"У сохранённого запуска version и sha256 закреплённого CLI. Показан и после закрытия.",
-            "result":format!("{MODE} Из любого каталога по --run ID. Результат смотрите в state, при успехе state=succeeded и active=false. В workspace и target указана область управления. executors содержит выданные попытки, live означает присутствие ведущего процесса. counts.jobs считает задачи, counts.nodes шаги, counts.attempts все выданные действия, включая служебные фазы. Выдача не подтверждает старт процесса. Причины в waits по порядку waitOrder, действия в attention, resolution, nextRead и nextStep. Скопируйте attemptId для inspect, logs и events --timeline.")})
+            "result":format!("{MODE} Из любого каталога по --run ID. Результат смотрите в state, при успехе state=succeeded и active=false. В workspace и target указана область управления. Для Git gitResult показывает базу и последний принятый коммит, complete и команду diff. У каждого jobs[].accepted своя пара SHA. executors содержит выданные попытки, live означает присутствие ведущего процесса. counts.jobs считает задачи, counts.nodes шаги, counts.attempts все выданные действия, включая служебные фазы. Выдача не подтверждает старт процесса. Причины в waits по порядку waitOrder, действия в attention, resolution, nextRead и nextStep. Скопируйте attemptId для inspect, logs и events --timeline.")})
         }
         "inspect" => {
             json!({
             "artifacts":"Для успешных выходов inspect JOB --run ID показывает name, path, sizeBytes и sha256. Скопируйте результат до явной очистки запуска.",
-            "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Смена фазы с author на capture означает снимок Git. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
+            "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Снимок Git — отдельный шаг после подготовки. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
         }
         "logs" => json!({
             "result":"Команда — stdout и stderr, external — stderr, агент — сообщения, инструменты и результаты. У Git нет потока. В data массив, при --follow JSONL. kind=notice поясняет, gap отмечает пропуск. Они не расходуют --tail и сохраняют место среди попыток. historical отмечает прошлые попытки, attemptIds перечисляет объединённые фазы Git.",
@@ -100,7 +100,7 @@ fn notes(topic: &str) -> Value {
         "inbox" | "show" | "answer" => {
             json!({
             "replacement":"Согласие на replace-assignment разрешает отозвать старое назначение. До resume повторите add с тем же ключом и --replace. В ответе replaceAssignment указывает jobId.",
-            "decision":"При stale_request сверьте inbox и show. Повтор того же ответа не создаёт второй записи. question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
+            "decision":"При stale_request сверьте inbox и show. Повтор того же ответа не создаёт второй записи. question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. Подтверждение recheck-snapshot разрешает повторный снимок исправленного дерева."})
         }
         "pause" => {
             json!({"result":"Приостанавливает выдачу и допуск до resume. Уже допущенные действия могут завершиться."})
@@ -416,33 +416,6 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
 
     entry["uses"] = json!(uses);
 
-    if catalog.requires_assignment(name) {
-        entry["direct"] = json!(false);
-        entry["permissions"] = json!(format!(
-            "Только из очереди. autoMerge = {}. Проверьте действия доставки в ap plan.",
-            catalog.config.git.as_ref().is_some_and(|g| g.auto_merge)
-        ));
-        entry["assignment"] = json!(
-            "Очередь передаёт относительный путь spec и SHA базы base после приёмки зависимостей."
-        );
-        if !catalog.config.sources.is_empty() && catalog.config.implementation.is_some() {
-            entry["example"] = json!(format!("autopilot add СПЕКА --workflow {name} --dry-run"));
-            entry["template"] = json!(
-                "Подставьте ID из ap available. Предпросмотр проверит весь процесс доставки."
-            );
-        } else {
-            entry["example"] = json!("ap get examples implement");
-            entry["template"] =
-                json!("Для назначения настройте sources и implementation в корне ветки Git.");
-        }
-        return Ok(entry);
-    }
-    if catalog.config.milestones.iter().any(|m| m.workflow == name) {
-        entry["assignment"] = json!(
-            "base — SHA перед первой доставкой, head — после последней. Проверьте полную группу milestones в плане очереди."
-        );
-    }
-
     let mut input = String::new();
     for (name, schema) in &g.contract.inputs {
         let value = match sample(schema) {
@@ -466,6 +439,42 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         )
         .unwrap();
     }
+    if catalog.requires_assignment(name) {
+        entry["direct"] = json!(false);
+        entry["permissions"] =
+            json!("Только из очереди Git. Приёмка в журнал запуска без обновления ветки.");
+        entry["assignment"] = json!("Базу и рабочую папку предоставляет очередь Git.");
+        let source = catalog
+            .config
+            .sources
+            .iter()
+            .find(|(_, src)| catalog.check_bindings(src, name).is_ok());
+        if let Some((key, src)) = source {
+            let option = if catalog.config.sources.len() > 1 {
+                format!(" --source {key}")
+            } else {
+                String::new()
+            };
+            let item = if src.adapter == "specs" {
+                "СПЕКА"
+            } else {
+                "КЛЮЧ"
+            };
+            entry["example"] = json!(format!(
+                "autopilot add{option} {item} --workflow {name} --dry-run"
+            ));
+        } else {
+            entry["example"] = json!(format!("autopilot add --workflow {name}{input} --dry-run"));
+        }
+        entry["template"] = json!("Проверьте назначение, входы и связи в плане очереди.");
+        return Ok(entry);
+    }
+    if catalog.config.milestones.iter().any(|m| m.workflow == name) {
+        entry["assignment"] = json!(
+            "base — SHA перед первой доставкой, head — после последней. Проверьте полную группу milestones в плане очереди."
+        );
+    }
+
     entry["direct"] = json!(true);
     let separator = if name.starts_with('-') { "=" } else { " " };
     entry["example"] = json!(format!("autopilot plan --workflow{separator}{name}{input}"));
@@ -507,7 +516,7 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
             r#"Фрагменты разных запросов к исполнителю. Имена выходов и пути условны. У external эти поля в корне JSON stdin, у agent внутри request рядом с request.inputs. Верхние поля пакета агента включают assignment, outputs (схемы) и recovery.
 Первый ход  {"inputs":{"topic":"Тема"}}
 Доработка  {"inputs":{"topic":"Тема"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
-Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md","base":"abc"},"repair":[{"attemptId":"J1:J1/author:2","output":"tree","nodeId":"J1/author","message":"Отсутствует лог"}],"previousOutputs":{}}
+Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md"},"repair":[{"attemptId":"J1:J1/author:2","output":"J1/ship/snapshot.tree","nodeId":"J1/ship/snapshot","message":"Отсутствует лог"}],"previousOutputs":{}}
 Ответ на blocked  {"inputs":{"topic":"Тема"},"requestId":"Q1-run","answer":"С примерами"}
 В repair указан attemptId автора проверенной редакции. Текущий attemptId новый. Для артефакта previousOutputs.draft.value — относительный путь к выданной копии. Ответ и доработка не совмещаются."#
         );
@@ -516,14 +525,20 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         );
     }
 
-    if let Some((id, inputs)) = crate::app::example(uses) {
-        let mut bindings = format!("[[nodes]]\nid = {id:?}\nuses = {uses:?}\n");
-        for (port, from) in inputs {
-            writeln!(bindings, "inputs.{port} = {{ from = {from:?} }}").unwrap();
-        }
+    if def.role.is_some() {
+        let node = catalog.graphs["git-delivery"]
+            .source
+            .nodes
+            .iter()
+            .find(|n| n.uses == uses)
+            .unwrap();
+        let bindings = format!(
+            "[[nodes]]\n{}",
+            toml::to_string(node).map_err(|e| e.to_string())?
+        );
         entry["permissions"] = json!(def.description);
         entry["usage"] = json!(
-            "example — узел из встроенного implement. Для своей очереди смотрите связи, выходы и пределы возврата в ap plan."
+            "example — узел из git-delivery. Для своей очереди смотрите связи, выходы и пределы возврата в ap plan."
         );
         entry["example"] = json!(bindings);
         return Ok(entry);

@@ -172,7 +172,7 @@ impl Inventory {
 }
 
 impl Catalog {
-    pub(super) fn check_sources(&self) -> Result<(), String> {
+    pub(crate) fn check_sources(&self) -> Result<(), String> {
         for (name, source) in &self.config.sources {
             let context = |e| format!("autopilot.toml sources.{name}: {e}");
             let adapter = Adapter::get(&source.adapter).map_err(context)?;
@@ -219,22 +219,7 @@ impl Catalog {
         let graph = self.workflow(workflow)?;
         let adapter = Adapter::get(&source.adapter)?;
         let expected = &graph.contract.inputs;
-        let delivery = self.requires_assignment(workflow);
-        if delivery
-            && (!adapter.git
-                || !matches!(source.inputs.get("spec"),Some(Binding::From{from}) if from=="path"))
-        {
-            return Err(format!(
-                "{workflow}: delivery requires assigned spec path and Git base"
-            ));
-        }
-
-        let supplied = |name: &str| adapter.git && name == "base";
-        if expected
-            .keys()
-            .filter(|k| !supplied(k))
-            .ne(source.inputs.keys())
-        {
+        if expected.keys().ne(source.inputs.keys()) {
             return Err(format!(
                 "{workflow} expects {:?}, source binds {:?}",
                 expected.keys(),
@@ -258,11 +243,6 @@ impl Catalog {
                 Binding::Literal { value } => schema.validate(value),
             };
             check.map_err(|e| format!("{workflow} input.{name}: {e}"))?;
-        }
-        if adapter.git
-            && let Some(base) = expected.get("base")
-        {
-            base.accepts("string")?;
         }
         Ok(())
     }

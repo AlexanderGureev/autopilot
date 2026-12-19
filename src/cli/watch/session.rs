@@ -222,23 +222,12 @@ fn preview(text: &str) -> std::borrow::Cow<'_, str> {
 fn git_fact(fact: &Fact) -> String {
     let (kind, text) = match fact {
         Fact::ReadyToSeal => return "Git · чистое слияние, требуется коммит".into(),
-        Fact::Partial => return "Git · частичное обновление".into(),
-        Fact::Comparison {
-            target,
-            integrated,
-            reusable,
-        } => {
-            return format!(
-                "Git · цель {} · integrated={integrated} · reusable={reusable}",
-                preview(target)
-            );
-        }
         Fact::Changed(text) => ("назначение изменилось", text),
         Fact::Obstacle(text) => ("препятствие", text),
         Fact::Defect(text) => ("дефект", text),
-        Fact::Moved(text) => ("цель изменилась", text),
         Fact::Conflict(text) => ("конфликт", text),
-        Fact::DependencyConflict(text) => ("конфликт зависимости", text),
+        Fact::MergeConflict { message, .. } => ("конфликт слияния", message),
+        Fact::Verified { .. } => return "Git · кандидат проверен".into(),
     };
     format!("Git · {kind} · {}", preview(text))
 }

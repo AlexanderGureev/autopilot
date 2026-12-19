@@ -1,0 +1,13 @@
+version = 1
+
+[[nodes]]
+id = "edit"
+uses = "project.edit@1"
+
+[[nodes]]
+id = "ship"
+uses = "project.ship@1"
+after = ["edit"]
+
+[outputs]
+commit = { from = "ship.commit" }

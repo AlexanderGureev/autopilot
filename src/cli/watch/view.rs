@@ -53,6 +53,21 @@ impl Frame<'_> {
             if let Some(q) = &plan.queue {
                 line.put(FAINT, "  /  ");
                 line.put(BLUE, q.label().trim_start_matches("refs/heads/"));
+                let result = &self.status["gitResult"];
+                if let (Some(a), Some(b)) =
+                    (result["baseSha"].as_str(), result["resultSha"].as_str())
+                {
+                    line.put(PLAIN, &format!("  {:.8} → {:.8}", a, b));
+                    if let Some(n) = result["filesChanged"].as_u64() {
+                        line.put(
+                            FAINT,
+                            &format!(
+                                " · {n} ф. +{} −{}",
+                                result["additions"], result["deletions"]
+                            ),
+                        );
+                    }
+                }
             }
         };
         let job = |line: &mut Line| {

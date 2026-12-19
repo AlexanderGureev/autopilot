@@ -159,7 +159,13 @@ impl Session {
             .requests()
             .get(key)
             .filter(|_| self.answerable())
-            .map(|q| json!(q))
+            .map(|q| {
+                let mut data = json!(q);
+                if let Some(info) = self.delivery(&q.job_id) {
+                    data["delivery"] = info;
+                }
+                data
+            })
     }
 
     pub fn answerable(&self) -> bool {
@@ -758,28 +764,48 @@ impl Session {
                 }
             }
             for (author, review) in &self.plan.reviews {
-                if author != id && !review.repeat.contains(id) {
+                let owner = &review.owner;
+                if owner != id && author != id && !review.repeat.contains(id) {
                     continue;
                 }
                 let mut verdicts = json!({});
                 let mut pending = Vec::new();
-                let used = self.state.author_repairs(author);
-                let (versions, current) =
-                    match (self.state.status(author).unwrap(), self.state.turn(author)) {
-                        (Status::Succeeded { outputs }, _) => (Some(outputs), true),
-                        (
-                            _,
-                            Some(Turn::Repair {
-                                previous_outputs, ..
-                            }),
-                        ) => (Some(previous_outputs), false),
-                        _ => (None, false),
-                    };
+                let queue = self.plan.queue.as_ref();
+                let chain = queue.and_then(|q| q.chains.get(self.plan.job(author)));
+                let integration = chain.filter(|c| &c.candidate == author);
+                let used = integration.map_or_else(
+                    || self.state.author_repairs(owner),
+                    |c| {
+                        self.state
+                            .repairs()
+                            .get(c.owner())
+                            .copied()
+                            .unwrap_or_default()
+                    },
+                );
+                let turn = self.state.turn(owner);
+                let (versions, current) = match (self.state.status(author).unwrap(), turn) {
+                    (Status::Succeeded { outputs }, _) => (Some(outputs), true),
+                    (
+                        _,
+                        Some(Turn::Repair {
+                            previous_outputs, ..
+                        }),
+                    ) if owner == author => (Some(previous_outputs), false),
+                    _ => (None, false),
+                };
                 for group in &review.groups {
                     for (check, port) in group {
                         let verdict = match self.state.status(check).unwrap() {
                             Status::Succeeded { outputs } => outputs["accepted"].value.clone(),
-                            _ => match self.state.turn(author) {
+                            _ => match turn {
+                                Some(Turn::Repair { repair, .. })
+                                    if !current
+                                        && owner != author
+                                        && repair.iter().any(|f| f.node_id == *check) =>
+                                {
+                                    json!(false)
+                                }
                                 Some(Turn::Repair {
                                     previous_outputs,
                                     repair,
@@ -803,10 +829,14 @@ impl Session {
                     }
                 }
 
-                info["review"] = json!({"author":author,"submission":self.state.status(author).unwrap(),
+                info["review"] = json!({"author":owner,"submission":self.state.status(author).unwrap(),
                     "used":used,"remaining":review.max_repairs.saturating_sub(used),"maxRepairs":review.max_repairs,
                     "current":current,"pending":pending,
-                    "verdicts":verdicts,"groups":review.groups,"repair":self.state.turn(author)});
+                    "verdicts":verdicts,"groups":review.groups,"repair":turn});
+                if integration.is_some() {
+                    info["review"]["resolver"] =
+                        json!(queue.and_then(|q| q.resolver()).unwrap_or("manual"));
+                }
             }
             nodes[id] = info;
         }
@@ -818,6 +848,9 @@ impl Session {
         };
 
         let mut data = json!({"jobId":job,"result":result,"mode":self.state.mode(),"nodes":nodes});
+        if let Some(info) = self.delivery(&job) {
+            data["delivery"] = info;
+        }
         self.advise(&mut data, run, live, issue, Some(selected));
         Ok(data)
     }

@@ -152,10 +152,7 @@ impl Receipt {
             (Outcome::Unstarted { temporary: a, .. }, Outcome::Unstarted { temporary: b, .. }) => {
                 a == b
             }
-            (Outcome::Fact { fact: a }, Outcome::Fact { fact: b }) => match a {
-                Fact::Comparison { .. } | Fact::Moved(_) => a == b,
-                _ => discriminant(a) == discriminant(b),
-            },
+            (Outcome::Fact { fact: a }, Outcome::Fact { fact: b }) => a == b,
             (a, b) => discriminant(a) == discriminant(b),
         }
     }
@@ -229,7 +226,7 @@ impl Attempt {
     }
 
     pub fn revoked(&self) -> bool {
-        self.withdrawal.is_some() && !super::super::development::protected(&self.action)
+        self.withdrawal.is_some() && !self.action.work.as_ref().is_some_and(Work::protected)
     }
 
     pub fn consumes_repair(&self) -> bool {

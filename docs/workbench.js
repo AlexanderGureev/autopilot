@@ -17,10 +17,11 @@ function workbench(root) {
   const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'implementation@1': { kind: 'agent', executor: 'codex', description: 'Только назначение spec и base. Работа в отдельном дереве, проверка сдачи и снимок до коммита.', inputs: { base: 'string', spec: 'string' }, outputs: { tree: 'string' } },
-    'verification@1': { kind: 'local', description: 'Только назначение. После всех вердиктов проверить subject из выхода tree автора, затем создать локальный …', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
+    'spec.author@1': { kind: 'agent', executor: 'codex', description: 'Работа в дереве задания.', inputs: { spec: 'string' }, outputs: {} },
+    'git.snapshot@1': { kind: 'local', description: 'Снимок рабочего дерева задания', inputs: {}, outputs: { tree: 'string' } },
+    'git.verify@1': { kind: 'local', description: 'Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
     'git.candidate@1': { kind: 'local', description: 'Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…', inputs: { source: 'string' }, outputs: { commit: 'string' } },
-    'git.deliver@1': { kind: 'local', description: 'Только назначение. Последняя операция после всех подтверждений. Согласие на пару SHA при отсутст…', inputs: { candidate: 'string' }, outputs: { commit: 'string' } }
+    'git.deliver@1': { kind: 'local', description: 'Приёмка проверенной пары SHA в журнал запуска.', inputs: { candidate: 'string' }, outputs: { commit: 'string', base: 'string' } }
   }
 
   const article = {
@@ -159,31 +160,35 @@ inputs.document = { from = "approve.subject" }
       note: 'Цикл выделяет память на каждой итерации.',
       source: `version = 1
 description = "Две рецензии дерева до проверки, аудит кандидата до доставки"
-inputs = ["spec", "base"]
+inputs = ["spec"]
 
 [[nodes]]
 id = "impl"
-uses = "implementation@1"
+uses = "spec.author@1"
 inputs.spec = { from = "input.spec" }
-inputs.base = { from = "input.base" }
 maxRepairs = 1
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
 
 [[nodes]]
 id = "architecture"
 uses = "project.arch-review@1"
-inputs.subject = { from = "impl.tree" }
+inputs.subject = { from = "snapshot.tree" }
 check = true
 
 [[nodes]]
 id = "performance"
 uses = "project.perf-review@1"
-inputs.subject = { from = "impl.tree" }
+inputs.subject = { from = "snapshot.tree" }
 check = true
 
 [[nodes]]
 id = "verify"
-uses = "verification@1"
-inputs.subject = { from = "impl.tree" }
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
 after = ["architecture", "performance"]
 
 [[nodes]]
@@ -573,8 +578,15 @@ commit = { from = "deliver.commit" }
       checksOf.get(producer).push(node.id)
     }
     for (const node of nodes) {
-      if (node.maxRepairs !== undefined && !checksOf.has(node.id)) fail(`${node.id}: maxRepairs belongs to the producer`, at(node.index, 'maxRepairs'))
+      if (node.maxRepairs !== undefined && !['agent', 'external'].includes(node.op.kind)) fail(`${node.id}: maxRepairs belongs to the producer`, at(node.index, 'maxRepairs'))
       node.budget = node.op.kind === 'workflow' ? node.op.repairs ?? 0 : node.maxRepairs ?? 0
+    }
+
+    for (const snapshot of nodes.filter(node => node.uses === 'git.snapshot@1')) {
+      const authors = (snapshot.after ?? []).filter(id => byId.get(id)?.maxRepairs !== undefined)
+      if (authors.length > 1) fail('Неоднозначный автор снимка', at(snapshot.index, 'after'))
+      snapshot.author = authors[0]
+      snapshot.budget = byId.get(snapshot.author)?.budget ?? 0
     }
 
     // Tarjan's components report every node on a cycle at once, like the CLI.
@@ -674,14 +686,14 @@ commit = { from = "deliver.commit" }
 
   function queueHeader(plan, preset, name) {
     const lines = [
-      `План очереди  ·  refs/heads/main  ·  задач 1  ·  редакция 1  ·  autoMerge = true  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0`,
+      `План очереди  ·  refs/heads/main  ·  задач 1  ·  редакция 1  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0`,
       `Каталог  ~/autopilot/${preset.directory}`,
       ...Object.entries(preset.resources ?? {}).map(([resource, limit]) => `Ресурс ${resource}  ·  лимит ${limit}`),
       `Задача ${job(preset, name)}`,
-      'Доставка автоматически  ·  J1',
+      'Приёмка в результат запуска  ·  J1',
       'Подготовка  npm ci'
     ]
-    if (plan.nodes.some(node => node.uses === 'implementation@1')) lines.push('Проверка  vp run verify  ·  предел доработок проекта 2')
+    if (plan.nodes.some(node => node.uses === 'spec.author@1')) lines.push('Проверка  vp run verify  ·  предел доработок проекта 2')
     lines.push('Разрешение конфликтов  project.resolve@1  ·  codex', `Вход J1/spec = «spec/actual/${preset.spec}-${preset.title}.md»`)
     return lines.map(line => `<i>${escape(line)}</i>`)
   }
@@ -731,7 +743,7 @@ commit = { from = "deliver.commit" }
 
   function review(plan, node, author, prefix) {
     const checks = plan.checksOf.get(node.id)
-    return checks && { checks: checks.map(id => prefix + id).sort(), author, max: node.budget }
+    return checks && { checks: checks.map(id => prefix + id).sort(), author: node.author ? prefix + node.author : author, max: node.budget }
   }
 
   function workflowSteps(plan, preset, prefix = '', input) {
@@ -765,12 +777,12 @@ commit = { from = "deliver.commit" }
 
   // `ap add` puts the graph inside J1: a base step before it, cleanup after it.
   function jobSteps(plan, preset, name) {
-    const input = from => from === 'input.base' ? 'J1/@base.base' : from.replace('input.', 'input.J1/')
+    const input = from => from.replace('input.', 'input.J1/')
     const inside = workflowSteps(plan, preset, 'J1/', input)
     for (const item of inside) {
       item.parent ??= 'J1'
       if (item.inputs.some(([, from, ref]) => ref && from.startsWith('J1/@base.'))) item.needs.add('J1/@base')
-      item.prepare = item.uses !== 'git.deliver@1'
+      item.prepare = !['git.deliver@1', 'git.snapshot@1','spec.author@1'].includes(item.uses)
     }
 
     const base = { id: 'J1/@base', uses: '@base', op: { kind: 'local', description: 'Зафиксировать принятую базу, создать отдельное рабочее дерево' }, inputs: [], after: [], needs: new Set(), exports: [] }
@@ -778,7 +790,7 @@ commit = { from = "deliver.commit" }
       id: 'J1',
       uses: '@workflow/' + name,
       op: { kind: 'workflow', workflow: name, description: plan.description },
-      inputs: [['base', 'J1/@base.base', true], ['spec', 'input.J1/spec', true]],
+      inputs: [['spec', 'input.J1/spec', true]],
       after: [],
       needs: new Set(['J1/@base']),
       exports: Object.entries(plan.outputs).sort().map(([port, ref]) => [port, resolve(plan, ref.from, 'J1/')]),
@@ -1363,7 +1375,8 @@ commit = { from = "deliver.commit" }
     const state = sim.nodes.get(node.id)
 
     if (node.check) {
-      const producer = plan.byId.get(node.producer)
+      const material = plan.byId.get(node.producer)
+      const producer = material.author ? plan.byId.get(material.author) : material
       const checks = plan.checksOf.get(node.producer)
       const critic = checks.includes(preset.critic) ? preset.critic : [...checks].sort().pop()
       const firstRound = (sim.repairs.get(producer.id) ?? 0) === 0 && !state.passed
@@ -1391,6 +1404,11 @@ commit = { from = "deliver.commit" }
       }
 
       sim.repairs.set(producer.id, used + 1)
+      if (material !== producer) {
+        const snapshot = sim.nodes.get(material.id)
+        snapshot.state = 'waiting'
+        snapshot.round++
+      }
       const author = sim.nodes.get(producer.id)
       author.state = 'waiting'
       author.round++

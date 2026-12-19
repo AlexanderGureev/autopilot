@@ -1,3 +1,4 @@
+pub(super) mod delivery;
 use serde_json::{Value, json};
 
 use super::{Memory, Storage};
@@ -492,15 +493,8 @@ fn actions(s: &Session, p: Phase) -> Vec<&Action> {
 fn automatic(s: &Session, a: &Action) -> Outcome {
     let w = a.work.as_ref().unwrap();
     let job = s.plan.job(&a.node_id);
-    let deliveries = actions(s, FastForward);
-    let base = deliveries
-        .last()
-        .map_or("initial", |a| &a.work.as_ref().unwrap().candidate);
     match w.phase {
-        Checkout => out(
-            "base",
-            json!(if w.base.is_empty() { base } else { &w.base }),
-        ),
+        Checkout => out("base", json!(w.base)),
         Capture => out(
             "tree",
             json!(format!("T{job}-{}", actions(s, Capture).len())),
@@ -509,11 +503,6 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
             "commit",
             json!(format!("S{job}-{}", actions(s, Commit).len())),
         ),
-        Compare => fact(Fact::Comparison {
-            target: base.into(),
-            integrated: false,
-            reusable: false,
-        }),
         Integrate if w.base == w.target => out("commit", json!(w.source)),
         Integrate => fact(Fact::ReadyToSeal),
         Seal => out("commit", json!(format!("C{}", actions(s, Seal).len()))),
@@ -601,9 +590,8 @@ fn settle(s: &mut Session, seed: u64) -> Result<(), String> {
 }
 
 fn direct_delivery(seed: u64) -> Result<(), String> {
-    let project = include_str!("../../examples/implement/autopilot.toml")
-        .replace("autoMerge = false", "autoMerge = true");
-    let catalog = Catalog::read(&project, &Map::new())?;
+    let project = include_str!("../../examples/implement/autopilot.toml");
+    let catalog = Catalog::read(project, &Map::new())?;
     let mut s = begin(&catalog, add(&["010"]))?;
     settle(&mut s, seed)?;
     s.replay()?;
@@ -618,8 +606,8 @@ fn direct_delivery(seed: u64) -> Result<(), String> {
     ensure(
         s.exit_code() == 0
             && counts["jobs"] == 1
-            && counts["nodes"] == 7
-            && issued == 13
+            && counts["nodes"] == 8
+            && issued == 12
             && counts["attempts"] == issued
             && counts["repairs"] == json!({})
             && counts["retries"] == json!({})
@@ -636,18 +624,12 @@ fn direct_delivery(seed: u64) -> Result<(), String> {
     let next = s.inspect_attempt(&s.attempt(capture)?, "run", false, s.time());
 
     ensure(
-        step["attemptIds"] == json!([author, capture])
-            && step["executor"]["kind"] == "git"
+        step["attemptIds"] == json!([author])
+            && detail["nodes"]["J1/snapshot"]["attemptIds"] == json!([capture])
             && first["executor"]["kind"] == "agent"
             && first["phase"] == "author"
-            && first["nextAttemptId"] == *capture
-            && next["previousAttemptId"] == *author
             && next["phase"] == "capture"
             && next["executor"]["kind"] == "git"
-            && next["reason"]
-                .as_str()
-                .unwrap()
-                .contains("переход к следующей фазе")
             && next["outcome"]["outputs"]["tree"] == "TJ1-1",
         &format!("author and Git: {first}, {next}"),
     )
@@ -660,19 +642,30 @@ fn heavy() -> Add {
     }
 }
 
+fn with_approval(graph: &str) -> String {
+    graph.replace(
+        "after = [\"audit\"]",
+        r#"after = ["audit","approve"]
+[[nodes]]
+id="approve"
+uses="project.approve@1"
+inputs.subject={from="candidate.commit"}
+inputs.question={value="Accept?"}"#,
+    )
+}
+
 fn reviews(seed: u64) -> Result<Session, String> {
     let mut files = workflows();
     files.insert(
         "implement-heavy".into(),
-        HEAVY
+        with_approval(HEAVY)
             .replace("maxRepairs = 1", "maxRepairs = 2")
             .replace("[[nodes]]", "[[nodes]]\ntimeout='10m'")
+            .replace("timeout='10m'\nid = \"snapshot\"", "id = \"snapshot\"")
+            .replace("timeout='10m'\nid=\"approve\"", "id=\"approve\"")
             .replace("timeout='10m'\nid = \"deliver\"", "id = \"deliver\""),
     );
-    let c = Catalog::read(
-        &PROJECT.replace("autoMerge = true", "autoMerge = false"),
-        &files,
-    )?;
+    let c = Catalog::read(PROJECT, &files)?;
     let mut invalid = begin(&c, heavy())?;
     drive(&mut invalid, seed, |s, a, p| {
         Some(if p == Author {
@@ -704,13 +697,13 @@ fn reviews(seed: u64) -> Result<Session, String> {
         let detail = s.inspect_attempt(&attempt, "run", false, s.time());
         let phase = a.work.as_ref().unwrap().phase;
         let expected = match phase {
-            Prepare | Verify | Recheck => "command",
+            PrepareBase | Prepare | Verify | Recheck => "command",
             Author | Execute => "agent",
             _ => "git",
         };
         ensure(
             detail["executor"]["kind"] == expected
-                && if expected == "git" {
+                && if expected == "git" || phase == PrepareBase {
                     a.timeout_ms.is_none()
                 } else {
                     a.timeout_ms == Some(600_000)
@@ -746,7 +739,6 @@ fn reviews(seed: u64) -> Result<Session, String> {
     ensure(
         [
             "request.inputs.spec",
-            "request.inputs.base",
             "request.workspace",
             "request.repair",
             "request.previousOutputs",
@@ -757,7 +749,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
             && !task.contains("подагент")
             && !task.contains("Ревью")
             && authors[0].inputs["spec"].value == "spec/actual/010-inventory.md"
-            && authors[0].inputs["base"].value == "initial",
+            && authors[0].work.as_ref().unwrap().base == "initial",
         "author assignment",
     )?;
     ensure(
@@ -771,10 +763,11 @@ fn reviews(seed: u64) -> Result<Session, String> {
         let selected = &step.attempts[step.preferred().ok_or("missing process")?];
         ensure(
             selected.action.attempt_id == actions(&s, phase).last().unwrap().attempt_id
-                && matches!(
-                    step.attempts.last().unwrap().source,
-                    crate::app::steps::Source::Git
-                ),
+                && (phase == Author
+                    || matches!(
+                        step.attempts.last().unwrap().source,
+                        crate::app::steps::Source::Git
+                    )),
             "follow last process across Git phases",
         )?;
     }
@@ -803,34 +796,13 @@ fn reviews(seed: u64) -> Result<Session, String> {
         )?;
     }
     ensure(
-        actions(&s, FastForward).is_empty() && s.state.requests().len() == 1,
+        actions(&s, CheckTarget).is_empty() && s.state.requests().len() == 1,
         "missing approval",
     )?;
     answer(&mut s, Answer::Reject)?;
-    ensure(actions(&s, FastForward).is_empty(), "reject")?;
+    ensure(actions(&s, CheckTarget).is_empty(), "reject")?;
     restart(&mut s)?;
     settle(&mut s, seed)?;
-    answer(&mut s, Answer::Approve)?;
-    drive(&mut s, seed, |s, a, p| match p {
-        FastForward if actions(s, FastForward).len() == 1 => {
-            Some(fact(Fact::Moved("new-target".into())))
-        }
-        Compare => Some(fact(Fact::Comparison {
-            target: "new-target".into(),
-            integrated: false,
-            reusable: false,
-        })),
-        _ => Some(automatic(s, a)),
-    })?;
-    ensure(
-        actions(&s, Execute)
-            .iter()
-            .filter(|a| a.node_id == "J1/audit")
-            .count()
-            == 2
-            && s.state.requests().len() == 1,
-        "new audit and approval",
-    )?;
     answer(&mut s, Answer::Approve)?;
     send(&mut s, Event::Pause)?;
     settle(&mut s, seed)?;
@@ -955,7 +927,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
         ensure(
             !s.state.issued("J2")
                 && s.state.latest("J3/impl").is_some()
-                && actions(&s, FastForward).is_empty()
+                && actions(&s, CheckTarget).is_empty()
                 && !s.state.issued("J6"),
             "preparation reordered integration",
         )?;
@@ -983,7 +955,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
                 && audit.inputs["commit"].value == *head
                 && !s.state.issued("J5")
                 && !s.state.issued("J6")
-                && actions(&s, FastForward)
+                && actions(&s, CheckTarget)
                     .iter()
                     .map(|a| a.job_id.as_str())
                     .eq(["J2", "J3"]),
@@ -998,7 +970,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
         settle(&mut s, seed)?;
         ensure(
             s.closed()
-                && actions(&s, FastForward)
+                && actions(&s, CheckTarget)
                     .iter()
                     .map(|a| a.job_id.as_str())
                     .eq(["J2", "J3", "J5", "J6"]),
@@ -1081,7 +1053,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
             })
         })?;
         ensure(
-            actions(&s, FastForward)
+            actions(&s, CheckTarget)
                 .iter()
                 .map(|a| s.plan.job(&a.node_id))
                 .eq(["J1", "J2", "J3", "J4"]),
@@ -1141,7 +1113,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
             answer(&mut s, Answer::Text("address it".into()))?;
             settle(&mut s, seed)?;
             ensure(
-                s.closed() && actions(&s, FastForward).len() == 5,
+                s.closed() && actions(&s, CheckTarget).len() == 5,
                 "post audit",
             )?;
         } else {
@@ -1161,8 +1133,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
 fn candidates(seed: u64) -> Result<Session, String> {
     let mut last = None;
     for mode in [
-        "known",
-        "already",
+        "direct",
         "reject",
         "conflict",
         "manual",
@@ -1184,16 +1155,6 @@ fn candidates(seed: u64) -> Result<Session, String> {
         let mut s = begin(&c, add(&["010"]))?;
         drive(&mut s, seed, |s, a, p| {
             Some(match p {
-                Compare if mode == "already" || mode == "known" => fact(Fact::Comparison {
-                    target: if mode == "already" {
-                        "accepted"
-                    } else {
-                        "initial"
-                    }
-                    .into(),
-                    integrated: mode == "already",
-                    reusable: mode == "known",
-                }),
                 Recheck if mode == "reject" && actions(s, Recheck).len() == 1 => failed(),
                 Recheck
                     if mode == "exhaust"
@@ -1230,7 +1191,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 {
                     failed()
                 }
-                FastForward if mode == "stopped" => return None,
+                CheckTarget if mode == "stopped" => return None,
                 _ => automatic(s, a),
             })
         })?;
@@ -1246,9 +1207,9 @@ fn candidates(seed: u64) -> Result<Session, String> {
             )?;
         }
         match mode {
-            "known" | "already" => ensure(
-                actions(&s, Recheck).is_empty() && s.exit_code() == 0,
-                "reused or integrated",
+            "direct" => ensure(
+                actions(&s, Recheck).len() == 1 && s.exit_code() == 0,
+                "direct commit must be verified",
             )?,
             "reject" | "defect" => ensure(
                 actions(&s, Author).len() == 2
@@ -1298,7 +1259,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 ensure(
                     s.state.repairs()["J1/impl"] == 2
                         && s.state.requests().len() == 1
-                        && actions(&s, FastForward).is_empty(),
+                        && actions(&s, CheckTarget).is_empty(),
                     "shared repair limit",
                 )?;
             }
@@ -1306,8 +1267,8 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 let q = s.state.requests().values().next().ok_or("missing retry")?;
                 ensure(
                     q.session.is_none()
-                        && q.operation == "implementation.verify"
-                        && q.message.contains("implementation.verify"),
+                        && q.operation == "git.verify"
+                        && q.message.contains("git.verify"),
                     "retry inherited resolver identity",
                 )?;
             }
@@ -1335,7 +1296,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 };
                 ensure(
                     s.state.requests().is_empty()
-                        && actions(&s, FastForward).is_empty()
+                        && actions(&s, CheckTarget).is_empty()
                         && select(&mut s, &c, replace()).is_err()
                         && s.history.len() == prior,
                     "drift opened a replacement request",
@@ -1364,16 +1325,13 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 send(&mut s, Event::Stop)?;
                 settle(&mut s, seed)?;
                 ensure(
-                    matches!(
-                        s.state.status("J1/deliver").unwrap(),
-                        Status::Succeeded { .. }
-                    ),
-                    "stopped after grant",
+                    !matches!(s.state.status("J1/deliver"), Some(Status::Succeeded { .. })),
+                    "stop before acceptance advanced the result",
                 )?;
             }
             _ => ensure(
                 s.state.repairs().is_empty()
-                    && actions(&s, FastForward).is_empty()
+                    && actions(&s, CheckTarget).is_empty()
                     && s.exit_code() == 1,
                 "failed prepare",
             )?,
@@ -1399,11 +1357,11 @@ fn invalid_graphs() -> Result<(), String> {
     )?;
 
     let mut variants=vec![
-        HEAVY.replace("after = [\"audit\"]","after=['audit','side']").replace("[outputs]","[[nodes]]\nid='side'\nuses='project.report@1'\ninputs.topic={from='impl.tree'}\nafter=['architecture','performance']\n[outputs]"),
+        HEAVY.replace("after = [\"audit\"]","after=['audit','side']").replace("[outputs]","[[nodes]]\nid='side'\nuses='project.report@1'\ninputs.topic={from='snapshot.tree'}\nafter=['architecture','performance']\n[outputs]"),
         HEAVY.replace("maxRepairs = 1", "maxRepairs = 3"),
         HEAVY.replace(
-            "uses = \"verification@1\"",
-            "uses = \"verification@1\"\nmaxRepairs=0",
+            "uses = \"git.verify@1\"",
+            "uses = \"git.verify@1\"\nmaxRepairs=0",
         ),
         HEAVY.replace(
             "after = [\"architecture\", \"performance\"]",
@@ -1415,11 +1373,11 @@ fn invalid_graphs() -> Result<(), String> {
             "inputs.spec={value='literal'}",
         ),
         HEAVY.replace(
-            "inputs.subject = { from = \"impl.tree\" }",
-            "inputs.payload={from='impl.tree'}",
+            "inputs.subject = { from = \"snapshot.tree\" }",
+            "inputs.payload={from='snapshot.tree'}",
         ),
         HEAVY.replace(
-            "inputs.subject = { from = \"impl.tree\" }",
+            "inputs.subject = { from = \"snapshot.tree\" }",
             "inputs.subject={value='sha'}",
         ),
         HEAVY.replace(
@@ -1442,13 +1400,13 @@ fn invalid_graphs() -> Result<(), String> {
             "{HEAVY}\n[[nodes]]\nid='other'\nuses='git.deliver@1'\ninputs.candidate={{from='candidate.commit'}}"
         ),
         format!(
-            "{HEAVY}\n[[nodes]]\nid='other'\nuses='implementation@1'\ninputs.spec={{from='input.spec'}}\ninputs.base={{from='input.base'}}"
+            "{HEAVY}\n[[nodes]]\nid='other'\nuses='git.snapshot@1'"
         ),
     ];
     for graph in &mut variants {
         *graph = graph
             .replace("id = \"impl\"", "id='writer'")
-            .replace("impl.tree", "writer.tree");
+            .replace("after = [\"impl\"]", "after=['writer']");
         let mut files = workflows();
         files.insert("implement-heavy".into(), graph.clone());
         if let Ok(c) = Catalog::read(PROJECT, &files) {
@@ -1460,7 +1418,10 @@ fn invalid_graphs() -> Result<(), String> {
     }
     let mut files = workflows();
     let config = format!("{PROJECT}\n[operations.'sub@1']\nkind='workflow'\nworkflow='sub'");
-    files.insert("sub".into(),"version=1\n[[nodes]]\nid='hidden'\nuses='implementation@1'\ninputs.spec={value='x'}\ninputs.base={value='abc'}".into());
+    files.insert(
+        "sub".into(),
+        "version=1\n[[nodes]]\nid='hidden'\nuses='git.snapshot@1'".into(),
+    );
     let hidden = "[[nodes]]\nid='nested'\nuses='sub@1'";
     files.insert("report".into(), format!("version=1\n{hidden}"));
     files.insert(
@@ -1508,7 +1469,7 @@ fn invalid_graphs() -> Result<(), String> {
         ensure(
             actions(&s, Author).len() == if max.ends_with('2') { 3 } else { 1 }
                 && actions(&s, Commit).is_empty()
-                && s.exit_code() == 1,
+                && s.exit_code() == if max.is_empty() { 3 } else { 1 },
             "review exhaustion",
         )?;
     }
@@ -1543,48 +1504,21 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
                 .as_str()
                 .unwrap()
                 .contains("Проверить результат")
-            && actions(&session, FastForward).is_empty(),
+            && actions(&session, CheckTarget).is_empty(),
         "implicit owner acceptance",
     )?;
     answer(&mut session, Answer::Reject)?;
     restart(&mut session)?;
     ensure(
-        actions(&session, FastForward).is_empty(),
+        actions(&session, CheckTarget).is_empty(),
         "rejection bypass",
     )?;
     settle(&mut session, seed)?;
     answer(&mut session, Answer::Approve)?;
 
-    drive(&mut session, seed, |s, a, phase| {
-        Some(match phase {
-            CheckTarget if actions(s, CheckTarget).len() == 1 => {
-                fact(Fact::Moved("advanced".into()))
-            }
-            Compare => fact(Fact::Comparison {
-                target: "advanced".into(),
-                integrated: false,
-                reusable: false,
-            }),
-            _ => automatic(s, a),
-        })
-    })?;
-
-    let key = session
-        .state
-        .requests()
-        .keys()
-        .next()
-        .ok_or("missing renewed decision")?;
-    ensure(
-        session.show(key).unwrap()["revision"] != first["revision"]
-            && actions(&session, FastForward).is_empty(),
-        "stale owner approval",
-    )?;
-    restart(&mut session)?;
-    answer(&mut session, Answer::Approve)?;
     settle(&mut session, seed)?;
     ensure(
-        session.exit_code() == 0 && actions(&session, FastForward).len() == 1,
+        session.exit_code() == 0 && actions(&session, CheckTarget).len() == 1,
         "approved candidate not delivered",
     )
 }
@@ -1639,7 +1573,7 @@ fn project_check(seed: u64) -> Result<(), String> {
             s.exit_code() == 1
                 && actions(&s, Author).len() == 1
                 && actions(&s, Verify).is_empty()
-                && actions(&s, FastForward).is_empty(),
+                && actions(&s, CheckTarget).is_empty(),
             "invalid script result",
         )?;
     }
@@ -1664,7 +1598,7 @@ fn project_check(seed: u64) -> Result<(), String> {
         initial != revised
             && actions(&s, Verify).is_empty()
             && checks.last().unwrap().session.is_none()
-            && matches!(&actions(&s,Author)[1].turn,Turn::Repair { previous_outputs, repair } if previous_outputs["tree"]==*initial && repair[0].message=="Отлично"),
+            && matches!(&actions(&s,Author)[1].turn,Turn::Repair { previous_outputs, repair } if previous_outputs.is_empty() && repair[0].output=="J1/snapshot.tree" && repair[0].message=="Отлично"),
         "rejected tree or lost feedback",
     )?;
     let copy = &actions(&s, Copy)
@@ -1686,13 +1620,13 @@ fn project_check(seed: u64) -> Result<(), String> {
     ensure(
         actions(&s, Verify)[0].inputs["subject"] == revision
             && actions(&s, Recheck).len() == 1
-            && actions(&s, FastForward).is_empty(),
+            && actions(&s, CheckTarget).is_empty(),
         "unverified delivery",
     )?;
     answer(&mut s, Answer::Approve)?;
     settle(&mut s, seed)?;
     ensure(
-        s.exit_code() == 0 && actions(&s, FastForward).len() == 1,
+        s.exit_code() == 0 && actions(&s, CheckTarget).len() == 1,
         "script approval",
     )?;
 
@@ -2178,7 +2112,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
             automatic(s, a)
         })
     })?;
-    ensure(actions(&s, FastForward).is_empty(), "bypass delivery order")?;
+    ensure(actions(&s, CheckTarget).is_empty(), "bypass delivery order")?;
     let removed = s.state.latest("J1/impl").unwrap().clone();
     change(
         &mut s,
@@ -2192,7 +2126,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
     settle(&mut s, 1)?;
     ensure(
         s.closed()
-            && actions(&s, FastForward).len() == 2
+            && actions(&s, CheckTarget).len() == 2
             && select(&mut s, c, add(&["009a"])).is_err(),
         "abandon failed or reopened closed run",
     )?;
@@ -2357,17 +2291,21 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
             })
         })?;
         ensure(
-            actions(&s, FastForward).is_empty() == dependent,
+            actions(&s, CheckTarget).is_empty() == dependent,
             "unrelated question or delivery bypass",
         )?;
         answer(&mut s, Answer::Text("approved".into()))?;
         settle(&mut s, seed)?;
         ensure(
-            s.exit_code() == 0 && actions(&s, FastForward).len() == 1,
+            s.exit_code() == 0 && actions(&s, CheckTarget).len() == 1,
             "answer did not resume",
         )?;
     }
-    for obstruction in ["staged index", "checkout changed", "local edit"] {
+    for obstruction in [
+        "missing pin",
+        "changed private checkout",
+        "unavailable object",
+    ] {
         let mut s = begin(c, add(&["010"]))?;
         drive(&mut s, seed, |s, a, p| {
             Some(if p == CheckTarget {
@@ -2377,7 +2315,7 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
             })
         })?;
         ensure(
-            actions(&s, FastForward).is_empty()
+            !matches!(s.state.status("J1/deliver"), Some(Status::Succeeded { .. }))
                 && s.inspect("J1", "simulation", true)?
                     .to_string()
                     .contains(obstruction),
@@ -2979,12 +2917,9 @@ after=["audit"]
     );
     files.insert(
         "implement-heavy".into(),
-        HEAVY.replace("project.audit@1", "group@1"),
+        with_approval(HEAVY).replace("project.audit@1", "group@1"),
     );
-    let c = Catalog::read(
-        &project.replace("autoMerge = true", "autoMerge = false"),
-        &files,
-    )?;
+    let c = Catalog::read(&project, &files)?;
     assignment_order(&c, seed)?;
     batch_withdrawal(&c)?;
     shared_budget(&c, seed)?;
@@ -3006,32 +2941,10 @@ after=["audit"]
     };
     send(&mut s, approval.clone())?;
     restart(&mut s)?;
-    drive(&mut s, seed, |s, a, p| {
-        Some(if p == FastForward && actions(s, p).len() == 1 {
-            fact(Fact::Moved("new target".into()))
-        } else if p == Compare {
-            fact(Fact::Comparison {
-                target: "advanced".into(),
-                integrated: false,
-                reusable: false,
-            })
-        } else {
-            automatic(s, a)
-        })
-    })?;
-    let current = s
-        .state
-        .requests()
-        .keys()
-        .next()
-        .ok_or("no renewed approval")?
-        .clone();
     let cursor = s.history.len();
     send(&mut s, approval)?;
     ensure(
-        old != current
-            && s.show(&current).is_some()
-            && s.history.len() == cursor
+        s.history.len() == cursor
             && send(
                 &mut s,
                 Event::Answer {
@@ -3039,12 +2952,9 @@ after=["audit"]
                     answer: Answer::Reject,
                 },
             )
-            .is_err()
-            && actions(&s, FastForward).len() == 1,
-        "late answer changed candidate",
+            .is_err(),
+        "duplicate or conflicting answer",
     )?;
-    restart(&mut s)?;
-    answer(&mut s, Answer::Approve)?;
     settle(&mut s, seed)?;
     let count = |id: &str| {
         actions(&s, Execute)
@@ -3053,7 +2963,7 @@ after=["audit"]
             .count()
     };
     ensure(
-        s.closed() && count("J1/audit/audit") == 2 && count("J1/audit/independent") == 1,
+        s.closed() && count("J1/audit/audit") == 1 && count("J1/audit/independent") == 1,
         "repeated independent nested step",
     )?;
     s.replay()?;
@@ -3225,7 +3135,7 @@ fn shared_budget(c: &Catalog, seed: u64) -> Result<(), String> {
     ensure(
         actions(&s, Author).len() == 2
             && actions(&s, Resolve).len() == 1
-            && actions(&s, FastForward).is_empty()
+            && actions(&s, CheckTarget).is_empty()
             && summary["counts"]["repairs"]["J1/impl"] == 2
             && detail["nodes"]["J1/impl"]["review"]["used"] == 1
             && s.state
@@ -3241,9 +3151,9 @@ fn protected_stop(seed: u64) -> Result<(), String> {
     let c = Catalog::read(PROJECT, &workflows())?;
     let mut s = begin(&c, add(&["010"]))?;
     drive(&mut s, seed, |s, a, p| {
-        (p != FastForward).then(|| automatic(s, a))
+        (p != Commit).then(|| automatic(s, a))
     })?;
-    let key = actions(&s, FastForward)[0].attempt_id.clone();
+    let key = actions(&s, Commit)[0].attempt_id.clone();
     send(&mut s, Event::Stop)?;
     send(
         &mut s,
@@ -3270,15 +3180,15 @@ fn protected_stop(seed: u64) -> Result<(), String> {
         &mut s,
         Event::Reconciled {
             attempt_id: key,
-            outcome: ok(),
+            outcome: out("commit", json!("confirmed")),
             diagnostics: Diagnostics::default(),
         },
     )?;
     restart(&mut s)?;
     settle(&mut s, seed)?;
     ensure(
-        s.closed() && s.show(&request_id).is_none() && actions(&s, FastForward).len() == 1,
-        "protected delivery repeated after success",
+        s.closed() && s.show(&request_id).is_none() && actions(&s, Commit).len() == 1,
+        "protected commit repeated after success",
     )?;
     s.replay()
 }
@@ -3349,7 +3259,7 @@ inputs.topic={value="before"}
         send(&mut s, Event::Wake)?;
         settle(&mut s, seed)?;
         ensure(
-            actions(&s, Execute).len() == 2 && actions(&s, FastForward).is_empty(),
+            actions(&s, Execute).len() == 2 && actions(&s, CheckTarget).is_empty(),
             "sibling reply changed blocked assignment",
         )?;
     }
