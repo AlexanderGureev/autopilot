@@ -178,12 +178,31 @@ fi
     assert not site.versions.exists()
     site.state.rename(root / "archive")
 
+    # A regular file is not proof that a previous install belongs to us.
+    result = subprocess.run(["/bin/sh"], input=installer, env=site.env, cwd=root, capture_output=True)
+    assert result.returncode == 1 and str(site.cli).encode() in result.stderr, result
+    assert not site.cli.is_symlink() and site.cli.read_bytes() == b"old CLI"
+    assert not list(site.versions.glob("*"))
+    site.cli.rename(root / "archive/old-cli")
+
     site.install(origin)
     held = site.cli.resolve()
     channel = site.channel(origin)
     site.updated(site.update(), origin, origin, False)
     assert site.cli.resolve() == held
     assert b"Autopilot" in subprocess.check_output([site.cli, "update"], env=site.env)
+
+    # Real SQLite bytes and symlinks expose writes on a refused update.
+    shutil.copytree(ROOT / "examples/checks", root / "checks")
+    subprocess.run([site.ap, "run", "--workflow", "checks", "--json"], check=True,
+                   cwd=root / "checks", env=site.env, capture_output=True)
+    saved = site.database.read_bytes()
+    builds = set(site.versions.iterdir())
+    site.publish(None, origin)
+    conflict, _ = check(site.update(), 1)
+    assert "SHA-256" in conflict["error"]["message"] and site.cli.resolve() == held
+    assert set(site.versions.iterdir()) == builds
+    site.publish(binary)
 
     alias = root / "alias"
     alias.symlink_to(site.cli)
@@ -231,6 +250,8 @@ fi
         stream.write(f"touch '{root}/injected'\n")
     check(site.update(), 1)
     assert not (root / "injected").exists()
+    assert site.cli.resolve() == held and held.read_bytes() == binary.read_bytes()
+    assert site.database.read_bytes() == saved
 
     # Two independent clients, one delayed after reading the older response.
     if channel == "stable":

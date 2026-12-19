@@ -86,6 +86,18 @@ def candidate(repo, tag, archives, *, prepare):
         require(path.is_file() and not path.is_symlink() and path.stat().st_size, f"Invalid {path}")
         digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
 
+    # The common installer is a new file. Its own native check must travel
+    # with the four original archive checks, including on a publish retry.
+    if archives == all_archives:
+        source = os.environ["RELEASE_SHA"]
+        require(re.fullmatch("[a-f0-9]{40}", source), "Invalid release commit")
+        checked = archives if prepare else archives + ["install.sh"]
+        for name in checked:
+            proof = Path("verified") / f"{name}.sha256"
+            expected_check = f"{source} {tag}\n" + checksums(digests, [name])
+            require(proof.is_file() and not proof.is_symlink() and proof.read_bytes() == expected_check.encode(),
+                    f"Missing or mismatched installation check for {name} at {source} {tag}")
+
     sums = checksums(digests, archives)
     installer = (
         Path("tools/install.sh.in").read_text()
@@ -365,8 +377,8 @@ def main(args):
         return
 
     source = os.environ["RELEASE_SHA"]
-    print(f"Publishing {repo} {tag} at {source}", flush=True)
     assets = candidate(repo, tag, all_archives, prepare=False)
+    print(f"Publishing {repo} {tag} at {source}", flush=True)
     publish(repo, tag, source, assets)
 
 

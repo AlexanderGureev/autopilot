@@ -155,17 +155,19 @@ pub(crate) fn open(build: &Build) -> io::Result<Binary> {
     Binary::verify(build.clone(), path, file)
 }
 
-// Publish the complete directory in one rename. A second publisher can only
-// reuse an intact copy, never overwrite a file already in use.
-fn save(mut source: &File, release: &str) -> io::Result<Binary> {
+fn prepare(source: &File, release: &str) -> io::Result<(Build, File)> {
     let build = Build {
         version: release.into(),
         sha256: materials::copy(source, io::sink())?,
     };
-    let dir = folder(&build)?;
     fs::create_dir_all(versions()?)?;
-    let _guard = publication()?;
+    Ok((build, publication()?))
+}
 
+// Keep the publication lock from prepare until the directory and any
+// selection link have been published. Reuse only an intact copy.
+fn save(mut source: &File, build: &Build) -> io::Result<Binary> {
+    let dir = folder(build)?;
     if !dir.try_exists()? {
         let stage = tempfile::Builder::new()
             .prefix(".stage-")
@@ -181,14 +183,14 @@ fn save(mut source: &File, release: &str) -> io::Result<Binary> {
         copy.sync_all()?;
 
         let mut marker = File::create_new(stage.path().join("owner"))?;
-        marker.write_all(&serde_json::to_vec(&build)?)?;
+        marker.write_all(&serde_json::to_vec(build)?)?;
         marker.sync_all()?;
         File::open(stage.path())?.sync_all()?;
         fs::rename(stage.path(), &dir)?;
         File::open(versions()?)?.sync_all()?;
     }
 
-    open(&build)
+    open(build)
 }
 
 pub(crate) enum Invocation {
@@ -206,7 +208,8 @@ impl Invocation {
 }
 
 pub(crate) fn pin(source: &File) -> io::Result<Binary> {
-    save(source, env!("CARGO_PKG_VERSION"))
+    let (build, _guard) = prepare(source, env!("CARGO_PKG_VERSION"))?;
+    save(source, &build)
 }
 
 pub(crate) fn running() -> io::Result<Invocation> {
@@ -296,13 +299,14 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
         )));
     }
 
-    let candidate = save(&File::open(path)?, release)?;
-    let _guard = publication()?;
+    let source = File::open(path)?;
+    let (build, _guard) = prepare(&source, release)?;
     let dest = destination()?;
     let bin = dest.parent().unwrap();
     fs::create_dir_all(bin)?;
 
-    if dest.is_symlink() {
+    let replace = dest.is_symlink();
+    if replace {
         let current = selected()?;
         let (channel, order) = version(&current.build.version)?;
         let (target, next) = version(release)?;
@@ -312,17 +316,31 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
             ));
         }
 
+        if current.build.version == release && current.build.sha256 != build.sha256 {
+            return Err(Error::other(format!(
+                "Версия {release} уже установлена с другим SHA-256. Сверьте источник и сборку."
+            )));
+        }
         if channel == target && next <= order {
             return Ok((current.build, false));
         }
-    } else if previous.is_some() || (dest.try_exists()? && !dest.is_file()) {
-        return Err(Error::other("Ожидалась управляемая ссылка autopilot"));
+    } else if previous.is_some() || dest.try_exists()? {
+        return Err(Error::other(format!(
+            "Ожидалась управляемая ссылка {}. Сохраните прежнюю установку отдельно.",
+            dest.display()
+        )));
     }
 
-    let staging = tempfile::tempdir_in(bin)?;
-    let link = staging.path().join("autopilot");
-    symlink(&candidate.path, &link)?;
-    fs::rename(link, dest)?;
+    let candidate = save(&source, &build)?;
+    if replace {
+        let staging = tempfile::tempdir_in(bin)?;
+        let link = staging.path().join("autopilot");
+        symlink(&candidate.path, &link)?;
+        fs::rename(link, dest)?;
+    } else {
+        // Do not overwrite a file created concurrently by another program.
+        symlink(&candidate.path, dest)?;
+    }
     Ok((candidate.build, true))
 }
 

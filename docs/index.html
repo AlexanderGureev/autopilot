@@ -83,7 +83,7 @@
         </header>
 
         <div class="intro">
-          <p class="eyebrow">Локальный CLI для процессов</p>
+          <p class="eyebrow">Локальный CLI · Публичная альфа</p>
           <h1 id="title"><span class="line"><span>Один файл.</span></span><span class="line"><span>Весь процесс<i>.</i></span></span></h1>
           <p class="deck">Файл напишет ваш агент: <b class="word">скажите ему словами</b>, какой нужен процесс, и&nbsp;он соберёт конвейер. Агенты пишут, проверяют и&nbsp;дорабатывают сами, а&nbsp;вас позовут только с&nbsp;блокирующим вопросом.</p>
           <div class="actions">
@@ -294,7 +294,7 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
               </article>
               <article hidden>
                 <h2>Проверенный коммит<i>.</i></h2>
-                <p>Autopilot повторит проверку на SHA кандидата и сохранит результат запуска. Сравните изменения и решите, применять ли их к своей ветке.</p>
+                <p>Проверенные коммиты останутся в&nbsp;локальном репозитории за&nbsp;запуском до&nbsp;<code>clean</code>. Сравните изменения и&nbsp;решите, применять ли их к&nbsp;своей ветке.</p>
                 <div class="source">autopilot.toml</div>
                 <pre><code><b>[git]</b>
 <mark>verify = [<em>"npm"</em>, <em>"test"</em>]</mark></code></pre>
@@ -440,7 +440,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
       <div class="lesson">
         <p class="eyebrow">Быстрый старт</p>
         <h2 id="quick-start">Первый запуск<i>.</i></h2>
-        <p class="lead">Выполните команды в&nbsp;Bash или Zsh. Пример запустится во&nbsp;временной папке, понадобятся <code>curl</code>, <code>tar</code> и&nbsp;<code>/bin/echo</code>.</p>
+        <p class="lead">Пример для Bash или Zsh использует <code>curl</code>, <code>tar</code> и&nbsp;<code>/bin/echo</code>. В&nbsp;альфе форматы могут меняться. Перед обновлением сохраните старую установку, сборки и&nbsp;данные по&nbsp;разделу «Переход на&nbsp;формат&nbsp;6» в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
         <div class="training">
           <div class="chapters">
             <ol>
@@ -514,7 +514,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
         <div class="handover">
           <div class="handover-copy">
             <h3><span>04</span>Выберите свой процесс</h3>
-            <p>В&nbsp;пустой папке откройте карточку с&nbsp;файлами и&nbsp;командами выбранного проекта.</p>
+            <p>Работайте сами или делитесь с&nbsp;коллегами графами TOML, скриптами и&nbsp;разрешёнными входными файлами. Каждый запускает проект на&nbsp;своей машине. Общего сервера нет. Выбирайте доверенные программы и&nbsp;провайдеров. CLI не&nbsp;изолирует чужой код.</p>
             <p><code>ap get examples generate</code><br>Запустите скрипт в&nbsp;Git. Сравните вклад задачи в&nbsp;<code>ap inspect J1</code> и&nbsp;всю серию в&nbsp;<code>ap status</code>. Сохраните коммит до&nbsp;<code>clean</code>. Ветку обновляете вы.</p>
             <p><code>ap get examples research</code><br>Сопоставьте два анализа одного документа и&nbsp;одобрите экспорт отчёта.</p>
             <p><code>ap get examples drawings</code><br>Получите отчёты по&nbsp;SVG и&nbsp;PDF и&nbsp;замените повреждённый файл. Оба примера с&nbsp;документами работают без Git и&nbsp;моделей.</p>

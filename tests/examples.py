@@ -10,8 +10,11 @@ import sys
 import tarfile
 import tempfile
 
-cli = Path(sys.argv[1]).resolve()
+cli = Path(sys.argv[1]).absolute()
 repo = Path(__file__).resolve().parents[1]
+# Only the installer fixture supplies a managed HOME. A standalone archive
+# comparison must never fall back to the caller's installation.
+installed_home = Path(sys.argv[3]) if len(sys.argv) > 3 else None
 
 
 def call(*args, code=0):
@@ -43,7 +46,7 @@ def unpack(name):
     project.mkdir()
     home = base / ("home-" + name)
     (home / "bin").mkdir(parents=True)
-    env = dict(HOME=str(home), TMPDIR=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="",
+    env = dict(HOME=str(installed_home or home), TMPDIR=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="",
                PATH=f"{home}/bin:{Path(sys.executable).parent}:/usr/bin:/bin")
     if name == "empty":
         return
@@ -64,6 +67,7 @@ def unpack(name):
         assert path.read_bytes() == source.read_bytes(), relative
         assert path.stat().st_mode == source.stat().st_mode, relative
         if archive:
+            files.add(relative.as_posix())
             info = archive.getmember(relative.as_posix())
             assert info.mode == path.stat().st_mode & 0o777, relative
             assert archive.extractfile(info).read() == path.read_bytes(), relative
@@ -93,9 +97,12 @@ def artifact(job, run):
 
 def research():
     unpack("research")
-    (project / "inbox/empty.txt").touch()
-    ap("add", "empty.txt", "--dry-run", code=2)
-    for key, words, lines in [("monday", 6, 2), ("tuesday", 3, 1)]:
+    reports = [("monday", 6, 2)]
+    if not installed_home:
+        (project / "inbox/empty.txt").touch()
+        ap("add", "empty.txt", "--dry-run", code=2)
+        reports.append(("tuesday", 3, 1))
+    for key, words, lines in reports:
         run = ap("add", key + ".txt")["runId"]
         plan = ap("plan")["data"]
         assert set(plan["nodes"]["J1/combine"]["needs"]) == {"J1/words", "J1/lines"}
@@ -113,6 +120,20 @@ def drawings():
     unpack("drawings")
     run = ap("add", "plan.svg")["runId"]
     ap("add", "plan.pdf")
+    names = [("J1", "plan.svg"), ("J2", "plan.pdf")]
+    if installed_home:
+        ap("run")
+    else:
+        repair_drawing(run)
+        names.append(("J3", "section.pdf"))
+    for job, name in names:
+        data = (project / "inbox" / name).read_bytes()
+        assert json.loads(artifact(job, run)) == dict(name=name, kind=name[-3:].upper(),
+            bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    assert not (project / ".git").exists()
+
+
+def repair_drawing(run):
     ap("add", "section.pdf", "--after", "J1")
     ap("run", code=1)
     a = ap("inspect", "J3/inventory")["data"]["nodes"]["J3/inventory"]
@@ -131,22 +152,24 @@ def drawings():
     job = ap("queue")["data"]["jobs"][2]
     assert job["generation"] == 1 and job["dependencies"] == ["J1"] and job["workflow"] == "drawings"
     ap("resume", "--run", run)
-    for job, name in [("J1", "plan.svg"), ("J2", "plan.pdf"), ("J3", "section.pdf")]:
-        data = (project / "inbox" / name).read_bytes()
-        assert json.loads(artifact(job, run)) == dict(name=name, kind=name[-3:].upper(),
-            bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-    assert not (project / ".git").exists()
 
 
-def developer():
-    unpack("developer")
-    prepare()
+def manual_inputs():
     ap("add", "--workflow", "developer", "--input", "prompt=", code=2)
     run = ap("add", "--workflow", "developer", "--input", "prompt=Manual")["runId"]
     ap("add", "--source", "prompts", "label.txt")
     assert "gitResult" not in ap("run")["data"]
     for job, title in [("J1", "Manual"), ("J2", "Prepare a label")]:
         assert ap("inspect", job, "--run", run)["data"]["result"]["outputs"]["title"]["value"] == title
+
+
+def developer():
+    unpack("developer")
+    head = prepare()
+    index = (project / ".git/index").read_bytes()
+    if not installed_home:
+        manual_inputs()
+
     provider = home / "bin/codex"
     provider.write_text("#!" + sys.executable + "\n" + r'''
 import json, sys
@@ -168,18 +191,28 @@ print(json.dumps(dict(type="item.completed",item=dict(type="agent_message",text=
 print(json.dumps(dict(type="turn.completed")))
 ''')
     provider.chmod(0o755)
-    for workflow, prompt in [("develop", "Ready"), ("reviewed", "Draft")]:
+    prompts = [("develop", "Ready")]
+    if not installed_home:
+        prompts.append(("reviewed", "Draft"))
+    for workflow, prompt in prompts:
         ap("add", "--workflow", workflow, "--input", "prompt=" + prompt)
         result = ap("run")["data"]
         assert git("show", result["gitResult"]["resultSha"] + ":label.txt") == "Ready"
+        assert result["gitResult"]["complete"]
+        assert git("rev-parse", "HEAD") == head and git("branch", "--show-current") == "main"
+        assert (project / ".git/index").read_bytes() == index
+        assert not git("--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
         if workflow == "reviewed":
             assert result["state"]["attempts"]["J1/impl"] == 2
+
     run = ap("add", "--source", "tasks", "010")["runId"]
     ap("run", code=3)
     q = question(run)
     assert q["subject"] == "accept-criteria" and "[1]" in q["message"]
     done = approve(run, q)
     assert done["gitResult"]["resultSha"] == q["delivery"]["candidateSha"]
+    assert git("show", done["gitResult"]["resultSha"] + ":spec/archive/010-label.md") == (
+        project / "spec/actual/010-label.md").read_text().strip()
 
 
 def compare():
@@ -256,6 +289,7 @@ printf 'Generated by the project\\n' >result.txt
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp).resolve()
     archive = tarfile.open(sys.argv[2]) if len(sys.argv) > 2 else None
+    files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
         if name not in {"developer", "research", "drawings", "generate"}:
@@ -263,5 +297,13 @@ with tempfile.TemporaryDirectory() as tmp:
     research()
     drawings()
     developer()
-    compare()
+    if installed_home:
+        unpack("generate")
+        assert not list(base.glob("home-*/.local"))
+        print("Installed routes OK (Git result, accept-criteria, approved report, SVG and PDF artifacts)")
+    else:
+        compare()
+    if archive:
+        shipped = sorted(m.name for m in archive if not m.isdir() and m.name.startswith("examples/"))
+        assert shipped == sorted(name for name in files if name.startswith("examples/")), shipped
     print("Examples OK")

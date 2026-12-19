@@ -154,13 +154,14 @@ J3 отклонит повреждённый section.pdf даже при exit 0.
         "examples/article",
         "Два исследования, вложенный автор, проверка и экспорт статьи",
         "ap plan --workflow report",
-        r#"Сохраните все файлы в отдельной папке с каталогами workflows и bin. Даже для ap get operations нужен workflows/submission.toml из этого примера. План доступен без Git и моделей. В поставке рядом есть другой процесс article с одним автором без двух исследований.
+        r#"Сохраните все файлы в отдельной папке с каталогами workflows и bin. Даже для ap get operations нужен workflows/submission.toml из этого примера. План доступен без Git и моделей. В той же папке есть процесс article с одним автором без двух исследований.
 Для запуска нужны настроенные CLI codex и claude, /usr/bin/perl с JSON::PP и Fcntl. Проверьте скрипт и настройте окружение в этой папке
   chmod +x bin/export-report
   export PATH="$PWD/bin:$PATH"
 По поручению выполните ap run --workflow report. Ветви left и right передают notes вложенному автору. facts и review проверяют одну редакцию article/write.draft. После обеих проверок автор получает все замечания и предыдущий результат. Допускается один возврат. Новую редакцию оба рецензента проверяют независимо, без предыдущих сессий.
 При двух положительных вердиктах проверьте ap inbox и ap show Q. Только согласие владельца на эту редакцию открывает выход approve.subject для экспорта. Передайте решение через ap answer и при needsResume продолжите через ap resume. При отказе в approval запуск остаётся в attention без экспорта. Для пересмотра потребуется resume. Скрипт создаёт report.md и отказывается перезаписывать его."#,
         "autopilot.toml",
+        "workflows/article.toml",
         "workflows/report.toml",
         "workflows/submission.toml",
         "bin/export-report",

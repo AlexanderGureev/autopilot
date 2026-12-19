@@ -160,10 +160,19 @@ def identity(ref, source, number, fails=False):
         return outputs["tag"]
 
 
-def prepare(tag, native=False):
+def prepare(tag, source, native=False):
     if dist.exists():
         shutil.rmtree(dist)
     dist.mkdir()
+    checks = Path("verified")
+    if checks.exists():
+        shutil.rmtree(checks)
+    checks.mkdir()
+
+    def checked(path):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        (checks / (path.name + ".sha256")).write_text(f"{source} {tag}\n{digest}  {path.name}\n")
+
     installer = dist / "install.sh"
     sums = dist / "SHA256SUMS"
     for platform in platforms:
@@ -178,10 +187,36 @@ def prepare(tag, native=False):
             installer.unlink()
             sums.unlink()
 
-    run("prepare", RELEASE_TAG=tag)
+        checked(archive)
+
     if native:
+        # A failed route leaves no proof. A rebuild with the same version
+        # cannot reuse an earlier proof, even with newly generated sums.
+        before = read()
+        (checks / (archive.name + ".sha256")).unlink()
+        run("prepare", RELEASE_TAG=tag, RELEASE_SHA=source, fails=True)
+        checked(archive)
+        original = archive.read_bytes()
+        archive.write_bytes(original + b"changed")
+        run("prepare", RELEASE_TAG=tag, RELEASE_SHA=source, fails=True)
+        archive.write_bytes(original)
+        run("prepare", RELEASE_TAG=tag, RELEASE_SHA="0" * 40, fails=True)
+        run("prepare", RELEASE_TAG="v1.2.3", RELEASE_SHA=source, fails=True)
+        assert not installer.exists() and not sums.exists() and read() == before
+
+    run("prepare", RELEASE_TAG=tag, RELEASE_SHA=source)
+    if native:
+        publish(tag, source, fails=True)
+        assert read() == before
         assert native_sum in sums.read_bytes()
         assert installer.read_bytes().replace(sums.read_bytes(), native_sum) == native_installer
+    checked(installer)
+    if native:
+        original = installer.read_bytes()
+        installer.write_bytes(original + b"changed")
+        publish(tag, source, fails=True)
+        assert read() == before
+        installer.write_bytes(original)
     return installer.read_bytes()
 
 
@@ -332,7 +367,7 @@ def scenario():
         git("restore", file)
         identity(main, earlier, 99, fails=file == "Cargo.toml")
 
-    first = prepare(tag, native=True)
+    first = prepare(tag, earlier, native=True)
     conflicts(tag, earlier)
     pages(legacy, first)
 
@@ -349,16 +384,16 @@ def scenario():
 
     stable = "v0.1.10"
     annotate(stable, later)
-    prepare(stable)
+    prepare(stable, later)
     before = read()
     publish(stable, later, fails=True)
     assert read() == before
 
-    second = prepare(higher)
+    second = prepare(higher, later)
     publish(higher, later, "lost", True)
     after = read()
     assert not after["releases"][higher]["draft"] and after["latest"] == legacy
-    prepare(last)
+    prepare(last, tip)
     publish(last, tip, "disconnect", True)
     assert read()["releases"][last]["draft"]
     pages(legacy, second)
@@ -383,7 +418,7 @@ def scenario():
     save(conflict)
     run("pages", fails=True)
     assert not dist.exists()
-    prepare(stable)
+    prepare(stable, later)
     publish(stable, later, fails=True)
     assert read() == conflict
     file.write_bytes(second)
@@ -406,13 +441,13 @@ def scenario():
         assert not git("diff")
         if version != stable:
             annotate(version, source)
-        prepare(version)
+        prepare(version, source)
         publish(version, source)
         assert read()["latest"] == stable
 
     public = read()
     for version, source in ((stable, later), ("v0.1.9", earlier), (higher, later), (tag, earlier)):
-        prepare(version)
+        prepare(version, source)
         publish(version, source)
         assert read() == public
     git("switch", "-q", "main")

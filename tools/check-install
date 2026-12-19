@@ -9,9 +9,11 @@ base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
 package=$(mktemp -d "${TMPDIR:-/tmp}/autopilot-test.XXXXXXXX")
 trap 'rm -rf "$package"' EXIT
 
+(cd dist && shasum -a 256 -c SHA256SUMS && shasum -a 256 autopilot-*.tar.gz SHA256SUMS install.sh > "$package/checked")
+tested=$archive
 tar -xzf "$dist/$archive" -C "$package"
-cmp LICENSE "$package/LICENSE"
-for path in README.md docs/guide.md docs/architecture.md docs/measurements/README.md docs/measurements/*.jsonl
+test -x "$package/autopilot"
+for path in LICENSE Cargo.lock README.md skills/autopilot/SKILL.md docs/guide.md docs/architecture.md docs/measurements/README.md docs/measurements/*.jsonl
 do
     cmp "$path" "$package/$path"
 done
@@ -101,6 +103,10 @@ for file in "$package/bad" "$package/wrong.tar.gz" "$package/blank.tar.gz"; do
 done
 check_install "$dist/$archive"
 
+# A source build cannot detect a mismatched embedded example or a damaged
+# installed program. Use the installed path and isolated projects for each route.
+python3 -I tests/examples.py "$cli" "$dist/$archive" "$package/home"
+
 cd "$package/examples/checks"
 export HOME="$package/home" PATH="$bin:/usr/bin:/bin"
 version=$("$cli" --version)
@@ -110,6 +116,8 @@ if [ "$version" != "autopilot ${RELEASE_TAG#v}" ]; then
 fi
 
 "$cli" get | grep -Fx "Autopilot ${RELEASE_TAG#v}"
+"$cli" get | grep -F 'Публичная альфа'
+"$cli" --help | grep -F 'Публичная альфа'
 ap plan --workflow checks
 "$cli" run --workflow checks --json > "$package/run.json"
 status=$("$cli" status --workflow checks)
@@ -136,6 +144,7 @@ unlink "$package/bin/ap"
 for path in "$dist"/autopilot-*.tar.gz; do
     archive=${path##*/}
     [ "$archive" != "autopilot-$1.tar.gz" ] || continue
+    tested=install.sh
 
     case "$archive" in
         autopilot-macos-arm64.tar.gz) system=Darwin machine=arm64 ;;
@@ -163,3 +172,13 @@ TAR
     chmod +x "$package/bin/uname" "$package/bin/tar"
     check_install "$path"
 done
+
+# Keep evidence with the Actions artifact, outside the files for distribution.
+cd "$dist"
+shasum -a 256 -c "$package/checked"
+if [ -n "${RELEASE_SHA:-}" ]; then
+    mkdir -p ../verified
+    printf '%s %s\n' "$RELEASE_SHA" "$RELEASE_TAG" > "$package/result"
+    grep -F "  $tested" "$package/checked" >> "$package/result"
+    mv "$package/result" "../verified/$tested.sha256"
+fi

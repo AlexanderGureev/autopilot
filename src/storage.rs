@@ -441,7 +441,8 @@ pub(crate) fn check_format() -> Result<(), String> {
         let version = u32::from_be_bytes(raw);
         if version != FORMAT {
             return Err(format!(
-                "incompatible SQLite format {version}, expected {FORMAT}. Сохраните старую установку и состояние отдельно, см. docs/guide.md"
+                "{}: incompatible SQLite format {version}, expected {FORMAT}. Сохраните старую установку и состояние отдельно, см. docs/guide.md",
+                path.display()
             ));
         }
     }

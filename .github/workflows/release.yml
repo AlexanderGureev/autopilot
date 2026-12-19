@@ -47,7 +47,7 @@ jobs:
       - run: cargo fetch --locked
       - run: ./tools/check
 
-      - name: Package and test the native installer and bundled example offline
+      - name: Check the native archive, installer and four installed routes offline
         run: |
           archive=$(./tools/release)
           mkdir dist
@@ -58,7 +58,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.platform }}
-          path: dist/autopilot-${{ matrix.platform }}.tar.gz
+          path: |
+            dist/autopilot-${{ matrix.platform }}.tar.gz
+            verified/autopilot-${{ matrix.platform }}.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -90,13 +92,13 @@ jobs:
         if: steps.previous.outputs.id == ''
         with:
           pattern: build-*
-          path: dist
           merge-multiple: true
           digest-mismatch: error
 
       - name: Generate checksums and test the complete installer
         if: steps.previous.outputs.id == ''
         run: |
+          ./tools/release-assets stamp
           ./tools/release-assets prepare
           ./tools/check-install linux-x86_64
 
@@ -105,7 +107,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidate
-          path: dist/
+          path: |
+            dist/
+            verified/
           if-no-files-found: error
           compression-level: 0
 
@@ -126,7 +130,6 @@ jobs:
         with:
           artifact-ids: ${{ needs.prepare.outputs.candidate }}
           github-token: ${{ github.token }}
-          path: dist
           digest-mismatch: error
 
       - name: Reconcile the draft and publish only matching assets

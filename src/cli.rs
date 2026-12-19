@@ -22,7 +22,7 @@ use std::fmt::Write;
     version,
     disable_help_subcommand = true,
     before_help = "Агенту — сначала autopilot get",
-    about = "Локальное исполнение графов TOML"
+    about = "Публичная альфа для локальных проектов. Каждый запускает граф TOML на своей машине.\nИспользуйте доверенные программы и провайдеры. Изоляции чужого кода нет.\nФорматы могут меняться. Условия перехода и сохранения результата — autopilot get."
 )]
 pub(crate) struct Args {
     /// JSON в stdout, JSONL для events, watch и logs --follow
