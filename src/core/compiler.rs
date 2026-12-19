@@ -460,6 +460,15 @@ impl Catalog {
         })
     }
 
+    pub fn requires_assignment(&self, name: &str) -> bool {
+        self.graphs[name].source.nodes.iter().any(|node| {
+            match &self.definitions[&node.uses].operation {
+                Operation::Workflow { workflow } => self.requires_assignment(workflow),
+                _ => super::development::assigned(&node.uses),
+            }
+        })
+    }
+
     pub fn workflow(&self, name: &str) -> Result<&Graph, String> {
         self.graphs.get(name).ok_or_else(|| {
             format!("Неизвестный процесс {name:?}. Откройте autopilot get workflows")

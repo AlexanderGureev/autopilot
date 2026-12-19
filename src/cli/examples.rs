@@ -35,6 +35,16 @@ const EXAMPLES: &[Example] = &[
         "workflows/checks.toml",
     ),
     example!(
+        "documents",
+        "examples/documents",
+        "Файлы из inbox и сохраняемый выход document без Git и моделей",
+        "ap add --all --dry-run",
+        "Сохраните файлы с их путями. Нужен /usr/bin/perl с JSON::PP и File::Copy. Проверьте ap available и предпросмотр, затем выполните ap add --all и ap run. Путь к принятому файлу и его SHA-256 покажет ap inspect J1. Скопируйте результат до clean.",
+        "autopilot.toml",
+        "workflows/copy.toml",
+        "inbox/sample.txt",
+    ),
+    example!(
         "report",
         "examples/article",
         "Два исследования, вложенный автор, проверка и экспорт статьи",

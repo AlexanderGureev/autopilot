@@ -1,25 +1,31 @@
-use super::{Edit, Event, Journal, Names, Plan, Session, Status, specs::Inventory};
+use super::{
+    Binding, Catalog, Edit, Event, Import, Journal, Map, Names, Origin, Plan, Session, Status,
+    Values, sources::Inventory,
+};
 use serde_json::{Value, json};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Add {
-    pub specs: Vec<String>,
+    pub source: Option<String>,
+    pub keys: Vec<String>,
     pub all: bool,
     pub replace: bool,
     pub with_deps: bool,
     pub after: Names,
     pub workflow: Option<String>,
     pub input: Vec<String>,
+    pub confirmation: Option<String>,
 }
 
 impl Session {
-    pub fn select(&self, items: &Inventory, add: Add) -> Result<Edit, String> {
+    pub fn select(&self, catalog: &Catalog, items: &Inventory, add: Add) -> Result<Edit, String> {
         let q = self.plan.queue.as_ref().ok_or("not a queue")?;
-        if add.specs.is_empty() && !add.all {
+        if add.keys.is_empty() && !add.all {
+            if add.source.is_some() {
+                return Err("--source requires keys or --all".into());
+            }
             return Ok(Edit::Manual {
-                workflow: add
-                    .workflow
-                    .ok_or("Для задачи без спеки укажите --workflow")?,
+                workflow: add.workflow.ok_or("Для ручной задачи укажите --workflow")?,
                 input: add.input,
                 after: add.after,
             });
@@ -27,93 +33,149 @@ impl Session {
         if !add.input.is_empty() {
             return Err("source excludes --input".into());
         }
+        let (name, source) = catalog.source(add.source.as_deref())?;
+        items.validate(source, q.target.as_ref())?;
+        let workflow = add.workflow.as_ref().unwrap_or(&source.workflow);
+        if workflow != &source.workflow {
+            catalog.check_bindings(source, workflow).map_err(|e| {
+                format!(
+                    "{name} {:?}: {} → {workflow}: {e}",
+                    add.keys, source.workflow
+                )
+            })?;
+        }
+        let delivery = catalog.requires_assignment(workflow);
 
-        let existing: Names = q
-            .jobs
-            .iter()
-            .filter_map(|j| j.spec_id().map(String::from))
-            .collect();
-
-        let mut specs = Vec::new();
-        let mut selected = Names::new();
-        let mut pending = Vec::new();
         let keys = if add.all {
             items
                 .items
-                .values()
-                .filter(|s| s.problem.is_none() && !existing.contains(&s.id))
-                .map(|s| s.id.clone())
+                .keys()
+                .filter(|k| items.excluded(q, name, k).is_none())
+                .cloned()
                 .collect()
         } else {
-            add.specs
+            add.keys
         };
+        let mut pending = Vec::new();
+        let mut selected = Names::new();
         for key in keys {
-            if let Some(spec) = items.assigned(
-                &key,
-                q.jobs
-                    .iter()
-                    .filter(|j| {
-                        matches!(self.state.status(&j.job_id), Some(Status::Succeeded { .. }))
-                    })
-                    .filter_map(|j| q.editions.get(&j.job_id)),
-            )? {
-                if selected.insert(spec.id.clone()) {
-                    specs.push((spec.clone(), add.workflow.clone()));
+            // A completed result can only confirm the same saved assignment.
+            if !items.items.contains_key(&key)
+                && let Some(job) = q.producer(name, &key)
+                && let Some(proof) = items.accepted.get(&key)
+                && matches!(
+                    self.state.status(&job.job_id),
+                    Some(Status::Succeeded { .. })
+                )
+                && !add.replace
+                && workflow == &job.workflow
+                && (add.after.is_empty() || add.after == job.after)
+                && job.source.as_ref().unwrap().revision
+                    == super::receipt::digest(proof.text.as_bytes())
+            {
+                if !selected.insert(key.clone()) {
+                    return Err(format!("{name}: duplicate key {key}"));
                 }
                 continue;
             }
-            let item = items.find(&key)?;
-            if let Some(p) = &item.problem {
-                return Err(format!("{}: {p}", item.id));
+            let id = items.find(&key)?;
+            if !selected.insert(id.to_owned()) {
+                return Err(format!("{name}: duplicate key {id}"));
             }
-            if selected.insert(item.id.clone()) {
-                pending.push((item.id.clone(), item.id.clone()));
-                specs.push((item.edition.clone(), add.workflow.clone()));
-            }
-        }
-        if add.all && specs.is_empty() {
-            return Err("no available specs".into());
-        }
-        let mut extra = Names::new();
-        while let Some((id, path)) = pending.pop() {
-            for dep in &items.items[&id].dependencies {
-                if existing.contains(dep)
-                    || items.accepted.contains_key(dep)
-                    || !selected.insert(dep.clone())
-                {
-                    continue;
-                }
-                if !add.with_deps {
-                    return Err(format!("{path} → {dep} missing, use --with-deps"));
-                }
-                extra.insert(dep.clone());
-                pending.push((dep.clone(), format!("{path} → {dep}")));
-            }
-        }
-        for id in extra {
-            specs.push((items.items[&id].edition.clone(), None));
+            pending.push((id.to_owned(), id.to_owned()));
         }
 
-        // References to accepted results are already pinned by the adapter.
-        // The queue will substitute job IDs once the whole batch is present.
-        let specs = specs
-            .into_iter()
-            .map(|(spec, workflow)| {
-                let origin = crate::core::Origin {
-                    key: spec.id.clone(),
-                    revision: super::receipt::digest(spec.text.as_bytes()),
-                    requires: spec
-                        .dependencies
-                        .iter()
-                        .filter(|key| !spec.archived.contains_key(*key))
-                        .cloned()
-                        .collect(),
+        let mut records = Vec::new();
+        let mut index = 0;
+        while index < pending.len() {
+            let (key, path) = pending[index].clone();
+            index += 1;
+            let item = &items.items[&key];
+            if let Some(problem) = &item.problem {
+                return Err(format!("{name}:{path}: {problem}"));
+            }
+
+            let mut requires = Map::new();
+            let mut proofs = Map::new();
+            let mut edition = item.edition.clone().filter(|_| delivery);
+            for dep in &item.references {
+                let chain = format!("{path} → {dep}");
+                let assigned = q.producer(name, dep);
+                if assigned.is_none()
+                    && !selected.contains(dep)
+                    && !q.retired.get(name).is_some_and(|keys| keys.contains(dep))
+                    && let Some(proof) = items.accepted.get(dep)
+                {
+                    proofs.insert(dep.clone(), super::receipt::digest(proof.text.as_bytes()));
+                    if let Some(spec) = &mut edition {
+                        spec.archived.insert(dep.clone(), proof.clone());
+                    }
+                    continue;
+                }
+
+                let revision = if let Some(record) = items.items.get(dep) {
+                    if let Some(problem) = &record.problem {
+                        return Err(format!("{chain}: {problem}"));
+                    }
+                    &record.revision
+                } else if let Some(job) = assigned {
+                    &job.source.as_ref().unwrap().revision
+                } else {
+                    return Err(format!("{chain}: unavailable"));
                 };
-                (spec, origin, workflow)
-            })
-            .collect();
+                if assigned.is_none() && selected.insert(dep.clone()) {
+                    if !add.with_deps {
+                        return Err(format!("{chain} missing, use --with-deps"));
+                    }
+                    pending.push((dep.clone(), chain));
+                }
+                requires.insert(dep.clone(), revision.clone());
+            }
+
+            let mut fields = Map::new();
+            let mut values = Values::new();
+            for (port, binding) in &source.inputs {
+                let value = match binding {
+                    Binding::From { from } => {
+                        fields.insert(port.clone(), from.clone());
+                        item.fields
+                            .get(from)
+                            .ok_or_else(|| format!("{path}: missing field {from}"))?
+                    }
+                    Binding::Literal { value } => value,
+                };
+                let schema = &catalog.graphs[workflow].contract.inputs[port];
+                if schema.artifact() && item.document.as_ref().is_none_or(|d| value != &d.path) {
+                    return Err(format!("{path}: input.{port} requires verified bytes"));
+                }
+                if matches!(binding, Binding::From { .. }) {
+                    schema.validate(value).map_err(|e| {
+                        format!("{path}: {} → {workflow} input.{port}: {e}", source.workflow)
+                    })?;
+                }
+                values.insert(port.clone(), value.clone());
+            }
+
+            records.push(Import {
+                path,
+                origin: Origin {
+                    name: name.into(),
+                    key,
+                    revision: item.revision.clone(),
+                    fields,
+                    requires,
+                    proofs,
+                    provenance: items.provenance.clone(),
+                    document: item.document.clone(),
+                },
+                values,
+                workflow: workflow.clone(),
+                edition,
+            });
+        }
+
         Ok(Edit::Import {
-            specs,
+            records,
             after: add.after,
             replace: add.replace,
         })
@@ -129,16 +191,27 @@ impl Session {
     ) -> Result<(), super::Error> {
         let revision = self.history.len();
         if plan != self.plan {
-            self.apply_checked(
-                db,
-                id,
+            let event = if let Some(review) = self
+                .state
+                .replacement(&self.plan, &plan)
+                .map_err(super::Error::Request)?
+            {
+                if self
+                    .state
+                    .requests()
+                    .values()
+                    .any(|q| q.replacement.as_ref() == Some(&review))
+                {
+                    return Ok(());
+                }
+                Event::ReviewReplacement { revision, review }
+            } else {
                 Event::Revise {
                     revision,
                     plan: Box::new(plan),
-                },
-                now,
-                super::WriteCheck::Scope(&validate),
-            )?;
+                }
+            };
+            self.apply_checked(db, id, event, now, super::WriteCheck::Scope(&validate))?;
         }
         Ok(())
     }
@@ -159,7 +232,7 @@ impl Session {
             let id = &j.job_id;
             let base = format!("{id}/@base");
             json!({
-                "jobId":id, "workflow":j.workflow, "spec":j.spec_id(),
+                "jobId":id, "workflow":j.workflow, "spec":q.editions.get(id).map(|s|&s.id),
                 "path":q.editions.get(id).map(|s|&s.path),
                 "inputs":j.inputs, "source":j.source, "generation":j.generation,
                 "priority":i+1, "dependencies":q.dependencies(j).expect("compiled dependencies"),

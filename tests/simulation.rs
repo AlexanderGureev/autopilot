@@ -322,9 +322,10 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 6);
+    assert_eq!(list["data"].as_array().unwrap().len(), 7);
     for name in [
         "checks",
+        "documents",
         "report",
         "implement",
         "page",
@@ -347,7 +348,7 @@ fn examples() {
             assert!(text.contains(&format!("\n{source}")));
 
             let config: toml::Value = toml::from_str(source).unwrap();
-            assert_eq!(config["execution"]["workflow"].as_str(), Some(name));
+            assert_eq!(config["sources"]["specs"]["workflow"].as_str(), Some(name));
             assert_eq!(config["git"]["autoMerge"].as_bool(), Some(false));
         }
 
@@ -363,6 +364,18 @@ fn examples() {
             dir.write(path, &body);
         }
 
+        if name == "documents" {
+            let items = dir.cli(&["available"], 0);
+            assert_eq!(items["data"]["items"][0]["key"], "sample.txt");
+            let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
+            let schemas = dir.cli(&["get", "plan"], 0);
+            validate(
+                &schemas["data"]["schemas"]["plan"],
+                &preview["data"]["plan"],
+            );
+            assert!(!dir.home.path().join(".local").exists());
+            continue;
+        }
         let entry = dir.cli(&["get", "workflows", name], 0);
         assert_eq!(entry["data"]["name"], name);
         if entry["data"]["direct"] == true {
@@ -1035,7 +1048,7 @@ fn scenarios() {
                     };
                     assert_ne!(first(&other), first(&report));
                 }
-                "engine-state" | "queue-editions" => {
+                "engine-state" | "queue-editions" | "documents" => {
                     for seed in 43..=45 {
                         scenario(name, seed, 0);
                     }
@@ -1076,6 +1089,7 @@ fn scenarios() {
     for required in [
         "queue",
         "queue-notifications",
+        "documents",
         "queue-control",
         "queue-review",
         "queue-editions",
@@ -1332,6 +1346,8 @@ elsif($args=~/symbolic-ref/){
     print "refs/heads/$b";
 }elsif($args=~/ls-tree/){
     for my $i (1..4){print "100644 blob 00$i\tspec/actual/00$i-task$i.md\0";}
+}elsif($args=~/ls-files --stage/){
+    for my $i (1..4){print "100644 00$i 0\tspec/actual/00$i-task$i.md\0";}
 }elsif($args=~/cat-file --batch/){
     while (<STDIN>) {
         chomp;
@@ -1347,6 +1363,13 @@ elsif($args!~/diff|ls-files/){die $args}
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    fs::create_dir_all(dir.root.path().join("spec/actual")).unwrap();
+    for i in 1..=4 {
+        dir.write(
+            &format!("spec/actual/00{i}-task{i}.md"),
+            &format!("# 00{i}. task\n"),
+        );
+    }
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
     let error = dir.cli(&["add", "--workflow", "missing", "--dry-run"], 2);
@@ -1414,7 +1437,7 @@ elsif($args!~/diff|ls-files/){die $args}
             "--dry-run",
         ])
         .wait(0);
-    assert!(report.contains("без спеки") && report.contains("зависимости J1"));
+    assert!(report.contains("ручная задача") && report.contains("зависимости J1"));
     assert_eq!(dir.cli(&["queue"], 0), before);
     let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);
     assert_eq!(err["error"]["code"], "invalid_request");

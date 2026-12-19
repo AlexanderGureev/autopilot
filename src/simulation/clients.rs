@@ -10,7 +10,7 @@ use crate::app::{
     activity::Open,
     control::{Change, Host, Operator, Registry, Reply, Request},
     runs::{Address, Destination, Entry, Selection, Use},
-    specs::Inventory,
+    sources::Inventory,
 };
 
 const ID: &str = "simulation";
@@ -22,6 +22,7 @@ struct Client<'a> {
     root: &'a str,
     project: &'a Plan,
     executor: bool,
+    inventory: Option<&'a Inventory>,
 }
 
 impl<'a> Client<'a> {
@@ -32,6 +33,7 @@ impl<'a> Client<'a> {
             root: &project.workspace,
             project,
             executor: false,
+            inventory: None,
         }
     }
 
@@ -308,7 +310,77 @@ impl Host for Client<'_> {
         Ok(())
     }
 
-    fn inventory(&self, _: &Catalog, _: &Target) -> Result<Inventory, Error> {
-        Err(Error::Git("unexpected inventory".into()))
+    fn inventory(
+        &self,
+        _: &crate::app::Source,
+        _: Option<&Target>,
+        _: bool,
+    ) -> Result<Inventory, Error> {
+        self.inventory
+            .cloned()
+            .ok_or_else(|| Error::Request("unexpected inventory".into()))
     }
+}
+
+pub(super) fn confirm(
+    session: &Session,
+    items: &Inventory,
+    add: crate::app::queue::Add,
+) -> Result<(), String> {
+    let store = RefCell::new(Memory::snapshot(session));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let screen = Client {
+        inventory: Some(items),
+        ..Client::new(&store, &build, &session.plan)
+    };
+    let revision = session.plan.queue.as_ref().unwrap().revision;
+    let observed = Some((ID, revision));
+    let version = screen.version(ID)?;
+    let Reply::Edited(preview) = screen.change(
+        observed,
+        Change::Add {
+            add: add.clone(),
+            preview: true,
+        },
+    )?
+    else {
+        return Err("missing preview".into());
+    };
+    let mut add = add;
+    add.confirmation = Some(preview.data["confirmation"].as_str().unwrap().into());
+    let commit = || Change::Add {
+        add: add.clone(),
+        preview: false,
+    };
+
+    for remove in [true, false] {
+        let mut changed = items.clone();
+        if remove {
+            changed.items.remove("J1");
+        } else {
+            let item = changed.items.get_mut("J1").unwrap();
+            item.revision = "new".into();
+            item.fields.insert("text".into(), "new".into());
+        }
+        let other = Client {
+            inventory: Some(&changed),
+            ..screen
+        };
+        if !matches!(other.change(observed, commit()), Err(Error::Conflict(_)))
+            || screen.version(ID)? != version
+        {
+            return Err("accepted a stale set of documents".into());
+        }
+    }
+
+    let Reply::Edited(actual) = screen.change(observed, commit())? else {
+        return Err("missing edit".into());
+    };
+    if preview.after != actual.after || screen.version(ID)? != version + 1 {
+        return Err("preview differs from committed revision".into());
+    }
+    Ok(())
 }

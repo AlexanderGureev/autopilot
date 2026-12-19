@@ -162,6 +162,7 @@ impl Receipt {
 
     pub fn merge(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), String> {
         let before = &self.diagnostics;
+        let irreversible = before.irreversible_effect || diagnostics.irreversible_effect;
         if before.group_stopped == Some(true) && diagnostics.group_stopped == Some(false) {
             return Err("conflicting release evidence".into());
         }
@@ -197,6 +198,7 @@ impl Receipt {
             return Err("conflicting attempt results".into());
         }
 
+        self.diagnostics.irreversible_effect = irreversible;
         self.diagnostics.program_start = start;
         self.diagnostics.group_stopped = stopped;
         Ok(())

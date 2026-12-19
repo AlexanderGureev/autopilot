@@ -1,0 +1,11 @@
+version = 1
+inputs = ["document", "label"]
+
+[[nodes]]
+id = "save"
+uses = "copy@1"
+inputs.document = { from = "input.document" }
+inputs.label = { from = "input.label" }
+
+[outputs]
+document = { from = "save.copy" }

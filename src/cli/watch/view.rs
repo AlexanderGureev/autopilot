@@ -839,7 +839,7 @@ impl Browser {
                 super::Message::Answer(request) => crate::cli::answer(
                     request,
                     frame.status["runId"].as_str().unwrap(),
-                    s.answer_result(frame.live),
+                    s.answer_result(frame.live, request),
                     true,
                 ),
                 super::Message::Info(text) => text.clone(),
@@ -1022,6 +1022,13 @@ impl Browser {
         match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
             Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame, run)),
+            Page::Preview(text, ..) => (
+                "Предпросмотр".into(),
+                "y  подтвердить    Esc  отмена".into(),
+                text.lines()
+                    .map(|line| Item::Text(PLAIN, line.to_owned()))
+                    .collect(),
+            ),
             Page::Error(e) => (
                 "Ошибка".into(),
                 String::new(),

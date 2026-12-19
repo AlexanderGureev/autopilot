@@ -365,24 +365,47 @@ impl Host for Invocation {
 
     fn inventory(
         &self,
-        catalog: &app::Catalog,
-        target: &app::Target,
-    ) -> Result<app::specs::Inventory, Error> {
-        let source = catalog
-            .config
-            .source
-            .as_ref()
-            .ok_or_else(|| Error::Project("configure [source] adapter = specs".into()))?;
-        let dir = &source.directory;
-        let archived = app::specs::archive(dir);
-        let root = std::path::Path::new(".");
-        let dirs = [dir.as_str(), archived.as_str()];
-        let files = git::documents(root, &target.base, &dirs)
-            .map_err(Error::Git)?
-            .files;
-        let dirty = git::changed(root, &target.base, &dirs).map_err(Error::Git)?;
-        Ok(app::specs::Inventory::read(dir, &files, &dirty))
+        source: &app::Source,
+        target: Option<&app::Target>,
+        first: bool,
+    ) -> Result<app::sources::Inventory, Error> {
+        let adapter = app::sources::Adapter::get(&source.adapter).map_err(Error::Project)?;
+        (adapter.read)(source, target, first)
     }
+}
+
+impl app::sources::Adapter {
+    pub const ALL: &[Self] = &[
+        Self {
+            name: "files",
+            git: false,
+            fields: &[("text", "string"), ("file", "artifact"), ("path", "string")],
+            read: |source, _, _| {
+                project::files::read(source, &storage::directory().map_err(Error::Storage)?)
+            },
+        },
+        Self {
+            name: "specs",
+            git: true,
+            fields: &[("path", "string")],
+            read: |source, target, first| {
+                let base = &target
+                    .ok_or_else(|| Error::Project("expected Git target".into()))?
+                    .base;
+                let dir = &source.directory;
+                let archived = app::specs::archive(dir);
+                let root = std::path::Path::new(".");
+                let dirs = [dir.as_str(), archived.as_str()];
+                let docs = git::documents(root, base, &dirs).map_err(Error::Git)?;
+                let dirty = if first {
+                    git::uncommitted(root, &docs, &dirs).map_err(Error::Git)?
+                } else {
+                    app::Names::new()
+                };
+                Ok(app::specs::Inventory::read(dir, &docs.files, &dirty).records(base))
+            },
+        },
+    ];
 }
 
 fn read_output(

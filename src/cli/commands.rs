@@ -51,7 +51,7 @@ pub(crate) fn execute(
         | Command::Simulate {
             workflow, input, ..
         } => Request::Plan { workflow, input },
-        Command::Available => Request::Available,
+        Command::Available { source } => Request::Available(source),
         Command::Queue => Request::Queue,
         change @ (Command::Saved(
             Control::Answer { .. }
@@ -94,9 +94,7 @@ pub(crate) fn execute(
                 Value::String(super::answer(&request, id, result, false))
             }
         }
-        Reply::Edited(r) if r.adding && !machine => Value::String(super::plan::addition(
-            &r.before, &r.after, r.preview, r.started,
-        )),
+        Reply::Edited(r) if r.adding && !machine => Value::String(super::plan::addition(&r)),
         Reply::Edited(r) => r.data,
         Reply::Report(code, data) => return Ok((code, data)),
         Reply::Snapshot(data) => data,

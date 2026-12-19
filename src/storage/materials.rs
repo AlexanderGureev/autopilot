@@ -10,7 +10,9 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Database, bound, directory, error};
+use super::{Build, Database, MATERIALS, bound, directory, entries, error, file, valid_id};
+use rusqlite::Connection;
+use std::fs;
 
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -46,7 +48,87 @@ fn walk(
     Ok(())
 }
 
+fn discard_creation(
+    db: &Connection,
+    root: &File,
+    state: &Path,
+    name: &str,
+    id: &str,
+) -> Result<(), String> {
+    let access = format!("{id}.access");
+    let mut lock = file(&state.join(&access), false)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(e) => return Err(error(e)),
+    }
+    if !entries(db, Some(id))?.is_empty() {
+        return Ok(());
+    }
+
+    let mut marker = Vec::new();
+    lock.read_to_end(&mut marker).map_err(error)?;
+    let (owner, _, saved): (String, Build, Vec<(u64, u64)>) =
+        serde_json::from_slice(&marker).map_err(error)?;
+    let manifest = Manifest::scan(root, name, id).map_err(error)?;
+    let meta = lock.metadata().map_err(error)?;
+    if owner != id
+        || saved.len() != MATERIALS.len() + 2
+        || saved[0] != (meta.dev(), meta.ino())
+        || !matches!(manifest.access, Some(Mark::File{device,inode,..}) if (device,inode)==saved[0])
+    {
+        return Err(error("wrong creation owner"));
+    }
+
+    // A previous recovery may already have removed a subset of directories.
+    // Validate the remaining names against the original receipt by position.
+    for (path, mark) in &manifest.paths {
+        if path.components().count() > 1 {
+            if !path.starts_with("artifacts") || !matches!(mark, Mark::File { .. }) {
+                return Err(error("unexpected files in interrupted creation"));
+            }
+            continue;
+        }
+        let index = if path.as_os_str().is_empty() {
+            1
+        } else {
+            MATERIALS
+                .iter()
+                .position(|name| path == Path::new(name))
+                .ok_or("unknown folder")?
+                + 2
+        };
+        let (device, inode) = saved[index];
+        if mark != &Mark::Directory(device, inode) {
+            return Err(error("wrong staging directory"));
+        }
+    }
+    manifest.remove(root, name, &access).map_err(error)
+}
+
 impl Database {
+    // A writer can disappear after syncing staged documents but before the
+    // first SQLite commit. Only the creator's locked access receipt identifies
+    // these directories. A committed run is recovered by recover_creation.
+    pub(super) fn discard_interrupted(db: &Connection, state: &Path) -> Result<(), String> {
+        let root = File::open(state).map_err(error)?;
+        for item in fs::read_dir(state).map_err(error)? {
+            let item = item.map_err(error)?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name.strip_prefix(".new-").filter(|id| valid_id(id)) else {
+                continue;
+            };
+            if let Err(e) = discard_creation(db, &root, state, name, id) {
+                eprintln!(
+                    "Не удалось подтвердить временные материалы {}: {e}",
+                    item.path().display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn size(&self, id: &str) -> Result<u64, String> {
         let dir = directory()?.join(id);
         if matches!(dir.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
@@ -127,13 +209,13 @@ fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Resul
     })
 }
 
-fn known(path: &Path, mark: &Mark) -> bool {
+fn known(path: &Path, mark: &Mark, parent: &File) -> io::Result<bool> {
     let hash = |name: &str| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
     let Some(name) = path.to_str() else {
-        return false;
+        return Ok(false);
     };
     let parts: Vec<_> = name.split('/').collect();
-    match (parts.as_slice(), mark) {
+    Ok(match (parts.as_slice(), mark) {
         ([part], Mark::Directory(..)) => super::MATERIALS.contains(part),
         (["attempts", id], Mark::Directory(..)) => hash(id),
         (
@@ -145,11 +227,27 @@ fn known(path: &Path, mark: &Mark) -> bool {
             ],
             Mark::File { .. },
         ) => hash(id),
-        (["artifacts", key], Mark::File { sha256, .. }) => key == sha256,
+        (
+            ["artifacts", key],
+            Mark::File {
+                sha256,
+                device,
+                inode,
+                ..
+            },
+        ) => {
+            key == sha256
+                || *key
+                    == crate::app::materials::pending_name(
+                        parent.metadata()?.ino(),
+                        *device,
+                        *inode,
+                    )
+        }
         // Git validates its own receipts, worktree markers and registrations.
         (["git", _] | ["work", _, ..], _) => true,
         _ => false,
-    }
+    })
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Default)]
@@ -206,7 +304,7 @@ impl Manifest {
                 }
             };
 
-            if !known(path, &mark) {
+            if !known(path, &mark, dir)? {
                 return Err(io::Error::other(
                     "Неизвестные материалы. Проверьте файлы и git worktree list",
                 ));

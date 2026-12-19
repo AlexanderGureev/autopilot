@@ -102,9 +102,24 @@ impl<D: Registry> Reader<D> {
             a.observe(&self.id, live, open, &mut data);
             return Ok(data);
         }
-        self.session
+        let mut data = self
+            .session
             .inspect(node.unwrap(), &self.id, live)
-            .map_err(Error::Request)
+            .map_err(Error::Request)?;
+        let mut rows = self.session.exports(data["jobId"].as_str());
+        for row in &mut rows {
+            let store = super::local("state/autopilot")
+                .map_err(Error::io)?
+                .join(&self.id)
+                .join("artifacts");
+            let hash = row["sha256"].as_str().unwrap();
+            let size = super::materials::verify(&store, hash)
+                .map_err(|e| Error::Storage(format!("artifact {hash}: {e}")))?;
+            row["path"] = json!(store.join(hash));
+            row["sizeBytes"] = json!(size);
+        }
+        data["artifacts"] = json!(rows);
+        Ok(data)
     }
 
     pub fn logs(

@@ -46,10 +46,25 @@ fn literal(value: &Value) -> String {
 
 fn task(queue: &Queue, index: usize) -> String {
     let job = &queue.jobs[index];
-    let spec = queue.editions.get(&job.job_id).map_or_else(
-        || "без спеки".into(),
-        |s| format!("{}  {}", s.id, brief(s.title().unwrap_or(&s.path))),
-    );
+    let origin = match &job.source {
+        Some(source) => {
+            let title = queue
+                .editions
+                .get(&job.job_id)
+                .and_then(|s| s.title())
+                .map(brief)
+                .unwrap_or_default();
+            format!(
+                "{} / {:?}  {}  ·  {}  ·  SHA-256 {}",
+                single_line(&source.name),
+                source.key,
+                title,
+                single_line(&source.provenance),
+                source.revision
+            )
+        }
+        None => "ручная задача".into(),
+    };
     let deps = queue.dependencies(job).expect("compiled dependencies");
     let after = if deps.is_empty() {
         "нет".into()
@@ -58,7 +73,7 @@ fn task(queue: &Queue, index: usize) -> String {
     };
 
     format!(
-        "{}  ·  {spec}  ·  {}  ·  приоритет {}  ·  зависимости {after}",
+        "{}  ·  {origin}  ·  {}  ·  приоритет {}  ·  зависимости {after}",
         job.job_id,
         job.workflow,
         index + 1
@@ -366,7 +381,19 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     text
 }
 
-pub(crate) fn addition(before: &Queue, after: &Queue, preview: bool, started: bool) -> String {
+pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
+    if let Some(request) = change.data["request"]["requestId"].as_str() {
+        return format!(
+            "Назначение сохранено. Для отзыва сверьте последствия  →  ap show {request} --run {}",
+            change.data["request"]["replacement"]["runId"]
+                .as_str()
+                .unwrap()
+        );
+    }
+    let before = &change.before;
+    let after = &change.after;
+    let preview = change.preview;
+    let started = change.started;
     let mut text = format!(
         "Среда {}  ·  задач {} → {}\n",
         after.label(),
@@ -382,6 +409,16 @@ pub(crate) fn addition(before: &Queue, after: &Queue, preview: bool, started: bo
         };
 
         writeln!(text, "{change}  {}", task(after, i)).unwrap();
+    }
+    if let Some(excluded) = change.data["change"]["excluded"].as_object() {
+        for (key, reason) in excluded {
+            writeln!(
+                text,
+                "Исключено {key:?}  ·  {}",
+                single_line(reason.as_str().unwrap())
+            )
+            .unwrap();
+        }
     }
     let sequence = |ids: &[String]| {
         if ids.is_empty() {
@@ -407,7 +444,18 @@ pub(crate) fn addition(before: &Queue, after: &Queue, preview: bool, started: bo
     } else {
         text.push_str("Изменения записаны.\n");
     }
-    if started {
+    if change.data["change"]["replacement"].is_object() {
+        text.push_str("Потребуется согласие владельца на отзыв (replace-assignment).\n");
+    } else if started
+        && before.jobs.iter().any(|j| {
+            after
+                .jobs
+                .iter()
+                .any(|a| a.job_id == j.job_id && a.generation != j.generation)
+        })
+    {
+        text.push_str("После замены остановленной задачи потребуется resume.\n");
+    } else if started {
         writeln!(text, "{}", super::ACTIVE_QUEUE).unwrap();
     }
     if preview {

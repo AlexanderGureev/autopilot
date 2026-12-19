@@ -1,12 +1,13 @@
 version = 2
 
-[source]
+[sources.specs]
+workflow = "implement"
+inputs.spec = { from = "path" }
 adapter = "specs"
 directory = "spec/actual"
 
 [execution]
 queueWorkspace = "git"
-workflow = "implement"
 
 [git]
 autoMerge = false

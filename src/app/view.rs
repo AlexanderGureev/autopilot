@@ -72,6 +72,7 @@ fn inspect_args(run: &str, key: &str) -> Value {
 #[derive(Debug, PartialEq)]
 pub(crate) enum AfterAnswer {
     Questions(usize),
+    Replace(String),
     Status,
     Resume { rejected: bool },
     None,
@@ -85,6 +86,9 @@ pub(crate) struct AnswerResult {
 impl AnswerResult {
     pub fn data(&self, request: &str, run: &str) -> Value {
         let mut data = json!({"requestId":request,"accepted":true,"needsResume":self.needs_resume});
+        if let AfterAnswer::Replace(job) = &self.next {
+            data["replaceAssignment"] = json!(job);
+        }
         if let AfterAnswer::Questions(count) = self.next {
             data["remainingRequests"] = json!(count);
             data["nextRead"] = json!(["inbox", "--run", run]);
@@ -94,7 +98,13 @@ impl AnswerResult {
 }
 
 impl Session {
-    pub fn answer_result(&self, live: bool) -> AnswerResult {
+    pub fn answer_result(&self, live: bool, request: &str) -> AnswerResult {
+        if let Some(r) = self.state.withdrawals().get(request) {
+            return AnswerResult {
+                next: AfterAnswer::Replace(r.job_id.clone()),
+                needs_resume: false,
+            };
+        }
         let needs_resume = !self.closed() && (!live || self.state.paused());
         let next = if self.answerable() && !self.state.requests().is_empty() {
             AfterAnswer::Questions(self.state.requests().len())
@@ -317,6 +327,30 @@ impl Session {
         (waits, order)
     }
 
+    pub(super) fn exports(&self, job: Option<&str>) -> Vec<Value> {
+        let mut rows = Vec::new();
+        let mut collect = |id: &str, status: Option<&Status>| {
+            if job.is_some_and(|key| key != id) {
+                return;
+            }
+            if let Some(Status::Succeeded { outputs }) = status {
+                for (name, material) in outputs {
+                    if let Some(hash) = &material.artifact {
+                        rows.push(json!({"jobId":id,"name":name,"sha256":hash}));
+                    }
+                }
+            }
+        };
+        if let Some(q) = &self.plan.queue {
+            for j in &q.jobs {
+                collect(&j.job_id, self.state.status(&j.job_id));
+            }
+        } else {
+            collect(&self.plan.job_id, Some(self.state.result()));
+        }
+        rows
+    }
+
     pub fn summary(&self, id: &str, live: bool, now: u64) -> Value {
         self.snapshot(id, live, now, None)
     }
@@ -368,6 +402,7 @@ impl Session {
             "waits":waits, "waitOrder":order, "startedAt":started.map_or_else(||json!({"status":"pending"}),|t|json!(t)),
             "finishedAt":finished.map_or_else(||json!({"status":"pending"}),|t|json!(t)),
             "durationMs":started.map_or_else(||json!({"status":"pending"}),|t|json!(finished.unwrap_or(now).saturating_sub(t))),
+            "artifacts":self.exports(None),
             "workspace":self.plan.workspace,"state":state,"active":!self.closed(),"workflow":self.plan.workflow,"progress":progress,
             "mode":self.state.mode(),"planVersion":self.plan.version,"storageVersion":super::FORMAT,
             "notifications":self.delivery_status(),
@@ -377,6 +412,9 @@ impl Session {
             "succeeded":self.state.nodes().map(|(_, s)| s).filter(|s|matches!(s,Status::Succeeded{..})).count(),
             "waiting":waits.len(),"requests":if self.answerable(){self.state.requests().len()}else{0},"repairs":self.state.repairs(),"retries":self.state.retries()}
         });
+        if !self.state.withdrawals().is_empty() {
+            summary["approvedReplacements"] = json!(self.state.withdrawals());
+        }
         if !self.history.is_empty() {
             summary["runId"] = json!(id);
             if let Some(build) = &self.build {
@@ -485,11 +523,11 @@ impl Session {
             data["resolution"] = if self.plan.queue.as_ref().is_some_and(|q| q.jobs.is_empty()) {
                 data["nextRead"] = json!(["get", "add", "--json"]);
                 json!(
-                    "Очередь пуста. Оператору нужно выбрать задачу в проекте и выполнить add СПЕКА или add --workflow ИМЯ."
+                    "Очередь пуста. Оператору нужно выбрать задачу в проекте и выполнить add КЛЮЧ или add --workflow ИМЯ."
                 )
             } else {
                 data["nextStep"] = json!(["run"]);
-                json!("Оператору нужно запустить очередь на целевой ветке.")
+                json!("Оператору нужно запустить очередь проекта.")
             };
             return;
         }
@@ -503,7 +541,15 @@ impl Session {
         let count = self.state.requests().len();
         let mut text = if count > 1 && selected.is_none() && item["requestId"].is_string() {
             data["nextRead"] = json!(["inbox", "--run", run]);
-            let resume = if !live || self.state.paused() {
+            let resume = if self
+                .state
+                .requests()
+                .values()
+                .any(|q| q.replacement.is_some())
+                || !self.state.withdrawals().is_empty()
+            {
+                " После одобрения отзывов повторите add --replace для каждого файла до resume."
+            } else if !live || self.state.paused() {
                 " После ответов потребуется resume."
             } else {
                 ""
@@ -529,10 +575,22 @@ impl Session {
                     data["nextStep"] = json!(["answer", request, "--run", run, "--file", "-"]);
                 }
             }
-            if !live || self.state.paused() {
+            if question.replacement.is_some() {
+                text.push_str(" После согласия повторите add --replace до resume.");
+            } else if !live || self.state.paused() {
                 text.push_str(" После ответа потребуется resume.");
             }
             text
+        } else if let Some(r) = self.state.withdrawals().values().find(|r| {
+            selected
+                .map(|id| self.plan.job(id))
+                .or_else(|| item["jobId"].as_str())
+                == Some(r.job_id.as_str())
+        }) {
+            format!(
+                "Отзыв {} одобрен. Повторите add --replace до resume. Продолжение без замены отменит согласие.",
+                r.job_id
+            )
         } else if let Some(barrier) = self.barrier(item) {
             if node.is_some_and(|n| self.state.obstacle(n)) {
                 data["nextStep"] = resume.clone();

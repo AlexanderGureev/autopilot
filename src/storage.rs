@@ -537,6 +537,7 @@ impl crate::app::control::Registry for Database {
         };
         let db = self.connection.as_ref().ok_or("no runs")?;
         available(db, id)?;
+        Self::discard_interrupted(db, &directory()?)?;
         let dir = directory()?.join(preparing(id));
         self.binding = Some(acquire_at(address, true, previous, dir)?);
         Ok(())
@@ -746,6 +747,42 @@ impl Storage for Database {
                 id.into()
             })
             .join("artifacts");
+        // Refuse the issue before the journal makes it visible. Copies are
+        // checked again at handoff, including changes after this boundary.
+        if version > 0
+            && let Some(q) = &plan.queue
+        {
+            let mut checked = crate::app::Names::new();
+            for intent in &record.actions {
+                let crate::app::Intent::Start(a) = intent else {
+                    continue;
+                };
+                let document = q
+                    .jobs
+                    .iter()
+                    .find(|j| j.job_id == a.job_id)
+                    .and_then(|job| job.source.as_ref())
+                    .filter(|s| s.document.is_some());
+                let previous = match &a.turn {
+                    crate::app::Turn::Repair {
+                        previous_outputs, ..
+                    } => Some(previous_outputs.values()),
+                    _ => None,
+                };
+                let materials = a.inputs.values().chain(previous.into_iter().flatten());
+                for hash in document
+                    .map(|s| &s.revision)
+                    .into_iter()
+                    .chain(materials.filter_map(|m| m.artifact.as_ref()))
+                {
+                    if checked.insert(hash.clone()) {
+                        crate::app::materials::verify(&store, hash)
+                            .map_err(|e| error(format!("artifact {hash}: {e}")))?;
+                    }
+                }
+            }
+        }
+
         let mut staged = Map::new();
         let mut saved = Stored {
             data: record.clone(),

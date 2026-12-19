@@ -12,6 +12,7 @@ pub(crate) mod queue;
 pub(crate) mod reading;
 pub(crate) mod receipt;
 pub(crate) mod runs;
+pub(crate) mod sources;
 pub(crate) mod specs;
 pub(crate) mod steps;
 pub(crate) mod view;
@@ -66,10 +67,10 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, Answer, Archive, Assignment, Catalog, Diagnostics, Edit, Edition, Event, Fact,
-    InputSchema, Intent, Launch, Map, Material, Names, Operation, Outcome, Phase, Plan,
-    ProgramStart, Project, Queue, QueueWorkspace, Record, Resolved, Site, Sources, Status, Target,
-    Task as AgentTask, Turn, Work, Workflow, example,
+    Action, Answer, Archive, Assignment, Binding, Catalog, Diagnostics, Document, Edit, Edition,
+    Event, Fact, Import, InputSchema, Intent, Launch, Map, Material, Names, Operation, Origin,
+    Outcome, Phase, Plan, ProgramStart, Project, Queue, QueueWorkspace, Record, Resolved, Site,
+    Source, Sources, Status, Target, Task as AgentTask, Turn, Values, Work, Workflow, example,
 };
 
 pub(crate) trait Recovery {
@@ -468,7 +469,10 @@ impl Session {
                     if !self.history.is_empty()
                         && !matches!(
                             event,
-                            Event::Revise { .. } | Event::Begin { .. } | Event::Admit { .. }
+                            Event::Revise { .. }
+                                | Event::ReviewReplacement { .. }
+                                | Event::Begin { .. }
+                                | Event::Admit { .. }
                         ) =>
                 {
                     *self = db.storage.read(id).map_err(Error::Storage)?

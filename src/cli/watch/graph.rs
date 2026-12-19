@@ -53,7 +53,10 @@ impl Graph {
         for job in &queue.jobs {
             let title = match queue.editions.get(&job.job_id) {
                 Some(spec) => format!("{}  {}", spec.id, spec.title().unwrap_or(&job.workflow)),
-                None => name(&job.job_id, &job.workflow),
+                None => job.source.as_ref().map_or_else(
+                    || name(&job.job_id, &job.workflow),
+                    |s| format!("{} / {:?}", s.name, s.key),
+                ),
             };
             graphs.push(build(&job.job_id, title));
         }

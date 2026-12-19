@@ -110,7 +110,7 @@ impl InputSchema {
         }
     }
 
-    pub(super) fn accepts(&self, actual: &str) -> Result<(), String> {
+    pub(crate) fn accepts(&self, actual: &str) -> Result<(), String> {
         let Some(kind) = self.kind() else {
             return Ok(());
         };

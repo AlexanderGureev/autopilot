@@ -56,6 +56,21 @@ maxRepairs = 1 у автора разрешает один общий возвр
   ap plan --workflow report --graph
   ap get operations project.export@1
 
+Обработать документы · ap get available
+  ap get examples documents
+В [sources.documents] укажите adapter = "files", directory, workflow и inputs.
+Для текста задайте from = "text", для artifact — "file", для имени — "path".
+При нескольких источниках обязателен --source. Просмотр читает файлы полностью.
+  ap available --source documents
+  ap add --source documents --all --dry-run
+  ap add --source documents --all
+  ap plan
+После run путь к результату до явной очистки покажет ap inspect J1 --run ID.
+Исполнители имеют права пользователя. Проверьте допустимость передачи данных.
+В local для исправления отказавшего файла остановите выдачу через stop.
+Сверьте последствия попыток. Повторите add КЛЮЧ --replace после одобрения
+replace-assignment. После замены потребуется resume.
+
 Разработать по спеке · ap get add
 Работайте в корне Git на локальной ветке. Изучите git status и правила AGENTS.md.
 Минимальный проект
@@ -77,7 +92,7 @@ maxRepairs = 1 у автора разрешает один общий возвр
 в spec/actual/ и нужные файлы проекта. Возьмите доступный ID из списка
   ap available
   ap add СПЕКА --dry-run
-Без --workflow используется процесс из execution.workflow. Для implement-heavy
+Без --workflow используется процесс из настройки workflow источника. Для implement-heavy
 добавьте --workflow implement-heavy при просмотре и записи. В page убедитесь,
 что перед verify есть language. Сверьте ветку, зависимости и порядок. Для недостающих зависимостей проверьте
 предпросмотр с --with-deps. В начатой очереди ведущий процесс может выдать задачи
@@ -102,7 +117,7 @@ Git для неё не нужен. В checks два поручения полу�
 При потере ответа проверьте ap queue. Повторный ручной add создаёт новую задачу.
 Первый add закрепляет определения до закрытия очереди. Для деревьев Git в
 [execution] задайте queueWorkspace = "git". До первой выдачи допустим --replace.
-После выдачи восстановите назначенные материалы или создайте новую очередь.
+После выдачи в Git восстановите назначенные материалы или создайте новую очередь.
 Для прямого вызова
   ap plan --workflow checks
   ap plan --workflow checks --graph
@@ -155,6 +170,7 @@ turn.repair и причину перед maxRepairs. В logs история по
   ap answer Q --run ID --reject --json
 accepted подтверждает запись ответа. Пока есть remainingRequests, сначала
 откройте inbox из nextRead, даже при needsResume=true. В TUI нажмите ?.
+Для replace-assignment после согласия повторите add --replace до resume.
 Когда вопросов нет, устраните препятствия из status. При needsResume=true
 по поручению продолжите запуск или сверку. Команда также позволяет пересмотреть
 отказ и может запустить другие разрешённые действия.

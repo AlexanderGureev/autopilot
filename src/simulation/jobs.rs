@@ -3,7 +3,7 @@ use super::{
     queue::{ensure, failed, ok, out, select, send},
 };
 use crate::app::{
-    Catalog, Event, Map, Outcome, Plan, Session, Status, queue::Add, specs::Inventory,
+    Catalog, Event, Map, Outcome, Plan, Session, Status, queue::Add, sources::Inventory,
 };
 
 const PROJECT: &str = r#"version=2
@@ -124,7 +124,7 @@ fn inputs() -> Result<(), String> {
     ] {
         let mut s = if queued {
             let mut s = local(&c);
-            let edit = s.select(&Inventory::default(), manual(name, args.clone()))?;
+            let edit = s.select(&c, &Inventory::default(), manual(name, args.clone()))?;
             let mut plan = s.plan.propose(&s.state, &c, edit)?;
             ensure(
                 s.history.is_empty() && s.plan.nodes.is_empty(),

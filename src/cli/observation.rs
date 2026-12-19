@@ -268,6 +268,20 @@ pub(super) fn activity(text: &mut String, data: &Value) {
 
 pub(super) fn inspect(data: &Value, run: &str) -> String {
     let mut text = String::new();
+    if let Some(files) = data["artifacts"].as_array().filter(|v| !v.is_empty()) {
+        writeln!(text, "Результаты хранятся до явной очистки запуска (clean)").unwrap();
+        for file in files {
+            writeln!(
+                text,
+                "{}  {}  {} байт  SHA-256 {}",
+                value(&file["name"]),
+                value(&file["path"]),
+                file["sizeBytes"],
+                value(&file["sha256"])
+            )
+            .unwrap();
+        }
+    }
     if let Some(nodes) = data["nodes"].as_object() {
         for (id, node) in nodes {
             let state = &node["state"];

@@ -13,7 +13,8 @@ pub(crate) struct Project {
     #[serde(default)]
     pub execution: Execution,
     pub notifications: Option<NotificationSettings>,
-    pub source: Option<Source>,
+    #[serde(default)]
+    pub sources: Map<Source>,
     pub git: Option<Git>,
     pub implementation: Option<Implementation>,
     pub integration: Option<Integration>,
@@ -32,8 +33,6 @@ pub(crate) struct Execution {
     #[schemars(range(min = 1))]
     pub max_parallel: usize,
     pub max_retries: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -50,7 +49,6 @@ impl Default for Execution {
             queue_workspace: QueueWorkspace::Local,
             max_parallel: 1,
             max_retries: 0,
-            workflow: None,
         }
     }
 }
@@ -201,6 +199,9 @@ fn check_json(value: &toml::Value, path: &str) -> Result<(), String> {
 pub(crate) struct Source {
     pub adapter: String,
     pub directory: String,
+    pub workflow: String,
+    #[serde(default)]
+    pub inputs: Map<Binding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

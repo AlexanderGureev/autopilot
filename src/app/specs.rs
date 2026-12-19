@@ -1,13 +1,15 @@
 // Markdown belongs to the source. Inputs are immutable snapshots supplied
 // by the project, so selection and acceptance can also run in Simulation.
+use super::sources;
 use super::{Edition, Map, Names};
-use serde::Serialize;
 
 const OWNER: &str = "[владелец]";
 
 impl super::Catalog {
     pub(crate) fn read(project: &str, files: &Map<String>) -> Result<Self, String> {
-        Self::compile(project, files, INSTRUCTION)
+        let catalog = Self::compile(project, files, INSTRUCTION)?;
+        catalog.check_sources()?;
+        Ok(catalog)
     }
 }
 
@@ -95,15 +97,10 @@ impl Edition {
     }
 }
 
-#[derive(Serialize)]
 pub(crate) struct Item {
-    pub id: String,
     pub path: String,
-    pub slug: String,
-    pub title: String,
     pub problem: Option<String>,
     pub dependencies: Names,
-    #[serde(skip)]
     pub edition: Edition,
 }
 
@@ -117,7 +114,6 @@ impl Inventory {
     pub fn read(dir: &str, files: &Map<String>, dirty: &Names) -> Self {
         let mut result = Self::default();
         let archive = archive(dir);
-        let mut problems = Map::new();
         let mut groups: Map<Names> = Map::new();
         for path in files.keys().chain(dirty) {
             let Some((folder, file)) = path.rsplit_once('/') else {
@@ -159,7 +155,9 @@ impl Inventory {
                     && valid(name)
                     && !why.trim().is_empty()
                 {
-                    dependencies.insert(name.into());
+                    if !dependencies.insert(name.into()) {
+                        problem = Some(format!("{path}: duplicate dependency {name}"));
+                    }
                 } else {
                     problem = Some(format!("{path}: Зависимости — expected - ID: reason"));
                 }
@@ -215,17 +213,6 @@ impl Inventory {
             } else if paths.contains(&pair) {
                 problem = Some(format!("manual work started {pair}"));
             }
-            if let Some(p) = &problem {
-                problems.insert(id.clone(), p.clone());
-            }
-            let slug = path
-                .rsplit_once('/')
-                .unwrap()
-                .1
-                .split_once('-')
-                .unwrap()
-                .1
-                .trim_end_matches(".md");
             let edition = Edition {
                 id: id.clone(),
                 path: path.clone(),
@@ -237,106 +224,52 @@ impl Inventory {
             result.items.insert(
                 id.clone(),
                 Item {
-                    id,
                     path: path.clone(),
-                    title: caption.unwrap_or_default().into(),
-                    slug: slug.into(),
                     problem,
                     dependencies,
                     edition,
                 },
             );
         }
-        loop {
-            let n = problems.len();
-            for (id, item) in &result.items {
-                for dep in &item.dependencies {
-                    if !result.accepted.contains_key(dep)
-                        && (!result.items.contains_key(dep) || problems.contains_key(dep))
-                    {
-                        let why = problems
-                            .get(dep)
-                            .map_or("missing", String::as_str)
-                            .to_owned();
-                        problems
-                            .entry(id.clone())
-                            .or_insert(format!("{id} → {dep}: {why}"));
-                        break;
-                    }
-                }
-            }
-            if problems.len() == n {
-                break;
-            }
-        }
-        for (id, item) in &mut result.items {
-            item.problem = problems.remove(id);
-            for d in &item.dependencies {
-                if let Some(text) = result.accepted.get(d) {
-                    item.edition.archived.insert(d.clone(), text.clone());
-                }
-            }
-        }
         result
     }
 
-    pub fn assigned<'a>(
-        &self,
-        key: &str,
-        specs: impl Iterator<Item = &'a Edition>,
-    ) -> Result<Option<&'a Edition>, String> {
-        if self.items.contains_key(key) {
-            return Ok(None);
-        }
-        let mut matches = Vec::new();
-        for spec in specs {
-            if !self.accepted.contains_key(&spec.id) {
-                continue;
-            }
-            if spec.id == key {
-                return Ok(Some(spec));
-            }
-            let name = spec
-                .path
-                .rsplit_once('/')
-                .unwrap()
-                .1
-                .split_once('-')
-                .unwrap()
-                .1
-                .trim_end_matches(".md");
-            if spec.id.starts_with(key)
-                || key == name
-                || key == spec.path
-                || title(&spec.text, &spec.id) == Some(key)
-            {
-                matches.push(spec);
-            }
-        }
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        if matches.len() == 1 && self.items.values().all(|s| !s.matches(key)) {
-            return Ok(matches.pop());
-        }
-        Err(format!(
-            "ambiguous {key}, use full ID {:?}",
-            matches.iter().map(|s| &s.id).collect::<Vec<_>>()
-        ))
-    }
-
-    pub fn find(&self, key: &str) -> Result<&Item, String> {
-        if let Some(s) = self.items.get(key) {
-            return Ok(s);
-        }
-        let choices: Vec<_> = self.items.values().filter(|s| s.matches(key)).collect();
-        match choices.as_slice() {
-            [s] => Ok(*s),
-            [] => Err(format!("unknown spec {key}")),
-            _ => Err(format!(
-                "ambiguous {key}: {:?}",
-                choices.iter().map(|s| &s.path).collect::<Vec<_>>()
-            )),
+    pub fn records(self, base: &str) -> sources::Inventory {
+        let items = self
+            .items
+            .into_iter()
+            .map(|(id, item)| {
+                let revision = super::receipt::digest(item.edition.text.as_bytes());
+                let fields = Map::from([("path".into(), item.path.into())]);
+                (
+                    id,
+                    sources::Record {
+                        revision,
+                        fields,
+                        references: item.dependencies,
+                        problem: item.problem,
+                        edition: Some(item.edition),
+                        document: None,
+                    },
+                )
+            })
+            .collect();
+        sources::Inventory {
+            provenance: format!("git:{base}"),
+            items,
+            accepted: self.accepted,
+            alias: Some(|record, key| {
+                record.edition.as_ref().is_some_and(|s| {
+                    let name = s.path.rsplit_once('/').unwrap().1;
+                    s.id.starts_with(key)
+                        || s.title() == Some(key)
+                        || s.path == key.trim_start_matches("./")
+                        || name
+                            .strip_suffix(".md")
+                            .and_then(|n| n.split_once('-'))
+                            .is_some_and(|(_, slug)| slug == key)
+                })
+            }),
         }
     }
 }
@@ -570,7 +503,10 @@ pub(crate) fn validate(
         ));
     }
     if !submitted {
-        let active = inventory.find(&spec.id)?;
+        let active = inventory
+            .items
+            .get(&spec.id)
+            .ok_or_else(|| format!("missing {}", spec.id))?;
         return active.problem.clone().map_or(Ok(()), Err);
     }
 
@@ -669,13 +605,4 @@ fn readiness(contents: &str, proof: &str) -> Result<(), String> {
         return Err("missing | Общая проверка проекта | OK | доказательство |".into());
     }
     Ok(())
-}
-
-impl Item {
-    fn matches(&self, key: &str) -> bool {
-        self.id.starts_with(key)
-            || self.slug == key
-            || self.title == key
-            || self.path == key.trim_start_matches("./")
-    }
 }

@@ -52,7 +52,11 @@ fn source(workspace: &Path, relative: &str) -> io::Result<(File, std::fs::Metada
     Err(invalid())
 }
 
-fn snapshot(workspace: &Path, relative: &str, dest: impl Write) -> io::Result<String> {
+pub(crate) fn snapshot(
+    workspace: &Path,
+    relative: &str,
+    dest: impl Write,
+) -> io::Result<(String, Metadata)> {
     let (file, before) = source(workspace, relative)?;
     let version = copy(file, dest)?;
     let (_, after) = source(workspace, relative)?;
@@ -66,12 +70,30 @@ fn snapshot(workspace: &Path, relative: &str, dest: impl Write) -> io::Result<St
     {
         return Err(io::Error::other("artifact changed while reading"));
     }
-    Ok(version)
+    Ok((version, before))
+}
+
+// The run directory and the inode both have to match before recovery can
+// remove an interrupted write. Never infer ownership from a random prefix.
+pub(crate) fn pending_name(dir: u64, device: u64, inode: u64) -> String {
+    format!(".pending-{dir}-{device}-{inode}")
+}
+
+fn temporary(store: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let dir = artifacts(store)?.metadata()?;
+    let file = tempfile::NamedTempFile::new_in(store)?;
+    let meta = file.as_file().metadata()?;
+    let path = store.join(pending_name(dir.ino(), meta.dev(), meta.ino()));
+    let file = file.persist_noclobber(&path)?;
+    Ok(tempfile::NamedTempFile::from_parts(
+        file,
+        tempfile::TempPath::try_from_path(path)?,
+    ))
 }
 
 pub(crate) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result<String> {
-    let temp = tempfile::NamedTempFile::new_in(store)?;
-    let version = snapshot(workspace, relative, temp.as_file())?;
+    let temp = temporary(store)?;
+    let (version, _) = snapshot(workspace, relative, temp.as_file())?;
     temp.as_file().sync_all()?;
     // An input with the same digest can still be rolled back before its CAS.
     let guard = artifacts(store)?;
@@ -116,7 +138,7 @@ impl Plan {
                     && contract.inputs[port].artifact()
                     && !self.input_artifacts.contains_key(key)
                 {
-                    let hash = snapshot(
+                    let (hash, _) = snapshot(
                         Path::new(&self.workspace),
                         self.inputs[key].as_str().unwrap(),
                         io::sink(),
@@ -134,20 +156,55 @@ impl Plan {
         previous: Option<&Plan>,
         store: &Path,
         staged: &mut Map<tempfile::NamedTempFile>,
-    ) -> Result<Map<String>, String> {
+    ) -> Result<Map<String>, super::WriteError> {
+        let mut documents = super::Names::new();
+        if let Some(q) = &self.queue {
+            for job in &q.jobs {
+                let Some(origin) = &job.source else { continue };
+                let Some(doc) = &origin.document else {
+                    continue;
+                };
+                documents.insert(job.job_id.clone());
+                let old = previous
+                    .and_then(|p| p.queue.as_ref())
+                    .and_then(|q| q.producer(&origin.name, &origin.key));
+                if old.is_some_and(|old| old.source.as_ref() == Some(origin)) {
+                    continue;
+                }
+
+                let file = temporary(store).map_err(|e| e.to_string())?;
+                let (hash, meta) = snapshot(Path::new(&self.workspace), &doc.path, file.as_file())
+                    .map_err(|e| format!("{}: {e}", doc.path))?;
+                if hash != origin.revision || meta.len() != doc.size {
+                    return Err(super::WriteError::Conflict(format!(
+                        "{}: changed before commit",
+                        doc.path
+                    )));
+                }
+                staged.insert(hash, file);
+            }
+        }
         for (key, hash) in &self.input_artifacts {
+            if key
+                .split_once('/')
+                .is_some_and(|(job, _)| documents.contains(job))
+            {
+                continue;
+            }
             if previous.is_some_and(|p| p.input_artifacts.get(key) == Some(hash)) {
                 continue;
             }
-            let file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
-            let saved = snapshot(
+            let file = temporary(store).map_err(|e| e.to_string())?;
+            let (saved, _) = snapshot(
                 Path::new(&self.workspace),
                 self.inputs[key].as_str().unwrap(),
                 file.as_file(),
             )
             .map_err(|e| format!("input.{key}: {e}"))?;
             if saved != *hash {
-                return Err(format!("input.{key}: artifact changed before commit"));
+                return Err(super::WriteError::Conflict(format!(
+                    "input.{key}: artifact changed before commit"
+                )));
             }
             staged.insert(hash.clone(), file);
         }
@@ -166,7 +223,7 @@ impl Plan {
             }
             let hash = super::receipt::digest(&bytes);
             if previous.is_none_or(|p| p.inputs.get(key) != Some(value)) {
-                let mut file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
+                let mut file = temporary(store).map_err(|e| e.to_string())?;
                 file.write_all(&bytes).map_err(|e| e.to_string())?;
                 staged.insert(hash.clone(), file);
             } else {
@@ -199,6 +256,17 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+pub(crate) fn verify(store: &Path, hash: &str) -> io::Result<u64> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid artifact digest"));
+    }
+    let (file, meta) = regular(&artifacts(store)?, hash)?;
+    if copy(file, io::sink())? != hash {
+        return Err(io::Error::other("damaged artifact"));
+    }
+    Ok(meta.len())
 }
 
 fn read_value(store: &Path, hash: &str) -> io::Result<Vec<u8>> {

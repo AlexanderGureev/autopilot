@@ -71,13 +71,14 @@ pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result
 
 struct Candidate {
     target: Target,
+    artifacts: Value,
     snapshot: Snapshot,
 }
 
 impl Candidate {
     fn row(&self) -> Value {
         let a = &self.target.entry.address;
-        let mut row = json!({"runId":a.id, "build":a.build, "sizeBytes":self.snapshot.bytes,
+        let mut row = json!({"runId":a.id,"artifacts":self.artifacts, "build":a.build, "sizeBytes":self.snapshot.bytes,
             "recovery": self.target.receipt.is_some()});
         if let super::runs::Scope::Git(target) = &a.scope {
             row["preserve"] = json!(format!(
@@ -105,6 +106,7 @@ pub(crate) fn clean<S: Store>(
     } = request;
     let check = |store: &mut S, target: &Target| {
         let entry = &target.entry;
+        let mut artifacts = json!([]);
         if target.receipt.is_none() {
             if !entry.closed {
                 return Err(Error::Request("Запуск не закрыт".into()));
@@ -112,11 +114,12 @@ pub(crate) fn clean<S: Store>(
 
             let summary = status(store, entry)?;
             history::state(entry, &summary)?;
+            artifacts = summary["artifacts"].clone();
         }
 
         let checked = store.lock(target)?;
         git(entry, &checked.path, target.receipt.is_some()).map_err(Error::Request)?;
-        Ok(checked)
+        Ok((checked, artifacts))
     };
 
     let mut plan = Vec::new();
@@ -128,7 +131,8 @@ pub(crate) fn clean<S: Store>(
         }
 
         match check(store, &target) {
-            Ok(checked) => plan.push(Candidate {
+            Ok((checked, artifacts)) => plan.push(Candidate {
+                artifacts,
                 target,
                 snapshot: checked.snapshot,
             }),
@@ -173,7 +177,11 @@ pub(crate) fn clean<S: Store>(
         let entry = &target.entry;
         let id = &entry.address.id;
         let checked = match check(store, target) {
-            Ok(c) if c.snapshot == candidate.snapshot => c,
+            Ok((c, artifacts))
+                if c.snapshot == candidate.snapshot && artifacts == candidate.artifacts =>
+            {
+                c
+            }
             outcome => {
                 let reason = outcome
                     .err()

@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::{Memory, Storage};
 use crate::app::{
-    Catalog, Edit, Event, Map, Names, Plan, Session, Target, queue::Add, specs::Inventory,
+    Catalog, Edit, Event, Map, Names, Plan, Session, Target, queue::Add, sources::Inventory,
 };
 
 const PROJECT: &str = include_str!("../../examples/development/autopilot.toml");
@@ -65,11 +65,12 @@ fn inventory() -> Inventory {
             format!("# {id}. x: лог\nСостояние — {state}"),
         );
     }
-    Inventory::read(
+    specs::Inventory::read(
         "spec/actual",
         &files,
         &Names::from(["spec/actual/035-dirty.md".into()]),
     )
+    .records("initial")
 }
 
 pub(super) fn ensure(cond: bool, message: &str) -> Result<(), String> {
@@ -94,12 +95,12 @@ fn empty(c: &Catalog) -> Session {
 
 fn add(keys: &[&str]) -> Add {
     Add {
-        specs: keys.iter().map(|s| s.to_string()).collect(),
+        keys: keys.iter().map(|s| s.to_string()).collect(),
         ..Default::default()
     }
 }
 
-fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
+pub(super) fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(
         &mut Memory::snapshot(s).journal(),
@@ -112,7 +113,7 @@ fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
 }
 
 pub(super) fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
-    change(s, c, s.select(&inventory(), a)?)
+    change(s, c, s.select(c, &inventory(), a)?)
 }
 
 fn composition(c: &Catalog) -> Result<Session, String> {
@@ -124,7 +125,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
         ("report-log", "012"),
         ("spec/actual/010-inventory.md", "010"),
     ] {
-        ensure(items.find(key)?.id == id, "selection")?;
+        ensure(items.find(key)? == id, "selection")?;
     }
     ensure(
         items.find("abcd").is_err() && items.accepted.len() == 1,
@@ -145,7 +146,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
             .unwrap()
             .jobs
             .iter()
-            .filter_map(|j| j.spec_id())
+            .filter_map(|j| j.source.as_ref().map(|s| s.key.as_str()))
             .eq(["009a", "010", "012", "abcd0001", "abcd0002"]),
         "--all inventory",
     )?;
@@ -186,15 +187,30 @@ fn composition(c: &Catalog) -> Result<Session, String> {
             && s.history == before,
         "atomic refusal",
     )?;
+    let closure = || Add {
+        with_deps: true,
+        ..add(&["012"])
+    };
+    ensure(
+        select(&mut s, c, closure()).is_err() && s.history == before,
+        "implicit switch of predecessor",
+    )?;
     select(
         &mut s,
         c,
         Add {
-            with_deps: true,
+            workflow: Some("implement-heavy".into()),
+            ..closure()
+        },
+    )?;
+    select(
+        &mut s,
+        c,
+        Add {
+            workflow: Some("implement-heavy".into()),
             ..add(&["012"])
         },
     )?;
-    select(&mut s, c, add(&["012"]))?;
     let q = s.plan.queue.as_ref().unwrap();
     ensure(
         q.jobs.len() == 3
@@ -208,7 +224,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
                 &mut s,
                 c,
                 Edit::Remove {
-                    key: "010".into(),
+                    key: "J1".into(),
                     abandon,
                 },
             )
@@ -250,14 +266,20 @@ fn composition(c: &Catalog) -> Result<Session, String> {
         .is_err(),
         "implicit change",
     )?;
-    select(
-        &mut s,
-        c,
-        Add {
-            replace: true,
-            workflow: Some("implement".into()),
-            ..add(&["010"])
-        },
+    let before = s.plan.clone();
+    ensure(
+        select(
+            &mut s,
+            c,
+            Add {
+                replace: true,
+                workflow: Some("implement".into()),
+                ..add(&["010"])
+            },
+        )
+        .is_err()
+            && s.plan == before,
+        "incompatible replacement reached consumer",
     )?;
     let report = || Add {
         workflow: Some("report".into()),
@@ -298,7 +320,18 @@ fn composition(c: &Catalog) -> Result<Session, String> {
     ensure(
         s.plan.nodes["J4/@base"].needs.is_empty()
             && s.plan.nodes["J5/@base"].needs.is_empty()
-            && s.plan.nodes["J6/@base"].needs.len() == 2
+            && s.plan.nodes["J6/@base"].needs
+                == Names::from(
+                    [
+                        "J1",
+                        "J3",
+                        "J1/architecture",
+                        "J3/architecture",
+                        "J1/performance",
+                        "J3/performance",
+                    ]
+                    .map(String::from),
+                )
             && s.plan.inputs["J4/topic"] == s.plan.inputs["J5/topic"],
         "report waits",
     )?;
@@ -896,7 +929,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
             after: Names::from(["J5".into()]),
             ..add(&["010"])
         };
-        let edit = s.select(&inventory(), invalid())?;
+        let edit = s.select(&c, &inventory(), invalid())?;
         let cursor = s.history.len();
         ensure(
             s.plan.propose(&s.state, &c, edit).is_err()
@@ -1080,7 +1113,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
                     log: "proof".into(),
                 },
             );
-            let again = s.select(&updated, add(&["010"]))?;
+            let again = s.select(&c, &updated, add(&["010"]))?;
             ensure(
                 s.plan.propose(&s.state, &c, again)? == s.plan,
                 "duplicate after delivery during audit",
@@ -1487,8 +1520,8 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
     let path = "spec/actual/010-task.md";
     let text = "# 010. task\n## Критерии готовности ##\n1. Проверить результат [ВлАДЕЛец] в окне";
     let source = Map::from([(path.into(), text.into())]);
-    let items = Inventory::read("spec/actual", &source, &Names::new());
-    let edit = session.select(&items, add(&["010"]))?;
+    let items = specs::Inventory::read("spec/actual", &source, &Names::new());
+    let edit = session.select(c, &items.records("initial"), add(&["010"]))?;
     change(&mut session, c, edit)?;
     send(
         &mut session,
@@ -1849,10 +1882,10 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
         ("[владелец проекта]", false),
     ] {
         let source = Map::from([(item.path.clone(), format!("{}\n{marker}", item.text))]);
-        let inventory = Inventory::read("spec/actual", &source, &Names::new());
+        let inventory = specs::Inventory::read("spec/actual", &source, &Names::new());
         ensure(
-            inventory.find("010")?.problem.is_some() == rejected
-                && inventory.find("010")?.edition.owner_criteria.is_empty(),
+            inventory.items["010"].problem.is_some() == rejected
+                && inventory.items["010"].edition.owner_criteria.is_empty(),
             "owner marker scope",
         )?;
     }
@@ -2070,6 +2103,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
         "unexpected drift question",
     )?;
     let edit = renamed.select(
+        c,
         &inventory(),
         Add {
             workflow: Some("implement".into()),
@@ -2098,9 +2132,10 @@ fn edits(c: &Catalog) -> Result<(), String> {
     select(&mut changed, c, add(&["010"]))?;
     let mut fresh = inventory();
     let new = fresh.items.get_mut("010").unwrap();
-    new.dependencies.insert("009a".into());
-    new.edition.dependencies = new.dependencies.clone();
+    new.references.insert("009a".into());
+    new.edition.as_mut().unwrap().dependencies = new.references.clone();
     let edit = changed.select(
+        c,
         &fresh,
         Add {
             replace: true,
@@ -2121,7 +2156,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
         .iter()
         .map(|a| a.action.clone())
         .collect::<Vec<_>>();
-    let edit = s.select(&inventory(), add(&["abcd0001"]))?;
+    let edit = s.select(c, &inventory(), add(&["abcd0001"]))?;
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(&mut db.journal(), "run", next.clone(), 0, || Ok(()))?;
     ensure(

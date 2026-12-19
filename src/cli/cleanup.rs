@@ -19,6 +19,18 @@ pub(super) fn render(data: &Value, preview: bool) -> String {
         if preview && let Some(warning) = row["preserve"].as_str() {
             writeln!(text, "{warning}").unwrap();
         }
+        if preview && let Some(files) = row["artifacts"].as_array() {
+            for file in files {
+                writeln!(
+                    text,
+                    "Будет утрачен результат {}.{}  SHA-256 {}",
+                    file["jobId"].as_str().unwrap(),
+                    file["name"].as_str().unwrap(),
+                    file["sha256"].as_str().unwrap()
+                )
+                .unwrap();
+            }
+        }
         let action = match (preview, row["recovery"] == true) {
             (true, false) => "Удалить",
             (true, true) => "Удалить остатки",

@@ -346,6 +346,15 @@ fn main() {
         delivery::crash(&Sandbox::new());
         return;
     }
+    // Simulation cannot observe real filter invocation, child writes, file
+    // identity, or a writer killed between document publication and SQLite.
+    let status = std::process::Command::new("python3")
+        .args(["-I", "tests/documents.py", env!("CARGO_BIN_EXE_autopilot")])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "documents: {status}");
     pinned(&Sandbox::new());
     processes();
     sqlite(&Sandbox::new());

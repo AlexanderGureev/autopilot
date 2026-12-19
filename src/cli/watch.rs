@@ -56,7 +56,12 @@ pub(crate) fn launch<'a>(
             if view.last.is_none()
                 && let Some(Message::Answer(request)) = &view.ui.message
             {
-                rows.push(super::answer(request, id, s.answer_result(true), true));
+                rows.push(super::answer(
+                    request,
+                    id,
+                    s.answer_result(true, request),
+                    true,
+                ));
             }
 
             drop(screen.take());
@@ -343,6 +348,7 @@ enum Page {
     Help,
     Question(Option<String>),
     Error(String),
+    Preview(String, Box<crate::app::queue::Add>, usize),
 }
 
 enum Prompt {
@@ -405,6 +411,7 @@ impl Browser {
         tabs.retain(|&(key, _, _)| self.available(key));
         match self.page {
             Page::Help => tabs.push((b'h', "Помощь", true)),
+            Page::Preview(..) => tabs.push((b'+', "Предпросмотр", true)),
             Page::Error(_) => tabs.push((b'!', "Ошибка", true)),
             _ => {}
         }
@@ -564,8 +571,37 @@ impl Browser {
                     let result = std::str::from_utf8(&bytes)
                         .map_err(|e| Failure::request(e.to_string()))
                         .and_then(|line| self.parse(prompt, line, s, id))
-                        .and_then(|(command, revision)| apply(command, revision));
-                    self.result(result);
+                        .and_then(|(command, revision)| {
+                            if let Change::Add { mut add, .. } = command {
+                                let Reply::Edited(change) = apply(
+                                    Change::Add {
+                                        add: add.clone(),
+                                        preview: true,
+                                    },
+                                    revision,
+                                )?
+                                else {
+                                    return Err(Failure::request("Нет предпросмотра очереди"));
+                                };
+                                add.confirmation =
+                                    Some(change.data["confirmation"].as_str().unwrap().into());
+                                self.page = Page::Preview(
+                                    super::plan::addition(&change),
+                                    Box::new(add),
+                                    revision,
+                                );
+                                self.scroll = 0;
+                                self.message = None;
+                                Ok(None)
+                            } else {
+                                apply(command, revision).map(Some)
+                            }
+                        });
+                    match result {
+                        Ok(None) => (),
+                        Ok(Some(reply)) => self.result(Ok(reply)),
+                        Err(e) => self.result(Err(e)),
+                    }
                 }
                 32.. => self.line.push(key),
                 _ => {}
@@ -578,6 +614,20 @@ impl Browser {
         }
 
         match key {
+            b'y' if matches!(self.page, Page::Preview(..)) => {
+                let Page::Preview(_, add, revision) =
+                    std::mem::replace(&mut self.page, Page::Queue)
+                else {
+                    unreachable!()
+                };
+                self.result(apply(
+                    Change::Add {
+                        add: *add,
+                        preview: false,
+                    },
+                    revision,
+                ));
+            }
             b'q' => return false,
             b'j' | b'k' if matches!(self.page, Page::Queue) => self.adjacent_task(key == b'j'),
             b'\r' | b'\n' if matches!(self.page, Page::Queue) && !self.graphs.is_empty() => {

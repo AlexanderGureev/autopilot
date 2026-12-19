@@ -1,6 +1,7 @@
 use crate::app::WriteCheck;
 mod agents;
 mod clients;
+mod documents;
 mod jobs;
 mod queue;
 use std::collections::BTreeMap;

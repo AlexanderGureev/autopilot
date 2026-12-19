@@ -176,6 +176,7 @@ pub(crate) fn ensure_base(id: &str, root: &str, target: &Target) -> Result<(), E
 pub(crate) struct Documents {
     pub files: Map<String>,
     executable: Names,
+    blobs: Map<String>,
 }
 
 impl Documents {
@@ -210,6 +211,7 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
         }
 
         let blob = meta.split_whitespace().last().ok_or("missing blob")?;
+        docs.blobs.insert(path.into(), blob.into());
         entries.push((path, blob));
     }
 
@@ -259,7 +261,47 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
     Ok(docs)
 }
 
-pub(crate) fn changed(root: &Path, rev: &str, dirs: &[&str]) -> Result<crate::app::Names, String> {
+// diff and status may run a project clean filter even for read-only queries.
+// Compare object identities in the index and the literal worktree bytes instead.
+pub(crate) fn uncommitted(root: &Path, docs: &Documents, dirs: &[&str]) -> Result<Names, String> {
+    use std::os::unix::fs::MetadataExt;
+    let list = |mode| {
+        let mut args = vec!["--literal-pathspecs", "ls-files", mode, "-z", "--"];
+        args.extend(dirs);
+        git(root, &args)
+    };
+    let mut dirty: Names = list("--others")?
+        .split_terminator('\0')
+        .map(String::from)
+        .collect();
+    let mut tracked = Names::new();
+    for entry in list("--stage")?.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
+        let executable = docs.executable.contains(path);
+        let mode = if executable { "100755" } else { "100644" };
+        if docs
+            .blobs
+            .get(path)
+            .is_none_or(|blob| meta != format!("{mode} {blob} 0"))
+        {
+            dirty.insert(path.into());
+            continue;
+        }
+
+        tracked.insert(path.into());
+        let mut bytes = Vec::new();
+        let file = crate::app::materials::snapshot(root, path, &mut bytes);
+        if !matches!(file, Ok((_,m)) if (m.mode() & 0o100 != 0) == executable)
+            || docs.files[path].as_bytes() != bytes
+        {
+            dirty.insert(path.into());
+        }
+    }
+    dirty.extend(docs.files.keys().filter(|p| !tracked.contains(*p)).cloned());
+    Ok(dirty)
+}
+
+fn changed(root: &Path, rev: &str, dirs: &[&str]) -> Result<crate::app::Names, String> {
     let mut paths = crate::app::Names::new();
     for mut args in [
         vec!["diff", "--no-renames", "--name-only", "-z", rev, "--"],

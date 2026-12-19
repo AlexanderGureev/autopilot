@@ -11,6 +11,7 @@ pub(crate) enum Mode {
     Abandon,
 }
 
+mod replacement;
 mod state;
 
 use super::model::*;
@@ -23,6 +24,7 @@ pub(crate) struct State {
     run: Journal,
     nodes: Map<Node>,
     requests: Map<Request>,
+    withdrawals: Map<Replacement>,
     mode: Mode,
     result: Status,
 }
@@ -175,6 +177,9 @@ impl State {
     fn revise(&mut self, old: &Plan, plan: &Plan) -> Result<(), String> {
         let q = plan.queue.as_ref().ok_or("expected queue")?;
         let prior = old.queue.as_ref().ok_or("expected queue")?;
+        if self.replacement(old, plan)?.is_some() {
+            return Err("withdrawal requires owner approval".into());
+        }
         let mut reset = Names::new();
 
         for job in &q.jobs {
@@ -182,7 +187,7 @@ impl State {
                 && let Some(previous) = prior.jobs.iter().find(|j| j.job_id == job.job_id)
                 && previous.generation != job.generation
             {
-                if job.generation != previous.generation + 1 || self.issued(&job.job_id) {
+                if job.generation != previous.generation + 1 {
                     return Err(format!("{}: invalid replacement", job.job_id));
                 }
                 reset.insert(job.job_id.clone());
@@ -200,6 +205,8 @@ impl State {
             self.nodes.remove(id);
         }
         self.requests.retain(|_, q| !removed.contains(&q.node_id));
+        self.withdrawals
+            .retain(|_, review| !removed.contains(&review.job_id));
 
         for id in plan.nodes.keys() {
             self.nodes.entry(id.clone()).or_insert_with(|| Node {
@@ -533,6 +540,7 @@ impl State {
             log: last.and_then(|a| a.receipt.as_ref()?.diagnostics.directory.clone()),
             turn: self.turn(id).cloned(),
             kind,
+            replacement: None,
         };
 
         self.requests.insert(request_id, request);
@@ -542,6 +550,23 @@ impl State {
     fn answer(&mut self, plan: &Plan, key: &str, answer: &Answer) -> Result<(), Rejection> {
         let request = self.requests.remove(key).ok_or(Rejection::Stale)?;
         let id = &request.node_id;
+
+        if let Some(review) = request.replacement {
+            if self.review(plan, id).map_err(Rejection::Request)? != Some(review.clone()) {
+                return Err(Rejection::Stale);
+            }
+            match answer {
+                Answer::Approve => {
+                    self.withdrawals.insert(key.into(), review);
+                }
+                Answer::Reject => (),
+                Answer::Text(_) => {
+                    return Err(Rejection::Request("expected --approve or --reject".into()));
+                }
+            }
+            self.run.decisions.insert(key.into(), answer.clone());
+            return Ok(());
+        }
 
         if !matches!(self.status(id), Some(Status::Blocked { .. }))
             || request.attempt_id.as_ref() != self.latest(id).map(|a| &a.attempt_id)
@@ -1270,6 +1295,8 @@ impl State {
 
     fn resume(&mut self, plan: &Plan) -> Result<(), String> {
         self.mode = Mode::Normal;
+        self.requests.retain(|_, q| q.replacement.is_none());
+        self.withdrawals.clear();
 
         for id in plan.nodes.keys() {
             if plan.is_call(id)
@@ -1338,6 +1365,44 @@ impl State {
             return Ok(());
         }
 
+        // A later inspection can add start or effect evidence even when
+        // the exit status was already final. Never carry consent across it.
+        if !prior.unresolved()
+            && prior.released()
+            && let Some(receipt) = &prior.receipt
+            && self
+                .history(&id)
+                .iter()
+                .any(|a| a.action.attempt_id == attempt)
+        {
+            let mut merged = receipt.clone();
+            merged.merge(outcome, diagnostics)?;
+            if merged != *receipt {
+                let job = prior.action.job_id.clone();
+                self.withdrawals.retain(|_, review| review.job_id != job);
+                self.requests.retain(|_, q| {
+                    !(q.job_id == job && q.replacement.is_some()
+                        || q.node_id == id
+                            && matches!(q.kind, RequestKind::Approval { retry: true, .. }))
+                });
+
+                let attempts = self.run.attempts.get_mut(&id).unwrap();
+                let changed = attempts
+                    .iter_mut()
+                    .find(|a| a.action.attempt_id == attempt)
+                    .unwrap();
+                changed.receipt = Some(merged);
+
+                if self.last(&id).is_some_and(|a| a.retry != Retry::None) {
+                    self.last_mut(&id).retry = Retry::None;
+                    self.revision(&id).status = Status::Failed {
+                        reason: "new evidence, reconcile again".into(),
+                    };
+                }
+            }
+            return Ok(());
+        }
+
         if prior.unresolved()
             && self.latest(&id).is_some_and(|a| a.attempt_id == attempt)
             && !matches!(self.status(&id), Some(Status::Running { .. }))
@@ -1380,6 +1445,7 @@ impl State {
     fn cancel(&mut self) {
         self.mode = Mode::Abandon;
         self.requests.clear();
+        self.withdrawals.clear();
 
         for node in self.nodes.values_mut() {
             let status = &mut node.revision.status;
@@ -1430,6 +1496,14 @@ pub(crate) fn decide(
             return Err(Rejection::Stale);
         }
         _ if previous.closed() => return Err(Rejection::Request("closed run".into())),
+        Event::ReviewReplacement { revision, review } => {
+            if *revision as u64 != previous.run.version {
+                return Err(Rejection::Conflict);
+            }
+            state
+                .request_replacement(plan, review)
+                .map_err(Rejection::Request)?;
+        }
         Event::Revise {
             revision,
             plan: new,

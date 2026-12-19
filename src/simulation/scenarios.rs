@@ -6,6 +6,7 @@ use crate::app::{Catalog, Intent, Status};
 pub(crate) const NAMES: &[&str] = &[
     "queue",
     "queue-jobs",
+    "documents",
     "queue-notifications",
     "queue-control",
     "queue-review",
@@ -47,8 +48,13 @@ pub(crate) const NAMES: &[&str] = &[
 ];
 
 pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
-    if name == "queue-jobs" {
-        let mut report = super::jobs::run()?.report();
+    if matches!(name, "queue-jobs" | "documents") {
+        let mut report = if name == "documents" {
+            super::documents::run(seed)?
+        } else {
+            super::jobs::run()?
+        }
+        .report();
         report["scenario"] = json!(name);
         report["seed"] = json!(seed);
         return Ok(report);

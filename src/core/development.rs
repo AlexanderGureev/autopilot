@@ -57,15 +57,6 @@ pub(super) fn register(
     defs: &mut Map<Definition>,
     instruction: &str,
 ) -> Result<(), String> {
-    if let Some(source) = &p.source
-        && (source.adapter != "specs"
-            || source
-                .directory
-                .split('/')
-                .any(|s| matches!(s, "" | "." | ".." | ".git")))
-    {
-        return Err("expected source.adapter = specs and relative source.directory".into());
-    }
     if p.milestones.iter().any(|m| m.every == 0) {
         return Err("expected positive milestones.every".into());
     }
@@ -137,12 +128,16 @@ pub(super) fn register(
     Ok(())
 }
 
+pub(super) fn assigned(uses: &str) -> bool {
+    matches!(uses, AUTHOR | VERIFY | CANDIDATE | DELIVER)
+}
+
 pub(super) fn standalone(plan: &Plan, scope: Option<&str>) -> Result<(), String> {
     if let Some((id, _)) = plan
         .nodes
         .iter()
         .filter(|(id, _)| scope.is_none_or(|s| id.starts_with(&format!("{s}/"))))
-        .find(|(_, n)| matches!(n.uses.as_str(), AUTHOR | VERIFY | CANDIDATE | DELIVER))
+        .find(|(_, n)| assigned(&n.uses))
     {
         return Err(format!(
             "{id}: requires assigned spec and base, use add <spec>"
@@ -333,9 +328,12 @@ pub(super) fn initial<'a>(
         .find(|j| j.job_id == job)
         .and_then(|j| j.source.as_ref())
     {
-        for key in &source.requires {
-            let producer = q.producer(key).expect("compiled dependency");
-            let delivered = &q.chains[producer].deliver;
+        for key in source.requires.keys() {
+            let producer = q.producer(&source.name, key).expect("compiled dependency");
+            let Some(chain) = q.chains.get(&producer.job_id) else {
+                continue;
+            };
+            let delivered = &chain.deliver;
             work.dependencies
                 .insert(key.clone(), workspace(delivered).candidate.clone());
         }

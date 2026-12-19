@@ -1363,7 +1363,7 @@ argv=["ask"]
             }
             let before = branch.history.len();
             decide(&mut branch, id, Answer::Text("done".into()))?;
-            let result = branch.answer_result(live);
+            let result = branch.answer_result(live, "q");
             let data = result.data("q", "r");
 
             require!(
@@ -1411,11 +1411,11 @@ argv=["ask"]
     require!(cut.state.unknown().len() == 3 && cut.state.requests().len() == 3);
 
     let refusal = decide(&mut cut, "c", Answer::Reject)?;
-    require!(cut.answer_result(false).next == AfterAnswer::Questions(2));
+    require!(cut.answer_result(false, "q").next == AfterAnswer::Questions(2));
     decide(&mut cut, "b", Answer::Approve)?;
-    require!(cut.answer_result(false).next == AfterAnswer::Questions(1));
+    require!(cut.answer_result(false, "q").next == AfterAnswer::Questions(1));
     decide(&mut cut, "ask", Answer::Approve)?;
-    require!(cut.answer_result(false).next == AfterAnswer::Resume { rejected: true });
+    require!(cut.answer_result(false, "q").next == AfterAnswer::Resume { rejected: true });
     require!(cut.state.attempts().values().all(|n| *n == 1) && cut.state.finished());
 
     let mut db = super::Memory::snapshot(&cut);
@@ -1428,7 +1428,7 @@ argv=["ask"]
     );
     let before = cut.report();
     send(&mut cut, refusal.clone())?;
-    require!(cut.answer_result(false).next == AfterAnswer::Questions(1));
+    require!(cut.answer_result(false, "q").next == AfterAnswer::Questions(1));
     let Event::Answer { request_id, .. } = &refusal else {
         unreachable!()
     };
@@ -1446,7 +1446,7 @@ argv=["ask"]
 
     decide(&mut cut, "c", Answer::Approve)?;
     send(&mut cut, refusal)?;
-    require!(cut.answer_result(false).next == AfterAnswer::Resume { rejected: false });
+    require!(cut.answer_result(false, "q").next == AfterAnswer::Resume { rejected: false });
 
     let schema = config.to_owned() + "outputs.value={type='string'}\n";
     let schema = Catalog::read(&schema, &Map::from([("question".into(), graph.into())]))?;

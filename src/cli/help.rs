@@ -23,7 +23,7 @@ fn notes(topic: &str) -> Value {
             "cleanup":"Для предварительной проверки удаления используйте autopilot clean --run ID --dry-run."
         }),
         "clean" => json!({
-            "preview":"Начните с autopilot history и autopilot clean --dry-run из корня проекта. План охватывает только эту рабочую папку. Размер материалов в байтах не гарантирует прироста свободного места.",
+            "preview":"Начните с autopilot history и autopilot clean --dry-run из корня проекта. План охватывает только эту рабочую папку. Список artifacts покажет, какие выходы будут утрачены. Размер материалов в байтах не гарантирует прироста свободного места.",
             "result":"Необратимо удаляет историю и материалы свободных закрытых запусков. С --run ID удаление без вопроса. Для общего плана в терминале введите yes, по умолчанию отказ. Вне терминала используйте --dry-run или --run ID.",
             "protection":"remove снимает задачу. stop --abandon --run ID окончательно отменяет запуск и сохраняет историю. Закройте watch, проверьте git worktree list и оставленные изменения. Очистка закрытой очереди git снимает её проверенную ссылку на базу. Сохраните нужную версию до удаления.",
             "recovery":"После сбоя повторите просмотр. При сохранённой записи проверьте status --run ID. Для остатков с recovery=true повторите clean --run ID. Освобождаются только свободные сборки без ссылок во всех проектах. Повторная проверка сборок — ap update."
@@ -36,10 +36,10 @@ fn notes(topic: &str) -> Value {
             "result":"channel, previousVersion, version и changed. Только переключение этой командой даёт changed=true."
         }),
         "available" | "queue" => {
-            json!({"result":"available показывает спеки, расхождения, препятствия и ручную работу. queue показывает задачи, приоритет, связи, барьеры и состояние."})
+            json!({"result":"available --source ИМЯ показывает ключи, ревизии, ссылки, проблемы и jobId без тела документа. Для SHA-256 читаются все файлы. См. ap get examples documents. queue показывает задачи, приоритет, связи, барьеры и состояние."})
         }
         "add" => {
-            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"Только source.adapter = specs задаёт формат спек и архива. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
+            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"В [sources.ИМЯ] укажите adapter, directory, workflow и inputs. При нескольких источниках укажите --source. files читает text (UTF-8), file (artifact) и path (ключ), specs предоставляет path от корня Git. --with-deps применяет выбранный процесс ко всему замыканию. После выдачи только отказавший файл local можно заменить после stop и сверки. Одобрение replace-assignment требует повторить add --replace до resume. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
         }
         "move" => {
             json!({"result":"Меняет приоритет ожидающей задачи с сохранением зависимостей и барьеров."})
@@ -51,7 +51,7 @@ fn notes(topic: &str) -> Value {
             "keys":"В заголовке видна версия закреплённого CLI. В run и watch несколько задач открываются списком, одна — графом. ↑↓ или j/k выбирают задачу, шаг или прокручивают текст. Enter открывает граф задачи, сворачивает или раскрывает группу, на шаге открывает сессию. [ и ] выбирают попытку. Прокрутка вверх фиксирует место. G возвращает к концу ленты последнего процесса, до его выдачи — последней операции. ←→ переключают вкладки по кругу. Esc назад, o очередь или сводка прямого запуска, g граф и слежение, f полный план, d детали, ? вопросы, p пауза или продолжение, h помощь. В watch клавиши q и Ctrl+C закрывают просмотр.",
             "session":"За пределами корня проекта watch --run ID работает только для чтения. Сессия шага доступна для просмотра. Видны выдачи текущего назначения, вопросы и подтверждённые итоги, в том числе после завершения. Лента ограничена, возможны пропуски. ?? означает неизвестное время. Команды и вывод могут содержать секреты. Для диагностики всей задачи используйте logs.",
             "owner":"Откройте запрос через ?. Для текста нажмите t и введите ответ дословно. Для файла введите :answer ID --file ПУТЬ. Для решения владельца a подставляет :answer ID --approve, r подставляет :answer ID --reject. Enter передаёт команду, Esc отменяет ввод. Если остались вопросы, нажмите ? для следующего. Затем проверьте подсказку о продолжении.",
-            "queue":format!("В очереди введите :add 010, :move J2 --first или :remove J2. Аргументы с пробелами берите в кавычки. При version_conflict проверьте обновлённый состав перед повтором. {}",super::ACTIVE_QUEUE),
+            "queue":format!("В очереди введите :add 010, :move J2 --first или :remove J2. Аргументы с пробелами берите в кавычки. Для :add клавиша y подтверждает предпросмотр, Esc отменяет. При version_conflict проверьте обновлённый состав перед повтором. {}",super::ACTIVE_QUEUE),
             "stream":"Вне TTY — текст. --json всегда выдаёт JSONL со сводками status без ввода. Первое чтение и изменения cursor до закрытия или выхода обслуживающего процесса. --since N пропускает курсоры до N включительно. Все промежуточные события доступны через get events.",
             "notifications":"В autopilot.toml укажите [notifications]\nchannels = [\"terminal\", \"desktop\"]\nlongRunningAfter = \"45m\"\nПорог необязателен, целое число s, m или h. Доставка и диагностика в status."
         }),
@@ -61,7 +61,7 @@ fn notes(topic: &str) -> Value {
                 "sensitive":"Обычный events включает полные записи, в том числе входы и stderr агентов. Не публикуйте без проверки. В --timeline служебная диагностика агента скрыта, но команды и пользовательские сообщения могут содержать секреты.",
                 "cursor":"JSONL, один документ версии 2 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions. notifications содержит зафиксированные сигналы, status показывает доставку.",
-                "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии, site с каталогом и выбранной программой","attempt_timeout":"достигнут предел timeoutMs от допуска, остановка только указанной попытки","cancel":"окончательная отмена","pause":"запрет новых выдач",
+                "event.type":{"reviewReplacement":"сверка и открытие запроса replace-assignment для поколения задания","activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии, site с каталогом и выбранной программой","attempt_timeout":"достигнут предел timeoutMs от допуска, остановка только указанной попытки","cancel":"окончательная отмена","pause":"запрет новых выдач",
                     "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
                     "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
                 "actions.type":{"start":"Назначение до допуска. nodeId, attemptId, inputs с источником и версией, assignment с программой и выходами, session, timeoutMs при наличии, reason","stop":"attemptId"},
@@ -85,6 +85,7 @@ fn notes(topic: &str) -> Value {
         }
         "inspect" => {
             json!({
+            "artifacts":"Для успешных выходов inspect JOB --run ID показывает name, path, sizeBytes и sha256. Скопируйте результат до явной очистки запуска.",
             "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Смена фазы с author на capture означает снимок Git. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
         }
         "logs" => json!({
@@ -98,6 +99,7 @@ fn notes(topic: &str) -> Value {
             "timeout":"По умолчанию без ограничения. --timeout 10m ограничивает только клиента, Ctrl+C прекращает только ожидание. При истечении код 1, wait_timeout, runId и подсказка status --run ID. Запуск продолжается."}),
         "inbox" | "show" | "answer" => {
             json!({
+            "replacement":"Согласие на replace-assignment разрешает отозвать старое назначение. До resume повторите add с тем же ключом и --replace. В ответе replaceAssignment указывает jobId.",
             "decision":"При stale_request сверьте inbox и show. Повтор того же ответа не создаёт второй записи. question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. deliver отдельно разрешает перемещение ветки."})
         }
         "pause" => {
@@ -108,7 +110,8 @@ fn notes(topic: &str) -> Value {
         }
         "resume" => json!({
             "result":"Закреплённая сборка сверяет исполнителей, материалы и результаты. Ctrl+C, SIGHUP и SIGTERM в ведущем процессе выполняют stop. Закрытый запуск возобновить нельзя. Снять паузу. При нескольких запросах проверьте весь список через ap inbox --run ID и каждый предмет через ap show Q --run ID. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
-            "approval":"Одно одобрение даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
+            "replacement":"Продолжение без замены отменит запросы и согласия на отзыв. После одобрения replace-assignment сначала повторите add --replace.",
+            "approval":"Одно одобрение повтора даёт ровно один повтор на тех же входах после сверки остановки либо одну доработку с перепроверкой. Возможен повтор эффекта. Отказ сохраняет остановку. Оператор не принимает решение за владельца."}),
         "run" => json!({
             "result":"В терминале открывает очередь с прогрессом всех задач или граф одной задачи. Вне TTY выводит текст. С --json пишет план в stderr и один итоговый документ в stdout. Успех виден по data.status.state=succeeded, active=false и data.state.result.status=succeeded. В обоих объектах mode=normal означает обычную выдачу. Старый запуск обслуживает закреплённая за ним сборка. См. ap get status.",
             "queue":"Без --workflow запускает очередь на сборке первого сохраняющего add. Для нового прямого графа используется текущая версия. Для просмотра до запуска используйте autopilot plan.",
@@ -278,7 +281,17 @@ pub(crate) fn get(
     data["exitCodes"] = json!(EXITS);
     match topic {
         "plan" => {
-            data["schemas"] = json!({"version":crate::app::JSON_VERSION,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
+            let adapters = crate::app::sources::Adapter::ALL;
+            let mut project = json!(schema_for!(Project));
+            project["$defs"]["Source"]["properties"]["adapter"]["enum"] =
+                json!(adapters.iter().map(|a| a.name).collect::<Vec<_>>());
+            project["$defs"]["Source"]["allOf"] = json!(adapters.iter().map(|a| {
+                let fields=a.fields.iter().map(|(key,_)|*key).collect::<Vec<_>>();
+                json!({"if":{"properties":{"adapter":{"const":a.name}}},
+                    "then":{"properties":{"inputs":{"additionalProperties":{"properties":{"from":{"enum":fields}}}}}}})
+            }).collect::<Vec<_>>());
+            data["sourceAdapters"]=json!(adapters.iter().map(|a| (a.name,json!({"fields":a.fields.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),"requiresGit":a.git}))).collect::<std::collections::BTreeMap<_,_>>());
+            data["schemas"] = json!({"version":crate::app::JSON_VERSION,"project":project,"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
         }
         "run" => {
             data["schemas"] = json!({"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)})
@@ -378,17 +391,6 @@ fn node(uses: &str, inputs: &Map<InputSchema>) -> String {
     text
 }
 
-fn requires_assignment(catalog: &Catalog, name: &str) -> bool {
-    catalog.graphs[name].source.nodes.iter().any(|node| {
-        match &catalog.definitions[&node.uses].operation {
-            Operation::Workflow { workflow } => requires_assignment(catalog, workflow),
-            Operation::Local => true,
-            Operation::Agent { .. } => crate::app::example(&node.uses).is_some(),
-            _ => false,
-        }
-    })
-}
-
 fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
     let Some(name) = name else {
         return Ok(Value::Array(catalog.graphs.iter().map(|(name,g)|{
@@ -414,7 +416,7 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
 
     entry["uses"] = json!(uses);
 
-    if requires_assignment(catalog, name) {
+    if catalog.requires_assignment(name) {
         entry["direct"] = json!(false);
         entry["permissions"] = json!(format!(
             "Только из очереди. autoMerge = {}. Проверьте действия доставки в ap plan.",
@@ -423,7 +425,7 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         entry["assignment"] = json!(
             "Очередь передаёт относительный путь spec и SHA базы base после приёмки зависимостей."
         );
-        if catalog.config.source.is_some() && catalog.config.implementation.is_some() {
+        if !catalog.config.sources.is_empty() && catalog.config.implementation.is_some() {
             entry["example"] = json!(format!("autopilot add СПЕКА --workflow {name} --dry-run"));
             entry["template"] = json!(
                 "Подставьте ID из ap available. Предпросмотр проверит весь процесс доставки."
@@ -431,7 +433,7 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         } else {
             entry["example"] = json!("ap get examples implement");
             entry["template"] =
-                json!("Для назначения настройте source и implementation в корне ветки Git.");
+                json!("Для назначения настройте sources и implementation в корне ветки Git.");
         }
         return Ok(entry);
     }

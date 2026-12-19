@@ -1,0 +1,20 @@
+version = 2
+
+[sources.documents]
+adapter = "files"
+directory = "inbox"
+workflow = "copy"
+inputs.document = { from = "file" }
+inputs.label = { from = "path" }
+
+[operations."copy@1"]
+kind = "external"
+inputs.document = { type = "string", format = "artifact" }
+inputs.label = { type = "string" }
+outputs.copy = { type = "string", format = "artifact" }
+argv = ["/usr/bin/perl", "-MJSON::PP", "-MFile::Copy", "-e", '''
+local $/;
+my $data = decode_json(<STDIN>)->{inputs};
+copy($data->{document}, "result.bin") or die $!;
+print encode_json({status=>"completed", message=>$data->{label}, outputs=>{copy=>"result.bin"}});
+''']

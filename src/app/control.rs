@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::runs::{self, Destination, Entry, Route, Selection, Use};
 use super::{
     Answer, Build, Catalog, Channel, Edit, Error, Event, Journal, Map, Plan, Queue, Recovery,
-    Runtime, Session, Storage, Target, activity::Open, queue::Add, specs::Inventory,
+    Runtime, Session, Storage, Target, activity::Open, queue::Add, sources::Inventory,
     view::AnswerResult,
 };
 
@@ -78,7 +78,12 @@ pub(crate) trait Host {
 
     fn scope(&self, root: &str) -> Result<Target, Error>;
 
-    fn inventory(&self, catalog: &Catalog, target: &Target) -> Result<Inventory, Error>;
+    fn inventory(
+        &self,
+        source: &super::Source,
+        target: Option<&Target>,
+        first: bool,
+    ) -> Result<Inventory, Error>;
 }
 
 pub(crate) fn authorize(executor: bool) -> Result<(), Error> {
@@ -139,7 +144,7 @@ pub(crate) enum Request {
         input: Vec<String>,
     },
     Queue,
-    Available,
+    Available(Option<String>),
     Change {
         run: Option<String>,
         change: Change,
@@ -150,7 +155,7 @@ enum Task {
     Plan,
     Run,
     Queue,
-    Available,
+    Available(Option<String>),
     Change(Change),
 }
 
@@ -422,9 +427,20 @@ impl<H: Host> Operator<'_, H> {
                     now,
                 )?;
                 let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                return Ok(Reply::Answer(request, session.answer_result(live)));
+                let result = session.answer_result(live, &request);
+                return Ok(Reply::Answer(request, result));
             }
-            edit => return self.queue(Task::Change(edit), |_, _| false, notify),
+            edit => {
+                let confirming = matches!(&edit, Change::Add{add,..} if add.confirmation.is_some());
+                return self
+                    .queue(Task::Change(edit), |_, _| false, notify)
+                    .map_err(|e| match e {
+                        Error::Request(_) | Error::Project(_) | Error::Io(_) if confirming => {
+                            Error::Conflict("Изменились входы, повторите предпросмотр".into())
+                        }
+                        other => other,
+                    });
+            }
         };
 
         let Reader {
@@ -530,7 +546,9 @@ impl<H: Host> Operator<'_, H> {
         let (name, input, start) = match request {
             Request::Change { run, change } => return self.change(run, change, notify),
             Request::Queue => return self.queue(Task::Queue, observe, notify),
-            Request::Available => return self.queue(Task::Available, observe, notify),
+            Request::Available(source) => {
+                return self.queue(Task::Available(source), observe, notify);
+            }
             Request::Run { workflow: None, .. } => return self.queue(Task::Run, observe, notify),
             Request::Plan { workflow: None, .. } => return self.queue(Task::Plan, observe, notify),
             Request::Run {
@@ -587,15 +605,15 @@ impl<H: Host> Operator<'_, H> {
     ) -> Result<Reply, Error> {
         if let Task::Change(Change::Add { add, .. }) = &task
             && add.replace
-            && add.specs.len() != 1
+            && add.keys.len() != 1
         {
             return Err(Error::Request(
-                "--replace требует ровно одну спеку. Используйте ap add СПЕКА --replace".into(),
+                "--replace требует ровно один ключ. Используйте ap add КЛЮЧ --replace".into(),
             ));
         }
         let usage = match task {
             Task::Run => Use::Start,
-            Task::Change(Change::Add { preview: true, .. }) | Task::Plan | Task::Available => {
+            Task::Change(Change::Add { preview: true, .. }) | Task::Plan | Task::Available(_) => {
                 Use::Preview
             }
             Task::Change(Change::Add { .. }) => Use::Create,
@@ -623,29 +641,21 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let q = session.plan.queue.as_ref().unwrap();
-        let git = || {
-            target.as_ref().ok_or_else(|| {
-                Error::Request("specs require execution.queueWorkspace = git".into())
-            })
+        let inventory = |name: Option<&str>| {
+            let (name, source) = catalog.source(name).map_err(Error::Request)?;
+            let mut items =
+                self.host
+                    .inventory(source, q.target.as_ref(), session.history.is_empty())?;
+            items.diagnose(q, name);
+            Ok::<_, Error>((name, items))
         };
         let change = match task {
-            Task::Available => {
-                let items: Vec<_> = self
-                    .host
-                    .inventory(&catalog, git()?)?
-                    .items
-                    .values()
-                    .map(|s| {
-                        let assigned = q.jobs.iter().find(|j| j.spec_id() == Some(&s.id));
-                        let mut data = json!(s);
-                        data["jobId"] = json!(assigned.map(|j| &j.job_id));
-                        data["changed"] = json!(
-                            assigned.is_some_and(|j| q.editions.get(&j.job_id) != Some(&s.edition))
-                        );
-                        data
-                    })
-                    .collect();
-                return Ok(Reply::Snapshot(json!({"target":q.target,"specs":items})));
+            Task::Available(source) => {
+                let (name, items) = inventory(source.as_deref())?;
+                items
+                    .validate(&catalog.config.sources[name], q.target.as_ref())
+                    .map_err(Error::Request)?;
+                return Ok(Reply::Snapshot(items.summary(name, q)));
             }
             Task::Queue => {
                 let live = !session.history.is_empty()
@@ -669,17 +679,31 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let adding = matches!(change, Change::Add { .. });
+        let mut excluded = Map::new();
+        let mut confirmation = None;
+        let mut inventory_version = Value::Null;
         let edit = match change {
-            Change::Add { add, .. } => {
-                if let Some(name) = &add.workflow {
-                    catalog.workflow(name).map_err(Error::Request)?;
-                }
-                let items = if add.specs.is_empty() && !add.all {
+            Change::Add { mut add, .. } => {
+                confirmation = add.confirmation.take();
+                let items = if add.keys.is_empty() && !add.all {
                     Inventory::default()
                 } else {
-                    self.host.inventory(&catalog, git()?)?
+                    let (name, items) = inventory(add.source.as_deref())?;
+                    if add.all {
+                        inventory_version = items.summary(name, q);
+                        excluded = items
+                            .items
+                            .keys()
+                            .filter_map(|k| {
+                                items.excluded(q, name, k).map(|reason| (k.clone(), reason))
+                            })
+                            .collect();
+                    }
+                    items
                 };
-                session.select(&items, add).map_err(Error::Request)?
+                session
+                    .select(&catalog, &items, add)
+                    .map_err(Error::Request)?
             }
             Change::Move { key, before } => Edit::Move { key, before },
             Change::Remove { key, abandon } => Edit::Remove { key, abandon },
@@ -699,17 +723,52 @@ impl<H: Host> Operator<'_, H> {
         let started = session.state.begun();
         let preview = usage == Use::Preview;
         let before = q.clone();
-        let delta = json!({"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":after.target,"queueWorkspace":plan.execution.queue_workspace});
-        if adding && started {
+        let review = session
+            .state
+            .replacement(&session.plan, &plan)
+            .map_err(Error::Request)?;
+        let mut delta = json!({"replacement":review,"excluded":excluded,"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":after.target,"queueWorkspace":plan.execution.queue_workspace});
+        let definitions = if self.observed.is_some() {
+            Some(self.host.sources()?)
+        } else {
+            None
+        };
+        let token = super::receipt::digest(
+            &serde_json::to_vec(&(
+                &id,
+                &target,
+                &plan,
+                &definitions,
+                &inventory_version,
+                &review,
+            ))
+            .map_err(|e| Error::Runtime(e.to_string()))?,
+        );
+        if confirmation.is_some_and(|expected| expected != token) {
+            return Err(Error::Conflict(
+                "Изменились входы или очередь, повторите предпросмотр".into(),
+            ));
+        }
+        if adding && started && !preview && !session.state.paused() {
             notify();
         }
 
         let (after, data) = if preview {
-            let data = json!({"change":delta,"plan":plan});
+            let data = json!({"change":delta,"plan":plan,"confirmation":token});
             (plan.queue.unwrap(), data)
         } else {
-            if adding && started && plan != session.plan {
+            if adding && started && plan != session.plan && review.is_none() {
                 runs::preflight(&plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
+            }
+            if session.history.is_empty() && plan == session.plan {
+                return Ok(Reply::Edited(Box::new(Revision {
+                    before,
+                    after: after.clone(),
+                    started,
+                    preview,
+                    adding,
+                    data: json!({"change":delta, "queue":session.queue_view()}),
+                })));
             }
             if session.history.is_empty() {
                 self.create(&mut db, &id, &mut session, selected.previous)?;
@@ -726,7 +785,9 @@ impl<H: Host> Operator<'_, H> {
                 now,
                 || {
                     let conflict = |e: Error| super::WriteError::Conflict(String::from(e));
-                    if creating && self.host.sources().map_err(conflict)? != catalog.sources
+                    if (creating || definitions.is_some())
+                        && &self.host.sources().map_err(conflict)?
+                            != definitions.as_ref().unwrap_or(&catalog.sources)
                         || self.target(&root).map_err(conflict)? != target
                     {
                         return Err(super::WriteError::Conflict(
@@ -740,7 +801,18 @@ impl<H: Host> Operator<'_, H> {
             if creating && let Some(git) = &target {
                 self.host.ensure_base(&id, &root, git)?;
             }
-            let data = json!({"change":delta,"queue":session.queue_view()});
+            let request = review.as_ref().and_then(|r| {
+                session
+                    .state
+                    .requests()
+                    .values()
+                    .find(|q| q.replacement.as_ref() == Some(r))
+            });
+            if request.is_some() {
+                delta["revision"] = json!(before.revision);
+                delta["jobs"] = json!(before.jobs);
+            }
+            let data = json!({"change":delta,"queue":session.queue_view(),"request":request});
             (session.plan.queue.unwrap(), data)
         };
 

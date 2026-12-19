@@ -249,6 +249,10 @@ pub(crate) enum Intent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Event {
+    ReviewReplacement {
+        revision: usize,
+        review: Replacement,
+    },
     Revise {
         revision: usize,
         plan: Box<Plan>,
@@ -318,6 +322,8 @@ pub(crate) enum ProgramStart {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Diagnostics {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub irreversible_effect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_start: Option<ProgramStart>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -412,6 +418,8 @@ pub(crate) struct Request {
     pub session: Option<String>,
     pub log: Option<String>,
     pub turn: Option<Turn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<Replacement>,
     #[serde(flatten)]
     pub kind: RequestKind,
 }
@@ -459,10 +467,30 @@ pub(crate) struct Sources {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Replacement {
+    pub run_id: String,
+    pub job_id: String,
+    pub generation: usize,
+    pub attempts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Origin {
+    pub name: String,
     pub key: String,
     pub revision: String,
-    pub requires: Names,
+    pub provenance: String,
+    pub fields: Map<String>,
+    pub requires: Map<String>,
+    pub proofs: Map<String>,
+    pub document: Option<Document>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Document {
+    pub path: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -487,7 +515,7 @@ pub(crate) struct Audit {
 pub(crate) struct Queue {
     pub target: Option<Target>,
     pub editions: Map<Edition>,
-    pub retired: Names,
+    pub retired: Map<Names>,
     pub catalog: Sources,
     pub jobs: Vec<Job>,
     pub revision: usize,

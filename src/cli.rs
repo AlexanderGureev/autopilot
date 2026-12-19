@@ -71,9 +71,12 @@ pub(crate) enum Command {
         name: Option<String>,
     },
 
-    /// Показать доступные спеки текущей ветки, расхождения и препятствия
+    /// Показать записи источника, расхождения и препятствия
     #[command(after_help = "ap available --json")]
-    Available,
+    Available {
+        #[arg(long)]
+        source: Option<String>,
+    },
 
     /// Показать задачи очереди, приоритет, связи, барьеры и состояние
     #[command(after_help = "ap queue")]
@@ -82,23 +85,26 @@ pub(crate) enum Command {
     /// Добавить задачи в очередь проекта без запуска ведущего процесса
     #[command(after_help = "ap add 010 --workflow implement --dry-run")]
     Add {
-        /// ID из ap available, префиксы, короткие имена или пути. Иначе --all или --workflow
+        /// Источник из autopilot.toml (обязателен при нескольких)
+        #[arg(long, requires = "sources")]
+        source: Option<String>,
+        /// Ключи из ap available. Иначе --all или --workflow
         #[arg(group = "sources", required_unless_present_any = ["all", "workflow", "input"])]
-        specs: Vec<String>,
-        /// Процесс из ap get workflows. Для спек по умолчанию execution.workflow
+        keys: Vec<String>,
+        /// Процесс из ap get workflows. По умолчанию процесс источника
         #[arg(long)]
         workflow: Option<String>,
-        /// имя=значение для --workflow без спек. Можно повторять
-        #[arg(long, requires = "workflow", conflicts_with_all = ["specs", "with_deps", "replace"])]
+        /// имя=значение для --workflow без источника. Можно повторять
+        #[arg(long, requires = "workflow", conflicts_with_all = ["keys", "with_deps", "replace"])]
         input: Vec<String>,
-        /// Все доступные неназначенные спеки вместо списка. Исключает --replace и --input
-        #[arg(long, group = "sources", conflicts_with_all = ["specs", "replace", "input"])]
+        /// Все доступные неназначенные записи вместо списка. Исключает --replace и --input
+        #[arg(long, group = "sources", conflicts_with_all = ["keys", "replace", "input"])]
         all: bool,
-        /// Добавить недостающие зависимости указанных спек или --all
+        /// Добавить недостающие зависимости записей или --all
         #[arg(long, requires = "sources")]
         with_deps: bool,
-        /// Заменить назначение одной спеки до первой выдачи
-        #[arg(long, requires = "specs")]
+        /// Заменить назначение одной записи. После выдачи только при отказе files в local
+        #[arg(long, requires = "keys")]
         replace: bool,
         /// Дождаться jobId из ap queue. Можно повторять
         #[arg(long)]
@@ -111,7 +117,7 @@ pub(crate) enum Command {
     /// Изменить приоритет ожидающей задачи, сохранив зависимости и барьеры
     #[command(after_help = "ap move J2 --first")]
     Move {
-        /// jobId из ap queue или ID спеки
+        /// jobId из ap queue
         id: String,
         /// В начало очереди. Выберите --first или --before
         #[arg(long, required_unless_present = "before", conflicts_with = "before")]
@@ -124,7 +130,7 @@ pub(crate) enum Command {
     /// Снять ожидающую задачу без потребителей
     #[command(after_help = "ap remove J2")]
     Remove {
-        /// jobId из ap queue или ID спеки
+        /// jobId из ap queue
         id: String,
         /// Разрешить снятие сверенной остановленной задачи без потребителей
         #[arg(long)]
@@ -399,7 +405,8 @@ impl Command {
 
         let action = match self {
             Self::Add {
-                specs,
+                source,
+                keys,
                 all,
                 replace,
                 with_deps,
@@ -407,18 +414,27 @@ impl Command {
                 workflow,
                 input,
                 dry_run,
-            } => Change::Add {
-                add: Add {
-                    specs,
-                    all,
-                    replace,
-                    with_deps,
-                    workflow,
-                    input,
-                    after: after.into_iter().collect(),
-                },
-                preview: dry_run,
-            },
+            } => {
+                let count = after.len();
+                let after: crate::app::Names = after.into_iter().collect();
+                if after.len() != count {
+                    return Err(Failure::request("Повтор jobId в --after"));
+                }
+                Change::Add {
+                    add: Add {
+                        source,
+                        keys,
+                        all,
+                        confirmation: None,
+                        replace,
+                        with_deps,
+                        workflow,
+                        input,
+                        after,
+                    },
+                    preview: dry_run,
+                }
+            }
             Self::Move { id, before, .. } => Change::Move { key: id, before },
             Self::Remove { id, abandon } => Change::Remove { key: id, abandon },
             Self::Saved(control) => {
@@ -707,6 +723,11 @@ pub(crate) fn answer(
 
     let mut text = format!("Ответ {request} записан.");
     match result.next {
+        AfterAnswer::Replace(job) => write!(
+            text,
+            " Отзыв {job} одобрен. Повторите add --replace. До замены resume отменит согласие."
+        )
+        .unwrap(),
         AfterAnswer::Questions(count) => {
             write!(text, " Осталось вопросов: {count}.").unwrap();
             if watch {

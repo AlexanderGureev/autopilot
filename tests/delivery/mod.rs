@@ -224,6 +224,12 @@ pub(super) fn admission(s: &Sandbox, signal: bool) {
 // worktree or a local edit in the owner's checkout.
 pub(super) fn route(s: &Sandbox) {
     setup(s);
+    s.write(
+        "spec/actual/030-three.md",
+        "# 030. three\n## Зависимости\n- 010: first\n",
+    );
+    git(s, &["add", "spec"]);
+    git(s, &["commit", "--amend", "--no-edit"]);
     let base = git(s, &["rev-parse", "HEAD"]);
     git(s, &["switch", "-c", "AIS-20"]);
     let foreign = s.home.path().join("foreign");
@@ -237,7 +243,7 @@ pub(super) fn route(s: &Sandbox) {
         empty["data"]["runId"].is_null() && !s.start(&["queue"]).wait(0).contains("events --run")
     );
     let available = s.cli(&["available"], 0);
-    assert_eq!(available["data"]["specs"].as_array().unwrap().len(), 2);
+    assert_eq!(available["data"]["items"].as_array().unwrap().len(), 3);
     let preview = s.cli(&["add", "one", "--dry-run"], 0);
     assert!(!s.home.path().join(".local").exists());
     let a = s.cli(&["add", "one"], 0);
@@ -264,8 +270,8 @@ pub(super) fn route(s: &Sandbox) {
 
     super::observation::queue(s, id);
     s.write(
-        "spec/actual/030-three.md",
-        "# 030. three\n## Зависимости\n- 010: first\n- 020: second\n",
+        "spec/actual/040-four.md",
+        "# 040. four\n## Зависимости\n- 010: first\n- 020: second\n",
     );
     git(s, &["add", "spec"]);
     git(s, &["commit", "-m", "owner"]);
@@ -277,9 +283,12 @@ pub(super) fn route(s: &Sandbox) {
             .len(),
         2
     );
-    let preview = s.start(&["add", "three", "--dry-run"]).wait(0);
+    s.cli(&["add", "four", "--dry-run"], 2);
+    let preview = s
+        .start(&["add", "three", "--after", "J2", "--dry-run"])
+        .wait(0);
     assert!(preview.contains("J1, J2") && preview.contains("сразу выдать"));
-    let more = s.start(&["add", "three"]).wait(0);
+    let more = s.start(&["add", "three", "--after", "J2"]).wait(0);
     assert!(more.contains("Изменения записаны") && more.contains("сразу выдать"));
     assert_eq!(s.cli(&["queue"], 0)["runId"], id);
     assert_eq!(s.cli(&["run"], 3)["runId"], id);
