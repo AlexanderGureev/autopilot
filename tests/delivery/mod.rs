@@ -445,7 +445,16 @@ after = ["first"]
     }
     assert_eq!(s.cli(&["status"], 0)["data"]["counts"]["attempts"], 0);
 
-    s.cli(&["remove", "J1"], 0);
+    let open = s.cli(&["remove", "J1"], 0);
+    s.cli(
+        &[
+            "stop",
+            "--abandon",
+            "--run",
+            open["runId"].as_str().unwrap(),
+        ],
+        4,
+    );
     let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
     fs::remove_file(s.root.path().join("no-tools/claude")).unwrap();
     s.write(
@@ -473,7 +482,7 @@ after = ["first"]
     git(s, &["commit", "-m", "relative tool after prepare"]);
     s.cli(&["add", "--workflow", "tools"], 0);
     let failed = s.cli(&["run"], 1);
-    assert_eq!(failed["data"]["status"]["nodeId"], "J2/@base");
+    assert_eq!(failed["data"]["status"]["nodeId"], "J1/@base");
     assert!(
         failed["data"]["status"]["reason"]
             .as_str()

@@ -75,11 +75,11 @@ pub(crate) enum Command {
     #[command(after_help = "ap available --json")]
     Available,
 
-    /// Показать задачи текущей ветки, приоритет, связи, барьеры и состояние
+    /// Показать задачи очереди, приоритет, связи, барьеры и состояние
     #[command(after_help = "ap queue")]
     Queue,
 
-    /// Добавить задачи в очередь текущей ветки без запуска ведущего процесса
+    /// Добавить задачи в очередь проекта без запуска ведущего процесса
     #[command(after_help = "ap add 010 --workflow implement --dry-run")]
     Add {
         /// ID из ap available, префиксы, короткие имена или пути. Иначе --all или --workflow
@@ -88,16 +88,16 @@ pub(crate) enum Command {
         /// Процесс из ap get workflows. Для спек по умолчанию execution.workflow
         #[arg(long)]
         workflow: Option<String>,
-        /// Строка для --workflow без спек и --all
+        /// имя=значение для --workflow без спек. Можно повторять
         #[arg(long, requires = "workflow", conflicts_with_all = ["specs", "with_deps", "replace"])]
-        input: Option<String>,
+        input: Vec<String>,
         /// Все доступные неназначенные спеки вместо списка. Исключает --replace и --input
         #[arg(long, group = "sources", conflicts_with_all = ["specs", "replace", "input"])]
         all: bool,
         /// Добавить недостающие зависимости указанных спек или --all
         #[arg(long, requires = "sources")]
         with_deps: bool,
-        /// Заменить назначение одной спеки до выдачи или после разрешённого снятия
+        /// Заменить назначение одной спеки до первой выдачи
         #[arg(long, requires = "specs")]
         replace: bool,
         /// Дождаться jobId из ap queue. Можно повторять
@@ -134,12 +134,12 @@ pub(crate) enum Command {
     /// Проверить и показать план без запуска программ
     #[command(after_help = "ap plan --workflow checks --graph")]
     Plan {
-        /// Прямой процесс из ap get workflows. Без флага — очередь ветки Git
+        /// Прямой процесс из ap get workflows. Без флага — очередь проекта
         #[arg(long)]
         workflow: Option<String>,
-        /// Строковый вход только для --workflow
+        /// имя=значение для --workflow. Можно повторять
         #[arg(long, requires = "workflow")]
-        input: Option<String>,
+        input: Vec<String>,
         /// Раскрываемая схема Markdown. Исключает --json с полным планом
         #[arg(long, conflicts_with = "json")]
         graph: bool,
@@ -148,12 +148,12 @@ pub(crate) enum Command {
     /// Запустить доверенный проект после проверки плана и поручения владельца
     #[command(after_help = "ap run --workflow checks")]
     Run {
-        /// Прямой процесс из ap get workflows. Без флага — сохранённая очередь ветки Git
+        /// Прямой процесс из ap get workflows. Без флага — сохранённая очередь проекта
         #[arg(long)]
         workflow: Option<String>,
-        /// Строковый вход только для --workflow
+        /// имя=значение для --workflow. Можно повторять
         #[arg(long, requires = "workflow")]
-        input: Option<String>,
+        input: Vec<String>,
     },
 
     #[command(flatten)]
@@ -162,12 +162,12 @@ pub(crate) enum Command {
     /// Дойти до первого ответа без исполнения или проверить встроенный сценарий
     #[command(after_help = "ap simulate --scenario blocked-and-resume --seed 42")]
     Simulate {
-        /// Прямой процесс вместо очереди ветки Git. Исключает --scenario
+        /// Прямой процесс вместо очереди проекта. Исключает --scenario
         #[arg(long, conflicts_with = "scenario")]
         workflow: Option<String>,
-        /// Строковый вход только для --workflow
+        /// имя=значение для --workflow. Можно повторять
         #[arg(long, requires = "workflow", conflicts_with_all = ["scenario", "seed"])]
-        input: Option<String>,
+        input: Vec<String>,
         /// Сценарий из ap get simulate --json с заданными ответами, без проекта
         #[arg(long)]
         scenario: Option<String>,
@@ -572,7 +572,7 @@ pub(crate) fn print_result(
     run_id: Option<String>,
     result: Result<(u8, Value), Failure>,
 ) -> u8 {
-    let mut envelope = json!({"version":1,"command":command});
+    let mut envelope = json!({"version":crate::app::JSON_VERSION,"command":command});
 
     if let Some(id) = &run_id {
         envelope["runId"] = json!(id);
@@ -633,7 +633,11 @@ fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
                 println!("Сохранённых запусков нет.");
             }
             for row in runs {
-                let what = row["workflow"].as_str().or(row["branch"].as_str()).unwrap();
+                let what = row["workflow"]
+                    .as_str()
+                    .or(row["branch"].as_str())
+                    .or(row["queueWorkspace"].as_str())
+                    .unwrap();
                 let state = row["state"].as_str().unwrap_or("состояние неизвестно");
                 let mut line = format!(
                     "{}  {}  v{}  {}  {}",
@@ -787,7 +791,7 @@ fn summary(data: &Value, full: bool) -> String {
         String::new()
     };
     text.push_str(&label(&data["progress"]));
-    if data["target"].is_null() {
+    if data["queueWorkspace"].is_null() {
         write!(text, "  ·  {}", data["workflow"].as_str().unwrap()).unwrap();
     }
     if let Some(version) = data["build"]["version"].as_str() {
@@ -804,7 +808,7 @@ fn summary(data: &Value, full: bool) -> String {
     )
     .unwrap();
 
-    if !data["target"].is_null() {
+    if !data["queueWorkspace"].is_null() {
         for job in ["jobs", "audits"]
             .into_iter()
             .flat_map(|key| data[key].as_array().into_iter().flatten())
@@ -919,7 +923,8 @@ pub(crate) fn stream(
             observation::log(run, &mut data);
         }
         let line = if machine {
-            json!({"version":1,"command":command,"runId":run,"data":data}).to_string()
+            json!({"version":crate::app::JSON_VERSION,"command":command,"runId":run,"data":data})
+                .to_string()
         } else {
             observation::line(&data)
         };

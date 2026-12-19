@@ -48,6 +48,8 @@ after = ["format"]
 
 ## Что попробовать дальше
 
+Для очереди в обычной папке можно дважды выполнить `ap add --workflow checks`, проверить `ap plan` и запустить обе задачи через `ap run`. Каждая получит отдельный каталог. Входы задаются по имени, например `--input topic=архитектура`. Для очереди с деревьями Git укажите `queueWorkspace = "git"` в `[execution]`. См. [очередь и именованные входы](docs/guide.md#локальная-очередь-и-входы) и [переход на формат 6](docs/guide.md#переход-на-формат-6).
+
 `autopilot get commands` перечислит команды. Для любой из них доступны `autopilot КОМАНДА --help` и `autopilot get КОМАНДА`. Файлы примеров можно получить через `autopilot get examples` без Git и моделей.
 
 - [Разработка без обязательных навыков](examples/implement/autopilot.toml) — как назначить спеку встроенному автору. Чистый TOML выдаёт `ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]'`.

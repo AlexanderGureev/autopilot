@@ -199,7 +199,10 @@ pub(super) fn header(data: &Value) -> String {
         value(&data["state"]),
         value(&data["workspace"])
     );
-    if let Some(branch) = data["target"]["branch"].as_str() {
+    if let Some(branch) = data["target"]["branch"]
+        .as_str()
+        .or(data["queueWorkspace"].as_str())
+    {
         write!(text, "  {branch}").unwrap();
     }
     let counts = &data["counts"];

@@ -82,7 +82,10 @@ pub(crate) fn status(
     }
     let mut reply: serde_json::Value =
         serde_json::from_slice(&output.stdout).map_err(|_| "Некорректный JSON от владельца")?;
-    if reply["version"] != 1 || reply["command"] != "status" || reply["runId"] != id {
+    if reply["version"] != crate::app::JSON_VERSION
+        || reply["command"] != "status"
+        || reply["runId"] != id
+    {
         return Err("Некорректный ответ владельца".into());
     }
 

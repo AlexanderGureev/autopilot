@@ -77,8 +77,15 @@ struct Candidate {
 impl Candidate {
     fn row(&self) -> Value {
         let a = &self.target.entry.address;
-        json!({"runId":a.id, "build":a.build, "sizeBytes":self.snapshot.bytes,
-            "recovery": self.target.receipt.is_some()})
+        let mut row = json!({"runId":a.id, "build":a.build, "sizeBytes":self.snapshot.bytes,
+            "recovery": self.target.receipt.is_some()});
+        if let super::runs::Scope::Git(target) = &a.scope {
+            row["preserve"] = json!(format!(
+                "Ссылка на базу будет удалена. Чтобы сохранить её, выполните git branch ИМЯ {}",
+                target.base
+            ));
+        }
+        row
     }
 }
 
@@ -87,6 +94,7 @@ pub(crate) fn clean<S: Store>(
     request: Request<'_>,
     status: impl Fn(&mut S, &Entry) -> Result<Value, String>,
     git: CheckGit,
+    release: fn(&Entry) -> Result<(), String>,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
     confirm: impl FnOnce(&Value) -> Result<bool, Error>,
 ) -> Result<(u8, Value), Error> {
@@ -184,6 +192,7 @@ pub(crate) fn clean<S: Store>(
                 changed = true;
                 git(entry, &path, true)?;
             }
+            release(entry)?;
             store.finish(&checked.guard)
         };
         match delete() {

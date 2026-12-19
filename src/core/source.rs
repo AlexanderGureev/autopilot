@@ -8,7 +8,7 @@ pub(crate) type Values = Map<Value>;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Project {
-    #[schemars(range(min = 1, max = 1))]
+    #[schemars(range(min = 2, max = 2))]
     pub version: u8,
     #[serde(default)]
     pub execution: Execution,
@@ -28,6 +28,7 @@ pub(crate) struct Project {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase", default)]
 pub(crate) struct Execution {
+    pub queue_workspace: QueueWorkspace,
     #[schemars(range(min = 1))]
     pub max_parallel: usize,
     pub max_retries: usize,
@@ -35,9 +36,18 @@ pub(crate) struct Execution {
     pub workflow: Option<String>,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum QueueWorkspace {
+    #[default]
+    Local,
+    Git,
+}
+
 impl Default for Execution {
     fn default() -> Self {
         Self {
+            queue_workspace: QueueWorkspace::Local,
             max_parallel: 1,
             max_retries: 0,
             workflow: None,
@@ -196,7 +206,6 @@ pub(crate) struct Source {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Git {
-    pub target: String,
     #[serde(default)]
     pub auto_merge: bool,
 }

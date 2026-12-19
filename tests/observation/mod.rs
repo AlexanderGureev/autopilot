@@ -55,7 +55,7 @@ pub(super) fn queue(dir: &Sandbox, id: &str) {
 pub(super) fn streams(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [execution]
 maxParallel=2
 [operations."print@1"]
@@ -282,7 +282,7 @@ if (mkdir "leader") {
 pub(super) fn flags(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
-        "version=1\n[operations.'fail@1']\nkind='command'\nargv=['/usr/bin/false']",
+        "version=2\n[operations.'fail@1']\nkind='command'\nargv=['/usr/bin/false']",
     );
     for (i, name) in ["normal", "--help", "--attempt", "--json"]
         .iter()
@@ -349,7 +349,7 @@ pub(super) fn flags(dir: &Sandbox) {
 pub(super) fn verdict(dir: &Sandbox) {
     use std::io::{BufRead, BufReader, Read};
 
-    dir.write("autopilot.toml", r#"version=1
+    dir.write("autopilot.toml", r#"version=2
 [operations."draft@1"]
 kind="external"
 argv=["/usr/bin/perl","-MJSON::PP","-e",'local $/; my $q=decode_json(<STDIN>); print encode_json({status=>"completed",message=>"done",outputs=>{draft=>$q->{repair} ? "B" : "A"}})']

@@ -33,18 +33,112 @@ pub(crate) struct Graph {
     order: Vec<usize>,
 }
 
+const INPUT_LIMIT: usize = 128 * 1024;
+const PLAN_LIMIT: usize = 8 * 1024 * 1024;
+
 impl Graph {
-    pub fn direct(&self) -> Result<Option<&str>, String> {
-        match self.source.inputs.as_slice() {
-            [] => Ok(None),
-            [name] => {
-                self.contract.inputs[name]
-                    .accepts("string")
-                    .map_err(|e| format!("input.{name}: {e}"))?;
-                Ok(Some(name))
+    pub(super) fn bind(&self, job: &str, args: &[String]) -> Result<Values, String> {
+        let expected = &self.contract.inputs;
+        let forms = || {
+            expected
+                .iter()
+                .map(|(name, schema)| format!("--input {name}=<{}>", schema.kind().unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        let mut values = Values::new();
+        for arg in args {
+            let (name, raw) = arg.split_once('=').ok_or_else(|| {
+                format!("{job}: expected --input name=value, inputs {:?}", forms())
+            })?;
+            let schema = expected
+                .get(name)
+                .ok_or_else(|| format!("{job} input.{name}: unexpected, expected {:?}", forms()))?;
+            let kind = schema.kind().unwrap();
+            let problem = |reason: &str| {
+                format!("{job} input.{name}: {reason}, expected --input {name}=<{kind}>")
+            };
+            if values.contains_key(name) {
+                return Err(problem("duplicate input"));
             }
-            names => Err(format!("expected 0 or 1 string input, got {names:?}")),
+
+            let value = match kind {
+                "string" | "artifact" => Value::String(raw.into()),
+                _ => super::ports::json_value(raw).map_err(|e| problem(&format!("type: {e}")))?,
+            };
+            schema.validate(&value).map_err(|e| problem(&e))?;
+            values.insert(name.into(), value);
         }
+
+        if let Some(name) = expected.keys().find(|k| !values.contains_key(*k)) {
+            return Err(format!(
+                "{job} input.{name}: missing, expected {:?}",
+                forms()
+            ));
+        }
+
+        Ok(values)
+    }
+
+    pub(super) fn assign(
+        &self,
+        plan: &mut Plan,
+        job: &str,
+        values: Values,
+        total: &mut usize,
+    ) -> Result<Map<Resolved>, Rejection> {
+        let mut bindings = Map::new();
+        for (name, value) in values {
+            let key = if plan.queue.is_some() {
+                format!("{job}/{name}")
+            } else {
+                name.clone()
+            };
+            if !self.contract.inputs[&name].artifact() {
+                let size = match &value {
+                    Value::String(text) => text.len(),
+                    _ => value.to_string().len(),
+                };
+                *total += size;
+                let limit = if size > INPUT_LIMIT {
+                    Some(INPUT_LIMIT)
+                } else if *total > PLAN_LIMIT {
+                    Some(PLAN_LIMIT)
+                } else {
+                    None
+                };
+                if let Some(limit) = limit {
+                    return Err(Rejection::Request(format!(
+                        "{job} input.{name}: limit {limit} bytes, use an explicit artifact port"
+                    )));
+                }
+            }
+
+            bindings.insert(
+                name,
+                Resolved::From {
+                    from: format!("input.{key}"),
+                },
+            );
+            plan.inputs.insert(key, value);
+        }
+
+        Ok(bindings)
+    }
+}
+
+impl Project {
+    pub(crate) fn read(project: &str) -> Result<Self, String> {
+        let project: Project = parse("autopilot.toml", project)?;
+
+        if project.version != 2 || project.execution.max_parallel == 0 {
+            return Err(format!(
+                "autopilot.toml: expected version 2 and positive maxParallel, got {} and {}",
+                project.version, project.execution.max_parallel
+            ));
+        }
+
+        Ok(project)
     }
 }
 
@@ -58,14 +152,7 @@ impl Catalog {
             project: project.into(),
             workflows: files.clone(),
         };
-        let project: Project = parse("autopilot.toml", project)?;
-
-        if project.version != 1 || project.execution.max_parallel == 0 {
-            return Err(format!(
-                "autopilot.toml: expected version 1 and positive maxParallel, got {} and {}",
-                project.version, project.execution.max_parallel
-            ));
-        }
+        let project = Project::read(project)?;
 
         for (name, count) in &project.resources {
             if !segment(name) || *count == 0 {
@@ -329,6 +416,14 @@ impl Catalog {
             incoming.insert(id.clone(), deps);
         }
 
+        for (name, schema) in &contract.inputs {
+            if schema.kind().is_none() {
+                return Err(format!(
+                    "input.{name}: expected a consumer with a typed port"
+                ));
+            }
+        }
+
         for (name, reference) in &source.outputs {
             if !segment(name) {
                 return Err(format!("outputs: expected port name, got {name:?}"));
@@ -371,52 +466,21 @@ impl Catalog {
         })
     }
 
-    pub fn plan(
-        &self,
-        workspace: String,
-        name: &str,
-        input: Option<&str>,
-    ) -> Result<Plan, Rejection> {
+    pub fn plan(&self, workspace: String, name: &str, input: &[String]) -> Result<Plan, Rejection> {
         let graph = self.workflow(name).map_err(Rejection::Request)?;
         let file = format!("workflows/{name}.toml");
-        let direct = graph
-            .direct()
+        let values = graph
+            .bind("1", input)
             .map_err(|e| Rejection::Request(format!("{file}: {e}")))?;
 
-        let mut inputs = Values::new();
-        let mut bindings = Map::new();
-
-        match (direct, input) {
-            (Some(port), Some(value)) => {
-                let value = json!(value);
-                graph.contract.inputs[port]
-                    .validate(&value)
-                    .map_err(|e| Rejection::Request(format!("{file} input.{port}: {e}")))?;
-                inputs.insert(port.into(), value);
-                bindings.insert(
-                    port.into(),
-                    Resolved::From {
-                        from: format!("input.{port}"),
-                    },
-                );
-            }
-            (None, None) => {}
-            _ => {
-                return Err(Rejection::Request(format!(
-                    "{file}: expected inputs {:?}, got {} --input",
-                    graph.source.inputs,
-                    usize::from(input.is_some())
-                )));
-            }
-        }
-
         let mut plan = Plan {
-            version: 1,
+            version: 2,
             queue: None,
             workspace,
             workflow: name.into(),
             job_id: "1".into(),
-            inputs,
+            inputs: Map::new(),
+            input_artifacts: Map::new(),
             outputs: Map::new(),
             execution: self.config.execution.clone(),
             notifications: self.notifications.clone(),
@@ -426,6 +490,7 @@ impl Catalog {
             reviews: Map::new(),
         };
 
+        let bindings = graph.assign(&mut plan, "1", values, &mut 0)?;
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
         approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
         reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;

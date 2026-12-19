@@ -167,7 +167,7 @@ fn introduction(s: &Session, attempt: &Attempt) -> Vec<Item> {
         }
         Source::Git => {
             if let Some(q) = &s.plan.queue {
-                items.push(Item::Text(PLAIN, format!("Ветка  {}", q.target.branch)));
+                items.push(Item::Text(PLAIN, format!("Ветка  {}", q.label())));
             }
             if let Some(work) = &a.work {
                 for (title, text) in [

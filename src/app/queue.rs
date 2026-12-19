@@ -1,4 +1,4 @@
-use super::{Catalog, Edit, Event, Journal, Names, Plan, Session, Status, specs::Inventory};
+use super::{Edit, Event, Journal, Names, Plan, Session, Status, specs::Inventory};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -9,12 +9,25 @@ pub(crate) struct Add {
     pub with_deps: bool,
     pub after: Names,
     pub workflow: Option<String>,
-    pub input: Option<String>,
+    pub input: Vec<String>,
 }
 
 impl Session {
     pub fn select(&self, items: &Inventory, add: Add) -> Result<Edit, String> {
         let q = self.plan.queue.as_ref().ok_or("not a queue")?;
+        if add.specs.is_empty() && !add.all {
+            return Ok(Edit::Manual {
+                workflow: add
+                    .workflow
+                    .ok_or("Для задачи без спеки укажите --workflow")?,
+                input: add.input,
+                after: add.after,
+            });
+        }
+        if !add.input.is_empty() {
+            return Err("source excludes --input".into());
+        }
+
         let existing: Names = q
             .jobs
             .iter()
@@ -42,7 +55,7 @@ impl Session {
                     .filter(|j| {
                         matches!(self.state.status(&j.job_id), Some(Status::Succeeded { .. }))
                     })
-                    .filter_map(|j| j.spec.as_ref()),
+                    .filter_map(|j| q.editions.get(&j.job_id)),
             )? {
                 if selected.insert(spec.id.clone()) {
                     specs.push((spec.clone(), add.workflow.clone()));
@@ -80,10 +93,27 @@ impl Session {
         for id in extra {
             specs.push((items.items[&id].edition.clone(), None));
         }
-        Ok(Edit::Add {
+
+        // References to accepted results are already pinned by the adapter.
+        // The queue will substitute job IDs once the whole batch is present.
+        let specs = specs
+            .into_iter()
+            .map(|(spec, workflow)| {
+                let origin = crate::core::Origin {
+                    key: spec.id.clone(),
+                    revision: super::receipt::digest(spec.text.as_bytes()),
+                    requires: spec
+                        .dependencies
+                        .iter()
+                        .filter(|key| !spec.archived.contains_key(*key))
+                        .cloned()
+                        .collect(),
+                };
+                (spec, origin, workflow)
+            })
+            .collect();
+        Ok(Edit::Import {
             specs,
-            workflow: add.workflow,
-            input: add.input,
             after: add.after,
             replace: add.replace,
         })
@@ -95,10 +125,11 @@ impl Session {
         id: &str,
         plan: Plan,
         now: u64,
+        validate: impl Fn() -> Result<(), super::WriteError>,
     ) -> Result<(), super::Error> {
         let revision = self.history.len();
         if plan != self.plan {
-            self.apply(
+            self.apply_checked(
                 db,
                 id,
                 Event::Revise {
@@ -106,6 +137,7 @@ impl Session {
                     plan: Box::new(plan),
                 },
                 now,
+                super::WriteCheck::Scope(&validate),
             )?;
         }
         Ok(())
@@ -123,51 +155,33 @@ impl Session {
 
     pub(super) fn queue_data(&self) -> Value {
         let q = self.plan.queue.as_ref().unwrap();
-        let jobs:Vec<_>=q.jobs.iter().enumerate().map(|(i,j)|{
-            let id=&j.job_id;
-            let base=format!("{id}/@base");
-            json!({"jobId":id,"workflow":j.workflow,"spec":j.spec_id(),"path":j.spec.as_ref().map(|s|&s.path),"input":j.input,
-                "priority":i+1,"dependencies":q.dependencies(j).expect("compiled dependencies"),"after":j.after,
-                "state":self.state.status(id).unwrap_or(&Status::Waiting),"base":self.state.status(&base)})
+        let jobs: Vec<_> = q.jobs.iter().enumerate().map(|(i,j)| {
+            let id = &j.job_id;
+            let base = format!("{id}/@base");
+            json!({
+                "jobId":id, "workflow":j.workflow, "spec":j.spec_id(),
+                "path":q.editions.get(id).map(|s|&s.path),
+                "inputs":j.inputs, "source":j.source, "generation":j.generation,
+                "priority":i+1, "dependencies":q.dependencies(j).expect("compiled dependencies"),
+                "after":j.after, "state":self.state.status(id).unwrap_or(&Status::Waiting),
+                "base":self.state.status(&base)
+            })
         }).collect();
-        let audits:Vec<_>=q.audits.iter().map(|(id,a)|json!({"jobId":id,"workflow":a.workflow,"group":a.group,
-            "state":self.state.status(id),"inputs":self.plan.nodes[id].inputs,"base":self.state.status(&format!("{id}/@base"))})).collect();
-        json!({"target":q.target,"revision":q.revision,"jobs":jobs,"order":q.order,"audits":audits})
-    }
-}
 
-impl Session {
-    pub fn queue_catalog(
-        &self,
-        check_pending: bool,
-        load: impl FnOnce() -> Result<Catalog, super::Error>,
-    ) -> Result<Catalog, super::Error> {
-        let queue = self
-            .plan
-            .queue
-            .as_ref()
-            .ok_or_else(|| super::Error::Storage("not a queue".into()))?;
-        let frozen = &queue.catalog;
-        if self.closed() || self.state.begun() || !check_pending && !queue.jobs.is_empty() {
-            return Catalog::read(&frozen.project, &frozen.workflows)
-                .map_err(super::Error::Storage);
-        }
-
-        let fresh = load()?;
-        if !queue.jobs.is_empty() && &fresh.sources != frozen {
-            let changed = fresh
-                .sources
-                .workflows
-                .keys()
-                .chain(frozen.workflows.keys())
-                .filter(|name| fresh.sources.workflows.get(*name) != frozen.workflows.get(*name))
-                .collect::<std::collections::BTreeSet<_>>();
-            return Err(super::Error::Conflict(format!(
-                "queued definitions changed (autopilot.toml={}, workflows={changed:?}), remove and add again",
-                fresh.sources.project != frozen.project
-            )));
-        }
-
-        Ok(fresh)
+        let audits: Vec<_> = q
+            .audits
+            .iter()
+            .map(|(id, a)| {
+                json!({
+                    "jobId":id, "workflow":a.workflow, "group":a.group,
+                    "state":self.state.status(id), "inputs":self.plan.nodes[id].inputs,
+                    "base":self.state.status(&format!("{id}/@base"))
+                })
+            })
+            .collect();
+        json!({
+            "queueWorkspace":self.plan.execution.queue_workspace, "target":q.target,
+            "revision":q.revision, "jobs":jobs, "order":q.order, "audits":audits
+        })
     }
 }

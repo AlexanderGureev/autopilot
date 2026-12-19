@@ -72,7 +72,7 @@ fn inventory() -> Inventory {
     )
 }
 
-fn ensure(cond: bool, message: &str) -> Result<(), String> {
+pub(super) fn ensure(cond: bool, message: &str) -> Result<(), String> {
     if !cond {
         return Err(message.into());
     }
@@ -82,10 +82,12 @@ fn ensure(cond: bool, message: &str) -> Result<(), String> {
 fn empty(c: &Catalog) -> Session {
     Session::new(Plan::empty(
         "/virtual".into(),
-        Target {
+        Some(Target {
+            base: "initial".into(),
             repository: "repo".into(),
+            repository_id: "virtual".into(),
             branch: "refs/heads/main".into(),
-        },
+        }),
         c,
     ))
 }
@@ -99,11 +101,17 @@ fn add(keys: &[&str]) -> Add {
 
 fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
     let next = s.plan.propose(&s.state, c, edit)?;
-    s.revise(&mut Memory::snapshot(s).journal(), "run", next, 0)
-        .map_err(String::from)
+    s.revise(
+        &mut Memory::snapshot(s).journal(),
+        "run",
+        next,
+        0,
+        || Ok(()),
+    )
+    .map_err(String::from)
 }
 
-fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
+pub(super) fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
     change(s, c, s.select(&inventory(), a)?)
 }
 
@@ -253,7 +261,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
     )?;
     let report = || Add {
         workflow: Some("report".into()),
-        input: Some("architecture".into()),
+        input: vec!["topic=architecture".into()],
         ..Default::default()
     };
     ensure(
@@ -261,7 +269,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
             &mut s,
             c,
             Add {
-                input: None,
+                input: vec![],
                 ..report()
             },
         )
@@ -288,7 +296,10 @@ fn composition(c: &Catalog) -> Result<Session, String> {
         },
     )?;
     ensure(
-        s.plan.nodes["J4/@base"].needs.is_empty() && s.plan.nodes["J5/@base"].needs.len() == 2,
+        s.plan.nodes["J4/@base"].needs.is_empty()
+            && s.plan.nodes["J5/@base"].needs.is_empty()
+            && s.plan.nodes["J6/@base"].needs.len() == 2
+            && s.plan.inputs["J4/topic"] == s.plan.inputs["J5/topic"],
         "report waits",
     )?;
     s.replay()?;
@@ -319,7 +330,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
             &catalog,
             Add {
                 workflow: Some(name.into()),
-                input: Some("topic".into()),
+                input: vec!["topic=topic".into()],
                 ..Default::default()
             },
         )?;
@@ -355,13 +366,13 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
 use crate::app::{Action, Answer, Diagnostics, Fact, Intent, Outcome, Phase, Status, Turn, specs};
 use Phase::*;
 
-fn ok() -> Outcome {
+pub(super) fn ok() -> Outcome {
     Outcome::Completed {
         message: "ok".into(),
         outputs: Map::new(),
     }
 }
-fn out(port: &str, value: Value) -> Outcome {
+pub(super) fn out(port: &str, value: Value) -> Outcome {
     Outcome::Completed {
         message: format!("result {port}"),
         outputs: Map::from([(port.into(), value)]),
@@ -370,7 +381,7 @@ fn out(port: &str, value: Value) -> Outcome {
 fn fact(fact: Fact) -> Outcome {
     Outcome::Fact { fact }
 }
-fn failed() -> Outcome {
+pub(super) fn failed() -> Outcome {
     Outcome::Failed {
         message: "exit 1".into(),
     }
@@ -388,7 +399,7 @@ fn begin(c: &Catalog, a: Add) -> Result<Session, String> {
     Ok(s)
 }
 
-fn send(s: &mut Session, event: Event) -> Result<(), String> {
+pub(super) fn send(s: &mut Session, event: Event) -> Result<(), String> {
     at(s, 1, event)
 }
 
@@ -816,7 +827,194 @@ fn reviews(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
+fn fixed_order(seed: u64) -> Result<(), String> {
+    let project = PROJECT.replace("every = 4", "every = 2");
+    let c = Catalog::read(&project, &workflows())?;
+    let remove = |key: &str| Edit::Remove {
+        key: key.into(),
+        abandon: true,
+    };
+    for issued in [false, true] {
+        let mut s = begin(&c, report("same"))?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(if p == Execute {
+                Outcome::Blocked {
+                    message: "Hold".into(),
+                }
+            } else {
+                automatic(s, a)
+            })
+        })?;
+        ensure(s.state.requests().len() == 1, "expected blocked J1")?;
+        select(
+            &mut s,
+            &c,
+            Add {
+                after: Names::from(["J1".into()]),
+                ..add(&["010"])
+            },
+        )?;
+        ensure(
+            s.plan.queue.as_ref().unwrap().audits.is_empty(),
+            "audit of partial group",
+        )?;
+
+        select(&mut s, &c, add(&["009a"]))?;
+        if issued {
+            send(&mut s, Event::Wake)?;
+        }
+        ensure(
+            s.state.issued("J3") == issued && !s.state.issued("J2"),
+            "unexpected checkout",
+        )?;
+        select(
+            &mut s,
+            &c,
+            Add {
+                after: Names::from(["J1".into()]),
+                ..report("same")
+            },
+        )?;
+        select(&mut s, &c, add(&["abcd0001", "abcd0002"]))?;
+        let first = || Edit::Move {
+            key: "J6".into(),
+            before: None,
+        };
+        let preview = s.plan.propose(&s.state, &c, first())?;
+        change(&mut s, &c, first())?;
+        let q = s.plan.queue.as_ref().unwrap();
+        ensure(
+            s.plan == preview
+                && q.jobs[0].job_id == "J6"
+                && q.order == ["J2", "J3", "J5", "J6"]
+                && q.audits["M1-1"].group == ["J2", "J3"],
+            "priority moved delivery",
+        )?;
+
+        let invalid = || Add {
+            replace: true,
+            after: Names::from(["J5".into()]),
+            ..add(&["010"])
+        };
+        let edit = s.select(&inventory(), invalid())?;
+        let cursor = s.history.len();
+        ensure(
+            s.plan.propose(&s.state, &c, edit).is_err()
+                && select(&mut s, &c, invalid()).is_err()
+                && s.history.len() == cursor,
+            "inserted dependency before barrier",
+        )?;
+        select(
+            &mut s,
+            &c,
+            Add {
+                replace: true,
+                ..add(&["010"])
+            },
+        )?;
+        ensure(
+            s.plan.queue.as_ref().unwrap().order == ["J2", "J3", "J5", "J6"],
+            "replacement reordered group",
+        )?;
+
+        restart(&mut s)?;
+        settle(&mut s, seed)?;
+        ensure(
+            !s.state.issued("J2")
+                && s.state.latest("J3/impl").is_some()
+                && actions(&s, FastForward).is_empty()
+                && !s.state.issued("J6"),
+            "preparation reordered integration",
+        )?;
+        answer(&mut s, Answer::Text("continue".into()))?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(if p == Execute && a.job_id == "M1-1" {
+                Outcome::Blocked {
+                    message: "Audit".into(),
+                }
+            } else {
+                automatic(s, a)
+            })
+        })?;
+        let audit = s.state.latest("M1-1/audit").ok_or("missing first group")?;
+        let head = &s
+            .state
+            .latest("J3/deliver")
+            .unwrap()
+            .work
+            .as_ref()
+            .unwrap()
+            .candidate;
+        ensure(
+            audit.inputs["base"].value == "initial"
+                && audit.inputs["commit"].value == *head
+                && !s.state.issued("J5")
+                && !s.state.issued("J6")
+                && actions(&s, FastForward)
+                    .iter()
+                    .map(|a| a.job_id.as_str())
+                    .eq(["J2", "J3"]),
+            "wrong audit range or missing barrier",
+        )?;
+        ensure(
+            change(&mut s, &c, remove("J2")).is_err(),
+            "removed accepted delivery",
+        )?;
+        restart(&mut s)?;
+        answer(&mut s, Answer::Text("approved".into()))?;
+        settle(&mut s, seed)?;
+        ensure(
+            s.closed()
+                && actions(&s, FastForward)
+                    .iter()
+                    .map(|a| a.job_id.as_str())
+                    .eq(["J2", "J3", "J5", "J6"]),
+            "recovery reordered deliveries",
+        )?;
+        s.replay()?;
+    }
+
+    let mut s = empty(&c);
+    select(&mut s, &c, add(&["010"]))?;
+    change(&mut s, &c, remove("J1"))?;
+    select(&mut s, &c, add(&["010", "009a"]))?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if a.job_id == "J2" && p == Checkout {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        select(
+            &mut s,
+            &c,
+            Add {
+                replace: true,
+                ..add(&["010"])
+            },
+        )
+        .is_err(),
+        "replaced failed checkout",
+    )?;
+    change(&mut s, &c, remove("J2"))?;
+    let mut s = Session::restore(s.plan.clone(), s.history.clone())?;
+    ensure(
+        !s.closed()
+            && select(&mut s, &c, add(&["010"])).is_err()
+            && actions(&s, Checkout).iter().any(|a| a.job_id == "J2"),
+        "removed key reimported or history lost",
+    )
+}
+
 fn barriers(seed: u64) -> Result<Session, String> {
+    fixed_order(seed)?;
     let c = Catalog::read(PROJECT, &workflows())?;
     for extra in [true, false] {
         let mut s = begin(&c, add(&["009a", "010", "012", "abcd0001"]))?;
@@ -1097,119 +1295,36 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
             }
             "drift" | "changed-author" => {
-                let request = s.state.requests().values().next().unwrap();
-                ensure(
-                    request.session.is_none() && request.log.is_none(),
-                    "Git inherited session or log",
-                )?;
-                ensure(
-                    s.state
-                        .requests()
-                        .values()
-                        .next()
-                        .unwrap()
-                        .workspace
-                        .ends_with("/author"),
-                    "wrong workspace",
-                )?;
-                answer(&mut s, Answer::Reject)?;
-                restart(&mut s)?;
-                drive(&mut s, seed, |_, _, _| {
-                    Some(fact(Fact::Changed("again".into())))
-                })?;
-                answer(&mut s, Answer::Approve)?;
-                ensure(
-                    s.state.replaced("J1")
-                        && s.answer_result(false).next == crate::app::view::AfterAnswer::Status
-                        && s.answer_result(true).next == crate::app::view::AfterAnswer::Status,
-                    "replacement not held",
-                )?;
-                let prior = actions(&s, Author).first().map(|a| a.attempt_id.clone());
-                select(
-                    &mut s,
-                    &c,
-                    Add {
-                        replace: true,
-                        workflow: (mode == "changed-author").then(|| "implement-heavy".into()),
-                        ..add(&["010"])
-                    },
-                )?;
-                let check = |s: &Session| -> Result<(), String> {
-                    let Some(prior) = prior.as_deref() else {
-                        return ensure(
-                            s.step("J1/@base").questions.is_empty(),
-                            "checkout inherited question",
-                        );
-                    };
-                    let old = s.inspect_attempt(&s.attempt(prior)?, "run", false, s.time());
-                    ensure(
-                        old["generation"] != s.plan.queue.as_ref().unwrap().jobs[0].generation
-                            && old["inputs"] == json!(s.attempt(prior)?.action.inputs)
-                            && old["nextAttemptId"].as_str().is_none_or(|next| {
-                                s.attempt(next).is_ok_and(|a| {
-                                    s.inspect_attempt(&a, "run", false, s.time())["generation"]
-                                        == old["generation"]
-                                })
-                            })
-                            && s.step("J1/impl").attempts.first().is_none_or(|a| {
-                                let new = s.inspect_attempt(a, "run", false, s.time());
-                                new.get("previousAttemptId").is_none()
-                                    && new.get("response").is_none()
-                            }),
-                        "lost prior assignment",
-                    )?;
-                    ensure(
-                        s.step("J1/impl").questions.is_empty()
-                            && s.step("J1/impl")
-                                .attempts
-                                .iter()
-                                .all(|a| a.action.attempt_id != prior)
-                            && s.logs("J1", 100, super::missing_output())?.iter().any(|l| {
-                                l["attemptId"] == prior
-                                    && l["line"] == "previous workflow diagnostic\nsecond line"
-                            }),
-                        "replacement crossed generation or erased logs",
-                    )
+                let prior = s.history.len();
+                let replace = || Add {
+                    replace: true,
+                    ..add(&["010"])
                 };
                 ensure(
-                    s.step("J1/impl").preferred().is_none(),
-                    "replacement inherited attempt",
+                    s.state.requests().is_empty()
+                        && actions(&s, FastForward).is_empty()
+                        && select(&mut s, &c, replace()).is_err()
+                        && s.history.len() == prior,
+                    "drift opened a replacement request",
                 )?;
-                check(&s)?;
-                restart(&mut s)?;
-                if let Some(id) = &prior {
-                    let mut reuse = Session::restore(s.plan.clone(), s.history.clone())?;
-                    drive(&mut reuse, seed, |s, a, p| {
-                        (p != Author).then(|| automatic(s, a))
-                    })?;
-                    let author = actions(&reuse, Author).last().unwrap().attempt_id.clone();
+                if mode == "changed-author" {
+                    let key = &actions(&s, Author)[0].attempt_id;
                     ensure(
-                        reuse.attempt(&author)?.action.session.is_none(),
-                        "inherited author session",
+                        s.logs("J1", 100, super::missing_output())?.iter().any(|l| {
+                            l["attemptId"] == *key
+                                && l["line"] == "previous workflow diagnostic\nsecond line"
+                        }),
+                        "lost author logs",
                     )?;
-                    send(
-                        &mut reuse,
-                        Event::Finished {
-                            attempt_id: author,
-                            outcome: ok(),
-                            diagnostics: Diagnostics {
-                                session: Some(format!("session-{id}")),
-                                ..super::stopped()
-                            },
-                        },
-                    )?;
-                    ensure(
-                        matches!(reuse.state.status("J1/impl"),Some(Status::Failed{reason}) if reason.contains("reused a session")),
-                        "provider returned session of previous generation",
-                    )?;
-                    reuse.replay()?;
                 }
-                settle(&mut s, seed)?;
                 s = Session::restore(s.plan.clone(), s.history.clone())?;
-                check(&s)?;
+                restart(&mut s)?;
+                settle(&mut s, seed)?;
                 ensure(
-                    s.exit_code() == 0 && s.step("J1/impl").preferred().is_some(),
-                    "explicit replace",
+                    s.exit_code() == 0
+                        && actions(&s, Author).len() == 1
+                        && s.plan.queue.as_ref().unwrap().jobs[0].generation == 0,
+                    "resume lost issued assignment",
                 )?;
             }
             "stopped" => {
@@ -1237,6 +1352,19 @@ fn candidates(seed: u64) -> Result<Session, String> {
 }
 
 fn invalid_graphs() -> Result<(), String> {
+    let config = format!(
+        "{PROJECT}\n[operations.'validate@1']\nkind='external'\nargv=['check']\ninputs.path={{type='string',maxLength=1}}"
+    );
+    let mut files = workflows();
+    files.insert("implement-heavy".into(),HEAVY.replace("id = \"impl\"", "id='validate'\nuses='validate@1'\ninputs.path={from='input.spec'}\n[[nodes]]\nid='impl'\nafter=['validate']"));
+    let checked = Catalog::read(&config, &files)?;
+    let mut s = empty(&checked);
+    let error = select(&mut s, &checked, heavy()).unwrap_err();
+    ensure(
+        error.contains("input.spec") && error.contains("maxLength") && s.history.is_empty(),
+        "source value bypassed schema",
+    )?;
+
     let mut variants=vec![
         HEAVY.replace("after = [\"audit\"]","after=['audit','side']").replace("[outputs]","[[nodes]]\nid='side'\nuses='project.report@1'\ninputs.topic={from='impl.tree'}\nafter=['architecture','performance']\n[outputs]"),
         HEAVY.replace("maxRepairs = 1", "maxRepairs = 3"),
@@ -1304,11 +1432,11 @@ fn invalid_graphs() -> Result<(), String> {
     files.insert("report".into(), format!("version=1\n{hidden}"));
     files.insert(
         "audit".into(),
-        format!("version=1\ninputs=['base','head']\n{hidden}"),
+        format!("{}\n{hidden}", workflows()["audit"]),
     );
     let c = Catalog::read(&config, &files)?;
     ensure(
-        c.plan("/".into(), "report", None).is_err()
+        c.plan("/".into(), "report", &[]).is_err()
             && select(
                 &mut empty(&c),
                 &c,
@@ -1660,7 +1788,7 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
             &Map::new(),
         )
     };
-    let item = q.jobs[0].spec.as_ref().unwrap();
+    let item = &q.editions["J1"];
     let file = specs::archived(&item.path);
     let log = specs::log(&file);
     let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Готовность\n| 1. Код | OK | smoke |\n| Общая проверка проекта | OK | verify |\n";
@@ -1738,7 +1866,7 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
 
     let mut split = q.clone();
     let source = format!("{}## Критерии готовности\n1. Код\n2. Сдача\n", item.text);
-    split.jobs[0].spec.as_mut().unwrap().text = source.clone();
+    split.editions.get_mut("J1").unwrap().text = source.clone();
     files.insert(
         file.clone(),
         source.replace(
@@ -1766,7 +1894,7 @@ fn acceptance(c: &Catalog) -> Result<(), String> {
     let mut bypass: Vec<String> = vec![];
     files.insert(log.clone(), proof.into());
     let mut owner = q.clone();
-    let edited = owner.jobs[0].spec.as_mut().unwrap();
+    let edited = owner.editions.get_mut("J1").unwrap();
     edited
         .text
         .push_str("## Решения\n## Критерии готовности\n1. [владелец] Принять код\n");
@@ -1937,7 +2065,10 @@ fn edits(c: &Catalog) -> Result<(), String> {
             automatic(s, a)
         })
     })?;
-    answer(&mut renamed, Answer::Approve)?;
+    ensure(
+        renamed.state.requests().is_empty(),
+        "unexpected drift question",
+    )?;
     let edit = renamed.select(
         &inventory(),
         Add {
@@ -1946,7 +2077,10 @@ fn edits(c: &Catalog) -> Result<(), String> {
             ..add(&["010"])
         },
     )?;
-    change(&mut renamed, c, edit)?;
+    ensure(
+        change(&mut renamed, c, edit).is_err(),
+        "issued assignment changed",
+    )?;
     ensure(
         renamed
             .logs("J1", 100, super::missing_output())?
@@ -1960,11 +2094,8 @@ fn edits(c: &Catalog) -> Result<(), String> {
         "job logs lost prior workflow",
     )?;
 
-    let mut changed = begin(c, add(&["010"]))?;
-    drive(&mut changed, 1, |_, _, _| {
-        Some(fact(Fact::Changed("edition".into())))
-    })?;
-    answer(&mut changed, Answer::Approve)?;
+    let mut changed = empty(c);
+    select(&mut changed, c, add(&["010"]))?;
     let mut fresh = inventory();
     let new = fresh.items.get_mut("010").unwrap();
     new.dependencies.insert("009a".into());
@@ -1980,7 +2111,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
     change(&mut changed, c, edit)?;
     ensure(
         changed.plan.queue.as_ref().unwrap().order == ["J2", "J1"],
-        "new dependency after withdrawal",
+        "new dependency before start",
     )?;
     let mut s = begin(c, add(&["009a", "010"]))?;
     let mut db = Memory::snapshot(&s);
@@ -1992,10 +2123,10 @@ fn edits(c: &Catalog) -> Result<(), String> {
         .collect::<Vec<_>>();
     let edit = s.select(&inventory(), add(&["abcd0001"]))?;
     let next = s.plan.propose(&s.state, c, edit)?;
-    s.revise(&mut db.journal(), "run", next.clone(), 0)?;
+    s.revise(&mut db.journal(), "run", next.clone(), 0, || Ok(()))?;
     ensure(
         matches!(
-            stale.revise(&mut db.journal(), "run", next, 0),
+            stale.revise(&mut db.journal(), "run", next, 0, || Ok(())),
             Err(crate::app::Error::Conflict(_))
         ) && s
             .attempts()
@@ -2069,7 +2200,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
         c,
         Add {
             workflow: Some("report".into()),
-            input: Some("topic".into()),
+            input: vec!["topic=topic".into()],
             after: Names::from(["J1".into()]),
             ..Default::default()
         },
@@ -2097,7 +2228,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
 }
 
 fn edited_text(q: &mut crate::app::Queue, files: &mut Map<String>, path: &str) {
-    let spec = q.jobs[0].spec.as_mut().unwrap();
+    let spec = q.editions.get_mut("J1").unwrap();
     spec.text = "# 010. inventory\n## Решения\n".into();
     files.insert(
         path.into(),
@@ -2128,7 +2259,7 @@ fn artifact() -> Result<(), String> {
 fn editions(c: &Catalog) -> Result<(), String> {
     let s = begin(c, add(&["010"]))?;
     let mut q = s.plan.queue.unwrap();
-    let spec = q.jobs[0].spec.as_mut().unwrap();
+    let spec = q.editions.get_mut("J1").unwrap();
     spec.path = "tasks/active/010-inventory.md".into();
     spec.text = "# 010. inventory\n## Решения\nсм. tasks/active/012-report-log.md".into();
     let changed = spec.text.replace("tasks/active/", "tasks/archive/");
@@ -2175,7 +2306,7 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
             c,
             Add {
                 workflow: Some("report".into()),
-                input: Some("topic".into()),
+                input: vec!["topic=topic".into()],
                 ..Default::default()
             },
         )?;
@@ -2230,7 +2361,7 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
 fn report(input: &str) -> Add {
     Add {
         workflow: Some("report".into()),
-        input: Some(input.into()),
+        input: vec![format!("topic={input}")],
         ..Default::default()
     }
 }
@@ -2548,16 +2679,19 @@ fn notifications(seed: u64) -> Result<Session, String> {
     let mut changed = begin(&c, add(&["010"]))?;
     drive(&mut changed, seed, |s, a, p| {
         Some(if p == Capture {
-            fact(Fact::Changed("assignment withdrawn".into()))
+            fact(Fact::Changed("assignment changed".into()))
         } else {
             automatic(s, a)
         })
     })?;
-    answer(&mut changed, Answer::Approve)?;
+    ensure(
+        changed.state.requests().is_empty(),
+        "unexpected replacement request",
+    )?;
     let notices = changed.summary("run", false, changed.time());
     ensure(
-        notices["notifications"].as_array().unwrap().len() == 4
-            && notices["notifications"][2]["notice"]["kind"] == "obstacle",
+        notices["notifications"].as_array().unwrap().len() == 2
+            && notices["notifications"][0]["notice"]["kind"] == "obstacle",
         "duplicate replacement obstacle",
     )?;
 
@@ -3154,41 +3288,34 @@ inputs.topic={value="before"}
             .ok_or("missing concurrent request")
     };
     let sibling = request("J1/notes")?;
-    let withdraw = Event::Answer {
-        request_id: request("J1/impl")?,
-        answer: Answer::Approve,
-    };
+    ensure(
+        request("J1/impl").is_err()
+            && s.show(&sibling).is_some()
+            && select(
+                &mut s,
+                &c,
+                Add {
+                    replace: true,
+                    ..heavy()
+                },
+            )
+            .is_err()
+            && s.show(&sibling).is_some(),
+        "replacement affected sibling",
+    )?;
     if seed.is_multiple_of(2) {
-        send(&mut s, withdraw)?;
-        restart(&mut s)?;
-        ensure(
-            s.show(&sibling).is_none()
-                && send(
-                    &mut s,
-                    Event::Answer {
-                        request_id: sibling,
-                        answer: Answer::Text("late".into()),
-                    },
-                )
-                .is_err()
-                && s.state.finished()
-                && actions(&s, Execute).len() == 1,
-            "issued after withdrawal",
+        send(
+            &mut s,
+            Event::Answer {
+                request_id: sibling,
+                answer: Answer::Text("reply".into()),
+            },
         )?;
-    } else {
+        send(&mut s, Event::Wake)?;
+        settle(&mut s, seed)?;
         ensure(
-            send(&mut s, withdraw).is_err()
-                && s.show(&sibling).is_some()
-                && select(
-                    &mut s,
-                    &c,
-                    Add {
-                        replace: true,
-                        ..heavy()
-                    },
-                )
-                .is_err(),
-            "withdrawn with unresolved sibling",
+            actions(&s, Execute).len() == 2 && actions(&s, FastForward).is_empty(),
+            "sibling reply changed blocked assignment",
         )?;
     }
     s.replay()

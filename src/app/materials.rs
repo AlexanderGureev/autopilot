@@ -1,0 +1,282 @@
+use rustix::fs::{Mode, OFlags, open, openat};
+use sha2::{Digest, Sha256};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use super::{
+    Error, Map, Plan, Resolved,
+    receipt::{FLAGS, hex, regular},
+};
+
+pub(crate) fn copy(mut source: File, mut dest: impl Write) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+
+    loop {
+        let size = source.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+
+        hash.update(&buffer[..size]);
+        dest.write_all(&buffer[..size])?;
+    }
+
+    Ok(hex(&hash.finalize()))
+}
+
+pub(crate) fn artifacts(store: &Path) -> io::Result<File> {
+    let flags = FLAGS | OFlags::DIRECTORY;
+    let root = open(store.parent().unwrap(), flags, Mode::empty())?;
+    Ok(File::from(openat(root, "artifacts", flags, Mode::empty())?))
+}
+
+fn source(workspace: &Path, relative: &str) -> io::Result<(File, std::fs::Metadata)> {
+    let flags = FLAGS | OFlags::DIRECTORY;
+    let mut dir = File::from(open(workspace, flags, Mode::empty())?);
+    let invalid = || io::Error::other("expected a regular file relative to project root");
+    let mut parts = Path::new(relative).components().peekable();
+    while let Some(part) = parts.next() {
+        let name = match part {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => return Err(invalid()),
+        };
+        if parts.peek().is_none() {
+            return regular(&dir, name);
+        }
+        dir = File::from(openat(dir, name, flags, Mode::empty())?);
+    }
+    Err(invalid())
+}
+
+fn snapshot(workspace: &Path, relative: &str, dest: impl Write) -> io::Result<String> {
+    let (file, before) = source(workspace, relative)?;
+    let version = copy(file, dest)?;
+    let (_, after) = source(workspace, relative)?;
+
+    if before.ino() != after.ino()
+        || before.dev() != after.dev()
+        || before.len() != after.len()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+        || before.modified()? != after.modified()?
+    {
+        return Err(io::Error::other("artifact changed while reading"));
+    }
+    Ok(version)
+}
+
+pub(crate) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result<String> {
+    let temp = tempfile::NamedTempFile::new_in(store)?;
+    let version = snapshot(workspace, relative, temp.as_file())?;
+    temp.as_file().sync_all()?;
+    // An input with the same digest can still be rolled back before its CAS.
+    let guard = artifacts(store)?;
+    guard.lock_shared()?;
+    publish(store, temp, &version, None)?;
+    Ok(version)
+}
+
+pub(crate) fn publish(
+    store: &Path,
+    temp: tempfile::NamedTempFile,
+    version: &str,
+    rollback: Option<&mut Vec<(PathBuf, Metadata)>>,
+) -> io::Result<()> {
+    let dir = artifacts(store)?;
+    let path = store.join(version);
+    match temp.persist_noclobber(&path) {
+        Ok(file) => {
+            if let Some(paths) = rollback {
+                paths.push((path, file.metadata()?));
+            }
+        }
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            let (existing, _) = regular(&dir, version)?;
+            if copy(existing, io::sink())? != version {
+                return Err(io::Error::other(format!("artifact {version} changed")));
+            }
+        }
+        Err(e) => return Err(e.error),
+    }
+
+    dir.sync_all()
+}
+
+impl Plan {
+    pub(super) fn inspect_inputs(mut self) -> Result<Self, Error> {
+        for step in self.nodes.values() {
+            let contract = &self.definitions[&step.uses].contract;
+            for (port, binding) in &step.inputs {
+                if let Resolved::From { from } = binding
+                    && let Some(key) = from.strip_prefix("input.")
+                    && contract.inputs[port].artifact()
+                    && !self.input_artifacts.contains_key(key)
+                {
+                    let hash = snapshot(
+                        Path::new(&self.workspace),
+                        self.inputs[key].as_str().unwrap(),
+                        io::sink(),
+                    )
+                    .map_err(|e| Error::Request(format!("{from}: expected artifact file, {e}")))?;
+                    self.input_artifacts.insert(key.into(), hash);
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn stage_inputs(
+        &mut self,
+        previous: Option<&Plan>,
+        store: &Path,
+        staged: &mut Map<tempfile::NamedTempFile>,
+    ) -> Result<Map<String>, String> {
+        for (key, hash) in &self.input_artifacts {
+            if previous.is_some_and(|p| p.input_artifacts.get(key) == Some(hash)) {
+                continue;
+            }
+            let file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
+            let saved = snapshot(
+                Path::new(&self.workspace),
+                self.inputs[key].as_str().unwrap(),
+                file.as_file(),
+            )
+            .map_err(|e| format!("input.{key}: {e}"))?;
+            if saved != *hash {
+                return Err(format!("input.{key}: artifact changed before commit"));
+            }
+            staged.insert(hash.clone(), file);
+        }
+
+        let mut references = Map::new();
+        for (key, value) in &mut self.inputs {
+            let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+            const INLINE_BYTES: usize = 4096;
+            if bytes.len() < INLINE_BYTES {
+                // Decode each JSON input at its original depth, independently
+                // of the envelope surrounding a saved plan or queue revision.
+                *value = String::from_utf8(bytes)
+                    .expect("serialized JSON is UTF-8")
+                    .into();
+                continue;
+            }
+            let hash = super::receipt::digest(&bytes);
+            if previous.is_none_or(|p| p.inputs.get(key) != Some(value)) {
+                let mut file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
+                file.write_all(&bytes).map_err(|e| e.to_string())?;
+                staged.insert(hash.clone(), file);
+            } else {
+                read_value(store, &hash).map_err(|e| format!("input.{key}: {e}"))?;
+            }
+            references.insert(key.clone(), hash);
+        }
+        for key in references.keys() {
+            self.inputs.remove(key);
+        }
+        Ok(references)
+    }
+
+    pub(crate) fn restore_inputs(
+        &mut self,
+        store: &Path,
+        references: Map<String>,
+    ) -> Result<(), String> {
+        for value in self.inputs.values_mut() {
+            *value = crate::core::json_value(value.as_str().ok_or("invalid stored input")?)?;
+        }
+
+        for (key, hash) in references {
+            let bytes = read_value(store, &hash).map_err(|e| format!("input.{key}: {e}"))?;
+            let value =
+                crate::core::json_value(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)?;
+            if self.inputs.insert(key, value).is_some() {
+                return Err("duplicate stored input".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_value(store: &Path, hash: &str) -> io::Result<Vec<u8>> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid input digest"));
+    }
+    let (file, _) = regular(&artifacts(store)?, hash)?;
+    let mut bytes = Vec::new();
+    if copy(file, &mut bytes)? != hash {
+        return Err(io::Error::other("damaged input"));
+    }
+    Ok(bytes)
+}
+
+fn owner(path: &Path, run: &str, job: &str) -> io::Result<String> {
+    let identity = super::receipt::identity(path)?;
+    let saved: Option<(String, String, String)> =
+        super::receipt::read(&path.join(".autopilot-owner"))?;
+    if saved != Some((run.into(), job.into(), identity.clone())) {
+        return Err(io::Error::other("Подмена каталога задания"));
+    }
+    Ok(identity)
+}
+
+pub(super) fn local(
+    root: &Path,
+    job: &str,
+    generation: usize,
+    previous: Option<&str>,
+) -> io::Result<(String, String)> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    let work = root.join("work");
+    let dir = open(&work, FLAGS | OFlags::DIRECTORY, Mode::empty())?;
+    let name = format!("{job}-{generation}");
+    let path = work.join(&name);
+    let run = root.file_name().unwrap().to_str().unwrap();
+
+    if previous.is_none() && !path.try_exists()? {
+        let temp = tempfile::tempdir_in(&work)?;
+        let identity = super::receipt::identity(temp.path())?;
+        super::receipt::publish(
+            &temp.path().join(".autopilot-owner"),
+            &(run, &name, identity),
+        )?;
+        renameat_with(
+            &dir,
+            temp.path().file_name().unwrap(),
+            &dir,
+            &name,
+            RenameFlags::NOREPLACE,
+        )?;
+        drop(temp.keep());
+        File::from(dir).sync_all()?;
+    }
+
+    let identity = owner(&path, run, &name).map_err(|e| {
+        io::Error::other(format!(
+            "Восстановите каталог задания {}: {e}",
+            path.display()
+        ))
+    })?;
+    if previous.is_some_and(|expected| identity != expected) {
+        return Err(io::Error::other(format!(
+            "Подмена каталога задания {}",
+            path.display()
+        )));
+    }
+    Ok((path.display().to_string(), identity))
+}
+
+pub(crate) fn check_local(root: &Path, run: &str) -> io::Result<()> {
+    for item in std::fs::read_dir(root.join("work"))? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("invalid job name"))?;
+        owner(&item.path(), run, &name)?;
+    }
+    Ok(())
+}

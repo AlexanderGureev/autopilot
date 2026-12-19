@@ -15,6 +15,9 @@ fn command(dir: &Path) -> Command {
         .env_clear()
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("AUTOPILOT_ROLE", "executor");
     for name in ["HOME", "PATH"] {
         if let Some(v) = std::env::var_os(name) {
@@ -52,17 +55,6 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(check(invoke(dir, args)?, args)?
         .trim_end_matches('\n')
         .to_string())
-}
-
-pub(crate) fn discover(root: &str) -> Result<Option<Target>, Error> {
-    for parent in Path::new(root).ancestors() {
-        match parent.join(".git").symlink_metadata() {
-            Ok(_) => return scope(root).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Error::io(e)),
-        }
-    }
-    Ok(None)
 }
 
 pub(crate) fn scope(root: &str) -> Result<Target, Error> {
@@ -110,7 +102,74 @@ pub(crate) fn scope(root: &str) -> Result<Target, Error> {
     if !branch.starts_with("refs/heads/") {
         return Err(Error::Request("queue needs local branch".into()));
     }
-    Ok(Target { repository, branch })
+    let base = git(
+        dir,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )
+    .map_err(Error::Git)?;
+    Ok(Target {
+        repository_id: receipt::identity(Path::new(&repository)).map_err(Error::io)?,
+        repository,
+        branch,
+        base,
+    })
+}
+
+fn base_ref(id: &str) -> String {
+    format!("refs/autopilot/bases/{id}")
+}
+
+fn check_base(root: &Path, id: &str, target: &Target) -> Result<bool, String> {
+    let common = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    if common != target.repository
+        || receipt::identity(Path::new(&common)).map_err(error)? != target.repository_id
+    {
+        return Err("Репозиторий очереди изменился".into());
+    }
+
+    let reference = base_ref(id);
+    let symbolic = invoke(root, &["symbolic-ref", "-q", &reference])?;
+    if symbolic.status.code() != Some(1) {
+        return Err(format!("Нельзя подтвердить прямую ссылку {reference}"));
+    }
+
+    let result = invoke(root, &["show-ref", "--verify", "--hash", &reference])?;
+    if result.status.success() {
+        if result.stdout.trim_ascii() != target.base.as_bytes() {
+            return Err(format!("{reference}: ожидалась база {}", target.base));
+        }
+        return Ok(true);
+    }
+
+    let found = git(root, &["for-each-ref", "--format=%(refname)", &reference])?;
+    if !found.is_empty() {
+        return Err(format!("Не удалось сверить {reference}"));
+    }
+    Ok(false)
+}
+
+pub(crate) fn ensure_base(id: &str, root: &str, target: &Target) -> Result<(), Error> {
+    let root = Path::new(root);
+    let reference = base_ref(id);
+    let exists = check_base(root, id, target).map_err(Error::Conflict)?;
+    git(
+        root,
+        &["cat-file", "-e", &format!("{}^{{commit}}", target.base)],
+    )
+    .map_err(Error::Git)?;
+    if !exists
+        && let Err(e) = git(
+            root,
+            &["update-ref", "--no-deref", &reference, &target.base, ""],
+        )
+        && !check_base(root, id, target).map_err(Error::Conflict)?
+    {
+        return Err(Error::Git(e));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -389,7 +448,11 @@ impl Git {
 
 impl Workspace for Git {
     fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String> {
-        let ctx = self.attempt(&plan.workspace, plan.queue.as_ref().unwrap(), action);
+        let queue = plan.queue.as_ref().unwrap();
+        if !check_base(Path::new(&plan.workspace), &self.run, queue.git())? {
+            return Err("Отсутствует ссылка на базу очереди".into());
+        }
+        let ctx = self.attempt(&plan.workspace, queue, action);
         for path in [
             self.root.join("work"),
             self.root.join("git"),
@@ -478,7 +541,7 @@ impl Attempt<'_> {
     }
 
     fn target(&self) -> Result<String, String> {
-        head(self.root, &self.scope.queue.target.branch)
+        head(self.root, &self.scope.queue.git().branch)
     }
 
     fn matches_delivery(&self, accepted: &str, current: &str) -> Result<bool, String> {
@@ -702,7 +765,7 @@ impl Attempt<'_> {
             || git(
                 &self.dir,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )? != self.scope.queue.target.repository
+            )? != self.scope.queue.git().repository
             || head(&self.dir, "HEAD")? != slot.base
             || !git(
                 &self.dir,
@@ -1036,8 +1099,10 @@ impl Attempt<'_> {
 
     fn deliver(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
-        let branch = &self.scope.queue.target.branch;
-        if scope(self.root.to_str().unwrap()).ok().as_ref() != Some(&self.scope.queue.target) {
+        let branch = &self.scope.queue.git().branch;
+        if !scope(self.root.to_str().unwrap())
+            .is_ok_and(|t| t.repository == self.scope.queue.git().repository && &t.branch == branch)
+        {
             return Ok(fact(Fact::Obstacle(format!(
                 "restore checkout {branch}, then resume"
             ))));

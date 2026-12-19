@@ -9,9 +9,12 @@ use super::source::{Condition, Execution};
 pub(crate) use super::source::{Map, Values};
 pub(crate) type Names = BTreeSet<String>;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Target {
+    pub base: String,
     pub repository: String,
+    #[serde(rename = "repositoryId")]
+    pub repository_id: String,
     pub branch: String,
 }
 
@@ -19,12 +22,15 @@ pub(crate) struct Target {
 pub(crate) struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Queue>,
+    #[schemars(range(min = 2, max = 2))]
     pub version: u8,
     pub workspace: String,
     pub workflow: String,
     #[serde(rename = "jobId")]
     pub job_id: String,
     pub inputs: Values,
+    #[serde(rename = "inputArtifacts")]
+    pub input_artifacts: Map<String>,
     pub outputs: Map<String>,
     pub execution: Execution,
     pub notifications: Notifications,
@@ -453,11 +459,19 @@ pub(crate) struct Sources {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Origin {
+    pub key: String,
+    pub revision: String,
+    pub requires: Names,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Job {
     pub job_id: String,
     pub workflow: String,
-    pub input: Option<String>,
-    pub spec: Option<Edition>,
+    pub inputs: Names,
+    pub source: Option<Origin>,
     pub after: Names,
     pub generation: usize,
 }
@@ -471,7 +485,9 @@ pub(crate) struct Audit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Queue {
-    pub target: Target,
+    pub target: Option<Target>,
+    pub editions: Map<Edition>,
+    pub retired: Names,
     pub catalog: Sources,
     pub jobs: Vec<Job>,
     pub revision: usize,
@@ -565,7 +581,7 @@ pub(crate) enum Next {
         subject: String,
         revision: String,
         message: String,
-        approved: Option<Work>,
+        approved: Work,
     },
     Resolve(Work, String),
 }

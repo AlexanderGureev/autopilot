@@ -539,7 +539,8 @@ impl<'a> Attempt<'a> {
             .plan
             .queue
             .as_ref()
-            .is_some_and(|q| q.routes[node].contains(&super::Phase::AcceptCopy));
+            .and_then(|q| q.routes.get(node))
+            .is_some_and(|route| route.contains(&super::Phase::AcceptCopy));
         let confirmed = if checks_copy {
             self.confirmation
         } else {

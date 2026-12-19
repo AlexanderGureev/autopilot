@@ -46,7 +46,7 @@ fn literal(value: &Value) -> String {
 
 fn task(queue: &Queue, index: usize) -> String {
     let job = &queue.jobs[index];
-    let spec = job.spec.as_ref().map_or_else(
+    let spec = queue.editions.get(&job.job_id).map_or_else(
         || "без спеки".into(),
         |s| format!("{}  {}", s.id, brief(s.title().unwrap_or(&s.path))),
     );
@@ -67,9 +67,14 @@ fn task(queue: &Queue, index: usize) -> String {
 
 fn header(plan: &Plan) -> String {
     let mut text = match &plan.queue {
+        Some(q) if q.target.is_none() => format!(
+            "План очереди  ·  local  ·  задач {}  ·  редакция {}",
+            q.jobs.len(),
+            q.revision
+        ),
         Some(q) => format!(
             "План очереди  ·  {}  ·  задач {}  ·  редакция {}  ·  autoMerge = {}",
-            q.target.branch,
+            q.label(),
             q.jobs.len(),
             q.revision,
             q.auto_merge
@@ -90,6 +95,9 @@ fn header(plan: &Plan) -> String {
         writeln!(text, "Ресурс {resource}  ·  лимит {capacity}").unwrap();
     }
     if let Some(q) = &plan.queue {
+        if let Some(target) = &q.target {
+            writeln!(text, "Исходная база  {}", target.base).unwrap();
+        }
         for i in 0..q.jobs.len() {
             writeln!(text, "Задача {}", task(q, i)).unwrap();
         }
@@ -332,14 +340,18 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     tail.push_str("Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan");
     if plan.queue.is_none() {
         write!(tail, " --workflow={}", plan.workflow).unwrap();
-        if let Some(value) = plan.inputs.values().next().and_then(Value::as_str) {
+        for (name, value) in &plan.inputs {
+            let value = match value {
+                Value::String(s) => s.clone(),
+                _ => value.to_string(),
+            };
             write!(
                 tail,
-                " --input={}",
+                " --input={name}={}",
                 if value.len() <= 96 && !value.contains(char::is_control) {
-                    shlex::try_quote(value).unwrap().to_string()
+                    shlex::try_quote(&value).unwrap().to_string()
                 } else {
-                    "СТРОКА".into()
+                    "ЗНАЧЕНИЕ".into()
                 }
             )
             .unwrap();
@@ -356,8 +368,8 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
 
 pub(crate) fn addition(before: &Queue, after: &Queue, preview: bool, started: bool) -> String {
     let mut text = format!(
-        "Ветка {}  ·  задач {} → {}\n",
-        after.target.branch,
+        "Среда {}  ·  задач {} → {}\n",
+        after.label(),
         before.jobs.len(),
         after.jobs.len()
     );
@@ -378,6 +390,9 @@ pub(crate) fn addition(before: &Queue, after: &Queue, preview: bool, started: bo
             ids.join(" → ")
         }
     };
+    let priorities: Vec<_> = after.jobs.iter().map(|j| j.job_id.clone()).collect();
+    writeln!(text, "Приоритет       {}", sequence(&priorities)).unwrap();
+    writeln!(text, "Интеграция      {}", sequence(&after.order)).unwrap();
     if before.order != after.order {
         writeln!(text, "Доставка до     {}", sequence(&before.order)).unwrap();
         writeln!(text, "Доставка после  {}", sequence(&after.order)).unwrap();

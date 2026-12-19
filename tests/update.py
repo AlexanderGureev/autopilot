@@ -29,7 +29,7 @@ def check(process, code=0, data=None):
     out, err = process.communicate(data, timeout=60)
     assert process.returncode in (code if isinstance(code, tuple) else (code,)), (process.args, process.returncode, err, out[:800])
     doc = json.loads(out)
-    assert doc["version"] == 1
+    assert doc["version"] == 2
     return doc, err
 
 
@@ -80,7 +80,7 @@ if [ -e interrupt ]; then exit 18; fi
 """)
         curl.chmod(0o755)
 
-    def publish(self, binary, version=None, storage=5):
+    def publish(self, binary, version=None, storage=6):
         if not version:
             version = subprocess.check_output([binary, "--version"], env=self.env).decode().split()[1]
         folder = self.root / f"v{version}"
@@ -90,7 +90,7 @@ if [ -e interrupt ]; then exit 18; fi
             binary.write_text(f"""#!/bin/sh
 case "$*" in
   --version) echo 'autopilot {version}' ;;
-  "get status --json") echo '{{"version":1,"command":"get","data":{{"storageVersion":{storage}}}}}' ;;
+  "get status --json") echo '{{"version":2,"command":"get","data":{{"storageVersion":{storage}}}}}' ;;
   *) exit 88 ;;
 esac
 """)
@@ -128,7 +128,7 @@ esac
 
     def updated(self, process, previous, version, changed):
         doc, err = check(process)
-        assert doc == dict(version=1, command="update",
+        assert doc == dict(version=2, command="update",
                            data=dict(channel="nightly" if "-nightly." in version else "stable",
                                      previousVersion=previous, version=version, changed=changed)), doc
         assert self.version() == version
@@ -166,7 +166,7 @@ fi
     origin = site.publish(binary)
 
     # Only a real installation can replace the one executable still able
-    # to open a format-4 database. Preserve both until the user archives it.
+    # to open a format-5 database. Preserve both until the user archives it.
     site.cli.parent.mkdir(parents=True)
     site.cli.write_bytes(b"old CLI")
     site.state.mkdir(parents=True)
@@ -198,11 +198,11 @@ fi
         (root / failure).unlink()
         assert site.cli.resolve() == held
 
-    site.publish(None, "0.0.1", 4)
+    site.publish(None, "0.0.1", 5)
     error, stderr = check(site.update("stable"), 1)
     assert error["error"]["code"] == "update" and not stderr
     message = error["error"]["message"]
-    assert "stable" in message and "5" in message
+    assert "stable" in message and "6" in message
     assert site.cli.resolve() == held
 
     result = subprocess.run([site.ap, "update", "stable"], cwd=root, env=site.env, capture_output=True)

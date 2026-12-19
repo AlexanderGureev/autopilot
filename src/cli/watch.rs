@@ -104,7 +104,7 @@ pub(crate) fn watch(
                     Some(open),
                 );
                 let line = if machine {
-                    json!({"version":1,"command":"watch","runId":id,"data":data}).to_string()
+                    json!({"version":crate::app::JSON_VERSION,"command":"watch","runId":id,"data":data}).to_string()
                 } else {
                     summary(&data, true)
                 };

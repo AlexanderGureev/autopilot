@@ -4,18 +4,37 @@ use super::{Build, Error, Plan, Session, Target};
 pub(crate) struct Address {
     pub id: String,
     pub workspace: String,
-    pub queue: bool,
-    pub root: String,
-    pub workflow: String,
+    pub scope: Scope,
     pub build: Build,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Scope {
+    Direct(String),
+    Local,
+    Git(Target),
+}
+
+impl Plan {
+    pub(crate) fn scope(&self) -> Scope {
+        match &self.queue {
+            None => Scope::Direct(self.workflow.clone()),
+            Some(q) => q.target.clone().map_or(Scope::Local, Scope::Git),
+        }
+    }
 }
 
 impl Address {
     pub fn matches(&self, plan: &Plan) -> bool {
-        self.workspace == plan.workspace
-            && self.queue == plan.queue.is_some()
-            && self.root == plan.scope()
-            && self.workflow == plan.scope_key()
+        self.workspace == plan.workspace && self.scope == plan.scope()
+    }
+
+    pub fn key(&self) -> (&str, &str, &str) {
+        match &self.scope {
+            Scope::Direct(name) => ("direct", &self.workspace, name),
+            Scope::Local => ("local", &self.workspace, ""),
+            Scope::Git(target) => ("git", &target.repository, &target.branch),
+        }
     }
 }
 
@@ -41,36 +60,37 @@ pub(crate) enum Destination {
 pub(crate) enum Selection {
     Id(String),
     Direct(String, String),
-    Queue(String, Target),
+    Queue(String, Option<Target>),
     Project(String, Option<Target>),
 }
 
 // The index is in reverse creation order. Selection never opens a private plan.
 fn locate(entries: &[Entry], request: &Selection) -> Result<Option<Entry>, String> {
-    let (root, name, queue) = match request {
-        Selection::Id(id) => {
-            return entries
-                .iter()
-                .find(|e| e.address.id == *id)
-                .cloned()
-                .map(Some)
-                .ok_or_else(|| format!("unknown run {id}"));
-        }
-        Selection::Direct(root, name) => (root.as_str(), Some(name.as_str()), false),
-        Selection::Queue(_, target) | Selection::Project(_, Some(target)) => (
-            target.repository.as_str(),
-            Some(target.branch.as_str()),
-            true,
-        ),
-        Selection::Project(root, None) => (root.as_str(), None, false),
-    };
+    if let Selection::Id(id) = request {
+        return entries
+            .iter()
+            .find(|e| e.address.id == *id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| format!("unknown run {id}"));
+    }
 
     let mut matching = entries.iter().filter(|e| {
         let a = &e.address;
-        a.queue == queue && a.root == root && name.is_none_or(|n| a.workflow == n)
+        match (request, &a.scope) {
+            (Selection::Direct(root, name), Scope::Direct(w)) => &a.workspace == root && name == w,
+            (Selection::Project(root, _), Scope::Direct(_)) => &a.workspace == root,
+            (Selection::Project(root, None) | Selection::Queue(root, None), Scope::Local) => {
+                &a.workspace == root
+            }
+            (Selection::Project(_, Some(t)) | Selection::Queue(_, Some(t)), Scope::Git(g)) => {
+                g.repository == t.repository && g.branch == t.branch
+            }
+            _ => false,
+        }
     });
 
-    if name.is_some() {
+    if !matches!(request, Selection::Project(..)) {
         return Ok(matching.next().cloned());
     }
 
@@ -81,7 +101,7 @@ fn locate(entries: &[Entry], request: &Selection) -> Result<Option<Entry>, Strin
         _ => Err(format!(
             "select --run from {:?}",
             open.iter()
-                .map(|e| (&e.address.id, &e.address.workflow))
+                .map(|e| (&e.address.id, e.address.key()))
                 .collect::<Vec<_>>()
         )),
     }
@@ -142,7 +162,8 @@ impl Entry {
 
         // Once begun, a repeated run only reports the selected queue's progress.
         let reporting = usage == Use::Start && session.state.begun();
-        let changed = self.address.queue && self.version != session.history.len();
+        let changed = !matches!(self.address.scope, Scope::Direct(_))
+            && self.version != session.history.len();
 
         if session.closed() || (changed && !reporting) {
             return Err(Error::Conflict(
@@ -211,12 +232,7 @@ pub(crate) fn preflight(
     plan: &Plan,
     provider: impl Fn(&str) -> Option<&'static str>,
 ) -> Result<(), String> {
-    use super::Phase::{Prepare, PrepareBase, PrepareResolve};
-    let prepared = plan
-        .queue
-        .as_ref()
-        .and_then(|q| q.implementation.as_ref())
-        .is_some_and(|c| c.prepare.is_some());
+    let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
     let mut checked = super::Names::new();
     for id in plan.nodes.keys() {
         let route = plan.queue.as_ref().and_then(|q| q.routes.get(id));
@@ -234,10 +250,7 @@ pub(crate) fn preflight(
             }
 
             let program = program(&action, &provider)?;
-            if prepared
-                && !matches!(phase, Prepare | PrepareBase | PrepareResolve)
-                && relative(program)
-            {
+            if git && relative(program) {
                 continue;
             }
             executable(&plan.workspace, &action.uses, program)?;

@@ -51,7 +51,7 @@ impl Graph {
         let mut graphs = Vec::new();
 
         for job in &queue.jobs {
-            let title = match &job.spec {
+            let title = match queue.editions.get(&job.job_id) {
                 Some(spec) => format!("{}  {}", spec.id, spec.title().unwrap_or(&job.workflow)),
                 None => name(&job.job_id, &job.workflow),
             };

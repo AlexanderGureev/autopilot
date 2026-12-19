@@ -1,3 +1,4 @@
+use crate::app::WriteCheck;
 mod cleanup;
 mod materials;
 
@@ -10,19 +11,19 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use rustix::fs::{RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 
-use crate::app::runs::{Address, Entry, Use};
+use crate::app::runs::{Address, Entry, Scope, Use};
 use crate::app::{Build, Delivery, FORMAT, Map, Plan, Record, Session, Storage, WriteError};
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
     created INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL,
-    queue INTEGER NOT NULL CHECK(queue IN (0,1)), root TEXT NOT NULL, workflow TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('direct','local','git')), root TEXT NOT NULL, name TEXT NOT NULL, base TEXT, repository_id TEXT,
     build_version TEXT NOT NULL, sha256 TEXT NOT NULL,
     closed INTEGER NOT NULL CHECK(closed IN (0,1)), version INTEGER NOT NULL, summary_digest BLOB NOT NULL,
     plan TEXT NOT NULL, digest BLOB NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX open_scope ON runs(queue,root,workflow) WHERE closed=0;
+CREATE UNIQUE INDEX open_scope ON runs(kind,root,name) WHERE closed=0;
 CREATE TABLE history (
     run TEXT REFERENCES runs(id), seq INTEGER, record TEXT NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY(run, seq)
@@ -30,6 +31,10 @@ CREATE TABLE history (
 CREATE TABLE deliveries (
     run TEXT REFERENCES runs(id), key TEXT, receipt TEXT NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY(run, key)
+) STRICT;
+CREATE TABLE cleanups (
+    accepted INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+    receipt TEXT NOT NULL, digest BLOB NOT NULL
 ) STRICT;";
 
 const MATERIALS: [&str; 4] = ["attempts", "artifacts", "git", "work"];
@@ -71,8 +76,7 @@ impl Drop for Materials {
             return;
         }
 
-        // Before the first commit nothing has been issued. Roll back just
-        // our own files and empty directories, including a losing start.
+        // Roll back only files and empty directories created by this writer.
         for (path, original) in self.paths.iter().rev() {
             let result = path.symlink_metadata().and_then(|current| {
                 if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
@@ -115,17 +119,40 @@ fn decode<T: serde::de::DeserializeOwned>(text: String, checksum: Vec<u8>) -> Re
 // Read only the shared contract. Do not even deserialize a foreign plan.
 fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
     let mut query = db.prepare(
-        "SELECT id,workspace,queue,root,workflow,build_version,sha256,version,closed,created,summary_digest
+        "SELECT id,workspace,kind,root,name,build_version,sha256,version,closed,created,summary_digest,base,repository_id
          FROM runs WHERE (?1 IS NULL OR id=?1) ORDER BY created DESC"
     ).map_err(error)?;
     let rows = query
         .query_map([id], |r| {
+            let workspace: String = r.get(1)?;
+            let root: String = r.get(3)?;
+            let name: String = r.get(4)?;
+            let base: Option<String> = r.get(11)?;
+            let repo: Option<String> = r.get(12)?;
+            let scope = match (r.get::<_, String>(2)?.as_str(), base, repo) {
+                ("direct", None, None) if root == workspace && !name.is_empty() => {
+                    Scope::Direct(name)
+                }
+                ("local", None, None) if root == workspace && name.is_empty() => Scope::Local,
+                ("git", Some(base), Some(repository_id))
+                    if name.starts_with("refs/heads/")
+                        && Path::new(&root).is_absolute()
+                        && matches!(base.len(), 40 | 64)
+                        && base.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Scope::Git(crate::app::Target {
+                        repository: root,
+                        repository_id,
+                        branch: name,
+                        base,
+                    })
+                }
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
             let address = Address {
                 id: r.get(0)?,
-                workspace: r.get(1)?,
-                queue: r.get(2)?,
-                root: r.get(3)?,
-                workflow: r.get(4)?,
+                workspace,
+                scope,
                 build: Build {
                     version: r.get(5)?,
                     sha256: r.get(6)?,
@@ -148,8 +175,6 @@ fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
             || entry.created <= 0
             || !valid_id(&a.id)
             || !Path::new(&a.workspace).is_absolute()
-            || (!a.queue && a.workspace != a.root)
-            || (a.queue && !a.workflow.starts_with("refs/heads/"))
             || digest(&serde_json::to_string(&entry).map_err(error)?) != expected
         {
             return Err(error("damaged run index"));
@@ -159,19 +184,14 @@ fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
     .collect()
 }
 
-fn has_cleanups(db: &Connection) -> Result<bool, String> {
-    db.table_exists(None, "cleanups").map_err(error)
-}
-
 fn available(db: &Connection, id: &str) -> Result<(), String> {
-    if has_cleanups(db)?
-        && db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM cleanups WHERE id=?1)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(error)?
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cleanups WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(error)?
     {
         return Err(error("Незавершённое удаление этого ID"));
     }
@@ -319,13 +339,33 @@ fn acquire_at(
     })
 }
 
+// Check the shared header without allowing SQLite to recover a foreign journal.
+pub(crate) fn check_format() -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    let path = directory()?.join("runs.sqlite3");
+    if path.is_symlink() {
+        return Err(error("unexpected link to runs.sqlite3"));
+    }
+    if path.try_exists().map_err(error)? {
+        let mut raw = [0; 4];
+        file(&path, false)?
+            .read_exact_at(&mut raw, 60)
+            .map_err(error)?;
+        let version = u32::from_be_bytes(raw);
+        if version != FORMAT {
+            return Err(format!(
+                "incompatible SQLite format {version}, expected {FORMAT}. Сохраните старую установку и состояние отдельно, см. docs/guide.md"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Database {
     pub fn open(usage: Use) -> Result<Self, String> {
         let dir = directory()?;
         let path = dir.join("runs.sqlite3");
-        if path.is_symlink() {
-            return Err(error("unexpected link to runs.sqlite3"));
-        }
+        check_format()?;
         if !path.try_exists().map_err(error)? {
             if dir.try_exists().map_err(error)? {
                 for item in std::fs::read_dir(&dir).map_err(error)? {
@@ -492,9 +532,7 @@ impl crate::app::control::Registry for Database {
         let address = Address {
             id: id.into(),
             workspace: plan.workspace.clone(),
-            queue: plan.queue.is_some(),
-            root: plan.scope().into(),
-            workflow: plan.scope_key().into(),
+            scope: plan.scope(),
             build,
         };
         let db = self.connection.as_ref().ok_or("no runs")?;
@@ -555,8 +593,8 @@ impl Database {
             })
             .map_err(error)?;
 
-        let plan = decode(text, checksum)?;
-        let mut records = Vec::new();
+        let mut plan: Stored<Plan> = decode(text, checksum)?;
+        let mut records: Vec<Stored<Record>> = Vec::new();
         {
             let mut query = tx
                 .prepare("SELECT seq,record,digest FROM history WHERE run=?1 ORDER BY seq")
@@ -573,13 +611,32 @@ impl Database {
             }
         }
 
-        if entry.version != records.len() || !entry.address.matches(&plan) {
+        if entry.version != records.len() || !entry.address.matches(&plan.data) {
             return Err(error("incomplete history or wrong plan"));
         }
         let receipts = self.receipts(id)?;
         tx.commit().map_err(error)?;
 
-        let mut session = Session::restore(plan, records)?;
+        let store = directory()?.join(id).join("artifacts");
+        plan.data.restore_inputs(&store, plan.references)?;
+        let mut active = &plan.data;
+        for record in &mut records {
+            if let crate::app::Event::Revise { plan, .. } = &mut record.data.event {
+                plan.restore_inputs(&store, std::mem::take(&mut record.references))?;
+                active = plan;
+            } else if !record.references.is_empty() {
+                return Err(error("unexpected input references"));
+            }
+            for (key, value) in assigned_inputs(&mut record.data.actions) {
+                *value = active
+                    .inputs
+                    .get(key)
+                    .ok_or("missing assigned input")?
+                    .clone();
+            }
+        }
+        let records = records.into_iter().map(|r| r.data).collect();
+        let mut session = Session::restore(plan.data, records)?;
         if entry.closed != session.closed() || !entry.address.matches(&session.plan) {
             return Err(error("index disagrees with replay"));
         }
@@ -616,6 +673,27 @@ impl Binding {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored<T> {
+    data: T,
+    references: Map<String>,
+}
+
+// A material sourced from an input already has its address in the plan.
+// Rehydrate it before replay instead of nesting a second copy in the action.
+fn assigned_inputs(
+    actions: &mut [crate::app::Intent],
+) -> impl Iterator<Item = (&str, &mut serde_json::Value)> {
+    actions
+        .iter_mut()
+        .filter_map(|intent| match intent {
+            crate::app::Intent::Start(a) => Some(&mut a.inputs),
+            _ => None,
+        })
+        .flat_map(|ports| ports.values_mut())
+        .filter_map(|m| Some((m.source.strip_prefix("input.")?, &mut m.value)))
+}
+
 impl Storage for Database {
     fn read(&self, id: &str) -> Result<Session, String> {
         self.load(id)
@@ -649,7 +727,7 @@ impl Storage for Database {
         version: usize,
         record: &Record,
         closed: bool,
-        interrupted: Option<&mut dyn FnMut() -> bool>,
+        check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
         let db = self
             .connection
@@ -661,30 +739,103 @@ impl Storage for Database {
             return Err(error("plan changed scope").into());
         }
 
-        let data = serde_json::to_string(record).map_err(error)?;
+        let store = directory()?
+            .join(if version == 0 {
+                preparing(id)
+            } else {
+                id.into()
+            })
+            .join("artifacts");
+        let mut staged = Map::new();
+        let mut saved = Stored {
+            data: record.clone(),
+            references: Map::new(),
+        };
+        if let crate::app::Event::Revise { plan: next, .. } = &mut saved.data.event {
+            saved.references = next.stage_inputs(Some(plan), &store, &mut staged)?;
+        }
+        for (_, value) in assigned_inputs(&mut saved.data.actions) {
+            value.take();
+        }
+        let data = serde_json::to_string(&saved).map_err(error)?;
+        let initial = if version == 0 {
+            let mut data = plan.clone();
+            let references = data.stage_inputs(None, &store, &mut staged)?;
+            let text = serde_json::to_string(&Stored { data, references }).map_err(error)?;
+            Some(text)
+        } else {
+            None
+        };
+
+        for file in staged.values() {
+            file.as_file().sync_all().map_err(error)?;
+        }
         // Acquire the commit lock before the last cancellation check.
         // Otherwise a busy reader could delay COMMIT past an interrupt.
-        let behavior = if interrupted.is_some() {
-            TransactionBehavior::Exclusive
-        } else {
-            TransactionBehavior::Immediate
+        let behavior = match &check {
+            WriteCheck::Scope(validate) => {
+                // Do not wait behind another writer with an already checked
+                // branch and catalog. Git and files are probed outside SQLite.
+                validate()?;
+                db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
+                TransactionBehavior::Immediate
+            }
+            WriteCheck::Interrupt(_) => TransactionBehavior::Exclusive,
+            WriteCheck::None => TransactionBehavior::Immediate,
         };
-        let tx = db.transaction_with_behavior(behavior).map_err(error)?;
+        // Serialize only publication of new files for this run. Keep the
+        // lease through rollback so no other writer can adopt a losing file.
+        let _publication;
+        let mut published = Materials {
+            paths: Vec::new(),
+            creating: true,
+        };
+        if !staged.is_empty() {
+            let dir = crate::app::materials::artifacts(&store).map_err(error)?;
+            dir.try_lock().map_err(|e| match e {
+                std::fs::TryLockError::WouldBlock => {
+                    WriteError::Conflict("Идёт запись материалов запуска".into())
+                }
+                std::fs::TryLockError::Error(e) => WriteError::Storage(error(e)),
+            })?;
+            _publication = dir;
+            for (hash, file) in staged {
+                crate::app::materials::publish(&store, file, &hash, Some(&mut published.paths))
+                    .map_err(error)?;
+            }
+        }
+
+        let tx = db.transaction_with_behavior(behavior).map_err(|e| {
+            if matches!(check, WriteCheck::Scope(_))
+                && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+            {
+                WriteError::Conflict(
+                    "Очередь занята записью, проверьте состав перед повтором".into(),
+                )
+            } else {
+                WriteError::Storage(error(e))
+            }
+        })?;
         let created = if version == 0 {
             available(&tx, id)?;
             let last: Option<String> = tx.query_row(
-                "SELECT id FROM runs WHERE queue=?1 AND root=?2 AND workflow=?3 ORDER BY created DESC LIMIT 1",
-                params![a.queue,a.root,a.workflow], |r| r.get(0)
+                "SELECT id FROM runs WHERE kind=?1 AND root=?2 AND name=?3 ORDER BY created DESC LIMIT 1",
+                a.key(), |r| r.get(0)
             ).optional().map_err(error)?;
             if !binding.materials.creating || last != binding.previous {
                 return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
             }
 
-            let text = serde_json::to_string(plan).map_err(error)?;
+            let (kind, root, name) = a.key();
+            let (base, repo) = match &a.scope {
+                Scope::Git(g) => (Some(&g.base), Some(&g.repository_id)),
+                _ => (None, None),
+            };
+            let text = initial.unwrap();
             tx.execute(
-                "INSERT INTO runs(id,workspace,queue,root,workflow,build_version,sha256,closed,version,summary_digest,plan,digest)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,x'',?9,?10)",
-                params![id,a.workspace,a.queue,a.root,a.workflow,a.build.version,a.build.sha256,closed,text,digest(&text)],
+                "INSERT INTO runs(id,workspace,kind,root,name,build_version,sha256,closed,version,summary_digest,plan,digest,base,repository_id)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,x'',?9,?10,?11,?12)",
+                params![id,a.workspace,kind,root,name,a.build.version,a.build.sha256,closed,text,digest(&text),base,repo],
             ).map_err(error)?;
             tx.last_insert_rowid()
         } else {
@@ -710,11 +861,14 @@ impl Storage for Database {
             params![id, (version + 1) as i64, data, digest(&data)],
         )
         .map_err(error)?;
-        if interrupted.is_some_and(|check| check()) {
+        if let WriteCheck::Interrupt(interrupted) = check
+            && interrupted()
+        {
             tx.rollback().map_err(error)?;
             return Err(WriteError::Interrupted);
         }
         tx.commit().map_err(error)?;
+        published.creating = false;
 
         if version == 0 {
             // From here on rollback must never discard the saved materials.

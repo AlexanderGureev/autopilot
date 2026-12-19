@@ -1,16 +1,16 @@
-version = 1
+version = 2
 
 [source]
 adapter = "specs"
 directory = "spec/actual"
 
 [execution]
+queueWorkspace = "git"
 workflow = "implement"
 maxParallel = 2
 maxRetries = 0
 
 [git]
-target = "current"
 autoMerge = true
 
 [implementation]

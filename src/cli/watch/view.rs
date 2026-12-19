@@ -52,7 +52,7 @@ impl Frame<'_> {
             line.put(PLAIN, project);
             if let Some(q) = &plan.queue {
                 line.put(FAINT, "  /  ");
-                line.put(BLUE, q.target.branch.trim_start_matches("refs/heads/"));
+                line.put(BLUE, q.label().trim_start_matches("refs/heads/"));
             }
         };
         let job = |line: &mut Line| {

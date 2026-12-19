@@ -20,9 +20,8 @@ pub(super) enum Gate {
     #[default]
     Open,
     Obstacle,
-    Approval(Option<Box<Work>>),
+    Approval(Box<Work>),
     Reconsider(Box<Work>, Box<Request>),
-    Withdrawn,
 }
 
 #[derive(Debug, PartialEq, Clone)]

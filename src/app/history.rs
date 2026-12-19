@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::runs::Entry;
+use super::runs::{Entry, Scope};
 
 pub(crate) struct Reading {
     pub status: Result<Value, String>,
@@ -18,8 +18,11 @@ pub(crate) fn state(entry: &Entry, status: &Value) -> Result<String, String> {
         || status["cursor"] != entry.version
         || (entry.closed && state == "queued")
         || status["active"] != (!entry.closed && state != "queued")
-        || (a.queue && status["target"]["branch"] != a.workflow)
-        || (!a.queue && status["workflow"] != a.workflow)
+        || match &a.scope {
+            Scope::Direct(name) => status["workflow"] != *name,
+            Scope::Git(g) => status["target"] != json!(g),
+            Scope::Local => status["queueWorkspace"] != "local",
+        }
     {
         return Err("Сводка владельца расходится с индексом или ревизия изменилась".into());
     }
@@ -41,7 +44,15 @@ pub(crate) fn list(
             "runId": a.id, "build": a.build, "closed": entry.closed,
             "state": state.as_ref().ok(), "sizeBytes": reading.size.as_ref().ok()
         });
-        row[if a.queue { "branch" } else { "workflow" }] = json!(a.workflow);
+        match &a.scope {
+            Scope::Direct(name) => row["workflow"] = json!(name),
+            Scope::Git(g) => {
+                row["queueWorkspace"] = json!("git");
+                row["branch"] = json!(g.branch);
+                row["base"] = json!(g.base);
+            }
+            Scope::Local => row["queueWorkspace"] = json!("local"),
+        }
 
         let errors: Vec<_> = state.err().into_iter().chain(reading.size.err()).collect();
         if !errors.is_empty() {

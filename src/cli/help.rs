@@ -18,28 +18,28 @@ const EXITS: &str = "0 успех, 1 ошибка исполнения или н
 fn notes(topic: &str) -> Value {
     match topic {
         "history" => json!({
-            "result":"Из корня проекта покажет прямые графы и очереди всех веток этой рабочей папки, от новых к старым. ID, workflow или ветка, версия CLI, состояние из status и байты материалов без перехода по ссылкам.",
+            "result":"Из корня проекта покажет прямые графы и очереди local и git этой рабочей папки, от новых к старым. ID, workflow, local или ветка, версия CLI, состояние из status и байты материалов без перехода по ссылкам.",
             "read":"Скопируйте ID для status, watch, inspect, logs или events с --run ID. При недоступной сборке см. get update. Неизвестные state и sizeBytes в JSON равны null, причину показывает reason.",
             "cleanup":"Для предварительной проверки удаления используйте autopilot clean --run ID --dry-run."
         }),
         "clean" => json!({
             "preview":"Начните с autopilot history и autopilot clean --dry-run из корня проекта. План охватывает только эту рабочую папку. Размер материалов в байтах не гарантирует прироста свободного места.",
             "result":"Необратимо удаляет историю и материалы свободных закрытых запусков. С --run ID удаление без вопроса. Для общего плана в терминале введите yes, по умолчанию отказ. Вне терминала используйте --dry-run или --run ID.",
-            "protection":"remove снимает задачу. stop --abandon --run ID окончательно отменяет запуск и сохраняет историю. Закройте watch, проверьте git worktree list и оставленные изменения. Очистка сама не меняет Git и не закрывает запуски.",
+            "protection":"remove снимает задачу. stop --abandon --run ID окончательно отменяет запуск и сохраняет историю. Закройте watch, проверьте git worktree list и оставленные изменения. Очистка закрытой очереди git снимает её проверенную ссылку на базу. Сохраните нужную версию до удаления.",
             "recovery":"После сбоя повторите просмотр. При сохранённой записи проверьте status --run ID. Для остатков с recovery=true повторите clean --run ID. Освобождаются только свободные сборки без ссылок во всех проектах. Повторная проверка сборок — ap update."
         }),
         "update" => json!({
             "install":"Первую установку выполните по README через официальный install.sh. Нужен управляемый ~/.local/bin/autopilot или его ссылка ap. Cargo, отдельная копия и исполнитель AUTOPILOT_ROLE не могут обновлять установку.",
             "channel":"Без аргумента сохраняется канал установленной версии. Nightly экспериментальна. Явный stable возвращает на стабильный канал. Проверить выбор для новых запусков можно через autopilot --version.",
             "runs":"Первая запись run или add закрепляет сборку. Пауза, ответы, повторный run и чтение закрытой истории работают с ней без сети. Обновление убирает свободные сборки без ссылок.",
-            "recovery":"Для указанной в ошибке версии проверьте архив платформы по SHA256SUMS или возьмите оригинал локальной сборки. Сверьте SHA-256 самого бинарника и восстановите его как ~/.local/share/autopilot/versions/<версия>-<sha256>/autopilot. Не переключайте текущую ссылку. Подробности и переход с формата 4 в docs/guide.md.",
+            "recovery":"Для указанной в ошибке версии проверьте архив платформы по SHA256SUMS или возьмите оригинал локальной сборки. Сверьте SHA-256 самого бинарника и восстановите его как ~/.local/share/autopilot/versions/<версия>-<sha256>/autopilot. Не переключайте текущую ссылку. Подробности и переход с формата 5 в docs/guide.md.",
             "result":"channel, previousVersion, version и changed. Только переключение этой командой даёт changed=true."
         }),
         "available" | "queue" => {
             json!({"result":"available показывает спеки, расхождения, препятствия и ручную работу. queue показывает задачи, приоритет, связи, барьеры и состояние."})
         }
         "add" => {
-            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Первый сохраняющий add закрепляет сборку за очередью. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"Только source.adapter = specs задаёт формат спек и архива. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
+            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"Только source.adapter = specs задаёт формат спек и архива. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
         }
         "move" => {
             json!({"result":"Меняет приоритет ожидающей задачи с сохранением зависимостей и барьеров."})
@@ -59,7 +59,7 @@ fn notes(topic: &str) -> Value {
             json!({
                 "timeline":"Конечный срез решений, вопросов и вывода до границы чтения. Краткий текст или JSONL с --json. Только у записей движка есть cursor. Время Unix в мс. gap означает пропуск, clockSkew — расхождение часов. У параллельных ветвей порядок показа не доказывает зависимость.",
                 "sensitive":"Обычный events включает полные записи, в том числе входы и stderr агентов. Не публикуйте без проверки. В --timeline служебная диагностика агента скрыта, но команды и пользовательские сообщения могут содержать секреты.",
-                "cursor":"JSONL, один документ версии 1 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
+                "cursor":"JSONL, один документ версии 2 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions. notifications содержит зафиксированные сигналы, status показывает доставку.",
                 "event.type":{"activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии, site с каталогом и выбранной программой","attempt_timeout":"достигнут предел timeoutMs от допуска, остановка только указанной попытки","cancel":"окончательная отмена","pause":"запрет новых выдач",
                     "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
@@ -76,7 +76,7 @@ fn notes(topic: &str) -> Value {
             "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations implementation@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
-            "result":"Проверяет проект и показывает команды и связи без запуска программ. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
+            "result":"Проверяет проект версии 2 и показывает план версии 2 без запуска программ. В local Git не нужен. Для --workflow передайте по одному --input имя=значение на порт. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
             "errors":"При ошибке проверьте имена и версии через autopilot get operations. Для просмотра вложенных шагов в Markdown добавьте --graph.",
         }),
         "status" => {
@@ -278,7 +278,7 @@ pub(crate) fn get(
     data["exitCodes"] = json!(EXITS);
     match topic {
         "plan" => {
-            data["schemas"] = json!({"version":1,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
+            data["schemas"] = json!({"version":crate::app::JSON_VERSION,"project":schema_for!(Project),"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
         }
         "run" => {
             data["schemas"] = json!({"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)})
@@ -344,6 +344,7 @@ fn example_value(schema: &Value) -> Value {
         Some("array") => json!([]),
         Some("integer" | "number") => json!(0),
         Some("boolean") => json!(false),
+        Some("null") => Value::Null,
         _ => json!("example"),
     }
 }
@@ -435,56 +436,37 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         return Ok(entry);
     }
     if catalog.config.milestones.iter().any(|m| m.workflow == name) {
-        entry["direct"] = json!(false);
         entry["assignment"] = json!(
             "base — SHA перед первой доставкой, head — после последней. Проверьте полную группу milestones в плане очереди."
         );
-        entry["example"] = json!("autopilot plan");
-        return Ok(entry);
     }
-    match g.direct() {
-        Ok(port) => {
-            let input = port.map_or_else(String::new, |p| {
-                let schema = &g.contract.inputs[p];
-                if let Some(Value::String(s)) = sample(schema) {
-                    format!(" --input='{}'", s.replace('\'', "'\"'\"'"))
+
+    let mut input = String::new();
+    for (name, schema) in &g.contract.inputs {
+        let value = match sample(schema) {
+            Some(Value::String(s)) if !schema.artifact() => s,
+            Some(value) if !schema.artifact() => value.to_string(),
+            _ => {
+                entry["template"] = json!(
+                    "Подставьте значение по схеме inputs, для artifact укажите относительный путь к файлу."
+                );
+                if schema.artifact() {
+                    "file.txt".into()
                 } else {
-                    entry["template"] = json!("Подставьте строку по схеме inputs");
-                    " --input='<значение>'".into()
+                    "<значение>".into()
                 }
-            });
-            entry["direct"] = json!(true);
-            let separator = if name.starts_with('-') { "=" } else { " " };
-            entry["example"] = json!(format!("autopilot plan --workflow{separator}{name}{input}"));
-        }
-        Err(reason) => {
-            entry["direct"] = json!(false);
-            entry["reason"] = json!(reason);
-            let key = uses.first().map_or_else(
-                || {
-                    (1..)
-                        .map(|v| format!("project.{name}@{v}"))
-                        .find(|key| !catalog.definitions.contains_key(key))
-                        .unwrap()
-                },
-                |s| s.to_string(),
-            );
-            let caller = std::iter::once("caller".to_owned())
-                .chain((2..).map(|n| format!("caller{n}")))
-                .find(|s| !catalog.graphs.contains_key(s))
-                .unwrap();
-
-            if uses.is_empty() {
-                entry["autopilot.toml"] = json!(format!(
-                    "[operations.\"{key}\"]\nkind = \"workflow\"\nworkflow = \"{name}\""
-                ));
             }
-
-            entry[format!("workflows/{caller}.toml")] =
-                json!(format!("version = 1\n{}", node(&key, &g.contract.inputs)));
-            entry["example"] = json!(format!("autopilot plan --workflow {caller}"));
-        }
+        };
+        write!(
+            input,
+            " --input='{name}={}'",
+            value.replace('\'', "'\"'\"'")
+        )
+        .unwrap();
     }
+    entry["direct"] = json!(true);
+    let separator = if name.starts_with('-') { "=" } else { " " };
+    entry["example"] = json!(format!("autopilot plan --workflow{separator}{name}{input}"));
 
     Ok(entry)
 }

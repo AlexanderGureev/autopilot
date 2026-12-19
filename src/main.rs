@@ -53,6 +53,7 @@ fn execute(
                     result
                 },
                 git::cleanup::check,
+                git::cleanup::release,
                 collect,
                 cli::confirm,
             )
@@ -121,6 +122,7 @@ fn execute(
 
 fn update(channel: Option<String>) -> Result<(u8, Value), Failure> {
     control::authorize(executor())?;
+    storage::check_format().map_err(Error::Storage)?;
     let current = installation::managed().map_err(Failure::request)?;
     let data = installation::update(current, channel.as_deref())
         .map_err(|e| Failure::execution("update", e.to_string()))?;
@@ -161,6 +163,7 @@ fn main() -> ExitCode {
     {
         return match control::authorize(executor())
             .map_err(|_| std::io::Error::other("Неверный запрос установки"))
+            .and_then(|()| storage::check_format().map_err(std::io::Error::other))
             .and_then(|()| installation::bootstrap(&tag))
         {
             Ok(()) => ExitCode::SUCCESS,
@@ -302,8 +305,16 @@ impl Host for Invocation {
         catalog()
     }
 
-    fn discover(&self, root: &str) -> Result<Option<app::Target>, Error> {
-        git::discover(root)
+    fn ensure_base(&self, id: &str, root: &str, target: &app::Target) -> Result<(), Error> {
+        git::ensure_base(id, root, target)
+    }
+
+    fn queue_workspace(&self) -> Result<app::QueueWorkspace, Error> {
+        project::queue_workspace()
+    }
+
+    fn sources(&self) -> Result<app::Sources, Error> {
+        project::sources()
     }
 
     fn scope(&self, root: &str) -> Result<app::Target, Error> {
@@ -344,6 +355,7 @@ impl Host for Invocation {
         .map_err(|e| Error::Runtime(e.to_string()))?;
         Ok(app::work::Environment::new(
             processes,
+            root.clone(),
             git::Git {
                 run: id.into(),
                 root,
@@ -365,10 +377,10 @@ impl Host for Invocation {
         let archived = app::specs::archive(dir);
         let root = std::path::Path::new(".");
         let dirs = [dir.as_str(), archived.as_str()];
-        let files = git::documents(root, &target.branch, &dirs)
+        let files = git::documents(root, &target.base, &dirs)
             .map_err(Error::Git)?
             .files;
-        let dirty = git::changed(root, &target.branch, &dirs).map_err(Error::Git)?;
+        let dirty = git::changed(root, &target.base, &dirs).map_err(Error::Git)?;
         Ok(app::specs::Inventory::read(dir, &files, &dirty))
     }
 }
@@ -408,7 +420,9 @@ fn channels() -> app::Map<app::Channel> {
 }
 
 fn catalog() -> Result<app::Catalog, Error> {
-    let catalog = project::load()?;
+    let sources = project::sources()?;
+    let catalog =
+        app::Catalog::read(&sources.project, &sources.workflows).map_err(Error::Project)?;
     let registered = channels();
     for channel in &catalog.notifications.channels {
         if !registered.contains_key(channel) {

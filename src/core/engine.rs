@@ -149,12 +149,6 @@ impl State {
             .is_some_and(|n| matches!(n.revision.gate, Gate::Obstacle))
     }
 
-    pub fn replaced(&self, job: &str) -> bool {
-        self.nodes
-            .get(job)
-            .is_some_and(|n| matches!(n.revision.gate, Gate::Withdrawn))
-    }
-
     pub fn unresolved(&self, id: &str) -> Option<&String> {
         let attempt = self.last(id)?;
         attempt.unresolved().then_some(&attempt.action.attempt_id)
@@ -188,9 +182,7 @@ impl State {
                 && let Some(previous) = prior.jobs.iter().find(|j| j.job_id == job.job_id)
                 && previous.generation != job.generation
             {
-                if job.generation != previous.generation + 1
-                    || self.issued(&job.job_id) && !self.replaced(&job.job_id)
-                {
+                if job.generation != previous.generation + 1 || self.issued(&job.job_id) {
                     return Err(format!("{}: invalid replacement", job.job_id));
                 }
                 reset.insert(job.job_id.clone());
@@ -385,7 +377,7 @@ impl State {
                 value: plan.inputs[port].clone(),
                 attempt_id: None,
                 version: 0,
-                artifact: None,
+                artifact: plan.input_artifacts.get(port).cloned(),
             });
         }
 
@@ -591,26 +583,11 @@ impl State {
                 }
             }
             (RequestKind::Approval { retry: false, .. }, Answer::Approve, Gate::Approval(work)) => {
-                if let Some(work) = work {
-                    self.revision(id).operation = Some(work);
-                    self.revision(id).batch = version;
-                    Status::Waiting
-                } else {
-                    let job = plan.job(id);
-                    let members = plan
-                        .nodes
-                        .keys()
-                        .filter(|key| plan.job(key) == job)
-                        .cloned()
-                        .collect();
-                    self.repeat(plan, &members).map_err(Rejection::Request)?;
-                    self.revision(job).gate = Gate::Withdrawn;
-                    Status::Blocked {
-                        reason: "assignment withdrawn, use add --replace or remove".into(),
-                    }
-                }
+                self.revision(id).operation = Some(work);
+                self.revision(id).batch = version;
+                Status::Waiting
             }
-            (RequestKind::Approval { .. }, Answer::Reject, Gate::Approval(Some(work)))
+            (RequestKind::Approval { .. }, Answer::Reject, Gate::Approval(work))
                 if super::development::manual(&work) =>
             {
                 self.revision(id).gate = Gate::Reconsider(work, Box::new(request.clone()));
@@ -657,12 +634,6 @@ impl State {
 
     fn select(&mut self, plan: &Plan, id: &str) -> Result<Option<Status>, String> {
         let node = &plan.nodes[id];
-
-        if self.replaced(plan.job(id)) {
-            return Ok(Some(Status::Held {
-                reason: "assignment withdrawn".into(),
-            }));
-        }
 
         match dependencies(node, |id| &self.nodes[id].revision.status) {
             Readiness::Waiting(_) => return Ok(None),
@@ -1175,7 +1146,7 @@ impl State {
                     },
                 )?;
                 let current = self.revision(id);
-                current.gate = Gate::Approval(approved.map(Box::new));
+                current.gate = Gate::Approval(Box::new(approved));
                 current.status = status;
             }
             Next::Invalidate(root) => self.invalidate(plan, &root, false)?,
@@ -1304,7 +1275,6 @@ impl State {
             if plan.is_call(id)
                 || self.requests.values().any(|q| q.node_id == *id)
                 || self.verifying(id)
-                || self.replaced(plan.job(id))
             {
                 continue;
             }
@@ -1315,7 +1285,7 @@ impl State {
                     let work = work.clone();
                     let status =
                         self.ask(plan, id, request.message.clone(), request.kind.clone())?;
-                    self.revision(id).gate = Gate::Approval(Some(work));
+                    self.revision(id).gate = Gate::Approval(work);
                     status
                 }
                 (Status::Blocked { .. }, Gate::Obstacle) => {
@@ -1505,7 +1475,7 @@ pub(crate) fn decide(
                 .unwrap();
             if site.workspace.is_empty()
                 || action.assignment.git() != matches!(site.launch, Launch::Git { .. })
-                || action.work.is_none() && site.workspace != plan.workspace
+                || plan.queue.is_none() && site.workspace != plan.workspace
             {
                 return Err(Rejection::Request("invalid execution site".into()));
             }

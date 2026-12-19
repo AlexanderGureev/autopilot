@@ -6,10 +6,13 @@ use super::engine::State;
 use super::model::*;
 
 pub(crate) enum Edit {
-    Add {
-        specs: Vec<(Edition, Option<String>)>,
-        workflow: Option<String>,
-        input: Option<String>,
+    Manual {
+        workflow: String,
+        input: Vec<String>,
+        after: Names,
+    },
+    Import {
+        specs: Vec<(Edition, Origin, Option<String>)>,
         after: Names,
         replace: bool,
     },
@@ -25,19 +28,41 @@ pub(crate) enum Edit {
 
 impl Job {
     pub fn spec_id(&self) -> Option<&str> {
-        self.spec.as_ref().map(|s| s.id.as_str())
+        self.source.as_ref().map(|s| s.key.as_str())
     }
 }
 
 impl Queue {
-    fn index(&self, key: &str) -> Result<usize, String> {
-        self.jobs
-            .iter()
-            .position(|j| j.job_id == key || j.spec_id() == Some(key))
-            .ok_or_else(|| format!("Неизвестная задача {key}"))
+    pub fn label(&self) -> &str {
+        self.target.as_ref().map_or("local", |g| &g.branch)
     }
 
-    fn edit(&mut self, catalog: &Catalog, state: &State, edit: Edit) -> Result<(), Rejection> {
+    pub fn git(&self) -> &Target {
+        self.target.as_ref().expect("Git operation in Git queue")
+    }
+
+    fn index(&self, key: &str) -> Result<usize, String> {
+        let mut found = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.job_id == key || j.spec_id() == Some(key));
+        let (index, _) = found
+            .next()
+            .ok_or_else(|| format!("Неизвестная задача {key}"))?;
+        if found.next().is_some() {
+            return Err(format!("Неоднозначная задача {key}"));
+        }
+        Ok(index)
+    }
+
+    fn edit(
+        &mut self,
+        catalog: &Catalog,
+        state: &State,
+        edit: Edit,
+        values: &mut Values,
+    ) -> Result<(), Rejection> {
         match edit {
             Edit::Move { key, before } => {
                 let i = self.index(&key).map_err(Rejection::Request)?;
@@ -58,62 +83,75 @@ impl Queue {
                 }) {
                     return Err(Rejection::Request(format!("{id} already delivered")));
                 }
-                if state.issued(id) && !state.replaced(id) && !(abandon && state.removable(id)) {
+                if state.issued(id) && !(abandon && state.removable(id)) {
                     return Err(Rejection::Request(format!(
                         "{id}: already issued, stop and reconcile before --abandon"
                     )));
                 }
+                if state.issued(id)
+                    && let Some(key) = self.jobs[i].spec_id()
+                {
+                    self.retired.insert(key.into());
+                }
+                self.editions.remove(id);
                 self.jobs.remove(i);
             }
-            Edit::Add {
-                specs,
+            Edit::Manual {
                 workflow,
                 input,
                 after,
+            } => {
+                let graph = catalog.workflow(&workflow).map_err(Rejection::Request)?;
+                let id = self.push(workflow, None, after);
+                *values = graph.bind(&id, &input).map_err(Rejection::Request)?;
+                self.jobs.last_mut().unwrap().inputs = values.keys().cloned().collect();
+            }
+            Edit::Import {
+                specs,
+                after,
                 replace,
             } => {
-                for d in &after {
-                    if !self.jobs.iter().any(|j| j.job_id == *d) {
-                        return Err(Rejection::Request(format!("unknown --after {d}")));
-                    }
-                }
-                if specs.is_empty() {
-                    let name = workflow.ok_or_else(|| {
-                        Rejection::Request("Для задачи без спеки укажите --workflow".into())
-                    })?;
-                    let direct = catalog.plan(String::new(), &name, input.as_deref())?;
-                    if !self.jobs.iter().any(|j| {
-                        j.spec.is_none()
-                            && j.workflow == direct.workflow
-                            && j.input == input
-                            && j.after == after
-                    }) {
-                        self.push(name, None, input, after.clone());
-                    }
+                if self.target.is_none() {
+                    return Err(Rejection::Request(
+                        "specs require execution.queueWorkspace = git".into(),
+                    ));
                 }
                 let replacement = replace.then(|| specs[0].0.id.clone());
-                for (spec, choice) in specs {
+                for (spec, origin, choice) in specs {
+                    if self.retired.contains(&origin.key) {
+                        return Err(Rejection::Request(format!(
+                            "{}: already issued and removed, start a new queue",
+                            spec.id
+                        )));
+                    }
                     let replace = replacement.as_ref() == Some(&spec.id);
                     let previous = self.jobs.iter_mut().find(|j| j.spec_id() == Some(&spec.id));
                     if let Some(job) = previous {
                         let name = choice.as_ref().unwrap_or(&job.workflow);
                         if !replace {
                             if *name != job.workflow
-                                || job.spec.as_ref() != Some(&spec)
+                                || self.editions.get(&job.job_id) != Some(&spec)
+                                || job.source.as_ref() != Some(&origin)
                                 || (!after.is_empty() && after != job.after)
                             {
+                                let hint = if state.issued(&job.job_id) {
+                                    "восстановите назначенные материалы или закройте запуск и создайте новую очередь от исправленной базы"
+                                } else {
+                                    "use --replace"
+                                };
                                 return Err(Rejection::Request(format!(
-                                    "{} already assigned, use --replace",
+                                    "{} already assigned, {hint}",
                                     spec.id
                                 )));
                             }
                             continue;
                         }
-                        if state.issued(&job.job_id) && !state.replaced(&job.job_id) {
+                        if state.issued(&job.job_id) {
                             return Err(Rejection::Request(format!("{} already issued", spec.id)));
                         }
                         job.workflow = name.clone();
-                        job.spec = Some(spec);
+                        job.source = Some(origin);
+                        self.editions.insert(job.job_id.clone(), spec);
                         job.generation += 1;
                         if !after.is_empty() {
                             job.after = after.clone()
@@ -129,7 +167,8 @@ impl Queue {
                                     "expected execution.workflow or --workflow".into(),
                                 )
                             })?;
-                        self.push(name, Some(spec), None, after.clone());
+                        let id = self.push(name, Some(origin), after.clone());
+                        self.editions.insert(id, spec);
                     }
                 }
             }
@@ -137,42 +176,46 @@ impl Queue {
         Ok(())
     }
 
-    fn push(
-        &mut self,
-        workflow: String,
-        spec: Option<Edition>,
-        input: Option<String>,
-        after: Names,
-    ) {
+    fn push(&mut self, workflow: String, source: Option<Origin>, after: Names) -> String {
         let job_id = format!("J{}", self.next_id);
         self.next_id += 1;
+        let inputs = if source.is_some() {
+            Names::from(["spec".into(), "base".into()])
+        } else {
+            Names::new()
+        };
         self.jobs.push(Job {
-            job_id,
-            spec,
+            job_id: job_id.clone(),
+            source,
             workflow,
-            input,
+            inputs,
             after,
             generation: 0,
         });
+        job_id
+    }
+
+    pub(super) fn producer(&self, key: &str) -> Option<&str> {
+        self.jobs
+            .iter()
+            .find(|j| j.spec_id() == Some(key))
+            .map(|j| j.job_id.as_str())
     }
 
     pub fn dependencies(&self, j: &Job) -> Result<Names, String> {
         let mut deps = j.after.clone();
-        if let Some(spec) = &j.spec {
-            for id in &spec.dependencies {
-                if spec.archived.contains_key(id) {
-                    continue;
-                }
-                let job = self
-                    .jobs
-                    .iter()
-                    .find(|j| j.spec_id() == Some(id))
-                    .ok_or_else(|| format!("{} → {id} missing, use --with-deps", spec.id))?;
-                deps.insert(job.job_id.clone());
+        if let Some(origin) = &j.source {
+            for key in &origin.requires {
+                let producer = self
+                    .producer(key)
+                    .ok_or_else(|| format!("{} requires delivery of {key}", j.job_id))?;
+                deps.insert(producer.into());
             }
         }
         for id in &deps {
-            self.index(id)?;
+            if !self.jobs.iter().any(|p| &p.job_id == id) {
+                return Err(format!("unknown --after {id}"));
+            }
         }
         Ok(deps)
     }
@@ -186,21 +229,17 @@ impl Queue {
         let frozen: Vec<_> = self
             .order
             .iter()
-            .filter(|id| {
-                state.issued(id)
-                    && !state.replaced(id)
-                    && self.jobs.iter().any(|j| &j.job_id == *id)
-            })
+            .filter(|id| state.begun() && self.editions.contains_key(*id))
             .cloned()
             .collect();
         self.order.clear();
         while !pending.is_empty() {
             let next = frozen.get(self.order.len());
             let Some(i) = pending.iter().position(|(j, deps)| {
-                deps.is_empty() && (j.spec.is_none() || next.is_none_or(|id| id == &j.job_id))
+                deps.is_empty() && (j.source.is_none() || next.is_none_or(|id| id == &j.job_id))
             }) else {
                 return Err(format!(
-                    "cycle or issued delivery order conflict: {:?}",
+                    "cycle or fixed delivery order conflict: {:?}",
                     pending
                         .iter()
                         .map(|(j, d)| (&j.job_id, d))
@@ -211,7 +250,7 @@ impl Queue {
             for (_, deps) in &mut pending {
                 deps.remove(&job.job_id);
             }
-            if job.spec.is_some() {
+            if job.source.is_some() {
                 self.order.push(job.job_id.clone());
             }
         }
@@ -232,10 +271,11 @@ impl Queue {
 }
 
 impl Plan {
-    pub fn empty(root: String, target: Target, catalog: &Catalog) -> Self {
+    pub fn empty(root: String, target: Option<Target>, catalog: &Catalog) -> Self {
         let cfg = &catalog.config;
         let queue = Queue {
-            target,
+            editions: Map::new(),
+            retired: Names::new(),
             catalog: catalog.sources.clone(),
             revision: 0,
             next_id: 1,
@@ -244,16 +284,21 @@ impl Plan {
             routes: Map::new(),
             order: vec![],
             audits: Map::new(),
-            auto_merge: cfg.git.as_ref().is_some_and(|g| g.auto_merge),
-            implementation: cfg.implementation.clone(),
-            resolve: cfg.integration.as_ref().map(|i| i.resolve.clone()),
+            auto_merge: target.is_some() && cfg.git.as_ref().is_some_and(|g| g.auto_merge),
+            implementation: target.as_ref().and(cfg.implementation.clone()),
+            resolve: target
+                .as_ref()
+                .and(cfg.integration.as_ref())
+                .map(|i| i.resolve.clone()),
+            target,
         };
         Self {
-            version: 1,
+            version: 2,
             workspace: root,
             workflow: "@queue".into(),
             job_id: "queue".into(),
             inputs: Map::new(),
+            input_artifacts: Map::new(),
             outputs: Map::new(),
             execution: cfg.execution.clone(),
             notifications: catalog.notifications.clone(),
@@ -263,18 +308,6 @@ impl Plan {
             reviews: Map::new(),
             queue: Some(queue),
         }
-    }
-
-    pub fn scope(&self) -> &str {
-        self.queue
-            .as_ref()
-            .map_or(&self.workspace, |q| &q.target.repository)
-    }
-
-    pub fn scope_key(&self) -> &str {
-        self.queue
-            .as_ref()
-            .map_or(&self.workflow, |q| &q.target.branch)
     }
 
     pub fn job<'a>(&'a self, id: &'a str) -> &'a str {
@@ -292,15 +325,9 @@ impl Plan {
             .as_ref()
             .ok_or_else(|| Rejection::Request("expected queue".into()))?;
         let mut plan = Plan::empty(self.workspace.clone(), old.target.clone(), catalog);
-        let mut q = if old.jobs.is_empty() && !state.begun() {
-            let mut fresh = plan.queue.clone().unwrap();
-            fresh.revision = old.revision;
-            fresh.next_id = old.next_id;
-            fresh
-        } else {
-            old.clone()
-        };
-        q.edit(catalog, state, edit)?;
+        let mut q = old.clone();
+        let mut new_values = Values::new();
+        q.edit(catalog, state, edit, &mut new_values)?;
         if q.jobs == old.jobs {
             return Ok(self.clone());
         }
@@ -309,33 +336,48 @@ impl Plan {
         q.chains.clear();
         q.routes.clear();
 
-        plan.definitions.insert(
-            "@base".into(),
-            builtin(
-                &[],
-                &["base"],
-                "Зафиксировать принятую базу, создать отдельное рабочее дерево",
-            ),
-        );
+        if q.target.is_some() {
+            plan.definitions.insert(
+                "@base".into(),
+                builtin(
+                    &[],
+                    &["base"],
+                    "Зафиксировать принятую базу, создать отдельное рабочее дерево",
+                ),
+            );
+        }
+        let mut total = 0;
         for j in &q.jobs {
             let mut inputs = Map::new();
             let id = &j.job_id;
-            if let Some(spec) = &j.spec {
+            if let Some(spec) = q.editions.get(id) {
                 plan.inputs.insert(format!("{id}/spec"), json!(spec.path));
                 inputs.insert("spec".into(), reference(format!("input.{id}/spec")));
                 inputs.insert("base".into(), reference(format!("{id}/@base.base")));
             } else {
-                let direct =
-                    catalog.plan(self.workspace.clone(), &j.workflow, j.input.as_deref())?;
-                for (port, v) in direct.inputs {
-                    plan.inputs.insert(format!("{id}/{port}"), v);
-                    inputs.insert(port.clone(), reference(format!("input.{id}/{port}")));
-                }
+                let values = j
+                    .inputs
+                    .iter()
+                    .map(|k| {
+                        let key = format!("{id}/{k}");
+                        let value = self
+                            .inputs
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| new_values.remove(k).unwrap());
+                        if let Some(hash) = self.input_artifacts.get(&key) {
+                            plan.input_artifacts.insert(key, hash.clone());
+                        }
+                        (k.clone(), value)
+                    })
+                    .collect();
+                inputs = catalog.graphs[&j.workflow].assign(&mut plan, id, values, &mut total)?;
             }
             plan.instance(
                 catalog,
                 id,
                 &j.workflow,
+                j.source.is_some(),
                 inputs,
                 q.dependencies(j).map_err(Rejection::Request)?,
             )
@@ -344,7 +386,7 @@ impl Plan {
         let before = plan.predecessors().map_err(Rejection::Project)?;
         for j in &q.jobs {
             let id = &j.job_id;
-            if j.spec.is_some() {
+            if q.editions.contains_key(id) {
                 let chain =
                     assignment(&catalog.config, &plan, id, &before).map_err(Rejection::Project)?;
                 // Cleanup also uses the candidate workspace without a port.
@@ -380,6 +422,7 @@ impl Plan {
                 catalog,
                 id,
                 &audit.workflow,
+                false,
                 inputs,
                 Names::from([last.clone()]),
             )
@@ -393,13 +436,17 @@ impl Plan {
                     .insert(id.clone());
             }
         }
+        for (id, audit) in &old.audits {
+            if state.issued(id) && q.audits.get(id) != Some(audit) {
+                return Err(Rejection::Request(format!("{id}: audit already started")));
+            }
+        }
+
         for (id, step) in &plan.nodes {
             if state.issued(plan.job(id))
-                && !state.replaced(plan.job(id))
                 && let Some(old) = self.nodes.get(id)
                 && old.needs != step.needs
-                && (id.ends_with("/@base") && !step.needs.is_subset(&old.needs)
-                    || state.latest(id).is_some() && !old.needs.is_superset(&step.needs))
+                && (id.ends_with("/@base") || state.latest(id).is_some())
             {
                 return Err(Rejection::Request(format!(
                     "{id}: changed issued dependency or barrier"
@@ -409,7 +456,9 @@ impl Plan {
         approvals(&plan).map_err(Rejection::Project)?;
         reviews(&mut plan).map_err(Rejection::Project)?;
         plan.predecessors().map_err(Rejection::Project)?;
-        super::development::routes(&plan, &mut q);
+        if q.target.is_some() {
+            super::development::routes(&plan, &mut q);
+        }
         plan.queue = Some(q);
         for (id, phases) in &plan.queue.as_ref().unwrap().routes {
             if plan.nodes[id].timeout_ms.is_some() {
@@ -429,6 +478,7 @@ impl Plan {
         catalog: &Catalog,
         id: &str,
         workflow: &str,
+        assigned: bool,
         inputs: Map<Resolved>,
         deps: Names,
     ) -> Result<(), String> {
@@ -445,21 +495,22 @@ impl Plan {
             ));
         }
         for (key, binding) in &inputs {
-            contract.inputs[key]
-                .accepts("string")
-                .map_err(|e| format!("{workflow} input.{key}: {e}"))?;
-            if let Resolved::From { from } = binding
-                && let Some(name) = from.strip_prefix("input.")
-            {
-                contract.inputs[key]
-                    .validate(&self.inputs[name])
-                    .map_err(|e| format!("{workflow} input.{key}: {e}"))?;
+            if let Resolved::From { from } = binding {
+                let schema = &contract.inputs[key];
+                let check = match from.strip_prefix("input.") {
+                    Some(name) if assigned => schema
+                        .accepts("string")
+                        .and_then(|()| schema.validate(&self.inputs[name])),
+                    Some(_) => continue,
+                    None => schema.accepts("string"),
+                };
+                check.map_err(|e| format!("{workflow} input.{key}: {e}"))?;
             }
         }
         let base = format!("{id}/@base");
         let uses = format!("@workflow/{workflow}");
         let exports = catalog.expand(graph, Some(id), &inputs, &Names::new(), self);
-        if !inputs.contains_key("spec") {
+        if !assigned {
             standalone(self, Some(id))?;
         }
         self.definitions.insert(
@@ -472,36 +523,41 @@ impl Plan {
                 contract: contract.clone(),
             },
         );
-        self.nodes.insert(
-            base.clone(),
-            Step {
-                uses: "@base".into(),
-                needs: deps,
-                ..Default::default()
-            },
-        );
-        self.definitions.insert(
-            "@cleanup".into(),
-            builtin(
-                &[],
-                &[],
-                "Освободить собственные чистые деревья после приёмки",
-            ),
-        );
-        self.nodes.insert(
-            format!("@cleanup/{id}"),
-            Step {
-                uses: "@cleanup".into(),
-                needs: Names::from([id.into()]),
-                ..Default::default()
-            },
-        );
+        let needs = if self.queue.as_ref().unwrap().target.is_some() {
+            self.nodes.insert(
+                base.clone(),
+                Step {
+                    uses: "@base".into(),
+                    needs: deps,
+                    ..Default::default()
+                },
+            );
+            self.definitions.insert(
+                "@cleanup".into(),
+                builtin(
+                    &[],
+                    &[],
+                    "Освободить собственные чистые деревья после приёмки",
+                ),
+            );
+            self.nodes.insert(
+                format!("@cleanup/{id}"),
+                Step {
+                    uses: "@cleanup".into(),
+                    needs: Names::from([id.into()]),
+                    ..Default::default()
+                },
+            );
+            Names::from([base])
+        } else {
+            deps
+        };
         self.nodes.insert(
             id.into(),
             Step {
                 uses,
                 inputs,
-                needs: Names::from([base]),
+                needs,
                 exports,
                 ..Default::default()
             },

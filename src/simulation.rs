@@ -1,5 +1,7 @@
+use crate::app::WriteCheck;
 mod agents;
 mod clients;
+mod jobs;
 mod queue;
 use std::collections::BTreeMap;
 
@@ -51,7 +53,12 @@ impl Runtime for Simulation {
         Ok(self.now)
     }
 
-    fn site(&self, plan: &Plan, action: &crate::app::Action) -> Result<crate::app::Site, String> {
+    fn site(
+        &self,
+        plan: &Plan,
+        action: &crate::app::Action,
+        _: Option<&str>,
+    ) -> Result<crate::app::Site, String> {
         let mut place = site(plan, action);
         if let crate::app::Launch::Program { program, .. } = &mut place.launch
             && let Some(path) = self.programs.get(program)
@@ -322,7 +329,7 @@ impl Storage for Memory {
         v: usize,
         r: &Record,
         _: bool,
-        interrupted: Option<&mut dyn FnMut() -> bool>,
+        check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
         if matches!(r.event, Event::Admit { .. })
             && let Some(race) = self.before_admission.take()
@@ -354,7 +361,12 @@ impl Storage for Memory {
                 "Курсор изменён другим клиентом".into(),
             ));
         }
-        if interrupted.is_some_and(|check| check()) {
+        if let WriteCheck::Scope(validate) = &check {
+            validate()?;
+        }
+        if let WriteCheck::Interrupt(interrupted) = check
+            && interrupted()
+        {
             return Err(WriteError::Interrupted);
         }
         self.records.push(r.clone());

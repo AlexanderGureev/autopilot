@@ -1,3 +1,7 @@
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor},
+};
 use serde_json::Value;
 
 use super::model::{InputSchema, Values};
@@ -96,7 +100,7 @@ impl InputSchema {
         self.schemas().iter().any(|s| s["format"] == "artifact")
     }
 
-    fn kind(&self) -> Option<&str> {
+    pub(super) fn kind(&self) -> Option<&str> {
         if self.artifact() {
             return Some("artifact");
         }
@@ -151,4 +155,104 @@ impl InputSchema {
 
         Ok(())
     }
+}
+
+// Keep pairs until the complete JSON has been decoded. An error raised
+// inside an untagged alternative would lose the reason for a duplicate.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Field {
+    Number(serde_json::Number),
+    Object(#[serde(deserialize_with = "pairs")] Vec<(String, Field)>),
+    Array(Vec<Field>),
+    Text(String),
+    Bool(bool),
+    Null,
+}
+
+fn pairs<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<(String, Field)>, D::Error> {
+    struct Object;
+
+    impl<'de> Visitor<'de> for Object {
+        type Value = Vec<(String, Field)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = Vec::new();
+            while let Some(pair) = map.next_entry()? {
+                fields.push(pair);
+            }
+            Ok(fields)
+        }
+    }
+
+    decoder.deserialize_map(Object)
+}
+
+impl Field {
+    fn checked(self, prefixed: bool) -> Result<Value, String> {
+        let original = |mut s: String| {
+            if prefixed {
+                s.remove(0);
+            }
+            s
+        };
+
+        Ok(match self {
+            Field::Number(n) => Value::Number(n),
+            Field::Bool(b) => Value::Bool(b),
+            Field::Text(s) => Value::String(original(s)),
+            Field::Null => Value::Null,
+            Field::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| item.checked(prefixed))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Field::Object(fields) => {
+                let mut object = serde_json::Map::new();
+                for (key, field) in fields {
+                    if object
+                        .insert(original(key), field.checked(prefixed)?)
+                        .is_some()
+                    {
+                        return Err("duplicate JSON field".into());
+                    }
+                }
+                Value::Object(object)
+            }
+        })
+    }
+}
+
+pub(crate) fn json_value(text: &str) -> Result<Value, String> {
+    // With arbitrary precision serde_json passes a number to serde as a
+    // single-entry map. Namespace real strings before deserialization so
+    // user keys, including escaped ones, cannot impersonate that map.
+    let prefixed = text.contains('$') || text.contains(r"\u");
+    let mut protected = String::new();
+    if prefixed {
+        let mut quoted = false;
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            protected.push(ch);
+            if quoted && ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    protected.push(escaped);
+                }
+            } else if ch == '"' {
+                quoted = !quoted;
+                if quoted {
+                    protected.push('_');
+                }
+            }
+        }
+    }
+
+    serde_json::from_str::<Field>(if prefixed { &protected } else { text })
+        .map_err(|_| "malformed JSON")?
+        .checked(prefixed)
 }

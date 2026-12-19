@@ -242,9 +242,6 @@ impl Manifest {
                     let owner = crate::app::receipt::attempt_owner(id, key, *device, *inode);
                     *sha256 == crate::app::receipt::digest(owner.as_bytes())
                 }
-                // Earlier format-5 builds only published a result. The scan
-                // has already verified its checksum, run ID and attempt key.
-                None => self.paths.contains_key(&path.join("result")),
                 _ => false,
             };
             if !valid {

@@ -16,6 +16,9 @@ pub(super) fn render(data: &Value, preview: bool) -> String {
     let runs = data["runs"].as_array().unwrap();
 
     for row in runs {
+        if preview && let Some(warning) = row["preserve"].as_str() {
+            writeln!(text, "{warning}").unwrap();
+        }
         let action = match (preview, row["recovery"] == true) {
             (true, false) => "Удалить",
             (true, true) => "Удалить остатки",

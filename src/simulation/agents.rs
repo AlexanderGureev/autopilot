@@ -34,7 +34,7 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
             ),
         ]),
     )?
-    .plan("/simulation".into(), "report", None)
+    .plan("/simulation".into(), "report", &[])
     .map_err(String::from)
 }
 
@@ -862,7 +862,7 @@ fn assignments() -> Result<(), String> {
         ("impl", "skill", "other"),
     ] {
         let project = format!(
-            r#"version=1
+            r#"version=2
 [operations."work@1"]
 kind="agent"
 executor="codex"
@@ -879,7 +879,7 @@ uses="work@1"
         let plan = Catalog::read(&project, &Map::from([("work".into(), graph)]))?.plan(
             "/simulation".into(),
             "work",
-            None,
+            &[],
         )?;
 
         let Operation::Agent { task, .. } = &plan.definitions["work@1"].operation else {
@@ -929,7 +929,7 @@ uses="work@1"
 
 fn external(seed: u64) -> Result<Session, String> {
     assignments()?;
-    let project = r#"version=1
+    let project = r#"version=2
 [operations."write@1"]
 kind="external"
 argv=["write"]
@@ -982,7 +982,7 @@ inputs.text={from="write.summary"}
     let plan = Catalog::read(&project, &Map::from([("external".into(), graph)]))?.plan(
         "/simulation".into(),
         "external",
-        None,
+        &[],
     )?;
     let mut s = Session::new(plan);
     send(
@@ -1060,7 +1060,7 @@ inputs.text={from="write.summary"}
 }
 
 fn nested_failure() -> Result<(), String> {
-    let project = r#"version=1
+    let project = r#"version=2
 [execution]
 maxParallel=2
 [notifications]
@@ -1099,7 +1099,7 @@ text={from="optional.text"}
             ("inner".into(), inner.into()),
         ]),
     )?;
-    let mut s = Session::new(c.plan("/simulation".into(), "outer", None)?);
+    let mut s = Session::new(c.plan("/simulation".into(), "outer", &[])?);
     send(
         &mut s,
         Event::Begin {
@@ -1133,7 +1133,7 @@ text={from="optional.text"}
 }
 
 fn rejected_call_input() -> Result<(), String> {
-    let project = r#"version=1
+    let project = r#"version=2
 [operations."produce@1"]
 kind="external"
 argv=["producer"]
@@ -1169,7 +1169,7 @@ inputs.arg={from="start.text"}
             ("outer".into(), outer.into()),
         ]),
     )?;
-    let mut session = Session::new(catalog.plan("/simulation".into(), "outer", None)?);
+    let mut session = Session::new(catalog.plan("/simulation".into(), "outer", &[])?);
     send(
         &mut session,
         Event::Begin {
@@ -1317,7 +1317,7 @@ fn observers(plan: Plan) -> Result<(), String> {
 fn operator() -> Result<Session, String> {
     nested_failure()?;
     rejected_call_input()?;
-    let config = r#"version=1
+    let config = r#"version=2
 [notifications]
 channels=["terminal"]
 [operations."ask@1"]
@@ -1326,15 +1326,15 @@ argv=["ask"]
 "#;
     let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
     let c = Catalog::read(config, &Map::from([("question".into(), graph.into())]))?;
-    clients(c.plan("/simulation".into(), "question", None)?)?;
-    observers(c.plan("/simulation".into(), "question", None)?)?;
+    clients(c.plan("/simulation".into(), "question", &[])?)?;
+    observers(c.plan("/simulation".into(), "question", &[])?)?;
     let three =
         format!("{graph}\n[[nodes]]\nid='b'\nuses='ask@1'\n[[nodes]]\nid='c'\nuses='ask@1'");
     let catalog = Catalog::read(
-        &config.replace("version=1", "version=1\n[execution]\nmaxParallel=3"),
+        &config.replace("version=2", "version=2\n[execution]\nmaxParallel=3"),
         &Map::from([("three".into(), three)]),
     )?;
-    let mut multi = Session::new(catalog.plan("/simulation".into(), "three", None)?);
+    let mut multi = Session::new(catalog.plan("/simulation".into(), "three", &[])?);
     send(&mut multi, Event::Begin { run_id: "r".into() })?;
     for id in ["ask", "b", "c"] {
         respond(&mut multi, id, Outcome::Blocked { message: id.into() })?;
@@ -1450,7 +1450,7 @@ argv=["ask"]
 
     let schema = config.to_owned() + "outputs.value={type='string'}\n";
     let schema = Catalog::read(&schema, &Map::from([("question".into(), graph.into())]))?;
-    let mut retry = Session::new(schema.plan("/simulation".into(), "question", None)?);
+    let mut retry = Session::new(schema.plan("/simulation".into(), "question", &[])?);
     send(
         &mut retry,
         Event::Begin {
@@ -1508,7 +1508,7 @@ argv=["ask"]
             && retry.report() == before
     );
 
-    let mut concurrent = Session::new(c.plan("/simulation".into(), "question", None)?);
+    let mut concurrent = Session::new(c.plan("/simulation".into(), "question", &[])?);
     let mut db = super::Memory::snapshot(&concurrent);
     db.answer_during_notification = Some("owner".into());
     let mut runtime = super::Simulation {
@@ -1719,7 +1719,7 @@ fn attempt_timeout() -> Result<Session, String> {
     use super::{Memory, Reply, Simulation};
     use crate::app::{Intent, ProgramStart, Status};
 
-    let project = r#"version=1
+    let project = r#"version=2
 [execution]
 maxParallel=2
 maxRetries=2
@@ -1753,7 +1753,7 @@ timeout="1s"
 "#;
     let compile = |graph: &str| -> Result<Plan, String> {
         Catalog::read(project, &Map::from([("work".into(), graph.into())]))?
-            .plan("/simulation".into(), "work", None)
+            .plan("/simulation".into(), "work", &[])
             .map_err(String::from)
     };
     for bad in ["0s", "01m", "1", "1ms", "18446744073709551615h"] {
@@ -1957,7 +1957,7 @@ timeout="1s"
 
 fn changed_path() -> Result<(), String> {
     let catalog = Catalog::read(
-        r#"version=1
+        r#"version=2
 [operations."write@1"]
 kind="agent"
 executor="fixture"
@@ -1968,7 +1968,7 @@ instruction="editor"
             "version=1\n[[nodes]]\nid='write'\nuses='write@1'".into(),
         )]),
     )?;
-    let mut s = Session::new(catalog.plan("/simulation".into(), "one", None)?);
+    let mut s = Session::new(catalog.plan("/simulation".into(), "one", &[])?);
     // A driver can die after saving an unavailable program and before
     // submitting anything. There is no process receipt to read.
     let mut absent = Session::new(s.plan.clone());

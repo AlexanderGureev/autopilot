@@ -1,9 +1,12 @@
 use std::fs;
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, Error};
 use std::path::Path;
 
 use super::{Reservation, git, key};
-use crate::app::{receipt, runs::Entry};
+use crate::app::{
+    receipt,
+    runs::{Entry, Scope},
+};
 
 // No branch selection, index refresh or worktree pruning. A registration
 // still matters if the checkout or its .git file has already disappeared.
@@ -12,14 +15,11 @@ pub(crate) fn check(entry: &Entry, materials: &Path, recovery: bool) -> Result<(
     let root = Path::new(&a.workspace);
     let id = &a.id;
     let problem = "Проверьте git worktree list, служебные ссылки и материалы Git";
-    let repository = root.ancestors().any(
-        |p| !matches!(p.join(".git").symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound),
-    );
-    if a.queue || repository {
+    if let Scope::Git(target) = &a.scope {
         let read = |args: &[&str]| git(root, args).map_err(|_| problem.to_owned());
-        if a.queue && read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])? != a.root
-        {
-            return Err(format!("Репозиторий изменился. {problem}"));
+        let pinned = super::check_base(root, id, target)?;
+        if !recovery && !pinned {
+            return Err(format!("Утрачена база {}. {problem}", target.base));
         }
 
         let original = materials.with_file_name(id);
@@ -48,7 +48,7 @@ pub(crate) fn check(entry: &Entry, materials: &Path, recovery: bool) -> Result<(
     // After commit the exact marker set is covered by the receipt. Some
     // of those files can already be gone, including the matching pairs.
     if !recovery {
-        markers(materials, id, a.queue).map_err(|_| problem.to_owned())?;
+        markers(materials, id, &a.scope).map_err(|_| problem.to_owned())?;
     }
     Ok(())
 }
@@ -57,11 +57,11 @@ fn object(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn markers(root: &Path, id: &str, queue: bool) -> io::Result<()> {
+fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
     let invalid = || Error::other("unconfirmed Git materials");
     for item in fs::read_dir(root.join("git"))? {
         let item = item?;
-        if !queue || !item.file_type()?.is_file() {
+        if !matches!(scope, Scope::Git(_)) || !item.file_type()?.is_file() {
             return Err(invalid());
         }
         type Skip = serde::de::IgnoredAny;
@@ -72,9 +72,12 @@ fn markers(root: &Path, id: &str, queue: bool) -> io::Result<()> {
         }
     }
 
+    if matches!(scope, Scope::Local) {
+        return crate::app::materials::check_local(root, id);
+    }
     for item in fs::read_dir(root.join("work"))? {
         let item = item?;
-        if !queue || !item.file_type()?.is_dir() {
+        if !matches!(scope, Scope::Git(_)) || !item.file_type()?.is_dir() {
             return Err(invalid());
         }
         let folder = item.path();
@@ -141,6 +144,26 @@ fn markers(root: &Path, id: &str, queue: bool) -> io::Result<()> {
                 return Err(invalid());
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn release(entry: &Entry) -> Result<(), String> {
+    let a = &entry.address;
+    let root = Path::new(&a.workspace);
+    if let Scope::Git(target) = &a.scope
+        && super::check_base(root, &a.id, target)?
+    {
+        git(
+            root,
+            &[
+                "update-ref",
+                "--no-deref",
+                "-d",
+                &super::base_ref(&a.id),
+                &target.base,
+            ],
+        )?;
     }
     Ok(())
 }

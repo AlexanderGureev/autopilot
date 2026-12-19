@@ -530,12 +530,7 @@ pub(crate) fn validate(
     answers: &Map<String>,
     deliveries: &Map<Map<String>>,
 ) -> Result<(), String> {
-    let Some(spec) = q
-        .jobs
-        .iter()
-        .find(|j| j.job_id == job)
-        .and_then(|j| j.spec.as_ref())
-    else {
+    let Some(spec) = q.editions.get(job) else {
         return Ok(());
     };
     let dir = spec.path.rsplit_once('/').unwrap().0;

@@ -74,7 +74,7 @@ fn pipes(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
         r#"
-version = 1
+version = 2
 [operations."foreign@1"]
 kind = "external"
 argv = ["/usr/bin/perl", "runner.pl", "two words", "$(touch unexpected)", ""]
@@ -157,7 +157,7 @@ fn cancel(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
         r#"
-version = 1
+version = 2
 [operations."stop@1"]
 kind = "command"
 argv = ["/usr/bin/perl", "stop.pl"]
@@ -263,7 +263,7 @@ fn pending_cancel(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
         r#"
-version=1
+version=2
 [execution]
 maxParallel=2
 [operations."interrupt@1"]
@@ -310,6 +310,12 @@ after=["A"]
 
 fn controls() {
     let dir = Sandbox::new();
+    dir.copy("examples/checks");
+    assert_eq!(
+        dir.cli(&["available"], 2)["error"]["code"],
+        "invalid_request"
+    );
+    dir.copy("examples/development");
     assert_eq!(dir.cli(&["available"], 1)["error"]["code"], "missing_tool");
     cancel(&Sandbox::new());
     pending_cancel(&Sandbox::new());
@@ -495,7 +501,7 @@ fn agents(dir: &Sandbox) {
     }
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [execution]
 maxParallel=2
 [operations."a@1"]
@@ -659,7 +665,7 @@ uses="b@1"
 
 fn article(dir: &Sandbox) {
     dir.copy("examples/article");
-    let project = r#"version=1
+    let project = r#"version=2
 [execution]
 maxParallel=2
 [operations."project.write@1"]
@@ -772,9 +778,10 @@ fn sqlite(dir: &Sandbox) {
     delivery::crash(&Sandbox::new());
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."action@1"]
-kind="command"
+kind="external"
+inputs.topic={type="string"}
 argv=["/usr/bin/perl","step.pl"]
 "#,
     );
@@ -785,15 +792,18 @@ inputs=["topic"]
 [[nodes]]
 id="first"
 uses="action@1"
+inputs.topic={from="input.topic"}
 [[nodes]]
 id="second"
 uses="action@1"
+inputs.topic={from="input.topic"}
 after=["first"]
 "#,
     );
     dir.write(
         "step.pl",
         r#"
+my $input = <STDIN>;
 open(my $f,">>","trace") or die;
 print $f "start\n";
 close $f;
@@ -801,9 +811,10 @@ open(my $d,">","directory") or die;
 print $d $ENV{AUTOPILOT_OUTPUT_DIR};
 close $d;
 until (-f "finish") {select undef,undef,undef,0.02}
+print '{"status":"completed","message":"ok"}';
 "#,
     );
-    let args = ["run", "--workflow", "crash", "--input", "x"];
+    let args = ["run", "--workflow", "crash", "--input", "topic=x"];
     let mut active = dir.start(&args);
 
     let root = dir.root.path();
@@ -812,7 +823,7 @@ until (-f "finish") {select undef,undef,undef,0.02}
     let id = status["runId"].as_str().unwrap();
     assert!(status["data"]["live"].as_bool().unwrap());
     assert_eq!(dir.cli(&args, 3)["runId"], id);
-    let conflict = dir.cli(&["run", "--workflow", "crash", "--input", "y"], 2);
+    let conflict = dir.cli(&["run", "--workflow", "crash", "--input", "topic=y"], 2);
     assert!(conflict["error"]["message"].as_str().unwrap().contains(id));
 
     let database = dir.home.path().join(".local/state/autopilot/runs.sqlite3");
@@ -881,6 +892,8 @@ until (-f "finish") {select undef,undef,undef,0.02}
     assert!(
         dir.start(&[
             "events",
+            "--run",
+            id,
             "--since",
             &done["data"]["cursor"].to_string(),
             "--json"
@@ -888,9 +901,10 @@ until (-f "finish") {select undef,undef,undef,0.02}
         .wait(0)
         .is_empty()
     );
-    dir.cli(&["inspect", "second"], 0);
-    dir.cli(&["inspect", "1"], 0);
-    dir.cli(&["logs", "first", "--tail", "1"], 0);
+    assert_eq!(dir.cli(&["status"], 2)["error"]["code"], "invalid_project");
+    dir.cli(&["inspect", "second", "--run", id], 0);
+    dir.cli(&["inspect", "1", "--run", id], 0);
+    dir.cli(&["logs", "first", "--tail", "1", "--run", id], 0);
     assert_eq!(dir.cli(&["status", "--run", id], 0), done);
 
     for corrupt in [false, true] {
@@ -917,7 +931,7 @@ until (-f "finish") {select undef,undef,undef,0.02}
 fn control(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [execution]
 maxParallel=2
 [operations."action@1"]
@@ -1010,7 +1024,7 @@ until (-f "finish") {select undef,undef,undef,0.01}
 fn damaged_material(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."make@1"]
 kind="external"
 argv=["/usr/bin/perl","make.pl"]
@@ -1093,7 +1107,7 @@ inputs.file={from="approve.subject"}
 fn orphan(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."one@1"]
 kind="command"
 argv=["/usr/bin/perl","orphan.pl"]
@@ -1232,7 +1246,7 @@ print '{"type":"result","session_id":"shared","structured_output":{"status":"com
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."provider@1"]
 kind="agent"
 executor="claude"
@@ -1500,7 +1514,7 @@ if ($ARGV[0] eq "--help") {
     .unwrap();
     dir.write(
         "autopilot.toml",
-        "version=1\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='ask'",
+        "version=2\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='ask'",
     );
     dir.write(
         "workflows/w.toml",
@@ -1548,7 +1562,7 @@ print '{"status":"completed","message":"ok","outputs":{"text":"submitted"}}';
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    dir.write("autopilot.toml",r#"version=1
+    dir.write("autopilot.toml",r#"version=2
 [operations."write@1"]
 kind="external"
 argv=["./writer"]
@@ -1599,7 +1613,7 @@ fn stalled_terminal(dir: &Sandbox) {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::{Command, Stdio};
 
-    dir.write("autopilot.toml",r#"version=1
+    dir.write("autopilot.toml",r#"version=2
 [notifications]
 channels=["terminal"]
 [operations."hold@1"]

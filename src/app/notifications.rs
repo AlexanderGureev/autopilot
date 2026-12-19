@@ -77,8 +77,7 @@ impl Session {
                         notices.push(notice(node, NoticeKind::Failed))
                     }
                     Status::Blocked { .. }
-                        if self.primary_block(next, node)
-                            && (next.obstacle(node) || next.replaced(self.plan.job(node))) =>
+                        if self.primary_block(next, node) && next.obstacle(node) =>
                     {
                         notices.push(notice(node, NoticeKind::Obstacle))
                     }

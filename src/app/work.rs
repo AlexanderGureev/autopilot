@@ -35,6 +35,7 @@ pub(crate) trait Programs {
 
 pub(crate) struct Environment<R, G> {
     processes: R,
+    root: std::path::PathBuf,
     git: G,
     queue: Option<Arc<super::Queue>>,
     worker: GitWorker,
@@ -47,9 +48,10 @@ struct GitWorker {
 }
 
 impl<R, G> Environment<R, G> {
-    pub fn new(processes: R, git: G) -> Self {
+    pub fn new(processes: R, root: std::path::PathBuf, git: G) -> Self {
         Self {
             processes,
+            root,
             git,
             queue: None,
             worker: GitWorker { working: None },
@@ -66,9 +68,16 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         super::now()
     }
 
-    fn site(&self, plan: &Plan, action: &Action) -> Result<Site, String> {
+    fn site(&self, plan: &Plan, action: &Action, previous: Option<&str>) -> Result<Site, String> {
         let (workspace, identity) = if action.work.is_some() {
             self.git.path(plan, action)?
+        } else if plan.queue.is_some() {
+            let generation =
+                super::steps::generation(plan, &action.node_id).ok_or("missing job")?;
+            let (path, identity) =
+                super::materials::local(&self.root, &action.job_id, generation, previous)
+                    .map_err(|e| e.to_string())?;
+            (path, Some(identity))
         } else {
             let identity = super::receipt::identity(std::path::Path::new(&plan.workspace))
                 .map_err(|e| e.to_string())?;
@@ -78,7 +87,11 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
             Launch::Git { identity }
         } else {
             runs::launch(
-                &workspace,
+                if action.work.is_some() {
+                    &workspace
+                } else {
+                    &plan.workspace
+                },
                 identity.ok_or("workspace identity required")?,
                 action,
                 |key| self.processes.program(key),
@@ -285,12 +298,7 @@ pub(crate) struct Inspection<'a> {
 
 impl Inspection<'_> {
     fn spec(&self) -> Option<&super::Edition> {
-        self.queue
-            .jobs
-            .iter()
-            .find(|j| j.job_id == self.job)?
-            .spec
-            .as_ref()
+        self.queue.editions.get(self.job)
     }
 
     pub fn validate_changes(

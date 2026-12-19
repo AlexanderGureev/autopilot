@@ -81,10 +81,7 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
     ];
     match &plan.queue {
         Some(q) => {
-            items.push(field(
-                "Ветка",
-                q.target.branch.trim_start_matches("refs/heads/"),
-            ));
+            items.push(field("Среда", q.label().trim_start_matches("refs/heads/")));
             items.push(field("Версия очереди", q.revision.to_string()));
         }
         None => items.push(field("Процесс", &plan.workflow)),

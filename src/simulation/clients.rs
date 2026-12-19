@@ -1,3 +1,4 @@
+use crate::app::WriteCheck;
 // Two independent front ends open the same in-memory journal. The real
 // operator still selects the address, checks rights and commits each change.
 use std::cell::RefCell;
@@ -19,15 +20,17 @@ struct Client<'a> {
     journal: &'a RefCell<Memory>,
     build: &'a Build,
     root: &'a str,
+    project: &'a Plan,
     executor: bool,
 }
 
 impl<'a> Client<'a> {
-    fn new(journal: &'a RefCell<Memory>, build: &'a Build, root: &'a str) -> Self {
+    fn new(journal: &'a RefCell<Memory>, build: &'a Build, project: &'a Plan) -> Self {
         Self {
             journal,
             build,
-            root,
+            root: &project.workspace,
+            project,
             executor: false,
         }
     }
@@ -56,7 +59,7 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
         version: "local".into(),
         sha256: "fixture".into(),
     };
-    let cli = Client::new(&store, &build, &session.plan.workspace);
+    let cli = Client::new(&store, &build, &session.plan);
     let screen = Client { ..cli };
     let key = session
         .state
@@ -118,7 +121,7 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
         version: "local".into(),
         sha256: "fixture".into(),
     };
-    let cli = Client::new(&store, &build, &session.plan.workspace);
+    let cli = Client::new(&store, &build, &session.plan);
     let screen = Client { ..cli };
     let revision = session.plan.queue.as_ref().unwrap().revision;
     let first = |id: &str| Change::Move {
@@ -170,11 +173,11 @@ impl Storage for Client<'_> {
         version: usize,
         record: &Record,
         closed: bool,
-        interrupted: Option<&mut dyn FnMut() -> bool>,
+        check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
         self.journal
             .borrow_mut()
-            .append(id, plan, version, record, closed, interrupted)
+            .append(id, plan, version, record, closed, check)
     }
 }
 
@@ -187,9 +190,7 @@ impl Registry for Client<'_> {
         let address = Address {
             id: ID.into(),
             workspace: s.plan.workspace.clone(),
-            queue: s.plan.queue.is_some(),
-            root: s.plan.scope().into(),
-            workflow: s.plan.scope_key().into(),
+            scope: s.plan.scope(),
             build: self.build.clone(),
         };
         Ok(vec![Entry {
@@ -283,24 +284,28 @@ impl Host for Client<'_> {
     }
 
     fn catalog(&self) -> Result<Catalog, Error> {
-        let plan = &self.journal.borrow().plan;
-        let source = &plan.queue.as_ref().unwrap().catalog;
+        let source = self.sources()?;
         Catalog::read(&source.project, &source.workflows).map_err(Error::Project)
     }
 
-    fn discover(&self, _: &str) -> Result<Option<Target>, Error> {
-        Ok(self
-            .journal
-            .borrow()
-            .plan
-            .queue
-            .as_ref()
-            .map(|q| q.target.clone()))
+    fn queue_workspace(&self) -> Result<crate::app::QueueWorkspace, Error> {
+        Ok(self.project.execution.queue_workspace)
     }
 
-    fn scope(&self, root: &str) -> Result<Target, Error> {
-        self.discover(root)?
+    fn sources(&self) -> Result<crate::app::Sources, Error> {
+        Ok(self.project.queue.as_ref().unwrap().catalog.clone())
+    }
+
+    fn scope(&self, _: &str) -> Result<Target, Error> {
+        self.project
+            .queue
+            .as_ref()
+            .and_then(|q| q.target.clone())
             .ok_or_else(|| Error::Git("no target".into()))
+    }
+
+    fn ensure_base(&self, _: &str, _: &str, _: &Target) -> Result<(), Error> {
+        Ok(())
     }
 
     fn inventory(&self, _: &Catalog, _: &Target) -> Result<Inventory, Error> {

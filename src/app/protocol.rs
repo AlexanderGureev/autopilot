@@ -1,11 +1,6 @@
-use schemars::JsonSchema;
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{MapAccess, Visitor},
-};
-use std::fmt;
-
 use crate::core::{Action, Diagnostics, Event, Feedback, Map, Operation, Outcome, Turn, Values};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const RESPONSE: usize = 8 * 1024 * 1024;
@@ -70,72 +65,12 @@ pub(crate) enum Response {
     },
 }
 
-// Keep pairs until the complete JSON has been decoded. An error raised
-// inside an untagged alternative would lose the reason for a duplicate.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Field {
-    Number(serde_json::Number),
-    Object(#[serde(deserialize_with = "pairs")] Vec<(String, Field)>),
-    Array(Vec<Field>),
-    Text(String),
-    Bool(bool),
-    Null,
-}
-
-fn pairs<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<(String, Field)>, D::Error> {
-    struct Object;
-
-    impl<'de> Visitor<'de> for Object {
-        type Value = Vec<(String, Field)>;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut fields = Vec::new();
-            while let Some(pair) = map.next_entry()? {
-                fields.push(pair);
-            }
-            Ok(fields)
-        }
-    }
-
-    decoder.deserialize_map(Object)
-}
-
-impl Field {
-    fn checked(self) -> Result<Value, String> {
-        Ok(match self {
-            Field::Number(n) => Value::Number(n),
-            Field::Bool(b) => Value::Bool(b),
-            Field::Text(s) => Value::String(s),
-            Field::Null => Value::Null,
-            Field::Array(items) => Value::Array(
-                items
-                    .into_iter()
-                    .map(Self::checked)
-                    .collect::<Result<_, _>>()?,
-            ),
-            Field::Object(fields) => {
-                let mut object = serde_json::Map::new();
-                for (key, field) in fields {
-                    if object.insert(key, field.checked()?).is_some() {
-                        return Err("duplicate JSON field".into());
-                    }
-                }
-                Value::Object(object)
-            }
-        })
-    }
-}
-
 pub(crate) fn object(text: &str) -> Result<Value, String> {
-    let mut decoder = serde_json::Deserializer::from_str(text);
-    let fields = pairs(&mut decoder).map_err(|_| "malformed JSON object")?;
-    decoder.end().map_err(|_| "unexpected trailing JSON")?;
-    Field::Object(fields).checked()
+    let value = crate::core::json_value(text)?;
+    if !value.is_object() {
+        return Err("expected JSON object".into());
+    }
+    Ok(value)
 }
 
 pub(crate) fn request(workspace: &str, run_id: &str, action: &Action) -> Option<Vec<u8>> {

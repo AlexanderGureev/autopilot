@@ -6,11 +6,11 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 
 - **Точка входа, CLI и TUI** — `src/main.rs`, `src/cli.rs`, `src/cli/`.
 - **Управление, чтение и ошибки** — `src/app/control.rs`, `src/app/reading.rs`, `src/app/error.rs`. Путь команды — `docs/architecture.md`.
-- **Исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`.
+- **Область запуска, исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`.
 - **Компиляция графа и очереди** — `src/core/compiler.rs`, `src/core/queue.rs`. Выбор работы — `src/core/scheduler.rs`.
 - **Переходы и состояние запуска** — `src/core/engine.rs`, `src/core/engine/state.rs`. Правило процесса разработки — `src/core/development.rs`, подключение в `src/main.rs`.
 - **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Регистрация в `src/main.rs`.
-- **Материалы и квитанции, Git и SQLite** — `src/app/receipt.rs`, `src/git.rs`, `src/git/`, `src/storage.rs`, `src/storage/`.
+- **Материалы, каталоги local и квитанции, Git и SQLite** — `src/app/materials.rs`, `src/app/receipt.rs`, `src/git.rs`, `src/git/`, `src/storage.rs`, `src/storage/`.
 - **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`.
 - **Примеры и руководство** — `examples/`, `docs/`.
 - **Проверки, сборка и публикация** — `tools/`, `.github/workflows/`.

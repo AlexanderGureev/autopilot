@@ -137,11 +137,6 @@ impl Session {
             Some(
                 "Ошибка зафиксированного входа или обязательного выхода. Повтор с тем же входом не поможет. Оператору нужен исправленный план.",
             )
-        } else if item["jobId"]
-            .as_str()
-            .is_some_and(|job| self.state.replaced(job))
-        {
-            Some("Назначение отозвано. Оператору нужно заменить или удалить задачу.")
         } else if node.is_some_and(|id| self.state.obstacle(id)) {
             Some("Оператору нужно устранить препятствие и продолжить запуск.")
         } else {
@@ -388,14 +383,14 @@ impl Session {
                 summary["build"] = json!(build);
             }
         }
-        if let Some(q) = &self.plan.queue {
-            summary["planVersion"] = json!(q.revision);
+        if self.plan.queue.is_some() {
             let mut queue = self.queue_data();
             for key in ["jobs", "audits"] {
                 for job in queue[key].as_array_mut().unwrap() {
                     let fields = job.as_object_mut().unwrap();
-                    fields.remove("input");
-                    fields.remove("inputs");
+                    if key == "audits" {
+                        fields.remove("inputs");
+                    }
                     let p = self.progress(
                         job["jobId"].as_str(),
                         &attention,
@@ -458,6 +453,7 @@ impl Session {
         data["workspace"] = json!(self.plan.workspace);
         if let Some(q) = &self.plan.queue {
             data["target"] = json!(q.target);
+            data["queueWorkspace"] = json!(self.plan.execution.queue_workspace);
         }
 
         if self.closed() {

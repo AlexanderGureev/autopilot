@@ -1,14 +1,14 @@
-version = 1
+version = 2
 
 [source]
 adapter = "specs"
 directory = "spec/actual"
 
 [execution]
+queueWorkspace = "git"
 workflow = "implement"
 
 [git]
-target = "current"
 autoMerge = false
 
 [implementation]

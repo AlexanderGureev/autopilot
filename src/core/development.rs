@@ -66,10 +66,8 @@ pub(super) fn register(
     {
         return Err("expected source.adapter = specs and relative source.directory".into());
     }
-    if p.git.as_ref().is_some_and(|g| g.target != "current")
-        || p.milestones.iter().any(|m| m.every == 0)
-    {
-        return Err("expected git.target = current and positive milestones.every".into());
+    if p.milestones.iter().any(|m| m.every == 0) {
+        return Err("expected positive milestones.every".into());
     }
     if let Some(Implementation {
         prepare, verify, ..
@@ -293,10 +291,8 @@ pub(super) fn routes(plan: &Plan, q: &mut Queue) {
         };
         route.retain(|p| match p {
             CheckCriteria => q
-                .jobs
-                .iter()
-                .find(|j| j.job_id == plan.job(id))
-                .and_then(|j| j.spec.as_ref())
+                .editions
+                .get(plan.job(id))
                 .is_some_and(|s| !s.owner_criteria.is_empty()),
             Prepare => prepare,
             PrepareResolve => prepare && q.resolve.is_some(),
@@ -316,7 +312,7 @@ pub(super) fn initial<'a>(
     attempt: usize,
 ) -> Option<Work> {
     let q = plan.queue.as_ref()?;
-    let phase = q.routes[id][0];
+    let phase = q.routes.get(id)?[0];
     let job = plan.job(id);
     let mut work = Work {
         phase,
@@ -331,26 +327,25 @@ pub(super) fn initial<'a>(
         tree: String::new(),
         detail: String::new(),
     };
-    if let Some(spec) = q
+    if let Some(source) = q
         .jobs
         .iter()
         .find(|j| j.job_id == job)
-        .and_then(|j| j.spec.as_ref())
+        .and_then(|j| j.source.as_ref())
     {
-        for dep in &spec.dependencies {
-            if let Some(prior) = q.jobs.iter().find(|j| j.spec_id() == Some(dep.as_str()))
-                && !spec.archived.contains_key(dep)
-            {
-                let delivered = &q.chains[&prior.job_id].deliver;
-                work.dependencies
-                    .insert(dep.clone(), workspace(delivered).candidate.clone());
-            }
+        for key in &source.requires {
+            let producer = q.producer(key).expect("compiled dependency");
+            let delivered = &q.chains[producer].deliver;
+            work.dependencies
+                .insert(key.clone(), workspace(delivered).candidate.clone());
         }
     }
     if phase == Checkout {
         if let Some(audit) = q.audits.get(job) {
             let last = &q.chains[audit.group.last().unwrap()].deliver;
             work.base = workspace(last).candidate.clone();
+        } else if !q.chains.contains_key(job) {
+            work.base = q.git().base.clone();
         }
         return Some(work);
     }
@@ -428,7 +423,7 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                     "{}: {why}. Исправьте без коммита и подтвердите сверку.",
                     w.slot
                 ),
-                approved: Some(w),
+                approved: w,
             }
         }
     };
@@ -451,19 +446,18 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                     revision: format!("{},{}", w.target, w.candidate),
                     message: format!(
                         "После обрыва затронутые файлы и индекс совпадают с {}. Подтвердить завершение обновления ссылки {} с {} без записи в файлы?",
-                        w.candidate, q.target.branch, w.target
+                        w.candidate,
+                        q.git().branch,
+                        w.target
                     ),
-                    approved: Some(Work {
+                    approved: Work {
                         phase: FinishUpdate,
                         ..w
-                    }),
+                    },
                 },
-                Fact::Changed(message) => Next::Approval {
-                    subject: "replace-assignment".into(),
-                    revision: action.attempt_id.clone(),
-                    message: format!("{message}. Завершить прежнее назначение без приёмки?"),
-                    approved: None,
-                },
+                Fact::Changed(message) => Next::Wait(format!(
+                    "{message}. Восстановите назначенные материалы и продолжите запуск или закройте его и создайте новую очередь от исправленной базы."
+                )),
                 Fact::Obstacle(reason) => Next::Wait(reason.clone()),
                 Fact::Defect(reason) => repair(reason.clone()),
                 Fact::Moved(_) => Next::Invalidate(chain().candidate.clone()),
@@ -556,7 +550,7 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
         Confirm => completed("commit", &w.candidate, message),
         CheckCriteria => {
             let assignment = q.jobs.iter().find(|j| j.job_id == job).unwrap();
-            let spec = assignment.spec.as_ref().unwrap();
+            let spec = &q.editions[job];
 
             Next::Approval {
                 subject: "accept-criteria".into(),
@@ -571,10 +565,10 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                     w.target,
                     spec.owner_criteria.join("\n")
                 ),
-                approved: Some(Work {
+                approved: Work {
                     phase: CheckTarget,
                     ..w
-                }),
+                },
             }
         }
         CheckTarget if !q.auto_merge && w.target != w.candidate => Next::Approval {
@@ -582,12 +576,14 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
             revision: format!("{},{}", w.target, w.candidate),
             message: format!(
                 "Обновить {} с {} до {}?",
-                q.target.branch, w.target, w.candidate
+                q.git().branch,
+                w.target,
+                w.candidate
             ),
-            approved: Some(Work {
+            approved: Work {
                 phase: FastForward,
                 ..w
-            }),
+            },
         },
         CheckTarget => next(&w, FastForward),
         FastForward | FinishUpdate => Next::Finish(Outcome::Completed {

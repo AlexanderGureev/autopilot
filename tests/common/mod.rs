@@ -84,7 +84,7 @@ impl Sandbox {
 
         let envelope: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(envelope["command"], args[0]);
-        assert_eq!(envelope["version"], 1);
+        assert_eq!(envelope["version"], 2);
         assert_ne!(
             envelope.get("data").is_some(),
             envelope.get("error").is_some()

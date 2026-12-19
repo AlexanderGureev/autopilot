@@ -5,6 +5,7 @@ mod error;
 pub(crate) mod events;
 pub(crate) use error::{Error, WriteError};
 pub(crate) mod history;
+pub(crate) mod materials;
 mod notifications;
 pub(crate) mod protocol;
 pub(crate) mod queue;
@@ -20,6 +21,14 @@ use crate::core::{Mode, State, decide};
 pub(crate) use crate::core::{ProcessRule, transition};
 use std::time::Instant;
 
+#[derive(Default)]
+pub(crate) enum WriteCheck<'a> {
+    #[default]
+    None,
+    Interrupt(&'a mut dyn FnMut() -> bool),
+    Scope(&'a dyn Fn() -> Result<(), WriteError>),
+}
+
 pub(crate) trait Storage {
     fn read(&self, id: &str) -> Result<Session, String>;
     fn version(&self, id: &str) -> Result<usize, String>;
@@ -31,11 +40,12 @@ pub(crate) trait Storage {
         version: usize,
         record: &Record,
         closed: bool,
-        interrupted: Option<&mut dyn FnMut() -> bool>,
+        check: WriteCheck<'_>,
     ) -> Result<(), WriteError>;
 }
 
-pub(crate) const FORMAT: u32 = 5;
+pub(crate) const FORMAT: u32 = 6;
+pub(crate) const JSON_VERSION: u8 = 2;
 
 pub(crate) type Channel = fn(&str) -> Result<(), String>;
 
@@ -58,8 +68,8 @@ pub(crate) enum Delivery {
 pub(crate) use crate::core::{
     Action, Answer, Archive, Assignment, Catalog, Diagnostics, Edit, Edition, Event, Fact,
     InputSchema, Intent, Launch, Map, Material, Names, Operation, Outcome, Phase, Plan,
-    ProgramStart, Project, Queue, Record, Resolved, Site, Status, Target, Task as AgentTask, Turn,
-    Work, Workflow, example,
+    ProgramStart, Project, Queue, QueueWorkspace, Record, Resolved, Site, Sources, Status, Target,
+    Task as AgentTask, Turn, Work, Workflow, example,
 };
 
 pub(crate) trait Recovery {
@@ -115,7 +125,7 @@ pub(crate) trait Runtime {
     }
 
     fn now(&self) -> Result<u64, String>;
-    fn site(&self, plan: &Plan, action: &Action) -> Result<Site, String>;
+    fn site(&self, plan: &Plan, action: &Action, previous: Option<&str>) -> Result<Site, String>;
     fn available(&self, _: &Action) -> bool {
         true
     }
@@ -315,7 +325,19 @@ impl Session {
         }
 
         let action = action.clone();
-        let site = runtime.site(&self.plan, &action).map_err(Error::Runtime)?;
+        let previous = if self.plan.queue.is_some() && action.work.is_none() {
+            self.current_attempts().find_map(|a| match &a.site?.launch {
+                Launch::Program { identity, .. } if a.action.job_id == action.job_id => {
+                    Some(identity.as_str())
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let site = runtime
+            .site(&self.plan, &action, previous)
+            .map_err(Error::Runtime)?;
         let now = runtime.now().map_err(Error::Runtime)?;
         match self.apply_checked(
             db,
@@ -325,7 +347,7 @@ impl Session {
                 site: site.clone(),
             },
             now,
-            Some(&mut || runtime.interrupted()),
+            WriteCheck::Interrupt(&mut || runtime.interrupted()),
         ) {
             Err(Error::Interrupted) => self.apply(db, id, Event::Stop, now)?,
 
@@ -420,7 +442,8 @@ impl Session {
         event: Event,
         now: u64,
     ) -> Result<(), Error> {
-        self.apply_checked(db, id, event, now, None).map(|_| ())
+        self.apply_checked(db, id, event, now, WriteCheck::None)
+            .map(|_| ())
     }
 
     fn apply_checked(
@@ -429,7 +452,7 @@ impl Session {
         id: &str,
         event: Event,
         now: u64,
-        mut interrupted: Option<&mut dyn FnMut() -> bool>,
+        mut check: WriteCheck<'_>,
     ) -> Result<Instant, Error> {
         loop {
             if self.state.redundant(&event)? || event == Event::Activity && !self.due(now) {
@@ -439,7 +462,7 @@ impl Session {
             let time = self.time().max(now);
             match self.commit(time, event.clone(), |plan, v, record, closed| {
                 db.storage
-                    .append(id, plan, v, record, closed, interrupted.take())
+                    .append(id, plan, v, record, closed, std::mem::take(&mut check))
             }) {
                 Err(Error::Conflict(_))
                     if !self.history.is_empty()
@@ -597,7 +620,7 @@ impl Session {
                 id,
                 command.clone(),
                 now,
-                Some(&mut || runtime.interrupted()),
+                WriteCheck::Interrupt(&mut || runtime.interrupted()),
             )?;
         } else {
             self.apply(db, id, command.clone(), now)?;

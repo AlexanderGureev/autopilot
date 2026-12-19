@@ -1,14 +1,14 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
+use crate::app::materials::{artifacts, copy};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
-use sha2::{Digest, Sha256};
 
 use crate::app::{Action, Map, Material};
 
-use crate::app::receipt::{FLAGS, hex, key, regular};
+use crate::app::receipt::{FLAGS, key, regular};
 
 pub(super) fn new_attempt(root: &Path, run: &str, attempt: &str) -> io::Result<PathBuf> {
     let key = key(attempt);
@@ -27,88 +27,6 @@ pub(super) fn new_attempt(root: &Path, run: &str, attempt: &str) -> io::Result<P
     dir.sync_all()?;
 
     Ok(root.join("attempts").join(key))
-}
-
-fn copy(mut source: File, mut dest: impl Write) -> io::Result<String> {
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-
-    loop {
-        let size = source.read(&mut buffer)?;
-        if size == 0 {
-            break;
-        }
-
-        hash.update(&buffer[..size]);
-        dest.write_all(&buffer[..size])?;
-    }
-
-    Ok(hex(&hash.finalize()))
-}
-
-fn artifacts(store: &Path) -> io::Result<File> {
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let root = open(store.parent().unwrap(), flags, Mode::empty())?;
-    Ok(File::from(openat(root, "artifacts", flags, Mode::empty())?))
-}
-
-pub(super) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result<String> {
-    let mut path = workspace.to_path_buf();
-    let invalid = || io::Error::other(format!("unsafe or changing artifact {relative:?}"));
-
-    for item in Path::new(relative).components() {
-        match item {
-            Component::Normal(name) => path.push(name),
-            Component::CurDir => continue,
-            _ => return Err(invalid()),
-        }
-        if path.symlink_metadata()?.is_symlink() {
-            return Err(invalid());
-        }
-    }
-
-    let open = || {
-        File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&path)
-    };
-    let source = open()?;
-    let before = source.metadata()?;
-    if !before.is_file() || !path.canonicalize()?.starts_with(workspace) {
-        return Err(invalid());
-    }
-
-    let dir = artifacts(store)?;
-    let temp = tempfile::NamedTempFile::new_in(store)?;
-    let version = copy(source, temp.as_file())?;
-    temp.as_file().sync_all()?;
-    let after = open()?.metadata()?;
-
-    if before.ino() != after.ino()
-        || before.dev() != after.dev()
-        || before.len() != after.len()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || before.modified()? != after.modified()?
-        || !path.canonicalize()?.starts_with(workspace)
-    {
-        return Err(invalid());
-    }
-
-    if let Err(e) = temp.persist_noclobber(store.join(&version)) {
-        if e.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(e.error);
-        }
-
-        let (existing, _) = regular(&dir, &version)?;
-        if copy(existing, io::sink())? != version {
-            return Err(io::Error::other(format!("artifact {version} changed")));
-        }
-    }
-
-    dir.sync_all()?;
-    Ok(version)
 }
 
 #[derive(Default)]

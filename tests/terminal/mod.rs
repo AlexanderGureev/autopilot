@@ -110,7 +110,7 @@ pub(super) fn interactive(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
         r#"
-version = 1
+version = 2
 [execution]
 maxParallel = 2
 [operations."build@1"]
@@ -374,7 +374,7 @@ pub(super) fn agents(dir: &Sandbox) {
 pub(super) fn backpressure(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."first@1"]
 kind="command"
 argv=["/bin/sh","-c","touch first; while test ! -e release; do sleep 0.05; done"]
@@ -426,7 +426,7 @@ pub(super) fn streams(dir: &Sandbox) {
     use std::fs;
     dir.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."script@1"]
 kind="command"
 argv=["/usr/bin/perl","script.pl","two words"]
@@ -805,16 +805,17 @@ pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
     for (definition, code) in [
         (project.to_owned(), "invalid_request"),
         (
-            project.replace("minLength = 40", "minLength = 'private-017'"),
-            "invalid_project",
+            project.replace("minLength = 40", "minLength = 1"),
+            "invalid_request",
         ),
     ] {
         dir.write("autopilot.toml", &definition);
-        let args = ["add", "--workflow", "report", "--input", marker];
+        let input = format!("topic={marker}");
+        let args = ["add", "--workflow", "report", "--input", &input];
         let json = dir.cli(&args, 2);
         let (_, plain) = dir.start(&args).streams(2);
         assert_eq!(json["error"]["code"], code);
-        assert_eq!(plain.trim_end(), json["error"]["message"]);
+        assert_eq!(plain.lines().last().unwrap(), json["error"]["message"]);
         write!(screen.input, ":{}", args.join(" ")).unwrap();
         screen.expect(marker);
         screen.input.write_all(b"\r").unwrap();

@@ -41,7 +41,7 @@ fn agent() -> Sandbox {
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    s.write("autopilot.toml","version=1\n[execution]\nmaxRetries=2\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='build'");
+    s.write("autopilot.toml","version=2\n[execution]\nmaxRetries=2\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='build'");
     s.write(
         "workflows/w.toml",
         "version=1\n[[nodes]]\nid='a'\nuses='a@1'\ntimeout='2s'",
@@ -250,7 +250,7 @@ fn blocked_input() {
     let s = Sandbox::new();
     s.write(
         "autopilot.toml",
-        r#"version=1
+        r#"version=2
 [operations."block@1"]
 kind="external"
 argv=["/usr/bin/perl","-e","open my $f,'>>','effect' or die; print $f 'once'; close $f; sleep 60"]

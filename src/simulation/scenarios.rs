@@ -5,6 +5,7 @@ use crate::app::{Catalog, Intent, Status};
 
 pub(crate) const NAMES: &[&str] = &[
     "queue",
+    "queue-jobs",
     "queue-notifications",
     "queue-control",
     "queue-review",
@@ -46,6 +47,12 @@ pub(crate) const NAMES: &[&str] = &[
 ];
 
 pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
+    if name == "queue-jobs" {
+        let mut report = super::jobs::run()?.report();
+        report["scenario"] = json!(name);
+        report["seed"] = json!(seed);
+        return Ok(report);
+    }
     if name.starts_with("queue") {
         return super::queue::run(name, seed);
     }
@@ -269,7 +276,7 @@ fn fixture(name: &str, seed: u64, sim: &mut Simulation) -> Result<super::Plan, S
     }
 
     Catalog::read(project, &files)?
-        .plan("/simulation".into(), workflow, None)
+        .plan("/simulation".into(), workflow, &[])
         .map_err(String::from)
 }
 

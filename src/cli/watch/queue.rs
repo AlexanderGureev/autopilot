@@ -188,7 +188,7 @@ impl Frame<'_> {
         context.spaces(2);
 
         for (key, name) in [
-            ("input", "Вход"),
+            ("inputs", "Входы"),
             ("dependencies", "После"),
             ("group", "Аудит"),
         ] {
@@ -371,7 +371,16 @@ impl Browser {
                     .queue
                     .as_ref()
                     .and_then(|q| q.jobs.iter().find(|j| j.job_id == graph.id))
-                    .and_then(|j| j.input.as_deref())
+                    .and_then(|j| {
+                        j.inputs.iter().find_map(|k| {
+                            frame
+                                .s
+                                .plan
+                                .inputs
+                                .get(&format!("{}/{k}", j.job_id))?
+                                .as_str()
+                        })
+                    })
                     .and_then(|s| s.lines().next())
                     && cell.left > 4
                 {

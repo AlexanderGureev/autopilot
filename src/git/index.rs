@@ -60,7 +60,7 @@ impl Index {
     fn staged(&self, ctx: &Attempt, args: &[&str]) -> Result<String, String> {
         let out = command(ctx.root)
             .env("GIT_DIR", &self.scratch)
-            .env("GIT_COMMON_DIR", &ctx.scope.queue.target.repository)
+            .env("GIT_COMMON_DIR", &ctx.scope.queue.git().repository)
             .env("GIT_INDEX_FILE", self.scratch.join("index"))
             .env("GIT_WORK_TREE", ctx.root)
             // Noninteractive Git keeps the advisory lease even if its parent dies.
@@ -166,7 +166,7 @@ impl Attempt<'_> {
         // A completed private checkout may have died before the rename.
         // Publish only its verified index, never replay the writes to files.
         if self.target()? == w.target
-            && git(self.root, &["symbolic-ref", "HEAD"])? == self.scope.queue.target.branch
+            && git(self.root, &["symbolic-ref", "HEAD"])? == self.scope.queue.git().branch
             && git(self.root, &["diff", "--cached", "--name-only", &w.target])?.is_empty()
             && self.delivered_files_match(|args| index.staged(self, args))?
         {

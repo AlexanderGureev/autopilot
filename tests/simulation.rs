@@ -470,7 +470,14 @@ fn queue_guide() {
         get("workflows", "implement")["example"],
         "autopilot add СПЕКА --workflow implement --dry-run"
     );
-    assert_eq!(get("workflows", "audit")["example"], "autopilot plan");
+    let audit = get("workflows", "audit");
+    assert_eq!(audit["direct"], true);
+    assert!(audit["assignment"].as_str().unwrap().contains("head"));
+    let call = shlex::split(audit["example"].as_str().unwrap()).unwrap();
+    dir.cli(
+        &call.iter().skip(1).map(String::as_str).collect::<Vec<_>>(),
+        0,
+    );
     dir.write(
         "autopilot.toml",
         &format!(
@@ -538,7 +545,7 @@ fn schemas() {
     let dir = Sandbox::new();
     let help = dir.cli(&["get", "plan"], 0);
     let schemas = &help["data"]["schemas"];
-    assert_eq!(schemas["version"], 1);
+    assert_eq!(schemas["version"], 2);
 
     for project in ["examples/checks", "scenarios"] {
         let dir = Sandbox::new();
@@ -568,7 +575,7 @@ fn schemas() {
     }
 }
 
-const PROJECT: &str = r#"version = 1
+const PROJECT: &str = r#"version = 2
 [operations."probe@1"]
 kind = "external"
 argv = ["/bin/sh", "-c", "/usr/bin/touch executed"]
@@ -694,15 +701,15 @@ workflow="child"
     }
     dir.write("workflows/graph.toml", GRAPH);
     for project in [
-        PROJECT.replace("version = 1", "version = 0"),
-        PROJECT.replace("version = 1", "version = 1\n[execution]\nmaxParallel = 0"),
-        PROJECT.replace("version = 1", "version = 1\n[resources]\ngpu = -1"),
-        PROJECT.replace("version = 1", "version = 1\n[resources]\ngpu = 0"),
+        PROJECT.replace("version = 2", "version = 0"),
+        PROJECT.replace("version = 2", "version = 2\n[execution]\nmaxParallel = 0"),
+        PROJECT.replace("version = 2", "version = 2\n[resources]\ngpu = -1"),
+        PROJECT.replace("version = 2", "version = 2\n[resources]\ngpu = 0"),
         PROJECT.replace("integer", "bad-type"),
         PROJECT.replace("type = \"integer\"", "type = ['string','integer']"),
         PROJECT.replace("argv =", "unexpected ="),
         format!("{PROJECT}\n[operations.\"probe@1\"]\nkind='command'"),
-        "version=1\n[operations.'probe@1']\nkind='workflow'\nworkflow='graph'".into(),
+        "version=2\n[operations.'probe@1']\nkind='workflow'\nworkflow='graph'".into(),
         PROJECT.replace(
             "type = \"integer\"",
             "type = \"integer\", '$ref' = 'file:///unavailable'",
@@ -725,7 +732,7 @@ workflow="child"
             "--workflow",
             "graph",
             "--input",
-            "ok",
+            "arg=ok",
             "--graph"
         ])
         .wait(2)
@@ -733,7 +740,7 @@ workflow="child"
     );
     dir.cli(PLAN, 2);
 
-    for (value, code) in [("ok", 0), ("bad", 2)] {
+    for (value, code) in [("arg=ok", 0), ("arg=bad", 2)] {
         dir.cli(&["plan", "--workflow", "graph", "--input", value], code);
     }
 
@@ -755,7 +762,13 @@ workflow="child"
         ),
     ] {
         dir.write("autopilot.toml", &project);
-        let args = ["plan", "--workflow", "graph", "--input", marker];
+        let args = [
+            "plan",
+            "--workflow",
+            "graph",
+            "--input",
+            &format!("arg={marker}"),
+        ];
         let error = dir.cli(&args, 2);
         let (stdout, message) = dir.start(&args).streams(2);
         assert_eq!(error["error"]["code"], code);
@@ -774,7 +787,7 @@ workflow="child"
     let help = dir.cli(&["get", "workflows", "graph"], 0);
     assert_eq!(
         help["data"]["example"],
-        "autopilot plan --workflow graph --input='ok'"
+        "autopilot plan --workflow graph --input='arg=ok'"
     );
 
     dir.write("autopilot.toml",&format!("{reference}\n[operations.'also@1']\nkind='external'\nargv=['noop']\ninputs.v={{type='string',enum=['ok']}}"));
@@ -782,8 +795,8 @@ workflow="child"
         "workflows/graph.toml",
         &format!("{direct}\n[[nodes]]\nid='second'\nuses='also@1'\ninputs.v={{from='input.arg'}}"),
     );
-    dir.cli(&["plan", "--workflow", "graph", "--input=ok"], 0);
-    dir.cli(&["plan", "--workflow", "graph", "--input=bad"], 2);
+    dir.cli(&["plan", "--workflow", "graph", "--input=arg=ok"], 0);
+    dir.cli(&["plan", "--workflow", "graph", "--input=arg=bad"], 2);
 
     let second = r#"
 [operations."number@1"]
@@ -808,7 +821,7 @@ fn independent_roots() {
     dir.write(
         "autopilot.toml",
         r##"
-version=1
+version=2
 [operations."check@1"]
 kind="external"
 argv=["check"]
@@ -829,8 +842,8 @@ inputs.b={from="input.s"}
 "##,
     );
 
-    dir.cli(&["plan", "--workflow", "graph", "--input", "ok"], 0);
-    dir.cli(&["simulate", "--workflow", "graph", "--input", "oo"], 2);
+    dir.cli(&["plan", "--workflow", "graph", "--input", "s=ok"], 0);
+    dir.cli(&["simulate", "--workflow", "graph", "--input", "s=oo"], 2);
 }
 
 fn generated_toml() {
@@ -851,24 +864,20 @@ fn generated_toml() {
     assert_eq!(doc["data"]["example"], "autopilot plan --workflow=-graph");
     dir.cli(&["plan", "--workflow=-graph"], 0);
 
-    let project = "version=1\n[operations.'project.caller@1']\nkind='command'\nargv=['unused']";
+    let project = "version=2\n[operations.'project.caller@1']\nkind='command'\nargv=['unused']";
     dir.write("autopilot.toml", project);
     fs::remove_file(dir.root.path().join("workflows/-graph.toml")).unwrap();
     dir.write(
         "workflows/caller.toml",
         "version=1\ninputs=['spec','base']\nnodes=[]",
     );
-    let help = dir.cli(&["get", "workflows", "caller"], 0);
-    let data = &help["data"];
-    dir.write(
-        "autopilot.toml",
-        &format!("{project}\n{}", data["autopilot.toml"].as_str().unwrap()),
+    let error = dir.cli(&["get", "workflows", "caller"], 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("typed port")
     );
-    dir.write(
-        "workflows/caller2.toml",
-        data["workflows/caller2.toml"].as_str().unwrap(),
-    );
-    dir.cli(&["plan", "--workflow", "caller2"], 0);
 }
 
 fn catalog() {
@@ -893,16 +902,18 @@ fn catalog() {
         );
 
         let details = dir.start(&["get", topic, key]).wait(0);
-        assert!(details.contains("object") && !details.contains("plan --workflow pair"));
+        assert!(details.contains("object"));
     }
 
     let pair = dir.cli(&["get", "workflows", "pair"], 0);
     let op = dir.cli(&["get", "operations", "objects@1"], 0);
     let plan = dir.cli(&["plan", "--workflow", "bindings"], 0);
 
-    assert_eq!(pair["data"]["direct"], false);
+    assert_eq!(pair["data"]["direct"], true);
     assert_eq!(pair["data"]["version"], 1);
-    assert_eq!(pair["data"]["example"], "autopilot plan --workflow caller");
+    let sample = shlex::split(pair["data"]["example"].as_str().unwrap()).unwrap();
+    let args: Vec<_> = sample.iter().skip(1).map(String::as_str).collect();
+    assert_eq!(&args[..3], ["plan", "--workflow", "pair"]);
     assert_eq!(op["data"]["uses"], "objects@1");
     assert_eq!(op["data"]["executor"], "combine");
     assert!(op["data"]["permissions"].is_string());
@@ -919,11 +930,11 @@ fn catalog() {
     }
 
     dir.cli(&["plan", "--workflow", "pair"], 2);
-    dir.write(
-        "workflows/caller.toml",
-        pair["data"]["workflows/caller.toml"].as_str().unwrap(),
+    let called = dir.cli(&args, 0);
+    assert!(
+        called["data"]["inputs"]["a"].is_object()
+            && called["data"]["inputs"]["b"]["from"].is_string()
     );
-    dir.cli(&["plan", "--workflow", "caller"], 0);
 
     let nodes = &plan["data"]["nodes"];
     assert_eq!(nodes["combine"]["needs"], json!(["001", "verify"]));
@@ -1311,7 +1322,9 @@ fn queue_scope() {
 use Cwd qw(getcwd);
 my $args=join(' ',@ARGV);
 if($args=~/--show-toplevel/){print getcwd()}
-elsif($args=~/--git-common-dir/){print 'sandbox'}
+elsif($args=~/--git-common-dir/){print getcwd()}
+elsif($args=~/symbolic-ref.*refs\/autopilot/){exit 1}
+elsif($args=~/rev-parse --verify|show-ref --verify|cat-file -e/){print "a"x40}
 elsif($args=~/symbolic-ref/){
     open my $f,'<','branch' or die;
     my $b=<$f>;
@@ -1395,7 +1408,7 @@ elsif($args!~/diff|ls-files/){die $args}
             "--workflow",
             "report",
             "--input",
-            "x",
+            "topic=x",
             "--after",
             "J1",
             "--dry-run",
@@ -1411,8 +1424,8 @@ elsif($args!~/diff|ls-files/){die $args}
         status["data"]["build"]["version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(dir.cli(&["get", "status"], 0)["data"]["storageVersion"], 5);
-    assert_eq!(status["data"]["storageVersion"], 5);
+    assert_eq!(dir.cli(&["get", "status"], 0)["data"]["storageVersion"], 6);
+    assert_eq!(status["data"]["storageVersion"], 6);
     let cursor = status["data"]["cursor"].to_string();
     assert_eq!(dir.cli(&["watch"], 0)["data"], status["data"]);
     assert_eq!(dir.cli(&["queue"], 0)["data"], status["data"]);
@@ -1462,7 +1475,11 @@ elsif($args!~/diff|ls-files/){die $args}
         assert!(!view.contains("instruction") && !view.contains("## Критерии"));
     }
     assert!(
-        dir.cli(&["plan", "--workflow", "report", "--input", "text"], 0)["data"]["queue"].is_null()
+        dir.cli(
+            &["plan", "--workflow", "report", "--input", "topic=text"],
+            0
+        )["data"]["queue"]
+            .is_null()
     );
     for name in ["AIS-20", "AIS-21"] {
         dir.write("branch", name);
@@ -1489,9 +1506,21 @@ elsif($args!~/diff|ls-files/){die $args}
     let path = dir.root.path().join("workflows/report.toml");
     let source = fs::read_to_string(&path).unwrap();
     dir.write("workflows/report.toml", &format!("{source}\n# changed"));
-    dir.cli(&["plan"], 2);
+    assert_eq!(dir.cli(&["plan"], 0), plan);
     fs::remove_file(&path).unwrap();
-    dir.cli(&["run"], 2);
+    assert_eq!(dir.cli(&["plan"], 0), plan);
+    let frozen = dir.cli(
+        &[
+            "add",
+            "--workflow",
+            "report",
+            "--input",
+            "topic=ok",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert_eq!(frozen["data"]["plan"]["inputs"]["J5/topic"], "ok");
     dir.write("workflows/report.toml", &source);
     assert_eq!(dir.cli(&["plan"], 0), plan);
 }

@@ -88,6 +88,8 @@ while [ ! -f "$HOME/go" ]; do sleep .02; done
         (path / f"workflows/{name}.toml").write_text(f'version=1\n[[nodes]]\nid="one"\nuses="{step}@1"\n')
     (path / "workflows/block.toml").open("a").write('\n[[nodes]]\nid="two"\nuses="project.test@1"\nafter=["one"]\n')
     if queue:
+        with (path / "autopilot.toml").open("a") as out:
+            out.write('\n[execution]\nqueueWorkspace="git"\n')
         git(path, "init", "-q", "-b", "main")
         git(path, "add", ".")
         git(path, "commit", "-qm", "fixture")
@@ -135,7 +137,7 @@ def watch(path, run_id, version):
 
 
 def blocked_catalog(path, *args):
-    config = path / "autopilot.toml"
+    config = path / ("workflows/checks.toml" if args == ("run",) else "autopilot.toml")
     source = config.read_bytes()
     config.unlink()
     os.mkfifo(config)
@@ -152,6 +154,238 @@ def blocked_catalog(path, *args):
     config.write_bytes(source)
     os.write(writer, source)
     return child, writer
+
+
+# A virtual execution cannot see actual cwd, argv, inode substitution,
+# registered worktrees, or which bytes a second process opens after a crash.
+def workspaces():
+    path = project("workspaces")
+    config = path / "autopilot.toml"
+    with config.open("a") as out:
+        out.write("""
+[operations."inspect@1"]
+kind="external"
+argv=["./tool","./literal"]
+inputs.text={type="string"}
+inputs.file={type="string",format="artifact"}
+outputs.cwd={type="string"}
+""")
+    (path / "workflows/item.toml").write_text("""version=1
+inputs=["text","file"]
+outputs.cwd={from="read.cwd"}
+[[nodes]]
+id="read"
+uses="inspect@1"
+inputs.text={from="input.text"}
+inputs.file={from="input.file"}
+""")
+    tool = path / "tool"
+    tool.write_text(r'''#!/usr/bin/perl
+use Cwd qw(getcwd);
+use JSON::PP;
+my $data=decode_json(do {local $/; <STDIN>});
+my $cwd=getcwd();
+die unless $data->{version}==1 && $data->{workspace} eq $cwd && $ARGV[0] eq "./literal";
+die unless $data->{inputs}->{text} eq ("a"x8192);
+open my $file,"<",$data->{inputs}->{file} or die;
+die unless <$file> eq "original";
+unless (-e ".git") {
+open my $marker,">>","observed" or die;
+print $marker $data->{jobId},"\n";
+close $marker;
+}
+while (-e "$ENV{HOME}/hold-item") { select undef,undef,undef,0.01; }
+if (-e "$ENV{HOME}/ask-me" && !exists $data->{answer}) {
+    print encode_json({status=>"blocked",message=>"continue?"});
+} else {
+    print encode_json({status=>"completed",message=>"ok", outputs=>{cwd=>$cwd}});
+}
+''')
+    tool.chmod(0o755)
+    payload = path / "document"
+    payload.write_text("original")
+    args = ("--workflow", "item", "--input", "text=" + "a"*8192, "--input", "file=document")
+    isolated = dict(site.env, PATH=str(path / "no-git"))
+
+    def local(*args, **kw):
+        return run(path, *args, env=isolated, **kw)
+
+    # Nesting inside a saved action must not change the JSON type or depth.
+    with config.open("a") as out:
+        out.write(r"""
+[operations."json@1"]
+kind="external"
+argv=["/bin/sh","-c","read line || :; echo '{\"status\":\"completed\",\"message\":\"ok\"}'"]
+inputs.obj={type="object"}
+inputs.seq={type="array"}
+inputs.n={type="number"}
+""")
+    (path/"workflows/json.toml").write_text("""version=1
+inputs=["obj","seq","n"]
+[[nodes]]
+id="echo"
+uses="json@1"
+inputs.obj={from="input.obj"}
+inputs.seq={from="input.seq"}
+inputs.n={from="input.n"}
+""")
+    key="$serde_json::private::Number"
+    item={key:"1", "nested":{key:"1"}}
+    seq="["*123+"1"+"]"*123
+    values=("--workflow","json","--input","obj="+json.dumps(item),"--input","seq="+seq,"--input")
+    assert local("add",*values,"n="+json.dumps({key:"1"}),code=2)["error"]["code"]=="invalid_request"
+    number="12345678901234567890.123456789"
+    rid=local("add",*values,"n="+number)["runId"]
+    observed=local("plan")["data"]["inputs"]
+    assert observed["J1/obj"]==item and observed["J1/seq"]==json.loads(seq)
+    local("run")
+    observed=local("inspect","J1/echo","--run",rid)["data"]["nodes"]["J1/echo"]["lastAttempt"]["inputs"]
+    assert observed["obj"]["value"]==item and observed["seq"]["value"]==json.loads(seq)
+    local("clean","--run",rid)
+
+    direct = local("run", *args)
+    assert direct["data"]["state"]["result"]["outputs"]["cwd"]["value"] == str(path)
+    assert (path / "observed").read_text() == "1\n"
+    preview = local("add", *args, "--dry-run")
+    rid = local("add", *args)["runId"]
+    assert local("plan")["data"] == preview["data"]["plan"]
+    with sqlite3.connect(site.database) as db:
+        assert db.execute("pragma user_version").fetchone() == (6,)
+        assert db.execute("select count(*) from cleanups").fetchone() == (0,)
+        data, = db.execute("select record from history where run=?", (rid,)).fetchone()
+        assert 'a'*8192 not in data
+
+    # A rejected edit may not publish its large text as an unreferenced input.
+    with sqlite3.connect(site.database) as db:
+        db.execute("BEGIN IMMEDIATE")
+        saved = set((site.state/rid/"artifacts").iterdir())
+        rejected = local("add", *[arg.replace("a"*8192,"b"*8192) for arg in args], code=2)
+        assert rejected["error"]["code"] == "version_conflict"
+        db.rollback()
+    assert set((site.state/rid/"artifacts").iterdir()) == saved
+    local("remove", "J1")
+    original = config.read_text()
+    config.write_text(original.replace("./tool", "./absent"))
+    local("add", *args)
+    local("add", *args)
+    saved = local("plan")["data"]
+    assert saved["version"] == 2 and saved["queue"]["revision"] == 4
+    assert saved["definitions"]["inspect@1"]["argv"][0] == "./tool"
+    assert [j["jobId"] for j in saved["queue"]["jobs"]] == ["J2", "J3"]
+    assert saved["inputs"]["J2/text"] == "a"*8192
+    assert local("run",*args,code=1)["error"]["code"] == "missing_tool"
+
+    folder=site.state / rid
+    value=folder / "artifacts" / hashlib.sha256(b'"'+b'a'*8192+b'"').hexdigest()
+    correct = value.read_bytes()
+    value.unlink()
+    assert local("plan",code=1)["error"]["code"]=="storage"
+    value.write_bytes(b"damaged")
+    assert local("run",code=1)["error"]["code"]=="storage"
+    assert not list((folder/"work").iterdir())
+    value.write_bytes(correct)
+    assert local("plan")["data"] == saved
+    payload.write_text("changed")
+    (site.home / "ask-me").touch()
+    marker=folder / "work" / "J2-0" / "observed"
+    # The first process has published its receipt, but SQLite cannot accept it yet.
+    barrier=site.home / "hold-item"
+    barrier.touch()
+    child=start(path, "run", env=isolated)
+    wait(marker.exists)
+    with sqlite3.connect(site.database) as db:
+        db.execute("begin immediate")
+        barrier.unlink()
+        wait(lambda: list(folder.glob("attempts/*/result")))
+        child.kill()
+        child.communicate(timeout=10)
+        db.rollback()
+    assert local("resume","--run",rid,code=3)["runId"]==rid
+    assert marker.read_text()=="J2\n"
+    (site.home / "ask-me").unlink()
+    config.unlink()
+    for question in local("inbox","--run",rid)["data"]:
+        local("answer",question["requestId"],"--run",rid,"--file","-",data=b"yes")
+    marker.parent.rename(root/"lost")
+    lost = local("resume","--run",rid,code=1)
+    assert "каталог задания" in lost["error"]["message"] and not marker.parent.exists()
+    (root/"lost").rename(marker.parent)
+    result=local("resume","--run",rid)["data"]["state"]["nodes"]
+    assert marker.read_text()=="J2\nJ2\n"
+    for key in ("J2","J3"):
+        cwd = Path(result[key]["outputs"]["cwd"]["value"])
+        assert cwd == folder / "work" / f"{key}-0" and not (cwd / "tool").exists()
+    other=project("other-root")
+    another=run(other,"add","--workflow","checks",env=isolated)["runId"]
+    assert another!=rid and local("history")["data"]["runs"][0]["runId"]==rid
+    assert run(other,"resume","--run",rid,code=2,env=isolated)["error"]["code"]=="invalid_request"
+    swapped=marker.parent
+    swapped.rename(root/"actual-work")
+    swapped.mkdir()
+    (swapped/"foreign").write_text("keep")
+    local("clean","--run",rid,code=2)
+    assert (swapped/"foreign").read_text()=="keep"
+    shutil.rmtree(swapped)
+    (root/"actual-work").rename(swapped)
+    local("clean","--run",rid)
+    assert not folder.exists() and (site.state/another).is_dir() and (path/"observed").exists()
+
+    config.write_text(original)
+    payload.write_text("original")
+    git(path,"init","-q","-b","main")
+    # Parent repository discovery must not select a Git queue.
+    inside=local("add", *args)["runId"]
+    local("run")
+    local("clean","--run",inside)
+    config.write_text(original+'\n[execution]\nqueueWorkspace="git"\n')
+    git(path,"add",".")
+    git(path,"commit","-qm","original")
+    def read(*args):
+        return subprocess.check_output(["/usr/bin/git", *args], cwd=path,env=site.env).decode().strip()
+    base=read("rev-parse","HEAD")
+    run(path,"add",*args,"--dry-run")
+    assert read("for-each-ref","refs/autopilot")==""
+    # Change the selected branch after staging a real value, before the CAS.
+    shim = root / "git"
+    shim.write_text("""#!/bin/sh
+case "$*" in
+  *--show-toplevel*)
+    for dir in "$HOME"/.local/state/autopilot/.new-*/artifacts; do
+        if [ -d "$dir" ]; then
+            /usr/bin/git switch -qc late || exit 1
+        fi
+    done ;;
+esac
+exec /usr/bin/git "$@"
+""")
+    shim.chmod(0o755)
+    assert run(path,"add",*args,code=2)["error"]["code"]=="version_conflict"
+    shim.unlink()
+    assert not list(site.state.glob(".new-*")) and read("for-each-ref","refs/autopilot")==""
+    git(path,"switch","-q","main")
+    first=run(path,"add",*args)["runId"]
+    ref=f"refs/autopilot/bases/{first}"
+    assert read("rev-parse",ref)==base
+    run(path,"remove","J1")
+    tool.write_text("#!/bin/sh\nexit 42\n")
+    git(path,"commit","-qam","other program")
+    other=read("rev-parse","HEAD")
+    git(path,"replace",base,other)
+    tool.unlink()
+    assert run(path,"add",*args)["runId"]==first
+    assert run(path,"plan")["data"]["queue"]["target"]["base"]==base
+    (path/".git").rename(root/"original-repository")
+    shutil.copytree(root/"original-repository",path/".git")
+    assert run(path,"run",code=2)["error"]["code"]=="version_conflict"
+    shutil.rmtree(path/".git")
+    (root/"original-repository").rename(path/".git")
+    git(path,"update-ref",ref,other,base)
+    assert run(path,"run",code=2)["error"]["code"]=="version_conflict" and read("rev-parse",ref)==other
+    git(path,"update-ref",ref,base,other)
+    assert run(path,"run")["data"]["status"]["state"]=="succeeded"
+    assert read("rev-parse",ref)==base and read("rev-parse","HEAD")==other
+    run(path,"clean","--run",first)
+    assert read("for-each-ref",ref)=="" and read("replace","-l")==base
 
 
 def first_commit():
@@ -206,7 +440,13 @@ def first_commit():
     assert not list(site.state.glob("*.access")) and not list(site.state.glob(".new-*"))
 
     # Both clients have selected a vacant scope, on different binaries.
-    args = ("run", "--workflow", "ask")
+    # The losing publisher must also remove its privately staged input.
+    with (path / "autopilot.toml").open("a") as out:
+        out.write('\n[operations."large@1"]\nkind="external"\nargv=["/bin/sh","ask"]\ninputs.text={type="string"}\n')
+    (path / "workflows/large.toml").write_text(
+        'version=1\ninputs=["text"]\n[[nodes]]\nid="one"\nuses="large@1"\ninputs.text={from="input.text"}'
+    )
+    args = ("run", "--workflow", "large", "--input", "text=" + "a"*8192)
     a, left = blocked_catalog(path, *args)
     switch(new)
     b, right = blocked_catalog(path, *args)
@@ -330,6 +570,10 @@ def queue():
         cancelled = run(path, "stop", "--abandon", "--run", pending, code=4)
         assert cancelled["runId"] == pending and len(cancelled["data"]["history"]) == 5
     for cmd in ("queue", "status", "watch"):
+        assert run(path, cmd, code=2)["error"]["code"]=="invalid_project"
+    assert run(path, "status", "--run", pending)["data"]["state"]=="cancelled"
+    config.write_text(source)
+    for cmd in ("queue", "status", "watch"):
         status = run(path, cmd)["data"]
         assert status["state"] == "cancelled" and status["startedAt"]["status"] == "notApplicable"
         assert status["counts"]["attempts"] == 0 and "nextStep" not in status
@@ -345,7 +589,7 @@ def queue():
     assert run(path, "status", "--run", race)["data"]["state"] == "cancelled"
     with sqlite3.connect(site.database) as db:
         rows = db.execute("SELECT record FROM history WHERE run=? ORDER BY seq", (race,))
-        events = [json.loads(record)["event"]["type"] for record, in rows]
+        events = [json.loads(record)["data"]["event"]["type"] for record, in rows]
         assert events.count("cancel") == 1 and "otherBegin" not in events[events.index("cancel"):]
 
 
@@ -374,7 +618,7 @@ exec /usr/bin/git "$@"
     wait(held.exists)
     git(path, "checkout", "-qb", "changed")
     held.unlink()
-    assert check(create, 2)[0]["error"]["code"] == "invalid_request"
+    assert check(create, 2)[0]["error"]["code"] == "version_conflict"
     assert run(path, "status")["data"]["state"] == "absent"
     git(path, "checkout", "-q", "main")
 
@@ -535,11 +779,13 @@ echo '{"status":"completed","message":"done","outputs":{"file":"safe"}}'
     foreign = site.versions / "foreign"
     foreign.symlink_to(original)
     with sqlite3.connect(site.database) as db:
-        db.execute("PRAGMA user_version=4")
-    assert run(root, "status", code=1)["error"]["code"] == "storage"
-    assert b"SQLite" in switch(new) and old_path.is_file()
-    with sqlite3.connect(site.database) as db:
         db.execute("PRAGMA user_version=5")
+    assert run(root, "status", "--run", owner, code=1)["error"]["code"] == "storage"
+    saved = site.database.read_bytes()
+    assert check(site.update(site.channel(new)),1)[0]["error"]["code"] == "storage"
+    assert old_path.is_file() and site.database.read_bytes() == saved
+    with sqlite3.connect(site.database) as db:
+        db.execute("PRAGMA user_version=6")
     queue_path = project("missing-queue", True)
     queued = run(queue_path, "add", "--workflow", "checks")["runId"]
     original_db = site.database.read_bytes()
@@ -572,7 +818,7 @@ echo '{"status":"completed","message":"done","outputs":{"file":"safe"}}'
 
     with sqlite3.connect(site.database) as db:
         db.execute("UPDATE runs SET closed=0 WHERE id=?", (owner,))
-    assert run(root, "status", code=1)["error"]["code"] == "storage"
+    assert run(root, "status", "--run", owner, code=1)["error"]["code"] == "storage"
     assert b"index" in switch(new) and foreign.is_symlink() and original.exists()
 
 
@@ -654,7 +900,7 @@ def history():
     linked = root / "linked"
     git(path, "worktree", "add", "-qb", "linked", str(linked))
     switch(new)
-    assert run(path, "history") == dict(version=1, command="history", data=dict(workspace=str(path), runs=[]))
+    assert run(path, "history") == dict(version=2, command="history", data=dict(workspace=str(path), runs=[]))
     batch(path, [])
     assert not site.state.exists()
     for topic in ("commands", "clean", "history"):
@@ -892,6 +1138,9 @@ def repositories():
     (root / "held-checkout").rename(tree)
     git(path, "worktree", "remove", "--force", str(tree))
     prior = listing()
+    reference = f"refs/autopilot/bases/{rid}".encode()
+    pinned, = [line for line in prior[1].splitlines(keepends=True) if reference in line]
+    prior[1] = prior[1].replace(pinned,b"")
     run(path, "clean", "--run", rid)
     assert listing() == prior
     gone(path, rid)
@@ -899,9 +1148,11 @@ def repositories():
 
 def interrupted(previous):
     path = project("recover-cleanup", True)
-    args = ("run", "--workflow", "checks")
+    def completed_queue(cli=None):
+        run(path, "add", "--workflow", "checks", cli=cli)
+        return run(path, "run", cli=cli)["runId"]
     switch(old)
-    rid = run(path, *args, cli=previous)["runId"]
+    rid = completed_queue(previous)
     build = run(path, "status", "--run", rid)["data"]["build"]
     binary = site.versions / f'{build["version"]}-{build["sha256"]}' / "autopilot"
     assert binary != site.cli.resolve()
@@ -955,7 +1206,7 @@ exec /usr/bin/git "$@"
     switch(new)
     gone(path, rid)
 
-    current = run(path, *args)["runId"]
+    current = completed_queue()
     crash(current)
     rest = site.state / f".clean-{current}"
     next(rest.glob("attempts/*/stderr")).unlink()
@@ -965,7 +1216,7 @@ exec /usr/bin/git "$@"
     run(path, "clean", "--run", current, env=dict(site.env, AUTOPILOT_ROLE="executor"), code=2)
     refused, text = prompt(path, b"\n", code=4)
     assert "остатки" in text and not refused["data"]["runs"] and snapshot() == before
-    fresh = run(path, *args)["runId"]
+    fresh = completed_queue()
     plan = batch(path, [current, fresh])
     result, _ = prompt(path, b"yes\n")
     assert result["data"] == dict(plan, dryRun=False)
@@ -974,14 +1225,14 @@ exec /usr/bin/git "$@"
 
     # Cancelled, stale and partially failed plans must preserve every
     # unconfirmed file and report the exact set that did get removed.
-    changed = run(path, *args)["runId"]
+    changed = completed_queue()
     victim = next((site.state / changed).glob("attempts/*/stdout"))
     result, _ = prompt(path, b"yes\n", lambda: victim.write_bytes(b"?" * victim.stat().st_size))
     assert result["data"]["runs"] == [] and result["data"]["skipped"][0]["runId"] == changed
     assert victim.exists()
 
-    completed = run(path, *args)["runId"]
-    stale = run(path, *args)["runId"]
+    completed = completed_queue()
+    stale = completed_queue()
     changed_output = next((site.state / stale).glob("attempts/*/stdout"))
     with sqlite3.connect(site.database) as db:
         db.execute(f"""CREATE TRIGGER reject BEFORE DELETE ON runs WHEN OLD.id='{changed}'
@@ -997,7 +1248,7 @@ exec /usr/bin/git "$@"
     run(path, "clean", "--run", changed)
     run(path, "clean", "--run", stale)
 
-    damaged = run(path, *args)["runId"]
+    damaged = completed_queue()
     crash(damaged)
     rest = site.state / f".clean-{damaged}"
     victim = next(rest.glob("attempts/*/stdout"))
@@ -1099,25 +1350,17 @@ with tempfile.TemporaryDirectory() as tmp:
     site = Releases(root, platform_name)
     cli = Path(sys.argv[1]).resolve()
     new = site.publish(cli)
-    # Pass two format-5 binaries (alternate channel and local build)
-    # for a separate compatibility run against an archived release.
-    if len(sys.argv) == 4:
-        alternate, previous = (Path(arg).resolve() for arg in sys.argv[2:])
-    else:
-        alternate = variant(root, cli, "0.0.1" if "-nightly." in new else "0.0.1-nightly.1")
-        previous = cli
+    alternate = variant(root, cli, "0.0.1" if "-nightly." in new else "0.0.1-nightly.1")
     old = site.publish(alternate)
     site.install(old)
     history()
     older_index()
     interrupted_creation()
     repositories()
-    interrupted(previous)
+    interrupted(cli)
     aborted_start()
     print("History and cleanup OK", old, new)
 
-    if len(sys.argv) == 4:
-        sys.exit(0)
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
@@ -1131,3 +1374,11 @@ with tempfile.TemporaryDirectory() as tmp:
     transfer()
     safety()
     print("Pinned runs OK", old, new)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp).resolve()
+    site=Releases(root,platform_name)
+    site.install(site.publish(cli))
+    workspaces()
+    print("Workspaces OK")

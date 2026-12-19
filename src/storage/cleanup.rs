@@ -8,13 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::materials::Manifest;
 use super::{
     Binding, Database, acquire, acquire_at, available, check_materials, decode, digest, directory,
-    entries, error, file, has_cleanups, rename, valid_id,
+    entries, error, file, rename, valid_id,
 };
 use crate::app::cleanup::{Checked, Error, Snapshot, Store, Target};
 use crate::app::runs::Entry;
 
-// An optional table keeps existing format-5 databases read-only until the
-// first confirmed deletion. A receipt is never a reference to a binary.
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     entry: Entry,
@@ -29,10 +27,6 @@ pub(crate) struct Guard {
 }
 
 fn pending(db: &Connection) -> Result<Vec<Target>, String> {
-    if !has_cleanups(db)? {
-        return Ok(Vec::new());
-    }
-
     let mut query = db
         .prepare("SELECT id,receipt,digest FROM cleanups ORDER BY id")
         .map_err(error)?;
@@ -219,13 +213,6 @@ impl Store for Database {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(error)?;
             ensure_saved(&tx, entry)?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cleanups (
-                accepted INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
-                receipt TEXT NOT NULL, digest BLOB NOT NULL
-            ) STRICT;",
-            )
-            .map_err(error)?;
             tx.execute(
                 "INSERT INTO cleanups(id,receipt,digest) VALUES (?1,?2,?3)",
                 params![id, text, guard.checksum],

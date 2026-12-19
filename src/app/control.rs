@@ -70,7 +70,11 @@ pub(crate) trait Host {
 
     fn catalog(&self) -> Result<Catalog, Error>;
 
-    fn discover(&self, root: &str) -> Result<Option<Target>, Error>;
+    fn queue_workspace(&self) -> Result<super::QueueWorkspace, Error>;
+
+    fn sources(&self) -> Result<super::Sources, Error>;
+
+    fn ensure_base(&self, id: &str, root: &str, target: &Target) -> Result<(), Error>;
 
     fn scope(&self, root: &str) -> Result<Target, Error>;
 
@@ -128,11 +132,11 @@ pub(crate) enum Change {
 pub(crate) enum Request {
     Plan {
         workflow: Option<String>,
-        input: Option<String>,
+        input: Vec<String>,
     },
     Run {
         workflow: Option<String>,
-        input: Option<String>,
+        input: Vec<String>,
     },
     Queue,
     Available,
@@ -219,8 +223,9 @@ impl<H: Host> Operator<'_, H> {
         usage: Use,
     ) -> Result<Selected, Error> {
         let transferred = incoming.is_some();
+        let by_id = matches!(request, Selection::Id(_));
         let route = match incoming {
-            Some(target) => target.confirm(&request, usage),
+            Some(target) => target.confirm(&request, usage).map_err(Error::Conflict),
             None => {
                 let entries = if usage == Use::Read {
                     db.catalog()
@@ -228,9 +233,9 @@ impl<H: Host> Operator<'_, H> {
                     db.index()
                 };
                 runs::select(&entries.map_err(Error::Storage)?, &request, usage)
+                    .map_err(Error::Request)
             }
-        }
-        .map_err(Error::Request)?;
+        }?;
 
         let entry = match route {
             Route::Saved(entry) => entry,
@@ -275,6 +280,27 @@ impl<H: Host> Operator<'_, H> {
 
         let session = db.read(&a.id).map_err(Error::Storage)?;
         entry.validate(usage, &session)?;
+        if !by_id && let Some(q) = &session.plan.queue {
+            let changed = match self.host.sources() {
+                Ok(current) => current != q.catalog,
+                Err(e) => {
+                    eprintln!("{}", String::from(e));
+                    true
+                }
+            };
+            if changed {
+                eprintln!(
+                    "Очередь {} использует сохранённые autopilot.toml и workflows. Для новых определений создайте новую очередь.",
+                    a.id
+                );
+            }
+        }
+
+        if !matches!(usage, Use::Read | Use::Preview)
+            && let runs::Scope::Git(target) = &a.scope
+        {
+            self.host.ensure_base(&a.id, &a.workspace, target)?;
+        }
         if matches!(usage, Use::Edit | Use::Create)
             && let Some((_, revision)) = self.observed
             && session
@@ -312,6 +338,13 @@ impl<H: Host> Operator<'_, H> {
         Ok(())
     }
 
+    fn target(&self, root: &str) -> Result<Option<Target>, Error> {
+        match self.host.queue_workspace()? {
+            super::QueueWorkspace::Local => Ok(None),
+            super::QueueWorkspace::Git => self.host.scope(root).map(Some),
+        }
+    }
+
     fn saved(
         &mut self,
         usage: Use,
@@ -327,7 +360,7 @@ impl<H: Host> Operator<'_, H> {
             if let Some(name) = workflow {
                 Selection::Direct(root, name)
             } else {
-                let git = self.host.discover(&root)?;
+                let git = self.target(&root)?;
                 Selection::Project(root, git)
             }
         };
@@ -512,11 +545,12 @@ impl<H: Host> Operator<'_, H> {
 
         let root = self.host.workspace()?;
         if !start {
-            return Ok(Reply::Plan(Box::new(self.host.catalog()?.plan(
-                root,
-                &name,
-                input.as_deref(),
-            )?)));
+            return Ok(Reply::Plan(Box::new(
+                self.host
+                    .catalog()?
+                    .plan(root, &name, &input)?
+                    .inspect_inputs()?,
+            )));
         }
 
         let (mut db, incoming) = self.open(Use::Create)?;
@@ -526,7 +560,11 @@ impl<H: Host> Operator<'_, H> {
             Selection::Direct(root.clone(), name.clone()),
             Use::Create,
         )?;
-        let plan = self.host.catalog()?.plan(root, &name, input.as_deref())?;
+        let plan = self
+            .host
+            .catalog()?
+            .plan(root, &name, &input)?
+            .inspect_inputs()?;
         if let Some((id, mut session)) = selected.current {
             if plan != session.plan {
                 return Err(Error::Request(format!("conflict with active run {id}")));
@@ -566,20 +604,7 @@ impl<H: Host> Operator<'_, H> {
         };
         let root = self.host.workspace()?;
         let (mut db, incoming) = self.open(usage)?;
-        let target = match self.host.scope(&root) {
-            Ok(target) => target,
-            Err(reason) => {
-                if let Task::Change(Change::Add { add, .. }) = &task
-                    && let Some(name) = &add.workflow
-                {
-                    self.host
-                        .catalog()?
-                        .workflow(name)
-                        .map_err(Error::Request)?;
-                }
-                return Err(reason);
-            }
-        };
+        let target = self.target(&root)?;
         let selected = self.route(
             &mut db,
             incoming,
@@ -587,36 +612,40 @@ impl<H: Host> Operator<'_, H> {
             usage,
         )?;
         let (id, mut session, catalog) = if let Some((id, s)) = selected.current {
-            let check = !matches!(
-                task,
-                Task::Change(Change::Remove { .. }) | Task::Queue | Task::Available
-            );
-            let catalog = s.queue_catalog(check, || self.host.catalog())?;
+            let frozen = &s.plan.queue.as_ref().unwrap().catalog;
+            let catalog =
+                Catalog::read(&frozen.project, &frozen.workflows).map_err(Error::Storage)?;
             (id, s, catalog)
         } else {
-            let c = self.host.catalog()?;
-            let s = Session::new(Plan::empty(root, target.clone(), &c));
-            (new_id()?, s, c)
+            let current = self.host.catalog()?;
+            let s = Session::new(Plan::empty(root.clone(), target.clone(), &current));
+            (new_id()?, s, current)
         };
 
         let q = session.plan.queue.as_ref().unwrap();
+        let git = || {
+            target.as_ref().ok_or_else(|| {
+                Error::Request("specs require execution.queueWorkspace = git".into())
+            })
+        };
         let change = match task {
             Task::Available => {
                 let items: Vec<_> = self
                     .host
-                    .inventory(&catalog, &target)?
+                    .inventory(&catalog, git()?)?
                     .items
                     .values()
                     .map(|s| {
                         let assigned = q.jobs.iter().find(|j| j.spec_id() == Some(&s.id));
                         let mut data = json!(s);
                         data["jobId"] = json!(assigned.map(|j| &j.job_id));
-                        data["changed"] =
-                            json!(assigned.is_some_and(|j| j.spec.as_ref() != Some(&s.edition)));
+                        data["changed"] = json!(
+                            assigned.is_some_and(|j| q.editions.get(&j.job_id) != Some(&s.edition))
+                        );
                         data
                     })
                     .collect();
-                return Ok(Reply::Snapshot(json!({"target":target,"specs":items})));
+                return Ok(Reply::Snapshot(json!({"target":q.target,"specs":items})));
             }
             Task::Queue => {
                 let live = !session.history.is_empty()
@@ -648,7 +677,7 @@ impl<H: Host> Operator<'_, H> {
                 let items = if add.specs.is_empty() && !add.all {
                     Inventory::default()
                 } else {
-                    self.host.inventory(&catalog, &target)?
+                    self.host.inventory(&catalog, git()?)?
                 };
                 session.select(&items, add).map_err(Error::Request)?
             }
@@ -665,11 +694,12 @@ impl<H: Host> Operator<'_, H> {
                 }
                 other => other,
             })?;
+        let plan = plan.inspect_inputs()?;
         let after = plan.queue.as_ref().unwrap();
         let started = session.state.begun();
         let preview = usage == Use::Preview;
         let before = q.clone();
-        let delta = json!({"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":target});
+        let delta = json!({"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":after.target,"queueWorkspace":plan.execution.queue_workspace});
         if adding && started {
             notify();
         }
@@ -688,13 +718,28 @@ impl<H: Host> Operator<'_, H> {
             // Keep the version used to compile the proposal until the CAS.
             let live = started && db.driver(&id).map_err(Error::Storage)?.is_none();
             let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
+            let creating = session.history.is_empty();
             session.revise(
                 &mut Journal::new(&mut db, self.host.channels()),
                 &id,
                 plan,
                 now,
+                || {
+                    let conflict = |e: Error| super::WriteError::Conflict(String::from(e));
+                    if creating && self.host.sources().map_err(conflict)? != catalog.sources
+                        || self.target(&root).map_err(conflict)? != target
+                    {
+                        return Err(super::WriteError::Conflict(
+                            "Изменились адрес очереди, база или определения".into(),
+                        ));
+                    }
+                    Ok(())
+                },
             )?;
-            *self.run_id = Some(id);
+            *self.run_id = Some(id.clone());
+            if creating && let Some(git) = &target {
+                self.host.ensure_base(&id, &root, git)?;
+            }
             let data = json!({"change":delta,"queue":session.queue_view()});
             (session.plan.queue.unwrap(), data)
         };

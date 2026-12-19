@@ -531,7 +531,7 @@ impl Running {
         {
             for port in &self.artifacts {
                 if let Some(path) = outputs.get(port).and_then(|v| v.as_str()) {
-                    match files::save(&self.workspace, &self.store, path) {
+                    match crate::app::materials::save(&self.workspace, &self.store, path) {
                         Ok(hash) => {
                             diagnostics.artifacts.insert(port.clone(), hash);
                         }

@@ -306,7 +306,7 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
         .output()?;
     let data: Value = serde_json::from_slice(&probe.stdout).unwrap_or(Value::Null);
     if !probe.status.success()
-        || data["version"] != 1
+        || data["version"] != crate::app::JSON_VERSION
         || data["command"] != "get"
         || data["data"]["storageVersion"] != FORMAT
     {
