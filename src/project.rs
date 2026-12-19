@@ -46,3 +46,30 @@ pub(crate) fn sources() -> Result<Sources, Error> {
 
     Ok(Sources { project, workflows })
 }
+
+// Git pathspecs compare the stored spelling even on case-insensitive volumes.
+// Check existing components once when opening the project, never on replay.
+pub(crate) fn check_paths(folders: &crate::app::Names) -> Result<(), Error> {
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let root = Path::new(".").canonicalize().map_err(Error::io)?;
+    for folder in folders {
+        let mut path = root.clone();
+        for part in folder.split('/') {
+            path.push(part);
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(Error::io(e)),
+                Ok(meta) if meta.is_dir() && path.canonicalize().map_err(Error::io)? == path => (),
+                Ok(_) => {
+                    return Err(Error::Project(format!(
+                        "autopilot.toml: {folder}: expected directory with exact spelling, check {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}

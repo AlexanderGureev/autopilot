@@ -1,4 +1,6 @@
 pub(super) mod delivery;
+pub(super) mod format;
+use crate::app::sources::Documents;
 use serde_json::{Value, json};
 
 use super::{Memory, Storage};
@@ -23,6 +25,13 @@ fn workflows() -> Map<String> {
     ])
 }
 
+fn task(depends: &str, criteria: &str, body: &str) -> String {
+    format!("+++\nformat=1\ndepends=[{depends}]\nownerCriteria=[{criteria}]\n+++\n{body}")
+}
+fn log(state: &str) -> String {
+    format!("+++\nformat=1\nstate='{state}'\n+++\n")
+}
+
 fn inventory() -> Inventory {
     let mut files = Map::new();
     for (id, name) in [
@@ -37,41 +46,35 @@ fn inventory() -> Inventory {
         ("034", "dup"),
         ("035", "dirty"),
     ] {
-        let mut text = format!("# {id}. {name}\n");
-        match id {
-            "012" => text.push_str("## Зависимости\n- 009a: A\n- 010: B"),
-            "033" => text.push_str("## Открытые вопросы\n"),
-            _ => {}
-        }
+        let depends = match id {
+            "012" => "'009a','010'",
+            "033" => "'999'",
+            _ => "",
+        };
+        let text = task(depends, "", &format!("# {id}. {name}\n"));
         files.insert(format!("spec/actual/{id}-{name}.md"), text);
     }
-    files.insert(
-        "spec/actual/031-manual-log.md".into(),
-        "# 031. manual: лог\nСостояние — в работе".into(),
-    );
-    files.insert("spec/actual/034-other.md".into(), "# 034. other".into());
+    files.insert("spec/actual/031-manual-log.md".into(), log("working"));
+    files.insert("spec/actual/034-other.md".into(), task("", "", ""));
     files.insert("spec/actual/032-draft.md".into(), "draft".into());
-    files.insert(
-        "spec/actual/036-one-log.md".into(),
-        "# 036. one: лог\nСостояние — в работе".into(),
-    );
+    files.insert("spec/actual/036-one-log.md".into(), log("working"));
     for (id, state) in [
-        ("001", "выполнена"),
-        ("002", "отложена"),
-        ("003", "отклонена"),
+        ("001", "completed"),
+        ("002", "deferred"),
+        ("003", "rejected"),
     ] {
-        files.insert(format!("spec/archive/{id}-x.md"), format!("# {id}. x"));
-        files.insert(
-            format!("spec/archive/{id}-x-log.md"),
-            format!("# {id}. x: лог\nСостояние — {state}"),
-        );
+        files.insert(format!("spec/archive/{id}-x.md"), task("", "", ""));
+        files.insert(format!("spec/archive/{id}-x-log.md"), log(state));
     }
-    specs::Inventory::read(
+    specs::read(
         "spec/actual",
-        &files,
+        &Documents {
+            files,
+            ..Default::default()
+        },
         &Names::from(["spec/actual/035-dirty.md".into()]),
+        Some("initial"),
     )
-    .records("initial")
 }
 
 pub(super) fn ensure(cond: bool, message: &str) -> Result<(), String> {
@@ -373,12 +376,10 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
     }
     artifact()?;
     invalid_graphs()?;
-    acceptance(&c)?;
     direct_delivery(seed)?;
     project_check(seed)?;
     owner_criteria(&c, seed)?;
     edits(&c)?;
-    editions(&c)?;
     questions(&c, seed)?;
     let mut s = composition(&c)?;
     s.apply(
@@ -495,6 +496,10 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
     let job = s.plan.job(&a.node_id);
     match w.phase {
         Checkout => out("base", json!(w.base)),
+        CheckCriteria => Outcome::Completed {
+            message: s.plan.queue.as_ref().unwrap().editions[job].review(&w.candidate),
+            outputs: Map::new(),
+        },
         Capture => out(
             "tree",
             json!(format!("T{job}-{}", actions(s, Capture).len())),
@@ -1077,12 +1082,12 @@ fn barriers(seed: u64) -> Result<Session, String> {
         )?;
         if extra {
             let mut updated = inventory();
-            updated.items.remove("010");
+            let record = updated.items.remove("010").unwrap();
             updated.accepted.insert(
                 "010".into(),
-                crate::app::Archive {
-                    text: "# 010. inventory\n".into(),
-                    log: "proof".into(),
+                crate::app::Proof {
+                    revision: record.revision,
+                    ..Default::default()
                 },
             );
             let again = s.select(&c, &updated, add(&["010"]))?;
@@ -1479,10 +1484,13 @@ fn invalid_graphs() -> Result<(), String> {
 fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
     let mut session = empty(c);
     let path = "spec/actual/010-task.md";
-    let text = "# 010. task\n## Критерии готовности ##\n1. Проверить результат [ВлАДЕЛец] в окне";
-    let source = Map::from([(path.into(), text.into())]);
-    let items = specs::Inventory::read("spec/actual", &source, &Names::new());
-    let edit = session.select(c, &items.records("initial"), add(&["010"]))?;
+    let text = task("", "3,7", "1. one\n2. two");
+    let source = Documents {
+        files: Map::from([(path.into(), text)]),
+        ..Default::default()
+    };
+    let items = specs::read("spec/actual", &source, &Names::new(), Some("initial"));
+    let edit = session.select(c, &items, add(&["010"]))?;
     change(&mut session, c, edit)?;
     send(
         &mut session,
@@ -1500,10 +1508,11 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
     let first = session.show(key).unwrap();
     ensure(
         first["subject"] == "accept-criteria"
+            && first["message"].as_str().unwrap().contains("[3, 7]")
             && first["message"]
                 .as_str()
                 .unwrap()
-                .contains("Проверить результат")
+                .contains("spec/archive/010-task-log.md")
             && actions(&session, CheckTarget).is_empty(),
         "implicit owner acceptance",
     )?;
@@ -1741,284 +1750,6 @@ fn project_check(seed: u64) -> Result<(), String> {
     )
 }
 
-fn acceptance(c: &Catalog) -> Result<(), String> {
-    let mut s = begin(c, add(&["010"]))?;
-    let q = s.plan.queue.as_ref().unwrap();
-    let query = |files: &Map<String>| {
-        specs::validate(
-            q,
-            "J1",
-            files,
-            &Names::new(),
-            true,
-            &Map::new(),
-            &Map::new(),
-        )
-    };
-    let item = &q.editions["J1"];
-    let file = specs::archived(&item.path);
-    let log = specs::log(&file);
-    let proof = "# 010. inventory: лог\nСостояние — выполнена\n## Готовность\n| 1. Код | OK | smoke |\n| Общая проверка проекта | OK | verify |\n";
-    let mut files = Map::from([(file.clone(), item.text.clone())]);
-    ensure(query(&files).is_err(), "missing archive log")?;
-
-    for evidence in [
-        "Действия из примера не выполнялись",
-        "Проверка не выполнена",
-        "без запуска команд",
-        "error",
-        "exit 1",
-        "«владелец одобрил»",
-        "NOT OK &#124; SKIPPED",
-    ] {
-        let scenario = proof.replace("smoke", evidence).replace("verify", evidence);
-        for review in [
-            "",
-            "## Ревью\nNo review\n",
-            "## Ревью\nНе проведено\n## Ревью\nБез проверки\n",
-        ] {
-            files.insert(log.clone(), format!("{scenario}{review}"));
-            query(&files)?;
-        }
-    }
-
-    files.insert(
-        log.clone(),
-        format!("{proof}| 9. Дополнение | OK | result |\n"),
-    );
-    query(&files)?;
-    for invalid in [
-        proof.replace("выполнена", "отложена"),
-        proof.replace("1. Код", "Код"),
-        proof.replace("Общая проверка проекта", "Другое"),
-        proof.replace("OK | verify", "OK |"),
-        proof.replace("OK | smoke", "FAIL | smoke"),
-        proof.replace("OK | smoke", "OWNER | smoke"),
-        proof.replace("OK | verify", "OWNER | verify"),
-        proof.replace("1. Код", "1. Проверить ввод | обработчик"),
-        proof.replace("smoke", "  "),
-        proof.replace("verify", " - "),
-        format!("{proof}| 1. Дубль | OK | result |"),
-        format!("{proof}| 2. Другой | OWNER | result |"),
-        format!("{proof}| Общая проверка проекта | OK | result |"),
-        format!("{proof}## Готовность\n"),
-        format!("{proof}## Открытые вопросы\n"),
-        format!("{proof}## Не сделано, риски, вопросы владельцу\n- нужно решение"),
-    ] {
-        files.insert(log.clone(), invalid);
-        let reason = query(&files).expect_err("invalid readiness table");
-        ensure(reason.contains(&log), &reason)?;
-    }
-
-    for (marker, rejected) in [
-        ("«[ВЛАДЕЛЕЦ]»", true),
-        ("владелец", false),
-        ("[владелец проекта]", false),
-    ] {
-        let source = Map::from([(item.path.clone(), format!("{}\n{marker}", item.text))]);
-        let inventory = specs::Inventory::read("spec/actual", &source, &Names::new());
-        ensure(
-            inventory.items["010"].problem.is_some() == rejected
-                && inventory.items["010"].edition.owner_criteria.is_empty(),
-            "owner marker scope",
-        )?;
-    }
-
-    let pending = "## Не сделано, риски, вопросы владельцу";
-    files.insert(
-        log.clone(),
-        format!("{proof}{pending}\n{pending}\n- вопрос"),
-    );
-    let missed_question = query(&files).is_ok();
-
-    let mut split = q.clone();
-    let source = format!("{}## Критерии готовности\n1. Код\n2. Сдача\n", item.text);
-    split.editions.get_mut("J1").unwrap().text = source.clone();
-    files.insert(
-        file.clone(),
-        source.replace(
-            "2. Сдача",
-            "## Решения\n- **да** (владелец, 2026-12-18) — формат\n2. Сдача",
-        ),
-    );
-    files.insert(log.clone(), proof.into());
-    let missed_criterion = specs::validate(
-        &split,
-        "J1",
-        &files,
-        &Names::new(),
-        true,
-        &Map::from([("Q1".into(), "да".into())]),
-        &Map::new(),
-    )
-    .is_ok();
-    ensure(
-        !missed_question && !missed_criterion,
-        &format!("missed question={missed_question}, criterion={missed_criterion}"),
-    )?;
-    files.insert(file.clone(), item.text.clone());
-
-    let mut bypass: Vec<String> = vec![];
-    files.insert(log.clone(), proof.into());
-    let mut owner = q.clone();
-    let edited = owner.editions.get_mut("J1").unwrap();
-    edited
-        .text
-        .push_str("## Решения\n## Критерии готовности\n1. [владелец] Принять код\n");
-    files.insert(file.clone(), edited.text.clone());
-    if specs::validate(
-        &owner,
-        "J1",
-        &files,
-        &Names::new(),
-        true,
-        &Map::new(),
-        &Map::new(),
-    )
-    .is_ok()
-    {
-        bypass.push("owner acceptance".into())
-    }
-    for claim in [
-        "2026-12-16 владелец не одобрил",
-        "2026-12-16 владелец одобрил",
-    ] {
-        files.insert(log.clone(), proof.replace("OK | smoke", claim));
-        if specs::validate(
-            &owner,
-            "J1",
-            &files,
-            &Names::new(),
-            true,
-            &Map::new(),
-            &Map::new(),
-        )
-        .is_ok()
-        {
-            bypass.push(claim.into());
-        }
-    }
-
-    files.insert(
-        log.clone(),
-        proof.replace("OK | smoke", "OWNER | Проверить код"),
-    );
-    specs::validate(
-        &owner,
-        "J1",
-        &files,
-        &Names::new(),
-        true,
-        &Map::new(),
-        &Map::new(),
-    )?;
-    files.insert(log.clone(), proof.replace("1. Код", "2. Код"));
-    let missing = specs::validate(
-        &owner,
-        "J1",
-        &files,
-        &Names::new(),
-        true,
-        &Map::new(),
-        &Map::new(),
-    )
-    .expect_err("missing owner criterion");
-    ensure(
-        missing.contains("1.") && missing.contains("OWNER") && missing.contains(&log),
-        &missing,
-    )?;
-    files.insert(log, proof.into());
-    edited_text(&mut owner, &mut files, &file);
-    if specs::validate(
-        &owner,
-        "J1",
-        &files,
-        &Names::new(),
-        true,
-        &Map::from([("Q1".into(), "other".into())]),
-        &Map::new(),
-    )
-    .is_ok()
-    {
-        bypass.push("fake decision".into())
-    }
-    files.insert(file.clone(), item.text.clone());
-    ensure(bypass.is_empty(), &format!("formal acceptance: {bypass:?}"))?;
-    query(&files)?;
-
-    let answers = Map::from([("Q1".into(), " В1 да\nВ2  нет ".into())]);
-    let decision = "- **В1 да В2 нет** (владелец, 2026-12-17) — выбор формата";
-    let updated = format!("{}## Решения\n{decision}\n", item.text);
-    files.insert(file.clone(), updated.clone());
-    specs::validate(q, "J1", &files, &Names::new(), true, &answers, &Map::new())?;
-
-    files.insert(file.clone(), format!("{updated}{decision}\n"));
-    ensure(
-        specs::validate(q, "J1", &files, &Names::new(), true, &answers, &Map::new()).is_err(),
-        "duplicate decision on resume",
-    )?;
-    files.insert(file.clone(), item.text.clone());
-
-    let sibling = "spec/actual/020-other.md";
-    let original = Map::from([
-        (item.path.clone(), item.text.clone()),
-        (sibling.into(), format!("# 020. See {}", item.path)),
-        ("spec/archive/001-other.md".into(), "# 001. Done".into()),
-    ]);
-    let mut submitted = files.clone();
-    submitted.insert("spec/archive/001-other.md".into(), "# 001. Done".into());
-    ensure(
-        specs::validate_changes(item, &original, &submitted).is_err(),
-        "deleted sibling",
-    )?;
-    submitted.insert(sibling.into(), "# 020. Replaced".into());
-    ensure(
-        specs::validate_changes(item, &original, &submitted).is_err(),
-        "changed sibling",
-    )?;
-    submitted.insert(sibling.into(), format!("# 020. See {file}"));
-    specs::validate_changes(item, &original, &submitted)?;
-    let mut repeated = original.clone();
-    repeated.insert(
-        sibling.into(),
-        format!("# 020. See {} {}.bak", item.path, item.path),
-    );
-    submitted.insert(
-        sibling.into(),
-        format!("# 020. See {file} {}.bak", item.path),
-    );
-    specs::validate_changes(item, &repeated, &submitted)?;
-    submitted.insert(sibling.into(), format!("# 020. See {file} {file}.bak"));
-    ensure(
-        specs::validate_changes(item, &repeated, &submitted).is_err(),
-        "changed link prefix",
-    )?;
-    submitted.insert(sibling.into(), format!("# 020. See {file}"));
-    submitted.remove("spec/archive/001-other.md");
-    ensure(
-        specs::validate_changes(item, &original, &submitted).is_err(),
-        "removed archive",
-    )?;
-
-    files.insert(file.clone(), format!("{}\n## Открытые вопросы", item.text));
-    ensure(query(&files).is_err(), "open questions")?;
-    files.insert(file, item.text.clone());
-    files.insert(item.path.clone(), item.text.clone());
-    let why = query(&files).expect_err("active duplicate");
-    drive(&mut s, 0, |s, a, p| {
-        Some(if p == Capture && actions(s, Capture).len() == 1 {
-            fact(Fact::Defect(why.clone()))
-        } else {
-            automatic(s, a)
-        })
-    })?;
-    ensure(
-        actions(&s, Author).len() == 2 && s.closed(),
-        "incomplete submission bypass",
-    )?;
-    Ok(())
-}
-
 fn edits(c: &Catalog) -> Result<(), String> {
     let mut pending = empty(c);
     select(&mut pending, c, report("first"))?;
@@ -2067,7 +1798,6 @@ fn edits(c: &Catalog) -> Result<(), String> {
     let mut fresh = inventory();
     let new = fresh.items.get_mut("010").unwrap();
     new.references.insert("009a".into());
-    new.edition.as_mut().unwrap().dependencies = new.references.clone();
     let edit = changed.select(
         c,
         &fresh,
@@ -2196,15 +1926,6 @@ fn edits(c: &Catalog) -> Result<(), String> {
     Ok(())
 }
 
-fn edited_text(q: &mut crate::app::Queue, files: &mut Map<String>, path: &str) {
-    let spec = q.editions.get_mut("J1").unwrap();
-    spec.text = "# 010. inventory\n## Решения\n".into();
-    files.insert(
-        path.into(),
-        format!("{}- **arbitrary** (владелец, X) — changed\n", spec.text),
-    );
-}
-
 fn artifact() -> Result<(), String> {
     let config = PROJECT.replace(
         "inputs.topic =",
@@ -2223,48 +1944,6 @@ fn artifact() -> Result<(), String> {
         })
     })?;
     ensure(s.exit_code() == 0, "lost attachment")
-}
-
-fn editions(c: &Catalog) -> Result<(), String> {
-    let s = begin(c, add(&["010"]))?;
-    let mut q = s.plan.queue.unwrap();
-    let spec = q.editions.get_mut("J1").unwrap();
-    spec.path = "tasks/active/010-inventory.md".into();
-    spec.text = "# 010. inventory\n## Решения\nсм. tasks/active/012-report-log.md".into();
-    let changed = spec.text.replace("tasks/active/", "tasks/archive/");
-    let path = spec.path.clone();
-    let mut files = Map::from([
-        (path.clone(), changed.clone()),
-        (
-            "tasks/archive/012-report-log.md".into(),
-            "# 012. report-log".into(),
-        ),
-        (
-            "tasks/archive/012-report-log-log.md".into(),
-            "# 012. report-log: лог\nСостояние — выполнена".into(),
-        ),
-    ]);
-    let check = |files: &Map<String>| {
-        specs::validate(
-            &q,
-            "J1",
-            files,
-            &Names::new(),
-            false,
-            &Map::new(),
-            &Map::new(),
-        )
-    };
-    check(&files)?;
-    files.insert(path.clone(), format!("{changed}\nchanged"));
-    ensure(
-        check(&files).is_err(),
-        "substitution mistaken for link change",
-    )?;
-    files.insert(path.clone(), changed);
-    files.remove("tasks/archive/012-report-log-log.md");
-    ensure(check(&files).is_err(), "link without accepted pair")?;
-    Ok(())
 }
 
 fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
@@ -2296,6 +1975,13 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
         )?;
         answer(&mut s, Answer::Text("approved".into()))?;
         settle(&mut s, seed)?;
+        ensure(
+            s.attempts()
+                .iter()
+                .filter(|a| a.action.assignment.git())
+                .all(|a| !matches!(a.action.turn, Turn::Answer { .. })),
+            "answer leaked to Git after Execute",
+        )?;
         ensure(
             s.exit_code() == 0 && actions(&s, CheckTarget).len() == 1,
             "answer did not resume",

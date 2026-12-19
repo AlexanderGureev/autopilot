@@ -41,6 +41,7 @@ pub(crate) struct Catalog {
     pub configure: fn(&Catalog, &mut Plan, &mut Queue, &Map<Names>) -> Result<(), String>,
     pub routes: fn(&mut Plan),
     pub config: Project,
+    pub protected: Names,
     pub notifications: Notifications,
     pub sources: Sources,
     pub definitions: Map<Definition>,
@@ -191,6 +192,7 @@ impl Catalog {
             notifications: notifications(&project)
                 .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
             config: project.clone(),
+            protected: Names::new(),
             sources,
             definitions: Map::new(),
             graphs: Map::new(),

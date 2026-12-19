@@ -644,17 +644,19 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let q = session.plan.queue.as_ref().unwrap();
-        let inventory = |name: Option<&str>| {
+        let inventory = |name: Option<&str>, workflow: Option<&str>| {
             let (name, source) = catalog.source(name).map_err(Error::Request)?;
             let mut items =
                 self.host
                     .inventory(source, q.target.as_ref(), session.history.is_empty())?;
-            items.diagnose(q, name);
+            let workflow = workflow.unwrap_or(&source.workflow);
+            catalog.workflow(workflow).map_err(Error::Request)?;
+            items.diagnose(q, name, &catalog, workflow);
             Ok::<_, Error>((name, items))
         };
         let change = match task {
             Task::Available(source) => {
-                let (name, items) = inventory(source.as_deref())?;
+                let (name, items) = inventory(source.as_deref(), None)?;
                 items
                     .validate(&catalog.config.sources[name], q.target.as_ref())
                     .map_err(Error::Request)?;
@@ -691,7 +693,7 @@ impl<H: Host> Operator<'_, H> {
                 let items = if add.keys.is_empty() && !add.all {
                     Inventory::default()
                 } else {
-                    let (name, items) = inventory(add.source.as_deref())?;
+                    let (name, items) = inventory(add.source.as_deref(), add.workflow.as_deref())?;
                     if add.all {
                         inventory_version = items.summary(name, q);
                         excluded = items

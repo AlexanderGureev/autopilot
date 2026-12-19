@@ -11,6 +11,7 @@ pub(crate) const NAMES: &[&str] = &[
     "queue-control",
     "queue-review",
     "queue-delivery",
+    "queue-specs",
     "queue-editions",
     "engine-state",
     "queue-audit",
@@ -49,9 +50,14 @@ pub(crate) const NAMES: &[&str] = &[
 ];
 
 pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
-    if matches!(name, "queue-jobs" | "documents" | "queue-delivery") {
+    if matches!(
+        name,
+        "queue-jobs" | "documents" | "queue-delivery" | "queue-specs"
+    ) {
         let mut report = if name == "queue-delivery" {
             super::queue::delivery::run(seed)?
+        } else if name == "queue-specs" {
+            super::queue::format::run(seed)?
         } else if name == "documents" {
             super::documents::run(seed)?
         } else {

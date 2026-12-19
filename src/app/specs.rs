@@ -1,37 +1,18 @@
-// Markdown belongs to the source. Inputs are immutable snapshots supplied
-// by the project, so selection and acceptance can also run in Simulation.
-use super::sources;
-use super::{Edition, Map, Names};
+// The adapter owns names, pair identity and format. Markdown is opaque.
+use super::sources::{Documents, Inventory, Record};
+use super::{Document, Edition, Map, Names, Proof, receipt::digest};
 
-const OWNER: &str = "[владелец]";
-
-pub(crate) const INSTRUCTION: &str = r#"Выполни задание из request.inputs.spec в request.workspace. Следуй инструкциям проекта для этой задачи. Индекс, коммиты, очередь и доставку оставь Autopilot. Не создавай выход tree самостоятельно.
-
-При необходимости ответа владельца или дополнительных прав сохрани прогресс в логе и верни blocked с вопросами в message. При окончательной ошибке верни failed с причиной.
-Для каждого request.requestId запиши request.answer один раз в «## Решения». При необходимости добавь этот заголовок.
-Формат — «- **дословный ответ целиком** (владелец, ГГГГ-ММ-ДД) — обоснование». Раздели слова одним пробелом, сохрани номера вопросов.
-
-При продолжении сверь файлы, лог и историю recovery. Уже перенесённую пару дорабатывай в архиве.
-Разбери все замечания request.repair, даже если request.previousOutputs пуст. Не приписывай их владельцу.
-В выданной спеке допустимы лишь добавление решений и обновление путей к выполненным спекам. В соседних активных спеках заменяй только полный путь к этой спеке на архивный. Чужие логи и архивы не трогай.
-
-Перед completed перенеси спеку и лог <имя-спеки>-log.md в archive рядом с каталогом исходной спеки. Сохрани имена. Заголовок лога «# ID. Название: лог», отдельная строка «Состояние — выполнена». Закрой вопросы, убери раздел «## Открытые вопросы» и нерешённые пункты из «## Не сделано, риски, вопросы владельцу».
-В единственном разделе «## Готовность» заполни таблицу | Критерий | Итог | Доказательство |. По одной строке | 1. Текст | OK | результат | на каждый номер критерия. Нужен хотя бы один номер, дополнительные допустимы только с OK. Отдельно добавь одну строку | Общая проверка проекта | OK | команда и результат |. Доказательства не оставляй пустыми или с одним дефисом. В ячейках замени переносы строк пробелами, а символ | на &#124;.
-Для критериев с маркером [владелец] укажи OWNER вместо OK и предмет приёмки. Согласие на конкретный коммит получит Autopilot."#;
-
-pub(crate) fn archive(directory: &str) -> String {
-    directory
-        .rsplit_once('/')
-        .map_or("archive".into(), |(parent, _)| format!("{parent}/archive"))
+pub(crate) fn folders(dir: &str) -> [String; 3] {
+    let parent = dir.rsplit_once('/').map_or("", |(p, _)| &dir[..=p.len()]);
+    [
+        dir.into(),
+        format!("{parent}archive"),
+        format!("{parent}draft"),
+    ]
 }
 
-pub(crate) fn archived(path: &str) -> String {
-    let (dir, name) = path.rsplit_once('/').unwrap();
-    format!("{}/{name}", archive(dir))
-}
-
-pub(crate) fn log(path: &str) -> String {
-    format!("{}-log.md", path.trim_end_matches(".md"))
+fn log(path: &str) -> String {
+    format!("{}-log.md", path.strip_suffix(".md").unwrap())
 }
 
 fn valid(id: &str) -> bool {
@@ -44,557 +25,460 @@ fn valid(id: &str) -> bool {
             && id.bytes().any(|b| b.is_ascii_lowercase()))
 }
 
-fn heading(line: &str) -> Option<&str> {
-    let title = line.trim().strip_prefix("##")?;
-    if !title.starts_with(char::is_whitespace) {
-        return None;
-    }
-    Some(title.trim().trim_end_matches('#').trim_end())
-}
-
-fn owner_marker(line: &str) -> bool {
-    line.to_lowercase().contains(OWNER)
-}
-
-fn section<'a>(text: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
-    let mut active = false;
-    text.lines().map(str::trim).filter(move |line| {
-        if let Some(title) = heading(line) {
-            active = title == name;
-            return false;
-        }
-        active
-    })
-}
-
-fn state(text: &str) -> Option<&str> {
-    let mut states = text
-        .lines()
-        .filter_map(|s| s.trim().strip_prefix("Состояние — "));
-    let s = states.next()?;
-    states.next().is_none().then_some(s)
-}
-
-fn title<'a>(text: &'a str, id: &str) -> Option<&'a str> {
-    text.lines()
-        .find(|s| !s.trim().is_empty())?
-        .strip_prefix(&format!("# {id}. "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn name(path: &str) -> Option<(&str, &str)> {
+    path.rsplit_once('/')?
+        .1
+        .strip_suffix(".md")?
+        .split_once('-')
 }
 
 impl Edition {
-    pub(crate) fn title(&self) -> Option<&str> {
-        title(&self.text, &self.id)
-    }
-}
-
-pub(crate) struct Item {
-    pub path: String,
-    pub problem: Option<String>,
-    pub dependencies: Names,
-    pub edition: Edition,
-}
-
-#[derive(Default)]
-pub(crate) struct Inventory {
-    pub items: Map<Item>,
-    pub accepted: Map<super::Archive>,
-}
-
-impl Inventory {
-    pub fn read(dir: &str, files: &Map<String>, dirty: &Names) -> Self {
-        let mut result = Self::default();
-        let archive = archive(dir);
-        let mut groups: Map<Names> = Map::new();
-        for path in files.keys().chain(dirty) {
-            let Some((folder, file)) = path.rsplit_once('/') else {
-                continue;
-            };
-            if folder != dir && folder != archive {
-                continue;
-            }
-            let Some((id, slug)) = file.strip_suffix(".md").and_then(|s| s.split_once('-')) else {
-                continue;
-            };
-            if !valid(id) || slug.is_empty() {
-                continue;
-            }
-            groups.entry(id.into()).or_default().insert(path.clone());
-        }
-        for (id, paths) in groups {
-            let text = |path: &str| files.get(path).map_or("", String::as_str);
-            let specs: Vec<_> = paths
-                .iter()
-                .filter(|path| {
-                    let t = text(path);
-                    !path.ends_with("-log.md")
-                        || !t.is_empty()
-                            && state(t).is_none()
-                            && !title(t, &id).is_some_and(|s| s.ends_with(": лог"))
-                })
-                .collect();
-            let path = specs
-                .first()
-                .copied()
-                .unwrap_or_else(|| paths.first().unwrap());
-            let source = text(path);
-            let pair = log(path);
-            let mut dependencies = Names::new();
-            let mut problem = None;
-            for line in section(source, "Зависимости").filter(|l| !l.is_empty()) {
-                if let Some((name, why)) = line.strip_prefix("- ").and_then(|s| s.split_once(':'))
-                    && valid(name)
-                    && !why.trim().is_empty()
-                {
-                    if !dependencies.insert(name.into()) {
-                        problem = Some(format!("{path}: duplicate dependency {name}"));
-                    }
-                } else {
-                    problem = Some(format!("{path}: Зависимости — expected - ID: reason"));
-                }
-            }
-
-            let owner_criteria: Vec<_> = section(source, "Критерии готовности")
-                .filter(|line| owner_marker(line))
-                .map(str::to_owned)
-                .collect();
-            let caption = title(source, &id);
-            if specs.len() != 1 || paths.iter().any(|p| p != path && p != &pair) {
-                problem = Some(format!("duplicate or orphan pair {paths:?}"));
-            } else if !paths.is_disjoint(dirty) {
-                problem = Some(format!("uncommitted spec or manual log {paths:?}"));
-            } else if caption.is_none() || state(source).is_some() {
-                problem = Some(format!("inconsistent title or log {path}"));
-            } else if source
-                .lines()
-                .filter(|s| heading(s) == Some("Критерии готовности"))
-                .count()
-                > 1
-            {
-                problem = Some(format!(
-                    "{path}: expected a single Критерии готовности section"
-                ));
-            } else if source.lines().filter(|line| owner_marker(line)).count()
-                != owner_criteria.len()
-            {
-                problem = Some(format!(
-                    "{path}: {OWNER} permitted only in Критерии готовности"
-                ));
-            } else if source
-                .lines()
-                .any(|l| heading(l) == Some("Открытые вопросы"))
-            {
-                problem = Some(format!("{path}: remove Открытые вопросы after resolution"));
-            } else if paths.contains(&pair)
-                && !title(text(&pair), &id).is_some_and(|s| s.ends_with(": лог"))
-            {
-                problem = Some(format!("inconsistent log {pair}"));
-            } else if path.starts_with(&format!("{archive}/")) {
-                if state(text(&pair)) == Some("выполнена") {
-                    result.accepted.insert(
-                        id,
-                        super::Archive {
-                            text: source.into(),
-                            log: text(&pair).into(),
-                        },
-                    );
-                    continue;
-                }
-                problem = Some(format!("{pair}: expected one Состояние — выполнена"));
-            } else if paths.contains(&pair) {
-                problem = Some(format!("manual work started {pair}"));
-            }
-            let edition = Edition {
-                id: id.clone(),
-                path: path.clone(),
-                text: source.into(),
-                owner_criteria,
-                dependencies: dependencies.clone(),
-                archived: Map::new(),
-            };
-            result.items.insert(
-                id.clone(),
-                Item {
-                    path: path.clone(),
-                    problem,
-                    dependencies,
-                    edition,
-                },
-            );
-        }
-        result
-    }
-
-    pub fn records(self, base: &str) -> sources::Inventory {
-        let items = self
-            .items
-            .into_iter()
-            .map(|(id, item)| {
-                let revision = super::receipt::digest(item.edition.text.as_bytes());
-                let fields = Map::from([("path".into(), item.path.into())]);
-                (
-                    id,
-                    sources::Record {
-                        revision,
-                        fields,
-                        references: item.dependencies,
-                        problem: item.problem,
-                        edition: Some(item.edition),
-                        document: None,
-                    },
+    pub(crate) fn review(&self, candidate: &str) -> String {
+        self.review_paths
+            .iter()
+            .map(|path| {
+                let object = format!("{candidate}:{path}");
+                format!(
+                    "git --no-replace-objects cat-file blob {}",
+                    shlex::try_quote(&object).expect("Git path without NUL")
                 )
             })
-            .collect();
-        sources::Inventory {
-            provenance: format!("git:{base}"),
-            items,
-            accepted: self.accepted,
-            alias: Some(|record, key| {
-                record.edition.as_ref().is_some_and(|s| {
-                    let name = s.path.rsplit_once('/').unwrap().1;
-                    s.id.starts_with(key)
-                        || s.title() == Some(key)
-                        || s.path == key.trim_start_matches("./")
-                        || name
-                            .strip_suffix(".md")
-                            .and_then(|n| n.split_once('-'))
-                            .is_some_and(|(_, slug)| slug == key)
-                })
-            }),
-        }
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(crate) fn title(&self) -> Option<&str> {
+        Some(name(&self.path)?.1)
     }
 }
 
-fn dated(s: &str) -> bool {
-    s.as_bytes().windows(10).any(|w| {
-        w.iter().enumerate().all(|(i, b)| {
-            if matches!(i, 4 | 7) {
-                *b == b'-'
-            } else {
-                b.is_ascii_digit()
+enum Header {
+    Task { depends: Names, criteria: Vec<i64> },
+    Log(String),
+}
+
+fn parse(text: &str) -> Result<Header, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("+++") {
+        return Err("format: expected +++ on line 1 (UTF-8 without BOM)".into());
+    }
+    let mut body = String::new();
+    loop {
+        let line = lines.next().ok_or("format: missing closing +++")?;
+        if line == "+++" {
+            break;
+        }
+        // No valid key, ID or state can contain '#'. A TOML comment may
+        // mention triple quotes, but even a one-line multiline literal is invalid.
+        let code = line.split('#').next().unwrap();
+        if code.contains("\"\"\"") || code.contains("'''") {
+            return Err(format!(
+                "line {}: multiline string",
+                body.lines().count() + 2
+            ));
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    let mut table = body.parse::<toml::Table>().map_err(|e| {
+        let pos = e.span().map_or(0, |s| s.start);
+        format!("header byte {pos}: {}", e.message())
+    })?;
+    if table.remove("format").and_then(|v| v.as_integer()) != Some(1) {
+        return Err("format: expected integer 1".into());
+    }
+    if let Some(state) = table.remove("state") {
+        if let Some(key) = table.keys().next() {
+            return Err(format!("unexpected field {key} with state"));
+        }
+        return match state.as_str() {
+            Some(s @ ("working" | "awaiting-owner" | "completed" | "deferred" | "rejected")) => {
+                Ok(Header::Log(s.into()))
             }
-        }) && (b"01"..=b"12").contains(&&w[5..7].try_into().unwrap())
-            && (b"01"..=b"31").contains(&&w[8..].try_into().unwrap())
+            _ => Err(
+                "state: expected working, awaiting-owner, completed, deferred or rejected".into(),
+            ),
+        };
+    }
+    if let Some(key) = table
+        .keys()
+        .find(|k| !matches!(k.as_str(), "depends" | "ownerCriteria"))
+    {
+        return Err(format!("unknown field {key}"));
+    }
+    let array = |key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| format!("{key}: required array"))
+    };
+    let mut depends = Names::new();
+    for entry in array("depends")? {
+        let id = entry
+            .as_str()
+            .filter(|s| valid(s))
+            .ok_or_else(|| format!("depends: expected full ID, got {entry}"))?;
+        if !depends.insert(id.into()) {
+            return Err(format!("depends: duplicate {id}"));
+        }
+    }
+    let mut criteria = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in array("ownerCriteria")? {
+        let n = entry
+            .as_integer()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("ownerCriteria: expected positive integer, got {entry}"))?;
+        if !seen.insert(n) {
+            return Err(format!("ownerCriteria: duplicate {n}"));
+        }
+        criteria.push(n);
+    }
+    Ok(Header::Task { depends, criteria })
+}
+
+struct Pair<'a> {
+    path: &'a str,
+    depends: Names,
+    criteria: Vec<i64>,
+    state: Option<String>,
+}
+
+fn pair<'a>(id: &str, paths: &'a Names, docs: &Documents) -> Result<Pair<'a>, String> {
+    let mut task = None;
+    let mut report = None;
+    for path in paths {
+        if !valid(id)
+            || !name(path).is_some_and(|(_, slug)| {
+                slug.split('-')
+                    .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric()))
+            })
+        {
+            return Err(format!("{path}: expected <ID>-<slug>.md"));
+        }
+        match parse(&docs.files[path]).map_err(|e| format!("{path}: {e}"))? {
+            Header::Task { depends, criteria } => {
+                if task.replace((path, depends, criteria)).is_some() {
+                    return Err(format!("duplicate {id}: {paths:?}"));
+                }
+            }
+            Header::Log(state) => {
+                if report.replace((path, state)).is_some() {
+                    return Err(format!("duplicate log {id}: {paths:?}"));
+                }
+            }
+        }
+    }
+    let Some((path, depends, criteria)) = task else {
+        return Err(format!("orphan log {paths:?}"));
+    };
+    let expected = log(path);
+    if report.as_ref().is_some_and(|(p, _)| **p != expected) {
+        return Err(format!("{paths:?}: expected {expected}"));
+    }
+    Ok(Pair {
+        path,
+        depends,
+        criteria,
+        state: report.map(|(_, state)| state),
     })
 }
 
-// Permit individual whole-path edits, never a prefix of another filename.
-fn same_except_links(mut before: &str, mut after: &str, links: &[(&str, &str)]) -> bool {
-    if before == after {
-        return true;
-    }
-    let mut boundary = true;
-    while !before.is_empty() {
-        if boundary && before.starts_with("./") && after.starts_with("./") {
-            before = &before[2..];
-            after = &after[2..];
-            continue;
+impl Inventory {
+    // Include historical pairs in the same graph before separating evidence
+    // from assignments. An invalid component cannot hide an independent task.
+    fn check_graph(&mut self) {
+        let mut done = Names::new();
+        for root in self.items.keys().cloned().collect::<Vec<_>>() {
+            let mut stack = vec![(root, false)];
+            let mut chain = Vec::new();
+            let mut active = Names::new();
+            while let Some((key, exiting)) = stack.pop() {
+                if done.contains(&key) {
+                    continue;
+                }
+                let item = &self.items[&key];
+                if exiting {
+                    let problem = item.references.iter().find_map(|dep| {
+                        let reason = match self.items.get(dep) {
+                            Some(record) => record.problem.as_deref()?,
+                            None => "missing",
+                        };
+                        Some(format!(
+                            "{key} ({} depends) → {dep}: {reason}",
+                            item.fields["path"]
+                        ))
+                    });
+                    if let Some(message) = problem
+                        && item.problem.is_none()
+                    {
+                        self.items.get_mut(&key).unwrap().problem = Some(message);
+                    }
+                    chain.pop();
+                    active.remove(&key);
+                    done.insert(key);
+                } else if !active.insert(key.clone()) {
+                    let reason = format!(
+                        "{} depends: cycle {} → {key}",
+                        item.fields["path"],
+                        chain.join(" → ")
+                    );
+                    self.items.get_mut(&key).unwrap().problem = Some(reason);
+                } else {
+                    chain.push(key.clone());
+                    stack.push((key, true));
+                    for dep in item
+                        .references
+                        .iter()
+                        .rev()
+                        .filter(|k| self.items.contains_key(*k))
+                    {
+                        stack.push((dep.clone(), false));
+                    }
+                }
+            }
         }
-        if boundary
-            && let Some((old, new)) = links.iter().find(|(old, new)| {
-                let Some(rest) = before.strip_prefix(old) else {
-                    return false;
-                };
-                let end = rest
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || ")]}>\"'`#?,;:".contains(c))
-                    || rest
-                        .strip_prefix('.')
-                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace));
-                end && after.starts_with(new)
-            })
-        {
-            before = &before[old.len()..];
-            after = &after[new.len()..];
-            boundary = false;
-            continue;
-        }
-
-        let Some(ch) = before.chars().next() else {
-            return false;
-        };
-        let Some(rest) = after.strip_prefix(ch) else {
-            return false;
-        };
-        before = &before[ch.len_utf8()..];
-        after = rest;
-        boundary = ch.is_whitespace() || "([{<\"'`".contains(ch);
     }
-    after.is_empty()
 }
 
-fn compatible(
-    before: &str,
-    after: &str,
-    dir: &str,
-    files: &Map<String>,
-    answers: &Map<String>,
-) -> bool {
-    let mut targets = Vec::new();
-    let archived = archive(dir);
-    for path in files
-        .keys()
-        .filter(|p| p.starts_with(&format!("{archived}/")))
-    {
-        if files.get(&log(path)).and_then(|t| state(t)) == Some("выполнена") && after.contains(path)
+pub(crate) fn read(dir: &str, docs: &Documents, dirty: &Names, base: Option<&str>) -> Inventory {
+    let [_, archive, _] = folders(dir);
+    let mut groups: Map<Names> = Map::new();
+    for path in docs.files.keys().chain(docs.problems.keys()).chain(dirty) {
+        if let Some((folder, file)) = path.rsplit_once('/')
+            && (folder == dir || folder == archive)
+            && file.ends_with(".md")
         {
-            let active = path.replacen(&archived, dir, 1);
-            targets.push((active, path));
+            let key = name(path).map_or(file, |(id, _)| id);
+            groups.entry(key.into()).or_default().insert(path.clone());
         }
     }
-    let links: Vec<_> = targets
-        .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
-        .collect();
-    let mut original = before.lines().peekable();
-    let mut decisions = false;
-    let mut remaining = answers
-        .values()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>();
-    let mut inserted = false;
-    for line in after.lines() {
-        if original
-            .peek()
-            .is_some_and(|old| same_except_links(old, line, &links))
+    let mut result = Inventory {
+        provenance: base.map_or_else(|| format!("project:{dir}"), |b| format!("git:{b}")),
+        alias: Some(|path, key| {
+            path == key
+                || path.rsplit_once('/').is_some_and(|(_, file)| file == key)
+                || name(path).is_some_and(|(id, slug)| id.starts_with(key) || slug == key)
+        }),
+        ..Default::default()
+    };
+    for (id, paths) in groups {
+        let parsed = if let Some((path, why)) = paths
+            .iter()
+            .find_map(|p| docs.problems.get(p).map(|why| (p, why)))
         {
-            original.next();
-            if line.starts_with("## ") {
-                decisions = line.starts_with("## Решения");
+            Err(format!("{path}: {why}"))
+        } else if !paths.is_disjoint(dirty) {
+            Err(format!("uncommitted spec or log {paths:?}"))
+        } else {
+            pair(&id, &paths, docs)
+        };
+        let pair = match parsed {
+            Ok(pair) => pair,
+            Err(why) => {
+                result.items.insert(
+                    id.clone(),
+                    Record {
+                        fields: Map::from([("path".into(), paths.first().unwrap().clone().into())]),
+                        problem: Some(format!("{id}: {why}")),
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+        };
+        let path = pair.path;
+        let (folder, file) = path.rsplit_once('/').unwrap();
+        let text = &docs.files[path];
+        let executable = docs.executable.contains(path);
+        let mut record = Record {
+            fields: Map::from([("path".into(), path.into())]),
+            revision: digest(text.as_bytes()),
+            references: pair.depends,
+            ..Default::default()
+        };
+        if folder == archive {
+            let report = log(path);
+            if pair.state.as_deref() == Some("completed") {
+                result.accepted.insert(
+                    id.clone(),
+                    Proof {
+                        revision: record.revision.clone(),
+                        path: path.into(),
+                        executable,
+                        log_revision: digest(docs.files[&report].as_bytes()),
+                        log_executable: docs.executable.contains(&report),
+                    },
+                );
+            } else {
+                record.problem = Some(format!("{report}: expected state = \"completed\""));
+            }
+        } else if let Some(state) = pair.state {
+            record.problem = Some(format!(
+                "manual work started {} (state = {state})",
+                log(path)
+            ));
+        } else {
+            let dest = format!("{archive}/{file}");
+            record.fields.insert("file".into(), path.into());
+            record.fields.insert("text".into(), text.clone().into());
+            record.document = Some(Document {
+                path: path.into(),
+                size: text.len() as u64,
+            });
+            record.edition = Some(Edition {
+                id: id.clone(),
+                path: path.into(),
+                text: text.clone(),
+                executable,
+                owner_criteria: pair.criteria,
+                review_paths: [dest.clone(), log(&dest)],
+            });
+        }
+        result.items.insert(id, record);
+    }
+    result.check_graph();
+    result
+        .accepted
+        .retain(|id, _| result.items[id].problem.is_none());
+    result
+        .items
+        .retain(|id, _| !result.accepted.contains_key(id));
+    result
+}
+
+fn same_id(path: &str, spec: &Edition) -> bool {
+    fn dir(p: &str) -> Option<&str> {
+        p.rsplit_once('/').map(|(d, _)| d)
+    }
+    name(path).is_some_and(|(key, _)| {
+        key == spec.id
+            && [&spec.path, &spec.review_paths[0]]
+                .iter()
+                .any(|p| dir(path) == dir(p))
+    })
+}
+
+pub(crate) fn original(spec: &Edition, docs: &Documents, continuing: bool) -> Result<(), String> {
+    let [archive, report] = &spec.review_paths;
+    let active_log = log(&spec.path);
+    let mut found = None;
+    let mut found_log = false;
+    for path in docs
+        .files
+        .keys()
+        .chain(docs.problems.keys())
+        .filter(|p| same_id(p, spec))
+    {
+        if continuing && (path == &active_log || path == report) {
+            if found_log {
+                return Err(format!(
+                    "{}: duplicate logs {active_log} and {report}",
+                    spec.id
+                ));
+            }
+            found_log = true;
+            if docs
+                .files
+                .get(path)
+                .is_some_and(|t| matches!(parse(t), Ok(Header::Task { .. })))
+            {
+                return Err(format!("{}: duplicate task {path}", spec.id));
             }
             continue;
         }
-        if !remaining.is_empty()
-            && line == "## Решения"
-            && !before
-                .lines()
-                .any(|s| heading(s).is_some_and(|h| h.starts_with("Решения")))
-            && original
-                .clone()
-                .find(|l| !l.trim().is_empty())
-                .is_none_or(|l| heading(l).is_some())
-            && !inserted
+        if path != &spec.path && !(continuing && path == archive) || found.replace(path).is_some() {
+            return Err(format!(
+                "{}: unexpected or duplicate {path}, expected one original {}",
+                spec.id, spec.path
+            ));
+        }
+        if docs.files.get(path) != Some(&spec.text)
+            || docs.executable.contains(path) != spec.executable
         {
-            inserted = true;
-            decisions = true;
-            continue;
+            return Err(format!("{path}: assigned bytes or mode changed"));
         }
-        let Some((choice, rest)) = line
-            .strip_prefix("- **")
-            .and_then(|s| s.split_once("** (владелец, "))
-        else {
-            return false;
-        };
-        let Some((date, reason)) = rest.split_once(") — ") else {
-            return false;
-        };
-        if !decisions || date.len() != 10 || !dated(date) || reason.is_empty() {
-            return false;
-        }
-        let Some(i) = remaining.iter().position(|value| value == choice) else {
-            return false;
-        };
-        remaining.remove(i);
-        inserted = false;
     }
-    original.next().is_none() && !inserted
+    if found.is_none() {
+        return Err(format!(
+            "{}: missing original {} (archive {archive})",
+            spec.id, spec.path
+        ));
+    }
+    Ok(())
 }
 
-// Compare each submission to its own base (or the integration target).
-// Only links to the accepted assignment may change in a sibling source.
-pub(crate) fn validate_changes(
-    spec: &Edition,
-    before: &Map<String>,
-    after: &Map<String>,
-) -> Result<(), String> {
-    let active = spec.path.rsplit_once('/').unwrap().0;
-    let archive_path = archived(&spec.path);
-    let proof = log(&archive_path);
-    if before.contains_key(&archive_path) || before.contains_key(&proof) {
-        return Err(format!("existing archive pair for {}", spec.id));
+pub(crate) fn working_copy(spec: &Edition, root: &str, continuing: bool) -> Result<(), String> {
+    let dir = spec.path.rsplit_once('/').unwrap().0;
+    let [_, archive, _] = folders(dir);
+    let docs =
+        super::materials::documents(std::path::Path::new(root), &[dir, &archive], None, |path| {
+            same_id(path, spec)
+        })?;
+    original(spec, &docs, continuing)
+}
+
+pub(crate) fn changes(spec: Option<&Edition>, changed: &Names) -> Result<(), String> {
+    let allowed = spec
+        .map(|s| {
+            Names::from([
+                s.path.clone(),
+                s.review_paths[0].clone(),
+                s.review_paths[1].clone(),
+            ])
+        })
+        .unwrap_or_default();
+    if let Some(path) = changed.difference(&allowed).next() {
+        return Err(format!("preserve protected path {path}"));
     }
-
-    for (path, text) in before {
-        if path == &spec.path || after.get(path) == Some(text) {
-            continue;
-        }
-
-        if let Some((folder, name)) = path.rsplit_once('/')
-            && folder == active
-            && let Some((id, _)) = name.split_once('-')
-            && valid(id)
-            && title(text, id).is_some_and(|s| !s.ends_with(": лог"))
-            && state(text).is_none()
-            && after.get(path).is_some_and(|updated| {
-                same_except_links(text, updated, &[(&spec.path, &archive_path)])
-            })
-        {
-            continue;
-        }
-
-        return Err(format!("preserve unrelated specification or log {path}"));
-    }
-
-    if let Some(path) = after
-        .keys()
-        .find(|path| !before.contains_key(*path) && **path != archive_path && **path != proof)
-    {
-        return Err(format!("unexpected document {path}"));
+    if let Some(path) = allowed.difference(changed).next() {
+        return Err(format!("incomplete transfer, expected change to {path}"));
     }
     Ok(())
 }
 
 pub(crate) fn validate(
-    q: &super::Queue,
-    job: &str,
-    files: &Map<String>,
-    dirty: &Names,
+    spec: &Edition,
+    docs: &Documents,
     submitted: bool,
-    answers: &Map<String>,
-    deliveries: &Map<Map<String>>,
+    required: &Map<Proof>,
 ) -> Result<(), String> {
-    let Some(spec) = q.editions.get(job) else {
-        return Ok(());
-    };
-    let dir = spec.path.rsplit_once('/').unwrap().0;
-    let inventory = Inventory::read(dir, files, dirty);
-    for dep in &spec.dependencies {
-        let previous = deliveries
-            .get(dep)
-            .map(|documents| Inventory::read(dir, documents, &Names::new()));
-        let required = spec
-            .archived
-            .get(dep)
-            .or_else(|| previous.as_ref()?.accepted.get(dep))
-            .ok_or_else(|| format!("missing delivery {dep}"))?;
-        if !inventory.accepted.get(dep).is_some_and(|actual| {
-            actual.log == required.log
-                && compatible(&required.text, &actual.text, dir, files, &Map::new())
-        }) {
-            return Err(format!("dependency {dep} changed or not completed"));
-        }
-    }
-    let path = if submitted {
-        archived(&spec.path)
-    } else {
-        spec.path.clone()
-    };
-    let contents = files.get(&path).ok_or_else(|| format!("missing {path}"))?;
-    let empty = Map::new();
-    if !compatible(
-        &spec.text,
-        contents,
-        dir,
-        files,
-        if submitted { answers } else { &empty },
-    ) {
-        return Err(format!(
-            "{path}: edition changed, preserve the assigned text except for confirmed decisions in Решения and links to completed specs"
-        ));
-    }
     if !submitted {
-        let active = inventory
-            .items
-            .get(&spec.id)
-            .ok_or_else(|| format!("missing {}", spec.id))?;
-        return active.problem.clone().map_or(Ok(()), Err);
+        original(spec, docs, false)?;
     }
-
-    let proof_path = log(&path);
-    if let Some(item) = inventory.items.get(&spec.id) {
-        return Err(format!(
-            "{path}: expected completed archive pair with {proof_path}, {}",
-            item.problem.as_deref().unwrap_or("remove active duplicate")
-        ));
+    if !submitted && required.is_empty() {
+        return Ok(());
     }
-    let proof = &inventory
-        .accepted
-        .get(&spec.id)
-        .ok_or_else(|| format!("{path}: missing completed pair with {proof_path}"))?
-        .log;
-
-    if proof
-        .lines()
-        .any(|l| heading(l) == Some("Открытые вопросы"))
-    {
-        return Err(format!(
-            "{proof_path}: remove Открытые вопросы after resolution"
-        ));
-    }
-    let pending = "Не сделано, риски, вопросы владельцу";
-    if section(proof, pending).any(|l| !l.is_empty()) {
-        return Err(format!("{proof_path}: expected empty section «{pending}»"));
-    }
-
-    readiness(&spec.text, proof).map_err(|why| format!("{proof_path}: Готовность — {why}"))
-}
-
-fn readiness(contents: &str, proof: &str) -> Result<(), String> {
-    if proof
-        .lines()
-        .filter(|l| heading(l) == Some("Готовность"))
-        .count()
-        != 1
-    {
-        return Err("expected exactly one ## Готовность section".into());
-    }
-
-    let number = |s: &str| {
-        s.split_once(". ")
-            .and_then(|(n, _)| n.parse::<usize>().ok())
+    let dir = spec.path.rsplit_once('/').unwrap().0;
+    let inventory = read(dir, docs, &Names::new(), None);
+    let completed = |id: &str| {
+        inventory.accepted.get(id).ok_or_else(|| {
+            let why = inventory
+                .items
+                .get(id)
+                .and_then(|r| r.problem.as_deref())
+                .unwrap_or("missing completed pair");
+            format!("{} → {id}: {why}", spec.path)
+        })
     };
-    let mut required = std::collections::BTreeMap::new();
-    for line in section(contents, "Критерии готовности") {
-        if let Some(n) = number(line) {
-            let verdict = if owner_marker(line) { "OWNER" } else { "OK" };
-            if required.insert(n, verdict).is_some() {
-                return Err(format!("duplicate criterion {n} in Критерии готовности"));
-            }
-        }
-    }
-
-    let mut seen = std::collections::BTreeSet::new();
-    let mut general = false;
-    for line in section(proof, "Готовность") {
-        let row: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
-        let (key, expected) = if let Some(n) = number(row[0]) {
-            if !seen.insert(n) {
-                return Err(format!("duplicate criterion {n}"));
-            }
-            (
-                format!("{n}. Критерий"),
-                required.remove(&n).unwrap_or("OK"),
-            )
-        } else if row[0] == "Общая проверка проекта" {
-            if general {
-                return Err("duplicate Общая проверка проекта".into());
-            }
-            general = true;
-            (row[0].into(), "OK")
-        } else {
-            continue;
-        };
-
-        if !matches!(row.as_slice(), [_, verdict, evidence] if *verdict == expected && !matches!(*evidence, "" | "-"))
-        {
+    for (id, proof) in required {
+        if completed(id)? != proof {
             return Err(format!(
-                "expected | {key} | {expected} | непустое доказательство (не дефис) |"
+                "{} depends → {id}: archived dependency changed",
+                spec.path
             ));
         }
     }
-
-    if let Some((n, verdict)) = required.first_key_value() {
-        return Err(format!(
-            "missing | {n}. Критерий | {verdict} | доказательство |"
-        ));
-    }
-    if seen.is_empty() {
-        return Err("expected at least one | 1. Критерий | OK | доказательство |".into());
-    }
-    if !general {
-        return Err("missing | Общая проверка проекта | OK | доказательство |".into());
+    if submitted {
+        completed(&spec.id)?;
+        let path = &spec.review_paths[0];
+        if docs.files.get(path) != Some(&spec.text)
+            || docs.executable.contains(path) != spec.executable
+        {
+            return Err(format!(
+                "{path}: preserve the assigned name, bytes and mode"
+            ));
+        }
     }
     Ok(())
 }

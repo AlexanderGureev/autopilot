@@ -34,10 +34,10 @@ impl app::Session {
 
 impl app::Catalog {
     pub(crate) fn read(project: &str, files: &app::Map<String>) -> Result<Self, String> {
-        let catalog = Self::compile(
+        let mut catalog = Self::compile(
             project,
             files,
-            |p, d| development::register(p, d, app::specs::INSTRUCTION),
+            development::register,
             development::configure,
             development::routes,
         )?;
@@ -399,7 +399,7 @@ impl app::sources::Adapter {
     pub const ALL: &[Self] = &[
         Self {
             name: "files",
-            git: false,
+            protected: None,
             fields: &[("text", "string"), ("file", "artifact"), ("path", "string")],
             read: |source, _, _| {
                 project::files::read(source, &storage::directory().map_err(Error::Storage)?)
@@ -407,23 +407,31 @@ impl app::sources::Adapter {
         },
         Self {
             name: "specs",
-            git: true,
-            fields: &[("path", "string")],
+            protected: Some(app::specs::folders),
+            fields: &[("text", "string"), ("file", "artifact"), ("path", "string")],
             read: |source, target, first| {
-                let base = &target
-                    .ok_or_else(|| Error::Project("expected Git target".into()))?
-                    .base;
                 let dir = &source.directory;
-                let archived = app::specs::archive(dir);
+                let [_, archive, _] = app::specs::folders(dir);
+                let dirs = [dir.as_str(), archive.as_str()];
                 let root = std::path::Path::new(".");
-                let dirs = [dir.as_str(), archived.as_str()];
-                let docs = git::documents(root, base, &dirs).map_err(|e| Error::Git(e.into()))?;
-                let dirty = if first {
-                    git::uncommitted(root, &docs, &dirs).map_err(Error::Git)?
+                let mut dirty = app::Names::new();
+                let docs = if let Some(target) = target {
+                    let docs = git::documents(root, &target.base, &dirs).map_err(Error::Git)?;
+                    if first {
+                        dirty = git::uncommitted(root, &docs, &dirs).map_err(Error::Git)?;
+                    }
+                    docs.content
                 } else {
-                    app::Names::new()
+                    let store = storage::directory().map_err(Error::Storage)?;
+                    app::materials::documents(root, &dirs, Some(&store), |_| true)
+                        .map_err(Error::Request)?
                 };
-                Ok(app::specs::Inventory::read(dir, &docs.files, &dirty).records(base))
+                Ok(app::specs::read(
+                    dir,
+                    &docs,
+                    &dirty,
+                    target.map(|t| t.base.as_str()),
+                ))
             },
         },
     ];
@@ -467,6 +475,7 @@ fn catalog() -> Result<app::Catalog, Error> {
     let sources = project::sources()?;
     let catalog =
         app::Catalog::read(&sources.project, &sources.workflows).map_err(Error::Project)?;
+    project::check_paths(&catalog.protected)?;
     let registered = channels();
     for channel in &catalog.notifications.channels {
         if !registered.contains_key(channel) {

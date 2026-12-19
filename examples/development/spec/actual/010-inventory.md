@@ -1,3 +1,9 @@
++++
+format = 1
+depends = []
+ownerCriteria = []
++++
+
 # 010. inventory
 
 ## Цель

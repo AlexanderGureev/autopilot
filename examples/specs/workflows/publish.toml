@@ -1,0 +1,16 @@
+version = 1
+inputs = ["spec"]
+
+[[nodes]]
+id = "write"
+uses = "label@1"
+inputs.spec = { from = "input.spec" }
+maxRepairs = 1
+
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["write"]
+
+[outputs]
+commit = { from = "ship.commit" }

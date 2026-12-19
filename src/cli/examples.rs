@@ -84,6 +84,18 @@ const EXAMPLES: &[Example] = &[
         "autopilot.toml",
     ),
     example!(
+        "publish",
+        "examples/specs",
+        "Внешняя сдача спеки через программу и вложенный git-delivery без модели",
+        "ap add 010 --dry-run",
+        "Сохраните все файлы в отдельном проекте Git. Нужны /usr/bin/perl с JSON::PP и /usr/bin/grep. Зафиксируйте их по поручению владельца. Для чтения в рабочем дереве проверьте ap add 010 --workflow read --dry-run. Для поставки выполните ap add 010 и ap plan, по поручению запустите ap run. После переноса bin/label находит оригинал в archive по полному ID и имени из inputs.spec. Откройте ap inbox и ap show Q. Критерий 2 требует решения владельца по показанной паре коммитов. Передайте это решение через ap answer и продолжите через ap resume.",
+        "autopilot.toml",
+        "workflows/publish.toml",
+        "workflows/read.toml",
+        "bin/label",
+        "spec/actual/010-label.md",
+    ),
+    example!(
         "page",
         "examples/page",
         "Разработка без навыков с локальной проверкой языка index.html",

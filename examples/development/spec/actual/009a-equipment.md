@@ -1,3 +1,9 @@
++++
+format = 1
+depends = []
+ownerCriteria = []
++++
+
 # 009a. equipment
 
 ## Цель

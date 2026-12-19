@@ -10,7 +10,6 @@ pub(super) struct SessionOwner {
 #[derive(Default, Debug, PartialEq, Clone)]
 pub(super) struct Context {
     pub session: Option<SessionOwner>,
-    pub answers: Map<String>,
     pub evidence: Vec<Value>,
     pub recover: bool,
 }

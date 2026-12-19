@@ -588,7 +588,6 @@ impl State {
         let status = match (&request.kind, answer, gate) {
             (RequestKind::Question, Answer::Text(text), _) if !text.trim().is_empty() => {
                 let node = self.nodes.get_mut(id).unwrap();
-                node.context.answers.insert(key.into(), text.clone());
                 node.context
                     .evidence
                     .push(json!({"question":request.message,"answer":text}));
@@ -777,7 +776,7 @@ impl State {
         let number = self.run.attempts.get(&id).map_or(0, Vec::len) + 1;
         let attempt_id = format!("{}:{id}:{number}", plan.job(&id));
         let node = &self.nodes[&id];
-        let mut work = node.revision.operation.as_deref().cloned().or_else(|| {
+        let work = node.revision.operation.as_deref().cloned().or_else(|| {
             (rule.initial)(
                 plan,
                 &|id| &self.nodes[id].revision.status,
@@ -787,17 +786,6 @@ impl State {
                 number,
             )
         });
-
-        if let Some(w) = &mut work
-            && let Some(chain) = plan
-                .queue
-                .as_ref()
-                .and_then(|q| q.chains.get(plan.job(&id)))
-        {
-            for writer in &chain.writers {
-                w.answers.extend(self.nodes[writer].context.answers.clone());
-            }
-        }
 
         let assignment = (rule.assignment)(plan, &id, work.as_ref().map(|w| w.phase));
         let provider = assignment.provider();
@@ -1231,8 +1219,13 @@ impl State {
         self.revision(id).status = Status::Waiting;
         match next {
             Next::Continue(work) => {
-                self.revision(id).operation = Some(Box::new(work));
-                self.revision(id).batch = self.run.version;
+                let batch = self.run.version;
+                let revision = self.revision(id);
+                if matches!(revision.turn, Some(Turn::Answer { .. })) {
+                    revision.turn = None;
+                }
+                revision.operation = Some(Box::new(work));
+                revision.batch = batch;
             }
             Next::Wait(reason) => {
                 let revision = self.revision(id);

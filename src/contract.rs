@@ -65,7 +65,6 @@ pub(crate) enum Phase {
 pub(crate) struct Work {
     pub phase: Phase,
     pub pins: Map<String>,
-    pub answers: Map<String>,
     pub dependencies: Map<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<Submission>,
@@ -156,6 +155,25 @@ pub(crate) fn settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<
         ));
     }
     serde_json::from_value(value).map_err(D::Error::custom)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Edition {
+    pub id: String,
+    pub path: String,
+    pub text: String,
+    pub executable: bool,
+    pub owner_criteria: Vec<i64>,
+    pub review_paths: [String; 2],
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Proof {
+    pub revision: String,
+    pub path: String,
+    pub executable: bool,
+    pub log_revision: String,
+    pub log_executable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

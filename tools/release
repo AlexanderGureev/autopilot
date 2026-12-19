@@ -41,6 +41,8 @@ for path in docs/guide.md docs/assets/banner.webp skills/autopilot/SKILL.md \
     src/development/implement.toml src/development/develop.toml src/development/git-delivery.toml \
     examples/generate/autopilot.toml examples/generate/tools/generate examples/generate/tools/check \
     examples/generate/workflows/generate.toml examples/generate/workflows/review.toml \
+    examples/specs/autopilot.toml examples/specs/workflows/publish.toml \
+    examples/specs/workflows/read.toml examples/specs/bin/label examples/specs/spec/actual/010-label.md \
     examples/implement/autopilot.toml \
     examples/article/autopilot.toml examples/article/bin/export-report \
     examples/article/workflows/article.toml examples/article/workflows/report.toml \

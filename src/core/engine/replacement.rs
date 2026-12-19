@@ -41,7 +41,9 @@ impl State {
             if before.target.is_some() || after.target.is_some() {
                 return Err(format!("{id} already issued in Git"));
             }
-            if prior.document.is_none()
+            if before.editions.contains_key(id)
+                || after.editions.contains_key(id)
+                || prior.document.is_none()
                 || source.document.is_none()
                 || prior.document.as_ref().map(|d| &d.path)
                     != source.document.as_ref().map(|d| &d.path)
@@ -88,7 +90,10 @@ impl State {
             .iter()
             .find(|j| j.job_id == id)
             .ok_or("unknown job")?;
-        if queue.target.is_some() || job.source.as_ref().is_none_or(|s| s.document.is_none()) {
+        if queue.target.is_some()
+            || queue.editions.contains_key(id)
+            || job.source.as_ref().is_none_or(|s| s.document.is_none())
+        {
             return Err(format!("{id}: expected local document"));
         }
         if self.mode != Mode::Stopped || self.closed() {

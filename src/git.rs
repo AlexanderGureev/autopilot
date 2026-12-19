@@ -39,7 +39,7 @@ fn invoke(dir: &Path, args: &[&str]) -> Result<Output, String> {
         .map_err(|e| format!("git {args:?}: {e}"))
 }
 
-fn check(out: Output, args: &[&str]) -> Result<String, String> {
+fn checked_bytes(out: Output, args: &[&str]) -> Result<Vec<u8>, String> {
     if !out.status.success() {
         return Err(format!(
             "git {args:?}: {} {}",
@@ -47,7 +47,11 @@ fn check(out: Output, args: &[&str]) -> Result<String, String> {
             String::from_utf8_lossy(&out.stdout)
         ));
     }
-    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+    Ok(out.stdout)
+}
+
+fn check(out: Output, args: &[&str]) -> Result<String, String> {
+    String::from_utf8(checked_bytes(out, args)?).map_err(|e| e.to_string())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -173,33 +177,51 @@ pub(crate) fn ensure_base(id: &str, root: &str, target: &Target) -> Result<(), E
 
 #[derive(Default)]
 pub(crate) struct Documents {
-    pub files: Map<String>,
-    executable: Names,
+    pub content: crate::app::sources::Documents,
     blobs: Map<String>,
 }
 
-pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documents, DocumentError> {
+// Preserve raw names until the per-entry check. Lossy text is only a
+// diagnostic and must never be used to open a file.
+fn entries(bytes: &[u8]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(String::from_utf8_lossy)
+}
+
+pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documents, String> {
     use std::io::{BufRead, Seek, Write};
 
     let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", rev, "--"];
     args.extend(dirs);
-    let listing = git(root, &args)?;
-    let mut entries = Vec::new();
+    let listing = checked_bytes(invoke(root, &args)?, &args)?;
+    let mut selected = Vec::new();
     let mut docs = Documents::default();
 
-    for entry in listing.split_terminator('\0') {
+    for entry in entries(&listing) {
         let (meta, path) = entry
             .split_once('\t')
             .ok_or_else(|| "invalid ls-tree".to_owned())?;
-        if !path.ends_with(".md") {
+        if !path
+            .rsplit_once('/')
+            .is_some_and(|(dir, _)| dirs.contains(&dir))
+        {
+            continue;
+        }
+        if matches!(entry, std::borrow::Cow::Owned(_)) {
+            docs.content
+                .problems
+                .insert(path.into(), "expected UTF-8 name".into());
             continue;
         }
         if meta.starts_with("100755 ") {
-            docs.executable.insert(path.into());
+            docs.content.executable.insert(path.into());
         } else if !meta.starts_with("100644 ") {
-            return Err(DocumentError::Invalid(format!(
-                "expected regular Markdown file {path}"
-            )));
+            docs.content
+                .problems
+                .insert(path.into(), "expected regular file".into());
+            continue;
         }
 
         let blob = meta
@@ -207,16 +229,16 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
             .last()
             .ok_or_else(|| "missing blob".to_owned())?;
         docs.blobs.insert(path.into(), blob.into());
-        entries.push((path, blob));
+        selected.push((path.to_owned(), blob.to_owned()));
     }
 
-    if entries.is_empty() {
+    if selected.is_empty() {
         return Ok(docs);
     }
 
     // A seekable input avoids blocking on a full stdout pipe for large catalogs.
     let mut input = tempfile::tempfile().map_err(error)?;
-    for (_, blob) in &entries {
+    for (_, blob) in &selected {
         writeln!(input, "{blob}").map_err(error)?;
     }
     input.rewind().map_err(error)?;
@@ -228,13 +250,11 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
         .output()
         .map_err(error)?;
     if !output.status.success() {
-        return check(output, &args)
-            .map(|_| docs)
-            .map_err(DocumentError::Read);
+        return check(output, &args).map(|_| docs);
     }
     let mut data = output.stdout.as_slice();
 
-    for (path, blob) in entries {
+    for (path, blob) in selected {
         let mut header = String::new();
         data.read_line(&mut header).map_err(error)?;
         let len = header
@@ -248,15 +268,17 @@ pub(crate) fn documents(root: &Path, rev: &str, dirs: &[&str]) -> Result<Documen
         data = rest
             .strip_prefix(b"\n")
             .ok_or_else(|| format!("missing delimiter for {blob} at {path}"))?;
-        docs.files.insert(
-            path.into(),
-            std::str::from_utf8(bytes)
-                .map_err(|_| DocumentError::Invalid(format!("{path}: expected UTF-8")))?
-                .to_owned(),
-        );
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                docs.content.files.insert(path, text.to_owned());
+            }
+            Err(_) => {
+                docs.content.problems.insert(path, "expected UTF-8".into());
+            }
+        }
     }
     if !data.is_empty() {
-        return Err(DocumentError::Read("unexpected trailing Git data".into()));
+        return Err("unexpected trailing Git data".into());
     }
 
     Ok(docs)
@@ -269,16 +291,19 @@ pub(crate) fn uncommitted(root: &Path, docs: &Documents, dirs: &[&str]) -> Resul
     let list = |mode| {
         let mut args = vec!["--literal-pathspecs", "ls-files", mode, "-z", "--"];
         args.extend(dirs);
-        git(root, &args)
+        checked_bytes(invoke(root, &args)?, &args)
     };
-    let mut dirty: Names = list("--others")?
-        .split_terminator('\0')
-        .map(String::from)
+    let mut dirty: Names = entries(&list("--others")?)
+        .map(|entry| entry.into_owned())
         .collect();
     let mut tracked = Names::new();
-    for entry in list("--stage")?.split_terminator('\0') {
+    for entry in entries(&list("--stage")?) {
         let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
-        let executable = docs.executable.contains(path);
+        if matches!(entry, std::borrow::Cow::Owned(_)) {
+            dirty.insert(path.into());
+            continue;
+        }
+        let executable = docs.content.executable.contains(path);
         let mode = if executable { "100755" } else { "100644" };
         if docs
             .blobs
@@ -293,17 +318,27 @@ pub(crate) fn uncommitted(root: &Path, docs: &Documents, dirs: &[&str]) -> Resul
         let mut bytes = Vec::new();
         let file = crate::app::materials::snapshot(root, path, &mut bytes);
         if !matches!(file, Ok((_,m)) if (m.mode() & 0o100 != 0) == executable)
-            || docs.files[path].as_bytes() != bytes
+            || docs
+                .content
+                .files
+                .get(path)
+                .is_none_or(|text| text.as_bytes() != bytes)
         {
             dirty.insert(path.into());
         }
     }
-    dirty.extend(docs.files.keys().filter(|p| !tracked.contains(*p)).cloned());
+    dirty.extend(
+        docs.content
+            .files
+            .keys()
+            .filter(|p| !tracked.contains(*p))
+            .cloned(),
+    );
     Ok(dirty)
 }
 
 use crate::app::receipt;
-use crate::app::work::{DocumentError, Inspection, Workspace};
+use crate::app::work::{Inspection, Workspace};
 use crate::app::{Action, Fact, Map, Names, Outcome, Phase, Plan};
 use serde_json::json;
 use std::fs;
@@ -525,9 +560,36 @@ impl Workspace for Git {
         root: &str,
         rev: &str,
         dirs: &[&str],
-    ) -> Result<(Map<String>, Names), DocumentError> {
-        let docs = documents(Path::new(root), rev, dirs)?;
-        Ok((docs.files, docs.executable))
+    ) -> Result<crate::app::sources::Documents, String> {
+        Ok(documents(Path::new(root), rev, dirs)?.content)
+    }
+
+    fn changes(
+        &self,
+        root: &str,
+        before: &str,
+        after: &str,
+        folders: &Names,
+    ) -> Result<Names, String> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            before,
+            after,
+            "--",
+        ];
+        args.extend(folders.iter().map(String::as_str));
+        Ok(git(Path::new(root), &args)?
+            .split_terminator('\0')
+            .map(String::from)
+            .collect())
     }
 
     fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String> {

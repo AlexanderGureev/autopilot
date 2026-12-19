@@ -114,6 +114,16 @@ fn header(plan: &Plan) -> String {
         }
         for i in 0..q.jobs.len() {
             writeln!(text, "Задача {}", task(q, i)).unwrap();
+            if let Some(chain) = q.chains.get(&q.jobs[i].job_id)
+                && chain.check_documents
+            {
+                writeln!(
+                    text,
+                    "    specs  ·  обязательная проверка {} до {}",
+                    chain.output, chain.verify
+                )
+                .unwrap();
+            }
         }
         if !q.order.is_empty() {
             writeln!(

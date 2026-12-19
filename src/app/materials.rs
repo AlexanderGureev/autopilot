@@ -173,9 +173,21 @@ impl Plan {
                 }
 
                 let file = temporary(store).map_err(|e| e.to_string())?;
-                let (hash, meta) = snapshot(Path::new(&self.workspace), &doc.path, file.as_file())
-                    .map_err(|e| format!("{}: {e}", doc.path))?;
-                if hash != origin.revision || meta.len() != doc.size {
+                let (hash, size) = if q.target.is_some()
+                    && let Some(edition) = q.editions.get(&job.job_id)
+                {
+                    // The input is a blob of the pinned base. The user's checkout
+                    // may already have advanced or switched branches.
+                    let bytes = edition.text.as_bytes();
+                    file.as_file().write_all(bytes).map_err(|e| e.to_string())?;
+                    (super::receipt::digest(bytes), bytes.len() as u64)
+                } else {
+                    let (hash, meta) =
+                        snapshot(Path::new(&self.workspace), &doc.path, file.as_file())
+                            .map_err(|e| format!("{}: {e}", doc.path))?;
+                    (hash, meta.len())
+                };
+                if hash != origin.revision || size != doc.size {
                     return Err(super::WriteError::Conflict(format!(
                         "{}: changed before commit",
                         doc.path
@@ -347,4 +359,67 @@ pub(crate) fn check_local(root: &Path, run: &str) -> io::Result<()> {
         owner(&item.path(), run, &name)?;
     }
     Ok(())
+}
+
+// A live worktree must be inspected literally, without Git attributes or filters.
+pub(crate) fn documents(
+    root: &Path,
+    dirs: &[&str],
+    store: Option<&Path>,
+    selected: impl Fn(&str) -> bool,
+) -> Result<super::sources::Documents, String> {
+    use rustix::fs::Dir;
+    let mut docs = super::sources::Documents::default();
+    for folder in dirs {
+        let mut scan = || -> io::Result<()> {
+            let flags = FLAGS | OFlags::DIRECTORY;
+            let mut dir = File::from(open(root, flags, Mode::empty())?);
+            for component in folder.split('/') {
+                match openat(&dir, component, flags, Mode::empty()) {
+                    Ok(next) => dir = File::from(next),
+                    Err(rustix::io::Errno::NOENT) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if let Some(store) = store
+                && root.join(folder).canonicalize()?.starts_with(store)
+            {
+                return Err(io::Error::other("cannot import from Autopilot storage"));
+            }
+            for entry in Dir::read_from(&dir)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().to_str() else {
+                    let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+                    if selected(&path) {
+                        docs.problems.insert(path, "expected UTF-8 name".into());
+                    }
+                    continue;
+                };
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let path = format!("{folder}/{name}");
+                if !selected(&path) {
+                    continue;
+                }
+                let mut data = Vec::new();
+                match snapshot(root, &path, &mut data)
+                    .and_then(|(_, m)| Ok((String::from_utf8(data).map_err(io::Error::other)?, m)))
+                {
+                    Ok((text, m)) => {
+                        if m.mode() & 0o100 != 0 {
+                            docs.executable.insert(path.clone());
+                        }
+                        docs.files.insert(path, text);
+                    }
+                    Err(e) => {
+                        docs.problems.insert(path, e.to_string());
+                    }
+                }
+            }
+            Ok(())
+        };
+        scan().map_err(|e| format!("{folder}: {e}"))?;
+    }
+    Ok(docs)
 }

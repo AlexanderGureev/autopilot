@@ -3,11 +3,7 @@ use crate::contract::Phase::*;
 use crate::core::*;
 use serde_json::json;
 
-pub(crate) fn register(
-    p: &Project,
-    defs: &mut Map<Definition>,
-    instruction: &str,
-) -> Result<Map<Workflow>, String> {
+pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Workflow>, String> {
     if p.milestones.iter().any(|m| m.every == 0) {
         return Err("expected positive milestones.every".into());
     }
@@ -80,7 +76,7 @@ pub(crate) fn register(
                 include_str!("development/implement.toml"),
                 "spec.author@1",
                 "spec",
-                instruction,
+                include_str!("development/implement.txt"),
             ),
             (
                 "develop",
@@ -344,7 +340,7 @@ fn assignment(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Result<
         affected.extend(plan.affected(a));
     }
     let mut gates = vec![&verify, &candidate];
-    if q.editions.contains_key(job) {
+    if !q.protected.is_empty() {
         gates.push(&snapshot);
     }
     for gate in gates {
@@ -394,12 +390,13 @@ fn assignment(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Result<
         });
         if !assigned {
             return Err(format!(
-                "{snapshot}: required writer must consume assigned spec path {} at revision {}",
+                "{snapshot}: required writer must consume assigned spec path {} at revision {} for mandatory document checks and acceptance",
                 edition.path, origin.revision
             ));
         }
     }
     Ok(Chain {
+        check_documents: !q.protected.is_empty(),
         output: format!("{snapshot}.tree"),
         snapshot,
         verify,
@@ -490,7 +487,6 @@ pub(crate) fn initial<'a>(
     let mut w = Work {
         phase,
         pins: Map::new(),
-        answers: Map::new(),
         dependencies: Map::new(),
         report: None,
         slot: "author".into(),
@@ -777,11 +773,8 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                     assignment.generation, spec.id, w.target, w.candidate
                 ),
                 message: format!(
-                    "Принять критерии {} для кандидата {} на базе {}?\n{}",
-                    spec.path,
-                    w.candidate,
-                    w.target,
-                    spec.owner_criteria.join("\n")
+                    "Принять критерии {:?} задания {} для {} → {}?\nПолные документы проверенной версии\n{}",
+                    spec.owner_criteria, spec.id, w.target, w.candidate, message
                 ),
                 approved: Work {
                     phase: CheckTarget,

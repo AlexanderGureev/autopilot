@@ -1,4 +1,4 @@
-pub(crate) use crate::contract::{Counts, Fact, Phase, Role, Submission, Work};
+pub(crate) use crate::contract::{Counts, Edition, Fact, Phase, Proof, Role, Submission, Work};
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -441,6 +441,7 @@ pub(crate) enum RequestKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Chain {
+    pub check_documents: bool,
     pub snapshot: String,
     pub output: String,
     pub writers: Names,
@@ -449,22 +450,6 @@ pub(crate) struct Chain {
     pub verify: String,
     pub candidate: String,
     pub deliver: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub(crate) struct Edition {
-    pub id: String,
-    pub path: String,
-    pub text: String,
-    pub owner_criteria: Vec<String>,
-    pub dependencies: Names,
-    pub archived: Map<Archive>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub(crate) struct Archive {
-    pub text: String,
-    pub log: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -491,7 +476,7 @@ pub(crate) struct Origin {
     pub provenance: String,
     pub fields: Map<String>,
     pub requires: Map<String>,
-    pub proofs: Map<String>,
+    pub proofs: Map<Proof>,
     pub document: Option<Document>,
 }
 
@@ -523,6 +508,7 @@ pub(crate) struct Audit {
 pub(crate) struct Queue {
     pub target: Option<Target>,
     pub editions: Map<Edition>,
+    pub protected: Names,
     pub retired: Map<Names>,
     pub catalog: Sources,
     pub jobs: Vec<Job>,

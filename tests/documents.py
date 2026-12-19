@@ -297,17 +297,18 @@ verify=['/usr/bin/true']
     git("init", "-q", "-b", "main")
     git("config", "filter.probe.clean", 'touch "$HOME/filter"; cat')
     (project / ".gitattributes").write_text('*.md filter=probe\n')
+    header = "+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n"
     tasks = project / "spec/actual"
     tasks.mkdir(parents=True)
-    (tasks / "010-a.md").write_text("# 010. First\n")
+    (tasks / "010-a.md").write_text(header + "# 010. First\n")
     latest = tasks / "020-b.md"
-    latest.write_text("# 020. Second\n")
+    latest.write_text(header + "# 020. Second\n")
     (inbox / "outside").write_text("old")
     git("add", ".")
     git("commit", "-qm", "A")
     original = git("rev-parse", "HEAD")
     marker.unlink()
-    latest.write_text("# 020. Different\n")
+    latest.write_text(header + "# 020. Different\n")
     ap("available", code=2)
     assert ap("available", "--source", "tasks")["data"]["items"][-1]["problem"]
     ap("plan")
@@ -316,7 +317,7 @@ verify=['/usr/bin/true']
     assert not marker.exists()
     git("add", "spec")
     marker.unlink()
-    latest.write_text("# 020. Second\n")
+    latest.write_text(header + "# 020. Second\n")
     ap("add", "--source", "tasks", "020", "--dry-run", code=2)
     assert not marker.exists()
     git("restore", "--staged", "spec")
@@ -358,12 +359,12 @@ exec /usr/bin/git "$@"
         data = (inbox / job["source"]["key"]).read_bytes()
         assert job["source"]["revision"] == hashlib.sha256(data).hexdigest()
 
-    latest.write_text("# 020. New head\n")
+    latest.write_text(header + "# 020. New head\n")
     git("commit", "-qam", "B")
     marker.unlink()
     preview = ap("add", "--source", "tasks", "020", "--dry-run")["data"]["plan"]["queue"]
     assert preview["target"]["base"] == original
-    assert preview["editions"]["J3"]["text"] == "# 020. Second\n"
+    assert preview["editions"]["J3"]["text"] == header + "# 020. Second\n"
     assert not marker.exists()
     ap("run")
     assert len(git("worktree", "list").splitlines()) == 1

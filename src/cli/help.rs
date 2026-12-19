@@ -39,7 +39,7 @@ fn notes(topic: &str) -> Value {
             json!({"result":"available --source ИМЯ показывает ключи, ревизии, ссылки, проблемы и jobId без тела документа. Для SHA-256 читаются все файлы. См. ap get examples documents. queue показывает задачи, приоритет, связи, барьеры и состояние."})
         }
         "add" => {
-            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"В [sources.ИМЯ] укажите adapter, directory, workflow и inputs. При нескольких источниках укажите --source. files читает text (UTF-8), file (artifact) и path (ключ), specs предоставляет path от корня Git. --with-deps применяет выбранный процесс ко всему замыканию. После выдачи только отказавший файл local можно заменить после stop и сверки. Одобрение replace-assignment требует повторить add --replace до resume. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
+            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"В [sources.ИМЯ] укажите adapter, directory, workflow и inputs. При нескольких источниках укажите --source. Оба источника дают text (UTF-8), file (artifact) и path. Для files path совпадает с ключом. Для specs это имя от корня проекта. В local путь не открывает исходник, используйте text или file. В Git поставка требует path записи из закреплённой базы в обязательном шаге подготовки. У спеки между строками +++ нужны только format = 1, depends = [] (полные ID) и ownerCriteria = [] (номера проверок владельца). Лог содержит format = 1 и state. При внешней сдаче перенесите неизменную спеку и лог со state = \"completed\" в соседний archive. См. ap get examples publish. --with-deps применяет выбранный процесс ко всему замыканию. После выдачи только отказавший файл local можно заменить после stop и сверки. Одобрение replace-assignment требует повторить add --replace до resume. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
         }
         "move" => {
             json!({"result":"Меняет приоритет ожидающей задачи с сохранением зависимостей и барьеров."})
@@ -99,6 +99,7 @@ fn notes(topic: &str) -> Value {
             "timeout":"По умолчанию без ограничения. --timeout 10m ограничивает только клиента, Ctrl+C прекращает только ожидание. При истечении код 1, wait_timeout, runId и подсказка status --run ID. Запуск продолжается."}),
         "inbox" | "show" | "answer" => {
             json!({
+            "privacy":"Ответ виден назначенному исполнителю и сохраняется в частных материалах запуска. Не передавайте секреты. clean удаляет локальную историю. Доверенная программа может записать произвольный текст вне неё, Autopilot его не фильтрует.",
             "replacement":"Согласие на replace-assignment разрешает отозвать старое назначение. До resume повторите add с тем же ключом и --replace. В ответе replaceAssignment указывает jobId.",
             "decision":"При stale_request сверьте inbox и show. Повтор того же ответа не создаёт второй записи. question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. Подтверждение recheck-snapshot разрешает повторный снимок исправленного дерева."})
         }
@@ -290,7 +291,7 @@ pub(crate) fn get(
                 json!({"if":{"properties":{"adapter":{"const":a.name}}},
                     "then":{"properties":{"inputs":{"additionalProperties":{"properties":{"from":{"enum":fields}}}}}}})
             }).collect::<Vec<_>>());
-            data["sourceAdapters"]=json!(adapters.iter().map(|a| (a.name,json!({"fields":a.fields.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),"requiresGit":a.git}))).collect::<std::collections::BTreeMap<_,_>>());
+            data["sourceAdapters"]=json!(adapters.iter().map(|a| (a.name,json!({"fields":a.fields.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),"requiresGit":false}))).collect::<std::collections::BTreeMap<_,_>>());
             data["schemas"] = json!({"version":crate::app::JSON_VERSION,"project":project,"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
         }
         "run" => {
@@ -518,6 +519,7 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
 Доработка  {"inputs":{"topic":"Тема"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
 Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md"},"repair":[{"attemptId":"J1:J1/author:2","output":"J1/ship/snapshot.tree","nodeId":"J1/ship/snapshot","message":"Отсутствует лог"}],"previousOutputs":{}}
 Ответ на blocked  {"inputs":{"topic":"Тема"},"requestId":"Q1-run","answer":"С примерами"}
+Для specs исходный inputs.spec сохраняется. Если 010-page.md уже перенесена, найдите по полному ID 010 единственную пару spec/archive/010-page.md и spec/archive/010-page-log.md, продолжайте там. Не создавайте копию в actual.
 В repair указан attemptId автора проверенной редакции. Текущий attemptId новый. Для артефакта previousOutputs.draft.value — относительный путь к выданной копии. Ответ и доработка не совмещаются."#
         );
         entry["response"] = json!(

@@ -19,22 +19,21 @@ if ($q->{nodeId}=~m{/candidate$}) {
 }elsif ($q->{nodeId}=~m{/impl$}) {
     my $instruction=$payload->{assignment}->{instruction};
     die unless $instruction=~/request\.inputs\.spec\b/;
-    die unless $payload->{work}->{base} && -f $q->{inputs}->{spec};
+    die unless $payload->{work}->{base};
 
     my $spec=$q->{inputs}->{spec};
-    my ($num)=$spec=~m{/([0-9]+)-};
+
     write_file("$ENV{HOME}/$id",getcwd());
     until (-f "$ENV{HOME}/go"){select undef,undef,undef,0.01}
     if ($id eq "J3"){die unless -f 'J1.txt' && -f 'J2.txt'}
     mkdir "spec/archive" unless -d "spec/archive";
     my $archive=$spec;
     $archive=~s/actual/archive/;
-    open(my $source, '<', $spec) or die;
-    my $verdict = (grep { /\[владелец\]/ } <$source>) ? "OWNER" : "OK";
-    close $source or die;
-    rename($spec,$archive) or die;
+    die if -f $archive && -f $spec;
+    rename($spec,$archive) or die unless -f $archive;
+    die unless -f $archive;
     $archive=~s/.md$/-log.md/;
-    write_file($archive,"# $num. task: лог\nСостояние — выполнена\n## Готовность\n| 1. Код | $verdict | smoke |\n| Общая проверка проекта | OK | verify |\n");
+    write_file($archive,"+++\nformat=1\nstate='completed'\n+++\n1. Smoke test passed.\nProject check passed.\n");
     if (-f "$ENV{HOME}/invalid-log") {
         write_file($archive,"\xff");
         unlink "$ENV{HOME}/invalid-log";

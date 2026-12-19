@@ -29,7 +29,7 @@ def variant(root, cli, version):
     source = root / "fixture"
     source.mkdir()
     shutil.copytree(ROOT / "src", source / "src")
-    for path in ("examples", "scenarios", "tools"):
+    for path in ("examples", "scenarios", "tools", "tests"):
         (source / path).symlink_to(ROOT / path)
     for path in ("Cargo.toml", "Cargo.lock"):
         data = (ROOT / path).read_text()

@@ -1,0 +1,34 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+
+[sources.backlog]
+adapter = "specs"
+directory = "spec/actual"
+workflow = "publish"
+inputs.spec = { from = "path" }
+
+[git]
+verify = ["/usr/bin/grep", "-Fxq", "Autopilot", "label.txt"]
+maxRepairs = 1
+
+[operations."label@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "bin/label"]
+inputs.spec = { type = "string" }
+
+[operations."ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+
+[operations."read@1"]
+kind = "external"
+inputs.spec = { type = "string" }
+argv = ["/usr/bin/perl", "-MJSON::PP", "-e", '''
+local $/;
+my $path = decode_json(<STDIN>)->{inputs}{spec};
+open(my $file, "<", $path) or die $!;
+my $text = <$file>;
+print encode_json({status=>"completed", message=>length($text)." bytes in $path"});
+''']

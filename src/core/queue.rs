@@ -238,6 +238,31 @@ impl Queue {
         self.dependencies_via(j, None)
     }
 
+    pub fn incompatibility(
+        &self,
+        producer: &Job,
+        workflow: &str,
+        revision: &str,
+        fields: &Map<String>,
+        managed: bool,
+    ) -> Option<String> {
+        let supplied = producer.source.as_ref().unwrap();
+        if producer.workflow != workflow {
+            Some("workflow mismatch".to_owned())
+        } else if supplied.revision != revision {
+            Some(format!(
+                "expected revision {revision}, assigned {}",
+                supplied.revision
+            ))
+        } else if supplied.fields != *fields {
+            Some("incompatible bindings".into())
+        } else if managed != self.editions.contains_key(&producer.job_id) {
+            Some("incompatible result".into())
+        } else {
+            None
+        }
+    }
+
     fn dependencies_via(&self, j: &Job, path: Option<&str>) -> Result<Names, String> {
         let mut deps = j.after.clone();
         if let Some(origin) = &j.source {
@@ -246,23 +271,13 @@ impl Queue {
                 let producer = self.producer(&origin.name, key).ok_or_else(|| {
                     format!("{path} → {key}: missing predecessor for {}", j.workflow)
                 })?;
-                let supplied = producer.source.as_ref().unwrap();
-                let reason = if producer.workflow != j.workflow {
-                    Some("workflow mismatch".to_owned())
-                } else if &supplied.revision != revision {
-                    Some(format!(
-                        "expected revision {revision}, assigned {}",
-                        supplied.revision
-                    ))
-                } else if supplied.fields != origin.fields {
-                    Some("incompatible bindings".into())
-                } else if self.editions.contains_key(&j.job_id)
-                    != self.editions.contains_key(&producer.job_id)
-                {
-                    Some("incompatible result".into())
-                } else {
-                    None
-                };
+                let reason = self.incompatibility(
+                    producer,
+                    &j.workflow,
+                    revision,
+                    &origin.fields,
+                    self.editions.contains_key(&j.job_id),
+                );
                 if let Some(reason) = reason {
                     return Err(format!(
                         "{path} → {key}: {reason}, {} requires {}, {} assigned {}",
@@ -304,10 +319,7 @@ impl Queue {
             let job = &mut self.jobs[index];
             let source = job.source.as_mut().unwrap();
             for key in keys {
-                let revision = source.proofs.remove(&key).unwrap();
-                if let Some(spec) = self.editions.get_mut(&job.job_id) {
-                    spec.archived.remove(&key);
-                }
+                let revision = source.proofs.remove(&key).unwrap().revision;
                 source.requires.insert(key, revision);
             }
         }
@@ -389,6 +401,7 @@ impl Plan {
         let cfg = &catalog.config;
         let queue = Queue {
             editions: Map::new(),
+            protected: catalog.protected.clone(),
             retired: Map::new(),
             catalog: catalog.sources.clone(),
             revision: 0,

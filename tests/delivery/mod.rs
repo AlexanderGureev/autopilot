@@ -115,7 +115,7 @@ exit 0
     for (id, slug) in [("010", "one"), ("020", "two")] {
         s.write(
             &format!("spec/actual/{id}-{slug}.md"),
-            &format!("# {id}. task\n## Критерии готовности\n1. Код\n"),
+            &format!("+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n# {id}. task\n## Критерии готовности\n1. Код\n"),
         );
     }
     git(s, &["init", "-b", "main"]);
@@ -205,7 +205,7 @@ pub(super) fn route(s: &Sandbox) {
     setup(s);
     s.write(
         "spec/actual/030-three.md",
-        "# 030. three\n## Зависимости\n- 010: first\n",
+        "+++\nformat=1\ndepends=['010']\nownerCriteria=[]\n+++\n# 030. three\n",
     );
     git(s, &["add", "spec"]);
     git(s, &["commit", "--amend", "--no-edit"]);
@@ -250,7 +250,7 @@ pub(super) fn route(s: &Sandbox) {
     super::observation::queue(s, id);
     s.write(
         "spec/actual/040-four.md",
-        "# 040. four\n## Зависимости\n- 010: first\n- 020: second\n",
+        "+++\nformat=1\ndepends=['010','020']\nownerCriteria=[]\n+++\n# 040. four\n",
     );
     git(s, &["add", "spec"]);
     git(s, &["commit", "-m", "owner"]);
@@ -307,6 +307,12 @@ pub(super) fn route(s: &Sandbox) {
     );
     assert_eq!(git(s, &["rev-parse", "main"]), base);
     assert_eq!(git(s, &["rev-parse", "other"]), base);
+    for file in ["010-one.md", "020-two.md", "030-three.md"] {
+        assert_eq!(
+            git(s, &["rev-parse", &format!("{base}:spec/actual/{file}")]),
+            git(s, &["rev-parse", &format!("{head}:spec/archive/{file}")])
+        );
+    }
     assert_eq!(git(s, &["rev-parse", "HEAD"]), owner);
     assert_eq!(git(s, &["branch", "--show-current"]), "diversion");
     assert_eq!(git(s, &["write-tree"]), index);
@@ -445,7 +451,7 @@ pub(super) fn protected_checkout(s: &Sandbox) {
     setup(s);
     s.write(
         "spec/actual/010-one.md",
-        "# 010. task\n## Критерии готовности\n1. [владелец] Код\n",
+        "+++\nformat=1\ndepends=[]\nownerCriteria=[1]\n+++\n# 010. task\n## Критерии готовности\n1. Код\n",
     );
     git(s, &["commit", "-am", "manual delivery"]);
     let old = git(s, &["rev-parse", "HEAD"]);

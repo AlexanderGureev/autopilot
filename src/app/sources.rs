@@ -1,13 +1,19 @@
 use super::{
-    Archive, Binding, Catalog, Document, Edition, Error, Map, Names, QueueWorkspace, Source,
-    Target, Values,
+    Binding, Catalog, Document, Edition, Error, Map, Names, Proof, Source, Target, Values,
 };
 use serde_json::{Value, json};
+
+#[derive(Default, Clone)]
+pub(crate) struct Documents {
+    pub files: Map<String>,
+    pub executable: Names,
+    pub problems: Map<String>,
+}
 
 pub(crate) struct Adapter {
     pub name: &'static str,
     pub fields: &'static [(&'static str, &'static str)],
-    pub git: bool,
+    pub protected: Option<fn(&str) -> [String; 3]>,
     pub read: fn(&Source, Option<&Target>, bool) -> Result<Inventory, Error>,
 }
 
@@ -34,26 +40,46 @@ pub(crate) struct Record {
 pub(crate) struct Inventory {
     pub provenance: String,
     pub items: Map<Record>,
-    pub accepted: Map<Archive>,
-    pub alias: Option<fn(&Record, &str) -> bool>,
+    pub accepted: Map<Proof>,
+    pub alias: Option<fn(&str, &str) -> bool>,
+}
+
+impl Source {
+    pub fn fields(&self) -> Map<String> {
+        self.inputs
+            .iter()
+            .filter_map(|(port, binding)| match binding {
+                Binding::From { from } => Some((port.clone(), from.clone())),
+                Binding::Literal { .. } => None,
+            })
+            .collect()
+    }
 }
 
 impl Inventory {
     pub fn validate(&self, source: &Source, target: Option<&Target>) -> Result<(), String> {
         let adapter = Adapter::get(&source.adapter)?;
-        if adapter.git && target.is_none_or(|t| self.provenance != format!("git:{}", t.base)) {
-            return Err("source does not match the assigned Git base".into());
+        let managed = adapter.protected.is_some();
+        let provenance = match target {
+            Some(t) if managed => format!("git:{}", t.base),
+            _ => format!("project:{}", source.directory),
+        };
+        if self.provenance != provenance {
+            return Err(format!("expected source {provenance}"));
         }
         for (key, item) in self.items.iter().filter(|(_, i)| i.problem.is_none()) {
             if key.is_empty() || item.revision.is_empty() || self.provenance.is_empty() {
                 return Err(format!("{key}: missing source identity"));
             }
+            if managed != item.edition.is_some() {
+                return Err(format!("{key}: missing or unexpected assignment"));
+            }
             if let Some(file) = &item.document
-                && (self.provenance != format!("project:{}", source.directory)
-                    || key.contains('/')
+                && (key.contains('/')
                     || matches!(key.as_str(), "." | "..")
-                    || file.path != format!("{}/{key}", source.directory)
-                    || item.fields.get("path").is_some_and(|v| v != key)
+                    || !managed
+                        && (file.path != format!("{}/{key}", source.directory)
+                            || item.fields.get("path").is_some_and(|v| v != key))
                     || item.fields.get("file").is_some_and(|v| v != &file.path)
                     || item.fields.get("text").is_some_and(|v| {
                         v.as_str().is_none_or(|s| {
@@ -67,15 +93,16 @@ impl Inventory {
                 ));
             }
             if let Some(edition) = &item.edition
-                && (!adapter.git
-                    || edition.id != *key
+                && (edition.id != *key
                     || edition
                         .path
                         .rsplit_once('/')
                         .is_none_or(|(dir, _)| dir != source.directory)
-                    || edition.dependencies != item.references
+                    || item.document.as_ref().is_none_or(|d| {
+                        d.path != edition.path || d.size != edition.text.len() as u64
+                    })
                     || item.fields.get("path").and_then(Value::as_str) != Some(&edition.path)
-                    || super::receipt::digest(edition.text.as_bytes()) != item.revision)
+                    || item.fields.get("text").and_then(Value::as_str) != Some(&edition.text))
             {
                 return Err(format!("{key}: edition does not match the source"));
             }
@@ -88,14 +115,22 @@ impl Inventory {
             return Ok(id);
         }
 
+        let completed = |id: &str| format!("{id}: already completed in the source archive");
+        if self.accepted.contains_key(key) {
+            return Err(completed(key));
+        }
+
         if let Some(alias) = self.alias {
-            let ids: Vec<_> = self
-                .items
+            let active = self.items.iter().filter_map(|(id, item)| {
+                alias(item.fields.get("path")?.as_str()?, key).then_some(id.as_str())
+            });
+            let archived = self
+                .accepted
                 .iter()
-                .filter(|(_, item)| alias(item, key))
-                .map(|(id, _)| id.as_str())
-                .collect();
+                .filter_map(|(id, proof)| alias(&proof.path, key).then_some(id.as_str()));
+            let ids: Vec<_> = active.chain(archived).collect();
             match ids.as_slice() {
+                [id] if self.accepted.contains_key(*id) => return Err(completed(id)),
                 [id] => return Ok(id),
                 [] => (),
                 _ => return Err(format!("ambiguous {key}: {ids:?}")),
@@ -104,7 +139,16 @@ impl Inventory {
         Err(format!("unknown source key {key}"))
     }
 
-    pub fn diagnose(&mut self, queue: &super::Queue, name: &str) {
+    pub fn diagnose(
+        &mut self,
+        queue: &super::Queue,
+        name: &str,
+        catalog: &Catalog,
+        workflow: &str,
+    ) {
+        let delivery = catalog.requires_assignment(workflow);
+        let fields = catalog.config.sources[name].fields();
+
         // Resolve unavailable chains before the automatic selection. Cycles
         // among usable records are checked by the same compiler as --after.
         loop {
@@ -114,22 +158,37 @@ impl Inventory {
                     continue;
                 }
                 for dep in &item.references {
-                    let assigned = queue.producer(name, dep).is_some();
-                    let problem = if !assigned
-                        && queue
-                            .retired
-                            .get(name)
-                            .is_some_and(|keys| keys.contains(dep))
+                    let record = self.items.get(dep);
+                    let problem = if let Some(job) = queue.producer(name, dep) {
+                        let assigned = job.source.as_ref().unwrap();
+                        let revision = record.map_or(&assigned.revision, |r| &r.revision);
+                        queue
+                            .incompatibility(
+                                job,
+                                workflow,
+                                revision,
+                                &fields,
+                                item.edition.is_some(),
+                            )
+                            .map(|why| {
+                                format!(
+                                    "{why}, requires {workflow}, {} assigned {}",
+                                    job.job_id, job.workflow
+                                )
+                            })
+                    } else if queue
+                        .retired
+                        .get(name)
+                        .is_some_and(|keys| keys.contains(dep))
                     {
-                        Some("issued and removed")
-                    } else if !assigned && self.accepted.contains_key(dep) {
-                        None
-                    } else if let Some(record) = self.items.get(dep) {
-                        record.problem.as_deref()
-                    } else if assigned {
-                        None
+                        Some("issued and removed".into())
+                    } else if self.accepted.contains_key(dep) {
+                        (!delivery)
+                            .then(|| format!("archive cannot supply the result of {workflow}"))
+                    } else if let Some(record) = record {
+                        record.problem.clone()
                     } else {
-                        Some("missing")
+                        Some("missing".into())
                     };
                     if let Some(problem) = problem {
                         problems.insert(key.clone(), format!("{key} → {dep}: {problem}"));
@@ -172,7 +231,7 @@ impl Inventory {
 }
 
 impl Catalog {
-    pub(crate) fn check_sources(&self) -> Result<(), String> {
+    pub(crate) fn check_sources(&mut self) -> Result<(), String> {
         for (name, source) in &self.config.sources {
             let context = |e| format!("autopilot.toml sources.{name}: {e}");
             let adapter = Adapter::get(&source.adapter).map_err(context)?;
@@ -187,8 +246,18 @@ impl Catalog {
                     "expected name and relative directory under project root".into(),
                 ));
             }
-            if adapter.git && self.config.execution.queue_workspace != QueueWorkspace::Git {
-                return Err(context("requires execution.queueWorkspace = git".into()));
+            if let Some(protected) = adapter.protected {
+                for dir in protected(&source.directory) {
+                    if let Some(other) = self.protected.iter().find(|other| {
+                        std::path::Path::new(&dir).starts_with(other)
+                            || std::path::Path::new(other).starts_with(&dir)
+                    }) {
+                        return Err(context(format!(
+                            "overlapping protected paths {dir} and {other}"
+                        )));
+                    }
+                    self.protected.insert(dir);
+                }
             }
             self.check_bindings(source, &source.workflow)
                 .map_err(context)?;

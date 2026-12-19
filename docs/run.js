@@ -393,7 +393,7 @@ function runScreen(root) {
       [1, 'message', 'Даты сравниваются через Date. Тест на границу месяца добавлен.']
     ]
     if (id === 'impl' && turn === 'answer') return [
-      [0, 'message', `Ответ владельца записан в спеку ${task.spec} под «## Решения».`],
+      [0, 'message', `Получил ответ владельца. Продолжаю работу по спеке ${task.spec}.`],
       [.3, 'tool', 'add', main],
       [.5, 'tool', 'add', other],
       [.72, 'tool', '$', 'npm test -- clients'],

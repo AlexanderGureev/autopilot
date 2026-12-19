@@ -252,7 +252,7 @@ pub(super) fn completed_queue(dir: &Sandbox) {
 
     watch.input.write_all(b"\x1b[B\x1b[C").unwrap();
     let graph = watch.expect("architecture");
-    assert!(graph.contains("020  task"), "{graph}");
+    assert!(graph.contains("020  two"), "{graph}");
 
     // The question tab remains reachable without pending questions.
     watch.input.write_all(b"\x1b[C").unwrap();

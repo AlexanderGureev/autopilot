@@ -322,12 +322,13 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 8);
+    assert_eq!(list["data"].as_array().unwrap().len(), 9);
     for name in [
         "checks",
         "documents",
         "report",
         "implement",
+        "publish",
         "page",
         "implement-heavy",
         "generate",
@@ -993,6 +994,20 @@ fn catalog() {
 }
 
 fn scenarios() {
+    use sha2::{Digest, Sha256};
+    let hashes = include_str!("specs/SHA256SUMS");
+    assert_eq!(hashes.lines().count(), 9);
+    for entry in hashes.lines() {
+        let (expected, path) = entry.split_once("  ").unwrap();
+        let bytes = fs::read(Path::new("tests/specs").join(path)).unwrap();
+        let mut actual = String::new();
+        for b in Sha256::digest(bytes) {
+            use std::fmt::Write;
+            write!(actual, "{b:02x}").unwrap();
+        }
+        assert_eq!(actual, expected, "{path}");
+    }
+
     let dir = Sandbox::new();
     dir.write("autopilot.toml", "this file must never be opened");
     let names = dir.cli(&["get", "simulate"], 0);
@@ -1062,7 +1077,7 @@ fn scenarios() {
                     };
                     assert_ne!(first(&other), first(&report));
                 }
-                "engine-state" | "queue-editions" | "documents" => {
+                "engine-state" | "queue-editions" | "queue-specs" | "documents" => {
                     for seed in 43..=45 {
                         scenario(name, seed, 0);
                     }
@@ -1107,6 +1122,7 @@ fn scenarios() {
         "queue-control",
         "queue-review",
         "queue-delivery",
+        "queue-specs",
         "queue-editions",
         "engine-state",
         "queue-audit",
@@ -1360,13 +1376,15 @@ elsif($args=~/symbolic-ref/){
     exit 1 if $b eq "detached";
     print "refs/heads/$b";
 }elsif($args=~/ls-tree/){
+    print "100644 blob 099\tspec/archive/099-\xff.md\0";
     for my $i (1..4){print "100644 blob 00$i\tspec/actual/00$i-task$i.md\0";}
 }elsif($args=~/ls-files --stage/){
+    print "100644 099 0\tspec/archive/099-\xff.md\0";
     for my $i (1..4){print "100644 00$i 0\tspec/actual/00$i-task$i.md\0";}
 }elsif($args=~/cat-file --batch/){
     while (<STDIN>) {
         chomp;
-        my $text = "# $_. task\n";
+        my $text = "+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n# $_. task\n";
         print "$_ blob ",length($text),"\n",$text,"\n";
     }
 }
@@ -1382,11 +1400,16 @@ elsif($args!~/diff|ls-files/){die $args}
     for i in 1..=4 {
         dir.write(
             &format!("spec/actual/00{i}-task{i}.md"),
-            &format!("# 00{i}. task\n"),
+            &format!("+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n# 00{i}. task\n"),
         );
     }
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
+    let listing = dir.cli(&["available"], 0);
+    let items = listing["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[4]["key"], "099");
+    assert!(items[4]["problem"].as_str().unwrap().contains("UTF-8"));
     let error = dir.cli(&["add", "--workflow", "missing", "--dry-run"], 2);
     assert_eq!(error["error"]["code"], "invalid_request");
     assert!(

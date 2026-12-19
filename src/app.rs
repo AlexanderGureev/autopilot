@@ -67,9 +67,9 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, Answer, Archive, Assignment, Binding, Catalog, Counts, Diagnostics, Document, Edit,
-    Edition, Event, Fact, Import, InputSchema, Intent, Launch, Map, Material, Names, Operation,
-    Origin, Outcome, Phase, Plan, ProgramStart, Project, Queue, QueueWorkspace, Record, Resolved,
+    Action, Answer, Assignment, Binding, Catalog, Counts, Diagnostics, Document, Edit, Edition,
+    Event, Fact, Import, InputSchema, Intent, Launch, Map, Material, Names, Operation, Origin,
+    Outcome, Phase, Plan, ProgramStart, Project, Proof, Queue, QueueWorkspace, Record, Resolved,
     Site, Source, Sources, Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
 };
 
@@ -326,16 +326,7 @@ impl Session {
         }
 
         let action = action.clone();
-        let previous = if self.plan.queue.is_some() && action.work.is_none() {
-            self.current_attempts().find_map(|a| match &a.site?.launch {
-                Launch::Program { identity, .. } if a.action.job_id == action.job_id => {
-                    Some(identity.as_str())
-                }
-                _ => None,
-            })
-        } else {
-            None
-        };
+        let previous = self.previous_workspace(&action);
         let site = runtime
             .site(&self.plan, &action, previous)
             .map_err(Error::Runtime)?;

@@ -260,7 +260,7 @@
             <div class="slides" aria-live="polite">
               <article>
                 <h2>Агент пишет код<i>.</i></h2>
-                <p>Задача&nbsp;— спека в&nbsp;Markdown. Codex реализует её в&nbsp;отдельной копии репозитория. Если в&nbsp;спеке пробел, агент не гадает, а&nbsp;спрашивает вас, и&nbsp;ответ записывается в&nbsp;спеку.</p>
+                <p>В&nbsp;шапке спеки формата&nbsp;1 укажите зависимости и&nbsp;номера критериев для вашей приёмки. Codex работает в&nbsp;отдельной копии репозитория. Вопросы и&nbsp;ответы остаются в&nbsp;истории запуска.</p>
                 <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"impl"</em>
@@ -516,7 +516,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
             <p>Откройте свой репозиторий и&nbsp;отправьте агенту одно сообщение, как в&nbsp;шаге&nbsp;1. Он прочитает справку, соберёт конвейер и&nbsp;поставит спеки в&nbsp;очередь. Потом запустите <code>ap run</code>.</p>
           </div>
           <figure class="brief">
-            <blockquote id="brief">Прочитай <code>autopilot get</code> и&nbsp;собери конвейер Autopilot для этого репозитория: Codex пишет код, Claude Code его проверяет, потом тесты и&nbsp;проверенный коммит запуска. Проверь план и&nbsp;поставь в&nbsp;очередь спеки из&nbsp;<code>spec/actual</code>.</blockquote>
+            <blockquote id="brief">Прочитай <code>autopilot get</code> и&nbsp;собери конвейер Autopilot для этого репозитория: Codex пишет код, Claude Code его проверяет, потом тесты и&nbsp;проверенный коммит запуска. Проверь план и&nbsp;поставь в&nbsp;очередь спеки формата&nbsp;1 из&nbsp;<code>spec/actual</code>.</blockquote>
             <figcaption><button type="button" class="brief-copy"><svg><use href="#copy"/></svg><span>Скопировать сообщение</span></button></figcaption>
           </figure>
         </div>

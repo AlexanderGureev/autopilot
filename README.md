@@ -55,6 +55,7 @@ after = ["format"]
 - [Пакет документов](examples/documents) — импорт из папки, частные копии и [сохранение результата после запуска](docs/guide.md#источники-и-документы).
 - [Коммит запуска без моделей](examples/generate) — как подключить проверку и получить SHA через `ap get examples generate`. Порядок [сравнения и применения](docs/guide.md#результат-запуска).
 - [Разработка без обязательных навыков](examples/implement/autopilot.toml) — как назначить спеку встроенному автору. Чистый TOML выдаёт `ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]'`.
+- [Спеки формата 1](docs/guide.md#приёмка-результата) — поля `depends` и `ownerCriteria`, [чтение и внешняя сдача без модели](examples/specs) через `ap get examples publish`.
 - [Собственная проверка](examples/page/workflows/page.toml) — как подключить локальный скрипт с `check = true` к снимку автора. Все файлы и условия запуска есть в `ap get examples page`.
 - [Разработка с ревью](examples/development/workflows/implement-heavy.toml) — как проверить код перед приёмкой в результат запуска.
 - [Составление графа](docs/guide.md#составление-графа) — как передавать данные между шагами и вкладывать один процесс в другой.

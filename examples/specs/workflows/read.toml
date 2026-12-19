@@ -1,0 +1,7 @@
+version = 1
+inputs = ["spec"]
+
+[[nodes]]
+id = "read"
+uses = "read@1"
+inputs.spec = { from = "input.spec" }

@@ -5,30 +5,20 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-pub(crate) enum DocumentError {
-    Invalid(String),
-    Read(String),
-}
-impl From<String> for DocumentError {
-    fn from(s: String) -> Self {
-        Self::Read(s)
-    }
-}
-impl From<DocumentError> for String {
-    fn from(err: DocumentError) -> Self {
-        match err {
-            DocumentError::Read(s) | DocumentError::Invalid(s) => s,
-        }
-    }
-}
-
 pub(crate) trait Workspace: Clone + Send + 'static {
     fn documents(
         &self,
         root: &str,
         rev: &str,
         dirs: &[&str],
-    ) -> Result<(super::Map<String>, super::Names), DocumentError>;
+    ) -> Result<super::sources::Documents, String>;
+    fn changes(
+        &self,
+        root: &str,
+        before: &str,
+        after: &str,
+        folders: &super::Names,
+    ) -> Result<super::Names, String>;
     fn path(&self, plan: &Plan, action: &Action) -> Result<(String, Option<String>), String>;
     fn perform(&self, root: &str, queue: &super::Queue, action: &Action)
     -> Result<Outcome, String>;
@@ -82,6 +72,46 @@ impl<R, G> Environment<R, G> {
     }
 }
 
+impl super::Session {
+    pub(super) fn previous_workspace(&self, action: &Action) -> Option<&str> {
+        let queue = self.plan.queue.as_ref()?;
+        let local = action.work.is_none();
+        if !local
+            && (!queue.editions.contains_key(&action.job_id)
+                || action.work.as_ref()?.phase != super::Phase::Author)
+        {
+            return None;
+        }
+        // A prior prepare is never proof that the assigned path was handed
+        // to the author. A reservation lost before launch isn't proof either.
+        self.current_attempts().find_map(|a| {
+            if a.action.job_id != action.job_id {
+                return None;
+            }
+            let Launch::Program { identity, .. } = &a.site?.launch else {
+                return None;
+            };
+            if local {
+                return Some(identity.as_str());
+            }
+            if a.action.work.as_ref()?.phase != super::Phase::Author
+                || a.result?.diagnostics.program_start == Some(super::ProgramStart::NotStarted)
+            {
+                return None;
+            }
+            let job = queue.jobs.iter().find(|j| j.job_id == action.job_id)?;
+            let received = job.source.as_ref()?.fields.iter().any(|(port, key)| {
+                key == "path"
+                    && a.action
+                        .inputs
+                        .values()
+                        .any(|m| m.source == format!("input.{}/{port}", job.job_id))
+            });
+            received.then_some(identity.as_str())
+        })
+    }
+}
+
 impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
     fn interrupted(&mut self) -> bool {
         self.processes.interrupted()
@@ -109,6 +139,29 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         let launch = if action.assignment.git() {
             Launch::Git { identity }
         } else {
+            if let Some(q) = &plan.queue
+                && let Some(work) = &action.work
+                && matches!(
+                    work.phase,
+                    super::Phase::PrepareBase | super::Phase::Author | super::Phase::Execute
+                )
+                && (work.phase != super::Phase::Execute || !q.chains.contains_key(&action.job_id))
+                && let Some(spec) = q.editions.get(&action.job_id)
+                && let Err(why) = super::specs::working_copy(
+                    spec,
+                    &workspace,
+                    previous.is_some() && work.phase == super::Phase::Author,
+                )
+            {
+                return Ok(Site {
+                    workspace,
+                    launch: Launch::Unavailable {
+                        message: format!(
+                            "{why}. Восстановите оригинал в дереве задания. Для изменения постановки нужна новая очередь от новой базы."
+                        ),
+                    },
+                });
+            }
             runs::launch(
                 if action.work.is_some() {
                     &workspace
@@ -330,110 +383,87 @@ pub(crate) struct Inspection<'a> {
 }
 
 impl Inspection<'_> {
-    fn spec(&self) -> Option<&super::Edition> {
-        self.queue.editions.get(self.job)
-    }
-
     fn inspect(
         &self,
         git: &impl Workspace,
         root: &str,
         outcome: Outcome,
     ) -> Result<Outcome, String> {
-        use super::{Fact, Map, Names, Phase};
-        let Some(folders) = self.folders() else {
-            return Ok(outcome);
-        };
+        use super::{Fact, Map, Names, Phase, specs};
         let Outcome::Completed { outputs, .. } = &outcome else {
             return Ok(outcome);
         };
+        let spec = self.queue.editions.get(self.job);
+        let delivery = self
+            .queue
+            .chains
+            .get(self.job)
+            .is_some_and(|c| c.check_documents);
         let w = self.work;
         let (rev, prior) = match w.phase {
-            Phase::Checkout => (w.base.as_str(), None),
-            Phase::Capture => (outputs["tree"].as_str().unwrap(), Some(&w.base)),
-            Phase::InspectCandidate => (w.candidate.as_str(), Some(&w.target)),
+            Phase::Checkout if spec.is_some() => (w.base.as_str(), None),
+            Phase::Capture if delivery => (outputs["tree"].as_str().unwrap(), Some(&w.base)),
+            Phase::InspectCandidate | Phase::CheckCriteria | Phase::CheckTarget if delivery => {
+                (w.candidate.as_str(), Some(&w.target))
+            }
             _ => return Ok(outcome),
         };
-        let read = |sha: &str| git.documents(root, sha, &[&folders[0], &folders[1]]);
-        let problem = |message| Outcome::Fact {
+        let problem = |why: String| Outcome::Fact {
             fact: match w.phase {
-                Phase::Checkout => Fact::Changed(message),
-                Phase::InspectCandidate => Fact::Conflict(message),
-                _ => Fact::Defect(message),
+                Phase::Capture => Fact::Defect(format!("Доработайте в дереве задания. {why}")),
+                Phase::InspectCandidate => {
+                    Fact::Conflict(format!("Исправьте в дереве интеграции. {why}"))
+                }
+                _ => Fact::Changed(why),
             },
         };
-        let (files, modes) = match read(rev) {
-            Ok(pair) => pair,
-            Err(DocumentError::Invalid(message)) => return Ok(problem(message)),
-            Err(DocumentError::Read(message)) => return Ok(Outcome::Failed { message }),
-        };
-        let mut dependencies = Map::new();
-        for (dep, commit) in &w.dependencies {
-            dependencies.insert(dep.clone(), read(commit)?.0);
-        }
-        // Failures reading previously accepted versions are technical
-        // failures. Only defects of the submitted bytes go back for repair.
-        let previous = prior.map(|base| read(base)).transpose()?;
-        let incoming = if w.phase == Phase::InspectCandidate {
-            Some(read(&w.source)?.0)
-        } else {
-            None
-        };
-        let validation = (|| {
-            if let Some((previous, old_modes)) = previous {
-                for path in modes.symmetric_difference(&old_modes) {
-                    if previous.contains_key(path) && files.contains_key(path) {
-                        return Err(format!("preserve file mode of {path}"));
-                    }
-                }
-                self.validate_changes(&previous, &files)?;
-                if let Some(incoming) = incoming {
-                    let archive = format!("{}/", folders[1]);
-                    for (path, value) in incoming {
-                        if path.starts_with(&archive) && files.get(&path) != Some(&value) {
-                            return Err(format!("preserve {path} from {}", w.source));
-                        }
-                    }
-                }
+        if let Some(before) = prior {
+            let changed = git.changes(root, before, rev, &self.queue.protected)?;
+            if let Err(why) = specs::changes(spec, &changed) {
+                return Ok(problem(why));
             }
-            self.validate(&files, &Names::new(), prior.is_some(), &dependencies)
-        })();
-        Ok(match validation {
-            Ok(()) => outcome,
-            Err(message) => problem(message),
-        })
-    }
-
-    fn validate_changes(
-        &self,
-        before: &super::Map<String>,
-        after: &super::Map<String>,
-    ) -> Result<(), String> {
-        let spec = self.spec().ok_or("expected assigned spec")?;
-        super::specs::validate_changes(spec, before, after)
-    }
-
-    fn folders(&self) -> Option<[String; 2]> {
-        let spec = self.spec()?;
+        }
+        let Some(spec) = spec else { return Ok(outcome) };
         let dir = spec.path.rsplit_once('/').unwrap().0;
-        Some([dir.into(), super::specs::archive(dir)])
-    }
-
-    fn validate(
-        &self,
-        files: &super::Map<String>,
-        dirty: &super::Names,
-        submitted: bool,
-        deliveries: &super::Map<super::Map<String>>,
-    ) -> Result<(), String> {
-        super::specs::validate(
-            self.queue,
-            self.job,
-            files,
-            dirty,
-            submitted,
-            &self.work.answers,
-            deliveries,
+        let [_, archive, _] = specs::folders(dir);
+        let read = |sha: &str| git.documents(root, sha, &[dir, &archive]);
+        let mut required = Map::new();
+        if delivery {
+            let origin = self
+                .queue
+                .jobs
+                .iter()
+                .find(|j| j.job_id == self.job)
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap();
+            required.clone_from(&origin.proofs);
+            for id in origin.requires.keys() {
+                let commit = w
+                    .dependencies
+                    .get(id)
+                    .ok_or_else(|| format!("missing accepted commit for {id}"))?;
+                let mut inventory = specs::read(dir, &read(commit)?, &Names::new(), None);
+                let proof = inventory
+                    .accepted
+                    .remove(id)
+                    .ok_or_else(|| format!("missing accepted pair {id} at {commit}"))?;
+                required.insert(id.clone(), proof);
+            }
+        }
+        if let Some(base) = prior {
+            specs::validate(spec, &read(base)?, false, &required)?;
+        }
+        Ok(
+            match specs::validate(spec, &read(rev)?, prior.is_some(), &required) {
+                Ok(()) if w.phase == Phase::CheckCriteria => Outcome::Completed {
+                    message: spec.review(&w.candidate),
+                    outputs: Map::new(),
+                },
+                Ok(()) => outcome,
+                Err(why) => problem(why),
+            },
         )
     }
 }

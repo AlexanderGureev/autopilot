@@ -1,0 +1,41 @@
+use strict;
+use warnings;
+use JSON::PP;
+
+# External submission for 010. On every turn protocol 1 sends the original
+# input, even after the pair has moved. Autopilot checks identity and consent.
+local $/;
+my $request = decode_json(<STDIN>);
+my $path = $request->{inputs}{spec};
+my ($id, $slug) = $path =~ m{\Aspec/actual/([^-]+)-(.+)\.md\z};
+die "unexpected task" unless defined $id && $id eq "010" && $slug eq "label";
+
+my $archive = "spec/archive/$id-$slug.md";
+my $log = "spec/archive/$id-$slug-log.md";
+my @originals = grep { -f } ($path, $archive);
+die "expected one original" unless @originals == 1;
+mkdir "spec/archive" or die $! unless -d "spec/archive";
+if ($originals[0] eq $path) {
+    die "occupied archive" if -e $log;
+    rename($path, $archive) or die $!;
+}
+
+open(my $file, ">", "label.txt") or die $!;
+print $file "Autopilot\n";
+close $file or die $!;
+system("/usr/bin/grep", "-Fxq", "Autopilot", "label.txt") == 0 or die "check failed";
+
+open(my $report, ">", $log) or die $!;
+print $report <<'LOG';
++++
+format = 1
+state = "completed"
++++
+
+1. label.txt contains the requested product name.
+2. The owner reviews the spelling on the candidate.
+
+Project check passed with grep -Fxq Autopilot label.txt.
+LOG
+close $report or die $!;
+print encode_json({status=>"completed", message=>"Ready for external acceptance"});

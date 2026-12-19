@@ -358,13 +358,17 @@ fn main() {
     }
     // Simulation cannot observe real filter invocation, child writes, file
     // identity, or a writer killed between document publication and SQLite.
-    let status = std::process::Command::new("python3")
-        .args(["-I", "tests/documents.py", env!("CARGO_BIN_EXE_autopilot")])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .status()
-        .unwrap();
-    assert!(status.success(), "documents: {status}");
+    // Checkout conversion and substitution between prepare and the first
+    // path consumer can only be observed in the real assigned worktree.
+    for suite in ["tests/documents.py", "tests/specs.py"] {
+        let status = std::process::Command::new("python3")
+            .args(["-I", suite, env!("CARGO_BIN_EXE_autopilot")])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{suite}: {status}");
+    }
     pinned(&Sandbox::new());
     processes();
     sqlite(&Sandbox::new());

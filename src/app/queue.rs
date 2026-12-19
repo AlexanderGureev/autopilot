@@ -70,8 +70,7 @@ impl Session {
                 && !add.replace
                 && workflow == &job.workflow
                 && (add.after.is_empty() || add.after == job.after)
-                && job.source.as_ref().unwrap().revision
-                    == super::receipt::digest(proof.text.as_bytes())
+                && job.source.as_ref().unwrap().revision == proof.revision
             {
                 if !selected.insert(key.clone()) {
                     return Err(format!("{name}: duplicate key {key}"));
@@ -97,19 +96,17 @@ impl Session {
 
             let mut requires = Map::new();
             let mut proofs = Map::new();
-            let mut edition = item.edition.clone().filter(|_| delivery);
+            let edition = item.edition.clone();
             for dep in &item.references {
                 let chain = format!("{path} → {dep}");
                 let assigned = q.producer(name, dep);
                 if assigned.is_none()
                     && !selected.contains(dep)
                     && !q.retired.get(name).is_some_and(|keys| keys.contains(dep))
+                    && delivery
                     && let Some(proof) = items.accepted.get(dep)
                 {
-                    proofs.insert(dep.clone(), super::receipt::digest(proof.text.as_bytes()));
-                    if let Some(spec) = &mut edition {
-                        spec.archived.insert(dep.clone(), proof.clone());
-                    }
+                    proofs.insert(dep.clone(), proof.clone());
                     continue;
                 }
 
@@ -121,7 +118,9 @@ impl Session {
                 } else if let Some(job) = assigned {
                     &job.source.as_ref().unwrap().revision
                 } else {
-                    return Err(format!("{chain}: unavailable"));
+                    return Err(format!(
+                        "{chain}: unavailable for {workflow}, requires a compatible assignment"
+                    ));
                 };
                 if assigned.is_none() && selected.insert(dep.clone()) {
                     if !add.with_deps {
@@ -132,16 +131,14 @@ impl Session {
                 requires.insert(dep.clone(), revision.clone());
             }
 
-            let mut fields = Map::new();
+            let fields = source.fields();
             let mut values = Values::new();
             for (port, binding) in &source.inputs {
                 let value = match binding {
-                    Binding::From { from } => {
-                        fields.insert(port.clone(), from.clone());
-                        item.fields
-                            .get(from)
-                            .ok_or_else(|| format!("{path}: missing field {from}"))?
-                    }
+                    Binding::From { from } => item
+                        .fields
+                        .get(from)
+                        .ok_or_else(|| format!("{path}: missing field {from}"))?,
                     Binding::Literal { value } => value,
                 };
                 let schema = &catalog.graphs[workflow].contract.inputs[port];
