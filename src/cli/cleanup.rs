@@ -3,35 +3,34 @@ use std::io::{self, IsTerminal, Read, Write as _};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
+use crate::app::cleanup::Removal;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use serde_json::Value;
 use signal_hook::{consts::SIGINT, low_level};
 
 use super::observation::{single_line, size};
 use crate::app::cleanup::Error;
 
-pub(super) fn render(data: &Value, preview: bool) -> String {
-    let workspace = single_line(data["workspace"].as_str().unwrap());
+pub(crate) fn render(data: &Removal, preview: bool) -> String {
+    let workspace = single_line(&data.workspace);
     let mut text = format!("Рабочая папка  {workspace}\n");
-    let runs = data["runs"].as_array().unwrap();
+    let runs = &data.runs;
 
     for row in runs {
-        if preview && let Some(warning) = row["preserve"].as_str() {
+        if preview && let Some(warning) = row.preserve.as_deref() {
             writeln!(text, "{warning}").unwrap();
         }
-        if preview && let Some(files) = row["artifacts"].as_array() {
+        if preview {
+            let files = &row.artifacts;
             for file in files {
                 writeln!(
                     text,
                     "Будет утрачен результат {}.{}  SHA-256 {}",
-                    file["jobId"].as_str().unwrap(),
-                    file["name"].as_str().unwrap(),
-                    file["sha256"].as_str().unwrap()
+                    file.job_id, file.name, file.sha256
                 )
                 .unwrap();
             }
         }
-        let action = match (preview, row["recovery"] == true) {
+        let action = match (preview, row.recovery) {
             (true, false) => "Удалить",
             (true, true) => "Удалить остатки",
             (false, false) => "Удалён",
@@ -40,24 +39,19 @@ pub(super) fn render(data: &Value, preview: bool) -> String {
         writeln!(
             text,
             "{action}  {}  v{}  {}",
-            row["runId"].as_str().unwrap(),
-            row["build"]["version"].as_str().unwrap(),
-            size(row)
+            row.run_id,
+            row.build.version,
+            size(Some(row.size_bytes))
         )
         .unwrap();
     }
 
-    for row in data["skipped"].as_array().unwrap() {
-        let reason = single_line(row["reason"].as_str().unwrap());
-        writeln!(
-            text,
-            "Пропущен  {}  {reason}",
-            row["runId"].as_str().unwrap()
-        )
-        .unwrap();
+    for row in &data.skipped {
+        let reason = single_line(&row.reason);
+        writeln!(text, "Пропущен  {}  {reason}", row.run_id).unwrap();
     }
 
-    for build in data["builds"].as_array().unwrap() {
+    for build in &data.builds {
         let action = if preview {
             "Можно освободить"
         } else {
@@ -66,8 +60,7 @@ pub(super) fn render(data: &Value, preview: bool) -> String {
         writeln!(
             text,
             "{action}  v{}  SHA-256 {}",
-            build["version"].as_str().unwrap(),
-            build["sha256"].as_str().unwrap()
+            build.version, build.sha256
         )
         .unwrap();
     }
@@ -77,12 +70,12 @@ pub(super) fn render(data: &Value, preview: bool) -> String {
     text
 }
 
-pub(crate) fn confirm(plan: &Value) -> Result<bool, Error> {
+pub(crate) fn confirm(plan: &Removal) -> Result<bool, Error> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err(Error::Request("Для общей очистки нужен терминал. Проверьте ap clean --dry-run или удалите один запуск через ap clean --run ID".into()));
     }
 
-    fn ask(plan: &Value) -> io::Result<bool> {
+    fn ask(plan: &Removal) -> io::Result<bool> {
         let (interrupt, writer) = UnixStream::pair()?;
         let signal = low_level::pipe::register(SIGINT, writer)?;
         let mut input = io::stdin().lock();

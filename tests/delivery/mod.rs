@@ -33,6 +33,11 @@ fn setup(s: &Sandbox) {
             "git",
             r#"#!/bin/sh
 case " $* " in
+  *" --attr-source="*)
+    if [ -f "$HOME/no-attributes" ]; then
+        echo 'unsupported --attr-source' >&2
+        exit 129
+    fi;;
   *" update-ref --no-deref refs/autopilot/bases/"*) ;;
   *" update-ref --no-deref refs/autopilot/"*)
     if [ -f "$HOME/before-ref" ]; then
@@ -929,6 +934,10 @@ pub(super) fn repro(s: &Sandbox) {
         );
         assert_eq!(series["baseSha"], a);
         assert_eq!(series["complete"], accepted);
+        if accepted {
+            assert_eq!(series["observedHead"], c);
+            assert!(series["branchWarning"].is_string());
+        }
         assert_eq!(git(s, &["rev-parse", "HEAD"]), c);
         assert_eq!(
             p["data"]["history"]
@@ -977,6 +986,43 @@ fn git_fails(s: &Sandbox, args: &[&str]) {
 
 // Git alone exposes unreachable tree collection and compare-and-delete refs.
 pub(super) fn retention() {
+    let old = &Sandbox::new();
+    generate(old);
+    git(old, &["add", "-A"]);
+    git(old, &["commit", "-m", "without attributes"]);
+    fs::write(old.home.path().join("no-attributes"), "").unwrap();
+    old.cli(&["add", "--workflow", "generate"], 0);
+    let done = old.cli(&["run"], 0);
+    let pair = old.cli(&["inspect", "J1"], 0);
+    let series = &done["data"]["gitResult"];
+    assert_eq!(
+        series["resultSha"],
+        pair["data"]["delivery"]["candidateSha"]
+    );
+    for result in [series, &pair["data"]["delivery"]] {
+        assert!(
+            result["unavailable"]
+                .as_str()
+                .unwrap()
+                .contains("--attr-source")
+        );
+        for field in [
+            "filesChanged",
+            "additions",
+            "deletions",
+            "binaryFiles",
+            "diff",
+        ] {
+            assert_eq!(result.get(field), Some(&Value::Null));
+        }
+    }
+    let view = old.start(&["status"]).wait(0);
+    assert!(
+        view.contains(series["resultSha"].as_str().unwrap())
+            && view.contains("git branch ИМЯ")
+            && view.contains("git merge --ff-only")
+    );
+
     for flow in ["generate", "review", "trees"] {
         let s = &Sandbox::new();
         generate(s);
@@ -1113,12 +1159,15 @@ pub(super) fn retention() {
 
 // The Git merge index and the final bytes on the verified SHA are real.
 pub(super) fn conflicts() {
-    for automatic in [false, true] {
+    for (automatic, mixed) in [(false, false), (true, false), (true, true)] {
         let s = &Sandbox::new();
         generate(s);
         let home = s.home.path();
         let mut project = include_str!("../../examples/generate/autopilot.toml")
             .replace("[execution]", "[execution]\nmaxParallel=2");
+        if mixed {
+            fs::write(home.join("mixed"), "").unwrap();
+        }
         if automatic {
             project = project.replace("[git]", "[git]\nmaxRepairs=2");
             project.push_str("\n[integration]\nresolve='resolve@1'\n[operations.'resolve@1']\nkind='agent'\nexecutor='codex'\ninstruction='resolve'");
@@ -1163,8 +1212,18 @@ fi
             fs::read_to_string(home.join("two")).unwrap()
         );
         fs::write(home.join("go"), "").unwrap();
-        let result: Value = serde_json::from_str(&run.wait(if automatic { 0 } else { 3 })).unwrap();
-        let done = if automatic {
+        let result: Value =
+            serde_json::from_str(&run.wait(if automatic && !mixed { 0 } else { 3 })).unwrap();
+        let done = if mixed {
+            let q = &s.cli(&["inbox"], 0)["data"][0];
+            let key = q["requestId"].as_str().unwrap();
+            let view = s.cli(&["show", key], 0);
+            let directory = std::path::Path::new(view["data"]["workspace"].as_str().unwrap());
+            assert_eq!(view["data"]["delivery"]["resolution"], "pending");
+            fs::write(directory.join("result.txt"), "one two\n").unwrap();
+            s.cli(&["answer", key, "--text", "agent"], 0);
+            s.cli(&["resume", "--run", id], 0)
+        } else if automatic {
             result
         } else {
             let h = &result["data"]["status"]["gitResult"]["resultSha"];
@@ -1203,7 +1262,11 @@ fi
         let acceptance = &status["jobs"][1]["accepted"];
         assert_eq!(
             acceptance["resolution"],
-            if automatic { "agent" } else { "manual" }
+            if automatic && !mixed {
+                "agent"
+            } else {
+                "manual"
+            }
         );
         assert_eq!(
             acceptance["conflictPaths"],

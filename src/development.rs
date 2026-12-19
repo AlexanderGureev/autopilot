@@ -665,9 +665,18 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
     let (outputs, message) = match outcome {
         Outcome::Fact { fact } => {
             return match fact {
-                Fact::Verified { .. } => {
-                    completed("commit", &w.candidate, "verified on candidate commit")
+                Fact::Candidate { commit, .. }
+                    if matches!(phase, Integrate | Seal) && !commit.is_empty() =>
+                {
+                    w.candidate.clone_from(commit);
+                    if phase == Seal {
+                        w.pins.insert(action.attempt_id.clone(), commit.clone());
+                    }
+                    next(&w, InspectCandidate)
                 }
+                Fact::Candidate { .. } => Next::Finish(Outcome::Failed {
+                    message: format!("Invalid candidate during {phase:?}"),
+                }),
                 Fact::MergeConflict {
                     paths,
                     message,
@@ -752,14 +761,9 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                 route[route.iter().position(|p| *p == phase).unwrap() + 1],
             )
         }
-        Integrate | Seal => {
-            w.candidate = outputs["commit"].as_str().unwrap().into();
-            if phase == Seal {
-                w.pins
-                    .insert(action.attempt_id.clone(), w.candidate.clone());
-            }
-            next(&w, InspectCandidate)
-        }
+        Integrate | Seal => Next::Finish(Outcome::Failed {
+            message: "Missing candidate evidence".into(),
+        }),
         InspectCandidate => prepare(&w),
         Confirm => completed("commit", &w.candidate, message),
         CheckCriteria => {

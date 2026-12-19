@@ -73,6 +73,23 @@ pub(crate) fn snapshot(
     Ok((version, before))
 }
 
+// Compare only the paths named by the merge, even across an owner question.
+pub(crate) fn conflict_version(dir: &Path, paths: &[String]) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    for path in paths {
+        match snapshot(dir, path, io::sink()) {
+            Ok((digest, meta)) => {
+                hash.update([1]);
+                hash.update(digest);
+                hash.update((meta.mode() & 0o111).to_le_bytes());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => hash.update([0]),
+            Err(e) => return Err(format!("{path}: {e}")),
+        }
+    }
+    Ok(hex(&hash.finalize()))
+}
+
 // The run directory and the inode both have to match before recovery can
 // remove an interrupted write. Never infer ownership from a random prefix.
 pub(crate) fn pending_name(dir: u64, device: u64, inode: u64) -> String {

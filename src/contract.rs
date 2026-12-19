@@ -61,7 +61,7 @@ pub(crate) enum Phase {
     Cleanup,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Work {
     pub phase: Phase,
     pub pins: Map<String>,
@@ -79,7 +79,7 @@ pub(crate) struct Work {
     pub conflicts: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Fact {
     ReadyToSeal,
@@ -92,13 +92,14 @@ pub(crate) enum Fact {
         message: String,
         dependency: bool,
     },
-    Verified {
+    Candidate {
+        commit: String,
         job: Result<Counts, String>,
         series: Result<Counts, String>,
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Submission {
     pub message: String,
     pub outputs: Values,
@@ -183,7 +184,7 @@ pub(crate) struct Delivery {
     pub resolve: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Counts {
     pub files_changed: u64,

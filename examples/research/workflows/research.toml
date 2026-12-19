@@ -1,0 +1,32 @@
+version = 1
+inputs = ["text"]
+
+[[nodes]]
+id = "words"
+uses = "words@1"
+inputs.text = { from = "input.text" }
+
+[[nodes]]
+id = "lines"
+uses = "lines@1"
+inputs.text = { from = "input.text" }
+
+[[nodes]]
+id = "combine"
+uses = "combine@1"
+inputs.words = { from = "words.count" }
+inputs.lines = { from = "lines.count" }
+
+[[nodes]]
+id = "approve"
+uses = "accept@1"
+inputs.subject = { from = "combine.report" }
+inputs.question = { value = "Экспортировать эту редакцию отчёта?" }
+
+[[nodes]]
+id = "export"
+uses = "export@1"
+inputs.text = { from = "approve.subject" }
+
+[outputs]
+report = { from = "export.file" }

@@ -1,55 +1,50 @@
-use serde_json::Value;
+use crate::app::{
+    self, Operation, RequestKind, WaitReason,
+    activity::{Line, Missing, Observation, Observed},
+    delivery::{Candidate, Comparison, Resolution, Stage},
+    events::{Entry, PublicEvent},
+    inspection::{Executor, Inspection},
+    view::{Advice, Kind, Progress, QuestionView, Summary},
+};
 use std::fmt::Write;
 
-pub(super) fn label(progress: &Value) -> String {
-    let mut line = match progress["kind"].as_str().unwrap() {
-        "running" => "▶ Running",
-        "waiting" => "○ Waiting",
-        "paused" => "Ⅱ Paused",
-        "needsAttention" => "? Needs attention",
-        "failed" => "✗ Failed",
-        "completed" => "✓ Completed",
-        "cancelled" => "cancelled",
-        _ => unreachable!(),
+pub(super) fn label(p: &Progress) -> String {
+    let mut line = match p.kind {
+        Kind::Running => "▶ Running",
+        Kind::Waiting => "○ Waiting",
+        Kind::Paused => "Ⅱ Paused",
+        Kind::NeedsAttention => "? Needs attention",
+        Kind::Failed => "✗ Failed",
+        Kind::Completed => "✓ Completed",
+        Kind::Cancelled => "cancelled",
     }
-    .to_string();
-
-    for key in ["nodeId", "requestId", "reason"] {
-        if let Some(s) = progress[key].as_str() {
-            write!(line, "  {}", s.lines().next().unwrap_or("")).unwrap();
-        }
+    .to_owned();
+    for field in [&p.node_id, &p.request_id, &p.reason].into_iter().flatten() {
+        write!(line, "  {}", field.lines().next().unwrap_or_default()).unwrap();
     }
-    if let Some(ms) = progress["durationMs"].as_u64() {
-        write!(line, "  {}s", ms / 1000).unwrap();
+    if let Some(ms) = p.duration_ms {
+        write!(line, "  {}", duration(ms)).unwrap();
     }
     line
 }
 
-pub(super) fn wait_line(wait: &Value) -> String {
-    let mut line = wait["reason"].as_str().unwrap().to_owned();
-    if let Some(state) = wait["state"].as_str() {
+pub(super) fn wait_line(wait: &WaitReason) -> String {
+    let mut line = wait.reason.clone();
+    if let Some(state) = &wait.state {
         write!(line, "  {}", state.to_uppercase()).unwrap();
     }
-    if let Some(id) = wait["attemptId"].as_str() {
+    if let Some(id) = &wait.attempt_id {
         write!(line, "  {id}").unwrap();
     }
-    if let Some(ids) = wait["attemptIds"].as_array() {
-        write!(
-            line,
-            "  {}",
-            ids.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-        .unwrap();
+    if let Some(ids) = &wait.attempt_ids {
+        write!(line, "  {}", ids.join(", ")).unwrap();
     }
     line
 }
 
-pub(super) fn hint(args: &[Value]) -> String {
+pub(super) fn hint(args: &[String]) -> String {
     let mut options = true;
-    let words = args.iter().filter_map(Value::as_str).filter(|&arg| {
+    let words = args.iter().map(String::as_str).filter(|&arg| {
         options &= arg != "--";
         !options || arg != "--json"
     });
@@ -58,7 +53,10 @@ pub(super) fn hint(args: &[Value]) -> String {
     } else {
         "autopilot"
     };
-    format!("{bin} {}", shlex::try_join(words).unwrap())
+    format!(
+        "{bin} {}",
+        shlex::try_join(words).unwrap_or_else(|_| "get".into())
+    )
 }
 
 pub(super) fn single_line(text: &str) -> String {
@@ -66,117 +64,92 @@ pub(super) fn single_line(text: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
-
-pub(super) fn size(row: &Value) -> String {
-    row["sizeBytes"]
-        .as_u64()
-        .map_or_else(|| "размер неизвестен".into(), |n| format!("{n} Б"))
-}
-
 pub(super) fn safe(text: &str) -> String {
     text.chars()
         .filter(|c| *c == '\n' || !c.is_control())
         .collect()
 }
-
-fn value(v: &Value) -> String {
-    match v["status"].as_str() {
-        Some("pending") => "ожидается".into(),
-        Some("unknown") if v.get("message").is_none() => {
-            format!("неизвестно · {}", v["reason"].as_str().unwrap_or_default())
-        }
-        Some("notApplicable") => "неприменимо".into(),
-        Some("empty") => "нет".into(),
-        _ => v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-    }
+pub(super) fn size(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "размер неизвестен".into(), |n| format!("{n} Б"))
 }
 
 fn duration(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms} мс")
-    } else {
+    } else if ms.is_multiple_of(1000) {
         format!("{} с", ms / 1000)
+    } else {
+        format!("{}.{:03} с", ms / 1000, ms % 1000)
+    }
+}
+fn missing(value: &Missing) -> String {
+    match value {
+        Missing::Pending => "ожидается".into(),
+        Missing::Empty => "нет".into(),
+        Missing::NotApplicable => "неприменимо".into(),
+        Missing::Unknown { reason } => format!("неизвестно · {reason}"),
+    }
+}
+fn observed<T: serde::Serialize>(v: &Observed<T>) -> String {
+    match v {
+        Observed::Missing(m) => missing(m),
+        Observed::Known(value) => serde_json::json!(value).to_string(),
     }
 }
 
-fn executor(v: &Value) -> String {
-    if let Some(argv) = v["argv"].as_array() {
-        return shlex::try_join(argv.iter().filter_map(Value::as_str))
-            .unwrap_or_else(|_| v.to_string());
+fn executor(v: &Executor) -> String {
+    match v {
+        Executor::Git { .. } | Executor::Operation(Operation::Local) => "git".into(),
+        Executor::Operation(Operation::Command { argv } | Operation::External { argv }) => {
+            command_line(argv)
+        }
+        Executor::Operation(Operation::Agent { executor, .. }) => executor.clone(),
+        Executor::Operation(Operation::Workflow { workflow }) => workflow.clone(),
+        Executor::Operation(Operation::Approval) => "Владелец".into(),
     }
-    v["executor"]
-        .as_str()
-        .or_else(|| v["workflow"].as_str())
-        .or_else(|| v["kind"].as_str())
-        .unwrap_or_default()
-        .into()
 }
-
-fn observation(text: &mut String, a: &Value) {
-    let age = |time: &Value| {
-        a["observedAt"].as_u64().zip(time.as_u64()).map_or_else(
-            || value(time),
-            |(now, t)| format!("{} назад", duration(now.saturating_sub(t))),
+fn observation(text: &mut String, a: &Observation, now: Option<u64>) {
+    let age = |time: &Observed<u64>| {
+        now.zip(time.get()).map_or_else(
+            || observed(time),
+            |(now, t)| format!("{} назад", duration(now.saturating_sub(*t))),
         )
     };
-    let last = &a["lastActivity"];
-    if let Some(line) = last["line"].as_str() {
-        write!(
+    match &a.last_activity {
+        Observed::Known(last) => write!(
             text,
             "\n    {}  {}  {}",
-            value(&last["kind"]),
-            age(&last["time"]),
-            line
+            last.kind,
+            last.time.as_ref().map(&age).unwrap_or_default(),
+            last.line
         )
-        .unwrap();
-    } else if last.is_object() {
-        write!(text, "\n    Сообщения  {}", value(last)).unwrap();
+        .unwrap(),
+        Observed::Missing(m) => write!(text, "\n    Сообщения  {}", missing(m)).unwrap(),
     }
-
-    let output = &a["lastOutputAt"];
-    if output["status"] == "pending" {
-        write!(
-            text,
-            "\n    Вывода ещё нет · с выдачи {}",
-            duration(
-                a["attemptDurationMs"]
-                    .as_u64()
-                    .or(a["durationMs"].as_u64())
-                    .unwrap_or(0)
-            )
-        )
-        .unwrap();
-    } else if !output.is_null() && (*output != last["time"] || !output.is_number()) {
-        write!(text, "\n    Последний вывод  {}", age(output)).unwrap();
+    if a.last_activity.get().and_then(|l| l.time.as_ref()) != Some(&a.last_output_at) {
+        write!(text, "\n    Последний вывод  {}", age(&a.last_output_at)).unwrap();
     }
-    if a["current"].is_object() && a["current"]["status"] != "notApplicable" {
-        let current = &a["current"];
-        let label = current["line"]
-            .as_str()
-            .map_or_else(|| value(current), str::to_owned);
-        write!(text, "\n    Текущая операция  {label}").unwrap();
+    match &a.current {
+        Observed::Known(l) => write!(text, "\n    Текущая операция  {}", l.line).unwrap(),
+        Observed::Missing(Missing::NotApplicable) => {}
+        Observed::Missing(m) => write!(text, "\n    Текущая операция  {}", missing(m)).unwrap(),
     }
-    for key in ["notice", "gap"] {
-        if let Some(s) = a[key].as_str() {
-            write!(text, "\n    {s}").unwrap();
-        }
+    for s in [&a.notice, &a.gap].into_iter().flatten() {
+        write!(text, "\n    {s}").unwrap();
     }
 }
 
-pub(super) fn next(text: &mut String, data: &Value) {
-    if let Some(message) = data["resolution"].as_str() {
-        write!(text, "\n{message}").unwrap();
+pub(super) fn next(text: &mut String, data: &Advice) {
+    write!(text, "\n{}", data.resolution).unwrap();
+    if let Some(args) = &data.next_read {
+        write!(text, "\n→ {}", hint(args)).unwrap();
     }
-    for key in ["nextRead", "nextStep"] {
-        if let Some(args) = data[key].as_array() {
-            if key == "nextStep" {
-                write!(text, "\nВ каталоге {}", value(&data["workspace"])).unwrap();
-                if let Some(branch) = data["target"]["branch"].as_str() {
-                    write!(text, " · ветка {branch}").unwrap();
-                }
-            }
-            write!(text, "\n→ {}", hint(args)).unwrap();
+    if let Some(args) = &data.next_step {
+        write!(text, "\nВ каталоге {}", data.workspace).unwrap();
+        if let Some(t) = &data.target {
+            write!(text, " · исходная ветка {}", t.branch).unwrap();
         }
+        write!(text, "\n→ {}", hint(args)).unwrap();
     }
 }
 
@@ -184,358 +157,431 @@ pub(super) fn issued(count: impl std::fmt::Display) -> String {
     format!("Выдано действий {count}, включая служебные фазы")
 }
 
-pub(super) fn header(data: &Value) -> String {
-    let elapsed = data["durationMs"]
-        .as_u64()
-        .map_or_else(|| value(&data["durationMs"]), duration);
-    let live = if data["live"] == true {
+pub(super) fn stats(c: &Comparison) -> String {
+    match (c.files_changed, c.additions, c.deletions, c.binary_files) {
+        (Some(n), Some(a), Some(d), Some(b)) => format!("Файлов {n} · +{a} −{d} · двоичных {b}"),
+        _ => c.unavailable.as_ref().map_or_else(
+            || "Статистика ожидается".into(),
+            |r| format!("Статистика недоступна · {}", single_line(r)),
+        ),
+    }
+}
+
+fn comparison(c: &Comparison, sha: &str) -> String {
+    let command = c
+        .diff
+        .as_deref()
+        .unwrap_or("Внешнее сравнение требует Git с поддержкой --attr-source.");
+    format!(
+        "{} → {sha}\nВ каталоге {}\n{command}\nЛокальные атрибуты и настройки инструментов могут влиять на внешнее сравнение.",
+        c.base_sha, c.repository
+    )
+}
+
+pub(super) fn candidate(v: &Candidate, limit: usize, details: bool) -> String {
+    let state = match v.stage {
+        Stage::Preparing => "Подготовка",
+        Stage::Prepared => "Кандидат подготовлен",
+        Stage::Waiting => "Ожидает решения",
+        Stage::Rejected => "Отказ",
+        Stage::Included => "Включён в результат запуска",
+        Stage::Historical => "Историческая версия",
+    };
+    let c = &v.comparison;
+    let mut text = format!(
+        "{state} · {}\nПринятая база {:.8}",
+        c.source_branch, c.base_sha
+    );
+    if let Some(sha) = &v.candidate_sha {
+        write!(text, " → кандидат {sha:.8}\n{}", stats(c)).unwrap();
+    }
+    for (name, state) in &v.checks {
+        write!(text, "\n{name} · {state}").unwrap();
+    }
+    if v.resolution != Resolution::None {
+        let how = match v.resolution {
+            Resolution::None => "",
+            Resolution::Pending => "ожидает проверки",
+            Resolution::Manual => "разрешён вручную",
+            Resolution::Agent => "разрешён агентом",
+        };
+        write!(
+            text,
+            "\nКонфликт слияния {how} · файлов {}",
+            v.conflicted_files
+        )
+        .unwrap();
+        for path in v.conflict_paths.iter().take(limit) {
+            write!(text, "\n{}", single_line(path)).unwrap();
+        }
+        if v.conflicted_files > limit {
+            write!(text, "\n… ещё {}", v.conflicted_files - limit).unwrap();
+        }
+    }
+    if details && let Some(sha) = &v.candidate_sha {
+        write!(text, "\n{}", comparison(c, sha)).unwrap();
+    }
+    text
+}
+pub(super) fn series(data: &Summary) -> String {
+    let Some(result) = &data.git_result else {
+        return String::new();
+    };
+    let c = &result.comparison;
+    let Some(sha) = &result.result_sha else {
+        return format!(
+            "{} · база {} · принятых коммитов пока нет",
+            c.source_branch, c.base_sha
+        );
+    };
+    let kind = if result.complete {
+        "завершена"
+    } else if result.partial {
+        "частичный результат"
+    } else {
+        "промежуточный результат"
+    };
+    let mut text = format!(
+        "Серия · {kind} · {} · {:.8} → {sha:.8}\n{}\n{}",
+        c.source_branch,
+        c.base_sha,
+        stats(c),
+        comparison(c, sha)
+    );
+    if let Some(warning) = &result.branch_warning {
+        write!(text, "\n{warning}").unwrap();
+    }
+    if let (Some(save), Some(apply)) = (&result.save, &result.apply) {
+        write!(text,"\nСохраните до clean, иначе результат можно потерять · {save}\nСверьте заново · git branch --show-current · git rev-parse HEAD · git status --short\nНа выбранной чистой ветке · {apply}\nПри расхождении сохраните ветку результата и отдельно проверьте совмещение с новой базой.").unwrap();
+    }
+    text
+}
+pub(super) fn header(data: &Summary) -> String {
+    let elapsed = match &data.duration_ms {
+        Observed::Known(t) => duration(*t),
+        Observed::Missing(m) => missing(m),
+    };
+    let live = if data.live {
         "активен"
     } else {
         "отсутствует"
     };
     let mut text = format!(
         "RUN {}  {}  {elapsed}  ведущий процесс {live}  {}",
-        data["runId"].as_str().unwrap_or("—"),
-        value(&data["state"]),
-        value(&data["workspace"])
+        data.run_id.as_deref().unwrap_or("—"),
+        data.state.label(),
+        data.advice.workspace
     );
-    if let Some(branch) = data["target"]["branch"]
-        .as_str()
-        .or(data["queueWorkspace"].as_str())
-    {
-        write!(text, "  {branch}").unwrap();
+    if data.git_result.is_some() {
+        write!(text, "\n{}", series(data)).unwrap();
+    } else if let Some(target) = &data.advice.target {
+        write!(text, "  {}  {}", target.branch, target.base).unwrap();
+    } else if data.advice.queue_workspace.is_some() {
+        text.push_str("  local");
     }
-    let result = &data["gitResult"];
-    if let Some(sha) = result["resultSha"].as_str() {
-        let diff = result["diff"].as_str().unwrap_or("Статистика недоступна");
-        let kind = if data["gitResult"]["complete"] == true {
-            "полная"
-        } else {
-            "неполная"
-        };
-        writeln!(
-            text,
-            "\nСерия {kind} · {} → {sha}",
-            value(&result["baseSha"])
-        )
-        .unwrap();
-        if let Some(n) = result["filesChanged"].as_u64() {
-            writeln!(
-                text,
-                "Файлов {n} · +{} −{}",
-                result["additions"], result["deletions"]
-            )
-            .unwrap();
-        }
-        writeln!(text, "{diff}").unwrap();
-        for job in data["jobs"].as_array().unwrap() {
-            if let Some(pair) = job["accepted"]["diff"].as_str() {
-                writeln!(text, "  {}  {pair}", value(&job["jobId"])).unwrap();
-            }
-        }
-        write!(text,"Сохранить до clean · {}\nПосмотреть отдельно · {}\nНа своей чистой ветке после проверки · {}",value(&data["gitResult"]["save"]),value(&data["gitResult"]["view"]),value(&data["gitResult"]["apply"])).unwrap();
-    } else if result.is_object() {
-        write!(
-            text,
-            "\nБаза {} · принятых коммитов пока нет",
-            value(&result["baseSha"])
-        )
-        .unwrap();
-    }
-    let counts = &data["counts"];
-    write!(
+    let c = &data.counts;
+    writeln!(
         text,
-        "\nЗадач {}  ·  Шагов в работе {}  Ожидают {}  Вопросов {}\n",
-        counts["jobs"], counts["active"], counts["waiting"], counts["requests"]
+        "\nЗадач {}  ·  Шагов в работе {}  Ожидают {}  Вопросов {}",
+        c.jobs, c.active, c.waiting, c.requests
     )
     .unwrap();
     text
 }
 
-pub(super) fn activity(text: &mut String, data: &Value) {
-    for a in data["executors"].as_array().unwrap() {
+pub(super) fn activity(text: &mut String, data: &Summary) {
+    for a in &data.executors {
+        let id = &a.address;
+        let who = a.executor.name();
         write!(
             text,
             "\n  {}  {}  {}  {}  {}",
-            value(&a["jobId"]),
-            value(&a["nodeId"]),
-            value(&a["attemptId"]),
-            executor(&a["executor"]),
-            value(&a["state"])
+            id.job_id, id.node_id, id.attempt_id, who, id.state
         )
         .unwrap();
-        if let Some(phase) = a["phase"].as_str() {
-            write!(text, " · {phase}").unwrap();
+        if let Some(phase) = id.phase {
+            write!(text, " · {phase:?}").unwrap();
         }
-        observation(text, a);
+        if let Some(site) = &id.site {
+            write!(text, " · {}", site.workspace).unwrap();
+        }
+        if let Some(act) = &a.activity {
+            match &act.last_activity {
+                Observed::Known(m) => {
+                    write!(text, "\n    {}  {}", m.kind, observed(&m.time)).unwrap()
+                }
+                Observed::Missing(m) => write!(text, "\n    Сообщения  {}", missing(m)).unwrap(),
+            }
+            if let Some(gap) = &act.gap {
+                write!(text, "\n    {gap}").unwrap();
+            }
+        }
     }
     let mut shared = std::collections::BTreeSet::new();
-    for id in data["waitOrder"].as_array().unwrap() {
-        let id = id.as_str().unwrap();
-        let reasons = &data["waits"][id];
+    for id in &data.wait_order {
         write!(text, "\n  {id}  waiting").unwrap();
-        for reason in reasons.as_array().unwrap() {
-            if let Some(kind @ ("queued" | "pause" | "noDriver")) = reason["kind"].as_str()
-                && !shared.insert(kind)
+        for reason in &data.waits[id] {
+            if matches!(
+                reason.kind,
+                app::WaitKind::Queued | app::WaitKind::Pause | app::WaitKind::NoDriver
+            ) && !shared.insert(&reason.kind)
             {
                 continue;
             }
             write!(text, "\n    {}", wait_line(reason)).unwrap();
         }
     }
-    for item in data["attention"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|v| *v != &data["progress"])
-    {
-        write!(text, "\n  ! {}", label(item)).unwrap();
+    for p in data.attention.iter().filter(|p| *p != &data.progress) {
+        write!(text, "\n  ! {}", label(p)).unwrap();
     }
-    if let Some(run) = data["runId"].as_str() {
-        if let Some(id) = data["executors"][0]["attemptId"].as_str() {
+    if let Some(run) = &data.run_id {
+        if let Some(a) = data.executors.first() {
             write!(
                 text,
-                "\nДетали → autopilot inspect --run {run} --attempt {id}"
+                "\nДетали → autopilot inspect --run {run} --attempt {}",
+                a.address.attempt_id
             )
             .unwrap();
         }
         write!(text, "\nИстория → autopilot events --run {run} --timeline").unwrap();
     }
 }
-
-pub(super) fn inspect(data: &Value, run: &str) -> String {
-    let mut text = String::new();
-    if let Some(files) = data["artifacts"].as_array().filter(|v| !v.is_empty()) {
-        writeln!(text, "Результаты хранятся до явной очистки запуска (clean)").unwrap();
-        for file in files {
-            writeln!(
-                text,
-                "{}  {}  {} байт  SHA-256 {}",
-                value(&file["name"]),
-                value(&file["path"]),
-                file["sizeBytes"],
-                value(&file["sha256"])
-            )
-            .unwrap();
+pub(super) fn question(view: &QuestionView) -> String {
+    let q = &view.request;
+    let mut text = format!(
+        "{} · {} · {}\n{}",
+        q.job_id, q.node_id, q.request_id, q.message
+    );
+    if let RequestKind::Approval {
+        subject,
+        revision,
+        retry,
+    } = &q.kind
+    {
+        write!(text, "\n{subject} · версия {revision}").unwrap();
+        if *retry {
+            text.push_str("\nОдобрение разрешит повтор действия.");
         }
     }
-    if let Some(nodes) = data["nodes"].as_object() {
-        for (id, node) in nodes {
-            let state = &node["state"];
-            let ids = node["attemptIds"].as_array().unwrap();
-            write!(
-                text,
-                "{id}   {}\nOperation   {}\n{}",
-                value(&state["status"]).to_uppercase(),
-                value(&node["operation"]),
-                issued(ids.len())
-            )
-            .unwrap();
-
-            let who = executor(&node["executor"]);
-            if let Some(last) = ids.last() {
-                write!(
-                    text,
-                    "\nИсполнитель последней выдачи {}    {who}",
-                    value(last)
-                )
-                .unwrap();
-                for key in ids {
-                    write!(text, "\n  ap inspect --run {run} --attempt {}", value(key)).unwrap();
-                }
-            } else {
-                write!(text, "\nПо плану    {who}").unwrap();
-            }
-
-            if let Some(m) = state["reason"]
-                .as_str()
-                .or_else(|| node["problem"]["line"].as_str())
-                .or_else(|| node["message"].as_str())
-            {
-                if let Some(attempt) = node["problem"]["attemptId"].as_str() {
-                    write!(text, "\n  {attempt}  {m}").unwrap();
-                } else {
-                    write!(text, "\n  {m}").unwrap();
-                }
-            }
-            if let Some(waits) = node["waits"].as_array().filter(|w| !w.is_empty()) {
-                text.push_str("\n\nWaiting for");
-                for wait in waits {
-                    write!(text, "\n  {}", wait_line(wait)).unwrap();
-                }
-            }
-            text.push('\n');
-        }
-    } else {
-        writeln!(
-            text,
-            "{}  {}  {}   {}",
-            value(&data["jobId"]),
-            value(&data["nodeId"]),
-            value(&data["attemptId"]),
-            value(&data["state"]).to_uppercase()
-        )
-        .unwrap();
-        writeln!(text, "Executor    {}", executor(&data["executor"])).unwrap();
-        for key in ["instruction", "skill"] {
-            if let Some(v) = data["executor"][key].as_str() {
-                writeln!(text, "{key}  {v}").unwrap();
-            }
-        }
-        for key in [
-            "workflow",
-            "generation",
-            "operation",
-            "phase",
-            "site",
-            "timeoutMs",
-            "stopReason",
-            "programStart",
-            "groupStopped",
-            "resultKnown",
-            "requestedSession",
-            "requestedOutputs",
-            "session",
-            "issuedAt",
-            "finishedAt",
-            "durationMs",
-            "reason",
-            "previousAttemptId",
-            "previousOutcome",
-            "previousDecision",
-            "response",
-            "needs",
-            "when",
-            "resources",
-            "inputs",
-            "turn",
-            "work",
-            "recovery",
-            "outcome",
-            "problem",
-            "exitCode",
-            "decision",
-            "recordedAt",
-            "nextAttemptId",
-        ] {
-            let v = &data[key];
-            if v.is_null()
-                || v.as_array().is_some_and(Vec::is_empty)
-                || v.as_object().is_some_and(serde_json::Map::is_empty)
-                || v["status"] == "notApplicable"
-            {
-                continue;
-            }
-            writeln!(text, "{key}  {}", value(v)).unwrap();
-        }
-        observation(&mut text, data);
+    if let Some(d) = &view.delivery {
+        write!(text, "\n{}", candidate(d, usize::MAX, true)).unwrap();
     }
-    text.push_str("\nNext");
-    next(&mut text, data);
+    for (port, m) in &q.inputs {
+        writeln!(text, "\n{port} · {} v{} · {}", m.source, m.version, m.value).unwrap();
+    }
+    write!(
+        text,
+        "\nКаталог {} · ещё вопросов {}",
+        q.workspace, view.remaining_requests
+    )
+    .unwrap();
     safe(&text)
 }
 
-pub(super) fn log(run: &str, row: &mut Value) {
-    if row["kind"] != "notice"
+pub(super) fn inspect(data: &Inspection, run: &str) -> String {
+    let mut text = String::new();
+    let advice = match data {
+        Inspection::Nodes(d) => {
+            for file in &d.artifacts {
+                writeln!(
+                    text,
+                    "До clean · {}  {}  {} байт  SHA-256 {}",
+                    file.name,
+                    file.path.as_deref().unwrap_or("—"),
+                    file.size_bytes.unwrap_or_default(),
+                    file.sha256
+                )
+                .unwrap();
+            }
+            if let Some(v) = &d.delivery {
+                writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
+            }
+            for (id, n) in &d.nodes {
+                write!(
+                    text,
+                    "{id}   {}\nOperation   {}\n{}",
+                    n.state.label().to_uppercase(),
+                    n.operation,
+                    issued(n.attempt_ids.len())
+                )
+                .unwrap();
+                let who = executor(&n.executor);
+                if let Some(last) = n.attempt_ids.last() {
+                    write!(text, "\nИсполнитель последней выдачи {last}    {who}").unwrap();
+                    for key in &n.attempt_ids {
+                        write!(text, "\n  ap inspect --run {run} --attempt {key}").unwrap();
+                    }
+                } else {
+                    write!(text, "\nПо плану    {who}").unwrap();
+                }
+                if let Some(site) = &n.site {
+                    write!(text, "\nКаталог попытки  {}", site.workspace).unwrap();
+                }
+                if let Some(p) = &n.problem {
+                    write!(text, "\n  {}  {}", p.attempt_id, p.line).unwrap();
+                }
+                match &n.state {
+                    app::Status::Failed { reason }
+                    | app::Status::Blocked { reason }
+                    | app::Status::Held { reason }
+                    | app::Status::Skipped { reason } => write!(text, "\n  {reason}").unwrap(),
+                    _ => {
+                        if let Some(m) = &n.message {
+                            write!(text, "\n  {m}").unwrap();
+                        }
+                    }
+                }
+                if !n.waits.is_empty() {
+                    text.push_str("\n\nWaiting for");
+                    for wait in &n.waits {
+                        write!(text, "\n  {}", wait_line(wait)).unwrap();
+                    }
+                }
+                text.push('\n');
+            }
+            if let Some(g) = d.generation {
+                writeln!(text, "{} · поколение {g}", d.job_id).unwrap();
+            }
+            &d.advice
+        }
+        Inspection::Attempt(d) => {
+            let a = &d.address;
+            writeln!(
+                text,
+                "{}  {}  {}   {}\nExecutor    {}",
+                a.job_id,
+                a.node_id,
+                a.attempt_id,
+                a.state.to_uppercase(),
+                executor(&d.executor)
+            )
+            .unwrap();
+            if let Some(v) = &d.delivery {
+                writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
+            }
+            macro_rules! fields {($($key:literal=>$v:expr),*)=>{$(if let Some(v)=&$v{writeln!(text,"{}  {}",$key,serde_json::json!(v)).unwrap();})*};}
+            fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
+            if let Executor::Operation(Operation::Agent { task, .. }) = &d.executor {
+                writeln!(text, "{}", serde_json::json!(task)).unwrap();
+            }
+            for (key, v) in [
+                ("session", observed(&d.session)),
+                ("finishedAt", observed(&a.finished_at)),
+                ("durationMs", observed(&d.duration_ms)),
+                ("when", observed(&d.when)),
+                ("outcome", observed(&d.outcome)),
+                ("exitCode", observed(&d.exit_code)),
+                ("decision", observed(&d.decision)),
+            ] {
+                writeln!(text, "{key}  {v}").unwrap();
+            }
+            if let Some(act) = &d.activity {
+                observation(&mut text, act, a.observed_at);
+            }
+            &d.advice
+        }
+    };
+    text.push_str("\nNext");
+    next(&mut text, advice);
+    safe(&text)
+}
+
+pub(super) fn log(run: &str, row: &mut Line) {
+    if row.kind != "notice"
         || !matches!(
-            row["status"].as_str(),
+            row.status.as_deref(),
             Some("unknown" | "lost" | "failed" | "unstarted" | "rejected")
         )
     {
         return;
     }
-    let id = row["attemptId"].as_str().unwrap();
-    let line = row["line"].as_str().unwrap();
-    row["line"] = Value::String(format!(
-        "{line}\nПричина в JSON — ap inspect --run {run} --attempt {id} --json\nПолные события могут содержать чувствительные данные и соседние действия.\nap events --run {run} --attempt {id} --json"
-    ));
+    let id = &row.attempt_id;
+    row.line.push_str(&format!("\nПричина в JSON — ap inspect --run {run} --attempt {id} --json\nПолные события могут содержать чувствительные данные и соседние действия.\nap events --run {run} --attempt {id} --json"));
+}
+pub(super) fn line(v: &Line) -> String {
+    let mut text = String::new();
+    if v.historical == Some(true) {
+        text.push_str("История попытки  ");
+    }
+    if let Some(t) = &v.time {
+        write!(text, "{}  ", observed(t)).unwrap();
+    }
+    write!(text, "{}  {}", v.attempt_id, v.kind).unwrap();
+    if let Some(call) = &v.call_id {
+        write!(text, "  {call}").unwrap();
+    }
+    if let Some(ok) = v.success {
+        write!(text, "  success={ok}").unwrap();
+    }
+    if v.clock_skew == Some(true) {
+        text.push_str("  расхождение часов");
+    }
+    if v.order.as_deref() == Some("unknown") {
+        text.push_str("  общий порядок неизвестен");
+    }
+    if v.source.as_deref() == Some("diagnostics") {
+        text.push_str("  из диагностики");
+    }
+    write!(text, "  {}", v.line).unwrap();
+    if let Some(ids) = &v.attempt_ids {
+        write!(text, "  ·  {}", ids[1..].join(", ")).unwrap();
+    }
+    safe(&text)
 }
 
-pub(super) fn line(v: &Value) -> String {
-    let mut text = String::new();
-    if let Some(cursor) = v["cursor"].as_u64() {
-        write!(
-            text,
-            "#{cursor}  {}  {}",
-            v["time"],
-            value(&v["event"]["type"])
-        )
-        .unwrap();
-        if let Some(id) = v["event"]["attemptId"].as_str() {
-            write!(text, "  {id}").unwrap();
-            if let Some(status) = v["event"]["outcome"]["status"].as_str() {
-                write!(text, "  {status}").unwrap();
+pub(super) fn event(entry: &Entry) -> String {
+    let r = match entry {
+        Entry::Activity(l) => return line(l),
+        Entry::Record(r) => r,
+    };
+    let mut text = format!("#{}  {}  ", r.cursor, r.time);
+    match &r.event {
+        PublicEvent::Result {
+            kind,
+            attempt_id,
+            outcome,
+            diagnostics,
+            ..
+        } => {
+            write!(text, "{kind}  {attempt_id}  {}", outcome.label()).unwrap();
+            if let Some(start) = diagnostics.program_start {
+                write!(text, "  programStart={}", serde_json::json!(start)).unwrap();
             }
-            for field in ["programStart", "groupStopped"] {
-                if let Some(fact) = v["event"]["diagnostics"].get(field) {
-                    write!(text, "  {field}={}", value(fact)).unwrap();
-                }
+            if let Some(stopped) = diagnostics.group_stopped {
+                write!(text, "  groupStopped={stopped}").unwrap();
             }
-            if let Some(next) = v["nextRead"].as_array() {
+            if let Some(next) = &r.next_read {
                 write!(text, "  → {}", hint(next)).unwrap();
             }
         }
-        for action in v["actions"].as_array().unwrap() {
-            write!(
-                text,
-                "  {} {}",
-                value(&action["type"]),
-                value(&action["attemptId"])
-            )
-            .unwrap();
-            if let Some(limit) = action["timeoutMs"].as_u64() {
-                write!(text, "  timeout={}", duration(limit)).unwrap();
-            }
-        }
-        for q in v["questions"].as_array().into_iter().flatten() {
-            write!(
-                text,
-                "  {} {} {}",
-                value(&q["requestId"]),
-                value(&q["status"]),
-                q["message"].as_str().unwrap_or_default()
-            )
-            .unwrap();
-        }
-        if let Some(msg) = v["notice"].as_str() {
-            write!(text, "  {msg}").unwrap();
-        }
-    } else {
-        if v["historical"] == true {
-            text.push_str("История попытки  ");
-        }
-        if let Some(t) = v.get("time") {
-            write!(text, "{}  ", value(t)).unwrap();
-        }
-        write!(text, "{}  {}", value(&v["attemptId"]), value(&v["kind"])).unwrap();
-        if let Some(call) = v["callId"].as_str() {
-            write!(text, "  {call}").unwrap();
-        }
-        if let Some(ok) = v["success"].as_bool() {
-            write!(text, "  success={ok}").unwrap();
-        }
-        if v["clockSkew"] == true {
-            text.push_str("  расхождение часов");
-        }
-        if v["order"] == "unknown" {
-            text.push_str("  общий порядок неизвестен");
-        }
-        if v["source"] == "diagnostics" {
-            text.push_str("  из диагностики");
-        }
-        write!(text, "  {}", value(&v["line"])).unwrap();
-        if let Some(ids) = v["attemptIds"].as_array() {
-            write!(
-                text,
-                "  ·  {}",
-                ids.iter()
-                    .skip(1)
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-            .unwrap();
+        PublicEvent::Full(e) => text.push_str(e.label()),
+    }
+    for (action, id, limit) in r.actions() {
+        write!(text, "  {action} {id}").unwrap();
+        if let Some(ms) = limit {
+            write!(text, "  timeout={}", duration(ms)).unwrap();
         }
     }
+    for q in r.questions.iter().flatten() {
+        write!(
+            text,
+            "  {} {} {}",
+            q.request_id,
+            q.status,
+            q.message.as_deref().unwrap_or_default()
+        )
+        .unwrap();
+    }
+    if let Some(msg) = &r.notice {
+        write!(text, "  {msg}").unwrap();
+    }
     safe(&text)
+}
+
+pub(super) fn command_line(argv: &[String]) -> String {
+    if argv.iter().any(|arg| arg.contains(char::is_control)) {
+        return format!("{argv:?}");
+    }
+
+    shlex::try_join(argv.iter().map(String::as_str)).unwrap()
 }

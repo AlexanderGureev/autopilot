@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use super::view::Artifact;
+use schemars::JsonSchema;
+use serde::Serialize;
 
 use super::{Build, history, runs::Entry};
 
@@ -74,37 +76,66 @@ pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result
     Ok(())
 }
 
+#[derive(Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Removal {
+    pub workspace: String,
+    pub dry_run: bool,
+    pub runs: Vec<Row>,
+    pub skipped: Vec<Skipped>,
+    pub builds: Vec<Build>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Row {
+    pub run_id: String,
+    pub build: Build,
+    pub artifacts: Vec<Artifact>,
+    pub size_bytes: u64,
+    pub recovery: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve: Option<String>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Skipped {
+    pub run_id: String,
+    pub reason: String,
+}
+
 struct Candidate {
     target: Target,
-    artifacts: Value,
+    artifacts: Vec<Artifact>,
     result: Option<String>,
     snapshot: Snapshot,
 }
 
 impl Candidate {
-    fn row(&self) -> Value {
+    fn row(&self) -> Row {
         let a = &self.target.entry.address;
-        let mut row = json!({"runId":a.id,"artifacts":self.artifacts, "build":a.build, "sizeBytes":self.snapshot.bytes,
-            "recovery": self.target.receipt.is_some()});
-        if let super::runs::Scope::Git(target) = &a.scope {
-            row["preserve"] = json!(format!(
-                "Служебные ссылки будут удалены. Можно потерять доступ к результату. До очистки выполните git branch ИМЯ {}",
-                self.result.as_ref().unwrap_or(&target.base)
-            ));
+        let preserve=self.result.as_ref().map(|sha|format!("Служебные ссылки будут удалены. Можно потерять доступ к результату. До очистки выполните git branch ИМЯ {sha}"));
+        Row {
+            run_id: a.id.clone(),
+            build: a.build.clone(),
+            artifacts: self.artifacts.clone(),
+            size_bytes: self.snapshot.bytes,
+            recovery: self.target.receipt.is_some(),
+            preserve,
         }
-        row
     }
 }
 
 pub(crate) fn clean<S: Store>(
     store: &mut S,
     request: Request<'_>,
-    status: impl Fn(&mut S, &Entry) -> Result<Value, String>,
+    status: impl Fn(&mut S, &Entry) -> Result<super::view::Summary, String>,
     git: CheckGit,
     release: fn(&Entry, &Path) -> Result<(), String>,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
-    confirm: impl FnOnce(&Value) -> Result<bool, Error>,
-) -> Result<(u8, Value), Error> {
+    confirm: impl FnOnce(&Removal) -> Result<bool, Error>,
+) -> Result<(u8, Removal), Error> {
     let Request {
         workspace,
         run,
@@ -112,7 +143,7 @@ pub(crate) fn clean<S: Store>(
     } = request;
     let check = |store: &mut S, target: &Target| {
         let entry = &target.entry;
-        let mut artifacts = json!([]);
+        let mut artifacts = Vec::new();
         let mut result = target.result.clone();
         if target.receipt.is_none() {
             if !entry.closed {
@@ -121,10 +152,8 @@ pub(crate) fn clean<S: Store>(
 
             let summary = status(store, entry)?;
             history::state(entry, &summary)?;
-            result = summary["gitResult"]["resultSha"]
-                .as_str()
-                .map(str::to_owned);
-            artifacts = summary["artifacts"].clone();
+            result = summary.git_result.and_then(|r| r.result_sha);
+            artifacts = summary.artifacts;
         }
 
         let checked = store.lock(target, result.as_deref())?;
@@ -148,7 +177,10 @@ pub(crate) fn clean<S: Store>(
                 snapshot: checked.snapshot,
             }),
             Err(e) if run.is_some() => return Err(e),
-            Err(e) => skipped.push(json!({"runId":a.id, "reason":e.reason()})),
+            Err(e) => skipped.push(Skipped {
+                run_id: a.id.clone(),
+                reason: e.reason(),
+            }),
         }
     }
 
@@ -157,8 +189,13 @@ pub(crate) fn clean<S: Store>(
             "Неизвестный ID запуска в этой рабочей папке".into(),
         ));
     }
-    let mut result = json!({"workspace":workspace, "dryRun":dry_run,
-        "runs":[], "skipped":skipped, "builds":[]});
+    let mut result = Removal {
+        workspace: workspace.into(),
+        dry_run,
+        runs: Vec::new(),
+        skipped,
+        builds: Vec::new(),
+    };
     if plan.is_empty() {
         return Ok((0, result));
     }
@@ -169,8 +206,8 @@ pub(crate) fn clean<S: Store>(
             .map(|p| p.target.entry.address.id.as_str())
             .collect();
         let mut preview = result.clone();
-        preview["runs"] = Value::Array(plan.iter().map(Candidate::row).collect());
-        preview["builds"] = json!(builds(Some(&ids)));
+        preview.runs = plan.iter().map(Candidate::row).collect();
+        preview.builds = builds(Some(&ids));
         if dry_run {
             return Ok((0, preview));
         }
@@ -202,7 +239,10 @@ pub(crate) fn clean<S: Store>(
                 if run.is_some() {
                     return Err(reason);
                 }
-                skipped.push(json!({"runId":id,"reason":reason.reason()}));
+                result.skipped.push(Skipped {
+                    run_id: id.clone(),
+                    reason: reason.reason(),
+                });
                 continue;
             }
         };
@@ -226,22 +266,14 @@ pub(crate) fn clean<S: Store>(
     }
 
     if changed || !removed.is_empty() {
-        result["builds"] = json!(builds(None));
+        result.builds = builds(None);
     }
     if !failures.is_empty() {
-        let completed: Vec<_> = removed
+        let completed: Vec<_> = removed.iter().map(|r| r.run_id.as_str()).collect();
+        let skipped: Vec<_> = result
+            .skipped
             .iter()
-            .map(|r| r["runId"].as_str().unwrap())
-            .collect();
-        let skipped: Vec<_> = skipped
-            .iter()
-            .map(|r| {
-                format!(
-                    "{} — {}",
-                    r["runId"].as_str().unwrap(),
-                    r["reason"].as_str().unwrap()
-                )
-            })
+            .map(|r| format!("{} — {}", r.run_id, r.reason))
             .collect();
         return Err(Error::Storage(format!(
             "Завершены {completed:?}. Не завершены {}. Пропущены {skipped:?}. Проверьте ap clean --dry-run",
@@ -249,7 +281,6 @@ pub(crate) fn clean<S: Store>(
         )));
     }
 
-    result["runs"] = Value::Array(removed);
-    result["skipped"] = Value::Array(skipped);
+    result.runs = removed;
     Ok((0, result))
 }

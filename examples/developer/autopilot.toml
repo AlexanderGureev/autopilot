@@ -1,0 +1,35 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+
+[sources.prompts]
+adapter = "files"
+directory = "prompts"
+workflow = "developer"
+inputs.prompt = { from = "text" }
+
+[sources.tasks]
+adapter = "specs"
+directory = "spec/actual"
+workflow = "implement"
+inputs.spec = { from = "path" }
+
+[git]
+verify = ["./bin/check"]
+maxRepairs = 1
+
+[implementation]
+executor = "codex"
+
+[operations."describe@1"]
+kind = "external"
+argv = ["./bin/describe"]
+inputs.prompt = { type = "string", minLength = 1 }
+outputs.title = { type = "string" }
+
+[operations."review@1"]
+kind = "external"
+argv = ["./bin/review"]
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }

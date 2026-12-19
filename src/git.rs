@@ -395,6 +395,9 @@ fn changes(root: &Path, from: &str, to: &str) -> Result<crate::app::Counts, Stri
             String::from_utf8_lossy(&result.stderr).trim()
         ));
     }
+    if !result.stdout.is_empty() && !result.stdout.ends_with(&[0]) {
+        return Err("incomplete git diff --numstat -z".into());
+    }
     let mut counts = crate::app::Counts::default();
     for record in result.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let mut parts = record.splitn(3, |&b| b == b'\t');
@@ -411,8 +414,14 @@ fn changes(root: &Path, from: &str, to: &str) -> Result<crate::app::Counts, Stri
                     .parse::<u64>()
                     .map_err(error)
             };
-            counts.additions += count(add)?;
-            counts.deletions += count(del)?;
+            counts.additions = counts
+                .additions
+                .checked_add(count(add)?)
+                .ok_or("numstat additions overflow")?;
+            counts.deletions = counts
+                .deletions
+                .checked_add(count(del)?)
+                .ok_or("numstat deletions overflow")?;
         }
     }
     Ok(counts)
@@ -555,6 +564,10 @@ fn verify_ref(root: &Path, reference: &str, oid: &str) -> Result<(), String> {
 }
 
 impl Workspace for Git {
+    fn source_head(&self, root: &str, branch: &str) -> Result<String, String> {
+        head(Path::new(root), branch)
+    }
+
     fn documents(
         &self,
         root: &str,
@@ -701,6 +714,14 @@ impl Workspace for Git {
             {
                 return ctx.perform().map(Some);
             }
+            if let Outcome::Fact {
+                fact: Fact::Candidate { commit, .. },
+            } = &result
+                && phase == Phase::Seal
+                && ctx.recover()? != Some(output("commit", commit))
+            {
+                return Err("receipt does not match retained candidate".into());
+            }
             if ctx.scope.work.protected() && matches!(result, Outcome::Completed { .. }) {
                 let confirmed = ctx
                     .recover()?
@@ -712,7 +733,12 @@ impl Workspace for Git {
             return Ok(Some(result));
         }
 
-        ctx.recover()
+        match ctx.recover()? {
+            Some(Outcome::Completed { outputs, .. }) if ctx.scope.work.phase == Phase::Seal => Ok(
+                Some(ctx.prepared(outputs["commit"].as_str().ok_or("missing candidate")?)),
+            ),
+            recovered => Ok(recovered),
+        }
     }
 }
 
@@ -1008,6 +1034,21 @@ impl Attempt<'_> {
 }
 
 impl Attempt<'_> {
+    fn prepared(&self, commit: &str) -> Outcome {
+        let base = &self.scope.queue.git().base;
+        let target = &self.scope.work.target;
+        let job = changes(self.root, target, commit);
+        let series = if base == target {
+            job.clone()
+        } else {
+            changes(self.root, base, commit)
+        };
+        fact(Fact::Candidate {
+            commit: commit.into(),
+            job,
+            series,
+        })
+    }
     fn candidate(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
         let target = w.target.clone();
@@ -1015,7 +1056,7 @@ impl Attempt<'_> {
             Phase::Integrate => {
                 if ancestor(self.root, &target, &w.source)? {
                     self.create(&w.source)?;
-                    return Ok(output("commit", &w.source));
+                    return Ok(self.prepared(&w.source));
                 }
                 self.create(&target)?;
                 let args = ["merge", "--no-edit", "--no-ff", "--no-commit", &w.source];
@@ -1029,7 +1070,7 @@ impl Attempt<'_> {
                     if paths.is_empty() {
                         return check(result, &args).map(|msg| completed(&msg));
                     }
-                    let diff = git(&self.dir, &["diff", "--cc"])?;
+
                     let dependency = paths.iter().any(|p| {
                         p.ends_with(".lock")
                             || p.ends_with(".toml")
@@ -1039,7 +1080,7 @@ impl Attempt<'_> {
                             || p.ends_with("requirements.txt")
                     });
                     let message = format!(
-                        "{target} + {} in {}\n{paths:?}\n{diff}",
+                        "{target} + {} in {}\n{paths:?}",
                         w.source,
                         self.dir.display()
                     );
@@ -1073,7 +1114,7 @@ impl Attempt<'_> {
                 let actual = snapshot(&self.dir, &target)?;
                 let commit = self.commit(&actual, &self.parents())?;
                 self.align(&commit, &current)?;
-                Ok(output("commit", &commit))
+                Ok(self.prepared(&commit))
             }
             Phase::Confirm => {
                 if !self.registered_slot(&self.dir)?
@@ -1086,14 +1127,7 @@ impl Attempt<'_> {
                         w.candidate
                     ));
                 }
-                let base = &self.scope.queue.git().base;
-                let job = changes(self.root, &target, &w.candidate);
-                let series = if *base == target {
-                    job.clone()
-                } else {
-                    changes(self.root, base, &w.candidate)
-                };
-                Ok(fact(Fact::Verified { job, series }))
+                Ok(completed("verified on candidate commit"))
             }
             _ => unreachable!(),
         }

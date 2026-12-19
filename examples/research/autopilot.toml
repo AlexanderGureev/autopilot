@@ -1,0 +1,38 @@
+version = 2
+
+[execution]
+maxParallel = 2
+
+[sources.notes]
+adapter = "files"
+directory = "inbox"
+workflow = "research"
+inputs.text = { from = "text" }
+
+[operations."words@1"]
+kind = "external"
+argv = ["./bin/analyse", "words"]
+inputs.text = { type = "string", minLength = 1 }
+outputs.count = { type = "integer" }
+
+[operations."lines@1"]
+kind = "external"
+argv = ["./bin/analyse", "lines"]
+inputs.text = { type = "string", minLength = 1 }
+outputs.count = { type = "integer" }
+
+[operations."combine@1"]
+kind = "external"
+argv = ["./bin/analyse", "combine"]
+inputs.words = { type = "integer" }
+inputs.lines = { type = "integer" }
+outputs.report = { type = "string" }
+
+[operations."accept@1"]
+kind = "approval"
+
+[operations."export@1"]
+kind = "external"
+argv = ["./bin/analyse", "export"]
+inputs.text = { type = "string" }
+outputs.file = { type = "string", format = "artifact" }

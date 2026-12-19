@@ -227,7 +227,7 @@ fn git_fact(fact: &Fact) -> String {
         Fact::Defect(text) => ("дефект", text),
         Fact::Conflict(text) => ("конфликт", text),
         Fact::MergeConflict { message, .. } => ("конфликт слияния", message),
-        Fact::Verified { .. } => return "Git · кандидат проверен".into(),
+        Fact::Candidate { commit, .. } => return format!("Git · подготовлен кандидат {commit}"),
     };
     format!("Git · {kind} · {}", preview(text))
 }
@@ -263,10 +263,7 @@ fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec
     if matches!(result.outcome, Outcome::Completed { .. })
         && let Some(problem) = attempt.problem(shown)
     {
-        items.push(Item::Text(
-            RED,
-            preview(problem["line"].as_str().unwrap()).into_owned(),
-        ));
+        items.push(Item::Text(RED, preview(&problem.line).into_owned()));
     }
     let (tone, decision, why) = if attempt.rejection().is_some() {
         (RED, "отрицательный вердикт", None)
@@ -429,11 +426,11 @@ impl Transcript {
             if let Some(error) = &self.feed.error {
                 tail.push(Item::Text(RED, format!("! Вывод недоступен · {error}")));
                 for row in a.log_fallback(self.feed.missing).iter().rev().take(2) {
-                    let name = row["kind"].as_str().unwrap();
-                    if row["kind"] == "message" && a.rejection().is_some() {
+                    let name = row.kind.as_str();
+                    if row.kind == "message" && a.rejection().is_some() {
                         continue;
                     }
-                    let line = row["line"].as_str().unwrap();
+                    let line = row.line.as_str();
                     tail.push(Item::Text(
                         MUTED,
                         format!("Из диагностики · {name}  {}", preview(line)),
@@ -453,8 +450,11 @@ impl Transcript {
             let why = reason(s, node)
                 .map(str::to_owned)
                 .or_else(|| {
-                    frame.status["waits"][node][0]["reason"]
-                        .as_str()
+                    frame
+                        .status
+                        .waits
+                        .get(node)
+                        .and_then(|v| v.first())
                         .map(|reason| frame.wait_text(reason))
                 })
                 .unwrap_or_else(|| {

@@ -1,0 +1,572 @@
+use super::activity::{Line, Missing, Observation, Observed, unknown};
+use super::delivery::Candidate;
+use super::steps::{self, Attempt, HIDDEN, Source, generation};
+use super::view::{Address, Advice, Artifact};
+use super::{
+    Action, Answer, Map, Material, Mode, Operation, Outcome, ProgramStart, Session, Site, Status,
+    Turn, Values, WaitReason, Work,
+};
+use crate::core::Step;
+use Observed::Known;
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Inspection {
+    Nodes(Box<Details>),
+    Attempt(Box<AttemptView>),
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Executor {
+    Operation(Operation),
+    Git { kind: Git },
+}
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Git {
+    Git,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Verdict {
+    Decided(bool),
+    Pending(Pending),
+}
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Pending {
+    Pending,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Details {
+    pub job_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<usize>,
+    pub result: Status,
+    pub mode: Mode,
+    pub nodes: Map<Node>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Candidate>,
+    pub artifacts: Vec<Artifact>,
+    #[serde(flatten)]
+    pub advice: Advice,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Node {
+    pub attempt_ids: Vec<String>,
+    pub state: Status,
+    pub waits: Vec<WaitReason>,
+    pub last_attempt: Option<Action>,
+    pub current_turn: Option<Turn>,
+    pub operation: String,
+    pub planned: Step,
+    pub executor: Executor,
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<Site>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Line>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Review {
+    pub author: String,
+    pub submission: Status,
+    pub used: usize,
+    pub remaining: usize,
+    pub max_repairs: usize,
+    pub current: bool,
+    pub pending: Vec<String>,
+    pub verdicts: Map<Check>,
+    pub groups: Vec<Map<String>>,
+    pub repair: Option<Turn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolver: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Check {
+    pub output: String,
+    pub accepted: Verdict,
+    pub status: Status,
+    pub version: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Condition {
+    pub from: String,
+    pub eq: Value,
+    pub matched: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Response {
+    pub request_id: String,
+    pub message: String,
+    pub answer: Answer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttemptView {
+    #[serde(flatten)]
+    pub address: Address,
+    pub executor: Executor,
+    pub duration_ms: Observed<u64>,
+    pub workflow: String,
+    pub needs: Map<Option<Status>>,
+    pub when: Observed<Condition>,
+    pub resources: super::Names,
+    pub inputs: Map<Material>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Candidate>,
+    pub requested_outputs: Values,
+    pub requested_session: Option<String>,
+    pub turn: Turn,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Work>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<Response>,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_outcome: Option<Outcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_decision: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_attempt_id: Option<String>,
+    pub session: Observed<String>,
+    pub outcome: Observed<Outcome>,
+    pub decision: Observed<Status>,
+    pub exit_code: Observed<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Line>,
+    #[serde(flatten)]
+    pub activity: Option<Observation>,
+    #[serde(flatten)]
+    pub advice: Advice,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiagnosticView {
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout_tail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+    pub directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub session: Option<String>,
+    pub artifacts: Map<String>,
+    pub irreversible_effect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_start: Option<ProgramStart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_stopped: Option<bool>,
+    pub pipe_errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_head: Option<Result<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_versions: Option<Result<[String; 2], String>>,
+}
+
+impl DiagnosticView {
+    pub(super) fn new(d: &super::Diagnostics, show_stdout: bool, show_stderr: bool) -> Self {
+        Self {
+            duration_ms: d.duration_ms,
+            exit_code: d.exit_code,
+            stdout: show_stdout.then(|| d.stdout.clone()),
+            stderr: show_stderr.then(|| d.stderr.clone()),
+            stdout_tail: d.stdout_tail.clone().filter(|_| show_stdout),
+            stderr_tail: d.stderr_tail.clone().filter(|_| show_stderr),
+            directory: d.directory.clone(),
+            workspace: d.workspace.clone(),
+            session: d.session.clone(),
+            artifacts: d.artifacts.clone(),
+            irreversible_effect: d.irreversible_effect,
+            program_start: d.program_start,
+            group_stopped: d.group_stopped,
+            pipe_errors: d.pipe_errors.clone(),
+            source_head: d.source_head.clone(),
+            conflict_versions: d.conflict_versions.clone(),
+            missing_tool: d.missing_tool.clone(),
+        }
+    }
+}
+
+impl Attempt<'_> {
+    fn executor(&self) -> Executor {
+        if matches!(self.source, Source::Git) {
+            Executor::Git { kind: Git::Git }
+        } else {
+            Executor::Operation(self.action.assignment.operation.clone())
+        }
+    }
+    fn diagnostics(&self, result: super::steps::Completion) -> DiagnosticView {
+        DiagnosticView::new(
+            result.diagnostics,
+            true,
+            !matches!(self.source, Source::Agent(_)),
+        )
+    }
+}
+
+impl Session {
+    pub fn inspect(&self, name: &str, run: &str, live: bool) -> Result<Details, String> {
+        let (job, ids) = self.selection(name)?;
+        let mut nodes = Map::new();
+
+        let (waits, _) = self.waits(live);
+        let attention = self.attention(live);
+        let selected = if name != job && ids.len() == 1 {
+            ids.first().unwrap().as_str()
+        } else {
+            name
+        };
+        let issue = attention
+            .iter()
+            .find(|item| item.node_id.as_deref().is_some_and(|id| ids.contains(id)))
+            .or_else(|| attention.first());
+
+        let mut by_node = Map::<Vec<_>>::new();
+        for a in self.current_attempts() {
+            by_node.entry(a.action.node_id.clone()).or_default().push(a);
+        }
+        for id in &ids {
+            let step = &self.plan.nodes[id];
+            let attempts = by_node.remove(id).unwrap_or_default();
+            let mut info = Node {
+                attempt_ids: attempts
+                    .iter()
+                    .map(|a| a.action.attempt_id.clone())
+                    .collect(),
+                state: self.state.status(id).cloned().unwrap_or_default(),
+                waits: waits.get(id).cloned().unwrap_or_default(),
+                last_attempt: self.state.latest(id).map(steps::visible),
+                current_turn: self.state.turn(id).cloned(),
+                operation: step.uses.clone(),
+                planned: step.clone(),
+                executor: Executor::Operation(self.plan.definitions[&step.uses].operation.clone()),
+                request_id: self
+                    .state
+                    .requests()
+                    .values()
+                    .find(|q| q.node_id == *id && self.answerable())
+                    .map(|q| q.request_id.clone()),
+                site: None,
+                stop_reason: None,
+                notice: None,
+                diagnostics: None,
+                problem: None,
+                message: None,
+                review: None,
+            };
+            if let Some(a) = attempts.last() {
+                info.executor = a.executor();
+                info.site = a.site.cloned();
+                info.notice = a.hidden().then(|| HIDDEN.into());
+                info.stop_reason = a.expired.then(|| "attempt_timeout".into());
+                if let Some(result) = a.result {
+                    info.diagnostics = Some(a.diagnostics(result));
+                    let report = attempts
+                        .iter()
+                        .rev()
+                        .find(|prior| prior.confirmation.is_some_and(|r| r.id == result.id));
+                    if let Some(problem) = a.problem(None).or_else(|| report?.problem(None)) {
+                        info.problem = Some(problem);
+                    }
+                    let outcome = report
+                        .and_then(|prior| prior.result)
+                        .unwrap_or(result)
+                        .outcome;
+                    if let super::Outcome::Completed { message, .. } = outcome {
+                        info.message = Some(message.clone());
+                    }
+                }
+            }
+            for (author, review) in &self.plan.reviews {
+                let owner = &review.owner;
+                if owner != id && author != id && !review.repeat.contains(id) {
+                    continue;
+                }
+                let mut verdicts = Map::new();
+                let mut pending = Vec::new();
+                let queue = self.plan.queue.as_ref();
+                let chain = queue.and_then(|q| q.chains.get(self.plan.job(author)));
+                let integration = chain.filter(|c| &c.candidate == author);
+                let used = integration.map_or_else(
+                    || self.state.author_repairs(owner),
+                    |c| {
+                        self.state
+                            .repairs()
+                            .get(c.owner())
+                            .copied()
+                            .unwrap_or_default()
+                    },
+                );
+                let turn = self.state.turn(owner);
+                let (versions, current) = match (self.state.status(author).unwrap(), turn) {
+                    (Status::Succeeded { outputs }, _) => (Some(outputs), true),
+                    (
+                        _,
+                        Some(Turn::Repair {
+                            previous_outputs, ..
+                        }),
+                    ) if owner == author => (Some(previous_outputs), false),
+                    _ => (None, false),
+                };
+                for group in &review.groups {
+                    for (check, port) in group {
+                        let verdict = match self.state.status(check).unwrap() {
+                            Status::Succeeded { outputs } => {
+                                Verdict::Decided(outputs["accepted"].value == true)
+                            }
+                            _ => match turn {
+                                Some(Turn::Repair { repair, .. })
+                                    if !current
+                                        && owner != author
+                                        && repair.iter().any(|f| f.node_id == *check) =>
+                                {
+                                    Verdict::Decided(false)
+                                }
+                                Some(Turn::Repair {
+                                    previous_outputs,
+                                    repair,
+                                }) if !matches!(
+                                    self.state.status(author).unwrap(),
+                                    Status::Succeeded { .. }
+                                ) && self.state.latest(check).is_some_and(|a| {
+                                    a.inputs.get("subject") == previous_outputs.get(port)
+                                }) =>
+                                {
+                                    Verdict::Decided(repair.iter().all(|f| f.node_id != *check))
+                                }
+                                _ => Verdict::Pending(Pending::Pending),
+                            },
+                        };
+                        if current && matches!(verdict, Verdict::Pending(_)) {
+                            pending.push(check.clone());
+                        }
+                        verdicts.insert(
+                            check.clone(),
+                            Check {
+                                output: port.clone(),
+                                accepted: verdict,
+                                status: self.state.status(check).cloned().unwrap_or_default(),
+                                version: versions.and_then(|v| v.get(port)).map(|m| m.version),
+                            },
+                        );
+                    }
+                }
+                info.review = Some(Review {
+                    author: owner.clone(),
+                    submission: self.state.status(author).cloned().unwrap_or_default(),
+                    used,
+                    remaining: review.max_repairs.saturating_sub(used),
+                    max_repairs: review.max_repairs,
+                    current,
+                    pending,
+                    verdicts,
+                    groups: review.groups.clone(),
+                    repair: turn.cloned(),
+                    resolver: integration
+                        .map(|_| queue.and_then(|q| q.resolver()).unwrap_or("manual").into()),
+                });
+            }
+            nodes.insert(id.clone(), info);
+        }
+        let result = if job == self.plan.job_id {
+            self.state.result()
+        } else {
+            self.state.status(&job).unwrap()
+        };
+
+        let delivery = self
+            .plan
+            .queue
+            .as_ref()
+            .and_then(|q| q.chains.get(&job))
+            .filter(|c| name == job || ids.contains(&c.candidate) || ids.contains(&c.deliver))
+            .and_then(|_| self.delivery(&job));
+        Ok(Details {
+            generation: generation(&self.plan, &job),
+            delivery,
+            artifacts: self.exports(Some(&job)),
+            job_id: job,
+            result: result.clone(),
+            mode: self.state.mode(),
+            nodes,
+            advice: self.advise(run, live, issue, Some(selected)),
+        })
+    }
+
+    pub fn inspect_attempt(&self, a: &Attempt, run: &str, live: bool, now: u64) -> AttemptView {
+        let action = a.action;
+        let node = &action.node_id;
+        let plan = a.plan;
+        let job = plan.job(node);
+        let step = &plan.nodes[node];
+        let workflow = plan.queue.as_ref().map_or(&plan.workflow, |q| {
+            q.jobs
+                .iter()
+                .find(|j| j.job_id == job)
+                .map_or_else(|| &q.audits[job].workflow, |j| &j.workflow)
+        });
+        let needs = step
+            .needs
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    self.history[..=a.issued]
+                        .iter()
+                        .rev()
+                        .find_map(|r| r.changes.get(id))
+                        .cloned(),
+                )
+            })
+            .collect();
+        let when = step
+            .when
+            .as_ref()
+            .map_or(Observed::Missing(Missing::NotApplicable), |w| {
+                Known(Condition {
+                    from: w.from.clone(),
+                    eq: w.eq.clone(),
+                    matched: true,
+                })
+            });
+        let issuance = self.issuance(a);
+        let response = issuance.response.map(|(q, answer)| Response {
+            request_id: q.id.clone(),
+            message: q.message.clone(),
+            answer: answer.clone(),
+            subject: q.approval.as_ref().map(|p| p.0.clone()),
+            revision: q.approval.as_ref().map(|p| p.1.clone()),
+        });
+        let previous = issuance
+            .previous
+            .and_then(|p| self.completions().rev().find(|r| r.id == p.attempt_id));
+        let next_attempt_id = self
+            .issues()
+            .find(|(p, i, x)| {
+                *i > a.issued && x.node_id == *node && generation(p, node) == generation(plan, node)
+            })
+            .map(|(_, _, x)| x.attempt_id.clone());
+        let pending = if live {
+            Missing::Pending
+        } else {
+            Missing::Unknown {
+                reason: "Нужна сверка".into(),
+            }
+        };
+        let session = match a.source {
+            Source::Agent(_) => match a.session(None) {
+                Some(id) => Known(id.into()),
+                None if a.active => Observed::Missing(pending.clone()),
+                None => unknown("Нет подтверждения провайдера"),
+            },
+            _ => Observed::Missing(Missing::NotApplicable),
+        };
+        let exit_code = match a.result {
+            _ if matches!(a.source, Source::Git) => Observed::Missing(Missing::NotApplicable),
+            Some(r) => r
+                .diagnostics
+                .exit_code
+                .map_or_else(|| unknown("Код выхода не получен"), Known),
+            None => Observed::Missing(pending.clone()),
+        };
+        let decision = match a.result {
+            Some(r) if !a.active => r
+                .record
+                .changes
+                .get(node)
+                .cloned()
+                .map_or(Observed::Missing(Missing::Empty), Known),
+            _ => Observed::Missing(pending.clone()),
+        };
+        let attention = self.attention(live);
+        let current = self.plan.nodes.contains_key(node)
+            && generation(&self.plan, node) == generation(plan, node);
+        let issue = attention
+            .iter()
+            .find(|p| current && p.node_id.as_ref() == Some(node))
+            .or_else(|| attention.first());
+        AttemptView {
+            address: a.address(live, now),
+            executor: a.executor(),
+            duration_ms: a.elapsed(live, now),
+            workflow: workflow.clone(),
+            needs,
+            when,
+            resources: step.resources.clone(),
+            inputs: action.inputs.clone(),
+            delivery: self.version(plan, action),
+            requested_outputs: action.assignment.outputs.clone(),
+            requested_session: action.session.clone(),
+            turn: action.turn.clone(),
+            work: action.work.clone(),
+            recovery: (!action.recovery.is_empty()).then(|| steps::recovery(&action.recovery)),
+            response,
+            reason: format!("{} · {}", issuance.cause, action.reason),
+            previous_attempt_id: issuance.previous.map(|p| p.attempt_id.clone()),
+            previous_outcome: previous.map(|r| r.outcome.clone()),
+            previous_decision: previous.and_then(|r| r.record.changes.get(node)).cloned(),
+            next_attempt_id,
+            session,
+            outcome: a
+                .result
+                .map_or(Observed::Missing(pending), |r| Known(r.outcome.clone())),
+            decision,
+            exit_code,
+            recorded_at: a.result.map(|r| r.record.time),
+            diagnostics: a.result.map(|r| a.diagnostics(r)),
+            problem: a.problem(None),
+            activity: None,
+            advice: self.advise(run, live, issue, None),
+        }
+    }
+}

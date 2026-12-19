@@ -184,6 +184,13 @@ fn guide() {
         assert!(!purpose.is_empty() && root.contains(purpose) && page.contains(purpose));
         assert!(!page.contains("$defs") && page.contains("Пример"));
         let detail = dir.cli(&["get", name], 0);
+        if matches!(name.as_str(), "watch" | "run") {
+            let keys = detail["data"]["keys"].as_str().unwrap();
+            assert!(
+                include_str!("../docs/guide.md").contains(keys),
+                "update guide key table"
+            );
+        }
         let sample = detail["data"]["example"].as_str().unwrap();
         assert!(page.contains(sample));
         let mut args = sample.split_whitespace().skip(1).collect::<Vec<_>>();
@@ -322,9 +329,12 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 9);
+    assert_eq!(list["data"].as_array().unwrap().len(), 12);
     for name in [
         "checks",
+        "developer",
+        "research",
+        "drawings",
         "documents",
         "report",
         "implement",
@@ -381,9 +391,21 @@ fn examples() {
         let entry = dir.cli(&["get", "workflows", name], 0);
         assert_eq!(entry["data"]["name"], name);
         if entry["data"]["direct"] == true {
-            let plan = dir.cli(&["plan", "--workflow", name], 0);
+            let mut args = vec!["plan", "--workflow", name];
+            match name {
+                "research" => args.extend(["--input", "text=Notes"]),
+                "drawings" => args.extend([
+                    "--input",
+                    "drawing=inbox/plan.svg",
+                    "--input",
+                    "name=plan.svg",
+                ]),
+                "developer" => args.extend(["--input", "prompt=Test"]),
+                _ => {}
+            }
+            let plan = dir.cli(&args, 0);
             for graph in [false, true] {
-                let mut args = vec!["plan", "--workflow", name];
+                let mut args = args.clone();
                 if graph {
                     args.push("--graph");
                 }

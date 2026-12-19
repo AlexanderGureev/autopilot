@@ -164,7 +164,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
             ..add(&["010"])
         },
     )?;
-    let view = s.summary("run", false, 0);
+    let view = serde_json::json!(s.summary("run", false, 0));
     let order = view["waitOrder"].as_array().unwrap();
     let position = |id: &str| order.iter().position(|n| n == id).unwrap();
     let needs = view["waits"]["J1/verify"]
@@ -491,6 +491,20 @@ fn actions(s: &Session, p: Phase) -> Vec<&Action> {
         .collect()
 }
 
+fn prepared(commit: String) -> Outcome {
+    let job = crate::app::Counts {
+        files_changed: 2,
+        additions: 3,
+        deletions: 1,
+        binary_files: 1,
+    };
+    fact(Fact::Candidate {
+        commit,
+        job: Ok(job.clone()),
+        series: Ok(job),
+    })
+}
+
 fn automatic(s: &Session, a: &Action) -> Outcome {
     let w = a.work.as_ref().unwrap();
     let job = s.plan.job(&a.node_id);
@@ -508,9 +522,9 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
             "commit",
             json!(format!("S{job}-{}", actions(s, Commit).len())),
         ),
-        Integrate if w.base == w.target => out("commit", json!(w.source)),
+        Integrate if w.base == w.target => prepared(w.source.clone()),
         Integrate => fact(Fact::ReadyToSeal),
-        Seal => out("commit", json!(format!("C{}", actions(s, Seal).len()))),
+        Seal => prepared(format!("C{}", actions(s, Seal).len())),
         Execute if s.plan.nodes[&a.node_id].check => out("accepted", json!(true)),
         _ => ok(),
     }
@@ -518,18 +532,27 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
 
 fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
     let phase = a.work.as_ref().unwrap().phase;
-    if phase == Integrate
-        && let Outcome::Completed { outputs, .. } = &outcome
+    if let Outcome::Fact {
+        fact: Fact::Candidate { commit, .. },
+    } = &outcome
     {
         ensure(
-            outputs.keys().eq(a.assignment.outputs.keys()),
-            "Integrate response violates its contract",
+            matches!(phase, Integrate | Seal) && !commit.is_empty(),
+            "candidate evidence violates its contract",
         )?;
     }
     let mut diagnostics = Diagnostics {
         workspace: Some(format!("/virtual/{}", a.work.as_ref().unwrap().slot)),
         ..super::stopped()
     };
+    if phase == Resolve && !a.work.as_ref().unwrap().conflicts.is_empty() {
+        let (before, after) = match (&a.turn, &outcome) {
+            (Turn::Answer { .. }, _) => ("owner", "owner"),
+            (_, Outcome::Blocked { .. }) => ("conflict", "conflict"),
+            _ => ("conflict", "agent"),
+        };
+        diagnostics.conflict_versions = Some(Ok([before.into(), after.into()]));
+    }
     if matches!(phase, Author | Resolve | Execute) {
         diagnostics.session = Some(
             a.session
@@ -607,7 +630,7 @@ fn direct_delivery(seed: u64) -> Result<(), String> {
         .flat_map(|r| &r.actions)
         .filter(|action| matches!(action, Intent::Start(_)))
         .count();
-    let counts = &s.summary("run", false, s.time())["counts"];
+    let counts = &serde_json::json!(s.summary("run", false, s.time()))["counts"];
     ensure(
         s.exit_code() == 0
             && counts["jobs"] == 1
@@ -623,10 +646,35 @@ fn direct_delivery(seed: u64) -> Result<(), String> {
 
     let author = &actions(&s, Author)[0].attempt_id;
     let capture = &actions(&s, Capture)[0].attempt_id;
-    let detail = s.inspect("J1", "run", false)?;
+    let detail = super::public("inspect", s.inspect("J1", "run", false)?)?;
+    let final_view = s.summary("run", false, s.time());
+    ensure(
+        final_view.progress.kind == crate::app::view::Kind::Completed,
+        "typed completion",
+    )?;
+    let final_json = super::public("status", &final_view)?;
+    ensure(
+        final_json["gitResult"]["filesChanged"] == 2
+            && final_json["jobs"][0]["accepted"]["candidateSha"]
+                == detail["delivery"]["candidateSha"]
+            && final_json["gitResult"]["resultSha"] == detail["delivery"]["candidateSha"],
+        "final delivery projection",
+    )?;
+    let restored: crate::app::view::Summary =
+        serde_json::from_value(final_json.clone()).map_err(|e| e.to_string())?;
+    ensure(restored == final_view, "owner summary roundtrip")?;
+    let mut bad = final_json;
+    bad["progress"]["kind"] = json!("unsupported");
+    ensure(
+        serde_json::from_value::<crate::app::view::Summary>(bad).is_err(),
+        "unknown owner progress accepted",
+    )?;
     let step = &detail["nodes"]["J1/impl"];
-    let first = s.inspect_attempt(&s.attempt(author)?, "run", false, s.time());
-    let next = s.inspect_attempt(&s.attempt(capture)?, "run", false, s.time());
+    let first = super::public(
+        "inspect",
+        s.inspect_attempt(&s.attempt(author)?, "run", false, s.time()),
+    )?;
+    let next = serde_json::json!(s.inspect_attempt(&s.attempt(capture)?, "run", false, s.time()));
 
     ensure(
         step["attemptIds"] == json!([author])
@@ -699,7 +747,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
     s.replay()?;
     for attempt in s.attempts() {
         let a = attempt.action;
-        let detail = s.inspect_attempt(&attempt, "run", false, s.time());
+        let detail = serde_json::json!(s.inspect_attempt(&attempt, "run", false, s.time()));
         let phase = a.work.as_ref().unwrap().phase;
         let expected = match phase {
             PrepareBase | Prepare | Verify | Recheck => "command",
@@ -1096,7 +1144,7 @@ fn barriers(seed: u64) -> Result<Session, String> {
                 "duplicate after delivery during audit",
             )?;
             ensure(!s.state.issued("J5"), "early next group")?;
-            let waits = s.summary("run", true, s.time());
+            let waits = serde_json::json!(s.summary("run", true, s.time()));
             ensure(
                 waits["waits"]["J5/@base"]
                     .as_array()
@@ -1124,9 +1172,20 @@ fn barriers(seed: u64) -> Result<Session, String> {
         } else {
             send(&mut s, Event::Cancel)?;
             ensure(
-                s.wait("run", false, false, 0, None).unwrap().0 == 4
+                s.wait("run", false, false, 0, None)
+                    .map(|(code, data)| (code, serde_json::json!(data)))
+                    .unwrap()
+                    .0
+                    == 4
                     && matches!(s.state.status("M1-1/audit").unwrap(), Status::Failed { .. }),
                 "abandon lost audit",
+            )?;
+            let cancelled = super::public("status", s.summary("run", false, s.time()))?;
+            ensure(
+                cancelled["progress"]["kind"] == "cancelled"
+                    && cancelled["gitResult"]["resultSha"].is_string()
+                    && cancelled["gitResult"]["complete"] == false,
+                "partial result lost after cancellation",
             )?;
             s.replay()?;
             return Ok(s);
@@ -1173,7 +1232,11 @@ fn candidates(seed: u64) -> Result<Session, String> {
                         "conflict" | "manual" | "exhaust" | "question" | "retry-command"
                     ) =>
                 {
-                    fact(Fact::Conflict("file in integration workspace".into()))
+                    fact(Fact::MergeConflict {
+                        paths: vec!["file".into(), "file".into()],
+                        message: "file in integration workspace".into(),
+                        dependency: false,
+                    })
                 }
                 Recheck if mode == "retry-command" => Outcome::Unknown {
                     message: "interrupted".into(),
@@ -1200,6 +1263,22 @@ fn candidates(seed: u64) -> Result<Session, String> {
                 _ => automatic(s, a),
             })
         })?;
+        if mode == "manual" || mode == "conflict" {
+            let d = s
+                .inspect("J1", "run", false)?
+                .delivery
+                .ok_or("no integration")?;
+            ensure(
+                d.conflicted_files == 1
+                    && d.resolution
+                        == if mode == "manual" {
+                            crate::app::delivery::Resolution::Pending
+                        } else {
+                            crate::app::delivery::Resolution::Agent
+                        },
+                "conflict paths and confirmed resolver",
+            )?;
+        }
         if mode == "conflict" {
             ensure(
                 actions(&s, Prepare)
@@ -1279,7 +1358,8 @@ fn candidates(seed: u64) -> Result<Session, String> {
             }
             "question" => {
                 let key = actions(&s, Resolve)[0].attempt_id.clone();
-                let a = s.inspect_attempt(&s.attempt(&key)?, "run", false, s.time());
+                let a =
+                    serde_json::json!(s.inspect_attempt(&s.attempt(&key)?, "run", false, s.time()));
                 ensure(
                     a["phase"] == "resolve"
                         && a["operation"] == "project.resolve@1"
@@ -1287,7 +1367,23 @@ fn candidates(seed: u64) -> Result<Session, String> {
                     "wrong conflict executor",
                 )?;
                 answer(&mut s, Answer::Text("only integration".into()))?;
+                drive(&mut s, seed, |s, a, p| {
+                    Some(if p == Resolve {
+                        Outcome::Blocked {
+                            message: "confirm?".into(),
+                        }
+                    } else {
+                        automatic(s, a)
+                    })
+                })?;
+                answer(&mut s, Answer::Text("agent".into()))?;
                 settle(&mut s, seed)?;
+                ensure(
+                    s.inspect("J1", "run", false)?
+                        .delivery
+                        .is_some_and(|d| d.resolution == crate::app::delivery::Resolution::Manual),
+                    "unchanged agent turn replaced manual fix",
+                )?;
                 ensure(
                     actions(&s, Resolve)[1].session.is_some() && actions(&s, Author).len() == 1,
                     "resolve answer",
@@ -1306,13 +1402,19 @@ fn candidates(seed: u64) -> Result<Session, String> {
                         && s.history.len() == prior,
                     "drift opened a replacement request",
                 )?;
+                super::public("status", s.summary("run", false, s.time()))?;
                 if mode == "changed-author" {
                     let key = &actions(&s, Author)[0].attempt_id;
                     ensure(
-                        s.logs("J1", 100, super::missing_output())?.iter().any(|l| {
-                            l["attemptId"] == *key
-                                && l["line"] == "previous workflow diagnostic\nsecond line"
-                        }),
+                        s.logs("J1", 100, super::missing_output())?
+                            .into_iter()
+                            .map(|line| serde_json::json!(line))
+                            .collect::<Vec<_>>()
+                            .iter()
+                            .any(|l| {
+                                l["attemptId"] == *key
+                                    && l["line"] == "previous workflow diagnostic\nsecond line"
+                            }),
                         "lost author logs",
                     )?;
                 }
@@ -1505,7 +1607,19 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
         .requests()
         .first_key_value()
         .ok_or("owner decision missing")?;
-    let first = session.show(key).unwrap();
+    let first = super::public("show", session.show(key).unwrap())?;
+    let checked = session.inspect("J1", "run", false)?;
+    ensure(
+        first["delivery"] == json!(checked.delivery)
+            && first["delivery"]["filesChanged"] == 2
+            && session
+                .summary("run", false, session.time())
+                .git_result
+                .unwrap()
+                .result_sha
+                .is_none(),
+        "criteria and inspection disagree",
+    )?;
     ensure(
         first["subject"] == "accept-criteria"
             && first["message"].as_str().unwrap().contains("[3, 7]")
@@ -1614,7 +1728,7 @@ fn project_check(seed: u64) -> Result<(), String> {
         .last()
         .ok_or("missing revised copy")?
         .attempt_id;
-    let detail = s.inspect_attempt(&s.attempt(copy)?, "run", false, s.time());
+    let detail = serde_json::json!(s.inspect_attempt(&s.attempt(copy)?, "run", false, s.time()));
     ensure(
         detail["reason"]
             .as_str()
@@ -1626,6 +1740,14 @@ fn project_check(seed: u64) -> Result<(), String> {
     let revision = revised.clone();
     let mut exhausted = Session::restore(s.plan.clone(), s.history.clone())?;
     reply(&mut s, 0, yes)?;
+    let delivery = s
+        .inspect("J1", "run", false)?
+        .delivery
+        .ok_or("missing snapshot delivery")?;
+    ensure(
+        delivery.checks.contains_key("J1/language"),
+        "missing snapshot review",
+    )?;
     ensure(
         actions(&s, Verify)[0].inputs["subject"] == revision
             && actions(&s, Recheck).len() == 1
@@ -1662,7 +1784,11 @@ fn project_check(seed: u64) -> Result<(), String> {
             crate::app::activity::Range::Tail(0),
             super::missing_output().open,
         );
-        Ok(output.tail(&a, true, 0))
+        Ok(output
+            .tail(&a, true, 0)
+            .into_iter()
+            .map(|line| json!(line))
+            .collect::<Vec<_>>())
     };
     ensure(
         !read(&pending)?.iter().any(|v| v["status"] == "rejected"),
@@ -1691,7 +1817,11 @@ fn project_check(seed: u64) -> Result<(), String> {
         0,
         r#"{"status":"completed","message":"bad","outputs":{"accepted":false,"extra":1}}"#,
     )?;
-    let rows = invalid.logs("J1/language", 1, super::missing_output())?;
+    let rows = invalid
+        .logs("J1/language", 1, super::missing_output())?
+        .into_iter()
+        .map(|line| serde_json::json!(line))
+        .collect::<Vec<_>>();
     ensure(
         invalid.exit_code() == 1
             && rows
@@ -1703,7 +1833,11 @@ fn project_check(seed: u64) -> Result<(), String> {
         "verdict before validation",
     )?;
 
-    let rows = s.logs("J1", 1, super::missing_output())?;
+    let rows = s
+        .logs("J1", 1, super::missing_output())?
+        .into_iter()
+        .map(|line| serde_json::json!(line))
+        .collect::<Vec<_>>();
     let git = rows
         .iter()
         .filter(|v| v["source"] == "git")
@@ -1720,15 +1854,32 @@ fn project_check(seed: u64) -> Result<(), String> {
     )?;
 
     reply(&mut exhausted, 0, no)?;
-    let summary = exhausted.summary("run", false, exhausted.time());
-    let reason = summary["reason"].as_str().unwrap_or_default();
+    let summary = serde_json::json!(exhausted.summary("run", false, exhausted.time()));
+    ensure(
+        !summary.to_string().contains("Отлично"),
+        "feedback exposed in summary",
+    )?;
+    let failure = exhausted.inspect("J1", "run", false)?;
+    let reason = failure
+        .nodes
+        .values()
+        .filter_map(|n| match &n.state {
+            Status::Failed { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .find(|r| r.contains("maxRepairs"))
+        .ok_or("missing refusal detail")?;
     let check = actions(&exhausted, Execute)
         .last()
         .unwrap()
         .attempt_id
         .clone();
-    let detail = exhausted.inspect("J1/language", "run", false)?;
-    let logs = exhausted.logs("J1/language", 1, super::missing_output())?;
+    let detail = serde_json::json!(exhausted.inspect("J1/language", "run", false)?);
+    let logs = exhausted
+        .logs("J1/language", 1, super::missing_output())?
+        .into_iter()
+        .map(|line| serde_json::json!(line))
+        .collect::<Vec<_>>();
     ensure(
         logs.iter().any(|v| {
             v["attemptId"] == check && v["status"] == "rejected" && v["historical"] != true
@@ -1783,6 +1934,9 @@ fn edits(c: &Catalog) -> Result<(), String> {
     ensure(
         renamed
             .logs("J1", 100, super::missing_output())?
+            .into_iter()
+            .map(|line| serde_json::json!(line))
+            .collect::<Vec<_>>()
             .iter()
             .any(|row| {
                 row["attemptId"]
@@ -1863,21 +2017,26 @@ fn edits(c: &Catalog) -> Result<(), String> {
     s.replay()?;
     let restored = Session::restore(s.plan.clone(), s.history.clone())?;
     for scope in ["J1", "J1/impl", "queue"] {
-        let old = restored.logs(scope, 20, super::missing_output())?;
+        let old = restored
+            .logs(scope, 20, super::missing_output())?
+            .into_iter()
+            .map(|line| serde_json::json!(line))
+            .collect::<Vec<_>>();
         ensure(
             old.iter()
                 .any(|r| r["attemptId"] == removed.attempt_id && r["kind"] == "notice"),
             "lost removed assignment in logs",
         )?;
     }
-    let past = restored.inspect_attempt(
+    let past = serde_json::json!(restored.inspect_attempt(
         &restored.attempt(&removed.attempt_id)?,
         "run",
         false,
         s.time(),
-    );
+    ));
     let mut issued = false;
     restored.events(Some(&removed.attempt_id), 0, None, |v| {
+        let v = serde_json::json!(v);
         issued |= v["actions"]
             .as_array()
             .unwrap()
@@ -2002,7 +2161,8 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
         })?;
         ensure(
             !matches!(s.state.status("J1/deliver"), Some(Status::Succeeded { .. }))
-                && s.inspect("J1", "simulation", true)?
+                && s.summary("simulation", true, s.time()).reason.as_deref() == Some(obstruction)
+                && serde_json::json!(s.inspect("J1", "simulation", true)?)
                     .to_string()
                     .contains(obstruction),
             "unsafe checkout",
@@ -2032,9 +2192,9 @@ fn check_mode(s: &Session, mode: &str) -> Result<(), String> {
     ensure(
         full == s.report()
             && full["state"]["mode"] == mode
-            && restored.summary("run", false, s.time())["mode"] == mode
-            && restored.inspect("J1", "run", false)?["mode"] == mode
-            && restored.inspect("J1/report", "run", false)?["mode"] == mode,
+            && serde_json::json!(restored.summary("run", false, s.time()))["mode"] == mode
+            && serde_json::json!(restored.inspect("J1", "run", false)?)["mode"] == mode
+            && serde_json::json!(restored.inspect("J1/report", "run", false)?)["mode"] == mode,
         &format!("expected mode {mode} after replay"),
     )
 }
@@ -2056,7 +2216,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         finish(&mut delivery, &action, outcome)?;
     }
 
-    let waiting = delivery.summary("run", true, delivery.time());
+    let waiting = serde_json::json!(delivery.summary("run", true, delivery.time()));
     let progress = &waiting["jobs"][1]["progress"];
     ensure(
         progress["nodeId"] == "J2/candidate" && progress["reason"] == "dependency J1/deliver",
@@ -2065,7 +2225,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
 
     let mut retired = empty(c);
     ensure(
-        retired.summary("unused", false, 0)["runId"].is_null(),
+        serde_json::json!(retired.summary("unused", false, 0))["runId"].is_null(),
         "unsaved run id",
     )?;
     select(&mut retired, c, report("unused"))?;
@@ -2077,7 +2237,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             abandon: false,
         },
     )?;
-    let snapshot = retired.summary("run", false, 0);
+    let snapshot = super::public("status", retired.summary("run", false, 0))?;
     ensure(
         snapshot["state"] == "queued"
             && snapshot["runId"] == "run"
@@ -2091,7 +2251,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         if refill {
             select(&mut pending, c, report("again"))?;
             ensure(
-                pending.queue_view()["jobs"][0]["jobId"] == "J2",
+                serde_json::json!(pending.summary("run", false, 0))["jobs"][0]["jobId"] == "J2",
                 "lost queue",
             )?;
         }
@@ -2108,7 +2268,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             send(&mut pending, begin).is_err(),
             "started after cancellation",
         )?;
-        let view = pending.summary("run", false, pending.time());
+        let view = serde_json::json!(pending.summary("run", false, pending.time()));
         ensure(
             pending.closed()
                 && pending.exit_code() == 4
@@ -2148,7 +2308,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
 
     let mut s = empty(c);
     ensure(
-        s.summary("run", false, 0)["resolution"]
+        super::public("queue", s.summary("run", false, 0))?["resolution"]
             .as_str()
             .unwrap()
             .contains("add --workflow"),
@@ -2165,7 +2325,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         },
     )?;
     check_mode(&s, "normal")?;
-    let queued = s.summary("run", false, s.time());
+    let queued = serde_json::json!(s.summary("run", false, s.time()));
     ensure(
         queued["state"] == "queued" && queued["progress"]["kind"] == "waiting",
         "queued",
@@ -2178,11 +2338,12 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
 
     check_mode(&s, "normal")?;
-    let running = s.summary("run", true, s.time() + 7000);
+    let running = super::public("watch", s.summary("run", true, s.time() + 7000))?;
     ensure(
         running["state"] == "running"
             && running["progress"]["kind"] == "running"
-            && s.inspect("J1", "run", true)?["nodes"]["J1/@base"]["state"]["status"] == "running"
+            && serde_json::json!(s.inspect("J1", "run", true)?)["nodes"]["J1/@base"]["state"]["status"]
+                == "running"
             && running["counts"]["active"] == 2
             && running["progress"]["durationMs"] == 7000
             && running["jobs"][2]["progress"]["reason"] == "dependency J1",
@@ -2195,7 +2356,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         "pause changed visible attempts",
     )?;
     check_mode(&s, "paused")?;
-    let paused = s.summary("run", true, 5000);
+    let paused = super::public("pause", s.summary("run", true, 5000))?;
     ensure(
         paused["jobs"][2]["waitingFor"].is_null()
             && paused["waits"]["J3/@base"]
@@ -2234,8 +2395,10 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     ensure(before == s.report(), "view changed execution")?;
     let mut failed_run = Memory::snapshot(&s).read("run")?;
     finish(&mut failed_run, &first, failed())?;
+    super::public("wait", failed_run.summary("run", true, 0))?;
     let failure = failed_run
         .wait("run", true, true, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
         .ok_or("missing failure")?;
     ensure(
         failure.0 == 1
@@ -2254,9 +2417,10 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
     let cursor = s.history.len();
     check_mode(&s, "normal")?;
-    let question = s.summary("run", true, s.time() + 5000);
+    let question = serde_json::json!(s.summary("run", true, s.time() + 5000));
     ensure(
         s.wait("run", true, true, s.time() + 5000, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
             .ok_or("expected attention")?
             .1
             == question
@@ -2266,7 +2430,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     let request = question["attention"][0]["requestId"]
         .as_str()
         .ok_or("missing request")?;
-    let detail = s.inspect("J1/report", "simulation", true)?;
+    let detail = serde_json::json!(s.inspect("J1/report", "simulation", true)?);
     ensure(
         question["progress"]["kind"] == "needsAttention"
             && question["jobs"][0]["progress"]["requestId"] == request
@@ -2274,7 +2438,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && question["nextRead"][1] == request
             && detail["nodes"]["J1/report"]["state"]["status"] == "blocked"
             && detail["nodes"]["J1/report"]["lastAttempt"]["attemptId"] == first.attempt_id
-            && s.show(request).ok_or("show")?["message"] == "first\nrunning"
+            && serde_json::json!(s.show(request).ok_or("show")?)["message"] == "first\nrunning"
             && s.history.len() == cursor,
         "inconsistent reads",
     )?;
@@ -2282,7 +2446,7 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     answer(&mut s, Answer::Text("  owner  ".into()))?;
     settle(&mut s, seed)?;
     check_mode(&s, "normal")?;
-    let done = s.summary("run", false, s.time());
+    let done = super::public("status", s.summary("run", false, s.time()))?;
     ensure(
         done["active"] == false
             && s.report()["state"]["result"]["status"] == "succeeded"
@@ -2325,7 +2489,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     at(&mut quiet, 90, Event::Activity)?;
     settle(&mut quiet, seed)?;
     ensure(
-        quiet.summary("run", false, quiet.time())["notifications"]
+        serde_json::json!(quiet.summary("run", false, quiet.time()))["notifications"]
             .as_array()
             .unwrap()
             .len()
@@ -2347,7 +2511,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
         changed.state.requests().is_empty(),
         "unexpected replacement request",
     )?;
-    let notices = changed.summary("run", false, changed.time());
+    let notices = serde_json::json!(changed.summary("run", false, changed.time()));
     ensure(
         notices["notifications"].as_array().unwrap().len() == 2
             && notices["notifications"][0]["notice"]["kind"] == "obstacle",
@@ -2374,6 +2538,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     at(&mut s, 10, ask)?;
     let question = s
         .wait("run", true, true, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
         .ok_or("wait for question")?;
     let key = question.1["attention"][0]["requestId"]
         .as_str()
@@ -2405,6 +2570,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     at(&mut failure, 95, refusal)?;
     let refusal = failure
         .wait("run", true, true, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
         .ok_or("wait for failure")?;
     ensure(
         refusal.0 == 1 && refusal.1["notifications"][2]["notice"]["kind"] == "failed",
@@ -2412,7 +2578,8 @@ fn notifications(seed: u64) -> Result<Session, String> {
     )?;
     send(&mut failure, Event::Resume)?;
     ensure(
-        failure.summary("run", true, failure.time())["notifications"][4]["notice"]["kind"]
+        serde_json::json!(failure.summary("run", true, failure.time()))["notifications"][4]["notice"]
+            ["kind"]
             == "decision",
         "retry decision",
     )?;
@@ -2421,6 +2588,7 @@ fn notifications(seed: u64) -> Result<Session, String> {
     send(&mut failure, stopped)?;
     let cancelled = failure
         .wait("run", false, false, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
         .ok_or("wait for terminal cancellation")?;
     ensure(
         cancelled.0 == 4 && cancelled.1["notifications"][6]["notice"]["kind"] == "cancelled",
@@ -2487,7 +2655,8 @@ fn notifications(seed: u64) -> Result<Session, String> {
         .read("run")?
         .wait("run", false, true, 0, None)
         .ok_or("wait for success")?;
-    let notices = done.1["notifications"]
+    let data = json!(done.1);
+    let notices = data["notifications"]
         .as_array()
         .ok_or("missing notifications")?;
     ensure(
@@ -2566,7 +2735,7 @@ fn recovered_activity(c: &Catalog) -> Result<(), String> {
         "pause issued work during reconciliation",
     )?;
     s.execute(&mut runtime, &mut db.journal(), "run", Event::Resume)?;
-    let status = s.summary("run", true, s.time());
+    let status = serde_json::json!(s.summary("run", true, s.time()));
     ensure(
         status["notifications"].as_array().unwrap().len() == 2
             && status["notifications"][0]["notice"]["nodeId"] == "J1/report"
@@ -2729,6 +2898,7 @@ fn assignment_order(c: &Catalog, seed: u64) -> Result<(), String> {
     )?;
     let mut withdrawn = false;
     s.events(None, 0, Some(super::missing_output()), |event| {
+        let event = serde_json::json!(event);
         withdrawn |= event["questions"].as_array().is_some_and(|qs| {
             qs.iter()
                 .any(|q| q["requestId"] == key && q["status"] == "withdrawn")
@@ -2747,7 +2917,7 @@ fn batch_withdrawal(c: &Catalog) -> Result<(), String> {
         select(&mut waiting, c, report(topic))?;
     }
     ensure(
-        waiting.queue_view()["jobs"][2]["waitingFor"].is_null()
+        serde_json::json!(waiting.summary("run", false, 0))["jobs"][2]["waitingFor"].is_null()
             && waiting.report()["state"]["waits"]["J3/@base"].is_null(),
         "provisional slot in queue",
     )?;
@@ -2816,8 +2986,8 @@ fn shared_budget(c: &Catalog, seed: u64) -> Result<(), String> {
         })
     })?;
     restart(&mut s)?;
-    let summary = s.summary("run", false, s.time());
-    let detail = s.inspect("J1/impl", "run", false)?;
+    let summary = serde_json::json!(s.summary("run", false, s.time()));
+    let detail = serde_json::json!(s.inspect("J1/impl", "run", false)?);
     ensure(
         actions(&s, Author).len() == 2
             && actions(&s, Resolve).len() == 1

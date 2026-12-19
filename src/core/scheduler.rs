@@ -1,6 +1,24 @@
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::model::{Map, Names, Plan, Status, Step};
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WaitKind {
+    Call,
+    Dependency,
+    Barrier,
+    Held,
+    MaxParallel,
+    Resource,
+    Queued,
+    Pause,
+    NoDriver,
+    Dispatch,
+}
 
 pub(super) enum Readiness {
     Waiting(String),
@@ -12,7 +30,7 @@ pub(super) enum Readiness {
 fn blockers<'a, 's>(
     step: &'a Step,
     status: impl Fn(&str) -> &'s Status + Copy,
-) -> impl Iterator<Item = (&'static str, &'a str, Readiness)> {
+) -> impl Iterator<Item = (WaitKind, &'a str, Readiness)> {
     let parent = step.parent.iter().filter_map(move |id| {
         let reason = match status(id) {
             Status::Active => return None,
@@ -20,7 +38,7 @@ fn blockers<'a, 's>(
             Status::Waiting => Readiness::Waiting(format!("call {id}")),
             other => Readiness::Held(other.cause(id)),
         };
-        Some(("call", id.as_str(), reason))
+        Some((WaitKind::Call, id.as_str(), reason))
     });
 
     parent.chain(step.needs.iter().filter_map(move |id| {
@@ -31,7 +49,7 @@ fn blockers<'a, 's>(
             }
             other => Readiness::Held(other.cause(id)),
         };
-        Some(("dependency", id.as_str(), reason))
+        Some((WaitKind::Dependency, id.as_str(), reason))
     }))
 }
 
@@ -106,9 +124,44 @@ pub(super) fn candidates(nodes: &Map<&Status>, plan: &Plan) -> Vec<String> {
     ready
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WaitReason {
+    pub kind: WaitKind,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_ids: Option<Vec<String>>,
+}
+
+impl WaitReason {
+    pub fn new(kind: WaitKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+            node_id: None,
+            state: None,
+            name: None,
+            attempt_id: None,
+            attempt_ids: None,
+        }
+    }
+}
+
 // Describe committed leases only. Provisional reservations in candidates
 // disappear if an input fails validation before dispatch.
-pub(crate) fn waits(plan: &Plan, nodes: &Map<&Status>, ancestors: &Map<Names>) -> Map<Vec<Value>> {
+pub(crate) fn waits(
+    plan: &Plan,
+    nodes: &Map<&Status>,
+    ancestors: &Map<Names>,
+) -> Map<Vec<WaitReason>> {
     let mut waits = Map::new();
     let capacity = Capacity::available(nodes, plan);
     for (id, status) in nodes {
@@ -129,32 +182,45 @@ pub(crate) fn waits(plan: &Plan, nodes: &Map<&Status>, ancestors: &Map<Names>) -
             }
             let reason = match cause {
                 Readiness::Waiting(reason) => reason,
-                Readiness::Held(_) | Readiness::Skipped(_) => format!("{kind} {other}"),
+                Readiness::Held(_) | Readiness::Skipped(_) => format!(
+                    "{} {other}",
+                    if kind == WaitKind::Call {
+                        "call"
+                    } else {
+                        "dependency"
+                    }
+                ),
                 Readiness::Ready => unreachable!(),
             };
-            let mut wait = json!({"kind":kind, "nodeId":other, "state":json!(nodes[other])["status"], "reason":reason});
+            let mut wait = WaitReason::new(kind, reason);
+            wait.node_id = Some(other.to_owned());
+            wait.state = Some(nodes[other].label().into());
             if let Status::Running { attempt_id } = &nodes[other] {
-                wait["attemptId"] = json!(attempt_id);
+                wait.attempt_id = Some(attempt_id.clone());
             }
             if plan
                 .queue
                 .as_ref()
                 .is_some_and(|q| q.audits.contains_key(other))
             {
-                wait["kind"] = json!("barrier");
+                wait.kind = WaitKind::Barrier;
             }
             reasons.push(wait);
         }
 
-        if let Status::Held { reason } = status
-            && reasons.is_empty()
-        {
-            reasons.push(json!({"kind":"held","reason":reason}));
+        if matches!(status, Status::Held { .. }) && reasons.is_empty() {
+            reasons.push(WaitReason::new(
+                WaitKind::Held,
+                format!("Шаг {id} удержан. Подробности в inspect"),
+            ));
         } else if reasons.is_empty() {
             for resource in capacity.exhausted(step) {
                 let mut wait = match resource {
-                    None => json!({"kind":"maxParallel","reason":"maxParallel"}),
-                    Some(r) => json!({"kind":"resource","name":r,"reason":format!("resource {r}")}),
+                    None => WaitReason::new(WaitKind::MaxParallel, "maxParallel"),
+                    Some(r) => WaitReason {
+                        name: Some(r.clone()),
+                        ..WaitReason::new(WaitKind::Resource, format!("resource {r}"))
+                    },
                 };
                 let leases: Vec<_> = nodes
                     .iter()
@@ -162,12 +228,12 @@ pub(crate) fn waits(plan: &Plan, nodes: &Map<&Status>, ancestors: &Map<Names>) -
                         Status::Running { attempt_id }
                             if resource.is_none_or(|r| plan.nodes[node].resources.contains(r)) =>
                         {
-                            Some(attempt_id)
+                            Some(attempt_id.clone())
                         }
                         _ => None,
                     })
                     .collect();
-                wait["attemptIds"] = json!(leases);
+                wait.attempt_ids = Some(leases);
                 reasons.push(wait);
             }
         }

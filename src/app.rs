@@ -1,10 +1,12 @@
 pub(crate) mod activity;
 pub(crate) mod cleanup;
 pub(crate) mod control;
+pub(crate) mod delivery;
 mod error;
 pub(crate) mod events;
 pub(crate) use error::{Error, WriteError};
 pub(crate) mod history;
+pub(crate) mod inspection;
 pub(crate) mod materials;
 mod notifications;
 pub(crate) mod protocol;
@@ -12,6 +14,7 @@ pub(crate) mod queue;
 pub(crate) mod reading;
 pub(crate) mod receipt;
 pub(crate) mod runs;
+pub(crate) mod schema;
 pub(crate) mod sources;
 pub(crate) mod specs;
 pub(crate) mod steps;
@@ -19,7 +22,8 @@ pub(crate) mod view;
 pub(crate) mod work;
 
 pub(crate) use crate::core::ProcessRule;
-use crate::core::{Mode, State, decide};
+pub(crate) use crate::core::{Mode, RequestKind, WaitKind, WaitReason};
+use crate::core::{State, decide};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -58,7 +62,7 @@ pub(crate) struct Journal<'a> {
     pending: Option<Vec<Task>>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum Delivery {
     Unknown,
@@ -155,7 +159,17 @@ pub(crate) struct Question {
     generation: Option<usize>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 pub(crate) struct Build {
     pub version: String,
     pub sha256: String,
@@ -396,15 +410,6 @@ impl Session {
         }
 
         Ok(())
-    }
-
-    pub fn report(&self) -> serde_json::Value {
-        let state = &self.state;
-        serde_json::json!({"plan":self.plan,"history":self.history,"state":{
-            "nodes":state.statuses(),"mode":state.mode(),"result":state.result(),
-            "attempts":state.attempts(),"repairs":state.repairs(),"retries":state.retries(),
-            "unknown":state.unknown(),"requests":state.requests(),"waits":self.wait_reasons()
-        }})
     }
 
     pub fn exit_code(&self) -> u8 {

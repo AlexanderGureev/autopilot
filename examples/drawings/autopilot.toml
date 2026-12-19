@@ -1,0 +1,18 @@
+version = 2
+
+[execution]
+maxParallel = 2
+
+[sources.drawings]
+adapter = "files"
+directory = "inbox"
+workflow = "drawings"
+inputs.drawing = { from = "file" }
+inputs.name = { from = "path" }
+
+[operations."inventory@1"]
+kind = "external"
+argv = ["./bin/inventory"]
+inputs.drawing = { type = "string", format = "artifact" }
+inputs.name = { type = "string" }
+outputs.report = { type = "string", format = "artifact" }

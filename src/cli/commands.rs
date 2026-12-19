@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{Command, Control, Failure, watch};
+use super::{Command, Control, Failure, observation, summary, watch};
 use crate::app::{
     self, Error,
     control::{Change, Host, Operator, Reply, Request},
@@ -28,7 +28,7 @@ pub(crate) fn execute(
     machine: bool,
     run_id: &mut Option<String>,
     host: &impl Host,
-    preview: impl FnOnce(app::Plan, String) -> Result<(u8, Value), Error>,
+    preview: impl FnOnce(app::Plan, String, bool) -> Result<(u8, Value), Error>,
 ) -> Result<(u8, Value), Failure> {
     let mut operator = Operator {
         host,
@@ -39,6 +39,10 @@ pub(crate) fn execute(
         machine,
         |id, cmd, revision| observed(host, id, cmd, revision),
         host.output(),
+    );
+    let driver = matches!(
+        command,
+        Command::Run { .. } | Command::Saved(Control::Resume { .. })
     );
     let graph = matches!(command, Command::Plan { graph: true, .. });
     let simulate = matches!(command, Command::Simulate { .. });
@@ -79,7 +83,7 @@ pub(crate) fn execute(
             if run_id.is_none() {
                 *run_id = Some("preview".into());
             }
-            return preview(*plan, "preview".into()).map_err(|e| match e {
+            return preview(*plan, "preview".into(), machine).map_err(|e| match e {
                 Error::Runtime(message) => Failure::execution("simulation", message),
                 other => other.into(),
             });
@@ -89,15 +93,38 @@ pub(crate) fn execute(
         Reply::Answer(request, result) => {
             let id = run_id.as_deref().unwrap();
             if machine {
-                result.data(&request, id)
+                json!(result.data(&request, id))
             } else {
                 Value::String(super::answer(&request, id, result, false))
             }
         }
-        Reply::Edited(r) if r.adding && !machine => Value::String(super::plan::addition(&r)),
-        Reply::Edited(r) => r.data,
-        Reply::Report(code, data) => return Ok((code, data)),
-        Reply::Snapshot(data) => data,
+        Reply::Edited(r) if !machine => Value::String(super::plan::addition(&r)),
+        Reply::Edited(r) => json!(r.data),
+        Reply::Report(code, data) => {
+            if machine {
+                return Ok((code, json!(data)));
+            }
+            let mut text = summary(&data.status, false);
+            text.push('\n');
+            if let Some(id) = run_id
+                && let app::Status::Succeeded { outputs } = &data.state.result
+            {
+                super::append_outputs(&mut text, outputs, &data.plan.job_id, id);
+            }
+            if driver && super::terminal::interactive(false) {
+                super::terminal::report(&observation::safe(&text));
+                return Ok((code, Value::String(String::new())));
+            }
+            return Ok((code, Value::String(text)));
+        }
+        Reply::Snapshot(data) => {
+            if machine {
+                json!(data)
+            } else {
+                Value::String(summary(&data, true))
+            }
+        }
+        Reply::Available(data) => data,
     };
     Ok((0, data))
 }
@@ -113,7 +140,11 @@ fn read<H: Host>(
         if matches!(command, Control::Status { .. }) {
             return Ok((
                 0,
-                json!({"active":false,"state":"absent","attention":[],"cursor":0}),
+                if machine {
+                    json!({"active":false,"state":"absent","attention":[],"cursor":0})
+                } else {
+                    Value::String("Сохранённых запусков нет.".into())
+                },
             ));
         }
         return Err(Failure::request("no saved run in project"));
@@ -121,6 +152,16 @@ fn read<H: Host>(
 
     let open = operator.host.output();
     let id = reader.id.clone();
+    if !machine && matches!(command, Control::Logs { .. }) {
+        eprintln!("Команды и сообщения могут содержать секреты.");
+    }
+    let status = |data: app::view::Summary| {
+        if machine {
+            json!(data)
+        } else {
+            Value::String(summary(&data, true))
+        }
+    };
     let data = match command {
         Control::Watch { since, .. } => {
             watch::watch(
@@ -133,9 +174,14 @@ fn read<H: Host>(
             )?;
             Value::Null
         }
-        Control::Status { .. } => reader.status(open)?,
+        Control::Status { .. } => status(reader.status(open)?),
         Control::Inspect { id, attempt, .. } => {
-            reader.inspect(id.as_deref(), attempt.as_deref(), open)?
+            let data = reader.inspect(id.as_deref(), attempt.as_deref(), open)?;
+            if machine {
+                json!(data)
+            } else {
+                Value::String(observation::inspect(&data, &reader.id))
+            }
         }
         Control::Logs {
             attempt: Some(key),
@@ -143,29 +189,53 @@ fn read<H: Host>(
             follow: true,
             ..
         } => {
-            super::stream("logs", &id, machine, |emit| {
-                reader.follow(&key, tail, open, super::connected, emit)
+            super::stream("logs", &id, machine, observation::line, |emit| {
+                reader.follow(&key, tail, open, super::connected, &mut |mut row| {
+                    observation::log(&id, &mut row);
+                    emit(row)
+                })
             })?;
             Value::Null
         }
         Control::Logs {
             id, attempt, tail, ..
-        } => reader.logs(id.as_deref(), attempt.as_deref(), tail, open)?,
+        } => {
+            let mut rows = reader.logs(id.as_deref(), attempt.as_deref(), tail, open)?;
+            for row in &mut rows {
+                observation::log(&reader.id, row);
+            }
+            if machine {
+                json!(rows)
+            } else {
+                Value::String(
+                    rows.iter()
+                        .map(observation::line)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }
+        }
         Control::Events {
             since,
             attempt,
             timeline,
             ..
         } => {
-            super::stream("events", &id, machine || !timeline, |emit| {
-                reader.events(
-                    attempt.as_deref(),
-                    since.unwrap_or_default(),
-                    timeline.then_some(open),
-                    emit,
-                )?;
-                Ok(())
-            })?;
+            super::stream(
+                "events",
+                &id,
+                machine || !timeline,
+                observation::event,
+                |emit| {
+                    reader.events(
+                        attempt.as_deref(),
+                        since.unwrap_or_default(),
+                        timeline.then_some(open),
+                        emit,
+                    )?;
+                    Ok(())
+                },
+            )?;
             Value::Null
         }
         Control::Wait {
@@ -177,10 +247,35 @@ fn read<H: Host>(
                 attention: conditions.iter().any(|c| c == "attention"),
                 timeout,
             };
-            return reader.wait(wait, open).map_err(Into::into);
+            let (code, data) = reader.wait(wait, open)?;
+            return Ok((code, status(data)));
         }
-        Control::Inbox { .. } => reader.inbox(),
-        Control::Show { request, .. } => reader.session.show(&request).ok_or(Error::Stale)?,
+        Control::Inbox { .. } => {
+            let data = reader.inbox();
+            if machine {
+                json!(data)
+            } else {
+                Value::String(
+                    data.iter()
+                        .map(|q| {
+                            format!(
+                                "{}  {}  {}  → ap show {} --run {}",
+                                q.request_id, q.job_id, q.node_id, q.request_id, reader.id
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                )
+            }
+        }
+        Control::Show { request, .. } => {
+            let data = reader.session.show(&request).ok_or(Error::Stale)?;
+            if machine {
+                json!(data)
+            } else {
+                Value::String(observation::question(&data))
+            }
+        }
         _ => unreachable!(),
     };
     Ok((0, data))

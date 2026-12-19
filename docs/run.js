@@ -60,7 +60,7 @@ function runScreen(root) {
     { id: 'architecture', who: 'codex', uses: 'project.architecture@1', check: true, rails: '  │', after: '│ │', about: 'Проверить архитектуру изменения' },
     { id: 'review', who: 'claude', uses: 'project.review@1', check: true, lane: 1, rails: '│  ', after: '│ │', about: 'Проверить код и тесты' },
     { id: 'verify', who: 'git', command: 'npm test', uses: 'git.verify@1', before: '├─╯', after: '│', about: 'Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный коммит. Без check и maxRepairs.' },
-    { id: 'candidate', who: 'git', uses: 'git.candidate@1', after: '│', about: 'Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимости возможен объявленный resolve. Цель не меняется.' },
+    { id: 'candidate', who: 'git', uses: 'git.candidate@1', after: '│', about: 'Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимости возможен объявленный resolve. Исходная ветка не меняется.' },
     { id: 'deliver', who: 'git', uses: 'git.deliver@1', after: '│', about: 'Приёмка проверенной пары SHA в журнал запуска.' },
     { id: 'cleanup', label: 'Очистка', who: 'git', about: 'Освободить собственные чистые деревья после приёмки' }
   ]
@@ -112,7 +112,7 @@ function runScreen(root) {
     J1/snapshot.tree → J1/verify.subject
     J1/architecture → J1/verify (after)
     J1/review → J1/verify (after)
-  J1/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…
+  J1/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…
     J1/verify.commit → J1/candidate.source
     J1/candidate ждёт J1/architecture
     J1/candidate ждёт J1/review
@@ -138,7 +138,7 @@ function runScreen(root) {
     J2/snapshot.tree → J2/verify.subject
     J2/architecture → J2/verify (after)
     J2/review → J2/verify (after)
-  J2/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J1  ·  объединение
+  J2/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J1  ·  объединение
     J2/verify.commit → J2/candidate.source
     J2/candidate ждёт J1/architecture
     J2/candidate ждёт J1/deliver
@@ -169,7 +169,7 @@ function runScreen(root) {
     J3/snapshot.tree → J3/verify.subject
     J3/architecture → J3/verify (after)
     J3/review → J3/verify (after)
-  J3/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J2  ·  объединение
+  J3/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J2  ·  объединение
     J3/verify.commit → J3/candidate.source
     J3/candidate ждёт J1/architecture
     J3/candidate ждёт J1/review
@@ -204,7 +204,7 @@ function runScreen(root) {
     J4/snapshot.tree → J4/verify.subject
     J4/architecture → J4/verify (after)
     J4/review → J4/verify (after)
-  J4/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J3  ·  объединение
+  J4/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J3  ·  объединение
     J4/verify.commit → J4/candidate.source
     J4/candidate ждёт J1/architecture
     J4/candidate ждёт J1/review
@@ -243,7 +243,7 @@ function runScreen(root) {
     J5/snapshot.tree → J5/verify.subject
     J5/architecture → J5/verify (after)
     J5/review → J5/verify (after)
-  J5/candidate  локально  [git.candidate@1]  ·  Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…  ·  ∥ @cleanup/J4  ·  объединение
+  J5/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J4  ·  объединение
     J5/verify.commit → J5/candidate.source
     J5/candidate ждёт J1/architecture
     J5/candidate ждёт J1/review

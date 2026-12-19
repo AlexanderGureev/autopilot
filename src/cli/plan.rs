@@ -105,6 +105,10 @@ fn header(plan: &Plan) -> String {
     )
     .unwrap();
     writeln!(text, "Каталог  {}", single_line(&plan.workspace)).unwrap();
+    writeln!(text,"timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.").unwrap();
+    if let Some(ms) = plan.notifications.long_running_ms {
+        writeln!(text, "longRunningAfter = {}s", ms / 1000).unwrap();
+    }
     for (resource, capacity) in &plan.resources {
         writeln!(text, "Ресурс {resource}  ·  лимит {capacity}").unwrap();
     }
@@ -203,6 +207,9 @@ fn details(plan: &Plan, id: &str) -> String {
             write!(lines, " · {phase:?} ({})", action(&assignment.operation)).unwrap();
         }
         lines.push('\n');
+    }
+    if let Some(parent) = &step.parent {
+        writeln!(lines, "    Вызов {parent} · {}", plan.nodes[parent].uses).unwrap();
     }
     let mut implicit = step.needs.clone();
     for (port, binding) in &step.inputs {
@@ -318,14 +325,25 @@ fn escape(s: &str) -> String {
 }
 
 pub(crate) fn render(plan: &Plan, graph: bool) -> String {
-    let (ordered, ancestors) = plan.display_order().expect("checked plan");
+    let (mut ordered, ancestors) = plan.display_order().expect("checked plan");
+    let mut internals = Map::<Vec<&String>>::new();
+    if graph {
+        ordered.retain(|id| {
+            if let Some(owner) = &plan.nodes[*id].internal_to {
+                internals.entry(owner.clone()).or_default().push(*id);
+                false
+            } else {
+                true
+            }
+        });
+    }
     let mut text = header(plan);
     let mut levels = Map::<usize>::new();
     let mut branches = Vec::<Vec<&str>>::new();
     for &id in &ordered {
         let level = ancestors[id]
             .iter()
-            .map(|p| levels[p] + 1)
+            .filter_map(|p| levels.get(p).map(|n| n + 1))
             .max()
             .unwrap_or(0);
         levels.insert(id.clone(), level);
@@ -368,7 +386,11 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
             line.push_str("  ·  объединение");
         }
 
-        let edges = details(plan, id);
+        let mut edges = details(plan, id);
+        for internal in internals.get(id).into_iter().flatten() {
+            writeln!(edges, "    Служебное действие {internal}").unwrap();
+            edges.push_str(&details(plan, internal));
+        }
         if !graph {
             writeln!(text, "  {line}").unwrap();
             text.push_str(&edges);
@@ -433,12 +455,12 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
 }
 
 pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
-    if let Some(request) = change.data["request"]["requestId"].as_str() {
+    if let Some(request) = &change.data.request
+        && let Some(replacement) = &request.replacement
+    {
         return format!(
-            "Назначение сохранено. Для отзыва сверьте последствия  →  ap show {request} --run {}",
-            change.data["request"]["replacement"]["runId"]
-                .as_str()
-                .unwrap()
+            "Назначение сохранено. Для отзыва сверьте последствия  →  ap show {} --run {}",
+            request.request_id, replacement.run_id
         );
     }
     let before = &change.before;
@@ -461,14 +483,10 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
 
         writeln!(text, "{change}  {}", task(after, i)).unwrap();
     }
-    if let Some(excluded) = change.data["change"]["excluded"].as_object() {
+    {
+        let excluded = &change.data.change.excluded;
         for (key, reason) in excluded {
-            writeln!(
-                text,
-                "Исключено {key:?}  ·  {}",
-                single_line(reason.as_str().unwrap())
-            )
-            .unwrap();
+            writeln!(text, "Исключено {key:?}  ·  {}", single_line(reason)).unwrap();
         }
     }
     let sequence = |ids: &[String]| {
@@ -495,7 +513,7 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
     } else {
         text.push_str("Изменения записаны.\n");
     }
-    if change.data["change"]["replacement"].is_object() {
+    if change.data.change.replacement.is_some() {
         text.push_str("Потребуется согласие владельца на отзыв (replace-assignment).\n");
     } else if started
         && before.jobs.iter().any(|j| {

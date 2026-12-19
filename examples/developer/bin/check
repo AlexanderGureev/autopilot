@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+printf 'Ready\n' | /usr/bin/cmp - label.txt

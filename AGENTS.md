@@ -7,7 +7,7 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 ## Карта проекта
 
 - **Точка входа, CLI и TUI** — `src/main.rs`, `src/cli.rs`, `src/cli/`.
-- **Управление, чтение и ошибки** — `src/app/control.rs`, `src/app/reading.rs`, `src/app/error.rs`. Путь команды — `docs/architecture.md`.
+- **Управление, чтение и ошибки** — `src/app/control.rs`, `src/app/reading.rs`, `src/app/error.rs`. Сводка и детали — `src/app/view.rs`, `src/app/inspection.rs`, `src/app/delivery.rs`, схемы — `src/app/schema.rs`. Путь команды — `docs/architecture.md`.
 - **Источники и импорт** — `src/app/sources.rs`, `src/project/files.rs`, `src/app/specs.rs`, `src/app/queue.rs`. Регистрация в `src/main.rs`, отзыв назначения в `src/core/engine/replacement.rs`.
 - **Область запуска, исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`.
 - **Компиляция графа и очереди** — `src/core/compiler.rs`, `src/core/queue.rs`. Выбор работы — `src/core/scheduler.rs`.
@@ -15,7 +15,7 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 - **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Регистрация в `src/main.rs`.
 - **Материалы, каталоги local и квитанции, Git и SQLite** — `src/app/materials.rs`, `src/app/receipt.rs`, `src/git.rs`, `src/git/`, `src/storage.rs`, `src/storage/`.
 - **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`.
-- **Примеры и руководство** — `examples/`, `docs/`.
+- **Примеры и руководство** — `examples/`, `docs/`, `src/cli/examples.rs`, `src/cli/help.rs`, `src/cli/keys.rs`.
 - **Проверки, сборка и публикация** — `tools/`, `.github/workflows/`.
 
 ## Статус

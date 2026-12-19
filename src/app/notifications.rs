@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use super::view::Notification;
 
 use super::{Delivery, Journal, Map, Session, State, Status};
 use crate::core::{Notice, NoticeKind, Record};
@@ -164,7 +164,7 @@ impl Session {
                 > self.receipts.len()
     }
 
-    pub(super) fn delivery_status(&self) -> Vec<Value> {
+    pub(super) fn delivery_status(&self) -> Vec<Notification> {
         let mut entries = Vec::new();
         for (i, record) in self.history.iter().enumerate() {
             let cursor = i + 1;
@@ -172,7 +172,12 @@ impl Session {
                 for channel in &self.plan.notifications.channels {
                     let key = format!("{cursor}:{index}:{channel}");
                     let receipt = self.receipts.get(&key).unwrap_or(&Delivery::Unknown);
-                    entries.push(json!({"cursor":cursor,"channel":channel,"notice":notice,"delivery":receipt}));
+                    entries.push(Notification {
+                        cursor,
+                        channel: channel.clone(),
+                        notice: notice.clone(),
+                        delivery: receipt.clone(),
+                    });
                 }
             }
         }

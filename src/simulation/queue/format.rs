@@ -340,9 +340,10 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
         .insert("spec/archive/a7bc2de3-rows-log.md".into(), ROW_LOG.into());
     specs::validate(spec, &docs, true, &required)?;
     settle(&mut s, seed)?;
-    let req = s
-        .show(s.state.requests().keys().next().ok_or("missing approval")?)
-        .unwrap();
+    let req = serde_json::json!(
+        s.show(s.state.requests().keys().next().ok_or("missing approval")?)
+            .unwrap()
+    );
     let w = actions(&s, CheckCriteria)[0].work.as_ref().unwrap();
     ensure(
         req["subject"] == "accept-criteria"

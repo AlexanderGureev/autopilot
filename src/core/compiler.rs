@@ -612,6 +612,7 @@ impl Catalog {
             plan.nodes.insert(
                 id,
                 Step {
+                    internal_to: None,
                     timeout_ms: graph.timeouts.get(&node.id).copied(),
                     timed_phases: Vec::new(),
                     parent: parent.map(String::from),

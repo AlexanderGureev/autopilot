@@ -621,6 +621,7 @@ impl Plan {
                 base.clone(),
                 Step {
                     uses: "@base".into(),
+                    internal_to: Some(id.into()),
                     needs: deps,
                     ..Default::default()
                 },
@@ -638,6 +639,7 @@ impl Plan {
                 format!("@cleanup/{id}"),
                 Step {
                     uses: "@cleanup".into(),
+                    internal_to: Some(id.into()),
                     needs: Names::from([id.into()]),
                     ..Default::default()
                 },

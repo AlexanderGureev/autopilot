@@ -59,6 +59,8 @@ pub(crate) enum Resolved {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 pub(crate) struct Step {
+    #[serde(rename = "internalTo", skip_serializing_if = "Option::is_none")]
+    pub internal_to: Option<String>,
     #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(rename = "timedPhases", default, skip_serializing_if = "Vec::is_empty")]
@@ -149,7 +151,7 @@ pub(crate) enum InputSchema {
     Single(Value),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Material {
     pub value: Value,
@@ -160,7 +162,7 @@ pub(crate) struct Material {
     pub artifact: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Assignment {
     pub uses: String,
@@ -181,14 +183,14 @@ impl Assignment {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Site {
     pub workspace: String,
     #[serde(flatten)]
     pub launch: Launch,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Launch {
     Git { identity: Option<String> },
@@ -196,7 +198,7 @@ pub(crate) enum Launch {
     Unavailable { message: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Action {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -215,7 +217,7 @@ pub(crate) struct Action {
     pub session: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Turn {
     Initial,
@@ -240,7 +242,7 @@ pub(crate) struct Feedback {
     pub message: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Intent {
     Start(Box<Action>),
@@ -250,7 +252,7 @@ pub(crate) enum Intent {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Event {
     ReviewReplacement {
@@ -302,7 +304,7 @@ pub(crate) enum Event {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum Outcome {
     Fact { fact: Fact },
@@ -315,7 +317,7 @@ pub(crate) enum Outcome {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ProgramStart {
     Confirmed,
@@ -323,9 +325,15 @@ pub(crate) enum ProgramStart {
     Unknown,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Diagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_versions: Option<Result<[String; 2], String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_head: Option<Result<String, String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible_effect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,7 +357,7 @@ pub(crate) struct Diagnostics {
     pub artifacts: Map<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum Status {
     #[default]
@@ -378,6 +386,20 @@ pub(crate) enum Status {
 }
 
 impl Status {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Active => "active",
+            Self::Running { .. } => "running",
+            Self::Skipped { .. } => "skipped",
+            Self::Failed { .. } => "failed",
+            Self::Held { .. } => "held",
+            Self::Blocked { .. } => "blocked",
+            Self::Cancelled => "cancelled",
+            Self::Succeeded { .. } => "succeeded",
+        }
+    }
+
     pub(super) fn cause(&self, id: &str) -> String {
         match self {
             Self::Failed { reason }
@@ -390,7 +412,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Record {
     pub time: u64,
     pub event: Event,
@@ -400,7 +422,7 @@ pub(crate) struct Record {
     pub notifications: Vec<Notice>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Answer {
     Text(String),
@@ -408,7 +430,7 @@ pub(crate) enum Answer {
     Reject,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Request {
     pub request_id: String,
@@ -428,7 +450,7 @@ pub(crate) struct Request {
     pub kind: RequestKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum RequestKind {
     Question,
@@ -611,7 +633,7 @@ pub(crate) struct Notifications {
     pub long_running_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Notice {
     #[serde(flatten)]
@@ -622,7 +644,7 @@ pub(crate) struct Notice {
     pub last_activity: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",

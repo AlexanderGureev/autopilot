@@ -360,7 +360,7 @@ fn main() {
     // identity, or a writer killed between document publication and SQLite.
     // Checkout conversion and substitution between prepare and the first
     // path consumer can only be observed in the real assigned worktree.
-    for suite in ["tests/documents.py", "tests/specs.py"] {
+    for suite in ["tests/documents.py", "tests/specs.py", "tests/examples.py"] {
         let status = std::process::Command::new("python3")
             .args(["-I", suite, env!("CARGO_BIN_EXE_autopilot")])
             .env_clear()
@@ -573,7 +573,11 @@ uses="b@1"
         let node = q["nodeId"].as_str().unwrap();
         assert_eq!(q["kind"], "question");
         assert_eq!(q["session"], format!("session-{node}-1"));
-        assert_eq!(dir.cli(&["show", request], 0)["data"], *q);
+        let detail = dir.cli(&["show", request], 0);
+        for (k, v) in q.as_object().unwrap() {
+            assert_eq!(&detail["data"][k], v);
+        }
+        assert!(q.get("inputs").is_none() && q.get("turn").is_none() && q.get("message").is_none());
         let text = format!("{node}\nline 2\n");
         let args = ["answer", request, "--run", id, "--text", &text];
         let partial = q == &requests[0];
@@ -1156,7 +1160,20 @@ sleep 120 unless -e "ok";
     let trace = dir.root.path().join("times");
     until(|| fs::read_to_string(&trace).is_ok_and(|s| s.contains('\n')));
     until(|| {
-        dir.cli(&["status"], 0)["data"]["executors"][0]["lastActivity"]["line"] == "before crash"
+        let status = dir.cli(&["status"], 0);
+        let a = &status["data"]["executors"][0];
+        a["lastActivity"]["kind"].is_string()
+            && dir.cli(
+                &[
+                    "inspect",
+                    "--attempt",
+                    a["attemptId"].as_str().unwrap(),
+                    "--run",
+                    status["runId"].as_str().unwrap(),
+                ],
+                0,
+            )["data"]["lastActivity"]["line"]
+                == "before crash"
     });
     let pid = Pid::from_raw(fs::read_to_string(&trace).unwrap().trim().parse().unwrap());
     running.child.kill().unwrap();

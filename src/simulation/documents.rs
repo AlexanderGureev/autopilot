@@ -467,7 +467,7 @@ fn later_evidence(c: &Catalog, seed: u64) -> Result<(), String> {
     replace(&mut s, c)?;
     let review = request(&s)?;
     ensure(
-        s.show(&review).unwrap()["replacement"]["attempts"]
+        super::public("show", s.show(&review).unwrap())?["replacement"]["attempts"]
             .as_array()
             .unwrap()
             .len()
@@ -535,9 +535,34 @@ fn multiple(c: &Catalog) -> Result<(), String> {
             .ok_or("missing withdrawal")?
             .request_id
             .clone();
+        if job == "J2" {
+            let mut cut = Session::restore(s.plan.clone(), s.history.clone())?;
+            send(
+                &mut cut,
+                Event::Answer {
+                    request_id: request.clone(),
+                    answer: Answer::Reject,
+                },
+            )?;
+            let view = cut.summary("run", false, cut.time());
+            ensure(
+                !cut.answer_result(false, &request).needs_resume
+                    && view.advice.next_step.is_none()
+                    && view.advice.resolution.contains("J1"),
+                "resume would discard consent",
+            )?;
+        }
         send(&mut s, approval(&request))?;
+        let data = super::public(
+            "answer",
+            s.answer_result(false, &request).data(&request, "run"),
+        )?;
         ensure(
-            s.answer_result(false, &request).data(&request, "run")["replaceAssignment"] == job,
+            job != "J1" || data["remainingRequests"] == 1 && data["nextRead"][0] == "inbox",
+            "other withdrawal hidden",
+        )?;
+        ensure(
+            data["replaceAssignment"] == job,
             "withdrawal addressed to wrong job",
         )?;
     }
@@ -596,6 +621,11 @@ pub(super) fn run(seed: u64) -> Result<Session, String> {
     }
     replace(&mut s, &c)?;
     let old = request(&s)?;
+    let summary = super::public("status", s.summary("run", false, s.time()))?;
+    ensure(
+        summary["jobs"][0]["generation"] == 0 && summary.get("gitResult").is_none(),
+        "bad local replacement view",
+    )?;
     if seed.is_multiple_of(2) {
         send(&mut s, approval(&old))?;
     }

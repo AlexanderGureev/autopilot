@@ -2,7 +2,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::frame::*;
 use super::paint::*;
-use crate::cli::plan::render;
+use crate::app::{RequestKind, inspection::Verdict};
+use crate::cli::{observation, plan::render};
 
 // Text pages are lists of items, so labels, values and sections share one
 // rhythm and wrap with a hanging indent.
@@ -90,23 +91,47 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
         "Исполнители",
         format!(
             "{} из {}",
-            frame.count("active"),
-            plan.execution.max_parallel
+            frame.status.counts.active, plan.execution.max_parallel
         ),
     ));
-    items.push(field("Шагов в плане", frame.count("nodes").to_string()));
+    items.push(field(
+        "Шагов в плане",
+        frame.status.counts.nodes.to_string(),
+    ));
     items.push(field(
         "Действия",
-        crate::cli::observation::issued(frame.count("attempts")),
+        crate::cli::observation::issued(frame.status.counts.attempts),
     ));
 
-    if let Some(reason) = st["reason"].as_str() {
+    if let Some(reason) = st.reason.as_deref() {
         items.push(Item::Field("Причина".into(), tone, reason.into()));
     }
-    if let Some(text) = st["resolution"].as_str() {
-        items.push(field("Решение", text));
+    for file in &st.artifacts {
+        items.push(field(
+            "Результат",
+            format!(
+                "{}.{} v{} · ap inspect {} --run {run}",
+                file.job_id, file.name, file.version, file.job_id
+            ),
+        ));
     }
-    if let Some(args) = st["nextRead"].as_array().or(st["nextStep"].as_array()) {
+    if !st.order.is_empty() {
+        items.push(field("Интеграция", st.order.join(" → ")));
+    }
+    if st.git_result.is_some() {
+        items.extend(
+            observation::series(st)
+                .lines()
+                .map(|l| Item::Text(PLAIN, l.into())),
+        );
+    }
+    items.push(field("Решение", &st.advice.resolution));
+    if let Some(args) = st
+        .advice
+        .next_read
+        .as_ref()
+        .or(st.advice.next_step.as_ref())
+    {
         items.push(Item::Field(
             "Дальше".into(),
             BLUE,
@@ -114,58 +139,54 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
         ));
     }
 
-    let executors = st["executors"].as_array().into_iter().flatten();
-    if st["executors"].as_array().is_some_and(|e| !e.is_empty()) {
+    let executors = &st.executors;
+    if !executors.is_empty() {
         items.push(Item::Head("Сейчас выполняются".into()));
         for e in executors {
-            let node = e["nodeId"].as_str().unwrap_or_default();
-            let who = if s.plan.nodes.contains_key(node) {
-                actor(s, node, false).name
-            } else {
-                String::new()
-            };
+            let node = e.address.node_id.as_str();
+            let who = e.executor.name();
             items.push(Item::Field(
                 label(s, node, frame.heading),
                 ORANGE,
                 format!(
                     "{}  ·  {who}  ·  {}",
-                    elapsed(e["durationMs"].as_u64().unwrap_or_default()),
-                    e["attemptId"].as_str().unwrap_or_default()
+                    elapsed(e.duration_ms),
+                    e.address.attempt_id
                 ),
             ));
         }
     }
 
-    let attention = st["attention"].as_array().into_iter().flatten();
-    if st["attention"].as_array().is_some_and(|a| !a.is_empty()) {
+    let attention = &st.attention;
+    if !attention.is_empty() {
         items.push(Item::Head("Требует внимания".into()));
         for item in attention {
-            let (tone, ..) = progress(item["kind"].as_str().unwrap_or_default());
-            let place = item["nodeId"]
-                .as_str()
-                .or(item["jobId"].as_str())
+            let (tone, ..) = progress(item.kind);
+            let place = item
+                .node_id
+                .as_deref()
+                .or(item.job_id.as_deref())
                 .unwrap_or("Запуск");
-            let mut text = item["reason"].as_str().unwrap_or_default().to_owned();
-            if let Some(q) = item["requestId"].as_str() {
+            let mut text = item.reason.as_deref().unwrap_or_default().to_owned();
+            if let Some(q) = item.request_id.as_deref() {
                 text.push_str(&format!("  ·  вопрос {q}"));
             }
             items.push(Item::Field(place.into(), tone, text));
         }
     }
 
-    let notifications: Vec<_> = st["notifications"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|n| n["delivery"]["status"] != "delivered")
+    let notifications: Vec<_> = st
+        .notifications
+        .iter()
+        .filter(|n| !matches!(n.delivery, crate::app::Delivery::Delivered))
         .collect();
     if !notifications.is_empty() {
         items.push(Item::Head("Уведомления".into()));
         for n in notifications {
             items.push(Item::Field(
-                n["channel"].as_str().unwrap_or_default().into(),
+                n.channel.clone(),
                 GOLD,
-                format!("#{}  {}", n["cursor"], n["delivery"]),
+                format!("#{}  {}", n.cursor, serde_json::json!(n.delivery)),
             ));
         }
     }
@@ -203,58 +224,20 @@ pub(super) fn plan_items(frame: &Frame, run: &str) -> Vec<Item> {
     items
 }
 
-pub(super) fn help(driver: bool, queue: bool) -> Vec<Item> {
+pub(super) fn help(driver: bool, queue: bool, writable: bool) -> Vec<Item> {
+    use crate::cli::keys::*;
     let mut items = vec![Item::Head("Просмотр".into())];
-    if queue {
-        items.extend([
-            Item::Key("o", "Открыть очередь задач"),
-            Item::Key("↑ ↓   Enter", "Выбрать задачу и открыть её граф"),
-        ]);
-    } else {
-        items.push(Item::Key("o", "Сводка запуска"));
+    let keys = |list: &[Key]| list.iter().map(|k| Item::Key(k.0, k.2)).collect::<Vec<_>>();
+    items.extend(keys(VIEW));
+    items.extend(keys(if driver { DRIVER } else { WATCH }));
+    if writable {
+        items.push(Item::Head("Управление".into()));
+        items.extend(keys(CONTROL));
+        if queue {
+            items.push(Item::Head("Команды очереди".into()));
+            items.extend(keys(QUEUE));
+        }
     }
-    items.extend([
-        Item::Key("← →", "Соседняя вкладка по кругу"),
-        Item::Key("↑ ↓   j k", "Выбрать строку или прокрутить текст"),
-        Item::Key("Enter", "Сессия шага или свернуть и раскрыть группу"),
-        Item::Key("[  ]", "Предыдущая и следующая попытка"),
-        Item::Key("G", "К концу ленты последнего процесса или операции"),
-        Item::Text(MUTED,"Выбор попытки или прокрутка вверх останавливают слежение. Сессия доступна только для чтения.".into()),
-        Item::Key("g", "Граф и слежение за активным шагом"),
-        Item::Key("f  d", "Полный план, детали шага"),
-        Item::Key("Esc", "Назад на один уровень или отмена ввода"),
-        Item::Head("Управление".into()),
-        Item::Key("p", "Пауза или продолжение выдачи новых шагов"),
-        Item::Key("?", "Открыть следующий вопрос"),
-        Item::Key("t", "Ввести текст ответа"),
-        Item::Key("a  r", "Подготовить одобрение или отказ"),
-        Item::Key(":", "Ввести команду, Esc для отмены"),
-    ]);
-    if driver {
-        items.extend([
-            Item::Key("q", "Скрыть экран до завершения"),
-            Item::Key("Ctrl+C", "Остановить с возможностью resume"),
-        ]);
-    } else {
-        items.push(Item::Key("q  Ctrl+C", "Закрыть просмотр"));
-    }
-    if queue {
-        items.extend([
-            Item::Head("Команды очереди".into()),
-            Item::Key(
-                ":add 010",
-                "Добавить задачу. Возможна немедленная выдача без run",
-            ),
-            Item::Key(":move J2 --first", "Поднять задачу в очереди"),
-            Item::Key(":remove J2", "Снять задачу"),
-        ]);
-    }
-    items.extend([
-        Item::Head("Ответ на вопрос".into()),
-        Item::Key(":answer ID --approve", ""),
-        Item::Key(":answer ID --reject", ""),
-        Item::Key(":answer ID --file ПУТЬ", ""),
-    ]);
     items
 }
 
@@ -270,64 +253,82 @@ pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) 
         );
     };
 
-    let node = q["nodeId"].as_str().unwrap();
-    let mut items = vec![
-        Item::Text(BOLD, q["message"].as_str().unwrap().to_owned()),
-        Item::Gap,
-    ];
-    if q["retry"] == true {
-        items.push(Item::Text(
-            GOLD,
-            "Одобрение разрешит повтор действия.".into(),
-        ));
+    let mut items = vec![Item::Text(BOLD, q.request.message.clone())];
+    if let Some(v) = &q.delivery {
+        items.extend(
+            observation::candidate(v, frame.canvas.height.saturating_sub(12).max(1), true)
+                .lines()
+                .map(|l| Item::Text(PLAIN, l.into())),
+        );
     }
-    if let Some(revision) = q["revision"].as_str() {
+    if q.remaining_requests > 0 {
+        items.push(field("Ещё вопросов", q.remaining_requests.to_string()));
+    }
+    let q = &q.request;
+    let node = &q.node_id;
+    if let RequestKind::Approval {
+        subject,
+        revision,
+        retry,
+    } = &q.kind
+    {
+        if *retry {
+            items.push(Item::Text(
+                GOLD,
+                "Одобрение разрешит повтор действия.".into(),
+            ));
+        }
         items.push(field("Версия", revision));
+        items.push(field("Предмет", subject));
     }
-
-    if let Some(inputs) = q["inputs"].as_object() {
-        for (port, material) in inputs {
-            let value = &material["value"];
-            if port == "question" && *value == q["message"] {
+    {
+        for (port, material) in &q.inputs {
+            let value = &material.value;
+            if port == "question" && *value == q.message {
                 continue;
             }
             let text = value
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| value.to_string());
-            items.push(Item::Head(format!(
-                "{port}  ·  {}",
-                material["source"].as_str().unwrap_or("")
-            )));
+            items.push(Item::Head(format!("{port}  ·  {}", material.source)));
             items.push(Item::Text(PLAIN, text));
         }
     }
 
     items.push(Item::Head("Подробности".into()));
-    for (name, title) in [
-        ("subject", "Предмет"),
-        ("requestId", "Запрос"),
-        ("operation", "Операция"),
-        ("attemptId", "Попытка"),
-        ("workspace", "Каталог"),
-        ("session", "Сеанс"),
-        ("log", "Журнал"),
+    for (title, value) in [
+        ("Запрос", Some(&q.request_id)),
+        ("Операция", Some(&q.operation)),
+        ("Попытка", q.attempt_id.as_ref()),
+        ("Каталог", Some(&q.workspace)),
+        ("Сеанс", q.session.as_ref()),
+        ("Журнал", q.log.as_ref()),
     ] {
-        if let Some(value) = q[name].as_str() {
+        if let Some(value) = value {
             items.push(field(title, value));
         }
     }
-    if q["kind"] == "question" {
+    use crate::cli::keys::{APPROVE, REJECT, REPLY, SUBMIT};
+    if !frame.writable {
+        items.push(Item::Text(MUTED, "Только чтение".into()));
+    } else if matches!(q.kind, RequestKind::Question) {
         items.push(Item::Gap);
         items.push(Item::Text(
             MUTED,
-            format!("t  ответить текстом  ·  :answer {key} --file ПУТЬ  для ответа из файла"),
+            format!(
+                "{}  {}  ·  :answer {key} --file ПУТЬ  для ответа из файла",
+                REPLY.0, REPLY.1
+            ),
         ));
     } else {
         items.push(Item::Gap);
         items.push(Item::Text(
             MUTED,
-            "a  одобрить  ·  r  отклонить  ·  проверьте версию и нажмите Enter".into(),
+            format!(
+                "{}  {}  ·  {}  {}  ·  проверьте версию и нажмите {}",
+                APPROVE.0, APPROVE.1, REJECT.0, REJECT.1, SUBMIT.0
+            ),
         ));
     }
     ("Вопрос".into(), label(frame.s, node, frame.heading), items)
@@ -339,8 +340,8 @@ pub(super) fn details(
     open: crate::app::activity::Open,
 ) -> Result<Vec<Item>, String> {
     let s = frame.s;
-    let data = s.inspect(id, frame.status["runId"].as_str().unwrap(), frame.live)?;
-    let info = &data["nodes"][id];
+    let data = s.inspect(id, frame.run(), frame.live)?;
+    let info = &data.nodes[id];
     let step = &s.plan.nodes[id];
     let (tone, mark, status) = state(s, id, frame.live, frame.tick);
     let who = actor(s, id, true);
@@ -354,6 +355,22 @@ pub(super) fn details(
         Item::Field("Исполнитель".into(), who.style, who.name),
         field("Операция", &step.uses),
     ];
+    if let Some(site) = &info.site {
+        items.push(field("Каталог попытки", &site.workspace));
+    }
+    if let Some(g) = data.generation {
+        items.push(field(
+            "Назначение",
+            format!("{} · поколение {g}", data.job_id),
+        ));
+    }
+    if let Some(v) = &data.delivery {
+        items.extend(
+            observation::candidate(v, usize::MAX, true)
+                .lines()
+                .map(|l| Item::Text(PLAIN, l.into())),
+        );
+    }
     if step.check {
         items.push(Item::Field(
             "Проверка".into(),
@@ -365,18 +382,20 @@ pub(super) fn details(
         items.push(field("Описание", text));
     }
     if let Some(text) = reason(s, id)
-        .or_else(|| info["problem"]["line"].as_str())
-        .or_else(|| info["message"].as_str())
+        .or_else(|| info.problem.as_ref().map(|p| p.line.as_str()))
+        .or(info.message.as_deref())
     {
         items.push(Item::Field("Сообщение".into(), tone, text.into()));
     }
-    if let Some(attempt) = info["problem"]["attemptId"]
-        .as_str()
-        .or_else(|| info["lastAttempt"]["attemptId"].as_str())
+    if let Some(attempt) = info
+        .problem
+        .as_ref()
+        .map(|p| &p.attempt_id)
+        .or_else(|| info.last_attempt.as_ref().map(|a| &a.attempt_id))
     {
         items.push(field("Попытка", attempt));
     }
-    if let Some(key) = info["requestId"].as_str() {
+    if let Some(key) = info.request_id.as_deref() {
         items.push(Item::Field(
             "Вопрос".into(),
             GOLD,
@@ -389,7 +408,7 @@ pub(super) fn details(
             step.needs.iter().cloned().collect::<Vec<_>>().join(", "),
         ));
     }
-    for wait in info["waits"].as_array().into_iter().flatten() {
+    for wait in &info.waits {
         items.push(Item::Field(
             "Ожидание".into(),
             MUTED,
@@ -407,43 +426,37 @@ pub(super) fn details(
         }
     }
 
-    let review = &info["review"];
-    if let Some(author) = review["author"].as_str() {
+    if let Some(review) = &info.review {
+        let author = &review.author;
         items.push(Item::Head(format!("Проверки  ·  {author}")));
-        if review["maxRepairs"] != 0 {
+        if review.max_repairs != 0 {
             items.push(field(
                 "Доработки",
-                format!(
-                    "осталось {} из {}",
-                    review["remaining"], review["maxRepairs"]
-                ),
+                format!("осталось {} из {}", review.remaining, review.max_repairs),
             ));
         }
-        if review["current"] != true && !review["repair"].is_null() {
+        if !review.current && review.repair.is_some() {
             items.push(Item::Text(MUTED, "Прошлая сдача".into()));
         }
-        for (check, verdict) in review["verdicts"].as_object().unwrap() {
-            let (tone, decision) = match verdict["accepted"].as_bool() {
-                Some(true) => (GREEN, "✓ принято"),
-                Some(false) => (RED, "× отклонено"),
-                None => (MUTED, "○ ожидается"),
+        for (check, verdict) in &review.verdicts {
+            let (tone, decision) = match verdict.accepted {
+                Verdict::Decided(true) => (GREEN, "✓ принято"),
+                Verdict::Decided(false) => (RED, "× отклонено"),
+                Verdict::Pending(_) => (MUTED, "○ ожидается"),
             };
-            let version = verdict["version"]
-                .as_u64()
+            let version = verdict
+                .version
                 .map_or(String::new(), |v| format!("  ·  v{v}"));
             items.push(Item::Field(
                 check.clone(),
                 tone,
-                format!(
-                    "{decision}  ·  {}{version}",
-                    verdict["output"].as_str().unwrap()
-                ),
+                format!("{decision}  ·  {}{version}", verdict.output),
             ));
         }
     }
 
     let timeline = crate::app::events::Timeline {
-        run: frame.status["runId"].as_str().unwrap(),
+        run: frame.run(),
         live: frame.live,
         open,
     };
@@ -453,7 +466,7 @@ pub(super) fn details(
             "Журнал · команды и сообщения могут содержать секреты".into(),
         ));
         for mut entry in logs {
-            crate::cli::observation::log(frame.status["runId"].as_str().unwrap(), &mut entry);
+            crate::cli::observation::log(frame.run(), &mut entry);
             let line = crate::cli::observation::line(&entry);
             items.extend(line.lines().map(|line| Item::Text(MUTED, line.to_owned())));
         }

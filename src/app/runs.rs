@@ -314,13 +314,14 @@ impl PreparedTools {
         })
     }
 
-    pub(crate) fn check(self, outcome: &mut super::Outcome) {
+    pub(crate) fn check(self, outcome: &mut super::Outcome, diagnostics: &mut super::Diagnostics) {
         if !matches!(outcome, super::Outcome::Completed { .. }) {
             return;
         }
 
         for (uses, program) in self.programs {
             if let Err(message) = executable(&self.workspace, &uses, &program) {
+                diagnostics.missing_tool = Some(program);
                 *outcome = super::Outcome::Failed {
                     message: format!("missing_tool after prepare: {message}"),
                 };

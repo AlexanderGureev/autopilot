@@ -1,4 +1,5 @@
-use serde_json::Value;
+pub(super) use crate::app::view::Kind;
+use crate::app::view::{Job, RunState, Summary};
 use unicode_width::UnicodeWidthStr;
 
 use super::marks::{Mark, SLOT, mark};
@@ -43,16 +44,15 @@ pub(super) fn jobs_word(n: usize) -> &'static str {
     }
 }
 
-pub(super) fn progress(kind: &str) -> (&'static str, &'static str, &'static str) {
+pub(super) fn progress(kind: Kind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        "running" => (ORANGE, "●", "В работе"),
-        "paused" => (GOLD, "Ⅱ", "Пауза"),
-        "needsAttention" => (GOLD, "◆", "Нужно решение"),
-        "failed" => (RED, "×", "Ошибка"),
-        "completed" => (GREEN, "✓", "Завершено"),
-        "cancelled" => (MUTED, "×", "Отменено"),
-        "queued" => (MUTED, "○", "В очереди"),
-        _ => (MUTED, "○", "Ожидание"),
+        Kind::Running => (ORANGE, "●", "В работе"),
+        Kind::Paused => (GOLD, "Ⅱ", "Пауза"),
+        Kind::NeedsAttention => (GOLD, "◆", "Нужно решение"),
+        Kind::Failed => (RED, "×", "Ошибка"),
+        Kind::Completed => (GREEN, "✓", "Завершено"),
+        Kind::Cancelled => (MUTED, "×", "Отменено"),
+        Kind::Waiting => (MUTED, "○", "Ожидание"),
     }
 }
 
@@ -218,7 +218,8 @@ pub(super) fn reason<'a>(s: &'a Session, id: &str) -> Option<&'a str> {
 pub(super) struct Frame<'a> {
     pub(super) s: &'a Session,
     pub(super) canvas: Canvas,
-    pub(super) status: Value,
+    pub(super) status: Summary,
+    pub(super) writable: bool,
     pub(super) live: bool,
     pub(super) now: u64,
     pub(super) tick: usize,
@@ -235,19 +236,17 @@ impl Frame<'_> {
         )
     }
 
-    pub(super) fn job(&self, index: usize) -> &Value {
+    pub(super) fn job(&self, index: usize) -> &Job {
         job(&self.status, index)
     }
-
-    pub(super) fn count(&self, key: &str) -> u64 {
-        self.status["counts"][key].as_u64().unwrap_or_default()
+    pub(super) fn kind(&self) -> Kind {
+        self.status.progress.kind
     }
-
-    pub(super) fn kind(&self) -> &str {
-        if self.status["state"] == "queued" {
-            return "queued";
-        }
-        self.status["progress"]["kind"].as_str().unwrap_or_default()
+    pub(super) fn queued(&self) -> bool {
+        self.status.state == RunState::Queued
+    }
+    pub(super) fn run(&self) -> &str {
+        self.status.run_id.as_deref().unwrap_or_default()
     }
 
     pub(super) fn time(&self, id: &str) -> String {
@@ -256,9 +255,9 @@ impl Frame<'_> {
     }
 }
 
-pub(super) fn job(status: &Value, index: usize) -> &Value {
-    // Graphs and the summary both follow queue order, then audit order.
-    let jobs = &status["jobs"];
-    jobs.get(index)
-        .unwrap_or_else(|| &status["audits"][index - jobs.as_array().unwrap().len()])
+pub(super) fn job(status: &Summary, index: usize) -> &Job {
+    status
+        .jobs
+        .get(index)
+        .unwrap_or_else(|| &status.audits[index - status.jobs.len()])
 }

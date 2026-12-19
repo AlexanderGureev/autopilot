@@ -5,7 +5,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::app::{Build, FORMAT};
@@ -396,7 +396,15 @@ fn preparation(script: &str, channel: &str) -> io::Result<(String, String)> {
     ))
 }
 
-pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Value> {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Update {
+    pub channel: String,
+    pub previous_version: String,
+    pub version: String,
+    pub changed: bool,
+}
+pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Update> {
     let previous = &current.build;
     let channel = requested.unwrap_or(version(&previous.version)?.0);
     let url = if channel == "nightly" {
@@ -441,9 +449,12 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Val
     }
 
     let (active, changed) = install(&tmp.path().join("autopilot"), &release, Some(previous))?;
-    Ok(
-        json!({"channel":channel,"previousVersion":previous.version,"version":active.version,"changed":changed}),
-    )
+    Ok(Update {
+        channel: channel.into(),
+        previous_version: previous.version.clone(),
+        version: active.version,
+        changed,
+    })
 }
 
 fn idle(dir: &Path, active: Option<&Build>) -> io::Result<Option<Binary>> {

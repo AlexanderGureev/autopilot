@@ -1,0 +1,11 @@
+version = 1
+inputs = ["drawing", "name"]
+
+[[nodes]]
+id = "inventory"
+uses = "inventory@1"
+inputs.drawing = { from = "input.drawing" }
+inputs.name = { from = "input.name" }
+
+[outputs]
+report = { from = "inventory.report" }

@@ -43,7 +43,12 @@ pub(crate) fn launch<'a>(
                     Err(e) => report(&format!("Autopilot · {}\n", e.message)),
                 }
             } else {
-                eprint!("{}", super::plan::render(&s.plan, false));
+                let text = super::observation::safe(&super::plan::render(&s.plan, false));
+                if let Err(e) = io::stderr().write_all(text.as_bytes())
+                    && e.kind() != io::ErrorKind::BrokenPipe
+                {
+                    report(&format!("stderr · {e}\n"));
+                }
             }
         }
 
@@ -102,12 +107,14 @@ pub(crate) fn watch(
             let live = reader.refresh()?;
             let s = &reader.session;
             if cursor.is_none_or(|n| n < s.history.len()) {
-                let data = s.snapshot(
-                    id,
-                    live,
-                    crate::app::now().map_err(crate::app::Error::Runtime)?,
-                    Some(open),
-                );
+                let data = s
+                    .snapshot(
+                        id,
+                        live,
+                        crate::app::now().map_err(crate::app::Error::Runtime)?,
+                        Some(open),
+                    )
+                    .located()?;
                 let line = if machine {
                     json!({"version":crate::app::JSON_VERSION,"command":"watch","runId":id,"data":data}).to_string()
                 } else {
@@ -132,6 +139,9 @@ pub(crate) fn watch(
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
     let mut screen = Screen::open(false, open)?;
+    screen.ui.writable = crate::app::control::workspace()
+        .is_ok_and(|p| p == reader.session.plan.workspace)
+        && std::env::var_os("AUTOPILOT_ROLE").is_none();
 
     while signals.pending().next().is_none() {
         let live = reader.refresh()?;
@@ -174,6 +184,7 @@ impl Screen {
             saved,
             open,
             ui: Browser {
+                writable: driver,
                 driver,
                 follow: true,
                 ..Browser::default()
@@ -371,6 +382,7 @@ enum Message {
 
 #[derive(Default)]
 struct Browser {
+    writable: bool,
     driver: bool,
     follow: bool,
     graphs: Vec<Graph>,
@@ -557,6 +569,10 @@ impl Browser {
             Escape::None => {}
         }
 
+        if !self.writable && matches!(key, b'p' | b':' | b'a' | b'r' | b't') {
+            self.message = Some(Message::Info("Только чтение вне каталога проекта".into()));
+            return true;
+        }
         if self.prompt.is_some() {
             match key {
                 8 | 127 => {
@@ -583,8 +599,7 @@ impl Browser {
                                 else {
                                     return Err(Failure::request("Нет предпросмотра очереди"));
                                 };
-                                add.confirmation =
-                                    Some(change.data["confirmation"].as_str().unwrap().into());
+                                add.confirmation = change.data.confirmation.clone();
                                 self.page = Page::Preview(
                                     super::plan::addition(&change),
                                     Box::new(add),
@@ -696,9 +711,16 @@ impl Browser {
                 if let Page::Question(Some(request)) = &self.page
                     && let Some(question) = s.show(request)
                 {
-                    if key == b't' && question["kind"] == "question" {
+                    if key == b't'
+                        && matches!(question.request.kind, crate::app::RequestKind::Question)
+                    {
                         self.prompt = Some(Prompt::Text(request.clone()));
-                    } else if key != b't' && question["kind"] == "approval" {
+                    } else if key != b't'
+                        && matches!(
+                            question.request.kind,
+                            crate::app::RequestKind::Approval { .. }
+                        )
+                    {
                         let decision = if key == b'a' { "--approve" } else { "--reject" };
                         self.line = format!("answer {request} {decision}").into_bytes();
                         self.prompt = Some(Prompt::Command(0));

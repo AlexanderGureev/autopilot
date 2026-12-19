@@ -1,9 +1,75 @@
 use std::collections::VecDeque;
 
-use serde_json::{Value, json};
+use super::{
+    Map, Outcome, Status,
+    activity::{Line, Observed},
+    inspection::DiagnosticView,
+};
+use crate::core::Notice;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Entry {
+    Record(Box<EventView>),
+    Activity(Box<Line>),
+}
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum PublicEvent {
+    Full(Event),
+    Result {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+        outcome: Outcome,
+        diagnostics: DiagnosticView,
+    },
+}
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventView {
+    pub cursor: usize,
+    pub time: u64,
+    pub event: PublicEvent,
+    pub changes: Map<Status>,
+    pub actions: Vec<Intent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<Vec<Notice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_known: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_read: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<QuestionEvent>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuestionEvent {
+    pub node_id: String,
+    pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
 
 use super::activity::{Open, Output, Range, Shown, Tail};
-use super::steps::{Attempt, HIDDEN, Source, redact_recovery};
+use super::steps::{Attempt, HIDDEN, Source, visible};
 use super::{Event, Intent, Record, Session};
 
 pub(crate) struct Timeline<'a> {
@@ -15,7 +81,7 @@ pub(crate) struct Timeline<'a> {
 struct Stream<'a> {
     attempt: Attempt<'a>,
     output: Output,
-    pending: VecDeque<Value>,
+    pending: VecDeque<Line>,
     prior: u64,
 }
 
@@ -42,15 +108,15 @@ impl<'a> Stream<'a> {
         }
     }
 
-    fn pop(&mut self, bound: u64) -> Value {
+    fn pop(&mut self, bound: u64) -> Line {
         let mut v = self.pending.pop_front().unwrap();
-        if let Some(time) = v["time"].as_u64() {
+        if let Some(time) = v.time.as_ref().and_then(Observed::get).copied() {
             if time < self.prior || time > bound {
-                v["clockSkew"] = json!(true);
+                v.clock_skew = Some(true);
             }
             self.prior = self.prior.max(time);
-        } else if v["kind"] != "notice" {
-            v["order"] = json!("unknown");
+        } else if v.kind != "notice" {
+            v.order = Some("unknown".into());
         }
         v
     }
@@ -65,10 +131,12 @@ fn result(record: &Record) -> Option<&str> {
     }
 }
 
-fn matches_attempt(record: &Record, key: &str, questions: &[Value]) -> bool {
+fn matches_attempt(record: &Record, key: &str, questions: &[QuestionEvent]) -> bool {
     matches!(&record.event, Event::Admit {attempt_id, ..} | Event::AttemptTimeout{attempt_id,..} if attempt_id == key)
         || result(record) == Some(key)
-        || questions.iter().any(|q| q["attemptId"] == key)
+        || questions
+            .iter()
+            .any(|q| q.attempt_id.as_deref() == Some(key))
         || record.actions.iter().any(|intent| match intent {
             Intent::Start(a) => a.attempt_id == key,
             Intent::Stop { attempt_id } => attempt_id == key,
@@ -76,27 +144,34 @@ fn matches_attempt(record: &Record, key: &str, questions: &[Value]) -> bool {
 }
 
 impl Session {
-    fn question_events(&self) -> Vec<Vec<Value>> {
+    fn question_events(&self) -> Vec<Vec<QuestionEvent>> {
         let mut events = vec![Vec::new(); self.history.len()];
         for (node, questions) in &self.questions {
             for q in questions {
-                let mut address = json!({"nodeId":node,"requestId":q.id});
-                if let Some(id) = &q.attempt {
-                    address["attemptId"] = json!(id);
-                }
+                let mut address = QuestionEvent {
+                    node_id: node.clone(),
+                    request_id: q.id.clone(),
+                    attempt_id: q.attempt.clone(),
+                    status: "opened".into(),
+                    message: None,
+                    subject: None,
+                    revision: None,
+                };
                 if let Some(i) = q.closed {
-                    address["status"] = json!(if q.resolution(self).unwrap().1.is_some() {
-                        "answered"
-                    } else {
-                        "withdrawn"
+                    events[i].push(QuestionEvent {
+                        status: if q.resolution(self).is_some_and(|(_, a)| a.is_some()) {
+                            "answered"
+                        } else {
+                            "withdrawn"
+                        }
+                        .into(),
+                        ..address.clone()
                     });
-                    events[i].push(address.clone());
                 }
-                address["status"] = json!("opened");
-                address["message"] = json!(q.message);
+                address.message = Some(q.message.clone());
                 if let Some((subject, revision)) = &q.approval {
-                    address["subject"] = json!(subject);
-                    address["revision"] = json!(revision);
+                    address.subject = Some(subject.clone());
+                    address.revision = Some(revision.clone());
                 }
                 events[q.index].push(address);
             }
@@ -104,7 +179,7 @@ impl Session {
         events
     }
 
-    pub fn logs(&self, name: &str, limit: usize, timeline: Timeline) -> Result<Vec<Value>, String> {
+    pub fn logs(&self, name: &str, limit: usize, timeline: Timeline) -> Result<Vec<Line>, String> {
         let attempts = self.attempts();
         let (job, ids) = match self.selection(name) {
             Ok(selection) => selection,
@@ -171,8 +246,8 @@ impl Session {
         let mut rows = tail.rows();
         let mut git = Vec::new();
         rows.retain_mut(|row| {
-            let id = row["attemptId"].as_str().unwrap();
-            if row["source"] == "git" {
+            let id = row.attempt_id.as_str();
+            if row.source.as_deref() == Some("git") {
                 git.push(id.to_owned());
                 if git.len() > 1 {
                     return false;
@@ -180,12 +255,15 @@ impl Session {
             }
             let (directory, rejection, shown) = logs.get_mut(id).unwrap();
             shown.present(row, *rejection);
-            row["directory"] = json!(directory);
+            row.directory = directory.map(str::to_owned);
             true
         });
         if git.len() > 1 {
-            let note = rows.iter_mut().find(|v| v["source"] == "git").unwrap();
-            note["attemptIds"] = json!(git);
+            let note = rows
+                .iter_mut()
+                .find(|v| v.source.as_deref() == Some("git"))
+                .unwrap();
+            note.attempt_ids = Some(git);
         }
         Ok(rows)
     }
@@ -195,7 +273,7 @@ impl Session {
         filter: Option<&str>,
         since: usize,
         timeline: Option<Timeline>,
-        mut emit: impl FnMut(Value) -> bool,
+        mut emit: impl FnMut(Entry) -> bool,
     ) {
         let questions = self.question_events();
         let run = self.history.iter().find_map(|r| match &r.event {
@@ -221,45 +299,90 @@ impl Session {
             if filter.is_some_and(|key| !matches_attempt(r, key, &questions[index])) {
                 continue;
             }
-            let mut data = json!(r);
-            data["cursor"] = json!(index + 1);
-            if let Some(id) = result(r)
-                && self.state.expired(id)
+            if let Some(t) = &timeline
+                && !drain(
+                    &mut streams,
+                    index,
+                    r.time,
+                    result(r),
+                    t.live,
+                    &mut |line| emit(Entry::Activity(Box::new(line))),
+                )
             {
-                data["stopReason"] = json!("attempt_timeout");
-                data["resultKnown"] = json!(data["event"]["outcome"]["status"] != "unknown");
-                data["nextRead"] = json!(["inspect", "--run", run, "--attempt", id, "--json"]);
+                return;
             }
-            if r.event == Event::Cancel {
-                data["reason"] = json!("run abandoned");
-            }
-            if let Some(t) = &timeline {
-                if !drain(&mut streams, index, r.time, result(r), t.live, &mut emit) {
-                    return;
+            let mut hidden = false;
+            let stop = result(r).filter(|id| self.state.expired(id));
+            let mut result_known = None;
+            let event = match &r.event {
+                Event::Finished {
+                    attempt_id,
+                    outcome,
+                    diagnostics,
                 }
-                if !questions[index].is_empty() {
-                    data["questions"] = json!(questions[index]);
-                }
-
-                let mut hidden = false;
-                if let Some(d) = data["event"]
-                    .get_mut("diagnostics")
-                    .and_then(Value::as_object_mut)
-                {
-                    hidden = result(r).is_some_and(|id| agents.contains(id))
-                        && (d["stderr"] != "" || d.contains_key("stderrTail"));
-                    for key in ["stdout", "stderr", "stdoutTail", "stderrTail"] {
-                        d.remove(key);
+                | Event::Reconciled {
+                    attempt_id,
+                    outcome,
+                    diagnostics,
+                } => {
+                    result_known = stop.map(|_| !matches!(outcome, Outcome::Unknown { .. }));
+                    if timeline.is_some() {
+                        hidden = agents.contains(attempt_id)
+                            && (!diagnostics.stderr.is_empty()
+                                || diagnostics.stderr_tail.is_some());
+                        PublicEvent::Result {
+                            kind: if matches!(r.event, Event::Finished { .. }) {
+                                "finished"
+                            } else {
+                                "reconciled"
+                            }
+                            .into(),
+                            attempt_id: attempt_id.clone(),
+                            outcome: outcome.clone(),
+                            diagnostics: DiagnosticView::new(diagnostics, false, false),
+                        }
+                    } else {
+                        PublicEvent::Full(r.event.clone())
                     }
                 }
-                for action in data["actions"].as_array_mut().unwrap() {
-                    hidden |= redact_recovery(action);
-                }
-                if hidden {
-                    data["notice"] = json!(HIDDEN);
-                }
-            }
-            if !emit(data) {
+                _ => PublicEvent::Full(r.event.clone()),
+            };
+            let actions = r
+                .actions
+                .iter()
+                .map(|intent| match intent {
+                    Intent::Start(a) if timeline.is_some() => {
+                        hidden |= a.recovery.iter().any(|r| r.get("stderr").is_some());
+                        Intent::Start(Box::new(visible(a)))
+                    }
+                    _ => intent.clone(),
+                })
+                .collect();
+            let data = EventView {
+                cursor: index + 1,
+                time: r.time,
+                event,
+                actions,
+                changes: r.changes.clone(),
+                notifications: (!r.notifications.is_empty()).then(|| r.notifications.clone()),
+                reason: (r.event == Event::Cancel).then(|| "run abandoned".into()),
+                stop_reason: stop.map(|_| "attempt_timeout".into()),
+                result_known,
+                next_read: stop.zip(run).map(|(id, run)| {
+                    vec![
+                        "inspect".into(),
+                        "--run".into(),
+                        run.clone(),
+                        "--attempt".into(),
+                        id.into(),
+                        "--json".into(),
+                    ]
+                }),
+                questions: (timeline.is_some() && !questions[index].is_empty())
+                    .then(|| questions[index].clone()),
+                notice: hidden.then(|| HIDDEN.into()),
+            };
+            if !emit(Entry::Record(Box::new(data))) {
                 return;
             }
         }
@@ -270,7 +393,7 @@ impl Session {
                 u64::MAX,
                 None,
                 t.live,
-                &mut emit,
+                &mut |line| emit(Entry::Activity(Box::new(line))),
             );
         }
     }
@@ -284,7 +407,7 @@ fn drain(
     time: u64,
     finishing: Option<&str>,
     live: bool,
-    emit: &mut impl FnMut(Value) -> bool,
+    emit: &mut impl FnMut(Line) -> bool,
 ) -> bool {
     loop {
         let mut choice = None;
@@ -296,7 +419,12 @@ fn drain(
             let Some(v) = stream.pending.front() else {
                 continue;
             };
-            let at = v["time"].as_u64().unwrap_or(stream.prior);
+            let at = v
+                .time
+                .as_ref()
+                .and_then(Observed::get)
+                .copied()
+                .unwrap_or(stream.prior);
             let forced = finishing == Some(&stream.attempt.action.attempt_id);
             if (forced || at <= time) && choice.is_none_or(|(best, _)| at < best) {
                 choice = Some((at, i));
@@ -308,6 +436,49 @@ fn drain(
         };
         if !emit(streams[i].pop(time)) {
             return false;
+        }
+    }
+}
+
+impl EventView {
+    pub fn actions(&self) -> impl Iterator<Item = (&'static str, &str, Option<u64>)> {
+        self.actions.iter().map(|intent| match intent {
+            Intent::Start(a) => ("start", a.attempt_id.as_str(), a.timeout_ms),
+            Intent::Stop { attempt_id } => ("stop", attempt_id.as_str(), None),
+        })
+    }
+}
+impl Event {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ReviewReplacement { .. } => "reviewReplacement",
+            Self::Revise { .. } => "revise",
+            Self::Begin { .. } => "begin",
+            Self::Admit { .. } => "admit",
+            Self::AttemptTimeout { .. } => "attempt_timeout",
+            Self::Pause => "pause",
+            Self::Stop => "stop",
+            Self::Resume => "resume",
+            Self::Wake => "wake",
+            Self::Activity => "activity",
+            Self::Reconciled { .. } => "reconciled",
+            Self::Answer { .. } => "answer",
+            Self::Cancel => "cancel",
+            Self::Finished { .. } => "finished",
+        }
+    }
+}
+impl Outcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fact { .. } => "fact",
+            Self::Completed { .. } => "completed",
+            Self::Unstarted { .. } => "unstarted",
+            Self::Unknown { .. } => "unknown",
+            Self::Lost { .. } => "lost",
+            Self::Failed { .. } => "failed",
+            Self::Blocked { .. } => "blocked",
+            Self::Cancelled => "cancelled",
         }
     }
 }

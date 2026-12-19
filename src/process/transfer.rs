@@ -61,7 +61,7 @@ pub(crate) fn status(
     path: &Path,
     entry: &Entry,
     lease: &File,
-) -> Result<serde_json::Value, String> {
+) -> Result<crate::app::view::Summary, String> {
     let id = entry.address.id.as_str();
     // Only the child needs an inheritable descriptor. Pass the already
     // selected entry so it need not interpret gaps left by later cleanup.
@@ -80,14 +80,19 @@ pub(crate) fn status(
             output.status
         ));
     }
-    let mut reply: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "Некорректный JSON от владельца")?;
-    if reply["version"] != crate::app::JSON_VERSION
-        || reply["command"] != "status"
-        || reply["runId"] != id
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Reply {
+        version: u8,
+        command: String,
+        run_id: String,
+        data: crate::app::view::Summary,
+    }
+    let reply: Reply = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Неизвестная форма сводки от закреплённой сборки")?;
+    if reply.version != crate::app::JSON_VERSION || reply.command != "status" || reply.run_id != id
     {
         return Err("Некорректный ответ владельца".into());
     }
-
-    Ok(reply["data"].take())
+    Ok(reply.data)
 }

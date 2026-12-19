@@ -288,7 +288,7 @@ after=["a","b"]
         )?;
         done(&mut s, "J2/a", ok())?;
         ensure(
-            s.summary("run", true, 1)["waits"]["J2/b"][0]["name"] == "shared"
+            serde_json::json!(s.summary("run", true, 1))["waits"]["J2/b"][0]["name"] == "shared"
                 && s.state.latest("J2/b").is_none(),
             "lost resource lease",
         )?;

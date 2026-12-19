@@ -1,8 +1,9 @@
-mod cleanup;
+pub(crate) mod cleanup;
 pub(crate) mod commands;
 mod examples;
 pub(crate) mod help;
 pub(crate) use cleanup::confirm;
+mod keys;
 mod observation;
 pub(crate) mod plan;
 mod terminal;
@@ -10,8 +11,9 @@ pub(crate) mod watch;
 
 pub(crate) const ACTIVE_QUEUE: &str = "В начатой очереди после записи работающий ведущий процесс может сразу выдать новые задачи без отдельного run.";
 
+use crate::app::view::Summary;
 use clap::{CommandFactory, Parser, Subcommand};
-use observation::{label, single_line, size};
+use observation::{command_line, label, safe, single_line, size};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -507,7 +509,7 @@ impl Failure {
                         "Недопустимое значение для {arg}. Допустимы {choices}"
                     ));
                 }
-                if command == "wait" && arg.contains("--timeout") {
+                if arg.contains("--timeout") {
                     format!(
                         "Для {arg} требуется положительное целое время, например 30s, 10m или 1h"
                     )
@@ -594,123 +596,79 @@ pub(crate) fn print_result(
         envelope["runId"] = json!(id);
     }
 
-    if matches!(command, "watch" | "events" | "logs") && matches!(result, Ok((_, Value::Null))) {
-        return 0;
-    }
-
     let exit = match result {
-        Ok((code, mut data)) => {
-            if command == "logs"
-                && let Some(id) = run_id.as_deref()
-            {
-                for row in data.as_array_mut().unwrap() {
-                    observation::log(id, row);
+        Ok((_, Value::Null)) => return 0,
+        Ok((code, data)) => {
+            if machine {
+                envelope["data"] = data;
+            } else if let Some(text) = data.as_str() {
+                let text = safe(text);
+                let mut out = std::io::stdout().lock();
+                if !text.is_empty()
+                    && let Err(e) = std::io::Write::write_fmt(
+                        &mut out,
+                        format_args!("{text}{}", if text.ends_with('\n') { "" } else { "\n" }),
+                    )
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    eprintln!("stdout · {e}");
+                    return 1;
                 }
+            } else {
+                print_text(&data, 0);
             }
-
-            if !machine {
-                if command == "clean" && code == 4 {
-                    println!("Очистка отменена.");
-                } else {
-                    print_human(command, &data, run_id.as_deref());
-                }
-            }
-
-            envelope["data"] = data;
             code
         }
         Err(e) => {
             let message = e.message.trim_end();
             if !machine {
-                eprintln!("{message}");
+                eprintln!("{}", safe(message));
             }
             envelope["error"] = json!({"code":e.code,"message":message});
             e.exit
         }
     };
 
-    if machine {
-        println!("{envelope}");
+    if machine
+        && let Err(e) =
+            std::io::Write::write_fmt(&mut std::io::stdout().lock(), format_args!("{envelope}\n"))
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("stdout · {e}");
+        return 1;
     }
     exit
 }
 
-fn print_human(command: &str, data: &Value, run_id: Option<&str>) {
-    if let Some(text) = data.as_str() {
-        println!("{text}");
-        return;
+pub(crate) fn history(data: &crate::app::history::History) -> String {
+    if data.runs.is_empty() {
+        return "Сохранённых запусков нет.".into();
     }
-
-    match command {
-        "clean" => print!("{}", cleanup::render(data, data["dryRun"] == true)),
-        "history" => {
-            let runs = data["runs"].as_array().unwrap();
-            if runs.is_empty() {
-                println!("Сохранённых запусков нет.");
-            }
-            for row in runs {
-                let what = row["workflow"]
-                    .as_str()
-                    .or(row["branch"].as_str())
-                    .or(row["queueWorkspace"].as_str())
-                    .unwrap();
-                let state = row["state"].as_str().unwrap_or("состояние неизвестно");
-                let mut line = format!(
-                    "{}  {}  v{}  {}  {}",
-                    row["runId"].as_str().unwrap(),
-                    what,
-                    row["build"]["version"].as_str().unwrap(),
-                    state,
-                    size(row)
-                );
-                if let Some(reason) = row["reason"].as_str() {
-                    write!(line, "  ·  {reason}").unwrap();
-                }
-                println!("{}", single_line(&line));
-            }
+    let mut text = String::new();
+    for row in &data.runs {
+        let what = row
+            .workflow
+            .as_deref()
+            .or(row.branch.as_deref())
+            .unwrap_or("local");
+        let state = row.state.map_or("состояние неизвестно", |s| s.label());
+        let mut line = format!(
+            "{}  {}  v{}  {}  {}",
+            row.run_id,
+            what,
+            row.build.version,
+            state,
+            size(row.size_bytes)
+        );
+        if let (Some(nodes), Some(attempts)) = (row.nodes, row.attempts) {
+            write!(line, " · шагов {nodes}, попыток {attempts}").unwrap();
         }
-        "update" => {
-            let version = data["version"].as_str().unwrap();
-            if data["changed"] == true {
-                println!(
-                    "Autopilot {} → {version}",
-                    data["previousVersion"].as_str().unwrap()
-                );
-            } else {
-                println!("Autopilot {version} уже установлен. Обновлений нет.");
-            }
+        if let Some(reason) = &row.reason {
+            write!(line, "  ·  {reason}").unwrap();
         }
-        "status" if data["state"] == "absent" => println!("Сохранённых запусков нет."),
-        "run" | "resume" | "stop" | "status" | "queue" | "wait" | "pause" => {
-            let status = data.get("status").unwrap_or(data);
-            let mut text = format!(
-                "{}\n",
-                summary(status, matches!(command, "status" | "queue" | "wait"))
-            );
-
-            if let Some(id) = run_id
-                && let Some(outputs) = data["state"]["result"]["outputs"].as_object()
-            {
-                let job = data["plan"]["jobId"].as_str().unwrap();
-                append_outputs(&mut text, outputs, job, id);
-            }
-            if command == "run" && terminal::interactive(false) {
-                text.retain(|c| c == '\n' || !c.is_control());
-                terminal::report(&text);
-            } else {
-                print!("{text}");
-            }
-        }
-        "logs" => {
-            eprintln!("Команды и сообщения могут содержать секреты.");
-            for row in data.as_array().unwrap() {
-                println!("{}", observation::line(row));
-            }
-        }
-        "inspect" => println!("{}", observation::inspect(data, run_id.unwrap())),
-        "simulate" => print_simulation(data),
-        _ => print_text(data, 0),
+        writeln!(text, "{}", single_line(&line)).unwrap();
     }
+    text
 }
 
 pub(crate) fn answer(
@@ -722,12 +680,15 @@ pub(crate) fn answer(
     use crate::app::view::AfterAnswer;
 
     let mut text = format!("Ответ {request} записан.");
+    if !result.replacements.is_empty() {
+        let jobs = result
+            .replacements
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(text," Одобрены отзывы {jobs}. Повторите add --replace для каждого файла. До замены resume отменит согласие.").unwrap();
+    }
     match result.next {
-        AfterAnswer::Replace(job) => write!(
-            text,
-            " Отзыв {job} одобрен. Повторите add --replace. До замены resume отменит согласие."
-        )
-        .unwrap(),
         AfterAnswer::Questions(count) => {
             write!(text, " Осталось вопросов: {count}.").unwrap();
             if watch {
@@ -755,13 +716,13 @@ pub(crate) fn answer(
 
 fn append_outputs(
     text: &mut String,
-    outputs: &serde_json::Map<String, Value>,
+    outputs: &crate::app::Map<crate::app::Material>,
     job: &str,
     run_id: &str,
 ) {
     let mut shortened = false;
     for (name, material) in outputs {
-        let value = material["value"].to_string();
+        let value = material.value.to_string();
         if let Some((end, _)) = value.char_indices().nth(80) {
             writeln!(text, "  {name} = {}…", &value[..end]).unwrap();
             shortened = true;
@@ -779,103 +740,101 @@ fn append_outputs(
     }
 }
 
-fn print_simulation(data: &Value) {
-    if let Some(name) = data["scenario"].as_str() {
-        println!("✓ Сценарий {name} пройден  ·  seed {}", data["seed"]);
-        return;
-    }
-
-    println!(
-        "Симуляция {}  ·  программы не запускались",
-        data["plan"]["workflow"].as_str().unwrap()
-    );
-
-    let waiting = &data["waitingFor"];
-    if let Some(node) = waiting["action"]["nodeId"].as_str() {
-        println!(
-            "Шаг {node} ждёт результата программы ({})",
-            waiting["expected"].as_str().unwrap()
-        );
-    } else {
-        let result = &data["state"]["result"];
-        let outcome = result["reason"]
-            .as_str()
-            .or_else(|| result["status"].as_str());
-        println!("{}", outcome.unwrap());
-    }
-}
-
-fn summary(data: &Value, full: bool) -> String {
-    let mut text = if full || data["gitResult"].is_object() {
+fn summary(data: &Summary, full: bool) -> String {
+    let mut text = if full || data.git_result.is_some() {
         observation::header(data)
     } else {
         String::new()
     };
-    text.push_str(&label(&data["progress"]));
-    if data["queueWorkspace"].is_null() {
-        write!(text, "  ·  {}", data["workflow"].as_str().unwrap()).unwrap();
+    text.push_str(&label(&data.progress));
+    if data.advice.queue_workspace.is_none() {
+        write!(text, "  ·  {}", data.workflow).unwrap();
     }
-    if let Some(version) = data["build"]["version"].as_str() {
-        write!(text, "  ·  v{version}").unwrap();
+    if let Some(build) = &data.build {
+        write!(text, "  ·  v{}", build.version).unwrap();
     }
-
-    let counts = &data["counts"];
+    let counts = &data.counts;
     write!(
         text,
         "\nЗавершено шагов {} из {}  ·  {}",
-        counts["succeeded"],
-        counts["nodes"],
-        observation::issued(&counts["attempts"])
+        counts.succeeded,
+        counts.nodes,
+        observation::issued(counts.attempts)
     )
     .unwrap();
-
-    if !data["queueWorkspace"].is_null() {
-        for job in ["jobs", "audits"]
-            .into_iter()
-            .flat_map(|key| data[key].as_array().into_iter().flatten())
-        {
+    if data.advice.queue_workspace.is_some() {
+        for job in data.jobs.iter().chain(&data.audits) {
             write!(
                 text,
                 "\n{}  {}  {}",
-                job["jobId"].as_str().unwrap(),
-                job["workflow"].as_str().unwrap(),
-                if job["progress"] == data["progress"] {
-                    label(&json!({"kind":job["progress"]["kind"]}))
-                } else {
-                    label(&job["progress"])
-                }
+                job.job_id,
+                job.workflow,
+                label(&job.progress)
             )
             .unwrap();
-            for field in ["priority", "spec", "dependencies", "group"] {
-                if job[field].is_null()
-                    || job[field].as_array().is_some_and(Vec::is_empty)
-                    || field == "priority"
-                        && data["jobs"].as_array().is_some_and(|jobs| jobs.len() == 1)
-                {
-                    continue;
-                }
-                write!(text, "  {field}={}", job[field]).unwrap();
+            if let Some(g) = job.generation {
+                write!(text, "  поколение {g}").unwrap();
+            }
+            if let Some(n) = job.priority {
+                write!(text, "  приоритет {n}").unwrap();
+            }
+            if let Some(id) = &job.spec {
+                write!(text, "  spec {id}").unwrap();
+            }
+            if !job.dependencies.is_empty() {
+                write!(
+                    text,
+                    "  зависимости {}",
+                    job.dependencies
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .unwrap();
+            }
+            if let Some(group) = &job.group {
+                write!(text, "  аудит {}", group.join(", ")).unwrap();
+            }
+            if let Some(v) = &job.accepted {
+                write!(text, "\n{}", observation::candidate(v, 3, false)).unwrap();
             }
         }
+        if !data.order.is_empty() {
+            write!(text, "\nПорядок интеграции  {}", data.order.join(" → ")).unwrap();
+        }
     }
-
     if full {
         observation::activity(&mut text, data);
     }
-
-    for item in data["notifications"].as_array().into_iter().flatten() {
-        if item["delivery"]["status"] != "delivered" {
+    for artifact in &data.artifacts {
+        write!(
+            text,
+            "\n{}.{} v{} · SHA-256 {}",
+            artifact.job_id, artifact.name, artifact.version, artifact.sha256
+        )
+        .unwrap();
+        if let Some(path) = &artifact.path {
+            write!(text, "  {path}").unwrap();
+        }
+        if let Some(run) = &data.run_id {
+            write!(text, " → ap inspect {} --run {run}", artifact.job_id).unwrap();
+        }
+    }
+    for item in &data.notifications {
+        if !matches!(item.delivery, crate::app::Delivery::Delivered) {
             write!(
                 text,
                 "\n! notification {} #{} {}",
-                item["channel"], item["cursor"], item["delivery"]
+                item.channel,
+                item.cursor,
+                json!(item.delivery)
             )
             .unwrap();
         }
     }
-
-    observation::next(&mut text, data);
-    observation::safe(&text)
+    observation::next(&mut text, &data.advice);
+    safe(&text)
 }
 
 fn print_text(data: &Value, depth: usize) {
@@ -884,6 +843,7 @@ fn print_text(data: &Value, depth: usize) {
     match data {
         Value::Object(fields) => {
             for (name, value) in fields {
+                let name = single_line(name);
                 if value.is_object() || value.is_array() {
                     println!("{indent}{name}");
                     print_text(value, depth + 1);
@@ -900,17 +860,9 @@ fn print_text(data: &Value, depth: usize) {
                 print_text(item, depth);
             }
         }
-        Value::String(s) => println!("{indent}{s}"),
+        Value::String(s) => println!("{indent}{}", safe(s)),
         _ => println!("{indent}{data}"),
     }
-}
-
-fn command_line(argv: &[String]) -> String {
-    if argv.iter().any(|arg| arg.contains(char::is_control)) {
-        return format!("{argv:?}");
-    }
-
-    shlex::try_join(argv.iter().map(String::as_str)).unwrap()
 }
 
 pub(crate) fn connected() -> Result<bool, Failure> {
@@ -926,28 +878,23 @@ pub(crate) fn connected() -> Result<bool, Failure> {
         .map_err(|e| Failure::execution("output", e.to_string()))
 }
 
-pub(crate) fn stream(
+pub(crate) fn stream<T: serde::Serialize>(
     command: &str,
     run: &str,
     machine: bool,
-    write: impl FnOnce(&mut dyn FnMut(Value) -> bool) -> Result<(), Failure>,
+    render: impl Fn(&T) -> String,
+    write: impl FnOnce(&mut dyn FnMut(T) -> bool) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     use std::io::{self, Write};
 
     let mut out = io::stdout().lock();
     let mut error = None;
-    if command == "logs" && !machine {
-        eprintln!("Команды и сообщения могут содержать секреты.");
-    }
-    write(&mut |mut data| {
-        if command == "logs" {
-            observation::log(run, &mut data);
-        }
+    write(&mut |data| {
         let line = if machine {
             json!({"version":crate::app::JSON_VERSION,"command":command,"runId":run,"data":data})
                 .to_string()
         } else {
-            observation::line(&data)
+            render(&data)
         };
         match writeln!(out, "{line}") {
             Ok(()) => true,

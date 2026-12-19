@@ -33,7 +33,7 @@ struct Simulation {
     replies: Map<Reply>,
     programs: Map<String>,
     pending: BTreeMap<(u64, String), Event>,
-    missing: Option<Value>,
+    missing: Option<Expected>,
     run_id: String,
     receipts: Map<Event>,
     submitted: Vec<String>,
@@ -90,10 +90,15 @@ impl Runtime for Simulation {
         self.submitted.push(action.attempt_id.clone());
         let request = protocol::request(&site.workspace, &self.run_id, action);
         let Some(reply) = self.replies.remove(&action.node_id) else {
-            self.missing.get_or_insert_with(||json!({"action":action,
-                "expected": if request.is_some(){"external response and exit code"}else{"exit code, stdout and stderr"},
-                "outputs":action.assignment.outputs}));
-
+            self.missing.get_or_insert_with(|| Expected {
+                action: action.clone(),
+                expected: if request.is_some() {
+                    "external response and exit code"
+                } else {
+                    "exit code, stdout and stderr"
+                },
+                outputs: action.assignment.outputs.clone(),
+            });
             return Ok(());
         };
 
@@ -196,7 +201,18 @@ fn cancelled(attempt: &str) -> Event {
     }
 }
 
-pub(crate) fn preview(plan: Plan, run_id: String) -> Result<(u8, Value), crate::app::Error> {
+#[derive(serde::Serialize)]
+struct Expected {
+    action: crate::app::Action,
+    expected: &'static str,
+    outputs: crate::app::Values,
+}
+
+pub(crate) fn preview(
+    plan: Plan,
+    run_id: String,
+    machine: bool,
+) -> Result<(u8, Value), crate::app::Error> {
     let mut simulation = Simulation {
         run_id,
         ..Default::default()
@@ -204,6 +220,21 @@ pub(crate) fn preview(plan: Plan, run_id: String) -> Result<(u8, Value), crate::
     let mut session = Session::new(plan);
     simulation.begin(&mut session)?;
 
+    if !machine {
+        let mut text = format!(
+            "Симуляция {}  ·  программы не запускались",
+            session.plan.workflow
+        );
+        if let Some(waiting) = simulation.missing {
+            text.push_str(&format!(
+                "\nШаг {} ждёт результата программы ({})",
+                waiting.action.node_id, waiting.expected
+            ));
+        } else {
+            text.push_str(&format!("\n{}", session.state.result().label()));
+        }
+        return Ok((session.exit_code(), Value::String(text)));
+    }
     let mut report = session.report();
     report["waitingFor"] = json!(simulation.missing);
 
@@ -381,4 +412,16 @@ fn missing_output() -> crate::app::events::Timeline<'static> {
         live: false,
         open: |_, _, _| Err("нет материалов".into()),
     }
+}
+
+// Exercise the schema shipped by get, including the same outer envelope as the CLI.
+fn public(command: &str, data: impl serde::Serialize) -> Result<Value, String> {
+    let schema = crate::app::schema::result(command).ok_or("missing result schema")?;
+    let result =
+        json!({"version":crate::app::JSON_VERSION,"command":command,"runId":"run","data":data});
+    jsonschema::validator_for(&schema)
+        .map_err(|e| e.to_string())?
+        .validate(&result)
+        .map_err(|e| format!("{command} {}: {e}", e.instance_path()))?;
+    Ok(result["data"].clone())
 }

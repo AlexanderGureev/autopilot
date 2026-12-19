@@ -35,6 +35,111 @@ const EXAMPLES: &[Example] = &[
         "workflows/checks.toml",
     ),
     example!(
+        "developer",
+        "examples/developer",
+        "Один граф для ручного prompt и текстов, ревью и сдача по спеке",
+        "ap add --workflow developer --input prompt=Manual --dry-run",
+        r#"Нужны Git с настроенными user.name и user.email, /bin/sh, /usr/bin/cmp, /usr/bin/env и Python 3. Сохраните файлы с их путями в пустой папке.
+  chmod +x bin/check bin/describe bin/review
+  git init -b main
+  git add .
+  git commit -m Example
+  ap add --workflow developer --input prompt=Manual
+  ap add --source prompts label.txt
+  ap plan
+  ap run
+  ap inspect J1 --json
+  ap inspect J2 --json
+В result.outputs.title.value ожидаются Manual и Prepare a label. Пустой prompt отклоняется, проверьте ap get workflows developer. Для доставки скриптом без агента в отдельной папке пройдите ap get examples generate.
+Дальше только по поручению с настроенным Codex CLI, каждый опыт начинайте на исходной ветке без применения результата предыдущего.
+  ap add --workflow develop --input 'prompt=Create label.txt with one line Ready and LF'
+  ap run
+В reviewed тот же автор и доставка с отдельной проверкой перед verify. Попросите сначала черновик. Проверка возвращает замечание, затем принимает Ready после одной доработки.
+  ap add --workflow reviewed --input 'prompt=First write Draft and LF to label.txt. On repair follow the reviewer.'
+  ap plan --graph
+  ap run
+  ap inspect J1/review
+Для implement проверьте перенос неизменённой постановки и лога completed в spec/archive. Вопрос касается пункта 1 и конкретной версии.
+  ap add --source tasks 010
+  ap run
+  ap inbox
+  ap show Q
+После проверки выберите ap answer Q --approve или --reject, заменив Q идентификатором. При необходимости выполните ap resume. ap status покажет SHA. До clean сохраните нужные коммиты по инструкции generate."#,
+        "autopilot.toml",
+        "bin/check",
+        "bin/describe",
+        "bin/review",
+        "prompts/label.txt",
+        "spec/actual/010-label.md",
+        "workflows/developer.toml",
+        "workflows/reviewed.toml",
+    ),
+    example!(
+        "research",
+        "examples/research",
+        "Два анализа одного документа, согласование версии и экспорт без Git",
+        "ap add monday.txt --dry-run",
+        r#"Нужны /usr/bin/env и Python 3. Сохраните файлы с их путями в отдельной папке.
+  chmod +x bin/analyse
+  ap available
+  ap add monday.txt --dry-run
+  ap add monday.txt
+  ap plan --graph
+  ap run
+  ap inbox
+  ap show Q
+Q — requestId из inbox. Независимые words и lines читают один текст. combine ждёт оба числа. Сверьте редакцию отчёта с владельцем. Ожидаются Words: 6 и Lines: 2. Отказ через ap answer Q --reject удержит экспорт. Для пересмотра выполните ap resume и заново проверьте вопрос.
+  ap answer Q --approve
+  ap resume
+  ap inspect J1
+Скопируйте файл report по пути из inspect до clean. Экспорт читает только approve.subject. Повторите с tuesday.txt в новой очереди, ожидаются 3 слова и 1 строка. Для пустого файла add отклонит вход, исправьте текст и повторите предпросмотр."#,
+        "autopilot.toml",
+        "bin/analyse",
+        "inbox/monday.txt",
+        "inbox/tuesday.txt",
+        "workflows/research.toml",
+    ),
+    example!(
+        "drawings",
+        "examples/drawings",
+        "Реестр SVG и PDF с отдельными отчётами без Git",
+        "ap add plan.svg --dry-run",
+        r#"Нужны /usr/bin/env, Python 3 и cp. Сохраните файлы с их путями в пустой папке.
+  chmod +x bin/inventory
+  ap available
+  ap add plan.svg
+  ap add plan.pdf
+  ap add section.pdf --after J1
+  ap plan
+  ap run
+  ap inspect J1
+  ap inspect J2
+  ap inspect J3/inventory
+В J1 и J2 программа пишет одно имя report.json в разные рабочие папки. Файлы содержат имя, тип, размер в байтах и SHA-256 оригинала. Сохраните каждый до clean через cp ПУТЬ ИЗБРАННОЕ_ИМЯ, например plan-svg.json и plan-pdf.json. Откройте копии текстовым редактором. --after задаёт порядок без передачи результата.
+J3 отклонит повреждённый section.pdf даже при exit 0. Скрипт проверяет расширение и начальную и конечную метки. Полная валидация PDF и анализ чертежа не выполняются.
+  ap stop --run ID
+  ap status --run ID
+  cp repair/section.pdf inbox/section.pdf
+  ap add section.pdf --replace --dry-run
+  ap add section.pdf --replace
+  ap inbox --run ID
+  ap show Q --run ID
+Подставьте runId и requestId. Убедитесь, что исполнитель остановлен, проверьте последствия и прежнюю ревизию. При неизвестном исходе сначала нужна сверка. Для отзыва replace-assignment с согласия владельца выполните
+  ap answer Q --run ID --approve
+  ap add section.pdf --replace
+  ap plan
+  ap resume --run ID
+  ap inspect J3 --run ID
+Поколение J3 изменится, процесс и зависимость от J1 сохранятся. Скопируйте третий отчёт. Разрешение на повтор прежнего действия — другой вопрос. Вызов resume до записи замены отменит отзыв."#,
+        "autopilot.toml",
+        "bin/inventory",
+        "inbox/plan.pdf",
+        "inbox/plan.svg",
+        "inbox/section.pdf",
+        "repair/section.pdf",
+        "workflows/drawings.toml",
+    ),
+    example!(
         "documents",
         "examples/documents",
         "Файлы из inbox и сохраняемый выход document без Git и моделей",
@@ -65,8 +170,29 @@ const EXAMPLES: &[Example] = &[
         "examples/generate",
         "Проверенный коммит запуска без моделей и навыков",
         "ap add --workflow generate --dry-run",
-        r#"Сохраните файлы в пустом репозитории Git. Выполните chmod +x tools/check tools/generate и зафиксируйте файлы. Для создания результата выполните ap add --workflow generate, ap plan и ap run. Вариант review вместо generate запрашивает решение по кандидату. Проверьте ap inbox и ap show Q, передайте решение через ap answer Q и при необходимости ap resume.
-В ap status видны SHA и git diff. До clean сохраните результат через git branch ИМЯ ИТОГОВЫЙ_SHA. Для просмотра используйте git switch --detach ИТОГОВЫЙ_SHA. Вернитесь на свою ветку, проверьте git status и HEAD. На чистой ветке примените git merge --ff-only ИТОГОВЫЙ_SHA. При расхождении историй объедините и проверьте новую версию самостоятельно."#,
+        r#"Нужны Git с настроенными user.name и user.email, /bin/sh и /usr/bin/cmp. В отдельной папке сохраните файлы с их путями.
+  chmod +x tools/check tools/generate
+  git init -b main
+  git add .
+  git commit -m Example
+  ap add --workflow generate
+  ap plan
+  ap run
+  ap status
+  ap inspect J1
+Ожидается новый result.txt со строкой Generated by the project. Если проверка отклонит текст, откройте ap inspect J1/ship/verify и проверьте права скриптов. В status сравните A с результатом, в inspect — вклад задания. Выполните показанную команду diff в каталоге проекта.
+Второй вариант раскрывает git-delivery в явные шаги и добавляет approval. Сохраните первую версию отдельной веткой до clean. Вместо SHA используйте полный resultSha.
+  git branch saved SHA
+  ap add --workflow review
+  ap plan --graph
+  ap run
+  ap inbox
+  ap show Q
+Сверьте baseSha, candidateSha и статистику. Владелец выбирает ap answer Q --approve или --reject. Подставьте requestId из inbox. При необходимости выполните ap resume. После принятия возьмите новый SHA из ap status.
+  git branch --show-current
+  git rev-parse HEAD
+  git status --short
+Только для чистой выбранной ветки после сверки выполните git merge --ff-only SHA. При расхождении сохраните коммит отдельной веткой и проверьте совмещение отдельно."#,
         "autopilot.toml",
         "workflows/generate.toml",
         "workflows/review.toml",

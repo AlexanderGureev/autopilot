@@ -2,6 +2,10 @@
 import hashlib
 import json
 import os
+import pty
+import select
+import termios
+import time
 from pathlib import Path
 import shutil
 import signal
@@ -61,6 +65,62 @@ def edit(path, old, new):
 def request(rid):
     [item] = ap("inbox", "--run", rid)["data"]
     return ap("show", item["requestId"], "--run", rid)["data"]
+
+
+# Only a real PTY shows clipping and mode restoration across a decision.
+def compare_screen(rid, q):
+    pair = q["delivery"]
+    saved = ap("status", "--run", rid)["data"]
+    assert ap("inspect", q["jobId"], "--run", rid)["data"]["delivery"] == pair
+    expected = [pair["baseSha"][:8], pair["candidateSha"][:8]]
+    if pair["filesChanged"] is not None:
+        expected.append(f'Файлов {pair["filesChanged"]} · +{pair["additions"]} −{pair["deletions"]}')
+    else:
+        expected.append("Статистика недоступна")
+    text = subprocess.check_output([cli, "show", q["requestId"], "--run", rid], env=env, cwd=root).decode()
+    assert all(word in text for word in expected)
+    assert "diff --git" not in text and "<<<<<<<" not in text
+    master, slave = pty.openpty()
+    try:
+        termios.tcsetwinsize(slave, (38, 76))
+        mode = termios.tcgetattr(slave)
+        with subprocess.Popen([cli, "watch", "--run", rid], cwd=root, env=dict(env, NO_COLOR="1", TERM="xterm"),
+                              stdin=slave, stdout=slave, stderr=slave) as child:
+            try:
+                def read_until(words):
+                    deadline = time.monotonic() + 12
+                    data = b""
+                    while not all(word.encode() in data for word in words):
+                        ready = select.select([master], [], [], max(0, deadline - time.monotonic()))[0]
+                        assert ready, (words, data[-3000:])
+                        data += os.read(master, 16384)
+                    return data
+                read_until(["WATCH"])
+                os.write(master, b"?")
+                seen = read_until(expected)
+                assert b"diff --git" not in seen and b"<<<<<<<" not in seen
+                termios.tcsetwinsize(slave, (12, 29))
+                os.write(master, b"jj")
+                read_until(["WATCH"])
+                os.write(master, b"q")
+                assert child.wait(timeout=10) == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        # A canonical read clears Darwin's transient PENDIN flag.
+        os.write(master, b"check\n")
+        assert select.select([slave], [], [], 3)[0] and os.read(slave, 128) == b"check\n"
+        assert termios.tcgetattr(slave) == mode
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert ap("status", "--run", rid)["data"]["cursor"] == saved["cursor"]
+    assert question_id(rid) == q["requestId"]
+    return pair
+
+
+def question_id(rid):
+    return ap("inbox", "--run", rid)["data"][0]["requestId"]
 
 
 def approve(rid, a):
@@ -354,15 +414,27 @@ fi
     (tree / report).write_text("+++\nformat=1\nstate='completed'\n+++\nUpdated")
     answer()
     assert request(rid)["subject"] == "recheck-integration"
+    counts = ap("status", "--run", rid)["data"]["counts"]
     (tree / "value").write_text("both")
     answer()
     checked = (home / "verified").read_text().splitlines()
     assert len(checked) == 2 and checked[0] != checked[1]
     q = request(rid)
     assert q["nodeId"] == "J3/approve" and q["inputs"]["subject"]["value"] == checked[-1]
+    current = ap("status", "--run", rid)["data"]["counts"]
+    assert counts["nodes"] == current["nodes"] and current["attempts"] > counts["attempts"]
+    detail = ap("inspect", "J3/candidate", "--run", rid)["data"]
+    attempts = [ap("inspect", "--attempt", key, "--run", rid)["data"]
+                for key in detail["nodes"]["J3/candidate"]["attemptIds"]]
+    versions = [x["delivery"] for x in attempts if x["phase"] == "recheck"]
+    assert [v["candidateSha"] for v in versions] == checked
+    assert versions[0]["stage"] == "historical"
+    prior = compare_screen(rid, q)
+    assert prior["baseSha"] != a and prior["candidateSha"] == checked[-1]
     answer()
     q = request(rid)
     assert q["subject"] == "accept-criteria" and checked[-1] in q["message"]
+    assert compare_screen(rid, q) == prior
     answer("--reject")
     assert ap("status")["data"]["gitResult"]["resultSha"] != checked[-1]
     assert len((home / "authors").read_text().splitlines()) == 2
@@ -372,6 +444,14 @@ fi
     done = answer(code=0)
     b = done["data"]["status"]["gitResult"]["resultSha"]
     assert sorted((home / "authors").read_text().splitlines()) == ["009a", "010", "012"]
+    saved = ap("inspect", "J3", "--run", rid)["data"]["delivery"]
+    assert saved["stage"] == "included"
+    for k in ["candidateSha", "baseSha", "filesChanged", "additions", "deletions", "diff"]:
+        assert saved[k] == prior[k]
+    assert b != checked[-1]
+    git("commit", "--allow-empty", "-qm", "Independent")
+    assert ap("inspect", "J3", "--run", rid)["data"]["delivery"] == saved
+    assert ap("status", "--run", rid)["data"]["gitResult"] == done["data"]["gitResult"]
     for row in items:
         dst = row["path"].replace("/actual/", "/archive/")
         assert git("rev-parse", a + ":" + row["path"]) == git("rev-parse", b + ":" + dst)

@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+inputs = json.load(sys.stdin)["inputs"]
+data = Path(inputs["drawing"]).read_bytes()
+name = inputs["name"]
+if name.lower().endswith(".pdf") and data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF"):
+    kind = "PDF"
+elif name.lower().endswith(".svg") and data.lstrip().startswith(b"<svg ") and data.rstrip().endswith(b"</svg>"):
+    kind = "SVG"
+else:
+    print(json.dumps(dict(status="failed", message=f"Unsupported or damaged file: {name}")))
+    sys.exit(0)
+
+report = dict(name=name, kind=kind, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+Path("report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+print(json.dumps(dict(status="completed", message=kind, outputs={"report": "report.json"})))

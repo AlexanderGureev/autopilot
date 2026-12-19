@@ -22,6 +22,7 @@ struct Client<'a> {
     root: &'a str,
     project: &'a Plan,
     executor: bool,
+    live: bool,
     inventory: Option<&'a Inventory>,
 }
 
@@ -33,6 +34,7 @@ impl<'a> Client<'a> {
             root: &project.workspace,
             project,
             executor: false,
+            live: false,
             inventory: None,
         }
     }
@@ -76,6 +78,25 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
             read: Box::new(move || Ok(Answer::Text(text))),
         }
     };
+
+    let observed_store = RefCell::new(Memory::snapshot(session));
+    let owner = Client {
+        journal: &observed_store,
+        ..cli
+    };
+    let peer = Client {
+        live: true,
+        ..owner
+    };
+    peer.change(None, Change::Pause)?;
+    let Reply::Snapshot(snapshot) = peer.change(None, Change::Resume)? else {
+        return Err("live resume did not return a snapshot".into());
+    };
+    super::public("resume", snapshot)?;
+    let Reply::Report(4, report) = owner.change(None, Change::Abandon)? else {
+        return Err("abandon did not return the final report".into());
+    };
+    super::public("stop", report)?;
 
     let initial = cli.version(ID)?;
     let observed = Some((ID, 0));
@@ -220,12 +241,12 @@ impl Registry for Client<'_> {
     }
 
     fn driver(&self, _: &str) -> Result<Option<()>, String> {
-        Ok(Some(()))
+        Ok((!self.live).then_some(()))
     }
 
     fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
         *session = self.read(id)?;
-        Ok(false)
+        Ok(self.live)
     }
 }
 
@@ -349,8 +370,9 @@ pub(super) fn confirm(
     else {
         return Err("missing preview".into());
     };
+    super::public("add", &preview.data)?;
     let mut add = add;
-    add.confirmation = Some(preview.data["confirmation"].as_str().unwrap().into());
+    add.confirmation = preview.data.confirmation.clone();
     let commit = || Change::Add {
         add: add.clone(),
         preview: false,

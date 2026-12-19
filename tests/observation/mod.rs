@@ -126,9 +126,23 @@ if (mkdir "leader") {
     let both = live["executors"].as_array().unwrap();
     let talk = both
         .iter()
-        .find(|row| row["lastActivity"]["line"] == "first")
+        .find(|row| row["lastActivity"]["kind"] == "stdout")
         .unwrap();
     assert!(talk["lastOutputAt"].is_number());
+    assert!(talk["lastActivity"].get("line").is_none());
+    let detail_for = |row: &Value| {
+        dir.cli(
+            &[
+                "inspect",
+                "--run",
+                id,
+                "--attempt",
+                row["attemptId"].as_str().unwrap(),
+            ],
+            0,
+        )
+    };
+    assert_eq!(detail_for(talk)["data"]["lastActivity"]["line"], "first");
     assert!(
         both.iter()
             .any(|row| row["lastActivity"]["status"] == "pending")
@@ -213,7 +227,7 @@ if (mkdir "leader") {
         .iter()
         .find(|v| v["attemptId"] == key)
         .unwrap();
-    assert_eq!(row["lastActivity"]["line"], "partial");
+    assert_eq!(detail_for(row)["data"]["lastActivity"]["line"], "partial");
     assert_eq!(row["lastActivity"]["time"]["status"], "unknown");
     assert_eq!(unmarked["cursor"], live["cursor"]);
     loop {
@@ -388,7 +402,20 @@ inputs.subject={from="draft.draft"}
     until(|| {
         let state = dir.cli(&["status", "--workflow", "verdict"], 0);
         let current = &state["data"]["executors"][0];
-        current["lastActivity"]["line"] == "fix-this" && current["notice"].is_string()
+        current["lastActivity"]["kind"] == "message"
+            && current["notice"].is_string()
+            && current["lastActivity"].get("line").is_none()
+            && dir.cli(
+                &[
+                    "inspect",
+                    "--run",
+                    state["runId"].as_str().unwrap(),
+                    "--attempt",
+                    "1:check:1",
+                ],
+                0,
+            )["data"]["lastActivity"]["line"]
+                == "fix-this"
     });
     let status = dir.cli(&["status", "--workflow", "verdict"], 0);
     let id = status["runId"].as_str().unwrap();

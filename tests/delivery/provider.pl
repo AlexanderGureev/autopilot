@@ -15,7 +15,11 @@ die if abs_path($q->{workspace}) ne getcwd();
 if ($q->{nodeId}=~m{/candidate$}) {
     my $w=$payload->{work};
     die unless $w->{target} && $w->{source} && $w->{diagnostic};
-    write_file("result.txt", $w->{candidate} ? "one two\n" : "two\n");
+    if (-e "$ENV{HOME}/mixed" && $w->{candidate}) {
+        $result={status=>'blocked',message=>'Please edit result.txt'} unless exists $q->{answer};
+    } else {
+        write_file("result.txt", $w->{candidate} ? "one two\n" : "two\n");
+    }
 }elsif ($q->{nodeId}=~m{/impl$}) {
     my $instruction=$payload->{assignment}->{instruction};
     die unless $instruction=~/request\.inputs\.spec\b/;

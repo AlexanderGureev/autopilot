@@ -1,0 +1,267 @@
+"""Only real files expose lost execute bits, shared report paths and Git attribute lookup."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+cli = Path(sys.argv[1]).resolve()
+repo = Path(__file__).resolve().parents[1]
+
+
+def call(*args, code=0):
+    p = subprocess.run(args, env=env, cwd=project, capture_output=True, timeout=45)
+    assert p.returncode == code, (args, p.returncode, p.stdout[-1400:], p.stderr[-700:])
+    return p.stdout
+
+
+def ap(*args, code=0):
+    return json.loads(call(cli, *args, "--json", code=code))
+
+
+def git(*args):
+    return call("git", *args).decode().strip()
+
+
+def prepare():
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Example")
+    git("config", "user.email", "test@example.invalid")
+    git("add", ".")
+    git("commit", "-qm", "Example")
+    return git("rev-parse", "HEAD")
+
+
+def unpack(name):
+    global project, home, env
+    project = base / name
+    project.mkdir()
+    home = base / ("home-" + name)
+    (home / "bin").mkdir(parents=True)
+    env = dict(HOME=str(home), TMPDIR=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="",
+               PATH=f"{home}/bin:{Path(sys.executable).parent}:/usr/bin:/bin")
+    if name == "empty":
+        return
+    card = ap("get", "examples", name)["data"]
+    for key, value in card["files"].items():
+        path = project / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value.encode())
+        path.chmod(0o644)
+    for line in card["instructions"].splitlines():
+        if line.strip().startswith("chmod +x "):
+            for key in shlex.split(line)[2:]:
+                (project / key).chmod(0o755)
+    for key in card["files"]:
+        path = project / key
+        relative = Path(card["directory"]) / key
+        source = repo / relative
+        assert path.read_bytes() == source.read_bytes(), relative
+        assert path.stat().st_mode == source.stat().st_mode, relative
+        if archive:
+            info = archive.getmember(relative.as_posix())
+            assert info.mode == path.stat().st_mode & 0o777, relative
+            assert archive.extractfile(info).read() == path.read_bytes(), relative
+    assert not (project / ".git").exists()
+    assert not (home / ".local").exists()
+
+
+def question(run):
+    [item] = ap("inbox", "--run", run)["data"]
+    return ap("show", item["requestId"], "--run", run)["data"]
+
+
+def approve(run, q):
+    ap("answer", q["requestId"], "--run", run, "--approve")
+    return ap("resume", "--run", run)["data"]
+
+
+def artifact(job, run):
+    [item] = ap("inspect", job, "--run", run)["data"]["artifacts"]
+    saved = home / (run + "-" + job)
+    shutil.copyfile(item["path"], saved)
+    data = saved.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == item["sha256"]
+    assert len(data) == item["sizeBytes"]
+    return data
+
+
+def research():
+    unpack("research")
+    (project / "inbox/empty.txt").touch()
+    ap("add", "empty.txt", "--dry-run", code=2)
+    for key, words, lines in [("monday", 6, 2), ("tuesday", 3, 1)]:
+        run = ap("add", key + ".txt")["runId"]
+        plan = ap("plan")["data"]
+        assert set(plan["nodes"]["J1/combine"]["needs"]) == {"J1/words", "J1/lines"}
+        ap("run", code=3)
+        q = question(run)
+        report = f"Words: {words}\nLines: {lines}\n"
+        assert q["inputs"]["subject"]["value"] == report
+        assert not ap("status")["data"]["artifacts"]
+        approve(run, q)
+        assert artifact("J1", run) == report.encode()
+    assert not (project / ".git").exists()
+
+
+def drawings():
+    unpack("drawings")
+    run = ap("add", "plan.svg")["runId"]
+    ap("add", "plan.pdf")
+    ap("add", "section.pdf", "--after", "J1")
+    ap("run", code=1)
+    a = ap("inspect", "J3/inventory")["data"]["nodes"]["J3/inventory"]
+    assert a["diagnostics"]["exitCode"] == 0 and a["state"]["status"] == "failed"
+    ap("stop", "--run", run)
+    assert not ap("status")["data"]["executors"]
+    shutil.copyfile(project / "repair/section.pdf", project / "inbox/section.pdf")
+    change = ("add", "section.pdf", "--replace")
+    preview = ap(*change, "--dry-run")["data"]
+    assert preview["change"]["replacement"]["jobId"] == "J3"
+    ap(*change)
+    q = question(run)
+    assert q["subject"] == "replace-assignment" and not q["retry"]
+    ap("answer", q["requestId"], "--run", run, "--approve")
+    ap(*change)
+    job = ap("queue")["data"]["jobs"][2]
+    assert job["generation"] == 1 and job["dependencies"] == ["J1"] and job["workflow"] == "drawings"
+    ap("resume", "--run", run)
+    for job, name in [("J1", "plan.svg"), ("J2", "plan.pdf"), ("J3", "section.pdf")]:
+        data = (project / "inbox" / name).read_bytes()
+        assert json.loads(artifact(job, run)) == dict(name=name, kind=name[-3:].upper(),
+            bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    assert not (project / ".git").exists()
+
+
+def developer():
+    unpack("developer")
+    prepare()
+    ap("add", "--workflow", "developer", "--input", "prompt=", code=2)
+    run = ap("add", "--workflow", "developer", "--input", "prompt=Manual")["runId"]
+    ap("add", "--source", "prompts", "label.txt")
+    assert "gitResult" not in ap("run")["data"]
+    for job, title in [("J1", "Manual"), ("J2", "Prepare a label")]:
+        assert ap("inspect", job, "--run", run)["data"]["result"]["outputs"]["title"]["value"] == title
+    provider = home / "bin/codex"
+    provider.write_text("#!" + sys.executable + "\n" + r'''
+import json, sys
+from pathlib import Path
+if "--help" in sys.argv:
+    print("exec resume SESSION_ID --json --output-schema")
+    sys.exit()
+r = json.load(sys.stdin)["request"]
+if "spec" in r["inputs"]:
+    task = Path(r["inputs"]["spec"])
+    archive = Path("spec/archive")
+    archive.mkdir()
+    task.rename(archive/task.name)
+    (archive/"010-label-log.md").write_text("+++\nformat=1\nstate='completed'\n+++\nChecked label.txt")
+draft = r["inputs"].get("prompt") == "Draft" and not r.get("repair")
+Path("label.txt").write_text("Draft\n" if draft else "Ready\n")
+print(json.dumps(dict(type="thread.started",thread_id="author-session")))
+print(json.dumps(dict(type="item.completed",item=dict(type="agent_message",text='{"status":"completed","message":"ok","outputs":{}}'))))
+print(json.dumps(dict(type="turn.completed")))
+''')
+    provider.chmod(0o755)
+    for workflow, prompt in [("develop", "Ready"), ("reviewed", "Draft")]:
+        ap("add", "--workflow", workflow, "--input", "prompt=" + prompt)
+        result = ap("run")["data"]
+        assert git("show", result["gitResult"]["resultSha"] + ":label.txt") == "Ready"
+        if workflow == "reviewed":
+            assert result["state"]["attempts"]["J1/impl"] == 2
+    run = ap("add", "--source", "tasks", "010")["runId"]
+    ap("run", code=3)
+    q = question(run)
+    assert q["subject"] == "accept-criteria" and "[1]" in q["message"]
+    done = approve(run, q)
+    assert done["gitResult"]["resultSha"] == q["delivery"]["candidateSha"]
+
+
+def compare():
+    unpack("generate")
+    (project / "old name").write_text("same\n")
+    (project / "note").write_text("base\n")
+    (project / "tools/generate").write_text("""#!/bin/sh
+set -eu
+/bin/mv 'old name' 'new name'
+printf 'changed\\n' >note
+printf 'binary\\000text' >binary
+printf 'extra\\n' >'odd
+name'
+printf 'Generated by the project\\n' >result.txt
+""")
+    a = prepare()
+    (project / "draft").write_text("unrelated")
+    for flow in ["generate", "review"]:
+        run = ap("add", "--workflow", flow)["runId"]
+        plan = ap("plan")["data"]
+        assert plan["nodes"]["J1/@base"]["internalTo"] == "J1"
+        graph = call(cli, "plan", "--graph")
+        assert b"<summary>J1/@base " not in graph and b"J1/@base" in graph
+        done = ap("run", code=3 if flow == "review" else 0)["data"]
+        if flow == "review":
+            q = question(run)
+            assert q["delivery"] == ap("inspect", "J1")["data"]["delivery"]
+            assert done["gitResult"]["resultSha"] is None
+            done = approve(run, q)
+        pair = ap("inspect", "J1", "--run", run)["data"]["delivery"]
+        series = done["gitResult"]
+        b = series["resultSha"]
+        assert pair["candidateSha"] == b and git("rev-parse", "HEAD") == a
+        assert pair["baseSha"] == series["baseSha"] == a
+        assert git("worktree", "list").count("\n") == 0
+        assert (project / "draft").read_text() == "unrelated"
+        if series.get("unavailable"):
+            assert pair["filesChanged"] is None and pair["diff"] is None
+            continue
+        args = ["--no-replace-objects", "--attr-source=" + b, "diff", "--no-renames",
+                "--no-ext-diff", "--no-textconv", a, b, "--"]
+        assert shlex.split(pair["diff"]) == ["git", *args] == shlex.split(series["diff"])
+        assert "diff --git" in git(*args)
+        assert "diff --git" not in str(series) + str(pair) + call(cli, "inspect", "J1").decode()
+        def numstat():
+            return call("git", *args[:3], "--numstat", "-z", *args[3:])
+        baseline = numstat()
+        table = [r.split(b"\t", 2) for r in baseline.split(b"\0") if r]
+        assert len(table) == 6 and b"odd\nname" in baseline
+        for result in [pair, series]:
+            assert result["filesChanged"] == len(table)
+            assert result["binaryFiles"] == sum(p == b"-" for p, _, _ in table) == 1
+            assert result["additions"] == sum(int(p) for p, _, _ in table if p != b"-")
+            assert result["deletions"] == sum(int(m) for _, m, _ in table if m != b"-")
+        if flow == "generate":
+            git("branch", "saved", b)
+            git("switch", "-qc", "attributes")
+            (project / ".gitattributes").write_text("note -diff\n")
+            git("add", ".gitattributes")
+            git("commit", "-qm", "attributes")
+            assert "-\t-\tnote" in git("diff", "--numstat", a, b, "--")
+            git("replace", b, a)
+            assert numstat() == baseline
+            assert ap("inspect", "J1", "--run", run)["data"]["delivery"] == pair
+            git("replace", "-d", b)
+            call("git", "merge", "--ff-only", b, code=128)
+            git("switch", "-q", "main")
+        else:
+            (project / "draft").unlink()
+            git("merge", "--ff-only", b)
+            assert git("rev-parse", "HEAD") == b
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp).resolve()
+    archive = tarfile.open(sys.argv[2]) if len(sys.argv) > 2 else None
+    unpack("empty")
+    for name in ap("get", "examples")["data"]:
+        if name not in {"developer", "research", "drawings", "generate"}:
+            unpack(name)
+    research()
+    drawings()
+    developer()
+    compare()
+    print("Examples OK")

@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+import json
+import sys
+
+prompt = json.load(sys.stdin)["inputs"]["prompt"]
+print(json.dumps(dict(status="completed", message="First line", outputs={"title": prompt.splitlines()[0]})))

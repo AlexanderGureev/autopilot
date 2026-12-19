@@ -1,0 +1,38 @@
+version = 1
+inputs = ["prompt"]
+
+[[nodes]]
+id = "impl"
+uses = "prompt.author@1"
+inputs.prompt = { from = "input.prompt" }
+maxRepairs = 1
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
+
+[[nodes]]
+id = "review"
+uses = "review@1"
+check = true
+inputs.subject = { from = "snapshot.tree" }
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+after = ["review"]
+
+[[nodes]]
+id = "candidate"
+uses = "git.candidate@1"
+inputs.source = { from = "verify.commit" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "candidate.commit" }
+
+[outputs]
+commit = { from = "deliver.commit" }

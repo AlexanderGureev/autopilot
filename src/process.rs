@@ -63,6 +63,7 @@ struct Running {
     provider: Option<Provider>,
     expected: Option<String>,
     workspace: PathBuf,
+    conflict: Option<(Vec<String>, Result<String, String>)>,
     store: PathBuf,
     artifacts: Vec<String>,
     _copies: files::Copies,
@@ -232,6 +233,16 @@ impl Running {
             timeout_ms: action.timeout_ms,
             directory,
             provider,
+            conflict: action
+                .work
+                .as_ref()
+                .filter(|w| w.resolving() && !w.conflicts.is_empty())
+                .map(|w| {
+                    (
+                        w.conflicts.clone(),
+                        crate::app::materials::conflict_version(&workspace, &w.conflicts),
+                    )
+                }),
             workspace,
             store,
             artifacts,
@@ -432,6 +443,14 @@ impl Running {
         self.stderr.rewind()?;
 
         let mut diagnostics = Diagnostics {
+            conflict_versions: self.conflict.take().map(|(paths, before)| {
+                before.and_then(|b| {
+                    Ok([
+                        b,
+                        crate::app::materials::conflict_version(&self.workspace, &paths)?,
+                    ])
+                })
+            }),
             duration_ms: self.elapsed_ms(),
             exit_code: if started { status.code() } else { None },
             program_start: Some(if started {
@@ -547,9 +566,13 @@ impl Running {
         }
 
         if let Some(tools) = self.tools.take()
-            && let Event::Finished { outcome, .. } = &mut event
+            && let Event::Finished {
+                outcome,
+                diagnostics,
+                ..
+            } = &mut event
         {
-            tools.check(outcome);
+            tools.check(outcome, diagnostics);
         }
 
         Ok(event)

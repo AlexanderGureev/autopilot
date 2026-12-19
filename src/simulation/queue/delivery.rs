@@ -439,6 +439,95 @@ fn returns(seed: u64) -> Result<(), String> {
 }
 
 fn verdicts(seed: u64) -> Result<(), String> {
+    let chain = REVIEW.replace(
+        r#"after = ["approve"]"#,
+        r#"after = ["again"]
+
+[[nodes]]
+id = "again"
+uses = "project.approve@1"
+inputs.subject = { from = "approve.subject" }
+inputs.question = { value = "Confirm?" }"#,
+    );
+    let project = catalog(PROJECT_EDIT, &chain, &[])?;
+    let mut approvals = begin(&project, manual())?;
+    settle(&mut approvals, seed)?;
+    answer(&mut approvals, Answer::Approve)?;
+    settle(&mut approvals, seed)?;
+    let key = approvals
+        .state
+        .requests()
+        .keys()
+        .next()
+        .ok_or("missing second approval")?;
+    let shown = approvals
+        .show(key)
+        .unwrap()
+        .delivery
+        .ok_or("no delivery from forwarded input")?;
+    ensure(
+        shown.stage == crate::app::delivery::Stage::Waiting,
+        "forwarded approval not waiting",
+    )?;
+    answer(&mut approvals, Answer::Reject)?;
+    ensure(
+        approvals
+            .inspect("J1", "run", false)?
+            .delivery
+            .is_some_and(|d| d.stage == crate::app::delivery::Stage::Rejected),
+        "forwarded rejection lost",
+    )?;
+    let key = shown.attempt_id.ok_or("missing confirmed attempt")?;
+    send(&mut approvals, Event::Stop)?;
+    super::change(
+        &mut approvals,
+        &project,
+        crate::app::Edit::Remove {
+            key: "J1".into(),
+            abandon: true,
+        },
+    )?;
+    let past = approvals.inspect_attempt(&approvals.attempt(&key)?, "run", false, approvals.time());
+    ensure(
+        past.delivery.is_some_and(|v| {
+            v.stage == crate::app::delivery::Stage::Historical
+                && v.comparison == shown.comparison
+                && v.candidate_sha == shown.candidate_sha
+        }),
+        "removed candidate lost its comparison",
+    )?;
+
+    let c = catalog(PROJECT_EDIT, GENERATE, &[("review", REVIEW)])?;
+    let mut held = empty(&c);
+    select(
+        &mut held,
+        &c,
+        Add {
+            workflow: Some("review".into()),
+            ..Default::default()
+        },
+    )?;
+    select(&mut held, &c, manual())?;
+    send(
+        &mut held,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    settle(&mut held, seed)?;
+    let question = held
+        .state
+        .requests()
+        .values()
+        .next()
+        .ok_or("missing question")?;
+    let summary = crate::simulation::public("status", held.summary("run", false, held.time()))?;
+    ensure(
+        !summary.to_string().contains(&question.message)
+            && !json!(held.inbox()).to_string().contains(&question.message),
+        "dependent wait disclosed owner question",
+    )?;
+
     let project=format!("{PROJECT_EDIT}\n[integration]\nresolve='fix@1'\n[operations.'fix@1']\nkind='agent'\nexecutor='codex'\ninstruction='fix'\n[operations.'audit@1']\nkind='external'\nargv=['audit']\ninputs.subject={{type='string'}}\noutputs.accepted={{type='boolean'}}").replace("[git]","[git]\nmaxRepairs=1");
     let body=REVIEW.replace("id = \"verify\"","id='treeApproval'\nuses='project.approve@1'\ninputs.subject={from='snapshot.tree'}\ninputs.question={value='tree?'}\n[[nodes]]\nid='verify'\nafter=['treeApproval']").replace("after = [\"approve\"]","after=['audit']\n[[nodes]]\nid='audit'\nuses='audit@1'\ninputs.subject={from='approve.subject'}\ncheck=true");
     for mode in ["failed", "message", "negative"] {
@@ -454,6 +543,14 @@ fn verdicts(seed: u64) -> Result<(), String> {
         settle(&mut s, seed)?;
         let first = s.state.requests().values().next().unwrap().clone();
         let old = first.inputs["subject"].clone();
+        let pair = s.show(&first.request_id).unwrap().delivery;
+        ensure(
+            pair == s.inspect("J1", "run", false)?.delivery
+                && pair
+                    .as_ref()
+                    .is_some_and(|p| p.comparison.files_changed == Some(2)),
+            "approval projection",
+        )?;
         ensure(
             old.source == "J1/candidate.commit",
             "wrong candidate approval",
@@ -501,6 +598,20 @@ fn verdicts(seed: u64) -> Result<(), String> {
                 .values()
                 .find(|q| q.job_id == "J1")
                 .unwrap();
+            let before = s.inspect_attempt(
+                &s.attempt(&actions(&s, Recheck)[0].attempt_id)?,
+                "run",
+                false,
+                s.time(),
+            );
+            ensure(
+                before.delivery.is_some_and(|d| {
+                    d.stage == crate::app::delivery::Stage::Historical
+                        && d.candidate_sha.as_deref() == old.value.as_str()
+                }) && s.show(&first.request_id).is_none()
+                    && s.show(&new.request_id).unwrap().delivery != pair,
+                "historical version or stale question",
+            )?;
             ensure(
                 new.node_id == "J1/approve"
                     && new.inputs["subject"] != old
@@ -524,6 +635,27 @@ fn verdicts(seed: u64) -> Result<(), String> {
             ensure(
                 actions(&s, CheckTarget).len() == 1 && actions(&s, Author).len() == 2,
                 "repeated independent work",
+            )?;
+            answer(&mut s, Answer::Approve)?;
+            settle(&mut s, seed)?;
+            let first = s.summary("run", false, s.time());
+            ensure(
+                first
+                    .git_result
+                    .as_ref()
+                    .and_then(|r| r.result_sha.as_ref())
+                    .is_some(),
+                "missing intermediate result",
+            )?;
+            answer(&mut s, Answer::Reject)?;
+            let refused = crate::simulation::public("status", s.summary("run", false, s.time()))?;
+            ensure(
+                refused["gitResult"]["partial"] == true
+                    && refused["attention"][0]["reason"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("отклонил"))
+                    && refused["counts"]["requests"] == 0,
+                "rejected candidate still waiting for an answer",
             )?;
         }
         s.replay()?;
@@ -567,6 +699,13 @@ fn after_acceptance(seed: u64) -> Result<(), String> {
         })
     })?;
     let published = actions(&s, Execute)[0];
+    let status = s.summary("run", false, s.time());
+    ensure(
+        status.git_result.is_some_and(|g| {
+            !g.complete && g.result_sha.as_deref() == published.inputs["subject"].value.as_str()
+        }) && s.inspect("J1/publish", "run", false)?.delivery.is_none(),
+        "accepted SHA lost on export failure",
+    )?;
     ensure(
         s.exit_code() == 1
             && published.work.as_ref().unwrap().base == published.inputs["subject"].value

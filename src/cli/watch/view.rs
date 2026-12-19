@@ -16,11 +16,11 @@ impl Frame<'_> {
             return Motion::Intro(self.tick);
         };
         match self.kind() {
-            _ if self.live && self.count("active") > 0 => Motion::Flow(frame),
-            "needsAttention" if self.live => Motion::Pulse(frame),
-            "completed" => Motion::Still(36),
-            "failed" => Motion::Still(203),
-            "cancelled" => Motion::Still(245),
+            _ if self.live && self.status.counts.active > 0 => Motion::Flow(frame),
+            Kind::NeedsAttention if self.live => Motion::Pulse(frame),
+            Kind::Completed => Motion::Still(36),
+            Kind::Failed => Motion::Still(203),
+            Kind::Cancelled => Motion::Still(245),
             _ => Motion::Still(202),
         }
     }
@@ -28,13 +28,16 @@ impl Frame<'_> {
     fn header(&self, driver: bool, graphs: &[Graph], size: Size) -> Vec<String> {
         let c = self.canvas;
         let plan = &self.s.plan;
-        let (tone, icon, text) = progress(self.kind());
+        let (tone, icon, text) = if self.queued() {
+            (MUTED, "○", "В очереди")
+        } else {
+            progress(self.kind())
+        };
         let status = format!("{icon} {text}");
         let clock = format!("   {}", self.elapsed);
         let workers = format!(
             "{} из {}",
-            self.count("active"),
-            plan.execution.max_parallel
+            self.status.counts.active, plan.execution.max_parallel
         );
         let project = Path::new(&plan.workspace)
             .file_name()
@@ -53,19 +56,21 @@ impl Frame<'_> {
             if let Some(q) = &plan.queue {
                 line.put(FAINT, "  /  ");
                 line.put(BLUE, q.label().trim_start_matches("refs/heads/"));
-                let result = &self.status["gitResult"];
-                if let (Some(a), Some(b)) =
-                    (result["baseSha"].as_str(), result["resultSha"].as_str())
-                {
-                    line.put(PLAIN, &format!("  {:.8} → {:.8}", a, b));
-                    if let Some(n) = result["filesChanged"].as_u64() {
-                        line.put(
-                            FAINT,
-                            &format!(
-                                " · {n} ф. +{} −{}",
-                                result["additions"], result["deletions"]
-                            ),
-                        );
+                if let Some(r) = &self.status.git_result {
+                    let c = &r.comparison;
+                    line.put(
+                        PLAIN,
+                        &format!(
+                            "  {:.8} → {:.8}",
+                            c.base_sha,
+                            r.result_sha.as_deref().unwrap_or("—")
+                        ),
+                    );
+                    if r.result_sha.is_some() {
+                        if r.partial {
+                            line.put(GOLD, " · частичный");
+                        }
+                        line.put(FAINT, &format!(" · {}", crate::cli::observation::stats(c)));
                     }
                 }
             }
@@ -217,7 +222,7 @@ impl Frame<'_> {
         names.spaces(2);
         under.spaces(2);
 
-        let requests = self.count("requests");
+        let requests = self.status.counts.requests;
         let count = if requests > 0 {
             format!(" {requests}")
         } else {
@@ -521,12 +526,14 @@ impl Browser {
         lines
     }
 
-    pub(super) fn focus(&mut self, s: &Session, status: &serde_json::Value) {
+    pub(super) fn focus(&mut self, s: &Session, status: &crate::app::view::Summary) {
         if let Some(graph) = self.graphs.get(self.task) {
             let contains = |id: &str| graph.rows.iter().any(|r| r.id == id);
             if self.follow || !contains(&self.selected) {
-                let focus = super::frame::job(status, self.task)["progress"]["nodeId"]
-                    .as_str()
+                let focus = super::frame::job(status, self.task)
+                    .progress
+                    .node_id
+                    .as_deref()
                     .filter(|id| contains(id))
                     .or_else(|| {
                         graph
@@ -576,7 +583,8 @@ impl Browser {
             live,
             tick,
             now,
-            elapsed: elapsed(status["durationMs"].as_u64().unwrap_or_default()),
+            elapsed: elapsed(status.duration_ms.get().copied().unwrap_or_default()),
+            writable: self.writable,
             status,
             durations: s.durations(time),
             heading: heading.as_deref(),
@@ -769,7 +777,7 @@ impl Browser {
             .find(|q| q.node_id == id && s.answerable())
         {
             note.put(GOLD, &format!("?  {}", q.message));
-        } else if let Some(wait) = frame.status["waits"][id][0]["reason"].as_str() {
+        } else if let Some(wait) = frame.status.waits.get(id).and_then(|w| w.first()) {
             note.put(MUTED, &frame.wait_text(wait));
         } else if let Some(reason) = reason(s, id) {
             note.put(tone, reason);
@@ -779,12 +787,9 @@ impl Browser {
             // Git reports service details that stay on the details page.
             let local = matches!(def.operation, Operation::Local);
             let message = (s.state.latest(id).is_some() && !local)
-                .then(|| {
-                    s.inspect(id, frame.status["runId"].as_str().unwrap(), frame.live)
-                        .ok()
-                })
+                .then(|| s.inspect(id, frame.run(), frame.live).ok())
                 .flatten()
-                .and_then(|data| data["nodes"][id]["message"].as_str().map(str::to_owned));
+                .and_then(|data| data.nodes[id].message.clone());
             match (def.description.as_deref(), message.as_deref()) {
                 (Some(text), Some(message)) => {
                     note.put(PLAIN, text);
@@ -814,7 +819,8 @@ impl Browser {
             links.put(MUTED, "Шагов внутри  ");
             links.put(PLAIN, &inner.to_string());
             links.put(FAINT, "   ·   ");
-            links.put(MUTED, "Enter ");
+            links.put(MUTED, crate::cli::keys::GROUP.0);
+            links.spaces(1);
             links.put(
                 MUTED,
                 if self.folded.contains(id) {
@@ -853,7 +859,7 @@ impl Browser {
             let text = match message {
                 super::Message::Answer(request) => crate::cli::answer(
                     request,
-                    frame.status["runId"].as_str().unwrap(),
+                    frame.run(),
                     s.answer_result(frame.live, request),
                     true,
                 ),
@@ -861,12 +867,13 @@ impl Browser {
             };
             return Some((GOLD, text));
         }
-        if frame.status["progress"]["requestId"].is_string()
-            && !matches!(self.page, Page::Question(_))
-        {
+        if frame.status.progress.request_id.is_some() && !matches!(self.page, Page::Question(_)) {
             return Some((GOLD, "Нужен ответ  ·  нажмите ?".into()));
         }
-        if frame.kind() == "paused" {
+        if !frame.writable {
+            return Some((MUTED, "Только чтение вне каталога проекта".into()));
+        }
+        if frame.kind() == Kind::Paused {
             let text = if frame.live {
                 "Пауза  ·  p продолжить"
             } else {
@@ -874,7 +881,7 @@ impl Browser {
             };
             return Some((GOLD, text.into()));
         }
-        if !frame.live && frame.kind() == "queued" {
+        if !frame.live && frame.queued() {
             return Some((GOLD, "В очереди  ·  ap run для запуска".into()));
         }
         None
@@ -886,11 +893,12 @@ impl Browser {
         let mut line = c.line();
         line.spaces(2);
 
+        use crate::cli::keys::*;
         if let Some(prompt) = &self.prompt {
             let keys = [
-                (BOLD, "Enter"),
+                (BOLD, SUBMIT.0),
                 (MUTED, " отправить   "),
-                (BOLD, "Esc"),
+                (BOLD, BACK.0),
                 (MUTED, " отмена"),
             ];
             line.sides(&keys, |line| {
@@ -913,79 +921,68 @@ impl Browser {
         } else {
             let mut keys = match &self.page {
                 Page::Queue if self.graphs.is_empty() => Vec::new(),
-                Page::Queue => vec![
-                    ("↑↓", "Выбор"),
-                    (
-                        "Enter",
-                        if c.width < 52 {
-                            "Граф"
-                        } else {
-                            "Граф задачи"
-                        },
-                    ),
-                ],
+                Page::Queue => vec![SELECT.hint(), OPEN.hint()],
                 Page::Graph => {
                     let group = !self.selected.is_empty() && s.plan.is_call(&self.selected);
                     let mut keys = vec![
-                        ("↑↓", "Выбор"),
-                        (
-                            "Enter",
-                            if group {
-                                "Группа"
-                            } else {
-                                "Сессия"
-                            },
-                        ),
-                        ("d", "Детали"),
+                        SELECT.hint(),
+                        if group { GROUP.hint() } else { SESSION.hint() },
+                        DETAILS.hint(),
                     ];
                     if s.plan.queue.is_some() {
-                        keys.push(("Esc", "Очередь"));
+                        keys.push((BACK.0, "Очередь"));
                     }
                     keys
                 }
                 Page::Session(_) if s.state.latest(&self.selected).is_none() => {
-                    vec![("Esc", "Граф"), ("↑↓", "Прокрутка"), ("d", "Детали")]
+                    vec![(BACK.0, GRAPH.1), (SELECT.0, "Прокрутка"), DETAILS.hint()]
                 }
                 Page::Session(_) => vec![
-                    ("[ ]", "Попытка"),
-                    ("G", "Слежение"),
-                    ("↑↓", "Прокрутка"),
-                    ("Esc", "Граф"),
-                    ("d", "Детали"),
+                    PREVIOUS.hint(),
+                    FOLLOW.hint(),
+                    (SELECT.0, "Прокрутка"),
+                    (BACK.0, GRAPH.1),
+                    DETAILS.hint(),
                 ],
                 Page::Question(Some(key)) => {
                     let mut keys = match s.show(key) {
-                        Some(q) if q["kind"] == "approval" => {
-                            vec![("a", "Одобрить"), ("r", "Отклонить")]
+                        Some(_) if !frame.writable => Vec::new(),
+                        Some(q)
+                            if matches!(
+                                q.request.kind,
+                                crate::app::RequestKind::Approval { .. }
+                            ) =>
+                        {
+                            vec![APPROVE.hint(), REJECT.hint()]
                         }
-                        Some(_) => vec![("t", "Ответить")],
+                        Some(_) => vec![REPLY.hint()],
                         None => Vec::new(),
                     };
-                    keys.extend([("?", "Следующий"), ("g", "Граф")]);
+                    keys.extend([QUESTION.hint(), GRAPH.hint()]);
                     keys
                 }
-                _ => vec![("↑↓", "Прокрутка"), ("Esc", "Назад")],
+                _ => vec![(SELECT.0, "Прокрутка"), BACK.hint()],
             };
-            keys.push(("←→", "Вкладки"));
-            if frame.live && s.answerable() {
-                keys.push((
-                    "p",
-                    if s.state.paused() {
-                        "Продолжить"
-                    } else {
-                        "Пауза"
-                    },
-                ));
+            keys.push(TABS.hint());
+            if frame.writable && frame.live && s.answerable() {
+                keys.push(if s.state.paused() {
+                    (PAUSE.0, "Продолжить")
+                } else {
+                    PAUSE.hint()
+                });
             }
-            keys.extend([("h", "Помощь"), (":", "Команда")]);
+            keys.push(HELP.hint());
+            if frame.writable {
+                keys.push(COMMAND.hint());
+            }
             if self.driver {
-                keys.push(("^C", "Стоп"));
+                keys.push(STOP.hint());
             }
 
-            let quit = if self.driver {
-                "Свернуть"
+            let (leave, quit) = if self.driver {
+                DETACH.hint()
             } else {
-                "Выход"
+                CLOSE.hint()
             };
             let notice = self.notice(frame);
             if let Some((tone, text)) = &notice
@@ -1008,7 +1005,7 @@ impl Browser {
                     line.put(MUTED, &format!(" {text}"));
                     line.spaces(3);
                 }
-                line.put(BOLD, "q");
+                line.put(BOLD, leave);
                 line.put(MUTED, &format!(" {quit}"));
             });
         }
@@ -1039,7 +1036,11 @@ impl Browser {
             Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame, run)),
             Page::Preview(text, ..) => (
                 "Предпросмотр".into(),
-                "y  подтвердить    Esc  отмена".into(),
+                format!(
+                    "{}  подтвердить    {}  отмена",
+                    crate::cli::keys::CONFIRM.0,
+                    crate::cli::keys::BACK.0
+                ),
                 text.lines()
                     .map(|line| Item::Text(PLAIN, line.to_owned()))
                     .collect(),
@@ -1050,7 +1051,7 @@ impl Browser {
                 vec![
                     Item::Text(PLAIN, e.clone()),
                     Item::Gap,
-                    Item::Text(MUTED, "Esc  назад".into()),
+                    Item::Text(MUTED, format!("{}  назад", crate::cli::keys::BACK.0)),
                 ],
             ),
             Page::Plan => (
@@ -1066,7 +1067,7 @@ impl Browser {
             Page::Help => (
                 "Клавиши".into(),
                 String::new(),
-                pages::help(self.driver, s.plan.queue.is_some()),
+                pages::help(self.driver, s.plan.queue.is_some(), frame.writable),
             ),
             Page::Question(Some(key)) => pages::question(frame, key),
             Page::Question(None) => (

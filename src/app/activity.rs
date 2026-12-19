@@ -4,7 +4,9 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
 use super::steps::Attempt;
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Range {
@@ -74,44 +76,139 @@ pub(crate) struct Feed {
     bytes: usize,
 }
 
-pub(super) fn unknown(reason: &str) -> Value {
-    json!({"status":"unknown","reason":reason})
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(crate) enum Missing {
+    Pending,
+    Empty,
+    NotApplicable,
+    Unknown { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Observed<T> {
+    Known(T),
+    Missing(Missing),
+}
+
+impl<T> Observed<T> {
+    pub fn get(&self) -> Option<&T> {
+        match self {
+            Self::Known(v) => Some(v),
+            Self::Missing(_) => None,
+        }
+    }
+}
+pub(super) fn unknown<T>(reason: &str) -> Observed<T> {
+    Observed::Missing(Missing::Unknown {
+        reason: reason.into(),
+    })
+}
+use Observed::Known;
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Line {
+    pub attempt_id: String,
+    pub kind: String,
+    pub line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<Observed<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_skew: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical: Option<bool>,
+    pub directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_ids: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Observation<T = Line> {
+    pub last_output_at: Observed<u64>,
+    pub last_activity: Observed<T>,
+    pub current: Observed<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Marker {
+    pub kind: String,
+    pub time: Observed<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
 }
 
 impl Entry {
-    pub fn data(&self, attempt: &str) -> Value {
-        let mut v = json!({"attemptId":attempt,"time":self.time.map_or_else(||unknown("Нет метки приёма"),|t|json!(t))});
-        let (kind, line) = match &self.activity {
-            Activity::Stdout(line) => ("stdout", line.clone()),
-            Activity::Stderr(line) => ("stderr", line.clone()),
-            Activity::Message(line) => ("message", line.clone()),
-            Activity::Damage(line) => {
-                v["reason"] = json!(line);
-                ("gap", line.clone())
-            }
-            Activity::Tool { name, target, id } => {
-                if let Some(id) = id {
-                    v["callId"] = json!(id);
-                }
-                ("tool", format!("{name} {target}"))
-            }
-            Activity::Result {
-                success,
-                output,
-                id,
-            } => {
-                if let Some(id) = id {
-                    v["callId"] = json!(id);
-                }
-                if let Some(success) = success {
-                    v["success"] = json!(success);
-                }
-                ("result", output.clone())
-            }
+    pub fn marker(&self) -> Marker {
+        let kind = match &self.activity {
+            Activity::Stdout(_) => "stdout",
+            Activity::Stderr(_) => "stderr",
+            Activity::Message(_) => "message",
+            Activity::Damage(_) => "gap",
+            Activity::Tool { .. } => "tool",
+            Activity::Result { .. } => "result",
         };
-        v["kind"] = json!(kind);
-        v["line"] = json!(line);
-        v
+        Marker {
+            kind: kind.into(),
+            time: self.time.map_or_else(|| unknown("Нет метки приёма"), Known),
+            success: match self.activity {
+                Activity::Result { success, .. } => success,
+                _ => None,
+            },
+        }
+    }
+}
+
+impl Line {
+    fn new(attempt: &str, kind: &str, line: &str) -> Self {
+        Self {
+            attempt_id: attempt.into(),
+            kind: kind.into(),
+            line: line.into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Entry {
+    pub fn data(&self, attempt: &str) -> Line {
+        let m = self.marker();
+        let (line, call_id, reason) = match &self.activity {
+            Activity::Stdout(s) | Activity::Stderr(s) | Activity::Message(s) => {
+                (s.clone(), None, None)
+            }
+            Activity::Damage(s) => (s.clone(), None, Some(s.clone())),
+            Activity::Tool { name, target, id } => (format!("{name} {target}"), id.clone(), None),
+            Activity::Result { output, id, .. } => (output.clone(), id.clone(), None),
+        };
+        Line {
+            attempt_id: attempt.into(),
+            time: Some(m.time),
+            kind: m.kind,
+            success: m.success,
+            call_id,
+            reason,
+            line,
+            ..Line::default()
+        }
     }
 
     fn size(&self) -> usize {
@@ -216,30 +313,36 @@ use super::steps::{HIDDEN, Source};
 use super::{Outcome, Status};
 
 impl Attempt<'_> {
-    fn absent(&self, live: bool) -> Value {
+    fn absent(&self, live: bool) -> Missing {
         if matches!(self.source, Source::Git) {
-            json!({"status":"notApplicable"})
+            Missing::NotApplicable
         } else if !self.active {
-            json!({"status":"empty"})
+            Missing::Empty
         } else if !live {
-            unknown("Нет ведущего процесса, нужна сверка")
+            Missing::Unknown {
+                reason: "Нет ведущего процесса, нужна сверка".into(),
+            }
         } else {
-            json!({"status":"pending"})
+            Missing::Pending
         }
     }
 
-    pub fn log_fallback(&self, missing: [bool; 2]) -> Vec<Value> {
+    pub fn log_fallback(&self, missing: [bool; 2]) -> Vec<Line> {
         self.fallback(missing, true)
     }
 
-    fn fallback(&self, missing: [bool; 2], log: bool) -> Vec<Value> {
+    fn fallback(&self, missing: [bool; 2], log: bool) -> Vec<Line> {
         let mut lines = Vec::new();
         let Some(result) = self.result else {
             return lines;
         };
         let d = result.diagnostics;
         let mut add = |kind: &str, text: &str| {
-            let row = |line: &str| json!({"kind":kind,"attemptId":result.id,"time":unknown("Из диагностики, без времени приёма"),"line":line,"source":"diagnostics"});
+            let row = |line: &str| Line {
+                time: Some(unknown("Из диагностики, без времени приёма")),
+                source: Some("diagnostics".into()),
+                ..Line::new(result.id, kind, line)
+            };
             if log && kind == "message" {
                 lines.push(row(text));
             } else {
@@ -269,17 +372,26 @@ impl Attempt<'_> {
         lines
     }
 
-    pub fn observe(&self, run: &str, live: bool, open: Open, data: &mut Value) {
-        let id = &self.action.attempt_id;
+    pub fn observe<T>(
+        &self,
+        run: &str,
+        live: bool,
+        open: Open,
+        session: Option<&mut Observed<String>>,
+        project: impl Fn(&Entry) -> T,
+        fallback: impl FnOnce(Line) -> T,
+    ) -> Observation<T> {
         let absent = self.absent(live);
-        let na = json!({"status":"notApplicable"});
-        data["lastOutputAt"] = absent.clone();
-        data["lastActivity"] = absent;
-        data["current"] = na.clone();
+        let mut data = Observation {
+            last_output_at: Observed::Missing(absent.clone()),
+            last_activity: Observed::Missing(absent),
+            current: Observed::Missing(Missing::NotApplicable),
+            gap: None,
+            notice: None,
+        };
         if matches!(self.source, Source::Git) {
-            return;
+            return data;
         }
-
         let batch = match open(run, self, Range::Window) {
             Ok(mut read) => read(self.output_done(live)),
             Err(error) => Batch {
@@ -289,23 +401,22 @@ impl Attempt<'_> {
             },
         };
         if batch.hidden || self.hidden() {
-            data["notice"] = json!(HIDDEN);
+            data.notice = Some(HIDDEN.into());
         }
-        if !data["session"].is_string()
-            && data.get("session").is_some()
-            && let Some(session) = self.session(batch.session.as_deref())
+        if let Some(current) = session
+            && current.get().is_none()
+            && let Some(value) = self.session(batch.session.as_deref())
         {
-            data["session"] = json!(session);
+            *current = Known(value.into());
         }
         if let Some(gap) = batch.error.as_ref().or(batch.gap.as_ref()) {
-            data["gap"] = json!(gap);
-            data["lastActivity"] = unknown(gap);
+            data.gap = Some(gap.clone());
+            data.last_activity = unknown(gap);
         }
         if batch.sizes != [0, 0] || batch.error.is_some() {
-            data["lastOutputAt"] = batch.last_output.map_or_else(
-                || unknown("Не удалось подтвердить время приёма"),
-                |t| json!(t),
-            );
+            data.last_output_at = batch
+                .last_output
+                .map_or_else(|| unknown("Не удалось подтвердить время приёма"), Known);
         }
 
         let mut calls = super::Map::new();
@@ -313,7 +424,7 @@ impl Attempt<'_> {
         for entry in &batch.entries {
             match &entry.activity {
                 Activity::Damage(reason) => {
-                    data["gap"] = json!(reason);
+                    data.gap = Some(reason.clone());
                     calls.clear();
                     continue;
                 }
@@ -329,18 +440,19 @@ impl Attempt<'_> {
             last = Some(entry);
         }
         if let Some(entry) = last {
-            data["lastActivity"] = entry.data(id);
+            data.last_activity = Known(project(entry));
         } else if let Some(entry) = self.fallback(batch.missing, false).pop() {
-            data["lastActivity"] = entry;
+            data.last_activity = Known(fallback(entry));
         }
 
         if matches!(self.source, Source::Agent(_)) && self.active {
-            data["current"] = if live && calls.len() == 1 && batch.error.is_none() {
-                calls.values().next().unwrap().data(id)
+            data.current = if live && calls.len() == 1 && batch.error.is_none() {
+                Known(project(calls.values().next().unwrap()))
             } else {
                 unknown("Нет подтверждения текущей операции агента")
             };
         }
+        data
     }
 }
 
@@ -384,7 +496,7 @@ impl Output {
         }
     }
 
-    pub(super) fn batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
+    pub(super) fn batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Line> {
         let mut lines = self.read_batch(a, live);
         if self.log {
             if !self.more
@@ -394,26 +506,29 @@ impl Output {
             }
 
             for row in &mut lines {
-                if a.historical && matches!(row["kind"].as_str(), Some("notice" | "gap")) {
-                    row["historical"] = json!(true);
+                if a.historical && matches!(row.kind.as_str(), "notice" | "gap") {
+                    row.historical = Some(true);
                 }
-                if row["time"]["status"] == "unknown" {
-                    row["order"] = json!("unknown");
+                if matches!(row.time, Some(Observed::Missing(Missing::Unknown { .. }))) {
+                    row.order = Some("unknown".into());
                 }
             }
         }
         lines
     }
 
-    fn read_batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
+    fn read_batch(&mut self, a: &Attempt, live: bool) -> VecDeque<Line> {
         let mut lines = VecDeque::new();
         let id = &a.action.attempt_id;
         let done = a.output_done(live);
-        let notice = |line: &str, status: &str| json!({"kind":"notice","attemptId":id,"line":line,"status":status});
+        let notice = |line: &str, status: &str| Line {
+            status: Some(status.into()),
+            ..Line::new(id, "notice", line)
+        };
         let Some(read) = &mut self.read else {
             self.more = false;
             let mut row = notice("У Git нет потока вывода", "notApplicable");
-            row["source"] = json!("git");
+            row.source = Some("git".into());
             lines.push_back(row);
             return lines;
         };
@@ -427,7 +542,11 @@ impl Output {
         if let Some(message) = batch.error.or(batch.gap)
             && self.gap.as_ref() != Some(&message)
         {
-            lines.push_back(json!({"kind":"gap","attemptId":id,"line":message,"reason":message,"time":unknown("Общий порядок неизвестен")}));
+            lines.push_back(Line {
+                reason: Some(message.clone()),
+                time: Some(unknown("Общий порядок неизвестен")),
+                ..Line::new(id, "gap", &message)
+            });
             self.gap = Some(message);
         }
 
@@ -476,7 +595,7 @@ impl Output {
         lines
     }
 
-    pub fn tail(&mut self, a: &Attempt, live: bool, limit: usize) -> Vec<Value> {
+    pub fn tail(&mut self, a: &Attempt, live: bool, limit: usize) -> Vec<Line> {
         let mut tail = Tail::new(limit);
         while self.more {
             for row in self.batch(a, live) {
@@ -490,7 +609,7 @@ impl Output {
         rows
     }
 
-    pub fn follow(&mut self, a: &Attempt, live: bool) -> VecDeque<Value> {
+    pub fn follow(&mut self, a: &Attempt, live: bool) -> VecDeque<Line> {
         let mut rows = self.batch(a, live);
         for row in &mut rows {
             self.shown.present(row, a.rejection());
@@ -507,20 +626,20 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    pub fn present(&mut self, row: &mut Value, rejection: Option<&str>) {
-        if row["kind"] == "message" {
-            self.message = row["line"].as_str().map(str::to_owned);
-        } else if row["kind"] == "notice" && row["status"] == "rejected" {
+    pub fn present(&mut self, row: &mut Line, rejection: Option<&str>) {
+        if row.kind == "message" {
+            self.message = Some(row.line.clone());
+        } else if row.kind == "notice" && row.status.as_deref() == Some("rejected") {
             include_feedback(row, rejection, self.message.as_deref());
         }
     }
 }
 
-fn include_feedback(row: &mut Value, rejection: Option<&str>, shown: Option<&str>) {
+fn include_feedback(row: &mut Line, rejection: Option<&str>, shown: Option<&str>) {
     if let Some(message) = rejection
         && Some(message) != shown
     {
-        row["line"] = json!(format!("{} · {message}", row["line"].as_str().unwrap()));
+        row.line.push_str(&format!(" · {message}"));
     }
 }
 
@@ -558,13 +677,13 @@ impl<'a> Attempt<'a> {
             .map(|_| message.as_str())
     }
 
-    pub fn problem(&self, shown: Option<&str>) -> Option<Value> {
+    pub fn problem(&self, shown: Option<&str>) -> Option<Line> {
         let mut row = self.notice()?;
         include_feedback(&mut row, self.rejection(), shown);
         Some(row)
     }
 
-    fn notice(&self) -> Option<Value> {
+    fn notice(&self) -> Option<Line> {
         let r = self.result?;
         let id = &self.action.attempt_id;
         let node = &self.action.node_id;
@@ -610,7 +729,10 @@ impl<'a> Attempt<'a> {
         {
             line.push_str(&format!(" · {why}"));
         }
-        Some(json!({"kind":"notice","attemptId":id,"status":status,"line":line}))
+        Some(Line {
+            status: Some(status.into()),
+            ..Line::new(id, "notice", &line)
+        })
     }
 }
 
@@ -618,8 +740,8 @@ impl<'a> Attempt<'a> {
 // gap for every line, so keep one copy per attempt and reason.
 pub(super) struct Tail {
     limit: usize,
-    entries: VecDeque<Value>,
-    notes: Vec<(usize, Value)>,
+    entries: VecDeque<Line>,
+    notes: Vec<(usize, Line)>,
     dropped: usize,
     gaps: std::collections::BTreeSet<(String, String)>,
 }
@@ -635,17 +757,12 @@ impl Tail {
         }
     }
 
-    pub fn push(&mut self, row: Value) {
-        if row["kind"] == "gap"
-            && !self.gaps.insert((
-                row["attemptId"].as_str().unwrap().into(),
-                row["line"].as_str().unwrap().into(),
-            ))
-        {
+    pub fn push(&mut self, row: Line) {
+        if row.kind == "gap" && !self.gaps.insert((row.attempt_id.clone(), row.line.clone())) {
             return;
         }
 
-        if matches!(row["kind"].as_str(), Some("gap" | "notice")) {
+        if matches!(row.kind.as_str(), "gap" | "notice") {
             self.notes.push((self.dropped + self.entries.len(), row));
         } else {
             self.entries.push_back(row);
@@ -656,7 +773,7 @@ impl Tail {
         }
     }
 
-    pub fn rows(self) -> Vec<Value> {
+    pub fn rows(self) -> Vec<Line> {
         // Positions count activity, including evicted rows. Keep the merge
         // order even when timestamps are unavailable or the clock moved.
         let mut notes = self.notes.into_iter().peekable();

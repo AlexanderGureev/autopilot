@@ -362,7 +362,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         "resources" | "parallel-join" | "nested-join" | "skip-call"
     ) {
         let live = Session::restore(session.plan.clone(), session.history[..1].to_vec())?;
-        let summary = live.summary("r", true, 3);
+        let summary = serde_json::json!(live.summary("r", true, 3));
         let pending = &summary["waits"];
         if name == "resources" {
             let limits = &pending["B"];
@@ -384,7 +384,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             return Err(format!("missing active call: {pending}"));
         }
         if name == "parallel-join" {
-            let details = live.inspect("C", "r", true)?;
+            let details = serde_json::json!(live.inspect("C", "r", true)?);
             if details["nodes"]["C"]["waits"] != pending["C"]
                 || pending["C"][0]["attemptId"] != "1:A:1"
                 || pending["C"][1]["attemptId"] != "1:B:1"
@@ -403,6 +403,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             for a in [previous, &c.attempt_id] {
                 let mut rows = Vec::new();
                 session.events(Some(a), 0, None, |v| {
+                    let v = serde_json::json!(v);
                     rows.push(v);
                     true
                 });
@@ -433,7 +434,11 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                     }))
                 },
             };
-            let logs = session.logs("1", 1, output())?;
+            let logs = session
+                .logs("1", 1, output())?
+                .into_iter()
+                .map(|line| serde_json::json!(line))
+                .collect::<Vec<_>>();
             if logs.len() != 1
                 || logs[0]["attemptId"] != c.attempt_id
                 || logs[0]["kind"] != "stdout"
@@ -442,6 +447,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
             let mut timeline = Vec::new();
             session.events(None, 0, Some(output()), |v| {
+                let v = serde_json::json!(v);
                 timeline.push(v);
                 true
             });
@@ -454,7 +460,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 return Err(format!("unexpected timeline {timeline:?}"));
             }
             let attempt = session.attempt(&c.attempt_id)?;
-            let view = session.inspect_attempt(&attempt, "r", false, 100);
+            let view = serde_json::json!(session.inspect_attempt(&attempt, "r", false, 100));
             if view.get("phase").is_some()
                 || view["executor"]["kind"] != "external"
                 || !view["reason"].as_str().unwrap().contains("первая выдача")
@@ -467,7 +473,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         }
     }
     if name == "conditions" {
-        let nodes = session.inspect("A", "simulation", true)?;
+        let nodes = serde_json::json!(session.inspect("A", "simulation", true)?);
         let state = &nodes["nodes"]["A"]["state"];
         if state["status"] != "skipped"
             || state["reason"] != "gate.text != \"yes\""
@@ -553,12 +559,13 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         "invalid-resource" => after("C", "B")?,
         "checks" => {
             after("test", "format")?;
-            let counts = &session.summary("r", false, 100)["counts"];
-            let step = session.inspect("format", "r", false)?;
+            let counts = &serde_json::json!(session.summary("r", false, 100))["counts"];
+            let step = serde_json::json!(session.inspect("format", "r", false)?);
             let key = step["nodes"]["format"]["attemptIds"][0]
                 .as_str()
                 .ok_or("format ID")?;
-            let view = session.inspect_attempt(&session.attempt(key)?, "r", false, 100);
+            let view =
+                serde_json::json!(session.inspect_attempt(&session.attempt(key)?, "r", false, 100));
 
             if counts["nodes"] != 2
                 || counts["attempts"] != 2

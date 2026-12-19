@@ -168,6 +168,9 @@ fn review_logs() -> Result<(), String> {
     require!(
         stopped
             .logs("facts", 0, super::missing_output())?
+            .into_iter()
+            .map(|line| serde_json::json!(line))
+            .collect::<Vec<_>>()
             .iter()
             .all(|row| row["status"] != "rejected")
     );
@@ -198,7 +201,11 @@ fn review_logs() -> Result<(), String> {
         },
     };
     for limit in [20, 1, 0] {
-        let rows = s.logs("1", limit, stream())?;
+        let rows = s
+            .logs("1", limit, stream())?
+            .into_iter()
+            .map(|line| serde_json::json!(line))
+            .collect::<Vec<_>>();
         let messages: Vec<_> = rows.iter().filter(|v| v["kind"] == "message").collect();
         require!(messages.len() == limit.min(3));
 
@@ -218,47 +225,56 @@ fn review_logs() -> Result<(), String> {
             );
         }
     }
-    let rows = s.logs(
-        "review",
-        3,
-        Timeline {
-            run: "r",
-            live: true,
-            open: |_, _, _| {
-                Ok(Box::new(|_| Batch {
-                    entries: [
-                        Activity::Message("one issue".into()),
-                        Activity::Message("one".into()),
-                        Activity::Stdout("one issue".into()),
-                    ]
-                    .into_iter()
-                    .map(|activity| Entry {
-                        time: None,
-                        activity,
-                    })
-                    .collect(),
-                    ..Default::default()
-                }))
+    let rows = s
+        .logs(
+            "review",
+            3,
+            Timeline {
+                run: "r",
+                live: true,
+                open: |_, _, _| {
+                    Ok(Box::new(|_| Batch {
+                        entries: [
+                            Activity::Message("one issue".into()),
+                            Activity::Message("one".into()),
+                            Activity::Stdout("one issue".into()),
+                        ]
+                        .into_iter()
+                        .map(|activity| Entry {
+                            time: None,
+                            activity,
+                        })
+                        .collect(),
+                        ..Default::default()
+                    }))
+                },
             },
-        },
-    )?;
+        )?
+        .into_iter()
+        .map(|line| serde_json::json!(line))
+        .collect::<Vec<_>>();
     require!(
         rows.last().unwrap()["line"]
             .as_str()
             .unwrap()
             .contains("one issue")
     );
-    let invisible = s.logs(
-        "facts",
-        1,
-        Timeline {
-            run: "r",
-            live: false,
-            open: |_, _, _| Ok(Box::new(|_| Batch::default())),
-        },
-    )?;
+    let invisible = s
+        .logs(
+            "facts",
+            1,
+            Timeline {
+                run: "r",
+                live: false,
+                open: |_, _, _| Ok(Box::new(|_| Batch::default())),
+            },
+        )?
+        .into_iter()
+        .map(|line| serde_json::json!(line))
+        .collect::<Vec<_>>();
     require!(invisible.iter().any(|v| v["status"] == "rejected" && v["line"].as_str().unwrap().contains("one issue")));
-    let detail = s.inspect_attempt(&s.attempt("1:facts:1")?, "r", false, s.time());
+    let detail =
+        serde_json::json!(s.inspect_attempt(&s.attempt("1:facts:1")?, "r", false, s.time()));
     require!(
         detail["outcome"]["message"] == "one issue"
             && detail["problem"]["line"]
@@ -289,7 +305,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
     let late = finish(&mut s, order[0], json!({"accepted":yes(order[0])}))?;
     require!(s.state.requests().is_empty() && s.state.running().count() == 1);
     require!(action(&s, order[1])?.inputs["subject"] == old);
-    let why = s.inspect(AUTHOR, "simulation", true)?;
+    let why = serde_json::json!(s.inspect(AUTHOR, "simulation", true)?);
     require!(why["nodes"][AUTHOR]["review"]["verdicts"][order[1]]["accepted"] == "pending");
     let view = &why["nodes"][AUTHOR]["review"];
     require!(
@@ -297,7 +313,8 @@ fn reviews(seed: u64) -> Result<Session, String> {
             && view["author"] == AUTHOR
             && view["remaining"] == 1
             && view["verdicts"][order[0]]["version"] == old.version
-            && s.summary("simulation", true, s.time())["progress"]["kind"] == "running"
+            && serde_json::json!(s.summary("simulation", true, s.time()))["progress"]["kind"]
+                == "running"
     );
     finish(&mut s, order[1], json!({"accepted":yes(order[1])}))?;
 
@@ -332,7 +349,8 @@ fn reviews(seed: u64) -> Result<Session, String> {
         require!(send(&mut s, late).is_err());
         let new = action(&s, "facts")?.inputs["subject"].clone();
         require!(new.artifact != accepted.artifact && new.version > accepted.version);
-        let view = &s.inspect("facts", "simulation", true)?["nodes"]["facts"]["review"];
+        let view =
+            &serde_json::json!(s.inspect("facts", "simulation", true)?)["nodes"]["facts"]["review"];
         require!(
             view["remaining"] == 0
                 && view["current"] == true
@@ -356,7 +374,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
         question.message == "Разрешить экспорт этой редакции?"
             && question.inputs["subject"] == accepted
     );
-    let details = s.inspect("approve", "r", true)?;
+    let details = serde_json::json!(s.inspect("approve", "r", true)?);
     require!(
         details["nodes"]["approve"]["attemptIds"] == json!([]) && details["nextRead"][0] == "show"
     );
@@ -395,7 +413,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
 
     decide(&mut s, "approve", Answer::Approve)?;
     resume(&mut s)?;
-    let details = s.inspect("approve", "r", true)?;
+    let details = serde_json::json!(s.inspect("approve", "r", true)?);
     require!(
         details["nodes"]["approve"]["attemptIds"] == json!([])
             && details["nextRead"][0] == "wait"
@@ -424,7 +442,7 @@ fn reviews(seed: u64) -> Result<Session, String> {
 
 fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), String> {
     let key = &action(s, id)?.attempt_id;
-    let detail = s.inspect_attempt(&s.attempt(key)?, "r", true, s.time());
+    let detail = serde_json::json!(s.inspect_attempt(&s.attempt(key)?, "r", true, s.time()));
 
     require!(detail["reason"].as_str().unwrap().contains(expected));
     Ok(())
@@ -493,7 +511,7 @@ fn blocked() -> Result<Session, String> {
     check_cause(&s, "left", "восстановление сессии")?;
     let restored = action(&s, "left")?;
     let attempt = s.attempt(&restored.attempt_id)?;
-    let view = s.inspect_attempt(&attempt, "run", true, s.time());
+    let view = serde_json::json!(s.inspect_attempt(&attempt, "run", true, s.time()));
     require!(
         restored.session.is_none()
             && !restored.recovery.is_empty()
@@ -508,7 +526,7 @@ fn blocked() -> Result<Session, String> {
             .contains("hidden-recovery")
     );
     require!(
-        !s.inspect("left", "r", true)?
+        !serde_json::json!(s.inspect("left", "r", true)?)
             .to_string()
             .contains("hidden-recovery")
     );
@@ -523,6 +541,7 @@ fn blocked() -> Result<Session, String> {
     finish(&mut s, "export", json!({}))?;
     require!(
         s.wait("r", false, true, 0, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
             .is_some_and(|(code, _)| code == 0)
     );
     Ok(s)
@@ -564,7 +583,7 @@ fn admission() -> Result<(), String> {
         let mut restored = db.read(id)?;
         let first = restored.state.latest("left").unwrap().attempt_id.clone();
         if failed {
-            let pending = restored.summary(id, true, 60_000);
+            let pending = serde_json::json!(restored.summary(id, true, 60_000));
             require!(pending["executors"][0]["durationMs"] == 0);
         }
         require!(restored.state.unknown().is_empty());
@@ -661,6 +680,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
     respond(&mut s, "right", temporary())?;
     require!(
         s.wait("r", true, true, 0, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
             .is_some_and(|(code, data)| code == 1 && data["nodeId"] == "right")
     );
     let attempt_id = action(&s, "left")?.attempt_id.clone();
@@ -677,6 +697,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
     )?;
     require!(
         s.wait("r", false, true, 0, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
             .is_some_and(|(code, _)| code == 1)
     );
     restart(&mut s)?;
@@ -803,7 +824,7 @@ fn interruptions(seed: u64) -> Result<Session, String> {
     resume(&mut s)?;
     finish(&mut s, "review", json!({"accepted":true}))?;
     require!(s.exit_code() == 1 && s.state.attempts()[AUTHOR] == 1);
-    let view = s.inspect("review", "simulation", true)?;
+    let view = serde_json::json!(s.inspect("review", "simulation", true)?);
     let review = &view["nodes"]["review"];
     require!(
         review["lastAttempt"].is_object()
@@ -1110,6 +1131,7 @@ text={from="optional.text"}
 
     let (code, status) = s
         .wait("simulation", true, true, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
         .ok_or("silent nested failure")?;
     require!(
         code == 1
@@ -1120,10 +1142,10 @@ text={from="optional.text"}
     );
     finish(&mut s, "other", json!({"text":"done"}))?;
     resume(&mut s)?;
-    require!(s.summary("simulation", false, s.time())["nextStep"].is_null());
+    require!(serde_json::json!(s.summary("simulation", false, s.time()))["nextStep"].is_null());
     require!(
         s.exit_code() == 1
-            && s.summary("simulation", false, s.time())["notifications"]
+            && serde_json::json!(s.summary("simulation", false, s.time()))["notifications"]
                 .as_array()
                 .unwrap()
                 .len()
@@ -1181,7 +1203,7 @@ inputs.arg={from="start.text"}
     for _ in 0..2 {
         restart(&mut session)?;
         resume(&mut session)?;
-        let summary = session.summary("simulation", false, session.time());
+        let summary = serde_json::json!(session.summary("simulation", false, session.time()));
         require!(
             summary["nodeId"] == "call"
                 && summary["nextStep"].is_null()
@@ -1229,6 +1251,7 @@ fn observers(plan: Plan) -> Result<(), String> {
     send(&mut s, Event::Begin { run_id: id.into() })?;
     require!(
         s.wait(id, false, true, s.time(), None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
             .is_some_and(|(code, data)| code == 3 && data["nextStep"][0] == "resume")
     );
     let before = s.history.len();
@@ -1283,7 +1306,7 @@ fn observers(plan: Plan) -> Result<(), String> {
         || elapsed.get(),
         |_| tick(Duration::from_secs(86400)),
     )?;
-    require!(result.0 == 0 && result.1["state"] == "succeeded" && history.next().is_none());
+    require!(result.0 == 0 && json!(result.1)["state"] == "succeeded" && history.next().is_none());
 
     let pending = Session::restore(s.plan.clone(), s.history[..open].to_vec())?;
     for start in [Duration::ZERO, Duration::from_secs(1)] {
@@ -1349,7 +1372,13 @@ argv=["ask"]
             send(&mut branch, Event::Pause)?;
         }
         for (id, count) in [("b", 3), ("ask", 2), ("c", 1)] {
-            let summary = branch.summary("r", live, branch.time());
+            let summary = super::public("status", branch.summary("r", live, branch.time()))?;
+            let inbox = super::public("inbox", branch.inbox())?;
+            require!(
+                !inbox.to_string().contains("done")
+                    && !summary.to_string().contains("done")
+                    && !summary.to_string().contains("argv")
+            );
             require!(
                 summary["counts"]["requests"] == count
                     && summary["attention"].as_array().unwrap().len() == count
@@ -1364,7 +1393,7 @@ argv=["ask"]
             let before = branch.history.len();
             decide(&mut branch, id, Answer::Text("done".into()))?;
             let result = branch.answer_result(live, "q");
-            let data = result.data("q", "r");
+            let data = super::public("answer", result.data("q", "r"))?;
 
             require!(
                 branch.history.len() == before + 1 && branch.history[before].actions.is_empty()
@@ -1481,15 +1510,20 @@ argv=["ask"]
     let before = retry.report();
     let step = retry.step("ask");
     require!(retry.exit_code() == 0 && step.attempts.len() == 2 && step.preferred() == Some(1));
-    let refusal = retry.inspect_attempt(&step.attempts[0], "r", false, 0);
+    let refusal = serde_json::json!(retry.inspect_attempt(&step.attempts[0], "r", false, 0));
     require!(
         refusal["exitCode"] == 0
             && refusal["outcome"]["status"] == "completed"
             && refusal["decision"]["status"] == "failed"
-            && retry.inspect_attempt(&step.attempts[1], "r", false, 0)["decision"]["status"]
+            && serde_json::json!(retry.inspect_attempt(&step.attempts[1], "r", false, 0))["decision"]
+                ["status"]
                 == "succeeded"
     );
-    let logs = retry.logs("ask", 1, super::missing_output())?;
+    let logs = retry
+        .logs("ask", 1, super::missing_output())?
+        .into_iter()
+        .map(|line| serde_json::json!(line))
+        .collect::<Vec<_>>();
     require!(logs.iter().any(|row| row["status"] == "rejected"
         && row["line"].as_str().unwrap().contains("outputs.value")));
     require!(
@@ -1542,7 +1576,7 @@ argv=["ask"]
     )?;
     let key = cancelling.state.requests().keys().next().unwrap().clone();
     send(&mut cancelling, Event::Cancel)?;
-    let status = cancelling.summary("r", true, cancelling.time());
+    let status = serde_json::json!(cancelling.summary("r", true, cancelling.time()));
     require!(
         !cancelling.closed()
             && !cancelling.answerable()
@@ -1551,15 +1585,20 @@ argv=["ask"]
             && status["counts"]["active"] == 1
             && status["nextRead"][0] == "wait"
             && status["nextStep"].is_null()
-            && cancelling.summary("r", false, 0)["nextStep"][0] == "resume"
+            && serde_json::json!(cancelling.summary("r", false, 0))["nextStep"][0] == "resume"
     );
     let mut rows = Vec::new();
     cancelling.events(Some("1:right:1"), 0, None, |v| {
+        let v = serde_json::json!(v);
         rows.push(v);
         true
     });
     require!(rows.last().unwrap()["event"]["type"] == "cancel");
-    require!(s.wait("r", true, true, 0, None).is_none());
+    require!(
+        s.wait("r", true, true, 0, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
+            .is_none()
+    );
     let attempt_id = action(&s, "left")?.attempt_id.clone();
     send(
         &mut s,
@@ -1575,14 +1614,21 @@ argv=["ask"]
             },
         },
     )?;
-    let failure = s.wait("r", true, true, 0, None).ok_or("no attention")?;
+    let failure = s
+        .wait("r", true, true, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
+        .ok_or("no attention")?;
     require!(
         failure.0 == 1
             && failure.1["nextRead"] == json!(["inspect", "left", "--run", "r", "--json"])
     );
     let cursor = s.history.len();
     for path in ["1", "left"] {
-        let logs = s.logs(path, 1, super::missing_output())?;
+        let logs = s
+            .logs(path, 1, super::missing_output())?
+            .into_iter()
+            .map(|line| serde_json::json!(line))
+            .collect::<Vec<_>>();
         require!(!json!(logs).to_string().contains("last") && s.history.len() == cursor);
         require!(
             logs.iter()
@@ -1596,17 +1642,24 @@ argv=["ask"]
             message: "What next?".into(),
         },
     )?;
-    let request = s.wait("r", false, true, 0, None).ok_or("no question")?;
+    let request = s
+        .wait("r", false, true, 0, None)
+        .map(|(code, data)| (code, serde_json::json!(data)))
+        .ok_or("no question")?;
     require!(request.0 == 3 && request.1["nextRead"][0] == "show");
     decide(&mut s, "right", Answer::Text("go".into()))?;
     resume(&mut s)?;
     let attempt = action(&s, "right")?.attempt_id.clone();
     send(&mut s, Event::Stop)?;
-    require!(s.wait("r", false, false, 0, None).is_none());
+    require!(
+        s.wait("r", false, false, 0, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
+            .is_none()
+    );
     let late = finish(&mut s, "right", json!({"notes":"late"}))?;
     require!(s.state.unknown()["right"] == attempt && send(&mut s, late).is_err());
     let stopped_at = s.time();
-    let unknown = s.summary("r", false, s.time());
+    let unknown = super::public("status", s.summary("r", false, s.time()))?;
     require!(
         unknown["progress"]["kind"] == "needsAttention"
             && unknown["attention"]
@@ -1642,9 +1695,9 @@ argv=["ask"]
     s.execute(&mut runtime, &mut db.journal(), "r", Event::Resume)?;
     require!(s.state.attempts()["right"] == 3);
     let history = s.step("right");
-    let original = s.inspect_attempt(&history.attempts[1], "r", true, s.time());
+    let original = serde_json::json!(s.inspect_attempt(&history.attempts[1], "r", true, s.time()));
     require!(original["resultKnown"] == true && original["outcome"]["outputs"]["notes"] == "late");
-    let repeated = s.inspect_attempt(&history.attempts[2], "r", true, s.time());
+    let repeated = serde_json::json!(s.inspect_attempt(&history.attempts[2], "r", true, s.time()));
     require!(
         repeated["reason"]
             .as_str()
@@ -1665,6 +1718,7 @@ argv=["ask"]
     respond(&mut s, "right", Outcome::Cancelled)?;
     require!(
         s.wait("r", false, true, 0, None)
+            .map(|(code, data)| (code, serde_json::json!(data)))
             .is_some_and(|(code, v)| code == 4
                 && v["reason"].is_string()
                 && v["progress"]["kind"] == "cancelled"
@@ -1850,6 +1904,7 @@ timeout="1s"
     );
     let mut events = Vec::new();
     s.events(Some(id), 0, None, |event| {
+        let event = serde_json::json!(event);
         events.push(event);
         true
     });
@@ -1868,7 +1923,7 @@ timeout="1s"
             .count()
             == 1
     );
-    let detail = s.inspect_attempt(&s.attempt(id)?, "r", false, s.time());
+    let detail = serde_json::json!(s.inspect_attempt(&s.attempt(id)?, "r", false, s.time()));
     require!(
         detail["site"] == json!(site)
             && detail["stopReason"] == "attempt_timeout"
@@ -2013,7 +2068,12 @@ instruction="editor"
     runtime.begin(&mut s)?;
     let original = "1:write:1";
     let inspect = |s: &Session, id: &str| -> Result<Value, String> {
-        Ok(s.inspect_attempt(&s.attempt(id)?, "path", false, s.time()))
+        Ok(serde_json::json!(s.inspect_attempt(
+            &s.attempt(id)?,
+            "path",
+            false,
+            s.time()
+        )))
     };
     let before = inspect(&s, original)?;
     require!(before["site"]["program"] == "/original/model");
@@ -2158,8 +2218,8 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
     restart(&mut s)?;
     resume(&mut s)?;
     require!(s.state.running().eq([&id]) && s.step("right").attempts.is_empty());
-    let busy = s.summary("lease", true, s.time());
-    let detail = s.inspect_attempt(&s.attempt(&id)?, "lease", true, s.time());
+    let busy = serde_json::json!(s.summary("lease", true, s.time()));
+    let detail = serde_json::json!(s.inspect_attempt(&s.attempt(&id)?, "lease", true, s.time()));
     require!(
         busy["counts"]["active"] == 1
             && busy["executors"][0]["attemptId"] == id
@@ -2191,7 +2251,7 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
     require!(
         s.history.len() == count
             && s.show(&question).is_some()
-            && s.inspect_attempt(&s.attempt(&id)?, "lease", true, s.time())["programStart"]
+            && serde_json::json!(s.inspect_attempt(&s.attempt(&id)?, "lease", true, s.time()))["programStart"]
                 == "confirmed"
     );
     decide(&mut s, "left", Answer::Approve)?;
@@ -2222,7 +2282,8 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
     );
     require!(s.state.unknown().is_empty() && s.state.requests().is_empty());
     require!(s.step("right").attempts.len() == 1);
-    let failure = s.inspect_attempt(&s.attempt(&repeated)?, "lease", true, s.time());
+    let failure =
+        serde_json::json!(s.inspect_attempt(&s.attempt(&repeated)?, "lease", true, s.time()));
     require!(failure["resultKnown"] == true && failure["programStart"] == "confirmed");
     s.replay()
 }
@@ -2426,7 +2487,7 @@ fn result_before_release(missing: bool) -> Result<(), String> {
         },
     )?;
     resume(&mut s)?;
-    let view = s.inspect_attempt(&s.attempt(&key)?, "split", true, s.time());
+    let view = serde_json::json!(s.inspect_attempt(&s.attempt(&key)?, "split", true, s.time()));
     require!(
         view["resultKnown"] == true
             && view["groupStopped"] == true

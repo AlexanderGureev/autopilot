@@ -78,6 +78,18 @@ fn execute(
                 collect,
                 cli::confirm,
             )
+            .map(|(code, data)| {
+                (
+                    code,
+                    if args.json {
+                        serde_json::json!(data)
+                    } else if code == 4 {
+                        Value::String("Очистка отменена.".into())
+                    } else {
+                        Value::String(cli::cleanup::render(&data, dry_run))
+                    },
+                )
+            })
             .map_err(|e| match e {
                 app::cleanup::Error::Request(message) => Failure::request(message),
                 app::cleanup::Error::Storage(message) => Error::Storage(message).into(),
@@ -94,7 +106,14 @@ fn execute(
                 app::history::Reading { status, size }
             });
 
-            Ok((0, data))
+            Ok((
+                0,
+                if args.json {
+                    serde_json::json!(data)
+                } else {
+                    Value::String(cli::history(&data))
+                },
+            ))
         }
         Command::Help { command } => {
             let text = cli::help::local(command.as_deref()).map_err(Failure::request)?;
@@ -135,20 +154,36 @@ fn execute(
 
             let result = simulation::scenarios::named(&name, seed)
                 .map_err(|e| Failure::execution("scenario_mismatch", e))?;
-            Ok((0, result))
+            Ok((
+                0,
+                if args.json {
+                    result
+                } else {
+                    Value::String(format!("✓ Сценарий {name} пройден  ·  seed {seed}"))
+                },
+            ))
         }
         command => cli::commands::execute(command, args.json, run_id, host, simulation::preview),
     }
 }
 
-fn update(channel: Option<String>) -> Result<(u8, Value), Failure> {
+fn update(channel: Option<String>, machine: bool) -> Result<(u8, Value), Failure> {
     control::authorize(executor())?;
     storage::check_format().map_err(Error::Storage)?;
     let current = installation::managed().map_err(Failure::request)?;
     let data = installation::update(current, channel.as_deref())
         .map_err(|e| Failure::execution("update", e.to_string()))?;
     collect(None);
-    Ok((0, data))
+    if machine {
+        return Ok((0, serde_json::json!(data)));
+    }
+    let version = data.version;
+    let text = if data.changed {
+        format!("Autopilot {} → {version}", data.previous_version)
+    } else {
+        format!("Autopilot {version} уже установлен. Обновлений нет.")
+    };
+    Ok((0, Value::String(text)))
 }
 
 fn collect(preview: Option<&[&str]>) -> Vec<app::Build> {
@@ -211,11 +246,11 @@ fn main() -> ExitCode {
         Ok(Args {
             command: Command::Update { channel },
             ..
-        }) => update(channel),
+        }) => update(channel, json_mode),
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
             .and_then(|invocation| execute(args, &mut run_id, &invocation)),
-        // Clap and print_human both terminate the version line.
+        // Clap already terminates the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
             Ok((0, Value::String(e.to_string().trim_end().into())))
         }
@@ -238,7 +273,7 @@ impl Invocation {
         &self,
         db: &mut storage::Database,
         entry: &app::runs::Entry,
-    ) -> Result<Value, String> {
+    ) -> Result<app::view::Summary, String> {
         let a = &entry.address;
         let access = db.bind(entry)?;
         if self.binary().is_some_and(|b| b.build == a.build) {

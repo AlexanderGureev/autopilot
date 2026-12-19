@@ -1,0 +1,353 @@
+use super::{Action, Counts, Fact, Map, Names, Outcome, Phase, Session, Status};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Resolution {
+    None,
+    Pending,
+    Manual,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Stage {
+    Preparing,
+    Prepared,
+    Waiting,
+    Rejected,
+    Included,
+    Historical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Comparison {
+    pub repository: String,
+    pub source_branch: String,
+    pub base_sha: String,
+    pub files_changed: Option<u64>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub binary_files: Option<u64>,
+    pub diff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Candidate {
+    #[serde(flatten)]
+    pub comparison: Comparison,
+    pub candidate_sha: Option<String>,
+    pub conflicted_files: usize,
+    pub conflict_paths: Names,
+    pub resolution: Resolution,
+    pub stage: Stage,
+    pub checks: Map<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitResult {
+    #[serde(flatten)]
+    pub comparison: Comparison,
+    pub result_sha: Option<String>,
+    pub complete: bool,
+    pub partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply: Option<String>,
+    pub observed_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_warning: Option<String>,
+}
+
+impl Session {
+    fn comparison(
+        &self,
+        base: &str,
+        sha: Option<&str>,
+        stats: Option<&Result<Counts, String>>,
+    ) -> Comparison {
+        let counts = stats.and_then(|s| s.as_ref().ok());
+        let unavailable = stats.and_then(|s| s.as_ref().err()).cloned();
+        let diff = sha.filter(|_| unavailable.is_none()).map(|sha| {
+            format!("git --no-replace-objects --attr-source={sha} diff --no-renames --no-ext-diff --no-textconv {base} {sha} --")
+        });
+
+        Comparison {
+            repository: self.plan.workspace.clone(),
+            source_branch: self.plan.queue.as_ref().unwrap().git().branch.clone(),
+            base_sha: base.into(),
+            files_changed: counts.map(|c| c.files_changed),
+            additions: counts.map(|c| c.additions),
+            deletions: counts.map(|c| c.deletions),
+            binary_files: counts.map(|c| c.binary_files),
+            diff,
+            unavailable,
+        }
+    }
+
+    // Approvals forward the original Material even through nested calls.
+    pub(super) fn concerns_candidate(&self, job: &str, node: &str) -> bool {
+        let Some(c) = self.plan.queue.as_ref().and_then(|q| q.chains.get(job)) else {
+            return false;
+        };
+        if node == c.candidate || node == c.deliver {
+            return true;
+        }
+        if self.plan.job(node) != job {
+            return false;
+        }
+        let Some(super::Resolved::From { from }) = self
+            .plan
+            .nodes
+            .get(node)
+            .and_then(|s| s.inputs.get("subject"))
+        else {
+            return false;
+        };
+        self.state
+            .material(&self.plan, from)
+            .is_ok_and(|m| m.source == format!("{}.commit", c.candidate))
+    }
+
+    pub(super) fn delivery(&self, job: &str) -> Option<Candidate> {
+        let c = self.plan.queue.as_ref()?.chains.get(job)?;
+        let action = self.state.latest(&c.candidate)?;
+        self.version(&self.plan, action)
+    }
+
+    // A phase can be retried and a rejected version replaced in the same slot.
+    // Match the commit in the recorded fact, never the current author checkout.
+    pub(super) fn version(&self, plan: &super::Plan, action: &Action) -> Option<Candidate> {
+        let q = plan.queue.as_ref()?;
+        let job = &action.job_id;
+        let c = q.chains.get(job)?;
+        let w = action.work.as_ref()?;
+        if c.candidate != action.node_id && c.deliver != action.node_id {
+            return None;
+        }
+        let candidate = match self.state.receipt(&action.attempt_id) {
+            Some((
+                Outcome::Fact {
+                    fact: Fact::Candidate { commit, .. },
+                },
+                _,
+            )) => Some(commit.as_str()),
+            _ => (!w.candidate.is_empty()).then_some(w.candidate.as_str()),
+        };
+        let mut paths = Names::new();
+        let mut resolver = Resolution::Pending;
+        let mut stopped_at = None;
+        let mut handled = false;
+        let mut stats = None;
+        let mut confirmed = false;
+        for (_, _, a) in self.issues().filter(|(_, _, a)| a.node_id == c.candidate) {
+            let Some(work) = &a.work else { continue };
+            let Some((outcome, diagnostics)) = self.state.receipt(&a.attempt_id) else {
+                continue;
+            };
+            if work.target != w.target {
+                continue;
+            }
+            match outcome {
+                Outcome::Fact {
+                    fact: Fact::MergeConflict { paths: files, .. },
+                } => paths.extend(files.iter().cloned()),
+                Outcome::Blocked { .. } | Outcome::Completed { .. }
+                    if work.phase == Phase::Resolve && stats.is_none() =>
+                {
+                    handled = true;
+                    // A continuation may ask again without changing a single file.
+                    // A change between turns belongs to the owner who supplied the answer.
+                    if let Some(Ok([before, after])) = &diagnostics.conflict_versions {
+                        if before != after {
+                            resolver = Resolution::Agent;
+                        } else if matches!(a.turn, super::Turn::Answer { .. })
+                            && stopped_at.is_some_and(|old| old != before)
+                        {
+                            resolver = Resolution::Manual;
+                        }
+                        stopped_at = Some(after);
+                    } else {
+                        stopped_at = None;
+                        resolver = Resolution::Pending;
+                    }
+                }
+                Outcome::Fact {
+                    fact: Fact::Candidate { commit, job, .. },
+                } if Some(commit.as_str()) == candidate => {
+                    stats = Some(job);
+                    if work.phase == Phase::Seal && !handled {
+                        resolver = Resolution::Manual
+                    }
+                }
+                Outcome::Completed { .. }
+                    if work.phase == Phase::Confirm
+                        && Some(work.candidate.as_str()) == candidate =>
+                {
+                    confirmed = true
+                }
+                _ => {}
+            }
+            if candidate.is_none() && a.attempt_id == action.attempt_id {
+                break;
+            }
+        }
+        let resolution = if paths.is_empty() {
+            Resolution::None
+        } else if !confirmed {
+            Resolution::Pending
+        } else {
+            resolver
+        };
+        let current = self.state.latest(&c.candidate).is_some_and(|latest| {
+            latest.attempt_id == action.attempt_id
+                || latest
+                    .work
+                    .as_ref()
+                    .is_some_and(|v| candidate.is_some() && Some(v.candidate.as_str()) == candidate)
+        });
+        let included = matches!(
+            self.state.status(&c.deliver),
+            Some(Status::Succeeded { .. })
+        );
+        let mut checks = Map::new();
+        if current {
+            for id in [&c.verify, &c.candidate] {
+                if let Some(state) = self.state.status(id) {
+                    checks.insert(id.clone(), state.label().into());
+                }
+            }
+            for review in [&c.snapshot, &c.candidate]
+                .into_iter()
+                .filter_map(|id| self.plan.reviews.get(id))
+            {
+                for id in review.groups.iter().flat_map(|g| g.keys()) {
+                    if let Some(status) = self.state.status(id) {
+                        let label = match status {
+                            Status::Succeeded { outputs }
+                                if outputs.get("accepted").is_some_and(|m| m.value == false) =>
+                            {
+                                "rejected"
+                            }
+                            _ => status.label(),
+                        };
+                        checks.insert(id.clone(), label.into());
+                    }
+                }
+            }
+        }
+        let relevant = |id: &str| self.concerns_candidate(job, id);
+        let stage = if !current {
+            Stage::Historical
+        } else if included {
+            Stage::Included
+        } else if self.state.requests().values().any(|r| relevant(&r.node_id)) {
+            Stage::Waiting
+        } else if self.state.nodes().any(|(id, s)| {
+            matches!(s, Status::Failed { .. } | Status::Blocked { .. }) && relevant(id)
+        }) {
+            Stage::Rejected
+        } else if confirmed {
+            Stage::Prepared
+        } else {
+            Stage::Preparing
+        };
+        let material = if current
+            && let Some(Status::Succeeded { outputs }) = self.state.status(&c.candidate)
+        {
+            outputs.get("commit")
+        } else {
+            None
+        };
+        Some(Candidate {
+            comparison: self.comparison(&w.target, candidate, stats),
+            candidate_sha: candidate.map(String::from),
+            conflicted_files: paths.len(),
+            conflict_paths: paths,
+            resolution,
+            stage,
+            checks,
+            revision: material.map(|m| m.version),
+            attempt_id: material.and_then(|m| m.attempt_id.clone()),
+        })
+    }
+
+    pub(super) fn git_result(&self) -> Option<GitResult> {
+        let q = self.plan.queue.as_ref()?;
+        if q.chains.is_empty() {
+            return None;
+        }
+        let target = q.git();
+        let sha = q.order.iter().rev().find_map(|id| {
+            let deliver = &q.chains[id].deliver;
+            if !matches!(self.state.status(deliver), Some(Status::Succeeded { .. })) {
+                return None;
+            }
+            Some(
+                self.state
+                    .latest(deliver)?
+                    .work
+                    .as_ref()?
+                    .candidate
+                    .as_str(),
+            )
+        });
+        let stats = sha.and_then(|sha| {
+            self.completions().rev().find_map(|r| match r.outcome {
+                Outcome::Fact {
+                    fact: Fact::Candidate { commit, series, .. },
+                } if commit == sha => Some(series),
+                _ => None,
+            })
+        });
+        let observation = self
+            .completions()
+            .rev()
+            .find_map(|r| r.diagnostics.source_head.as_ref());
+        let observed_head = observation.and_then(|o| o.as_ref().ok()).cloned();
+        let branch_warning = match observation {
+            Some(Ok(head)) if head != &target.base => Some(format!(
+                "При последней сверке исходная ветка указывала на {head}. Проверена серия от {}",
+                target.base
+            )),
+            Some(Err(_)) => Some(format!(
+                "При последней сверке ветка недоступна. Проверена серия от {}",
+                target.base
+            )),
+            _ => None,
+        };
+        let complete = matches!(self.state.result(), Status::Succeeded { .. });
+        let partial = sha.is_some()
+            && !complete
+            && (matches!(
+                self.state.result(),
+                Status::Cancelled | Status::Failed { .. }
+            ) || self
+                .state
+                .nodes()
+                .any(|(_, state)| matches!(state, Status::Failed { .. }))
+                || self.pending_rejection());
+        Some(GitResult {
+            comparison: self.comparison(&target.base, sha, stats),
+            result_sha: sha.map(String::from),
+            complete,
+            partial,
+            save: sha.map(|s| format!("git branch ИМЯ {s}")),
+            apply: sha.map(|s| format!("git merge --ff-only {s}")),
+            observed_head,
+            branch_warning,
+        })
+    }
+}

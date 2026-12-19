@@ -1,3 +1,8 @@
+Источник даёт именованные входы. В прямом запуске их задают через --input,
+в очереди также через files или specs. Выберите граф и откройте plan.
+Уже разрешённые действия видны в status, ожидание — в waits и attention.
+Для решения нужен show. Результат задания и путь к файлу показывает inspect.
+
 Первый запуск · checks
 В пустой папке нужны только Autopilot и /bin/echo. Если ссылка ap не установлена,
 везде замените ap на autopilot. Команды с отступом копируйте по одной.
@@ -56,6 +61,14 @@ maxRepairs = 1 у автора разрешает один общий возвр
   ap plan --workflow report --graph
   ap get operations project.export@1
 
+Три маршрута с файлами, программами, chmod и ожидаемыми результатами
+  ap get examples developer
+  ap get examples research
+  ap get examples drawings
+Разработчику — один граф для prompt и каталога, затем ревью и доработка.
+Исследователю — два параллельных анализа и экспорт одобренной версии.
+Архитектору — SVG, PDF и замена повреждённого файла в local.
+
 Обработать документы · ap get available
   ap get examples documents
 В [sources.documents] укажите adapter = "files", directory, workflow и inputs.
@@ -113,7 +126,11 @@ accept-criteria по показанным номерам и паре комми�
   ap get examples generate
 До clean сохраните результат через git branch ИМЯ ИТОГОВЫЙ_SHA.
 Чтобы применить проверенный SHA, на своей чистой ветке проверьте HEAD
-и выполните git merge --ff-only ИТОГОВЫЙ_SHA.
+через git branch --show-current, git rev-parse HEAD и git status --short.
+На чистой выбранной ветке выполните git merge --ff-only ИТОГОВЫЙ_SHA.
+Если экспорт после приёмки упал, сохраните data.gitResult.resultSha, проверьте
+шаг через inspect, исправьте причину и запросите повтор через resume и inbox.
+Принятый коммит останется в запуске. Доставку повторять не нужно.
 
 Проверить до запуска · ap get simulate
 В проекте --workflow выбирает прямой процесс в корне. Для plan, simulate, run
@@ -128,7 +145,11 @@ Git для неё не нужен. В checks два поручения полу�
 При потере ответа проверьте ap queue. Повторный ручной add создаёт новую задачу.
 Первый add закрепляет определения до закрытия очереди. Для деревьев Git в
 [execution] задайте queueWorkspace = "git". До первой выдачи допустим --replace.
-После выдачи в Git восстановите назначенные материалы или создайте новую очередь.
+После выдачи в Git доработка и продолжение относятся к тому же назначению.
+Для другой постановки нужна новая очередь. После старта move меняет приоритет
+готовой работы, порядок интеграции сохраняется. Новые поставки идут в конец.
+В общей копии завершите проверки с возвратом до следующего писателя.
+Для чтения новой редакции укажите явный порт from. after задаёт только порядок.
 Для прямого вызова
   ap plan --workflow checks
   ap plan --workflow checks --graph
@@ -147,6 +168,7 @@ Git для неё не нужен. В checks два поручения полу�
   ap wait --run ID --for completed --timeout 10m --json
   ap watch --run ID
 У старого запуска своя закреплённая сборка. Сверьте data.build.sha256.
+В get ИМЯ_КОМАНДЫ --json смотрите data.resultSchema для оболочки версии 2.
 В сводке state=succeeded и active=false означают успех. В полном отчёте это
 data.status.state и data.status.active. Итог движка — data.state.result.status.
 mode=normal означает обычную выдачу и допустим даже после завершения. Другие
@@ -156,7 +178,9 @@ mode=normal означает обычную выдачу и допустим д�
 или завершения. --for completed ждёт закрытия даже при паузе и после отказа шага.
 Без --timeout срок не ограничен. Пример 10m задаёт срок только для наблюдателя.
 При wait_timeout проверьте ap status --run ID. В watch и wait Ctrl+C закрывает
-наблюдение. В ведущем run или resume Ctrl+C, SIGHUP и SIGTERM выполняют stop.
+наблюдение. Например, закройте watch из второго терминала
+и проверьте ap status --run ID. Ведущий продолжает работу. Без ведущего wait
+не запускает исполнителей. В ведущем run или resume Ctrl+C, SIGHUP и SIGTERM выполняют stop.
 Открытый запуск можно продолжить. Окончательная отмена — ap stop --abandon --run ID.
 Управляйте из workspace. Возьмите jobId и путь шага из плана, attemptId из
 executors или attemptIds из inspect. Для прямого checks это задача 1 и шаг format.
@@ -165,6 +189,9 @@ executors или attemptIds из inspect. Для прямого checks это з
   ap inspect --run ID --attempt A --json
   ap logs --run ID --attempt A --follow
   ap events --run ID --timeline
+Сводка показывает вид и время последнего события. Содержимое доступно в logs
+и деталях попытки. Сверьте diagnostics.directory в частном хранилище
+~/.local/state/autopilot/ID. Полные события могут включать чужие входы и ответы.
 Проверьте phase, executor и reason. Переход author → capture означает снимок
 Git. Повтор работы отличайте по причине выдачи. Сопоставьте outcome исполнителя и decision движка. При отказе проверьте также
 turn.repair и причину перед maxRepairs. В logs история помечена по попыткам. Перед публикацией проверьте секреты.

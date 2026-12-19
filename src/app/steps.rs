@@ -1,6 +1,6 @@
 // A read model over committed records. Questions aren't actions and can
 // disappear without an Answer, so retain their public fields during replay.
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::{
@@ -38,15 +38,6 @@ pub(crate) enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    pub fn executor(self) -> Value {
-        match self {
-            Self::Git => json!({"kind":"git"}),
-            Self::Command(argv) => json!({"kind":"command","argv":argv}),
-            Self::External(argv) => json!({"kind":"external","argv":argv}),
-            Self::Agent(executor) => json!({"kind":"agent","executor":executor}),
-        }
-    }
-
     fn issued(action: &'a Action) -> Self {
         match &action.assignment.operation {
             Operation::Local => Self::Git,
@@ -74,16 +65,6 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    pub(super) fn diagnostics(&self, result: Completion) -> Value {
-        let mut data = json!(result.diagnostics);
-        if matches!(self.source, Source::Agent(_)) {
-            let d = data.as_object_mut().unwrap();
-            d.remove("stderr");
-            d.remove("stderrTail");
-        }
-        data
-    }
-
     pub fn end(&self) -> Option<u64> {
         if self.active {
             None
@@ -349,16 +330,26 @@ impl Session {
 
 pub(crate) const HIDDEN: &str = "Служебная диагностика агента скрыта";
 
-pub(super) fn redact_recovery(action: &mut Value) -> bool {
-    let mut hidden = false;
-    if let Some(items) = action.get_mut("recovery").and_then(Value::as_array_mut) {
-        for item in items {
-            if let Some(fields) = item.as_object_mut() {
-                hidden |= fields.remove("stderr").is_some();
-            }
-        }
+pub(super) fn recovery(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .filter(|(k, _)| *k != "stderr")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            v => v.clone(),
+        })
+        .collect()
+}
+pub(super) fn visible(a: &Action) -> Action {
+    Action {
+        recovery: recovery(&a.recovery),
+        ..a.clone()
     }
-    hidden
 }
 
 impl Attempt<'_> {
@@ -394,54 +385,11 @@ impl Attempt<'_> {
             .or_else(|| (self.active && live).then_some(now))
             .map(|end| end.saturating_sub(self.start))
     }
-
-    pub(super) fn address(&self, live: bool, now: u64) -> Value {
-        let action = self.action;
-        let node = &action.node_id;
-        let job = self.plan.job(node);
-        let phase = action.work.as_ref().map(|w| w.phase);
-        let state = if !self.active {
-            "finished"
-        } else if live {
-            "issued"
-        } else {
-            "needsReconciliation"
-        };
-        let unknown = json!({"status":"unknown","reason":"Время окончания не подтверждено"});
-        let mut data = json!({
-            "jobId":job,"nodeId":node,"attemptId":action.attempt_id,
-            "operation":action.assignment.uses, "executor":self.source.executor(),"state":state,"site":self.site,
-            "issuedAt":self.start,
-            "finishedAt":self.end().map_or_else(||if state=="issued" {json!({"status":"pending"})}else{unknown.clone()},|t|json!(t)),
-            "attemptDurationMs":self.duration(live,now).map_or(unknown, |ms|json!(ms)),
-        });
-        if let Some(ms) = action.timeout_ms {
-            data["timeoutMs"] = json!(ms);
-        }
-        if self.expired {
-            data["stopReason"] = json!("attempt_timeout");
-        } else if self.result.is_some_and(|r| r.withdrawn) {
-            data["stopReason"] = json!("stopped");
-        }
-        if let Some(result) = self.result {
-            data["programStart"] = json!(result.diagnostics.program_start);
-            data["groupStopped"] = json!(result.diagnostics.group_stopped);
-            data["resultKnown"] = json!(!matches!(result.outcome, Outcome::Unknown { .. }));
-        }
-        if self.active {
-            data["observedAt"] = json!(now);
-        }
-        if let Some(phase) = phase {
-            data["phase"] = json!(phase);
-        }
-        data
-    }
 }
-
 pub(crate) struct Issuance<'a> {
     pub cause: &'static str,
-    previous: Option<&'a Action>,
-    response: Option<(&'a Question, &'a Answer)>,
+    pub(super) previous: Option<&'a Action>,
+    pub(super) response: Option<(&'a Question, &'a Answer)>,
 }
 
 impl Session {
@@ -492,147 +440,5 @@ impl Session {
             previous: prior.map(|(_, _, p)| p),
             response,
         }
-    }
-
-    pub fn inspect_attempt(&self, a: &Attempt, run: &str, live: bool, now: u64) -> Value {
-        let action = a.action;
-        let node = &action.node_id;
-        let plan = a.plan;
-        let job = plan.job(node);
-        let step = &plan.nodes[node];
-        let mut data = a.address(live, now);
-        data["durationMs"] = data
-            .as_object_mut()
-            .unwrap()
-            .remove("attemptDurationMs")
-            .unwrap();
-        data["workflow"] = json!(plan.queue.as_ref().map_or(&plan.workflow, |q| {
-            q.jobs
-                .iter()
-                .find(|j| j.job_id == job)
-                .map_or_else(|| &q.audits[job].workflow, |j| &j.workflow)
-        }));
-        if let Some(n) = generation(plan, node) {
-            data["generation"] = json!(n);
-        }
-
-        let mut needs = Map::new();
-        for id in &step.needs {
-            let state = self.history[..=a.issued]
-                .iter()
-                .rev()
-                .find_map(|r| r.changes.get(id));
-            needs.insert(id.clone(), json!(state));
-        }
-        data["needs"] = json!(needs);
-        data["when"] = step.when.as_ref().map_or_else(
-            || json!({"status":"notApplicable"}),
-            |w| json!({"from":w.from,"eq":w.eq,"matched":true}),
-        );
-        data["resources"] = json!(step.resources);
-        data["inputs"] = json!(action.inputs);
-        if let Some(info) = self.comparison(action, false) {
-            data["delivery"] = info;
-        }
-        data["requestedOutputs"] = json!(action.assignment.outputs);
-        data["requestedSession"] = json!(action.session);
-        data["turn"] = json!(action.turn);
-        if let Some(w) = &action.work {
-            data["work"] = json!(w);
-        }
-        if matches!(a.source, Source::Agent(_)) {
-            data["executor"] = json!(action.assignment.operation);
-        }
-        if !action.recovery.is_empty() {
-            data["recovery"] = json!(action.recovery);
-            redact_recovery(&mut data);
-        }
-        if a.hidden() {
-            data["notice"] = json!(HIDDEN);
-        }
-
-        let issuance = self.issuance(a);
-        if let Some((q, answer)) = issuance.response {
-            data["response"] = json!({"requestId":q.id,"message":q.message,"answer":answer});
-            if let Some((subject, revision)) = &q.approval {
-                data["response"]["subject"] = json!(subject);
-                data["response"]["revision"] = json!(revision);
-            }
-        }
-
-        data["reason"] = json!(format!("{} · {}", issuance.cause, action.reason));
-        if let Some(p) = issuance.previous {
-            data["previousAttemptId"] = json!(p.attempt_id);
-            if let Some(r) = self.completions().rev().find(|r| r.id == p.attempt_id) {
-                data["previousOutcome"] = json!(r.outcome);
-                if let Some(state) = r.record.changes.get(node) {
-                    data["previousDecision"] = json!(state);
-                }
-            }
-        }
-
-        if let Some((_, _, next)) = self.issues().find(|(p, i, x)| {
-            *i > a.issued && x.node_id == *node && generation(p, node) == generation(plan, node)
-        }) {
-            data["nextAttemptId"] = json!(next.attempt_id);
-        }
-
-        let pending = if live {
-            json!({"status":"pending"})
-        } else {
-            json!({"status":"unknown","reason":"Нужна сверка"})
-        };
-        let na = json!({"status":"notApplicable"});
-        data["session"] = match a.source {
-            Source::Agent(_) => a.session(None).map_or_else(
-                || {
-                    if a.active {
-                        pending.clone()
-                    } else {
-                        json!({"status":"unknown","reason":"Нет подтверждения провайдера"})
-                    }
-                },
-                |id| json!(id),
-            ),
-            _ => na.clone(),
-        };
-        if let Some(result) = a.result {
-            data["outcome"] = json!(result.outcome);
-            data["decision"] = if a.active {
-                pending.clone()
-            } else {
-                result
-                    .record
-                    .changes
-                    .get(node)
-                    .map_or_else(|| json!({"status":"empty"}), |s| json!(s))
-            };
-            data["recordedAt"] = json!(result.record.time);
-            data["diagnostics"] = a.diagnostics(result);
-            if let Some(problem) = a.problem(None) {
-                data["problem"] = problem;
-            }
-            data["exitCode"] = result.diagnostics.exit_code.map_or_else(
-                || json!({"status":"unknown","reason":"Код выхода не получен"}),
-                |code| json!(code),
-            );
-        } else {
-            data["outcome"] = pending.clone();
-            data["decision"] = pending.clone();
-            data["exitCode"] = pending;
-        }
-        if matches!(a.source, Source::Git) {
-            data["exitCode"] = na;
-        }
-
-        let attention = self.attention(live);
-        let current = self.plan.nodes.contains_key(node)
-            && generation(&self.plan, node) == generation(plan, node);
-        let issue = attention
-            .iter()
-            .find(|v| current && v["nodeId"] == *node)
-            .or_else(|| attention.first());
-        self.advise(&mut data, run, live, issue, None);
-        data
     }
 }

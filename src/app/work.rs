@@ -6,6 +6,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 pub(crate) trait Workspace: Clone + Send + 'static {
+    fn source_head(&self, root: &str, branch: &str) -> Result<String, String>;
     fn documents(
         &self,
         root: &str,
@@ -263,6 +264,12 @@ impl GitTask {
         }
 
         let diagnostics = Diagnostics {
+            source_head: (!queue.chains.is_empty()
+                && matches!(
+                    action.work.as_ref().unwrap().phase,
+                    super::Phase::CheckTarget | super::Phase::Cleanup
+                ))
+            .then(|| git.source_head(root, &queue.git().branch)),
             workspace: Some(site.workspace.clone()),
             ..Default::default()
         };

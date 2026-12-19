@@ -1,6 +1,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use super::{Mode, QueueWorkspace, Record, Status, delivery::GitResult, view::Summary};
+use crate::core::{Job, Replacement, Request as Question};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
 
 use super::runs::{self, Destination, Entry, Route, Selection, Use};
 use super::{
@@ -163,8 +167,9 @@ pub(crate) enum Reply {
     Plan(Box<Plan>),
     Answer(String, AnswerResult),
     Edited(Box<Revision>),
-    Report(u8, Value),
-    Snapshot(Value),
+    Report(u8, Box<Report>),
+    Snapshot(Box<Summary>),
+    Available(Value),
 }
 
 pub(crate) struct Revision {
@@ -172,8 +177,82 @@ pub(crate) struct Revision {
     pub after: Queue,
     pub started: bool,
     pub preview: bool,
-    pub adding: bool,
-    pub data: Value,
+    pub data: RevisionData,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Listing {
+    pub jobs: Vec<Job>,
+    pub order: Vec<String>,
+    pub revision: usize,
+    pub target: Option<Target>,
+    pub queue_workspace: QueueWorkspace,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Delta {
+    pub replacement: Option<Replacement>,
+    pub excluded: Map<String>,
+    pub before: Listing,
+    #[serde(flatten)]
+    pub after: Listing,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RevisionData {
+    pub change: Delta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Listing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Question>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunDetails {
+    pub nodes: Map<Status>,
+    pub mode: Mode,
+    pub result: Status,
+    pub attempts: Map<usize>,
+    pub repairs: Map<usize>,
+    pub retries: Map<usize>,
+    pub unknown: Map<String>,
+    pub requests: Map<Question>,
+    pub waits: Map<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Report {
+    pub plan: Plan,
+    pub history: Vec<Record>,
+    pub state: RunDetails,
+    pub status: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_result: Option<GitResult>,
+}
+
+impl Listing {
+    fn new(q: &Queue) -> Self {
+        Self {
+            jobs: q.jobs.clone(),
+            order: q.order.clone(),
+            revision: q.revision,
+            target: q.target.clone(),
+            queue_workspace: if q.target.is_some() {
+                QueueWorkspace::Git
+            } else {
+                QueueWorkspace::Local
+            },
+        }
+    }
 }
 
 pub(crate) struct Operator<'a, H> {
@@ -384,17 +463,24 @@ impl<H: Host> Operator<'_, H> {
     }
 
     fn report(&self, session: &Session, id: &str, live: bool) -> Result<Reply, Error> {
-        let mut data = session.report();
-        data["status"] = session.snapshot(
-            id,
-            live,
-            super::now().map_err(Error::Runtime)?,
-            Some(self.host.output()),
-        );
-        if let Some(result) = data["status"].get("gitResult").cloned() {
-            data["gitResult"] = result;
-        }
-        Ok(Reply::Report(session.exit_code(), data))
+        let status = session
+            .snapshot(
+                id,
+                live,
+                super::now().map_err(Error::Runtime)?,
+                Some(self.host.output()),
+            )
+            .located()?;
+        Ok(Reply::Report(
+            session.exit_code(),
+            Box::new(Report {
+                git_result: status.git_result.clone(),
+                state: session.run_details(),
+                status,
+                plan: session.plan.clone(),
+                history: session.history.clone(),
+            }),
+        ))
     }
 
     fn change(
@@ -490,11 +576,15 @@ impl<H: Host> Operator<'_, H> {
         }
 
         let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-        Ok(Reply::Snapshot(session.snapshot(
-            &id,
-            live,
-            super::now().map_err(Error::Runtime)?,
-            Some(self.host.output()),
+        Ok(Reply::Snapshot(Box::new(
+            session
+                .snapshot(
+                    &id,
+                    live,
+                    super::now().map_err(Error::Runtime)?,
+                    Some(self.host.output()),
+                )
+                .located()?,
         )))
     }
 
@@ -660,16 +750,20 @@ impl<H: Host> Operator<'_, H> {
                 items
                     .validate(&catalog.config.sources[name], q.target.as_ref())
                     .map_err(Error::Request)?;
-                return Ok(Reply::Snapshot(items.summary(name, q)));
+                return Ok(Reply::Available(items.summary(name, q)));
             }
             Task::Queue => {
                 let live = !session.history.is_empty()
                     && db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                return Ok(Reply::Snapshot(session.snapshot(
-                    &id,
-                    live,
-                    super::now().map_err(Error::Runtime)?,
-                    Some(self.host.output()),
+                return Ok(Reply::Snapshot(Box::new(
+                    session
+                        .snapshot(
+                            &id,
+                            live,
+                            super::now().map_err(Error::Runtime)?,
+                            Some(self.host.output()),
+                        )
+                        .located()?,
                 )));
             }
             Task::Plan => return Ok(Reply::Plan(Box::new(session.plan))),
@@ -732,7 +826,12 @@ impl<H: Host> Operator<'_, H> {
             .state
             .replacement(&session.plan, &plan)
             .map_err(Error::Request)?;
-        let mut delta = json!({"replacement":review,"excluded":excluded,"before":session.queue_view(),"jobs":after.jobs,"order":after.order,"revision":after.revision,"target":after.target,"queueWorkspace":plan.execution.queue_workspace});
+        let mut delta = Delta {
+            replacement: review.clone(),
+            excluded,
+            before: Listing::new(q),
+            after: Listing::new(after),
+        };
         let definitions = if self.observed.is_some() {
             Some(self.host.sources()?)
         } else {
@@ -759,8 +858,15 @@ impl<H: Host> Operator<'_, H> {
         }
 
         let (after, data) = if preview {
-            let data = json!({"change":delta,"plan":plan,"confirmation":token});
-            (plan.queue.unwrap(), data)
+            let after = after.clone();
+            let data = RevisionData {
+                change: delta,
+                plan: Some(plan),
+                confirmation: Some(token),
+                queue: None,
+                request: None,
+            };
+            (after, data)
         } else {
             if adding && started && plan != session.plan && review.is_none() {
                 runs::preflight(&plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
@@ -771,8 +877,13 @@ impl<H: Host> Operator<'_, H> {
                     after: after.clone(),
                     started,
                     preview,
-                    adding,
-                    data: json!({"change":delta, "queue":session.queue_view()}),
+                    data: RevisionData {
+                        change: delta,
+                        plan: None,
+                        confirmation: None,
+                        queue: Some(Listing::new(after)),
+                        request: None,
+                    },
                 })));
             }
             if session.history.is_empty() {
@@ -814,10 +925,15 @@ impl<H: Host> Operator<'_, H> {
                     .find(|q| q.replacement.as_ref() == Some(r))
             });
             if request.is_some() {
-                delta["revision"] = json!(before.revision);
-                delta["jobs"] = json!(before.jobs);
+                delta.after = Listing::new(&before);
             }
-            let data = json!({"change":delta,"queue":session.queue_view(),"request":request});
+            let data = RevisionData {
+                change: delta,
+                plan: None,
+                confirmation: None,
+                queue: Some(Listing::new(session.plan.queue.as_ref().unwrap())),
+                request: request.cloned(),
+            };
             (session.plan.queue.unwrap(), data)
         };
 
@@ -826,8 +942,27 @@ impl<H: Host> Operator<'_, H> {
             after,
             started,
             preview,
-            adding,
             data,
         })))
+    }
+}
+
+impl Session {
+    fn run_details(&self) -> RunDetails {
+        let state = &self.state;
+        RunDetails {
+            nodes: state.nodes().map(|(k, s)| (k.clone(), s.clone())).collect(),
+            mode: state.mode(),
+            result: state.result().clone(),
+            attempts: state.attempts(),
+            repairs: state.repairs(),
+            retries: state.retries(),
+            unknown: state.unknown(),
+            requests: state.requests().clone(),
+            waits: self.wait_reasons(),
+        }
+    }
+    pub fn report(&self) -> serde_json::Value {
+        serde_json::json!({"plan":self.plan,"history":self.history,"state":self.run_details()})
     }
 }

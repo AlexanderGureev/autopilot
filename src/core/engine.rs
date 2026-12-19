@@ -1,7 +1,9 @@
 use serde::Serialize;
 use serde_json::json;
 
-#[derive(Default, Debug, PartialEq, Clone, Copy, Serialize)]
+#[derive(
+    Default, Debug, PartialEq, Clone, Copy, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Mode {
     #[default]
@@ -9,6 +11,17 @@ pub(crate) enum Mode {
     Paused,
     Stopped,
     Abandon,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Abandon => "abandon",
+        }
+    }
 }
 
 mod replacement;

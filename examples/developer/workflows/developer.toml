@@ -1,0 +1,10 @@
+version = 1
+inputs = ["prompt"]
+
+[[nodes]]
+id = "describe"
+uses = "describe@1"
+inputs.prompt = { from = "input.prompt" }
+
+[outputs]
+title = { from = "describe.title" }

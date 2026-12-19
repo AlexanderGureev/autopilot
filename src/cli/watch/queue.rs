@@ -1,4 +1,4 @@
-use serde_json::Value;
+use crate::app::view::Job;
 use unicode_width::UnicodeWidthStr;
 
 use super::Browser;
@@ -13,24 +13,25 @@ impl Frame<'_> {
         line.put(BOLD, &format!("Очередь · {total} {}", jobs_word(total)));
 
         for (kind, tone, name) in [
-            ("completed", GREEN, "готово"),
-            ("running", ORANGE, "в работе"),
-            ("needsAttention", GOLD, "требуют внимания"),
-            ("failed", RED, "с ошибкой"),
-            ("paused", GOLD, "на паузе"),
-            ("cancelled", MUTED, "отменено"),
-            ("waiting", MUTED, "ждут"),
+            (Kind::Completed, GREEN, "готово"),
+            (Kind::Running, ORANGE, "в работе"),
+            (Kind::NeedsAttention, GOLD, "требуют внимания"),
+            (Kind::Failed, RED, "с ошибкой"),
+            (Kind::Paused, GOLD, "на паузе"),
+            (Kind::Cancelled, MUTED, "отменено"),
+            (Kind::Waiting, MUTED, "ждут"),
         ] {
             let count = (0..total)
-                .filter(|&i| self.job(i)["progress"]["kind"] == kind)
+                .filter(|&i| self.job(i).progress.kind == kind)
                 .count();
 
             if count > 0
-                || self.canvas.width >= 60 && matches!(kind, "completed" | "running" | "waiting")
+                || self.canvas.width >= 60
+                    && matches!(kind, Kind::Completed | Kind::Running | Kind::Waiting)
             {
                 let name = match (kind, count) {
-                    ("waiting", 1) => "ждёт",
-                    ("needsAttention", 1) => "требует внимания",
+                    (Kind::Waiting, 1) => "ждёт",
+                    (Kind::NeedsAttention, 1) => "требует внимания",
                     _ => name,
                 };
                 let item = format!("{count} {name}");
@@ -65,7 +66,7 @@ impl Frame<'_> {
     pub(super) fn task_heading(&self, graph: &Graph, index: usize) -> String {
         let mut line = self.canvas.line();
         line.spaces(2);
-        let workflow = self.job(index)["workflow"].as_str().unwrap();
+        let workflow = self.job(index).workflow.as_str();
         let meter = if line.left >= 58 { 20 } else { 7 }.min(line.left / 3);
 
         line.cell(line.left.saturating_sub(meter + 2), |cell| {
@@ -84,60 +85,63 @@ impl Frame<'_> {
         line.finish()
     }
 
-    fn task_status(&self, job: &Value) -> (&'static str, String) {
-        let p = &job["progress"];
-        let kind = p["kind"].as_str().unwrap();
+    fn task_status(&self, job: &Job) -> (&'static str, String) {
+        let p = &job.progress;
+        let kind = p.kind;
         let (tone, mark, name) = progress(kind);
 
-        if let Some(request) = p["requestId"].as_str() {
-            let message = self
-                .s
-                .state
-                .requests()
-                .get(request)
-                .and_then(|q| q.message.lines().next())
-                .unwrap_or(request);
-
-            return (GOLD, format!("? Нужен ответ · {message}"));
+        if let Some(request) = p.request_id.as_deref() {
+            return (GOLD, format!("? Нужен ответ · {request}"));
         }
-        if kind == "waiting" {
-            let reason = p["reason"].as_str().unwrap_or_default();
-            let text = self.wait_text(reason);
+        if kind == Kind::Waiting {
+            let text = p
+                .node_id
+                .as_ref()
+                .and_then(|node| self.status.waits.get(node)?.first())
+                .map_or_else(
+                    || {
+                        if self.queued() {
+                            "В очереди".into()
+                        } else {
+                            p.reason.clone().unwrap_or_default()
+                        }
+                    },
+                    |wait| self.wait_text(wait),
+                );
             return (tone, format!("○ {text}"));
         }
 
         let mut text = format!("{mark} {name}");
-        if let Some(reason) = p["reason"].as_str() {
+        if let Some(reason) = p.reason.as_deref() {
             text.push_str(&format!(" · {reason}"));
         }
         (tone, text)
     }
 
-    pub(super) fn wait_text(&self, reason: &str) -> String {
+    pub(super) fn wait_text(&self, wait: &crate::app::WaitReason) -> String {
         let plan = &self.s.plan;
-        if let Some(node) = reason.strip_prefix("dependency ") {
+        if wait.kind == crate::app::WaitKind::Dependency
+            && let Some(node) = &wait.node_id
+        {
             let task = plan.job(node);
             if plan
                 .queue
                 .as_ref()
                 .and_then(|q| q.chains.get(task))
-                .is_some_and(|chain| chain.deliver == node)
+                .is_some_and(|chain| &chain.deliver == node)
             {
                 return format!("Ждёт доставки {task}");
             }
             return format!("Ждёт {node}");
         }
-        if let Some(resource) = reason.strip_prefix("resource ") {
+        if let Some(resource) = &wait.name {
             return format!("Ждёт ресурс {resource}");
         }
-        match reason {
-            "run" => "В очереди",
-            "maxParallel" => "Ждёт свободного исполнителя",
-            "scheduler" => "Ожидает",
-            "resume" => "Ждёт продолжения",
-            other => other,
+        if wait.kind == crate::app::WaitKind::MaxParallel {
+            "Ждёт свободного исполнителя".into()
+        } else {
+            wait.reason.clone()
         }
-        .into()
     }
 
     fn active<'a>(&self, graph: &'a Graph) -> Vec<&'a str> {
@@ -149,8 +153,8 @@ impl Frame<'_> {
             .collect()
     }
 
-    fn current(&self, line: &mut Line, graph: &Graph, job: &Value) {
-        if job["progress"]["kind"] != "running" {
+    fn current(&self, line: &mut Line, graph: &Graph, job: &Job) {
+        if job.progress.kind != Kind::Running {
             let (tone, text) = self.task_status(job);
             line.put(tone, &text);
             return;
@@ -187,20 +191,23 @@ impl Frame<'_> {
         let mut context = self.canvas.line();
         context.spaces(2);
 
-        for (key, name) in [
-            ("inputs", "Входы"),
-            ("dependencies", "После"),
-            ("group", "Аудит"),
-        ] {
-            let text = match &job[key] {
-                Value::String(s) => s.clone(),
-                Value::Array(ids) if !ids.is_empty() => ids
+        if let Some(g) = job.generation {
+            context.put(MUTED, &format!("Поколение {g}  "));
+        }
+        for (name, text) in [
+            (
+                "После",
+                job.dependencies
                     .iter()
-                    .filter_map(Value::as_str)
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join(", "),
-                _ => continue,
-            };
+            ),
+            ("Аудит", job.group.as_deref().unwrap_or_default().join(", ")),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
             context.put(MUTED, &format!("{name}  "));
             context.put(PLAIN, &text);
             context.spaces(4);
@@ -209,7 +216,7 @@ impl Frame<'_> {
             lines.push(context.finish());
         }
 
-        if job["progress"]["kind"] != "running" {
+        if job.progress.kind != Kind::Running {
             let (tone, text) = self.task_status(job);
             let mut status = self.canvas.line();
             status.spaces(2);
@@ -300,7 +307,7 @@ impl Browser {
         // the numeric progress and show the workflow in the selected panel.
         let workflow = if available >= 86 {
             (0..self.graphs.len())
-                .map(|i| frame.job(i)["workflow"].as_str().unwrap().width())
+                .map(|i| frame.job(i).workflow.as_str().width())
                 .max()
                 .unwrap()
                 .clamp(8, (available - 78).min(24))
@@ -352,7 +359,7 @@ impl Browser {
         {
             let selected = i == self.task;
             let job = frame.job(i);
-            let quiet = job["progress"]["kind"] == "completed";
+            let quiet = job.progress.kind == Kind::Completed;
             let mut line = c.line();
             line.put(STRONG, if selected { "  › " } else { "    " });
             line.column(id_width, if selected { BLUE } else { MUTED }, &graph.id);
@@ -365,33 +372,17 @@ impl Browser {
             };
             line.cell(name.saturating_sub(1), |cell| {
                 cell.put(style, &graph.title);
-                if let Some(input) = frame
-                    .s
-                    .plan
-                    .queue
-                    .as_ref()
-                    .and_then(|q| q.jobs.iter().find(|j| j.job_id == graph.id))
-                    .and_then(|j| {
-                        j.inputs.iter().find_map(|k| {
-                            frame
-                                .s
-                                .plan
-                                .inputs
-                                .get(&format!("{}/{k}", j.job_id))?
-                                .as_str()
-                        })
-                    })
-                    .and_then(|s| s.lines().next())
+                if let Some(source) = &job.source
                     && cell.left > 4
                 {
                     cell.put(FAINT, " · ");
-                    cell.put(MUTED, input);
+                    cell.put(MUTED, &source.key);
                 }
             });
             line.spaces(1);
 
             if workflow > 0 {
-                line.column(workflow - 2, MUTED, job["workflow"].as_str().unwrap());
+                line.column(workflow - 2, MUTED, job.workflow.as_str());
                 line.spaces(2);
             }
             if meter > 0 {
