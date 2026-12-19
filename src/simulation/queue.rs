@@ -321,67 +321,50 @@ fn composition(c: &Catalog) -> Result<Session, String> {
             ..report()
         },
     )?;
+    let plan = super::public("plan", &s.plan)?;
+    let needs = |id: &str| &plan["nodes"][id]["needs"];
     ensure(
-        s.plan.nodes["J4/@base"].needs.is_empty()
-            && s.plan.nodes["J5/@base"].needs.is_empty()
-            && s.plan.nodes["J6/@base"].needs
-                == Names::from(
-                    [
-                        "J1",
-                        "J3",
-                        "J1/architecture",
-                        "J3/architecture",
-                        "J1/performance",
-                        "J3/performance",
-                    ]
-                    .map(String::from),
-                )
-            && s.plan.inputs["J4/topic"] == s.plan.inputs["J5/topic"],
+        needs("J4/@base") == &json!([])
+            && needs("J5/@base") == &json!([])
+            && needs("J6/@base")
+                == &json!([
+                    "J1",
+                    "J1/architecture",
+                    "J1/performance",
+                    "J3",
+                    "J3/architecture",
+                    "J3/performance"
+                ])
+            && plan["inputs"]["J4/topic"] == "architecture"
+            && plan["inputs"]["J4/topic"] == plan["inputs"]["J5/topic"],
         "report waits",
     )?;
-    s.replay()?;
     Ok(s)
 }
 
-pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
-    let c = Catalog::read(PROJECT, &workflows())?;
-    if name != "queue" {
-        let s = match name {
-            "queue-notifications" => notifications(seed)?,
-            "queue-control" => control(&c, seed)?,
-            "queue-editions" => nested_editions(seed)?,
-            "queue-review" => reviews(seed)?,
-            "queue-audit" => barriers(seed)?,
-            _ => candidates(seed)?,
-        };
-        let mut report = s.report();
-        report["scenario"] = json!(name);
-        report["seed"] = json!(seed);
-        return Ok(report);
-    }
-    for name in ["base", "cleanup"] {
-        let mut files = workflows();
-        files.insert(name.into(), files["report"].clone());
-        let catalog = Catalog::read(PROJECT, &files)?;
-        let mut job = begin(
-            &catalog,
-            Add {
-                workflow: Some(name.into()),
-                input: vec!["topic=topic".into()],
-                ..Default::default()
-            },
-        )?;
-        settle(&mut job, seed)?;
-        ensure(job.exit_code() == 0, "reserved job")?;
-    }
-    artifact()?;
-    invalid_graphs()?;
-    direct_delivery(seed)?;
-    project_check(seed)?;
-    owner_criteria(&c, seed)?;
-    edits(&c)?;
-    questions(&c, seed)?;
-    let mut s = composition(&c)?;
+pub(super) fn catalog() -> Result<Catalog, String> {
+    Catalog::read(PROJECT, &workflows())
+}
+
+pub(super) fn reserved(name: &str, seed: u64) -> Result<Session, String> {
+    let mut files = workflows();
+    files.insert(name.into(), files["report"].clone());
+    let catalog = Catalog::read(PROJECT, &files)?;
+    let mut job = begin(
+        &catalog,
+        Add {
+            workflow: Some(name.into()),
+            ..report("topic")
+        },
+    )?;
+    settle(&mut job, seed)?;
+    ensure(job.exit_code() == 0, "reserved job")?;
+    Ok(job)
+}
+
+pub(super) fn parallel(seed: u64) -> Result<Session, String> {
+    let mut s = composition(&catalog()?)?;
+    s.replay()?;
     s.apply(
         &mut Memory::snapshot(&s).journal(),
         "run",
@@ -391,11 +374,7 @@ pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
         seed,
     )?;
     ensure(s.state.running().count() == 2, "parallel checkout")?;
-    s.replay()?;
-    let mut report = s.report();
-    report["scenario"] = json!(name);
-    report["seed"] = json!(seed);
-    Ok(report)
+    Ok(s)
 }
 
 use crate::app::{Action, Answer, Diagnostics, Fact, Intent, Outcome, Phase, Status, Turn, specs};
@@ -600,7 +579,7 @@ fn drive(
             live.len() <= s.plan.execution.max_parallel,
             "shared capacity",
         )?;
-        if (seed + i) % 2 == 1 {
+        if (seed ^ i) % 2 == 1 {
             live.reverse()
         }
         let a = s.state.latest(live[0]).unwrap().clone();
@@ -617,12 +596,11 @@ fn settle(s: &mut Session, seed: u64) -> Result<(), String> {
     drive(s, seed, |s, a, _| Some(automatic(s, a)))
 }
 
-fn direct_delivery(seed: u64) -> Result<(), String> {
+pub(super) fn direct_delivery(seed: u64) -> Result<Session, String> {
     let project = include_str!("../../examples/implement/autopilot.toml");
     let catalog = Catalog::read(project, &Map::new())?;
     let mut s = begin(&catalog, add(&["010"]))?;
     settle(&mut s, seed)?;
-    s.replay()?;
 
     let issued = s
         .history
@@ -685,7 +663,8 @@ fn direct_delivery(seed: u64) -> Result<(), String> {
             && next["executor"]["kind"] == "git"
             && next["outcome"]["outputs"]["tree"] == "TJ1-1",
         &format!("author and Git: {first}, {next}"),
-    )
+    )?;
+    Ok(s)
 }
 
 fn heavy() -> Add {
@@ -707,7 +686,7 @@ inputs.question={value="Accept?"}"#,
     )
 }
 
-fn reviews(seed: u64) -> Result<Session, String> {
+pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     let mut files = workflows();
     files.insert(
         "implement-heavy".into(),
@@ -881,7 +860,6 @@ fn reviews(seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     settle(&mut s, seed)?;
     ensure(s.closed() && s.exit_code() == 0, "heavy delivery")?;
-    s.replay()?;
     Ok(s)
 }
 
@@ -1137,7 +1115,7 @@ after=["{author}1"]
     )
 }
 
-fn barriers(seed: u64) -> Result<Session, String> {
+pub(super) fn barriers(seed: u64) -> Result<Session, String> {
     audit_cycles()?;
     fixed_order(seed)?;
     let c = Catalog::read(PROJECT, &workflows())?;
@@ -1254,14 +1232,13 @@ fn barriers(seed: u64) -> Result<Session, String> {
                     && cancelled["gitResult"]["complete"] == false,
                 "partial result lost after cancellation",
             )?;
-            s.replay()?;
             return Ok(s);
         }
     }
     unreachable!()
 }
 
-fn candidates(seed: u64) -> Result<Session, String> {
+pub(super) fn candidates(seed: u64) -> Result<Session, String> {
     let mut last = None;
     for mode in [
         "direct",
@@ -1516,7 +1493,7 @@ fn candidates(seed: u64) -> Result<Session, String> {
     Ok(last.unwrap())
 }
 
-fn invalid_graphs() -> Result<(), String> {
+pub(super) fn invalid_graphs() -> Result<Session, String> {
     let config = format!(
         "{PROJECT}\n[operations.'validate@1']\nkind='external'\nargv=['check']\ninputs.path={{type='string',maxLength=1}}"
     );
@@ -1625,6 +1602,11 @@ fn invalid_graphs() -> Result<(), String> {
             .is_err(),
         "nested authority",
     )?;
+    Ok(s)
+}
+
+pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
+    let mut last = None;
     for max in ["", "maxRepairs = 0", "maxRepairs = 2"] {
         let mut files = workflows();
         files.insert(
@@ -1633,7 +1615,7 @@ fn invalid_graphs() -> Result<(), String> {
         );
         let c = Catalog::read(PROJECT, &files)?;
         let mut s = begin(&c, heavy())?;
-        drive(&mut s, 42, |s, a, p| {
+        drive(&mut s, seed, |s, a, p| {
             Some(if p == Execute {
                 out("accepted", json!(false))
             } else {
@@ -1646,11 +1628,12 @@ fn invalid_graphs() -> Result<(), String> {
                 && s.exit_code() == if max.is_empty() { 3 } else { 1 },
             "review exhaustion",
         )?;
+        last = Some(s);
     }
-    Ok(())
+    Ok(last.unwrap())
 }
 
-fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
+pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut session = empty(c);
     let path = "spec/actual/010-task.md";
     let text = task("", "3,7", "1. one\n2. two");
@@ -1710,10 +1693,11 @@ fn owner_criteria(c: &Catalog, seed: u64) -> Result<(), String> {
     ensure(
         session.exit_code() == 0 && actions(&session, CheckTarget).len() == 1,
         "approved candidate not delivered",
-    )
+    )?;
+    Ok(session)
 }
 
-fn project_check(seed: u64) -> Result<(), String> {
+pub(super) fn project_check(seed: u64) -> Result<Session, String> {
     let files = Map::from([(
         "page".into(),
         include_str!("../../examples/page/workflows/page.toml").into(),
@@ -1965,16 +1949,17 @@ fn project_check(seed: u64) -> Result<(), String> {
             && reason.contains("Отлично")
             && reason.contains("J1/language"),
         &format!("missing rejection cause: {reason}"),
-    )
+    )?;
+    Ok(s)
 }
 
-fn edits(c: &Catalog) -> Result<(), String> {
+pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut pending = empty(c);
     select(&mut pending, c, report("first"))?;
     select(&mut pending, c, report("second"))?;
     super::clients::edits(&pending)?;
     let mut renamed = begin(c, heavy())?;
-    drive(&mut renamed, 42, |s, a, phase| {
+    drive(&mut renamed, seed, |s, a, phase| {
         Some(if phase == CheckTarget {
             fact(Fact::Changed("changed assignment".into()))
         } else {
@@ -2056,7 +2041,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
             == before,
         "two clients and pinned attempts",
     )?;
-    drive(&mut s, 1, |s, a, p| {
+    drive(&mut s, seed, |s, a, p| {
         Some(if p == Author && a.node_id == "J1/impl" {
             failed()
         } else {
@@ -2130,7 +2115,7 @@ fn edits(c: &Catalog) -> Result<(), String> {
             ..Default::default()
         },
     )?;
-    drive(&mut s, 1, |s, a, p| {
+    drive(&mut s, seed, |s, a, p| {
         Some(if p == Author {
             failed()
         } else {
@@ -2149,10 +2134,10 @@ fn edits(c: &Catalog) -> Result<(), String> {
         .is_err(),
         "explicit consumer",
     )?;
-    Ok(())
+    Ok(s)
 }
 
-fn artifact() -> Result<(), String> {
+pub(super) fn artifact(seed: u64) -> Result<Session, String> {
     let config = PROJECT.replace(
         "inputs.topic =",
         "outputs.attachment={type='string',format='artifact'}\ninputs.topic =",
@@ -2162,57 +2147,61 @@ fn artifact() -> Result<(), String> {
     files.insert("implement-heavy".into(), graph);
     let c = Catalog::read(&config, &files)?;
     let mut s = begin(&c, heavy())?;
-    drive(&mut s, 42, |s, a, p| {
+    drive(&mut s, seed, |s, a, p| {
         Some(if p == Execute && a.node_id == "J1/extra" {
             out("attachment", json!("data"))
         } else {
             automatic(s, a)
         })
     })?;
-    ensure(s.exit_code() == 0, "lost attachment")
+    ensure(s.exit_code() == 0, "lost attachment")?;
+    Ok(s)
 }
 
-fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
-    for dependent in [false, true] {
-        let mut s = begin(c, heavy())?;
-        select(
-            &mut s,
-            c,
-            Add {
-                workflow: Some("report".into()),
-                input: vec!["topic=topic".into()],
-                ..Default::default()
-            },
-        )?;
-        send(&mut s, Event::Wake)?;
-        let question = if dependent { "J1/audit" } else { "J2/report" };
-        drive(&mut s, seed, |s, a, p| {
-            Some(if p == Execute && a.node_id == question {
-                Outcome::Blocked {
-                    message: "decision".into(),
-                }
-            } else {
-                automatic(s, a)
-            })
-        })?;
-        ensure(
-            actions(&s, CheckTarget).is_empty() == dependent,
-            "unrelated question or delivery bypass",
-        )?;
-        answer(&mut s, Answer::Text("approved".into()))?;
-        settle(&mut s, seed)?;
-        ensure(
-            s.attempts()
-                .iter()
-                .filter(|a| a.action.assignment.git())
-                .all(|a| !matches!(a.action.turn, Turn::Answer { .. })),
-            "answer leaked to Git after Execute",
-        )?;
-        ensure(
-            s.exit_code() == 0 && actions(&s, CheckTarget).len() == 1,
-            "answer did not resume",
-        )?;
-    }
+pub(super) fn question(c: &Catalog, seed: u64, dependent: bool) -> Result<Session, String> {
+    let mut s = begin(c, heavy())?;
+    select(
+        &mut s,
+        c,
+        Add {
+            workflow: Some("report".into()),
+            input: vec!["topic=topic".into()],
+            ..Default::default()
+        },
+    )?;
+    send(&mut s, Event::Wake)?;
+    let question = if dependent { "J1/audit" } else { "J2/report" };
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == Execute && a.node_id == question {
+            Outcome::Blocked {
+                message: "decision".into(),
+            }
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        actions(&s, CheckTarget).is_empty() == dependent,
+        "unrelated question or delivery bypass",
+    )?;
+    answer(&mut s, Answer::Text("approved".into()))?;
+    settle(&mut s, seed)?;
+    ensure(
+        s.attempts()
+            .iter()
+            .filter(|a| a.action.assignment.git())
+            .all(|a| !matches!(a.action.turn, Turn::Answer { .. })),
+        "answer leaked to Git after Execute",
+    )?;
+    ensure(
+        s.exit_code() == 0 && actions(&s, CheckTarget).len() == 1,
+        "answer did not resume",
+    )?;
+    Ok(s)
+}
+
+pub(super) fn obstacles(c: &Catalog, seed: u64) -> Result<Session, String> {
+    let mut last = None;
     for obstruction in [
         "missing pin",
         "changed private checkout",
@@ -2240,8 +2229,9 @@ fn questions(c: &Catalog, seed: u64) -> Result<(), String> {
             actions(&s, Commit).len() == 1 && s.exit_code() == 0,
             "resume recomputed submission",
         )?;
+        last = Some(s);
     }
-    Ok(())
+    Ok(last.unwrap())
 }
 
 fn report(input: &str) -> Add {
@@ -2266,7 +2256,7 @@ fn check_mode(s: &Session, mode: &str) -> Result<(), String> {
     )
 }
 
-fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
+pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     // The second author finishes first. Its candidate is waiting for the
     // first delivery, even though its cleanup is also waiting for the call.
     let mut delivery = begin(c, add(&["010", "009a"]))?;
@@ -2523,7 +2513,6 @@ fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && s.show(request).is_none(),
         "stale decision",
     )?;
-    s.replay()?;
     Ok(s)
 }
 
@@ -2782,7 +2771,7 @@ uses="run@1"
     )
 }
 
-fn notifications(seed: u64) -> Result<Session, String> {
+pub(super) fn notifications(seed: u64) -> Result<Session, String> {
     notification_deadlines()?;
     const MINUTE: u64 = 60_000;
     let at = |s: &mut Session, minutes, event| at(s, 1 + minutes * MINUTE, event);
@@ -2971,7 +2960,6 @@ fn notifications(seed: u64) -> Result<Session, String> {
         "signal changed attempts",
     )?;
     settle(&mut s, seed)?;
-    s.replay()?;
     let done = Memory::snapshot(&s)
         .read("run")?
         .wait("run", false, true, 0, None)
@@ -3066,7 +3054,7 @@ fn recovered_activity(c: &Catalog) -> Result<(), String> {
     s.replay()
 }
 
-fn nested_editions(seed: u64) -> Result<Session, String> {
+pub(super) fn nested_editions(seed: u64) -> Result<Session, String> {
     let project = format!(
         r#"{PROJECT}
 [operations."group@1"]
@@ -3142,7 +3130,6 @@ after=["audit"]
         s.closed() && count("J1/audit/audit") == 1 && count("J1/audit/independent") == 1,
         "repeated independent nested step",
     )?;
-    s.replay()?;
     Ok(s)
 }
 

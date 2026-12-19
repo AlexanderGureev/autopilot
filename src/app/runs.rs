@@ -16,6 +16,11 @@ pub(crate) enum Scope {
 }
 
 impl Plan {
+    // Preview and tool discovery must use the same assignment as Engine.
+    pub(crate) fn assignment(&self, id: &str, phase: Option<super::Phase>) -> super::Assignment {
+        (Session::PROCESS.assignment)(self, id, phase)
+    }
+
     pub(crate) fn scope(&self) -> Scope {
         match &self.queue {
             None => Scope::Direct(self.workflow.clone()),
@@ -241,9 +246,14 @@ pub(crate) fn preflight(
     let mut checked = super::Names::new();
     for id in plan.nodes.keys() {
         let route = plan.queue.as_ref().and_then(|q| q.routes.get(id));
-        let phases = route.map_or(&[super::Phase::Execute][..], Vec::as_slice);
-        for &phase in phases {
-            let action = plan.assignment(id, route.map(|_| phase));
+        let phases = route
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(Some)
+            .chain(route.is_none().then_some(None));
+        for phase in phases {
+            let action = plan.assignment(id, phase);
             if !matches!(
                 action.operation,
                 super::Operation::Agent { .. }

@@ -317,7 +317,6 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     after_acceptance(seed)?;
     let mut s = begin(&catalog(PROJECT_EDIT, GENERATE, &[])?, manual())?;
     settle(&mut s, seed)?;
-    s.replay()?;
     Ok(s)
 }
 

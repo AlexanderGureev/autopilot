@@ -408,7 +408,7 @@ pub(crate) fn original(spec: &Edition, docs: &Documents, continuing: bool) -> Re
     Ok(())
 }
 
-pub(crate) fn working_copy(spec: &Edition, root: &str, continuing: bool) -> Result<(), String> {
+pub(super) fn working_copy(spec: &Edition, root: &str, continuing: bool) -> Result<(), String> {
     let dir = spec.path.rsplit_once('/').unwrap().0;
     let [_, archive, _] = folders(dir);
     let docs =

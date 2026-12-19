@@ -3,66 +3,63 @@ use std::io::{self, Error};
 use std::path::Path;
 
 use super::{Reservation, git, key};
-use crate::app::{
-    cleanup::Check,
-    receipt,
-    runs::{Entry, Scope},
-};
+use crate::app::{Target, cleanup::Check, receipt};
 
 // No branch selection, index refresh or worktree pruning. A registration
 // still matters if the checkout or its .git file has already disappeared.
-pub(crate) fn check(entry: &Entry, materials: &Path, phase: Check<'_>) -> Result<(), String> {
+pub(crate) fn check(
+    root: &Path,
+    id: &str,
+    target: &Target,
+    materials: &Path,
+    phase: Check<'_>,
+) -> Result<(), String> {
     let recovery = matches!(phase, Check::Recovery);
-    let a = &entry.address;
-    let root = Path::new(&a.workspace);
-    let id = &a.id;
     let problem = "Проверьте git worktree list, служебные ссылки и материалы Git";
-    if let Scope::Git(target) = &a.scope {
-        let read = |args: &[&str]| git(root, args).map_err(|_| problem.to_owned());
-        let pinned = super::check_base(root, id, target)?;
-        if !recovery && !pinned {
-            return Err(format!("Утрачена база {}. {problem}", target.base));
-        }
+    let read = |args: &[&str]| git(root, args).map_err(|_| problem.to_owned());
+    let pinned = super::check_base(root, id, target)?;
+    if !recovery && !pinned {
+        return Err(format!("Утрачена база {}. {problem}", target.base));
+    }
 
-        let original = materials.with_file_name(id);
-        let listing = read(&["worktree", "list", "--porcelain", "-z"])?;
-        for path in listing
-            .split('\0')
-            .filter_map(|s| s.strip_prefix("worktree "))
-        {
-            if Path::new(path).starts_with(materials) || Path::new(path).starts_with(&original) {
-                return Err(format!("Осталась регистрация рабочего дерева. {problem}"));
-            }
+    let original = materials.with_file_name(id);
+    let listing = read(&["worktree", "list", "--porcelain", "-z"])?;
+    for path in listing
+        .split('\0')
+        .filter_map(|s| s.strip_prefix("worktree "))
+    {
+        if Path::new(path).starts_with(materials) || Path::new(path).starts_with(&original) {
+            return Err(format!("Осталась регистрация рабочего дерева. {problem}"));
         }
+    }
 
-        let refs = references(entry, materials, recovery)?;
-        if let Check::Saved(jobs) = phase {
-            for job in jobs {
-                let Some(delivery) = &job.accepted else {
-                    continue;
-                };
-                let sha = delivery.candidate_sha.as_deref().ok_or(problem)?;
-                let generation = job.generation.ok_or(problem)?;
-                let prefix = format!("refs/autopilot/{id}/{}-{generation}/", job.job_id);
-                if !object(sha)
-                    || !refs
-                        .iter()
-                        .any(|(name, oid)| name.starts_with(&prefix) && oid == sha)
-                {
-                    return Err(format!(
-                        "{}: нет подтверждённой ссылки на принятый коммит {sha}",
-                        job.job_id
-                    ));
-                }
-                read(&["cat-file", "-e", &format!("{sha}^{{commit}}")])?;
+    let refs = references(root, id, materials, recovery)?;
+    if let Check::Saved(jobs) = phase {
+        for job in jobs {
+            let Some(delivery) = &job.accepted else {
+                continue;
+            };
+            let sha = delivery.candidate_sha.as_deref().ok_or(problem)?;
+            let generation = job.generation.ok_or(problem)?;
+            let prefix = format!("refs/autopilot/{id}/{}-{generation}/", job.job_id);
+            if !object(sha)
+                || !refs
+                    .iter()
+                    .any(|(name, oid)| name.starts_with(&prefix) && oid == sha)
+            {
+                return Err(format!(
+                    "{}: нет подтверждённой ссылки на принятый коммит {sha}",
+                    job.job_id
+                ));
             }
+            read(&["cat-file", "-e", &format!("{sha}^{{commit}}")])?;
         }
     }
 
     // After commit the exact marker set is covered by the receipt. Some
     // of those files can already be gone, including the matching pairs.
     if !recovery {
-        markers(materials, id, &a.scope).map_err(|_| problem.to_owned())?;
+        markers(materials, id).map_err(|_| problem.to_owned())?;
     }
     Ok(())
 }
@@ -110,11 +107,11 @@ fn object(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
+fn markers(root: &Path, id: &str) -> io::Result<()> {
     let invalid = || Error::other("unconfirmed Git materials");
     for item in fs::read_dir(root.join("git"))? {
         let item = item?;
-        if !matches!(scope, Scope::Git(_)) || !item.file_type()?.is_file() {
+        if !item.file_type()?.is_file() {
             return Err(invalid());
         }
         type Skip = serde::de::IgnoredAny;
@@ -125,12 +122,9 @@ fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
         }
     }
 
-    if matches!(scope, Scope::Local) {
-        return crate::app::materials::check_local(root, id);
-    }
     for item in fs::read_dir(root.join("work"))? {
         let item = item?;
-        if !matches!(scope, Scope::Git(_)) || !item.file_type()?.is_dir() {
+        if !item.file_type()?.is_dir() {
             return Err(invalid());
         }
         let folder = item.path();
@@ -204,13 +198,12 @@ fn markers(root: &Path, id: &str, scope: &Scope) -> io::Result<()> {
 // A stored marker and the exact direct ref must agree. A foreign name
 // in the namespace never expands the set of references we own.
 fn references(
-    entry: &Entry,
+    root: &Path,
+    id: &str,
     materials: &Path,
     recovery: bool,
 ) -> Result<Vec<(String, String)>, String> {
-    let a = &entry.address;
-    let root = Path::new(&a.workspace);
-    let prefix = format!("refs/autopilot/{}/", a.id);
+    let prefix = format!("refs/autopilot/{id}/");
     let mut refs = Vec::new();
     let listing = git(
         root,
@@ -259,28 +252,29 @@ fn references(
     Ok(refs)
 }
 
-pub(crate) fn release(entry: &Entry, materials: &Path) -> Result<(), String> {
-    let a = &entry.address;
-    let root = Path::new(&a.workspace);
-    if let Scope::Git(target) = &a.scope {
-        let pinned = super::check_base(root, &a.id, target)?;
-        for (reference, oid) in references(entry, materials, true)? {
-            git(root, &["update-ref", "--no-deref", "-d", &reference, &oid])?;
-        }
-        if !pinned {
-            return Ok(());
-        }
-
-        git(
-            root,
-            &[
-                "update-ref",
-                "--no-deref",
-                "-d",
-                &super::base_ref(&a.id),
-                &target.base,
-            ],
-        )?;
+pub(crate) fn release(
+    root: &Path,
+    id: &str,
+    target: &Target,
+    materials: &Path,
+) -> Result<(), String> {
+    let pinned = super::check_base(root, id, target)?;
+    for (reference, oid) in references(root, id, materials, true)? {
+        git(root, &["update-ref", "--no-deref", "-d", &reference, &oid])?;
     }
+    if !pinned {
+        return Ok(());
+    }
+
+    git(
+        root,
+        &[
+            "update-ref",
+            "--no-deref",
+            "-d",
+            &super::base_ref(id),
+            &target.base,
+        ],
+    )?;
     Ok(())
 }

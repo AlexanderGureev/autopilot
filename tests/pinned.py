@@ -262,6 +262,28 @@ inputs.n={from="input.n"}
         data, = db.execute("select record from history where run=?", (rid,)).fetchone()
         assert 'a'*8192 not in data
 
+    # A valid checksum must not admit another plan format, even when
+    # a later revision would supersede the unsupported initial plan.
+    for table, column, predicate, run_id in [
+        ("runs", "plan", "id=?", direct["runId"]),
+        ("runs", "plan", "id=?", rid),
+        ("history", "record", "run=? AND seq=1", rid),
+    ]:
+        with sqlite3.connect(site.database) as db:
+            text, = db.execute(f"SELECT {column} FROM {table} WHERE {predicate}", (run_id,)).fetchone()
+            record = json.loads(text)
+            plan = record["data"] if table == "runs" else record["data"]["event"]["plan"]
+            assert plan["version"] == 2
+            plan["version"] = 1
+            changed = json.dumps(record, separators=(",", ":"))
+            update = f"UPDATE {table} SET {column}=?, digest=? WHERE {predicate}"
+            db.execute(update, (changed, hashlib.sha256(changed.encode()).digest(), run_id))
+        error = local("status", "--run", run_id, code=1)["error"]
+        assert error["code"] == "storage" and "plan version 1" in error["message"]
+        with sqlite3.connect(site.database) as db:
+            db.execute(update, (text, hashlib.sha256(text.encode()).digest(), run_id))
+        assert local("status", "--run", run_id)["data"]["planVersion"] == 2
+
     # A rejected edit may not publish its large text as an unreferenced input.
     with sqlite3.connect(site.database) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -330,7 +352,8 @@ inputs.n={from="input.n"}
     swapped.rename(root/"actual-work")
     swapped.mkdir()
     (swapped/"foreign").write_text("keep")
-    local("clean","--run",rid,code=2)
+    reason = local("clean","--run",rid,code=2)["error"]["message"]
+    assert "Подмена каталога задания" in reason and "git worktree" not in reason
     assert (swapped/"foreign").read_text()=="keep"
     shutil.rmtree(swapped)
     (root/"actual-work").rename(swapped)
@@ -1096,6 +1119,14 @@ exec /usr/bin/git "$@"
 
 def safety():
     switch(new)
+    # Refusal of a symlink precedes any attempt to open SQLite.
+    home = root / "linked-state"
+    state = home / ".local/state/autopilot"
+    state.parent.mkdir(parents=True)
+    state.symlink_to(site.state)
+    error = run(root, "history", env=dict(site.env, HOME=str(home)), code=1)["error"]
+    assert error["code"] == "storage" and "symlink" in error["message"] and "SQLite" not in error["message"]
+
     assert old_path.is_file()
     original = root / "saved"
     old_path.rename(original)

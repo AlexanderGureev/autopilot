@@ -22,7 +22,7 @@ jsonschema = { version = "0.37", default-features = false, features = ["arbitrar
 schemars = "1"
 clap = { version = "4", features = ["derive"] }
 nix = { version = "0.31", features = ["signal", "poll"] }
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["fs", "termios"] }
 shlex = "2"
 signal-hook = "0.4"
 tempfile = "3"

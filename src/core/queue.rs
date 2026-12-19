@@ -33,15 +33,28 @@ pub(crate) struct Import {
 }
 
 impl Queue {
+    pub fn resolver(&self) -> Option<&str> {
+        self.settings.as_ref()?.resolve.as_deref()
+    }
+
     // The first gap is the acceptance boundary, including during replay.
     pub fn accepted<'a, 's>(
         &'a self,
-        status: impl Fn(&str) -> &'s Status + 'a,
-    ) -> impl Iterator<Item = &'a str> {
-        self.order
-            .iter()
-            .map(|id| self.chains[id].deliver.as_str())
-            .take_while(move |id| matches!(status(id), Status::Succeeded { .. }))
+        status: impl Fn(&str) -> Option<&'s Status> + 'a,
+    ) -> impl Iterator<Item = (&'a str, &'s str)> {
+        self.order.iter().map_while(move |job| {
+            let id = &self.chains[job].deliver;
+            let Status::Succeeded { outputs } = status(id)? else {
+                return None;
+            };
+            Some((
+                id.as_str(),
+                outputs["commit"]
+                    .value
+                    .as_str()
+                    .expect("checked delivery output"),
+            ))
+        })
     }
 
     pub fn label(&self) -> &str {
@@ -415,7 +428,7 @@ impl Plan {
             target,
         };
         Self {
-            version: 2,
+            version: PLAN_VERSION,
             workspace: root,
             workflow: "@queue".into(),
             job_id: "queue".into(),

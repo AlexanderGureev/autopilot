@@ -142,7 +142,7 @@ pub(crate) fn attempt_owner(run: &str, key: &str, device: u64, inode: u64) -> St
 
 // Read just the material's address. Event types, outcomes and diagnostics
 // are private to the owner and are not needed to identify a foreign receipt.
-pub(crate) fn verify_attempt(data: &[u8], run: &str, key: &str) -> io::Result<()> {
+pub(crate) fn verify_attempt(data: &[u8], run: &str, expected_key: &str) -> io::Result<()> {
     #[derive(serde::Deserialize)]
     struct Address {
         #[serde(rename = "attemptId")]
@@ -152,7 +152,7 @@ pub(crate) fn verify_attempt(data: &[u8], run: &str, key: &str) -> io::Result<()
     let invalid = || io::Error::other("Не подтверждена принадлежность квитанции попытки");
     let (owner, address): (String, Address) =
         decode(Path::new("result"), data).map_err(|_| invalid())?;
-    if owner != run || digest(address.attempt.as_bytes()) != key {
+    if owner != run || key(&address.attempt) != expected_key {
         return Err(invalid());
     }
     Ok(())

@@ -10,7 +10,7 @@ use super::{
     receipt::{FLAGS, hex, regular},
 };
 
-pub(crate) fn copy(mut source: File, mut dest: impl Write) -> io::Result<String> {
+pub(crate) fn copy(mut source: impl Read, mut dest: impl Write) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
 
@@ -371,8 +371,18 @@ pub(super) fn local(
     Ok((path.display().to_string(), identity))
 }
 
-pub(crate) fn check_local(root: &Path, run: &str) -> io::Result<()> {
+pub(super) fn check_local(root: &Path, run: &str, queue: bool) -> io::Result<()> {
+    if std::fs::read_dir(root.join("git"))?
+        .next()
+        .transpose()?
+        .is_some()
+    {
+        return Err(io::Error::other("unexpected repository materials"));
+    }
     for item in std::fs::read_dir(root.join("work"))? {
+        if !queue {
+            return Err(io::Error::other("unexpected job directory"));
+        }
         let item = item?;
         let name = item
             .file_name()
@@ -381,6 +391,30 @@ pub(crate) fn check_local(root: &Path, run: &str) -> io::Result<()> {
         owner(&item.path(), run, &name)?;
     }
     Ok(())
+}
+
+// An absent archive is legal for specs. An absent files source is not.
+// Only absence of a path component counts, never a failed check after open.
+pub(crate) fn source_directory(
+    root: &Path,
+    folder: &str,
+    store: Option<&Path>,
+) -> io::Result<Option<File>> {
+    let flags = FLAGS | OFlags::DIRECTORY;
+    let mut dir = File::from(open(root, flags, Mode::empty())?);
+    for component in folder.split('/') {
+        match openat(&dir, component, flags, Mode::empty()) {
+            Ok(next) => dir = File::from(next),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if let Some(store) = store
+        && root.join(folder).canonicalize()?.starts_with(store)
+    {
+        return Err(io::Error::other("cannot import from Autopilot storage"));
+    }
+    Ok(Some(dir))
 }
 
 // A live worktree must be inspected literally, without Git attributes or filters.
@@ -394,20 +428,9 @@ pub(crate) fn documents(
     let mut docs = super::sources::Documents::default();
     for folder in dirs {
         let mut scan = || -> io::Result<()> {
-            let flags = FLAGS | OFlags::DIRECTORY;
-            let mut dir = File::from(open(root, flags, Mode::empty())?);
-            for component in folder.split('/') {
-                match openat(&dir, component, flags, Mode::empty()) {
-                    Ok(next) => dir = File::from(next),
-                    Err(rustix::io::Errno::NOENT) => return Ok(()),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if let Some(store) = store
-                && root.join(folder).canonicalize()?.starts_with(store)
-            {
-                return Err(io::Error::other("cannot import from Autopilot storage"));
-            }
+            let Some(dir) = source_directory(root, folder, store)? else {
+                return Ok(());
+            };
             for entry in Dir::read_from(&dir)? {
                 let entry = entry?;
                 let Ok(name) = entry.file_name().to_str() else {

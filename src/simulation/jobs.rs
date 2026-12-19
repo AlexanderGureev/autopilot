@@ -306,7 +306,6 @@ after=["a","b"]
             s.closed() && s.attempts().len() == 6,
             "unexpected local actions",
         )?;
-        s.replay()?;
         return Ok(s);
     }
     unreachable!()

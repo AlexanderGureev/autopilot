@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{Build, Database, MATERIALS, bound, directory, entries, error, file, valid_id};
 use rusqlite::Connection;
@@ -172,28 +171,19 @@ fn folder(dir: &File) -> io::Result<Mark> {
 }
 
 fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Result<Mark> {
-    let (mut file, before) = crate::app::receipt::regular(dir, name)?;
+    let (file, before) = crate::app::receipt::regular(dir, name)?;
     if before.dev() != dir.metadata()?.dev() {
         return Err(io::Error::other("Проверьте устройство файла"));
     }
 
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    let mut data = Vec::new();
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        if attempt.is_some() {
-            data.extend_from_slice(&buffer[..n]);
-        }
-    }
-
-    if let Some((run, key)) = attempt {
+    let sha256 = if let Some((run, key)) = attempt {
+        let mut data = Vec::new();
+        let hash = crate::app::materials::copy(&file, &mut data)?;
         crate::app::receipt::verify_attempt(&data, run, key)?;
-    }
+        hash
+    } else {
+        crate::app::materials::copy(&file, io::sink())?
+    };
 
     let meta = file.metadata()?;
     let changed = (meta.ctime(), meta.ctime_nsec());
@@ -205,7 +195,7 @@ fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Resul
         inode: meta.ino(),
         changed,
         length: meta.len(),
-        sha256: crate::app::receipt::hex(&hash.finalize()),
+        sha256,
     })
 }
 

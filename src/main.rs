@@ -28,7 +28,7 @@ impl app::Session {
         initial: development::initial,
         transition: development::transition,
         reject: development::reject,
-        assignment: app::Plan::assignment,
+        assignment: development::assignment,
     };
 }
 
@@ -60,7 +60,12 @@ impl Client {
     }
 }
 
-fn execute(args: Args, run_id: &mut Option<String>, host: &Client) -> Result<(u8, Value), Failure> {
+fn execute(
+    args: Args,
+    run_id: &mut Option<String>,
+    host: &Client,
+    scenarios: &[&str],
+) -> Result<(u8, Value), Failure> {
     match args.command {
         Command::Clean { run, dry_run } => {
             use app::cleanup::{Request, clean};
@@ -127,7 +132,7 @@ fn execute(args: Args, run_id: &mut Option<String>, host: &Client) -> Result<(u8
             ))
         }
         Command::Help { command } => {
-            let text = cli::help::local(command.as_deref()).map_err(Failure::request)?;
+            let text = cli::help::local(command.as_deref(), scenarios).map_err(Failure::request)?;
             Ok((0, Value::String(text)))
         }
 
@@ -142,7 +147,7 @@ fn execute(args: Args, run_id: &mut Option<String>, host: &Client) -> Result<(u8
                 topic.as_deref(),
                 name.as_deref(),
                 catalog.as_ref(),
-                simulation::scenarios::NAMES,
+                scenarios,
                 args.json,
             )
             .map_err(Failure::request)?;
@@ -154,17 +159,14 @@ fn execute(args: Args, run_id: &mut Option<String>, host: &Client) -> Result<(u8
             seed,
             ..
         } => {
-            if !simulation::scenarios::NAMES.contains(&name.as_str()) {
-                return Err(Failure::request(format!(
-                    "unknown scenario {name}. See autopilot get simulate --json"
-                )));
-            }
-
             let seed = seed.unwrap_or(0);
+            let result = simulation::scenarios::named(&name, seed).ok_or_else(|| {
+                Failure::request(format!(
+                    "unknown scenario {name}. See autopilot get simulate"
+                ))
+            })?;
             *run_id = Some(format!("{name}-{seed}"));
-
-            let result = simulation::scenarios::named(&name, seed)
-                .map_err(|e| Failure::execution("scenario_mismatch", e))?;
+            let result = result.map_err(|e| Failure::execution("scenario_mismatch", e))?;
             Ok((
                 0,
                 if args.json {
@@ -265,14 +267,17 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "autopilot".into());
     let mut run_id = None;
 
-    let result = match cli::help::parse(&mut argv) {
+    let scenarios = simulation::scenarios::names();
+    let result = match cli::help::parse(&mut argv, &scenarios) {
         Ok(Args {
             command: Command::Update { channel },
             ..
         }) => update(channel, json_mode),
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
-            .and_then(|invocation| execute(args, &mut run_id, &Client::new(invocation))),
+            .and_then(|invocation| {
+                execute(args, &mut run_id, &Client::new(invocation), &scenarios)
+            }),
         // Clap already terminates the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
             Ok((0, Value::String(e.to_string().trim_end().into())))

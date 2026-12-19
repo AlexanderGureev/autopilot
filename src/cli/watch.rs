@@ -813,7 +813,8 @@ impl Browser {
         let mut argv: Vec<_> = std::iter::once("autopilot".into())
             .chain(args.into_iter().map(std::ffi::OsString::from))
             .collect();
-        let mut cmd = super::help::parse(&mut argv)
+        // The prompt accepts changes and answers only. It has no simulation menu.
+        let mut cmd = super::help::parse(&mut argv, &[])
             .map_err(|e| Failure::syntax(line.split_whitespace().next().unwrap_or(""), &argv, e))?
             .command;
         match &mut cmd {

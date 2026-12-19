@@ -1047,6 +1047,21 @@ fn scenarios() {
     let dir = Sandbox::new();
     dir.write("autopilot.toml", "this file must never be opened");
     let names = dir.cli(&["get", "simulate"], 0);
+    let page = dir.start(&["simulate", "--help"]).wait(0);
+    let listed: Vec<_> = page
+        .split_once("Сценарии (--scenario)")
+        .unwrap()
+        .1
+        .split_once("Подробнее")
+        .unwrap()
+        .0
+        .split_whitespace()
+        .collect();
+    assert_eq!(json!(listed), names["data"]["scenarios"]);
+    assert_eq!(
+        names["data"]["help"].as_str().unwrap().trim_end(),
+        page.trim_end()
+    );
     let mut ran = BTreeSet::new();
     let scenario = |name: &str, seed: u64, code: i32| {
         dir.cli(
@@ -1096,8 +1111,15 @@ fn scenarios() {
         } else {
             let report = scenario(name, 42, 0);
             assert_eq!(report["data"]["scenario"], name);
+            assert_eq!(report["data"]["seed"], 42);
 
             match name {
+                "queue-edits" => {
+                    scenario(name, 1, 0);
+                }
+                "queue-review" => {
+                    assert_eq!(scenario(name, u64::MAX, 0)["data"]["seed"], u64::MAX);
+                }
                 "parallel-join" => {
                     let other = scenario(name, 43, 0);
 
@@ -1151,56 +1173,9 @@ fn scenarios() {
         assert!(ran.insert(name));
     }
 
-    for required in [
-        "queue",
-        "queue-notifications",
-        "documents",
-        "queue-control",
-        "queue-review",
-        "queue-delivery",
-        "queue-specs",
-        "queue-editions",
-        "engine-state",
-        "queue-audit",
-        "queue-candidate",
-        "operator",
-        "material",
-        "external-repair",
-        "parallel-review",
-        "review-interruption",
-        "blocked-and-resume",
-        "recovery",
-        "parallel-join",
-        "parallel-failure",
-        "nested-join",
-        "nested-failure",
-        "resources",
-        "invalid-resource",
-        "precision",
-        "large-decimal",
-        "numeric-chain",
-        "conditions",
-        "missing-input",
-        "missing-condition",
-        "missing-output",
-        "skip-call",
-        "bindings",
-        "enum",
-        "protocol",
-        "cancel",
-        "blocked",
-        "checks",
-        "foreign-attempt",
-        "deadline",
-        "attempt-timeout",
-        "missing-response",
-    ] {
-        assert!(
-            ran.contains(required),
-            "missing required scenario {required}"
-        );
-    }
-
+    // The public matrix contains the original 43 cases and 12 separately
+    // addressable parts of queue. Exercise every listed case above.
+    assert!(ran.len() >= 55, "missing scenario coverage");
     println!(
         "Simulation OK ({} scenarios, seeds 0..11, 42..45)",
         ran.len()

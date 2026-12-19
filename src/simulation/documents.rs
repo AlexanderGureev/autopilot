@@ -675,6 +675,5 @@ pub(super) fn run(seed: u64) -> Result<Session, String> {
         matches!(s.state.result(), Status::Succeeded { .. }) && s.attempts().len() == 4,
         "reran neighbor",
     )?;
-    s.replay()?;
     Ok(s)
 }

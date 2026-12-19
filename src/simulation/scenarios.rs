@@ -1,95 +1,126 @@
 use serde_json::{Value, json};
 
-use super::{Event, Map, Reply, Session, Simulation};
+use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
-pub(crate) const NAMES: &[&str] = &[
-    "queue",
-    "queue-jobs",
-    "documents",
-    "queue-notifications",
-    "queue-control",
-    "queue-review",
-    "queue-delivery",
-    "queue-specs",
-    "queue-editions",
-    "engine-state",
-    "queue-audit",
-    "queue-candidate",
-    "operator",
-    "material",
-    "external-repair",
-    "parallel-review",
-    "blocked-and-resume",
-    "recovery",
-    "review-interruption",
-    "checks",
-    "parallel-join",
-    "parallel-failure",
-    "nested-join",
-    "nested-failure",
-    "invalid-resource",
-    "precision",
-    "large-decimal",
-    "numeric-chain",
-    "resources",
-    "cancel",
-    "conditions",
-    "missing-input",
-    "missing-condition",
-    "missing-output",
-    "skip-call",
-    "bindings",
-    "enum",
-    "protocol",
-    "blocked",
-    "missing-response",
-    "foreign-attempt",
-    "deadline",
-    "attempt-timeout",
+use Scenario::{Check, Graph};
+
+enum Scenario {
+    Check(fn(u64) -> Result<Session, String>),
+    Graph(&'static str),
+}
+
+const SCENARIOS: &[(&str, Scenario)] = &[
+    ("queue", Check(queue::parallel)),
+    (
+        "queue-base-name",
+        Check(|seed| queue::reserved("base", seed)),
+    ),
+    (
+        "queue-cleanup-name",
+        Check(|seed| queue::reserved("cleanup", seed)),
+    ),
+    ("queue-artifact", Check(queue::artifact)),
+    ("queue-invalid-graphs", Check(|_| queue::invalid_graphs())),
+    ("queue-review-budget", Check(queue::review_budget)),
+    ("queue-direct-delivery", Check(queue::direct_delivery)),
+    ("queue-project-check", Check(queue::project_check)),
+    (
+        "queue-owner-criteria",
+        Check(|seed| queue::owner_criteria(&queue::catalog()?, seed)),
+    ),
+    (
+        "queue-edits",
+        Check(|seed| queue::edits(&queue::catalog()?, seed)),
+    ),
+    (
+        "queue-blocking-question",
+        Check(|seed| queue::question(&queue::catalog()?, seed, true)),
+    ),
+    (
+        "queue-parallel-question",
+        Check(|seed| queue::question(&queue::catalog()?, seed, false)),
+    ),
+    (
+        "queue-obstacles",
+        Check(|seed| queue::obstacles(&queue::catalog()?, seed)),
+    ),
+    ("queue-notifications", Check(queue::notifications)),
+    (
+        "queue-control",
+        Check(|seed| queue::control(&queue::catalog()?, seed)),
+    ),
+    ("queue-review", Check(queue::reviews)),
+    ("queue-delivery", Check(queue::delivery::run)),
+    ("queue-specs", Check(queue::format::run)),
+    ("queue-editions", Check(queue::nested_editions)),
+    ("queue-audit", Check(queue::barriers)),
+    ("queue-candidate", Check(queue::candidates)),
+    ("queue-jobs", Check(|_| jobs::run())),
+    ("documents", Check(documents::run)),
+    ("engine-state", Check(agents::lifecycle)),
+    ("operator", Check(|_| agents::operator())),
+    ("material", Check(agents::material)),
+    ("external-repair", Check(agents::external)),
+    ("parallel-review", Check(agents::reviews)),
+    ("blocked-and-resume", Check(|_| agents::blocked())),
+    ("recovery", Check(agents::recovery)),
+    ("review-interruption", Check(agents::interruptions)),
+    ("checks", Graph("checks")),
+    ("parallel-join", Graph("parallel-join")),
+    ("parallel-failure", Graph("parallel-join")),
+    ("nested-join", Graph("nested-join")),
+    ("nested-failure", Graph("nested-join")),
+    ("invalid-resource", Graph("invalid-resource")),
+    ("precision", Graph("numeric-chain")),
+    ("large-decimal", Graph("numeric-chain")),
+    ("numeric-chain", Graph("numeric-chain")),
+    ("resources", Graph("resources")),
+    ("cancel", Graph("parallel-join")),
+    ("conditions", Graph("conditions")),
+    ("missing-input", Graph("conditions")),
+    ("missing-condition", Graph("conditions")),
+    ("missing-output", Graph("conditions")),
+    ("skip-call", Graph("nested-join")),
+    ("bindings", Graph("bindings")),
+    ("enum", Graph("parallel-join")),
+    ("protocol", Graph("protocol")),
+    ("blocked", Graph("protocol")),
+    ("missing-response", Graph("protocol")),
+    ("foreign-attempt", Graph("protocol")),
+    ("deadline", Graph("protocol")),
+    ("attempt-timeout", Check(|_| agents::attempt_timeout())),
 ];
 
-pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
-    if matches!(
-        name,
-        "queue-jobs" | "documents" | "queue-delivery" | "queue-specs"
-    ) {
-        let mut report = if name == "queue-delivery" {
-            super::queue::delivery::run(seed)?
-        } else if name == "queue-specs" {
-            super::queue::format::run(seed)?
-        } else if name == "documents" {
-            super::documents::run(seed)?
-        } else {
-            super::jobs::run()?
-        }
-        .report();
+pub(crate) fn names() -> Vec<&'static str> {
+    SCENARIOS.iter().map(|(name, _)| *name).collect()
+}
+
+pub(crate) fn named(name: &str, seed: u64) -> Option<Result<Value, String>> {
+    let (_, scenario) = SCENARIOS.iter().find(|(key, _)| *key == name)?;
+    let result = match scenario {
+        Check(run) => run(seed),
+        Graph(workflow) => simulate(name, workflow, seed),
+    };
+    let report = result.and_then(|session| {
+        session.replay()?;
+        let mut report = session.report();
         report["scenario"] = json!(name);
         report["seed"] = json!(seed);
-        return Ok(report);
-    }
-    if name.starts_with("queue") {
-        return super::queue::run(name, seed);
-    }
-    if matches!(
-        name,
-        "operator"
-            | "engine-state"
-            | "attempt-timeout"
-            | "material"
-            | "external-repair"
-            | "parallel-review"
-            | "blocked-and-resume"
-            | "recovery"
-            | "review-interruption"
-    ) {
-        return super::agents::run(name, seed);
-    }
+        Ok(report)
+    });
+
+    Some(report.map_err(|e| {
+        format!("{name} seed {seed}: {e}. Repeat: autopilot simulate --scenario {name} --seed {seed} --json")
+    }))
+}
+
+fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, String> {
     let mut simulation = Simulation {
         run_id: format!("{name}-{seed}"),
         ..Default::default()
     };
-    let plan = fixture(name, seed, &mut simulation)?;
+    let plan = fixture(name, workflow, seed, &mut simulation)?;
     let mut session = Session::new(plan);
 
     let result = simulation
@@ -100,7 +131,6 @@ pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
                 return Err("expected reply, got no fixture".into());
             }
 
-            session.replay()?;
             verify(name, &session)
         });
 
@@ -119,27 +149,20 @@ pub(crate) fn named(name: &str, seed: u64) -> Result<Value, String> {
             .collect();
 
         return Err(format!(
-            "{name} seed {seed}: first mismatch: expected scenario contract, got {reason}. Events: {}. Repeat: autopilot simulate --scenario {name} --seed {seed} --json",
+            "first mismatch: expected scenario contract, got {reason}. Events: {}",
             json!(events)
         ));
     }
 
-    let mut report = session.report();
-    report["scenario"] = json!(name);
-    report["seed"] = json!(seed);
-    Ok(report)
+    Ok(session)
 }
 
-fn fixture(name: &str, seed: u64, sim: &mut Simulation) -> Result<super::Plan, String> {
-    let workflow = match name {
-        "precision" | "large-decimal" => "numeric-chain",
-        "parallel-failure" | "enum" | "cancel" => "parallel-join",
-        "nested-failure" | "skip-call" => "nested-join",
-        "missing-condition" | "missing-input" | "missing-output" => "conditions",
-        "blocked" | "foreign-attempt" | "missing-response" | "deadline" => "protocol",
-        other => other,
-    };
-
+fn fixture(
+    name: &str,
+    workflow: &str,
+    seed: u64,
+    sim: &mut Simulation,
+) -> Result<super::Plan, String> {
     let mut answers: Map<Map<Reply>> =
         toml::from_str(include_str!("../../scenarios/answers.toml")).map_err(|e| format!("{e}"))?;
     sim.replies = answers.remove(workflow).ok_or("missing scenario data")?;

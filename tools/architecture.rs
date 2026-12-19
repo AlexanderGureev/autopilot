@@ -35,12 +35,23 @@ struct Imports<'a> {
     module: &'a str,
     modules: &'a BTreeSet<String>,
     edges: BTreeSet<String>,
+    aliases: BTreeMap<String, Vec<String>>,
 }
 
 impl Imports<'_> {
     fn path(&mut self, parts: &[String], import: bool) {
         if !import && parts.len() < 2 {
             return;
+        }
+        let mut expanded;
+        let mut parts = parts;
+        let mut seen = BTreeSet::new();
+        while let Some(name) = parts.first()
+            && let Some(prefix) = self.aliases.get(name)
+            && seen.insert(name.clone())
+        {
+            expanded = [prefix.as_slice(), &parts[1..]].concat();
+            parts = &expanded;
         }
         let Some(first) = parts.first().map(String::as_str) else {
             return;
@@ -53,6 +64,14 @@ impl Imports<'_> {
                     .iter()
                     .all(|s| matches!(s.as_str(), "super" | "crate" | "self")),
                 "{}: import a named module instead of the root or parent",
+                self.module
+            );
+        }
+
+        if owner == "cli" {
+            assert!(
+                !(first == "std" && parts.get(1).is_some_and(|p| p == "process")),
+                "{}: use application operations instead of spawning a process",
                 self.module
             );
         }
@@ -132,6 +151,23 @@ impl Imports<'_> {
 
         base.extend(rest.iter().map(String::as_str));
 
+        if owner != "main" {
+            assert!(
+                base.first()
+                    .is_some_and(|name| self.modules.contains(*name))
+                    && !base.ends_with(&["Catalog", "compile"]),
+                "{}: access to the assembly root: {parts:?}",
+                self.module
+            );
+            if base.starts_with(&["app", "specs"]) {
+                assert!(
+                    matches!(self.module, "app::work" | "app::specs") || owner == "simulation",
+                    "{}: forbidden access to the specs adapter, use source facts",
+                    self.module
+                );
+            }
+        }
+
         // Keep the item name until after the contract check. The graph
         // below reduces each path to the module that defines the item.
         if matches!(
@@ -145,6 +181,17 @@ impl Imports<'_> {
             );
         }
 
+        if matches!(
+            base.as_slice(),
+            ["core", "decide"] | ["core", "engine", "decide"]
+        ) {
+            assert!(
+                matches!(self.module, "core" | "app"),
+                "{}: enter through Session::commit",
+                self.module
+            );
+        }
+
         if base.last() == Some(&"transition") && matches!(base.first(), Some(&"app" | &"core")) {
             assert!(
                 matches!(self.module, "main" | "app" | "core") && (self.module == "main" || import),
@@ -153,12 +200,6 @@ impl Imports<'_> {
             );
         }
 
-        if owner == "git" {
-            assert!(
-                !matches!(base.as_slice(), ["app", "specs", ..]),
-                "Git must only supply document facts"
-            );
-        }
         if owner == "process" {
             assert!(
                 !matches!(base.as_slice(), ["app", "steps", "Attempt", ..]),
@@ -206,6 +247,25 @@ impl Imports<'_> {
             if self.modules.contains(&target) {
                 if target != self.module {
                     let layer = base[0];
+                    // Concrete providers and source readers are siblings. Only
+                    // main may wire one to the runtime, even within its layer.
+                    let adapter = match base.as_slice() {
+                        ["process", "provider", _, ..] => Some(&base[..3]),
+                        ["project", _, ..] => Some(&base[..2]),
+                        _ => None,
+                    };
+                    if let Some(adapter) = adapter {
+                        assert!(
+                            owner == "main"
+                                || self
+                                    .module
+                                    .split("::")
+                                    .take(adapter.len())
+                                    .eq(adapter.iter().copied()),
+                            "forbidden adapter import {} -> {target}",
+                            self.module
+                        );
+                    }
                     if self.module == "app::cleanup" || self.module == "app::history" {
                         assert_eq!(
                             layer, "app",
@@ -271,6 +331,21 @@ impl Imports<'_> {
         while let Some(token) = tokens.next() {
             match token {
                 TokenTree::Group(group) => self.tokens(group.stream()),
+                TokenTree::Ident(ident) if ident == "use" => {
+                    let mut item = TokenStream::from(TokenTree::Ident(ident));
+                    for token in tokens.by_ref() {
+                        let end = matches!(&token, TokenTree::Punct(p) if p.as_char() == ';');
+                        item.extend([token]);
+                        if end {
+                            break;
+                        }
+                    }
+                    if let Ok(import) = syn::parse2::<ItemUse>(item.clone()) {
+                        self.visit_item_use(&import);
+                    } else {
+                        self.tokens(item.into_iter().skip(1).collect());
+                    }
+                }
                 TokenTree::Ident(ident) => {
                     let mut path = vec![ident.unraw().to_string()];
 
@@ -313,7 +388,17 @@ impl Imports<'_> {
                 self.tree(prefix, &path.tree);
                 prefix.pop();
             }
-            UseTree::Glob(_) => self.path(prefix, true),
+            UseTree::Glob(_) => {
+                assert!(
+                    !matches!(
+                        prefix.last().map(String::as_str),
+                        Some("app" | "provider" | "project" | "core")
+                    ),
+                    "{}: use named adapter contracts",
+                    self.module
+                );
+                self.path(prefix, true);
+            }
             _ => {
                 prefix.push(match tree {
                     UseTree::Name(n) => n.ident.unraw().to_string(),
@@ -321,6 +406,17 @@ impl Imports<'_> {
                     _ => unreachable!(),
                 });
                 self.path(prefix, true);
+                let mut path = prefix.clone();
+                if path.last().is_some_and(|p| p == "self") {
+                    path.pop();
+                }
+                let name = match tree {
+                    UseTree::Rename(rename) => rename.rename.unraw().to_string(),
+                    _ => path.last().unwrap().clone(),
+                };
+                if name != "_" && path.first() != Some(&name) {
+                    self.aliases.insert(name, path);
+                }
                 prefix.pop();
             }
         }
@@ -328,6 +424,22 @@ impl Imports<'_> {
 }
 
 impl<'ast> Visit<'ast> for Imports<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        // Module aliases are in scope throughout their block, including
+        // references above the use. They must not leak to sibling blocks.
+        let mut outer = None;
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(syn::Item::Use(import)) = stmt {
+                outer.get_or_insert_with(|| self.aliases.clone());
+                self.visit_item_use(import);
+            }
+        }
+        visit::visit_block(self, block);
+        if let Some(aliases) = outer {
+            self.aliases = aliases;
+        }
+    }
+
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
         if self.module == "core::engine" && node.ident == "State" {
             for field in &node.fields {
@@ -341,19 +453,27 @@ impl<'ast> Visit<'ast> for Imports<'_> {
         visit::visit_item_struct(self, node);
     }
 
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if self.module == "core::engine"
-            && !matches!(node.vis, syn::Visibility::Inherited)
-            && let Some(receiver) = node.sig.receiver()
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if self.module.starts_with("core::engine")
+            && let syn::Type::Path(ty) = &*node.self_ty
+            && ty.path.segments.last().is_some_and(|s| s.ident == "State")
         {
-            assert!(
-                receiver.mutability.is_none(),
-                "Engine::{}: public mutation outside decide",
-                node.sig.ident
-            );
+            for item in &node.items {
+                if let syn::ImplItem::Fn(method) = item
+                    && !matches!(method.vis, syn::Visibility::Inherited)
+                    && let Some(receiver) = method.sig.receiver()
+                    && receiver.mutability.is_some()
+                {
+                    assert!(
+                        self.module != "core::engine"
+                            && matches!(&method.vis, syn::Visibility::Restricted(v) if v.path.is_ident("super")),
+                        "Engine::{}: public mutation outside decide",
+                        method.sig.ident
+                    );
+                }
+            }
         }
-
-        visit::visit_impl_item_fn(self, node);
+        visit::visit_item_impl(self, node);
     }
 
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
@@ -397,7 +517,14 @@ fn main() {
             module: &name,
             modules: &modules,
             edges: BTreeSet::new(),
+            aliases: BTreeMap::new(),
         };
+        // A use item also applies above its declaration.
+        for item in &file.items {
+            if let syn::Item::Use(import) = item {
+                imports.visit_item_use(import);
+            }
+        }
         imports.visit_file(&file);
         graph.insert(name.clone(), imports.edges);
     }

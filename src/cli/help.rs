@@ -39,7 +39,7 @@ fn notes(topic: &str) -> Value {
             json!({"result":"available --source ИМЯ показывает ключи, ревизии, ссылки, проблемы и jobId без тела документа. Для SHA-256 читаются все файлы. См. ap get examples documents. queue показывает задачи, приоритет, связи, барьеры и состояние."})
         }
         "add" => {
-            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"В [sources.ИМЯ] укажите adapter, directory, workflow и inputs. При нескольких источниках укажите --source. Оба источника дают text (UTF-8), file (artifact) и path. Для files path совпадает с ключом. Для specs это имя от корня проекта. В local путь не открывает исходник, используйте text или file. В Git поставка требует path записи из закреплённой базы в обязательном шаге подготовки. У спеки между строками +++ нужны только format = 1, depends = [] (полные ID) и ownerCriteria = [] (номера проверок владельца). Лог содержит format = 1 и state. При внешней сдаче перенесите неизменную спеку и лог со state = \"completed\" в соседний archive. См. ap get examples publish. --with-deps применяет выбранный процесс ко всему замыканию. После выдачи только отказавший файл local можно заменить после stop и сверки. Одобрение replace-assignment требует повторить add --replace до resume. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
+            json!({"options":"--after jobId можно повторять. --dry-run проверяет изменение плана без записи. Для ручного задания укажите --workflow и по одному --input имя=значение на вход. Повторный ручной add создаёт новое задание. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. В git замена разрешена только до выдачи. Для новой очереди нужен ap run.","warning":super::ACTIVE_QUEUE,"source":"В [sources.ИМЯ] укажите adapter, directory, workflow и inputs. При нескольких источниках укажите --source. Встроенные files и specs дают text (UTF-8), file (artifact) и path. Доступные поля каждого адаптера смотрите в ap get plan --json. Для files path совпадает с ключом. Для specs это имя от корня проекта. В local путь не открывает исходник, используйте text или file. В Git поставка требует path записи из закреплённой базы в обязательном шаге подготовки. У спеки между строками +++ нужны только format = 1, depends = [] (полные ID) и ownerCriteria = [] (номера проверок владельца). Лог содержит format = 1 и state. При внешней сдаче перенесите неизменную спеку и лог со state = \"completed\" в соседний archive. См. ap get examples publish. --with-deps применяет выбранный процесс ко всему замыканию. После выдачи только отказавший файл local можно заменить после stop и сверки. Одобрение replace-assignment требует повторить add --replace до resume. Встроенный автор работает без обязательных навыков. Нужный навык укажите в инструкциях к задаче. Пример проверки качества отдельным узлом — ap get examples page.",})
         }
         "move" => {
             json!({"result":"Меняет приоритет подготовки готовой работы с сохранением зависимостей и барьеров. После старта порядок интеграции закреплён. Новые поставки добавляются в конец."})
@@ -128,7 +128,7 @@ fn notes(topic: &str) -> Value {
     }
 }
 
-fn page(cmd: clap::Command) -> clap::Command {
+fn page(cmd: clap::Command, scenarios: &[&str]) -> clap::Command {
     let topic = cmd.get_name();
     let mut text = format!("Пример  {}\n", cmd.get_after_help().unwrap());
     let notes = notes(topic);
@@ -147,13 +147,22 @@ fn page(cmd: clap::Command) -> clap::Command {
         }
     }
 
+    if topic == "simulate" && !scenarios.is_empty() {
+        writeln!(text, "Сценарии (--scenario)").unwrap();
+        for row in scenarios.chunks(3) {
+            writeln!(text, "  {}", row.join("  ")).unwrap();
+        }
+    }
     write!(text, "Подробнее — autopilot get {topic} --json").unwrap();
 
     cmd.help_template("{about}\n{usage-heading} {usage}\n{all-args}{after-help}")
         .after_help(text)
 }
 
-pub(crate) fn parse(argv: &mut [std::ffi::OsString]) -> Result<super::Args, clap::Error> {
+pub(crate) fn parse(
+    argv: &mut [std::ffi::OsString],
+    scenarios: &[&str],
+) -> Result<super::Args, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
 
     // Clap checks subcommand constraints before propagating global flags.
@@ -161,15 +170,15 @@ pub(crate) fn parse(argv: &mut [std::ffi::OsString]) -> Result<super::Args, clap
         argv.swap(1, 2);
     }
     let mut matches = super::Args::command()
-        .mut_subcommands(page)
+        .mut_subcommands(|cmd| page(cmd, scenarios))
         .try_get_matches_from(argv.iter())?;
     super::Args::from_arg_matches_mut(&mut matches)
 }
 
-pub(crate) fn local(name: Option<&str>) -> Result<String, String> {
+pub(crate) fn local(name: Option<&str>, scenarios: &[&str]) -> Result<String, String> {
     use clap::CommandFactory;
 
-    let mut root = super::Args::command().mut_subcommands(page);
+    let mut root = super::Args::command().mut_subcommands(|cmd| page(cmd, scenarios));
     root.build();
     let cmd = match name {
         None => &mut root,
@@ -279,7 +288,7 @@ pub(crate) fn get(
         .find_subcommand_mut(topic)
         .ok_or_else(|| format!("Неизвестная тема {topic}. Откройте ap get commands"))?;
     data["example"] = json!(cmd.get_after_help().unwrap().to_string());
-    let text = local(Some(topic))?;
+    let text = local(Some(topic), scenarios)?;
     if !machine {
         return Ok(json!(text));
     }
@@ -472,7 +481,10 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
             } else {
                 String::new()
             };
-            let item = if src.adapter == "specs" {
+            let item = if crate::app::sources::Adapter::get(&src.adapter)?
+                .protected
+                .is_some()
+            {
                 "СПЕКА"
             } else {
                 "КЛЮЧ"

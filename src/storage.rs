@@ -183,7 +183,7 @@ impl Drop for Materials {
 }
 
 fn error(e: impl std::fmt::Display) -> String {
-    format!("SQLite: {e}")
+    format!("Хранилище: {e}")
 }
 
 pub(crate) fn directory() -> Result<PathBuf, String> {

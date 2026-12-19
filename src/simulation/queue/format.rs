@@ -42,7 +42,6 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
         actions(&s, Author).len() == 2 && s.closed(),
         "incomplete submission bypass",
     )?;
-    s.replay()?;
     Ok(s)
 }
 

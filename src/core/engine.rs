@@ -959,17 +959,14 @@ impl State {
             } => {
                 let q = plan.queue.as_ref().unwrap();
                 let chain = &q.chains[&action.job_id];
-                let mut accepted = q.accepted(|id| &self.nodes[id].revision.status);
+                let mut accepted = q.accepted(|id| self.status(id));
                 let mut head = q.git().base.as_str();
                 for job in &q.order {
                     if job == &action.job_id {
                         break;
                     }
-                    let prior = accepted.next().ok_or("previous result missing")?;
-                    let Status::Succeeded { outputs } = &self.nodes[prior].revision.status else {
-                        unreachable!()
-                    };
-                    head = outputs["commit"].value.as_str().unwrap();
+                    let (_, commit) = accepted.next().ok_or("previous result missing")?;
+                    head = commit;
                 }
                 let Status::Succeeded { outputs } = &self.nodes[&chain.candidate].revision.status
                 else {

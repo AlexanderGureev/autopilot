@@ -19,11 +19,24 @@ pub(crate) struct Target {
     pub branch: String,
 }
 
+pub(super) const PLAN_VERSION: u8 = 2;
+
+fn plan_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u8, D::Error> {
+    let version: u8 = Deserialize::deserialize(input)?;
+    if version != PLAN_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported plan version {version}, expected {PLAN_VERSION}"
+        )));
+    }
+    Ok(version)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Queue>,
-    #[schemars(range(min = 2, max = 2))]
+    #[serde(deserialize_with = "plan_version")]
+    #[schemars(range(min = PLAN_VERSION, max = PLAN_VERSION))]
     pub version: u8,
     pub workspace: String,
     pub workflow: String,

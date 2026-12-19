@@ -270,8 +270,22 @@ inputs.subject={from="save.copy"}
 def git_documents():
     inbox = project_for("project")
     example = examples / "documents"
-    shutil.copy(example / "workflows/copy.toml", project / "workflows")
-    config = (example / "autopilot.toml").read_text()
+    # The later writer sorts first. Release the checkout only on evidence
+    # for its bytes, even though the job exports the original artifact.
+    graph = (example / "workflows/copy.toml").read_text()
+    (project / "workflows/copy.toml").write_text(graph + """
+[[nodes]]
+id="another"
+uses="copy@1"
+inputs.document={from="save.copy"}
+inputs.label={value="revision"}
+""")
+    config = (example / "autopilot.toml").read_text().replace(
+        "print encode_json", '''if ($data->{label} eq "revision") {
+    open my $f, ">>", "result.bin" or die $!; print $f "!"; close $f;
+}
+print encode_json''').replace('copy=>"result.bin"', 'copy=>"./result.bin"')
+    assert '"./result.bin"' in config
     (project / "autopilot.toml").write_text(config + """
 [execution]
 queueWorkspace='git'

@@ -1,6 +1,10 @@
 // The compiler resolves calls and ports before the delivery rule sees a job.
 use crate::contract::Phase::*;
-use crate::core::*;
+use crate::core::{
+    Action, Assignment, Catalog, Chain, Definition, Diagnostics, Fact, Map, Material, Names, Next,
+    Operation, Outcome, Phase, Plan, Project, Queue, Resolved, Role, Status, Step, Submission,
+    Task, Work, Workflow, parse,
+};
 use serde_json::json;
 
 pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Workflow>, String> {
@@ -122,12 +126,6 @@ fn unconditional(plan: &Plan, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-impl Queue {
-    pub fn resolver(&self) -> Option<&str> {
-        self.settings.as_ref()?.resolve.as_deref()
-    }
-}
-
 pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Result<(), String> {
     q.settings = q
         .target
@@ -151,7 +149,7 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
             .insert(resolve.into(), catalog.definitions[resolve].clone());
     }
     for job in &q.order {
-        let chain = assignment(plan, q, job, &before)?;
+        let chain = delivery_chain(plan, q, job, &before)?;
         // Reopening a parent call does not evaluate its dependencies again.
         let mut inherited = Names::new();
         let mut parent = plan.nodes[&chain.snapshot].parent.as_ref();
@@ -197,7 +195,7 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
     Ok(())
 }
 
-fn assignment(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Result<Chain, String> {
+fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Result<Chain, String> {
     let budget = q
         .settings
         .as_ref()
@@ -471,7 +469,7 @@ pub(crate) fn routes(plan: &mut Plan) {
             let timed = phases
                 .iter()
                 .copied()
-                .filter(|p| !plan.assignment(id, Some(*p)).git())
+                .filter(|p| !assignment(plan, id, Some(*p)).git())
                 .collect();
             plan.nodes.get_mut(id).unwrap().timed_phases = timed;
         }
@@ -493,6 +491,7 @@ pub(crate) fn initial<'a>(
         phase,
         pins: Map::new(),
         dependencies: Map::new(),
+        saved_files: Map::new(),
         report: None,
         slot: "author".into(),
         base: String::new(),
@@ -505,10 +504,10 @@ pub(crate) fn initial<'a>(
     };
     // Only journaled acceptance changes the frontier. Include its object
     // witnesses even for a program about to open a dependent workspace.
-    let mut head = q.git().base.clone();
-    for delivered in q.accepted(status) {
+    let mut head = q.git().base.as_str();
+    for (delivered, commit) in q.accepted(|id| Some(status(id))) {
         let accepted = workspace(delivered).unwrap();
-        head.clone_from(&accepted.candidate);
+        head = commit;
         w.pins.extend(
             accepted
                 .pins
@@ -540,12 +539,47 @@ pub(crate) fn initial<'a>(
                 .candidate
                 .clone()
         } else if q.chains.contains_key(job) {
-            head
+            head.into()
         } else {
             q.git().base.clone()
         };
         return Some(w);
     }
+    // Ignoring a file in Git does not identify its owner. Only a successful
+    // producer can attest to its saved output at this exact slot and path.
+    if phase == Cleanup {
+        let mut files = Map::new();
+        for node in plan.nodes.keys().filter(|node| plan.job(node) == job) {
+            let (Some(producer), Status::Succeeded { outputs }) = (workspace(node), status(node))
+            else {
+                continue;
+            };
+            for (port, material) in outputs {
+                if material.source == format!("{node}.{port}")
+                    && let Some(hash) = &material.artifact
+                    && let Some(path) = material.value.as_str()
+                {
+                    // The same path may have been written by several ordered
+                    // steps. A superseded artifact cannot justify removal.
+                    let name = path
+                        .split('/')
+                        .filter(|part| !matches!(*part, "" | "."))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let key = format!("{}/{name}", producer.slot);
+                    let latest = files.entry(key).or_insert((material.version, hash));
+                    if latest.0 < material.version {
+                        *latest = (material.version, hash);
+                    }
+                }
+            }
+        }
+        w.saved_files = files
+            .into_iter()
+            .map(|(path, (_, hash))| (path, hash.clone()))
+            .collect();
+    }
+
     if let Status::Succeeded { outputs } = status(&format!("{job}/@base")) {
         w.base = outputs["base"].value.as_str().unwrap().into();
     }
@@ -571,7 +605,7 @@ pub(crate) fn initial<'a>(
             );
         }
         if id == c.candidate {
-            w.target = head;
+            w.target = head.into();
             w.source = inputs["source"].value.as_str().unwrap().into();
             w.slot = format!("integration-{attempt}");
         } else if id == c.deliver || phase == Cleanup {
@@ -800,52 +834,50 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
     }
 }
 
-impl Plan {
-    // Request only the ports produced by this action.
-    pub fn assignment(&self, id: &str, phase: Option<Phase>) -> Assignment {
-        let step = &self.nodes[id];
-        let declared = |uses: &str| {
-            let def = &self.definitions[uses];
-            Assignment {
-                uses: uses.into(),
-                operation: def.operation.clone(),
-                outputs: def.contract.outputs.clone(),
-            }
-        };
-        let Some(phase) = phase else {
-            return declared(&step.uses);
-        };
-
-        let queue = self.queue.as_ref().unwrap();
-        let settings = || &queue.settings.as_ref().unwrap().git;
-        let command = |uses: &str, argv: &[String]| Assignment {
+// Request only the ports produced by this action.
+pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignment {
+    let step = &plan.nodes[id];
+    let declared = |uses: &str| {
+        let def = &plan.definitions[uses];
+        Assignment {
             uses: uses.into(),
-            operation: Operation::Command {
-                argv: argv.to_vec(),
-            },
-            outputs: Map::new(),
-        };
-
-        match phase {
-            Prepare | PrepareBase | PrepareResolve => {
-                command("git.prepare", settings().prepare.as_ref().unwrap())
-            }
-            Verify | Recheck => command("git.verify", &settings().verify),
-            Resolve => declared(queue.resolver().unwrap()),
-            Execute | Author => declared(&step.uses),
-            _ => Assignment {
-                uses: step.uses.clone(),
-                operation: Operation::Local,
-                outputs: match phase {
-                    Checkout | Capture | Commit => {
-                        self.definitions[&step.uses].contract.outputs.clone()
-                    }
-                    Integrate | Seal => {
-                        Map::from([("commit".into(), json!({"type":"string","minLength":1}))])
-                    }
-                    _ => Map::new(),
-                },
-            },
+            operation: def.operation.clone(),
+            outputs: def.contract.outputs.clone(),
         }
+    };
+    let Some(phase) = phase else {
+        return declared(&step.uses);
+    };
+
+    let queue = plan.queue.as_ref().unwrap();
+    let settings = || &queue.settings.as_ref().unwrap().git;
+    let command = |uses: &str, argv: &[String]| Assignment {
+        uses: uses.into(),
+        operation: Operation::Command {
+            argv: argv.to_vec(),
+        },
+        outputs: Map::new(),
+    };
+
+    match phase {
+        Prepare | PrepareBase | PrepareResolve => {
+            command("git.prepare", settings().prepare.as_ref().unwrap())
+        }
+        Verify | Recheck => command("git.verify", &settings().verify),
+        Resolve => declared(queue.resolver().unwrap()),
+        Execute | Author => declared(&step.uses),
+        _ => Assignment {
+            uses: step.uses.clone(),
+            operation: Operation::Local,
+            outputs: match phase {
+                Checkout | Capture | Commit => {
+                    plan.definitions[&step.uses].contract.outputs.clone()
+                }
+                Integrate | Seal => {
+                    Map::from([("commit".into(), json!({"type":"string","minLength":1}))])
+                }
+                _ => Map::new(),
+            },
+        },
     }
 }

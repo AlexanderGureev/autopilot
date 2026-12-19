@@ -11,6 +11,10 @@ trap 'rm -rf "$package"' EXIT
 
 tar -xzf "$dist/$archive" -C "$package"
 cmp LICENSE "$package/LICENSE"
+for path in README.md docs/guide.md docs/architecture.md docs/measurements/README.md docs/measurements/*.jsonl
+do
+    cmp "$path" "$package/$path"
+done
 cmp docs/assets/banner.webp "$package/docs/assets/banner.webp"
 test -x "$package/examples/article/bin/export-report"
 

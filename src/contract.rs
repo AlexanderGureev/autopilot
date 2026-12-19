@@ -66,6 +66,8 @@ pub(crate) struct Work {
     pub phase: Phase,
     pub pins: Map<String>,
     pub dependencies: Map<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub saved_files: Map<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<Submission>,
     pub slot: String,

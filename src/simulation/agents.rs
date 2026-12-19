@@ -290,7 +290,7 @@ fn review_logs() -> Result<(), String> {
     Ok(())
 }
 
-fn reviews(seed: u64) -> Result<Session, String> {
+pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     review_logs()?;
     let slots = if seed & 8 == 0 { 2 } else { 1 };
     let mut s = submission(slots, 1)?;
@@ -448,7 +448,7 @@ fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn blocked() -> Result<Session, String> {
+pub(super) fn blocked() -> Result<Session, String> {
     let mut s = Session::new(plan(2, 1)?);
     send(
         &mut s,
@@ -642,7 +642,7 @@ fn admission() -> Result<(), String> {
     restored.replay()
 }
 
-fn recovery(seed: u64) -> Result<Session, String> {
+pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     admission()?;
     changed_path()?;
     let mut s = Session::new(plan(2, 1)?);
@@ -776,7 +776,7 @@ fn recovery(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn interruptions(seed: u64) -> Result<Session, String> {
+pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
     let mut s = submission(2, 0)?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     let interruption = match seed % 4 {
@@ -847,30 +847,6 @@ fn interruptions(seed: u64) -> Result<Session, String> {
     finish(&mut s, "review", json!({"accepted":true}))?;
     require!(s.exit_code() == 1 && s.state.repairs()[AUTHOR] == 1);
     Ok(s)
-}
-
-pub(super) fn run(name: &str, seed: u64) -> Result<Value, String> {
-    let s = match name {
-        "operator" => operator(),
-        "engine-state" => lifecycle(seed),
-        "attempt-timeout" => attempt_timeout(),
-        "material" => material(seed),
-        "external-repair" => external(seed),
-        "parallel-review" => reviews(seed),
-        "blocked-and-resume" => blocked(),
-        "recovery" => recovery(seed),
-        "review-interruption" => interruptions(seed),
-        _ => unreachable!(),
-    }
-    .map_err(|e| {
-        format!("{name}: {e}. Repeat: autopilot simulate --scenario {name} --seed {seed} --json")
-    })?;
-
-    s.replay()?;
-    let mut report = s.report();
-    report["scenario"] = json!(name);
-    report["seed"] = json!(seed);
-    Ok(report)
 }
 
 fn assignments() -> Result<(), String> {
@@ -948,7 +924,7 @@ uses="work@1"
     Ok(())
 }
 
-fn external(seed: u64) -> Result<Session, String> {
+pub(super) fn external(seed: u64) -> Result<Session, String> {
     assignments()?;
     let project = r#"version=2
 [operations."write@1"]
@@ -1337,7 +1313,7 @@ fn observers(plan: Plan) -> Result<(), String> {
     Ok(())
 }
 
-fn operator() -> Result<Session, String> {
+pub(super) fn operator() -> Result<Session, String> {
     nested_failure()?;
     rejected_call_input()?;
     let config = r#"version=2
@@ -1735,7 +1711,7 @@ argv=["ask"]
     Ok(s)
 }
 
-fn material(seed: u64) -> Result<Session, String> {
+pub(super) fn material(seed: u64) -> Result<Session, String> {
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: "r".into() })?;
     for id in ["left", "right"] {
@@ -1769,7 +1745,7 @@ fn material(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn attempt_timeout() -> Result<Session, String> {
+pub(super) fn attempt_timeout() -> Result<Session, String> {
     use super::{Memory, Reply, Simulation};
     use crate::app::{Intent, ProgramStart, Status};
 
@@ -2113,7 +2089,7 @@ instruction="editor"
     s.replay()
 }
 
-fn lifecycle(seed: u64) -> Result<Session, String> {
+pub(super) fn lifecycle(seed: u64) -> Result<Session, String> {
     result_before_release(seed.is_multiple_of(2))?;
     release_before_retry(seed)?;
     stopped_repair()?;

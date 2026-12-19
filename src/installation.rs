@@ -1,14 +1,13 @@
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Error, Read, Seek, Write};
+use std::io::{self, Error, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
-use crate::app::{Build, FORMAT};
+use crate::app::{Build, FORMAT, materials};
 
 const REPOSITORY: &str = "AlexanderGureev/autopilot";
 const STABLE: &str =
@@ -49,25 +48,6 @@ fn valid_hash(hash: &str) -> bool {
         && hash
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn hash(file: &mut File) -> io::Result<String> {
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 65536];
-
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
 }
 
 fn versions() -> io::Result<PathBuf> {
@@ -122,9 +102,9 @@ fn identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
 }
 
 impl Binary {
-    fn verify(build: Build, path: PathBuf, mut file: File) -> io::Result<Self> {
+    fn verify(build: Build, path: PathBuf, file: File) -> io::Result<Self> {
         let meta = file.metadata()?;
-        if hash(&mut file)? != build.sha256 {
+        if materials::copy(&file, io::sink())? != build.sha256 {
             return Err(Error::other("Бинарник отсутствует или повреждён"));
         }
 
@@ -180,7 +160,7 @@ pub(crate) fn open(build: &Build) -> io::Result<Binary> {
 fn save(mut source: &File, release: &str) -> io::Result<Binary> {
     let build = Build {
         version: release.into(),
-        sha256: hash(&mut source.try_clone()?)?,
+        sha256: materials::copy(source, io::sink())?,
     };
     let dir = folder(&build)?;
     fs::create_dir_all(versions()?)?;
@@ -194,8 +174,8 @@ fn save(mut source: &File, release: &str) -> io::Result<Binary> {
         source.rewind()?;
         io::copy(&mut source, &mut File::create_new(&path)?)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
-        let mut copy = File::open(path)?;
-        if hash(&mut copy)? != build.sha256 {
+        let copy = File::open(path)?;
+        if materials::copy(&copy, io::sink())? != build.sha256 {
             return Err(Error::other("Сборка изменилась во время копирования"));
         }
         copy.sync_all()?;

@@ -329,20 +329,10 @@ impl Session {
             return None;
         }
         let target = q.git();
-        let sha = q.order.iter().rev().find_map(|id| {
-            let deliver = &q.chains[id].deliver;
-            if !matches!(self.state.status(deliver), Some(Status::Succeeded { .. })) {
-                return None;
-            }
-            Some(
-                self.state
-                    .latest(deliver)?
-                    .work
-                    .as_ref()?
-                    .candidate
-                    .as_str(),
-            )
-        });
+        let sha = q
+            .accepted(|id| self.state.status(id))
+            .last()
+            .map(|(_, commit)| commit);
         let stats = sha.and_then(|sha| {
             self.completions().rev().find_map(|r| match r.outcome {
                 Outcome::Fact {

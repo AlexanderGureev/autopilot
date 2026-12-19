@@ -6,7 +6,7 @@ impl State {
         &self.withdrawals
     }
 
-    pub(crate) fn ever_issued(&self, job: &str) -> bool {
+    pub(in crate::core) fn ever_issued(&self, job: &str) -> bool {
         self.run
             .attempts
             .values()

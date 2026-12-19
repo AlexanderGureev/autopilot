@@ -4,7 +4,10 @@ use super::view::Artifact;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::{Build, history, runs::Entry};
+use super::{
+    Build, history, materials,
+    runs::{Entry, Scope},
+};
 
 pub(crate) struct Target {
     pub entry: Entry,
@@ -72,11 +75,36 @@ pub(crate) enum Check<'a> {
     Recovery,
 }
 
-pub(crate) type CheckGit = fn(&Entry, &Path, Check<'_>) -> Result<(), String>;
+type CheckGit = fn(&Path, &str, &super::Target, &Path, Check<'_>) -> Result<(), String>;
+
+fn check_materials(
+    entry: &Entry,
+    path: &Path,
+    phase: Check<'_>,
+    git: CheckGit,
+) -> Result<(), String> {
+    let address = &entry.address;
+    if let Scope::Git(target) = &address.scope {
+        return git(
+            Path::new(&address.workspace),
+            &address.id,
+            target,
+            path,
+            phase,
+        );
+    }
+
+    // After commit the receipt covers the exact set, including partial removals.
+    if matches!(phase, Check::Recovery) {
+        return Ok(());
+    }
+    materials::check_local(path, &address.id, matches!(address.scope, Scope::Local))
+        .map_err(|e| format!("Локальные материалы {}: {e}", address.id))
+}
 
 pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result<(), String> {
     if let Some((path, staged)) = store.interrupted(entry)? {
-        git(entry, &path, Check::Reopen)?;
+        check_materials(entry, &path, Check::Reopen, git)?;
         store.restore(staged)?;
     }
     Ok(())
@@ -138,7 +166,7 @@ pub(crate) fn clean<S: Store>(
     request: Request<'_>,
     status: impl Fn(&mut S, &Entry) -> Result<super::view::Summary, String>,
     git: CheckGit,
-    release: fn(&Entry, &Path) -> Result<(), String>,
+    release: fn(&Path, &str, &super::Target, &Path) -> Result<(), String>,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
     confirm: impl FnOnce(&Removal) -> Result<bool, Error>,
 ) -> Result<(u8, Removal), Error> {
@@ -167,7 +195,7 @@ pub(crate) fn clean<S: Store>(
         };
 
         let checked = store.lock(target, result.as_deref())?;
-        git(entry, &checked.path, phase).map_err(Error::Request)?;
+        check_materials(entry, &checked.path, phase, git).map_err(Error::Request)?;
         Ok((checked, artifacts, result))
     };
 
@@ -261,12 +289,14 @@ pub(crate) fn clean<S: Store>(
             let path = if target.receipt.is_none() {
                 let path = store.commit(&checked.guard)?;
                 changed = true;
-                git(entry, &path, Check::Recovery)?;
+                check_materials(entry, &path, Check::Recovery, git)?;
                 path
             } else {
                 checked.path.clone()
             };
-            release(entry, &path)?;
+            if let Scope::Git(target) = &entry.address.scope {
+                release(Path::new(&entry.address.workspace), id, target, &path)?;
+            }
             store.finish(&checked.guard)
         };
         match delete() {

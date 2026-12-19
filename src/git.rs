@@ -351,7 +351,7 @@ pub(crate) struct Git {
 }
 
 fn error(e: impl std::fmt::Display) -> String {
-    e.to_string()
+    format!("Git: {e}")
 }
 
 use receipt::key;
@@ -1214,6 +1214,38 @@ impl Attempt<'_> {
         }
     }
 
+    // worktree remove silently drops ignored files. Keep the checkout if
+    // even one is unaccounted for, differs, or has lost its saved copy.
+    fn ignored_saved(&self, dir: &Path) -> Result<bool, String> {
+        use crate::app::materials;
+        let args = [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ];
+        let files = checked_bytes(invoke(dir, &args)?, &args)?;
+        let slot = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid slot")?;
+        for name in files.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+            let Ok(path) = std::str::from_utf8(name) else {
+                return Ok(false);
+            };
+            let Some(hash) = self.scope.work.saved_files.get(&format!("{slot}/{path}")) else {
+                return Ok(false);
+            };
+            let (actual, _) = materials::snapshot(dir, path, std::io::sink()).map_err(error)?;
+            if actual != *hash {
+                return Ok(false);
+            }
+            materials::verify(&self.git.root.join("artifacts"), hash).map_err(error)?;
+        }
+        Ok(true)
+    }
+
     fn cleanup(&self) -> Result<Outcome, String> {
         let w = self.scope.work;
         let mut preserved = Vec::new();
@@ -1252,6 +1284,7 @@ impl Attempt<'_> {
             let exact = tree(self.root, material)?;
             if snapshot(&dir, &old)? != exact
                 || !git(&dir, &["diff", "--cached", "--name-only", "HEAD"])?.is_empty()
+                || !self.ignored_saved(&dir)?
             {
                 preserved.push(dir);
                 continue;

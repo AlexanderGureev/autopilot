@@ -38,8 +38,8 @@ impl Definition {
 }
 
 pub(crate) struct Catalog {
-    pub configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
-    pub routes: fn(&mut Plan),
+    pub(super) configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
+    pub(super) routes: fn(&mut Plan),
     pub config: Project,
     pub protected: Names,
     pub notifications: Notifications,
@@ -190,7 +190,7 @@ impl Catalog {
         let mut catalog = Self {
             configure,
             routes,
-            notifications: notifications(&project)
+            notifications: notifications(project.notifications.take())
                 .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
             config: project,
             protected: Names::new(),
@@ -510,7 +510,7 @@ impl Catalog {
             .map_err(|e| Rejection::Request(format!("{file}: {e}")))?;
 
         let mut plan = Plan {
-            version: 2,
+            version: PLAN_VERSION,
             queue: None,
             workspace,
             workflow: name.into(),
@@ -987,13 +987,16 @@ pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-fn notifications(project: &Project) -> Result<Notifications, String> {
-    let Some(settings) = &project.notifications else {
+fn notifications(
+    settings: Option<super::source::NotificationSettings>,
+) -> Result<Notifications, String> {
+    let Some(settings) = settings else {
         return Ok(Notifications::default());
     };
 
-    let channels: Names = settings.channels.iter().cloned().collect();
-    if channels.len() != settings.channels.len() || channels.iter().any(|c| !segment(c)) {
+    let count = settings.channels.len();
+    let channels: Names = settings.channels.into_iter().collect();
+    if channels.len() != count || channels.iter().any(|c| !segment(c)) {
         return Err("expected unique channel names".into());
     }
 

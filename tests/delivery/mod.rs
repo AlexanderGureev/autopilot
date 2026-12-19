@@ -454,6 +454,7 @@ after = ["first"]
 // files, particularly those created between the final check and the write.
 pub(super) fn protected_checkout(s: &Sandbox) {
     setup(s);
+    s.write(".gitignore", "no-tools/\nlocal.txt\n");
     s.write(
         "spec/actual/010-one.md",
         "+++\nformat=1\ndepends=[]\nownerCriteria=[1]\n+++\n# 010. task\n## Критерии готовности\n1. Код\n",
@@ -489,6 +490,10 @@ pub(super) fn protected_checkout(s: &Sandbox) {
     let inbox = s.cli(&["inbox"], 0);
     assert_eq!(inbox["data"][0]["subject"], "accept-criteria");
     let question = inbox["data"][0]["requestId"].as_str().unwrap();
+    // git worktree remove silently deletes ignored files. Only a real
+    // checkout can distinguish a clean index from this foreign material.
+    let ignored = slot.join("local.txt");
+    fs::write(&ignored, "private draft").unwrap();
     s.write("J1.txt", "draft");
     s.cli(&["answer", question, "--approve"], 0);
     let done = s.cli(&["resume", "--run", run], 0);
@@ -505,6 +510,9 @@ pub(super) fn protected_checkout(s: &Sandbox) {
         "draft"
     );
     assert!(s.root.path().join("spec/actual/010-one.md").exists());
+    assert_eq!(fs::read_to_string(&ignored).unwrap(), "private draft");
+    s.cli(&["clean", "--run", run], 2);
+    assert_eq!(fs::read_to_string(&ignored).unwrap(), "private draft");
 }
 
 // SQLite cannot atomically move Git refs. Kill after the real effect but

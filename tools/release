@@ -31,7 +31,9 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
 cp "$bin" LICENSE README.md Cargo.lock "$stage/"
-for path in docs/guide.md docs/assets/banner.webp skills/autopilot/SKILL.md \
+for path in docs/guide.md docs/architecture.md docs/assets/banner.webp skills/autopilot/SKILL.md \
+    docs/measurements/README.md docs/measurements/025-before.jsonl docs/measurements/025-after.jsonl \
+    docs/measurements/025-control.jsonl docs/measurements/025-revised.jsonl \
     scenarios/answers.toml scenarios/autopilot.toml \
     scenarios/workflows/conditions.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
     scenarios/workflows/pair.toml scenarios/workflows/review.toml \
@@ -61,7 +63,6 @@ for path in docs/guide.md docs/assets/banner.webp skills/autopilot/SKILL.md \
     examples/checks/autopilot.toml examples/checks/workflows/checks.toml \
     examples/page/autopilot.toml examples/page/workflows/page.toml \
     examples/page/bin/check-page examples/page/spec/actual/010-page.md \
-    src/development/implement.toml src/development/develop.toml src/development/git-delivery.toml \
     examples/generate/autopilot.toml examples/generate/tools/generate examples/generate/tools/check \
     examples/generate/workflows/generate.toml examples/generate/workflows/review.toml \
     examples/specs/autopilot.toml examples/specs/workflows/publish.toml \

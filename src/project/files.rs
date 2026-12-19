@@ -1,33 +1,20 @@
 use crate::app::{
     Binding, Document, Error, Source, materials,
-    receipt::FLAGS,
     sources::{Inventory, Record},
 };
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, statat};
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-fn directory(root: &Path, relative: &str, store: &Path) -> io::Result<File> {
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let mut dir = File::from(open(root, flags, Mode::empty())?);
-    for name in relative.split('/') {
-        dir = File::from(openat(dir, name, flags, Mode::empty())?);
-    }
-    if root.join(relative).canonicalize()?.starts_with(store) {
-        return Err(io::Error::other("cannot import from Autopilot storage"));
-    }
-    Ok(dir)
-}
-
 pub(crate) fn read(source: &Source, store: &Path) -> Result<Inventory, Error> {
     let root = std::env::current_dir().map_err(Error::io)?;
     let folder = &source.directory;
-    let dir =
-        directory(&root, folder, store).map_err(|e| Error::Request(format!("{folder}: {e}")))?;
+    let dir = materials::source_directory(&root, folder, Some(store))
+        .map_err(|e| Error::Request(format!("{folder}: {e}")))?
+        .ok_or_else(|| Error::Request(format!("{folder}: source directory not found")))?;
     let text = source
         .inputs
         .values()
