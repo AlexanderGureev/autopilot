@@ -120,13 +120,19 @@ def switch(to):
     return site.updated(site.update(channel), previous, to, previous != to)
 
 
-def free(run_id):
-    with (site.state / f"{run_id}.access").open("rb") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
+def unlocked(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def free(run_id):
+    return unlocked(site.state / f"{run_id}.access")
 
 
 def watch(path, run_id, expected, columns=110):
@@ -1137,7 +1143,22 @@ def queue():
     switch(new)
     q = run(path, "inbox")["data"][0]["requestId"]
     assert run(path, "answer", q, "--file", "-", data=b"continue")["runId"] == run_id
-    result = run(path, "resume")["data"]["status"]
+
+    # Extend a status probe until resume contends for the driver lease.
+    # A second reader must still see an idle run, and one resume must suffice.
+    directory = site.state / run_id
+    reader = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(reader, fcntl.LOCK_SH)
+        resume = start(path, "resume")
+        wait(lambda: resume.poll() is not None or not unlocked(directory / "attempts"))
+        observed = run(path, "status", "--run", run_id)["data"]
+    finally:
+        os.close(reader)
+    resumed = check(resume)[0]["data"]
+    assert not observed["live"], "status mistook a reader for the driver"
+    assert "status" in resumed, "resume returned a snapshot instead of driving the run"
+    result = resumed["status"]
     assert result["runId"] == run_id and result["build"]["version"] == old
     assert effects.read_text().splitlines() == ["ask", "done"]
 

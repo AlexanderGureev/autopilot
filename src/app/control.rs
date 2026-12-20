@@ -33,6 +33,8 @@ pub(crate) trait Registry: Storage {
 
     fn driver(&self, id: &str) -> Result<Option<Self::Driver>, String>;
 
+    fn live(&self, id: &str) -> Result<bool, String>;
+
     fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String>;
 }
 
@@ -592,13 +594,17 @@ impl<H: Host> Operator<'_, H> {
             id,
             mut session,
         } = self.control(run)?;
-        let lease = db.driver(&id).map_err(Error::Storage)?;
+        let lease = if self.observed.is_none() {
+            db.driver(&id).map_err(Error::Storage)?
+        } else if db.live(&id).map_err(Error::Storage)? {
+            None
+        } else {
+            return Err(Error::Request(
+                "Исполнитель отключился. Используйте ap resume.".into(),
+            ));
+        };
+
         if let Some(lease) = lease {
-            if self.observed.is_some() {
-                return Err(Error::Request(
-                    "Исполнитель отключился. Используйте ap resume.".into(),
-                ));
-            }
             db.sync(&id, &mut session).map_err(Error::Storage)?;
             session.execute(
                 &mut self.host.runtime(&id)?,
@@ -915,7 +921,7 @@ impl<H: Host> Operator<'_, H> {
             }
 
             // Keep the version used to compile the proposal until the CAS.
-            let live = started && db.driver(&id).map_err(Error::Storage)?.is_none();
+            let live = started && db.live(&id).map_err(Error::Storage)?;
             let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
             let creating = session.history.is_empty();
             session.revise(&mut self.journal(&mut db), &id, proposal, now, || {

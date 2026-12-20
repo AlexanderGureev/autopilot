@@ -401,9 +401,13 @@ impl Registry for Client<'_> {
         Ok((!self.live).then_some(()))
     }
 
+    fn live(&self, _: &str) -> Result<bool, String> {
+        Ok(self.live)
+    }
+
     fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
         self.sync(id, session)?;
-        Ok(self.live)
+        self.live(id)
     }
 }
 

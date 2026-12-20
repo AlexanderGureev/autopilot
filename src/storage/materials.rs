@@ -6,16 +6,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 
-use super::{Build, Database, MATERIALS, bound, directory, entries, error, file, valid_id};
+use super::{
+    Build, DIRECTORY, Database, MATERIALS, bound, directory, entries, error, file, valid_id,
+};
 use rusqlite::Connection;
 use std::fs;
-
-const DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW);
 
 // Look up every component relative to an open directory. In particular a
 // link swapped in during enumeration must never redirect a descent.

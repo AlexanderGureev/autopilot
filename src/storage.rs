@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fs::{Mode, OFlags, RenameFlags, open, openat, renameat_with};
 use sha2::{Digest, Sha256};
 
 use crate::app::runs::{Address, Entry, Scope, Use};
@@ -39,6 +39,10 @@ CREATE TABLE cleanups (
 ) STRICT;";
 
 const MATERIALS: [&str; 4] = ["attempts", "artifacts", "git", "work"];
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW);
 
 pub(crate) struct Database {
     connection: Option<Connection>,
@@ -652,6 +656,35 @@ impl crate::app::control::Registry for Database {
     }
 
     fn driver(&self, id: &str) -> Result<Option<File>, String> {
+        let run = self.run_directory(id)?;
+
+        // Only candidates take this short lock. Once we rule out a driver,
+        // no other candidate can take the lease while shared probes drain.
+        let election =
+            File::from(openat(&run, "attempts", DIRECTORY, Mode::empty()).map_err(error)?);
+        election.lock().map_err(error)?;
+        if has_driver(&run)? {
+            return Ok(None);
+        }
+
+        run.lock().map_err(error)?;
+        Ok(Some(run))
+    }
+
+    fn live(&self, id: &str) -> Result<bool, String> {
+        has_driver(&self.run_directory(id)?)
+    }
+
+    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
+        // Observe the lease before the last event, which precedes its release.
+        let active = self.live(id)?;
+        self.sync(id, session)?;
+        Ok(active)
+    }
+}
+
+impl Database {
+    fn run_directory(&self, id: &str) -> Result<File, String> {
         let binding = bound(&self.binding, id)?;
         let dir = directory()?;
         let path = if binding.materials.creating {
@@ -659,18 +692,11 @@ impl crate::app::control::Registry for Database {
         } else {
             dir.join(id)
         };
-        driver(&path)
+        open(path, DIRECTORY, Mode::empty())
+            .map(File::from)
+            .map_err(error)
     }
 
-    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
-        // Observe the lease before the last event, which precedes its release.
-        let active = live(id)?;
-        self.sync(id, session)?;
-        Ok(active)
-    }
-}
-
-impl Database {
     fn receipts(db: &Connection, id: &str) -> Result<Map<Delivery>, String> {
         let mut receipts = Map::new();
         let mut query = db
@@ -1099,22 +1125,15 @@ impl Storage for Database {
     }
 }
 
-// The driver holds the run directory itself. The separate .access file
-// remains shared by drivers, controllers and readers for the whole session.
-fn driver(path: &Path) -> Result<Option<File>, String> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
-        .open(path)
-        .map_err(error)?;
-
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+// Only a driver holds the run directory exclusively. Shared probes never
+// conflict with each other or change the lifetime of the .access lock.
+fn has_driver(run: &File) -> Result<bool, String> {
+    match run.try_lock_shared() {
+        Ok(()) => {
+            run.unlock().map_err(error)?;
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(e) => Err(error(e)),
     }
-}
-
-pub(crate) fn live(id: &str) -> Result<bool, String> {
-    Ok(driver(&directory()?.join(id))?.is_none())
 }

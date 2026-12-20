@@ -352,7 +352,7 @@ impl Client {
             if session.closed() {
                 self.retained(&a.id, &session)?;
             }
-            return Ok(session.summary(&a.id, storage::live(&a.id)?, app::now()?));
+            return Ok(session.summary(&a.id, db.live(&a.id)?, app::now()?));
         }
 
         let binary = installation::open(&a.build)
