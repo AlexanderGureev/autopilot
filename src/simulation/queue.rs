@@ -470,6 +470,92 @@ fn actions(s: &Session, p: Phase) -> Vec<&Action> {
         .collect()
 }
 
+// Read acceptance records in journal order, independently of the result
+// projection. A delivery and the next assignment may share one decision.
+pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), String> {
+    let q = s.plan.queue.as_ref().unwrap();
+    let mut head = None;
+    let mut count = 0;
+    for (index, record) in s.history.iter().enumerate() {
+        for (job, chain) in &q.chains {
+            let Some(Status::Succeeded { outputs }) = record.changes.get(&chain.deliver) else {
+                continue;
+            };
+            let id = match &record.event {
+                Event::Finished {
+                    attempt_id,
+                    outcome: Outcome::Completed { .. },
+                    ..
+                }
+                | Event::Reconciled {
+                    attempt_id,
+                    outcome: Outcome::Completed { .. },
+                    ..
+                } => attempt_id,
+                _ => {
+                    return Err(format!(
+                        "INV-027: {job} accepted without successful CheckTarget"
+                    ));
+                }
+            };
+            let a = s
+                .state
+                .assigned(id)
+                .ok_or("INV-027: missing acceptance assignment")?;
+            let work = a.work.as_ref().unwrap();
+            let base = head.unwrap_or(q.git().base.as_str());
+            let port = |key: &str, value: &str| {
+                outputs.get(key).is_some_and(|m| {
+                    m.source == format!("{}.{key}", chain.deliver)
+                        && m.attempt_id.as_ref() == Some(id)
+                        && m.version == index as u64 + 1
+                        && m.value == value
+                })
+            };
+            if work.phase != CheckTarget
+                || a.node_id != chain.deliver
+                || &a.job_id != job
+                || work.target != base
+                || outputs.len() != 2
+                || !port("base", base)
+                || !port("commit", &work.candidate)
+                || s.state.status(&chain.deliver) != record.changes.get(&chain.deliver)
+            {
+                return Err(format!(
+                    "INV-027: {id} expected atomic {base} → {}, got inconsistent outputs",
+                    work.candidate
+                ));
+            }
+            if expected.get(count).copied() != Some(job) {
+                return Err(format!(
+                    "INV-028: expected {expected:?}, got {job} at position {count}"
+                ));
+            }
+            count += 1;
+            head = Some(work.candidate.as_str());
+        }
+    }
+    let view = s
+        .summary("run", false, s.time())
+        .git_result
+        .ok_or("INV-028: missing gitResult")?;
+    if count != expected.len()
+        || !q
+            .order
+            .iter()
+            .map(String::as_str)
+            .take(count)
+            .eq(expected.iter().copied())
+        || view.result_sha.as_deref() != head
+    {
+        return Err(format!(
+            "INV-028: expected {expected:?} with head {head:?}, got {count} and {:?}",
+            view.result_sha
+        ));
+    }
+    Ok(())
+}
+
 fn prepared(commit: String) -> Outcome {
     let job = crate::app::Counts {
         files_changed: 2,
@@ -520,6 +606,15 @@ fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
             "candidate evidence violates its contract",
         )?;
     }
+    send(s, finished(a, outcome))
+}
+
+pub(super) fn success(s: &Session, a: &Action) -> Event {
+    finished(a, automatic(s, a))
+}
+
+fn finished(a: &Action, outcome: Outcome) -> Event {
+    let phase = a.work.as_ref().unwrap().phase;
     let mut diagnostics = Diagnostics {
         workspace: Some(format!("/virtual/{}", a.work.as_ref().unwrap().slot)),
         ..super::stopped()
@@ -551,14 +646,11 @@ fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
         diagnostics.stdout = "stdout diagnostic".into();
         diagnostics.stderr = "stderr diagnostic".into();
     }
-    send(
-        s,
-        Event::Finished {
-            attempt_id: a.attempt_id.clone(),
-            outcome,
-            diagnostics,
-        },
-    )
+    Event::Finished {
+        attempt_id: a.attempt_id.clone(),
+        outcome,
+        diagnostics,
+    }
 }
 
 fn drive(
@@ -621,6 +713,27 @@ pub(super) fn direct_delivery(seed: u64) -> Result<Session, String> {
             && actions(&s, Capture).len() == 1,
         &format!("direct delivery counts {counts}"),
     )?;
+
+    let rechecks = actions(&s, Recheck);
+    let [recheck] = rechecks.as_slice() else {
+        return Err("INV-027: expected exactly one direct Recheck".into());
+    };
+    let w = recheck.work.as_ref().unwrap();
+    ensure(
+        w.source == w.candidate
+            && recheck.inputs["source"].value == w.candidate
+            && matches!(
+                s.state.receipt(&recheck.attempt_id),
+                Some((Outcome::Completed { .. }, _))
+            )
+            && actions(&s, CheckCriteria).is_empty()
+            && s.step("J1/deliver").questions.is_empty()
+            && actions(&s, CheckTarget)
+                .first()
+                .is_some_and(|a| a.inputs["candidate"].value == w.candidate),
+        "INV-027: expected automatic acceptance of the rechecked direct commit",
+    )?;
+    deliveries(&s, &["J1"])?;
 
     let author = &actions(&s, Author)[0].attempt_id;
     let capture = &actions(&s, Capture)[0].attempt_id;
@@ -831,10 +944,20 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
         actions(&s, CheckTarget).is_empty() && s.state.requests().len() == 1,
         "missing approval",
     )?;
+    let original = s.state.requests().values().next().unwrap().clone();
     answer(&mut s, Answer::Reject)?;
     ensure(actions(&s, CheckTarget).is_empty(), "reject")?;
     restart(&mut s)?;
     settle(&mut s, seed)?;
+    ensure(
+        s.state.requests().values().any(|q| {
+            q.request_id != original.request_id
+                && q.node_id == "J1/approve"
+                && q.inputs == original.inputs
+                && q.kind == original.kind
+        }) && actions(&s, CheckTarget).is_empty(),
+        "INV-027: expected a new graph question on the same candidate",
+    )?;
     answer(&mut s, Answer::Approve)?;
     send(&mut s, Event::Pause)?;
     settle(&mut s, seed)?;
@@ -861,6 +984,21 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     settle(&mut s, seed)?;
     ensure(s.closed() && s.exit_code() == 0, "heavy delivery")?;
     Ok(s)
+}
+
+fn audit_range(s: &Session, audit: &Action, first: &str, last: &str) -> Result<(), String> {
+    for (job, port) in [(first, "base"), (last, "commit")] {
+        let node = format!("{job}/deliver");
+        if !matches!(s.state.status(&node), Some(Status::Succeeded { outputs })
+            if outputs.get(port).is_some_and(|m| audit.inputs.get(port) == Some(m)))
+        {
+            return Err(format!(
+                "INV-028: expected {} to receive {node}.{port}",
+                audit.attempt_id
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn fixed_order(seed: u64) -> Result<(), String> {
@@ -973,18 +1111,10 @@ fn fixed_order(seed: u64) -> Result<(), String> {
             })
         })?;
         let audit = s.state.latest("M1-1/audit").ok_or("missing first group")?;
-        let head = &s
-            .state
-            .latest("J3/deliver")
-            .unwrap()
-            .work
-            .as_ref()
-            .unwrap()
-            .candidate;
+        deliveries(&s, &["J2", "J3"])?;
+        audit_range(&s, audit, "J2", "J3")?;
         ensure(
-            audit.inputs["base"].value == "initial"
-                && audit.inputs["commit"].value == *head
-                && !s.state.issued("J5")
+            !s.state.issued("J5")
                 && !s.state.issued("J6")
                 && actions(&s, CheckTarget)
                     .iter()
@@ -1006,6 +1136,13 @@ fn fixed_order(seed: u64) -> Result<(), String> {
                     .map(|a| a.job_id.as_str())
                     .eq(["J2", "J3", "J5", "J6"]),
             "recovery reordered deliveries",
+        )?;
+        deliveries(&s, &["J2", "J3", "J5", "J6"])?;
+        audit_range(
+            &s,
+            s.state.latest("M1-2/audit").ok_or("missing second audit")?,
+            "J5",
+            "J6",
         )?;
         s.replay()?;
     }
@@ -1119,7 +1256,7 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
     audit_cycles()?;
     fixed_order(seed)?;
     let c = Catalog::read(PROJECT, &workflows())?;
-    for extra in [true, false] {
+    for question in [true, false] {
         let mut s = begin(&c, add(&["009a", "010", "012", "abcd0001"]))?;
         ensure(
             select(
@@ -1133,13 +1270,13 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
             .is_err(),
             "replaced in flight",
         )?;
-        if extra {
+        if question {
             select(&mut s, &c, add(&["abcd0002"]))?;
             send(&mut s, Event::Wake)?;
         }
         drive(&mut s, seed, |s, a, p| {
             Some(if p == Execute && a.node_id.starts_with("M1-1/") {
-                if extra {
+                if question {
                     Outcome::Blocked {
                         message: "critical".into(),
                     }
@@ -1159,21 +1296,13 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
         )?;
         let events = actions(&s, Execute);
         let audit = events.first().ok_or("missing audit")?;
+        deliveries(&s, &["J1", "J2", "J3", "J4"])?;
+        audit_range(&s, audit, "J1", "J4")?;
         ensure(
-            events.len() == 1
-                && audit.inputs["base"].value == "initial"
-                && audit.inputs["commit"].value
-                    == s.state
-                        .latest("J4/deliver")
-                        .unwrap()
-                        .work
-                        .as_ref()
-                        .unwrap()
-                        .candidate
-                && !s.closed(),
-            "audit head and terminal barrier",
+            events.len() == 1 && !s.closed() && !s.state.issued("J5"),
+            "INV-028: next group started before successful audit",
         )?;
-        if extra {
+        if question {
             let mut updated = inventory();
             let record = updated.items.remove("010").unwrap();
             updated.accepted.insert(
@@ -1188,7 +1317,6 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
                 s.plan.propose(&s.state, &c, again)?.plan == s.plan,
                 "duplicate after delivery during audit",
             )?;
-            ensure(!s.state.issued("J5"), "early next group")?;
             let waits = serde_json::json!(s.summary("run", true, s.time()));
             ensure(
                 waits["waits"]["J5/@base"]
@@ -1209,12 +1337,20 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
             send(&mut s, Event::Wake)?;
             ensure(!s.state.issued("J5"), "barrier bypass")?;
             answer(&mut s, Answer::Text("address it".into()))?;
+            ensure(!s.state.issued("J5"), "INV-028: answer bypassed the audit")?;
             settle(&mut s, seed)?;
             ensure(
                 s.closed() && actions(&s, CheckTarget).len() == 5,
                 "post audit",
             )?;
+            deliveries(&s, &["J1", "J2", "J3", "J4", "J5"])?;
         } else {
+            select(&mut s, &c, add(&["abcd0002"]))?;
+            send(&mut s, Event::Wake)?;
+            ensure(
+                !s.state.issued("J5"),
+                "INV-028: checkout after failed audit",
+            )?;
             send(&mut s, Event::Cancel)?;
             ensure(
                 s.wait("run", false, false, 0, None)
@@ -1232,6 +1368,7 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
                     && cancelled["gitResult"]["complete"] == false,
                 "partial result lost after cancellation",
             )?;
+            deliveries(&s, &["J1", "J2", "J3", "J4"])?;
             return Ok(s);
         }
     }
@@ -1648,16 +1785,38 @@ pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
     Ok(last.unwrap())
 }
 
-pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> {
-    let mut session = empty(c);
+fn criteria() -> Inventory {
     let path = "spec/actual/010-task.md";
     let text = task("", "3,7", "1. one\n2. two");
     let source = Documents {
         files: Map::from([(path.into(), text)]),
         ..Default::default()
     };
-    let mut items = specs::read("spec/actual", &source, &Names::new(), Some("initial"));
-    let edit = session.select(c, &mut items, add(&["010"]))?;
+    specs::read("spec/actual", &source, &Names::new(), Some("initial"))
+}
+
+pub(super) fn delivery_queue(run: &str) -> Result<Session, String> {
+    let mut files = workflows();
+    files.insert("implement-heavy".into(), with_approval(HEAVY));
+    let c = Catalog::read(PROJECT, &files)?;
+    let mut s = empty(&c);
+    for (mut items, job) in [(criteria(), heavy()), (inventory(), add(&["009a"]))] {
+        let edit = s.select(&c, &mut items, job)?;
+        let proposal = s.plan.propose(&s.state, &c, edit)?;
+        s.revise(
+            &mut Memory::snapshot(&s).journal(),
+            run,
+            proposal,
+            s.history.len() as u64,
+            || Ok(()),
+        )?;
+    }
+    Ok(s)
+}
+
+pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> {
+    let mut session = empty(c);
+    let edit = session.select(c, &mut criteria(), add(&["010"]))?;
     change(&mut session, c, edit)?;
     send(
         &mut session,
@@ -1672,6 +1831,7 @@ pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> 
         .requests()
         .first_key_value()
         .ok_or("owner decision missing")?;
+    let original = session.state.requests()[key].clone();
     let first = super::public("show", session.show(key).unwrap())?;
     let checked = session.inspect("J1", "run", false)?;
     ensure(
@@ -1702,6 +1862,15 @@ pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> 
         "rejection bypass",
     )?;
     settle(&mut session, seed)?;
+    ensure(
+        session.state.requests().values().any(|q| {
+            q.request_id != original.request_id
+                && q.attempt_id != original.attempt_id
+                && q.inputs == original.inputs
+                && q.kind == original.kind
+        }) && actions(&session, CheckTarget).is_empty(),
+        "INV-027: expected a fresh criteria question after another document check",
+    )?;
     answer(&mut session, Answer::Approve)?;
 
     settle(&mut session, seed)?;
@@ -2100,7 +2269,10 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
             automatic(s, a)
         })
     })?;
-    ensure(actions(&s, CheckTarget).is_empty(), "bypass delivery order")?;
+    ensure(
+        actions(&s, Integrate).is_empty() && actions(&s, CheckTarget).is_empty(),
+        "INV-028: bypass delivery order",
+    )?;
     let removed = s.state.latest("J1/impl").unwrap().clone();
     change(
         &mut s,
@@ -2125,6 +2297,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
             && select(&mut s, c, add(&["009a"])).is_err(),
         "abandon failed or reopened closed run",
     )?;
+    deliveries(&s, &["J2", "J3"])?;
     s.replay()?;
     let restored = Session::restore(s.plan.clone(), s.history.clone())?;
     for scope in ["J1", "J1/impl", "queue"] {
@@ -2438,7 +2611,9 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     let waiting = serde_json::json!(delivery.summary("run", true, delivery.time()));
     let progress = &waiting["jobs"][1]["progress"];
     ensure(
-        progress["nodeId"] == "J2/candidate" && progress["reason"] == "dependency J1/deliver",
+        progress["nodeId"] == "J2/candidate"
+            && progress["reason"] == "dependency J1/deliver"
+            && actions(&delivery, Integrate).is_empty(),
         &format!("delivery wait hidden by a local dependency: {progress}"),
     )?;
 

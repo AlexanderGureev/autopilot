@@ -602,6 +602,13 @@ inputs.question = { value = "Confirm?" }"#,
         let c = catalog(&project, &graph, &[])?;
         let mut s = begin(&c, manual())?;
         settle(&mut s, seed)?;
+        let tree = s
+            .state
+            .requests()
+            .values()
+            .next()
+            .ok_or("missing tree approval")?
+            .clone();
         answer(&mut s, Answer::Approve)?;
         settle(&mut s, seed)?;
         let first = s.state.requests().values().next().unwrap().clone();
@@ -688,8 +695,17 @@ inputs.question = { value = "Confirm?" }"#,
                     && actions(&s, CheckTarget).is_empty()
                     && actions(&s, Integrate).len() == 1
                     && actions(&s, Resolve).len() == 1
-                    && actions(&s, Recheck).len() == 2,
-                "wrong decision scope after repair",
+                    && actions(&s, Recheck)
+                        .iter()
+                        .map(|a| &a.work.as_ref().unwrap().candidate)
+                        .eq([
+                            old.value.as_str().unwrap(),
+                            new.inputs["subject"].value.as_str().unwrap(),
+                        ])
+                    && s.step("J1/treeApproval").questions.len() == 1
+                    && matches!(s.state.status("J1/treeApproval"), Some(Status::Succeeded { outputs })
+                        if outputs.get("subject") == tree.inputs.get("subject")),
+                "INV-027: wrong decision scope or recheck after repair",
             )?;
             ensure(
                 s.state.repairs() == Map::from([("J1/snapshot".into(), 1)])
@@ -736,6 +752,7 @@ inputs.question = { value = "Confirm?" }"#,
             settle(&mut s, seed)?;
             ensure(
                 actions(&s, CheckTarget).len() == 1
+                    && actions(&s, CheckTarget)[0].inputs["candidate"] == current.inputs["subject"]
                     && actions(&s, Author)
                         .iter()
                         .filter(|a| a.job_id == "J1")
@@ -807,7 +824,23 @@ fn after_acceptance(seed: u64) -> Result<(), String> {
     let graph = format!(
         "{GENERATE}\n[[nodes]]\nid='publish'\nuses='publish@1'\ninputs.subject={{from='ship.commit'}}"
     );
-    let mut s = begin(&catalog(&project, &graph, &[])?, manual())?;
+    let c = catalog(&project, &graph, &[])?;
+    let mut s = empty(&c);
+    select(&mut s, &c, manual())?;
+    select(
+        &mut s,
+        &c,
+        Add {
+            after: Names::from(["J1".into()]),
+            ..manual()
+        },
+    )?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
     drive(&mut s, seed, |s, a, p| {
         Some(if p == Execute {
             failed()
@@ -832,12 +865,44 @@ fn after_acceptance(seed: u64) -> Result<(), String> {
             ),
         "failed publication rewound result",
     )?;
+    let accepted = published.inputs["subject"].clone();
+    super::deliveries(&s, &["J1"])?;
     restart(&mut s)?;
+    ensure(
+        !s.state.issued("J2"),
+        "INV-028: dependent checkout on failed export",
+    )?;
     answer(&mut s, Answer::Approve)?;
+    super::deliveries(&s, &["J1"])?;
+    let retry = s
+        .state
+        .latest("J1/publish")
+        .ok_or("missing export retry")?
+        .clone();
+    ensure(
+        !s.state.issued("J2")
+            && retry.inputs.get("subject") == Some(&accepted)
+            && actions(&s, Execute).len() == 2,
+        "INV-028: expected retry of the same export before any J2 assignment",
+    )?;
+    super::finish(&mut s, &retry, super::ok())?;
+    super::deliveries(&s, &["J1"])?;
     settle(&mut s, seed)?;
     ensure(
-        s.exit_code() == 0 && actions(&s, Integrate).len() == 1 && actions(&s, Execute).len() == 2,
-        "post-acceptance reintegration",
+        s.exit_code() == 0
+            && actions(&s, Integrate)
+                .iter()
+                .map(|a| a.job_id.as_str())
+                .eq(["J1", "J2"])
+            && actions(&s, Execute)
+                .iter()
+                .map(|a| a.job_id.as_str())
+                .eq(["J1", "J1", "J2"])
+            && actions(&s, Checkout)
+                .iter()
+                .any(|a| a.job_id == "J2" && a.work.as_ref().unwrap().base == accepted.value),
+        "INV-028: post-acceptance reintegration or wrong dependent base",
     )?;
+    super::deliveries(&s, &["J1", "J2"])?;
     s.replay()
 }

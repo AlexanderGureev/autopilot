@@ -1,5 +1,6 @@
 pub(super) mod admission;
 pub(super) mod cancel;
+pub(super) mod delivery;
 mod protocol;
 pub(super) mod replacement;
 pub(super) mod resources;

@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 
-use super::model_checking::{admission, cancel, replacement, resources, retry, review, timeout};
+use super::model_checking::{
+    admission, cancel, delivery, replacement, resources, retry, review, timeout,
+};
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
@@ -114,6 +116,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ),
     (review::NAME, Check(review::run)),
     (replacement::NAME, Check(replacement::run)),
+    (delivery::NAME, Check(delivery::run)),
     ("parallel-failure", Graph("parallel-join")),
     ("nested-join", Graph("nested-join")),
     ("nested-failure", Graph("nested-join")),

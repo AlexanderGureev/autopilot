@@ -1036,6 +1036,7 @@ const CANCEL: &str = "model-check-cancel";
 const TIMEOUT: &str = "model-check-timeout";
 const REVIEW: &str = "model-check-review";
 const REPLACEMENT: &str = "model-check-replacement";
+const DELIVERY: &str = "model-check-delivery";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
@@ -1119,6 +1120,29 @@ fn invariants(scenarios: &[serde_json::Value]) {
             26,
             Some(REPLACEMENT),
             &["documents", "engine-state", "queue-edits"],
+        ),
+        (
+            27,
+            27,
+            Some(DELIVERY),
+            &[
+                "queue-candidate",
+                "queue-delivery",
+                "queue-owner-criteria",
+                "queue-review",
+                "queue-direct-delivery",
+            ],
+        ),
+        (
+            28,
+            28,
+            Some(DELIVERY),
+            &[
+                "queue-delivery",
+                "queue-audit",
+                "queue-edits",
+                "queue-control",
+            ],
         ),
     ] {
         let coverage = match (model, simulation) {
@@ -1547,6 +1571,41 @@ fn replacement_report(data: &serde_json::Value) {
     assert_eq!(data["state"]["nodes"]["J3"]["status"], "waiting");
 }
 
+fn delivery_report(data: &serde_json::Value) {
+    let history = data["history"].as_array().unwrap();
+    for (time, record) in history.iter().enumerate() {
+        assert_eq!(record["time"], time);
+    }
+    let [admit, unknown, success, wake] = history.last_chunk::<4>().unwrap();
+    let id = &admit["event"]["attemptId"];
+    assert_eq!(admit["event"]["type"], "admit");
+    for (record, status) in [(unknown, "unknown"), (success, "completed")] {
+        assert_eq!(record["event"]["type"], "reconciled");
+        assert_eq!(record["event"]["attemptId"], *id);
+        assert_eq!(record["event"]["outcome"]["status"], status);
+        assert_eq!(record["actions"], json!([]));
+    }
+    let pair = &success["changes"]["J1/deliver"]["outputs"];
+    assert_eq!(pair["base"]["attemptId"], *id);
+    assert_eq!(pair["commit"]["attemptId"], *id);
+    assert_eq!(pair["base"]["value"], "initial");
+    assert_eq!(
+        pair["commit"]["value"],
+        data["state"]["nodes"]["J1/candidate"]["outputs"]["commit"]["value"]
+    );
+    assert_eq!(wake["event"]["type"], "wake");
+    let neighbor = wake["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["nodeId"] == "J2/candidate")
+        .unwrap();
+    assert_eq!(neighbor["work"]["phase"], "integrate");
+    assert_eq!(neighbor["work"]["base"], pair["base"]["value"]);
+    assert_eq!(neighbor["work"]["target"], pair["commit"]["value"]);
+    assert_ne!(neighbor["work"]["base"], neighbor["work"]["target"]);
+}
+
 fn scenarios() {
     use sha2::{Digest, Sha256};
     let hashes = include_str!("specs/SHA256SUMS");
@@ -1641,6 +1700,7 @@ fn scenarios() {
                 TIMEOUT => timeout_report(&report["data"]),
                 REVIEW => review_report(&report["data"]),
                 REPLACEMENT => replacement_report(&report["data"]),
+                DELIVERY => delivery_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }
