@@ -129,15 +129,15 @@ def free(run_id):
         return True
 
 
-def watch(path, run_id, version):
+def watch(path, run_id, expected, columns=110):
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 110, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
     process = subprocess.Popen([site.ap, "watch", "--run", run_id], cwd=path,
                                env=dict(site.env, TERM="xterm"), stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     deadline = time.monotonic() + 15
     seen = b""
-    while version.encode() not in seen:
+    while expected.encode() not in seen:
         assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], seen
         seen += os.read(master, 16384)
     return process, master
@@ -1702,6 +1702,27 @@ def history():
     run(path, "clean", "--run", failure, code=2)
     run(path, "stop", "--abandon", "--run", failure, code=4)
     run(path, "clean", "--run", failure)
+
+    # Reopening the file index must keep the empty run and its pinned build
+    # out of both cleanup plans, even from another version of the CLI.
+    (other / "block").write_text("exit 1\n")
+    empty = run(other, "add", "--workflow", "block", cli=alternate)["runId"]
+    build = run(other, "run", code=1)["data"]["status"]["build"]
+    run(other, "remove", "J1", "--abandon")
+    row, = run(other, "history")["data"]["runs"]
+    assert row["runId"] == empty and row["state"] == "attention" and not row["closed"]
+    assert row["build"] == build and row["nodes"] == 0 and row["attempts"] == 1
+    assert run(other, "clean", "--dry-run", "--run", empty, code=2)["error"]["code"] == "invalid_request"
+    plan = run(other, "clean", "--dry-run")["data"]
+    assert not plan["runs"] and not plan["builds"] and [r["runId"] for r in plan["skipped"]] == [empty]
+    # The PTY must show a copyable command, including the entire pinned ID.
+    watcher, terminal = watch(other, empty, f"ap stop --abandon --run {empty}", columns=80)
+    os.write(terminal, b"q")
+    assert watcher.wait(timeout=10) == 0
+    os.close(terminal)
+    assert run(other, "add", "--workflow", "checks")["runId"] == empty
+    assert run(other, "resume", "--run", empty)["data"]["status"]["build"] == build
+    run(other, "clean", "--run", empty)
 
 def repositories():
     path = project("retained", True)

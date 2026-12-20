@@ -487,6 +487,7 @@ impl Plan {
         catalog: &Catalog,
         edit: Edit,
     ) -> Result<Proposal, Rejection> {
+        state.check_edit()?;
         let old = self
             .queue
             .as_ref()

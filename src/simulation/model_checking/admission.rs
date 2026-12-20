@@ -50,6 +50,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     let required: Vec<(&[&str], Effect)> = vec![
         (&[ADMIT_A, ADMIT_B, FINISH_A, FINISH_B], Recorded),
         (&[ADMIT_A, ADMIT_B, FINISH_B, FINISH_A], Recorded),
+        (&["Resume", ADMIT_A, ADMIT_B, FINISH_A, FINISH_B], Recorded),
         (&[ADMIT_A, ADMIT_A], Rejected),
         (&[FINISH_A], Rejected),
         (&["Pause", ADMIT_A], Rejected),
@@ -165,8 +166,13 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
                 c.attempt_id
             ));
         }
-        for (node, id, port) in [("A", &ids[0], "left"), ("B", &ids[1], "right")] {
-            check_input(branch, c, node, id, port)?;
+        let (a, left) = check_input(branch, c, "A", &ids[0], "left")?;
+        let (b, right) = check_input(branch, c, "B", &ids[1], "right")?;
+        if a != b && a.cmp(&b) != left.cmp(&right) {
+            return Err(format!(
+                "INV-005: expected versions in acceptance order ({} at {a}, {} at {b}), got {left} and {right} for {}",
+                ids[0], ids[1], c.attempt_id
+            ));
         }
     }
     Ok(())
@@ -178,24 +184,28 @@ fn check_input(
     node: &str,
     id: &str,
     port: &str,
-) -> Result<(), String> {
-    let accepted = branch.history.iter().find_map(|record| {
-        if let Event::Finished {
-            attempt_id,
-            outcome: Outcome::Completed { outputs, .. },
-            ..
-        } = &record.event
-            && attempt_id == id
-            && let Some(status @ Status::Succeeded { outputs: materials }) =
-                record.changes.get(node)
-            && branch.state.status(node) == Some(status)
-            && let Some(text) = materials.get("text")
-        {
-            return Some((text, outputs));
-        }
-        None
-    });
-    let Some((text, outputs)) = accepted else {
+) -> Result<(usize, u64), String> {
+    let accepted = branch
+        .history
+        .iter()
+        .enumerate()
+        .find_map(|(index, record)| {
+            if let Event::Finished {
+                attempt_id,
+                outcome: Outcome::Completed { outputs, .. },
+                ..
+            } = &record.event
+                && attempt_id == id
+                && let Some(status @ Status::Succeeded { outputs: materials }) =
+                    record.changes.get(node)
+                && branch.state.status(node) == Some(status)
+                && let Some(text) = materials.get("text")
+            {
+                return Some((index, text, outputs));
+            }
+            None
+        });
+    let Some((index, text, outputs)) = accepted else {
         return Err(format!(
             "INV-005: expected accepted {node}.text of {id}, got premature {}",
             c.attempt_id
@@ -236,5 +246,5 @@ fn check_input(
             text.version, input.version, c.attempt_id
         ));
     }
-    Ok(())
+    Ok((index + 1, text.version))
 }

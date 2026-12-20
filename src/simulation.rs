@@ -17,6 +17,16 @@ use crate::app::{
 
 pub(crate) mod scenarios;
 
+fn checks() -> Result<crate::app::Catalog, String> {
+    crate::app::Catalog::read(
+        include_str!("../examples/checks/autopilot.toml"),
+        &Map::from([(
+            "checks".into(),
+            include_str!("../examples/checks/workflows/checks.toml").into(),
+        )]),
+    )
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Reply {

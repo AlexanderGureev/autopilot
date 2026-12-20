@@ -18,6 +18,7 @@ const NO: &str = "Reject(Q1)";
 const ISSUE: [&str; 3] = [YES, UNKNOWN, "Wake"];
 const RECONSIDER: [&str; 5] = [NO, "Resume", "Approve(Q2)", UNKNOWN, "Wake"];
 const REPORT: [&str; 5] = [YES, UNKNOWN, "Wake", ADMIT_2, SUCCESS_2];
+const LATE: [&str; DEPTH] = [YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2, SUCCESS];
 
 pub(in crate::simulation) fn mismatch(reason: String) -> String {
     format!(
@@ -41,14 +42,13 @@ fn unknown(id: &str) -> Event {
 
 fn requests(
     session: &Session,
-    outcome: &Outcome,
-    diagnostics: &Diagnostics,
+    successes: &[(Outcome, Diagnostics); 2],
 ) -> (usize, Vec<(String, Event)>) {
     let step = session.step(NODE);
     let first = &step.attempts[0].action.attempt_id;
     let second = step.attempts.get(1);
     let width = 4 + 2 * step.questions.len() + if second.is_some() { 3 } else { 0 };
-    let success = |id: &str| Event::Reconciled {
+    let success = |id: &str, (outcome, diagnostics): &(Outcome, Diagnostics)| Event::Reconciled {
         attempt_id: id.into(),
         outcome: outcome.clone(),
         diagnostics: diagnostics.clone(),
@@ -57,7 +57,7 @@ fn requests(
         ("Resume".into(), Event::Resume),
         ("Wake".into(), Event::Wake),
         (UNKNOWN.into(), unknown(first)),
-        (SUCCESS.into(), success(first)),
+        (SUCCESS.into(), success(first, &successes[0])),
     ];
     // Closed questions remain addressable by their original IDs.
     for (i, q) in step.questions.iter().enumerate() {
@@ -82,12 +82,15 @@ fn requests(
             },
         ));
         variants.push((UNKNOWN_2.into(), unknown(id)));
-        variants.push((SUCCESS_2.into(), success(id)));
+        variants.push((SUCCESS_2.into(), success(id, &successes[1])));
     }
     (width, variants)
 }
 
-pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+fn prepare(
+    sim: &mut Simulation,
+    initial: Session,
+) -> Result<(Session, [(Outcome, Diagnostics); 2]), String> {
     let started = begin(&initial, &sim.run_id)?;
     let Some(Intent::Start(first)) = started.history[0].actions.first() else {
         return Err("expected one assignment at Begin, got different actions".into());
@@ -111,17 +114,28 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         return Err("expected only T1 at Begin, got extra actions".into());
     }
 
-    let (
-        admit,
+    let (admit, second) = events(sim, &started, first)?;
+    sim.replies.insert(
+        NODE.into(),
+        crate::simulation::Reply {
+            stdout: r#"{"status":"completed","message":"ok","outputs":{"text":"first"}}"#.into(),
+            ..Default::default()
+        },
+    );
+    let (_, first) = events(sim, &started, first)?;
+    let success = |event| match event {
         Event::Finished {
             outcome,
             diagnostics,
             ..
-        },
-    ) = events(&mut sim, &started, first)?
-    else {
-        return Err("expected successful reply for one, got different event".into());
+        } => Ok((outcome, diagnostics)),
+        _ => Err("expected successful reply for one, got different event"),
     };
+    let successes = [success(first)?, success(second)?];
+    if successes[0].0 == successes[1].0 {
+        return Err("expected distinct success facts for T1 and T2".into());
+    }
+
     let run = &sim.run_id;
     let (effect, admitted) = probe(&started, run, &admit)?;
     check(&started, &admit, effect, &admitted)?;
@@ -148,6 +162,12 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         ));
     }
 
+    Ok((root, successes))
+}
+
+pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+    let (root, successes) = prepare(&mut sim, initial)?;
+    let run = &sim.run_id;
     use Effect::{Recorded, Redundant, Rejected, Stale};
     let mut examples = Examples {
         required: vec![
@@ -172,6 +192,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
                 Recorded,
             ),
             (&[YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2, YES], Redundant),
+            (&LATE, Rejected),
             (&REPORT, Recorded),
         ],
         report: &REPORT,
@@ -181,7 +202,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         root,
         run,
         DEPTH,
-        |parent| requests(parent, &outcome, &diagnostics),
+        |parent| requests(parent, &successes),
         |path, parent, event, effect, branch| {
             check(parent, event, effect, branch)?;
             if examples.observe(path, effect, branch)? {
@@ -191,6 +212,53 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         },
     )?;
     examples.finish(run)
+}
+
+// This single continuation goes beyond the six probes of the bounded check.
+pub(in crate::simulation) fn after_approval(
+    mut sim: Simulation,
+    initial: Session,
+) -> Result<(), String> {
+    let (mut s, successes) = prepare(&mut sim, initial)?;
+    for label in [
+        YES,
+        UNKNOWN,
+        "Wake",
+        ADMIT_2,
+        UNKNOWN_2,
+        "Approve(Q2)",
+        SUCCESS,
+        "Wake",
+        UNKNOWN_2,
+        "Wake",
+    ] {
+        let (_, event) = requests(&s, &successes)
+            .1
+            .into_iter()
+            .find(|(name, _)| name == label)
+            .ok_or_else(|| format!("INV-016: missing {label}"))?;
+        let (effect, next) = probe(&s, &sim.run_id, &event)?;
+        check(&s, &event, effect, &next)?;
+        let expected = if label == SUCCESS {
+            Effect::Rejected
+        } else {
+            Effect::Recorded
+        };
+        if effect != expected {
+            return Err(format!(
+                "INV-016: expected {expected:?} for {label}, got {effect:?}"
+            ));
+        }
+        if label == SUCCESS && !next.state.verifying(NODE) {
+            return Err("INV-016: lost approval for T2 after late T1 success".into());
+        }
+        s = next;
+    }
+    let attempts = s.step(NODE).attempts;
+    if attempts.len() != 3 || attempts[2].issued != s.history.len() - 1 {
+        return Err("INV-016: expected one T3 on Wake after verifying T2".into());
+    }
+    Ok(())
 }
 
 fn example(path: &[String], session: &Session) -> Result<(), String> {
@@ -213,6 +281,10 @@ fn example(path: &[String], session: &Session) -> Result<(), String> {
         let id = &attempts.last().unwrap().action.attempt_id;
         if step.questions.len() != 2
             || step.questions[0].id == step.questions[1].id
+            || !matches!(
+                session.state.receipt(id),
+                Some((Outcome::Unknown { .. }, _))
+            )
             || !retry_question(session, NODE, id)
             || !session.state.requests().contains_key(&step.questions[1].id)
         {
@@ -240,6 +312,17 @@ fn example(path: &[String], session: &Session) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn success_of<'a>(event: &'a Event, id: &str) -> Option<&'a Values> {
+    match event {
+        Event::Reconciled {
+            attempt_id,
+            outcome: Outcome::Completed { outputs, .. },
+            ..
+        } if attempt_id == id => Some(outputs),
+        _ => None,
+    }
 }
 
 // Read the actual Start decisions and the question lifetimes reconstructed by
@@ -277,6 +360,32 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
         )
     };
 
+    // In this fixture T1 can only repeat the same Unknown or supply a late
+    // success. A non-recording probe preserves the entire parent state.
+    if let Some(second) = step.attempts.get(1).filter(|a| a.issued < at) {
+        let id = &second.action.attempt_id;
+        if matches!(event, Event::Reconciled { attempt_id, .. } if attempt_id == first)
+            && effect == Effect::Recorded
+        {
+            return Err(violation(&format!(
+                "INV-016: expected no change to {id} from {first}, got a recorded fact, node {}",
+                branch.state.status(NODE).map_or("missing", Status::label)
+            )));
+        }
+        let success = branch
+            .history
+            .iter()
+            .find_map(|record| success_of(&record.event, id));
+        if success.is_some_and(|outputs| !succeeded(branch, id, outputs))
+            || success.is_none()
+                && matches!(branch.state.status(NODE), Some(Status::Succeeded { .. }))
+        {
+            return Err(violation(&format!(
+                "INV-016: expected success only with the recorded material of {id}, got inconsistent result"
+            )));
+        }
+    }
+
     if effect == Effect::Recorded
         && matches!(event, Event::Reconciled { .. })
         && parent.history.iter().any(|r| &r.event == event)
@@ -295,14 +404,7 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
             .iter()
             .map(|r| &r.event)
             .chain([event])
-            .find_map(|e| match e {
-                Event::Reconciled {
-                    attempt_id,
-                    outcome: Outcome::Completed { outputs, .. },
-                    ..
-                } if attempt_id == first => Some(outputs),
-                _ => None,
-            })
+            .find_map(|e| success_of(e, first))
         && (step.attempts.len() != 1 || !succeeded(branch, first, outputs))
     {
         return Err(violation(&format!(

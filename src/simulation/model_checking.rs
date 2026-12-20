@@ -1,4 +1,5 @@
 pub(super) mod admission;
+pub(super) mod cancel;
 pub(super) mod resources;
 pub(super) mod retry;
 
@@ -32,12 +33,18 @@ fn probe(parent: &Session, run: &str, event: &Event) -> Result<(Effect, Session)
         Err(_) => return Err("expected a decision, got application error".into()),
     };
 
+    let expected_plan = match (effect, event) {
+        (Effect::Recorded, Event::Revise { plan, .. }) => plan.as_ref(),
+        _ => &parent.plan,
+    };
+    if &branch.plan != expected_plan {
+        return Err("expected plan from committed revisions, got inconsistent branch plan".into());
+    }
     if db.records != branch.history
         || db.receipts != branch.receipts
-        || branch.plan != parent.plan
         || !branch.history.starts_with(&parent.history)
     {
-        return Err("expected original plan and journal prefix, got inconsistent branch".into());
+        return Err("expected journal prefix and receipts, got inconsistent branch".into());
     }
     if effect == Effect::Recorded {
         let [record] = &branch.history[parent.history.len()..] else {
@@ -63,7 +70,10 @@ fn probe(parent: &Session, run: &str, event: &Event) -> Result<(Effect, Session)
 fn begin(initial: &Session, run: &str) -> Result<Session, String> {
     let (effect, session) = probe(initial, run, &Event::Begin { run_id: run.into() })?;
     if effect != Effect::Recorded {
-        return Err(format!("expected Begin at 0 ms, got {effect:?}"));
+        return Err(format!(
+            "expected Begin at {} ms, got {effect:?}",
+            initial.history.len()
+        ));
     }
     Ok(session)
 }
@@ -76,7 +86,7 @@ fn starts(record: &Record) -> impl Iterator<Item = &Action> {
 }
 
 fn original<'a>(root: &'a Session, node: &str) -> Result<&'a Action, String> {
-    let action = starts(&root.history[0])
+    let action = starts(root.history.last().ok_or("missing Begin")?)
         .find(|a| a.node_id == node)
         .ok_or_else(|| format!("expected {node} at Begin, got no assignment"))?;
     if !root.state.pending(&action.attempt_id)

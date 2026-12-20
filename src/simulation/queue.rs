@@ -2256,7 +2256,110 @@ fn check_mode(s: &Session, mode: &str) -> Result<(), String> {
     )
 }
 
+fn emptied(seed: u64) -> Result<(), String> {
+    let c = &Catalog::read(
+        &format!("{PROJECT}\n[notifications]\nchannels=['terminal']"),
+        &workflows(),
+    )?;
+    let mut failed_run = begin(c, add(&["010"]))?;
+    let first = failed_run
+        .state
+        .latest("J1/@base")
+        .ok_or("missing checkout")?
+        .clone();
+    finish(&mut failed_run, &first, failed())?;
+    for command in [None, Some(Event::Pause), Some(Event::Stop)] {
+        let mut s = Memory::snapshot(&failed_run).read("run")?;
+        if let Some(event) = command {
+            send(&mut s, event)?;
+        }
+        let mode = s.state.mode();
+        change(
+            &mut s,
+            c,
+            Edit::Remove {
+                key: "J1".into(),
+                abandon: true,
+            },
+        )?;
+        let mut restored = Memory::snapshot(&s).read("run")?;
+        let expected = if s.state.paused() {
+            "paused"
+        } else {
+            "attention"
+        };
+        ensure(
+            !restored.closed()
+                && restored.state.mode() == mode
+                && restored.state.begun()
+                && restored.plan.queue.as_ref().unwrap().target
+                    == failed_run.plan.queue.as_ref().unwrap().target
+                && restored.history.starts_with(&failed_run.history)
+                && restored.attempt(&first.attempt_id)?.action == &first
+                && select(&mut restored, c, add(&["010"])).is_err()
+                && send(
+                    &mut restored,
+                    Event::Begin {
+                        run_id: "new".into(),
+                    },
+                )
+                .is_err(),
+            "INV-018: last removal closed the run or lost its history, mode, base or retired key",
+        )?;
+        for live in [false, true] {
+            let (code, summary) = restored
+                .wait("run", live, true, 3, None)
+                .ok_or("missing attention")?;
+            let status = super::public("wait", summary)?;
+            let resolution = status["resolution"].as_str().unwrap_or_default();
+            ensure(
+                code == 3
+                    && status["state"] == expected
+                    && status["active"] == true
+                    && status["runId"] == "run"
+                    && status["counts"]["jobs"] == 0
+                    && status["notifications"]
+                        .as_array()
+                        .is_some_and(|n| n.len() == 1 && n[0]["notice"]["kind"] == "failed")
+                    && status["nextStep"].is_null()
+                    && resolution.contains("add")
+                    && resolution.contains("stop --abandon")
+                    && restored.wait("run", live, false, 3, None).is_none(),
+                "INV-018: empty started queue must wait for add or cancellation",
+            )?;
+        }
+
+        send(&mut s, Event::Cancel)?;
+        ensure(
+            s.closed() && s.exit_code() == 4,
+            "INV-018: could not cancel empty queue",
+        )?;
+        restart(&mut restored)?;
+        ensure(
+            !restored.closed() && restored.exit_code() == 3,
+            "INV-018: resume closed empty queue",
+        )?;
+        select(&mut restored, c, report("refill"))?;
+        restart(&mut restored)?;
+        settle(&mut restored, seed)?;
+        ensure(
+            restored.exit_code() == 0
+                && restored.state.issued("J2")
+                && restored
+                    .history
+                    .iter()
+                    .filter(|r| matches!(r.event, Event::Begin { .. }))
+                    .count()
+                    == 1,
+            "INV-018: refill did not complete within the original run",
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
+    emptied(seed)?;
+
     // The second author finishes first. Its candidate is waiting for the
     // first delivery, even though its cleanup is also waiting for the call.
     let mut delivery = begin(c, add(&["010", "009a"]))?;
@@ -2407,6 +2510,7 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         &format!("running or dependency {running}"),
     )?;
 
+    super::clients::cancellation(&s, report("D"))?;
     send(&mut s, Event::Pause)?;
     ensure(
         s.step("J1/@base").attempts.len() == 1 && s.step("J3/report").preferred().is_none(),
@@ -2513,6 +2617,37 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && s.show(request).is_none(),
         "stale decision",
     )?;
+    let mut closed = Memory::snapshot(&s).read("run")?;
+    for event in [
+        Event::Resume,
+        Event::Wake,
+        Event::Answer {
+            request_id: request.into(),
+            answer: Answer::Text("late".into()),
+        },
+        Event::Reconciled {
+            attempt_id: first.attempt_id.clone(),
+            outcome: ok(),
+            diagnostics: super::stopped(),
+        },
+        Event::Finished {
+            attempt_id: first.attempt_id.clone(),
+            outcome: failed(),
+            diagnostics: super::stopped(),
+        },
+    ] {
+        let mut db = Memory::snapshot(&closed);
+        let result = closed.apply(&mut db.journal(), "run", event, closed.time());
+        ensure(
+            matches!(
+                result,
+                Ok(()) | Err(crate::app::Error::Stale | crate::app::Error::Request(_))
+            ) && closed.history == s.history
+                && closed.state == s.state
+                && closed.plan == s.plan,
+            "INV-018: late input changed a closed result, materials or assignments",
+        )?;
+    }
     Ok(s)
 }
 

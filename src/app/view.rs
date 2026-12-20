@@ -665,6 +665,8 @@ impl Session {
                 })
             } else if self.state.paused() {
                 items.push(Progress::new(Paused, self.state.mode().label()))
+            } else if self.plan.empty_queue() {
+                items.push(Progress::new(NeedsAttention, "empty queue"))
             } else if !live {
                 items.push(Progress::new(
                     Paused,
@@ -1052,16 +1054,22 @@ impl Session {
             };
             return data;
         }
-        if !self.state.begun() {
-            data.resolution = if self.plan.queue.as_ref().is_some_and(|q| q.jobs.is_empty()) {
-                data.next_read = Some(args(["get", "add", "--json"]));
+        if self.plan.empty_queue() {
+            data.next_read = Some(args(["get", "add", "--json"]));
+            data.resolution = if self.state.begun() {
+                format!(
+                    "Очередь пуста. Пополните её через add или отмените запуск командой ap stop --abandon --run {run}."
+                )
+            } else {
                 String::from(
                     "Очередь пуста. Оператору нужно выбрать задачу в проекте и выполнить add КЛЮЧ или add --workflow ИМЯ.",
                 )
-            } else {
-                data.next_step = Some(args(["run"]));
-                String::from("Оператору нужно запустить очередь проекта.")
             };
+            return data;
+        }
+        if !self.state.begun() {
+            data.next_step = Some(args(["run"]));
+            data.resolution = String::from("Оператору нужно запустить очередь проекта.");
             return data;
         }
 

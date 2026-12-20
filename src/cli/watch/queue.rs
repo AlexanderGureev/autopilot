@@ -5,6 +5,7 @@ use super::Browser;
 use super::frame::*;
 use super::graph::Graph;
 use super::marks::SLOT;
+use super::pages::{Item, paint};
 use super::paint::*;
 use crate::app::Status;
 
@@ -284,13 +285,18 @@ impl Browser {
     pub(super) fn queue_lines(&mut self, frame: &Frame, height: usize) -> Vec<String> {
         let c = frame.canvas;
         let Some(selected) = self.graphs.get(self.task) else {
-            let mut empty = c.line();
-            if frame.s.closed() {
-                empty.put(MUTED, "  Очередь закрыта");
+            let text = if frame.s.closed() {
+                "Очередь закрыта".into()
+            } else if frame.s.state.begun() {
+                let add = if frame.writable { ":add" } else { "ap add" };
+                format!(
+                    "Очередь пуста  ·  {add} КЛЮЧ или {add} --workflow ИМЯ\nОтмена в терминале  ·  ap stop --abandon --run {}",
+                    frame.run()
+                )
             } else {
-                empty.put(MUTED, "  Очередь пуста  ·  :add ID добавит задачу");
-            }
-            return vec![empty.finish()];
+                "Очередь пуста  ·  :add ID добавит задачу".into()
+            };
+            return paint(&[Item::Text(MUTED, text)], c);
         };
 
         let mut lines = Vec::new();

@@ -320,6 +320,9 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
 
     let mut accepted = old;
     if seed & 3 != 0 {
+        require!(
+            !s.closed() && matches!(s.state.status("article"), Some(crate::app::Status::Active))
+        );
         let a = action(&s, AUTHOR)?;
         require!(a.session.as_deref() == Some("session-1:article/write:1"));
         let Turn::Repair {

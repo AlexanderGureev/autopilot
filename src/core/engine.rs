@@ -43,8 +43,12 @@ pub(crate) struct State {
 }
 
 impl Plan {
+    pub fn empty_queue(&self) -> bool {
+        self.queue.as_ref().is_some_and(|q| q.jobs.is_empty())
+    }
+
     pub fn check_begin(&self) -> Result<(), Rejection> {
-        if self.queue.as_ref().is_some_and(|q| q.jobs.is_empty()) {
+        if self.empty_queue() {
             return Err(Rejection::Request("empty queue, use add".into()));
         }
         Ok(())
@@ -190,6 +194,15 @@ impl State {
             .keys()
             .filter(|id| self.verifying(id))
             .map(|id| &self.latest(id).unwrap().attempt_id)
+    }
+
+    pub(super) fn check_edit(&self) -> Result<(), Rejection> {
+        if self.mode == Mode::Abandon {
+            return Err(Rejection::Request(
+                "После окончательной отмены менять очередь нельзя".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn revise(&mut self, old: &Plan, plan: &Plan) -> Result<(), String> {
@@ -445,6 +458,10 @@ impl State {
     }
 
     fn close(&self, plan: &Plan, parent: Option<&str>, exports: &Map<String>) -> Status {
+        if parent.is_none() && plan.empty_queue() {
+            return Status::Active;
+        }
+
         let mut failure = None;
 
         for (id, status) in self.nodes() {
@@ -1574,6 +1591,13 @@ pub(crate) fn decide(
     time: u64,
     event: Event,
 ) -> Result<(State, Record), Rejection> {
+    if let Event::Revise { revision, .. } | Event::ReviewReplacement { revision, .. } = &event {
+        if *revision as u64 != previous.run.version {
+            return Err(Rejection::Conflict);
+        }
+        previous.check_edit()?;
+    }
+
     let mut state = previous.clone();
     let mut actions = Vec::new();
     state.run.version += 1;
@@ -1607,21 +1631,14 @@ pub(crate) fn decide(
             return Err(Rejection::Stale);
         }
         _ if previous.closed() => return Err(Rejection::Request("closed run".into())),
-        Event::ReviewReplacement { revision, review } => {
-            if *revision as u64 != previous.run.version {
-                return Err(Rejection::Conflict);
-            }
+        Event::ReviewReplacement { review, .. } => {
             state
                 .request_replacement(plan, review)
                 .map_err(Rejection::Request)?;
         }
-        Event::Revise {
-            revision,
-            plan: new,
-        } if *revision as u64 == previous.run.version => {
+        Event::Revise { plan: new, .. } => {
             state.revise(plan, new).map_err(Rejection::Request)?;
         }
-        Event::Revise { .. } => return Err(Rejection::Conflict),
         Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(),
         _ if !previous.begun() => {
             return Err(Rejection::Request("queue has not started, use run".into()));

@@ -188,6 +188,91 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn cancellation(s: &Session, job: crate::app::queue::Add) -> Result<(), String> {
+    use crate::app::{Event, queue::Add};
+
+    if s.state.finished() || s.state.issued("J3") {
+        return Err("expected occupied slots and waiting J3".into());
+    }
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let store = RefCell::new(Memory::snapshot(s));
+    let client = Client::new(&store, &build, &s.plan);
+    let observed = Some((ID, s.plan.queue.as_ref().unwrap().revision));
+    let add = |preview, confirmation| Change::Add {
+        add: Add {
+            confirmation,
+            ..job.clone()
+        },
+        preview,
+    };
+    let edits = || {
+        [
+            Change::Move {
+                key: "J3".into(),
+                before: None,
+            },
+            Change::Remove {
+                key: "J3".into(),
+                abandon: false,
+            },
+        ]
+    };
+    let Reply::Edited(preview) = client.change(observed, add(true, None))? else {
+        return Err("missing preview before Cancel".into());
+    };
+    let token = preview
+        .confirmation()
+        .ok_or("missing confirmation")?
+        .to_owned();
+    for stopped in [false, true] {
+        let copy = RefCell::new(Memory::snapshot(s));
+        let peer = Client {
+            journal: &copy,
+            ..client
+        };
+        if stopped {
+            peer.read(ID)?
+                .apply(&mut copy.borrow_mut().journal(), ID, Event::Stop, 1)?;
+        }
+        for edit in edits() {
+            if !matches!(peer.change(None, edit)?, Reply::Edited(_)) {
+                return Err("valid queue edit refused".into());
+            }
+        }
+    }
+
+    let mut cancelled = client.read(ID)?;
+    cancelled.apply(&mut store.borrow_mut().journal(), ID, Event::Cancel, 2)?;
+    if cancelled.closed() {
+        return Err("INV-017: premature cancellation".into());
+    }
+    for edit in edits()
+        .into_iter()
+        .chain([add(true, None), add(false, None)])
+    {
+        if !matches!(client.change(None, edit), Err(Error::Request(message)) if message.contains("окончательной отмен"))
+        {
+            return Err(
+                "INV-017: expected invalid_request for a fresh edit during cancellation".into(),
+            );
+        }
+    }
+    if !matches!(
+        client.change(observed, add(false, Some(token))),
+        Err(Error::Conflict(_))
+    ) {
+        return Err("INV-017: expected version conflict for stale confirmation".into());
+    }
+    let restored = client.read(ID)?;
+    if restored.history != cancelled.history || restored.plan != s.plan {
+        return Err("INV-017: rejected edit changed journal or queue".into());
+    }
+    Ok(())
+}
+
 impl Storage for Client<'_> {
     fn read(&self, id: &str) -> Result<Session, String> {
         self.journal.borrow().read(id)

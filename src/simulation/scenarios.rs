@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::model_checking::{admission, resources, retry};
+use super::model_checking::{admission, cancel, resources, retry};
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
@@ -59,7 +59,14 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("queue-candidate", Check(queue::candidates)),
     ("queue-jobs", Check(|_| jobs::run())),
     ("documents", Check(documents::run)),
-    ("engine-state", Check(agents::lifecycle)),
+    (
+        "engine-state",
+        Check(|seed| {
+            let (sim, initial) = graph("engine-state", "protocol", seed)?;
+            retry::after_approval(sim, initial)?;
+            agents::lifecycle(seed)
+        }),
+    ),
     ("operator", Check(|_| agents::operator())),
     ("material", Check(agents::material)),
     ("external-repair", Check(agents::external)),
@@ -68,6 +75,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("recovery", Check(agents::recovery)),
     ("review-interruption", Check(agents::interruptions)),
     ("checks", Graph("checks")),
+    (cancel::NAME, Check(cancel::run)),
     ("parallel-join", Graph("parallel-join")),
     (
         admission::NAME,
@@ -197,12 +205,13 @@ fn fixture(
     let mut answers: Map<Map<Reply>> =
         toml::from_str(include_str!("../../scenarios/answers.toml")).map_err(|e| format!("{e}"))?;
     sim.replies = answers.remove(workflow).ok_or("missing scenario data")?;
+    if workflow == "checks" {
+        return super::checks()?
+            .plan("/simulation".into(), workflow, &[])
+            .map_err(String::from);
+    }
 
     let mut files: Map<String> = Map::from([
-        (
-            "checks".into(),
-            include_str!("../../examples/checks/workflows/checks.toml").into(),
-        ),
         (
             "parallel-join".into(),
             include_str!("../../scenarios/workflows/parallel-join.toml").into(),
@@ -247,14 +256,7 @@ fn fixture(
         include_str!("../../scenarios/workflows/invalid-resource.toml").into(),
     );
 
-    let project = if workflow == "checks" {
-        let checks = files.remove(workflow).unwrap();
-        files = Map::from([(workflow.into(), checks)]);
-        include_str!("../../examples/checks/autopilot.toml")
-    } else {
-        files.remove("checks");
-        include_str!("../../scenarios/autopilot.toml")
-    };
+    let project = include_str!("../../scenarios/autopilot.toml");
 
     if workflow == "parallel-join" && seed % 2 == 1 {
         sim.replies.get_mut("A").unwrap().delay = 7;
@@ -557,6 +559,13 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
 
     match name {
         "nested-failure" => {
+            if accepted.contains_key("A")
+                || !matches!(session.state.status("A"), Some(Status::Failed { .. }))
+            {
+                return Err(
+                    "INV-018: call A succeeded or stayed open despite failed verification".into(),
+                );
+            }
             let failed = session
                 .history
                 .iter()

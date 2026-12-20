@@ -376,6 +376,18 @@ argv=["ask"]
             ),
         ]),
     )?;
+    let mut direct = Session::new(c.plan("/virtual".into(), "empty", &[])?);
+    send(
+        &mut direct,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    ensure(
+        direct.exit_code() == 0,
+        "INV-018: empty workflow did not finish",
+    )?;
+
     let mut s = local(&c);
     for (key, workflow, after) in [
         ("A", "empty", None),
@@ -424,6 +436,24 @@ argv=["ask"]
             "replaced a completed dependency without actions or a job awaiting an answer",
         )?;
     }
+    change(
+        &mut s,
+        &c,
+        Edit::Remove {
+            key: "J3".into(),
+            abandon: true,
+        },
+    )?;
+    ensure(
+        s.exit_code() == 0
+            && s.state.finished()
+            && s.state.requests().is_empty()
+            && ["J1", "J2"]
+                .iter()
+                .all(|id| matches!(s.state.status(id), Some(Status::Succeeded { .. })))
+            && s.plan.queue.as_ref().unwrap().retired["first"].contains("z.txt"),
+        "INV-018: remaining completed jobs must close without the removed question",
+    )?;
     s.replay()
 }
 
@@ -608,6 +638,72 @@ fn later_evidence(c: &Catalog, seed: u64) -> Result<(), String> {
     s.replay()
 }
 
+fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), String> {
+    let id = stopped
+        .state
+        .latest("J2/step")
+        .ok_or("missing neighbor")?
+        .attempt_id
+        .clone();
+    send(&mut stopped, Event::Stop)?;
+    replace(&mut stopped, c)?;
+    let key = request(&stopped)?;
+    let review = stopped.state.requests()[&key]
+        .replacement
+        .clone()
+        .ok_or("missing review")?;
+    for approved in [false, true] {
+        let mut s = Memory::snapshot(&stopped).read("run")?;
+        if approved {
+            send(&mut s, approval(&key))?;
+            ensure(
+                !s.state.withdrawals().is_empty(),
+                "expected withdrawal consent",
+            )?;
+        }
+        send(&mut s, Event::Cancel)?;
+        let mut db = Memory::snapshot(&s);
+        let mut restored = db.read("run")?;
+        ensure(
+            !restored.closed()
+                && restored.state.running().eq([&id])
+                && !restored.state.pending(&id)
+                && restored.state.requests().is_empty()
+                && restored.state.withdrawals().is_empty(),
+            "INV-017: cancellation lost active neighbor or retained withdrawal",
+        )?;
+        let answer = restored.apply(&mut db.journal(), "run", approval(&key), 2);
+        let reopen = Event::ReviewReplacement {
+            revision: s.history.len(),
+            review: review.clone(),
+        };
+        ensure(
+            matches!(
+                (approved, answer),
+                (true, Ok(())) | (false, Err(Error::Stale))
+            ) && matches!(restored.apply(&mut db.journal(), "run", reopen, 2), Err(Error::Request(message)) if message.contains("окончательной отмен"))
+                && replace(&mut restored, c).is_err()
+                && restored.history == s.history
+                && restored.plan == s.plan,
+            "INV-017: stale withdrawal allowed replacement",
+        )?;
+        finish(
+            &mut restored,
+            "J2/step",
+            Outcome::Unknown {
+                message: "lost".into(),
+            },
+        )?;
+        ensure(
+            restored.closed()
+                && restored.exit_code() == 4
+                && restored.state.unresolved("J2/step") == Some(&id),
+            "INV-017: missing cancellation or unknown outcome after release",
+        )?;
+    }
+    Ok(())
+}
+
 fn multiple(c: &Catalog) -> Result<(), String> {
     let mut s = local(c);
     let mut batch = add("A");
@@ -619,9 +715,9 @@ fn multiple(c: &Catalog) -> Result<(), String> {
             run_id: "run".into(),
         },
     )?;
-    for node in ["J1/step", "J2/step"] {
-        finish(&mut s, node, failed())?;
-    }
+    finish(&mut s, "J1/step", failed())?;
+    cancel_withdrawal(c, Memory::snapshot(&s).read("run")?)?;
+    finish(&mut s, "J2/step", failed())?;
     send(&mut s, Event::Stop)?;
     for key in ["A", "J1"] {
         import(

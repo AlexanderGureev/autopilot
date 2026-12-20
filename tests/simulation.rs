@@ -1032,38 +1032,90 @@ fn catalog() {
 const ADMISSION: &str = "model-check-admission";
 const RETRY: &str = "model-check-retry";
 const RESOURCES: &str = "model-check-resources";
+const CANCEL: &str = "model-check-cancel";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
-    let ids: Vec<_> = registry
+    let rows: Vec<_> = registry
         .lines()
         .skip_while(|line| !line.starts_with('|'))
         .take_while(|line| line.starts_with('|'))
-        .filter_map(|row| row.split('|').nth(1))
-        .map(|cell| cell.trim().trim_matches('`'))
+        .skip(2)
+        .map(|row| {
+            let mut cells = row.split('|');
+            let id = cells.nth(1).unwrap().trim().trim_matches('`');
+            (id, cells.nth(2).unwrap().trim())
+        })
         .collect();
-    for (first, last, scenario) in [(1, 5, ADMISSION), (6, 10, RETRY), (11, 15, RESOURCES)] {
+    for (first, last, model, simulation) in [
+        (1, 5, Some(ADMISSION), &[][..]),
+        (6, 10, Some(RETRY), &[]),
+        (11, 15, Some(RESOURCES), &[]),
+        (16, 16, Some(RETRY), &["engine-state"]),
+        (17, 17, Some(CANCEL), &["queue-control", "documents"]),
+        (
+            18,
+            18,
+            None,
+            &[
+                "queue-control",
+                "documents",
+                "queue-edits",
+                "nested-failure",
+                "missing-output",
+                "conditions",
+                "operator",
+                "parallel-review",
+            ],
+        ),
+    ] {
+        let coverage = match (model, simulation) {
+            (Some(_), []) => "Model Checked",
+            (Some(_), _) => "Model Checked + Simulation",
+            (None, _) => "Simulation",
+        };
         for number in first..=last {
             let id = format!("INV-{number:03}");
-            let occurrences = ids.iter().filter(|&&cell| cell == id).count();
-            assert_eq!(occurrences, 1, "{id} in docs/invariants.md");
+            let levels: Vec<_> = rows
+                .iter()
+                .filter(|(cell, _)| *cell == id)
+                .map(|(_, level)| *level)
+                .collect();
+            assert_eq!(levels, [coverage], "{id} in docs/invariants.md");
         }
 
-        let range = format!("INV-{first:03}–INV-{last:03}.");
-        let commands: Vec<_> = registry
+        let heading = if first == last {
+            format!("INV-{first:03}.")
+        } else {
+            format!("INV-{first:03}–INV-{last:03}.")
+        };
+        let mut sections = registry
             .split("\n## ")
-            .filter(|section| section.starts_with(&range))
-            .flat_map(str::lines)
-            .filter(|line| line.starts_with("autopilot simulate "))
-            .collect();
-        assert_eq!(
-            commands,
-            [format!(
-                "autopilot simulate --scenario {scenario} --seed 42 --json"
-            )],
-            "{range} in docs/invariants.md"
-        );
-        assert!(scenarios.iter().any(|name| name == scenario));
+            .filter(|section| section.starts_with(&heading));
+        let section = sections
+            .next()
+            .unwrap_or_else(|| panic!("missing {heading}"));
+        assert!(sections.next().is_none(), "duplicate {heading}");
+        let (checked, examples) = section
+            .split_once("\n**Simulation**\n")
+            .unwrap_or((section, ""));
+        for (part, names) in [(checked, model.as_slice()), (examples, simulation)] {
+            let commands: Vec<_> = part
+                .lines()
+                .filter(|line| line.starts_with("autopilot simulate "))
+                .collect();
+            let expected: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    assert!(
+                        scenarios.iter().any(|item| item == name),
+                        "{name} missing from CLI"
+                    );
+                    format!("autopilot simulate --scenario {name} --seed 42 --json")
+                })
+                .collect();
+            assert_eq!(commands, expected, "{heading} in docs/invariants.md");
+        }
     }
 }
 
@@ -1254,6 +1306,30 @@ fn resources_report(data: &serde_json::Value) {
     assert_eq!(q["retry"], true);
 }
 
+fn cancel_report(data: &serde_json::Value) {
+    let history = model_history(data, &["revise", "begin", "admit", "cancel", "finished"]);
+    let plan = &data["plan"];
+    assert_eq!(plan["execution"]["queueWorkspace"], "local");
+    assert_eq!(plan["queue"]["revision"], 1);
+    assert_eq!(plan["queue"]["jobs"][0]["workflow"], "checks");
+    assert_eq!(history[0]["event"]["plan"], *plan);
+    let start = &history[1]["actions"][0];
+    assert_eq!(start["nodeId"], "J1/format");
+    let id = &start["attemptId"];
+    assert_eq!(history[2]["event"]["attemptId"], *id);
+    assert_eq!(
+        history[3]["actions"],
+        json!([{"type":"stop", "attemptId":id}])
+    );
+    let fact = &history[4]["event"];
+    assert_eq!(fact["attemptId"], *id);
+    assert_eq!(fact["diagnostics"]["programStart"], "confirmed");
+    assert_eq!(fact["diagnostics"]["exitCode"], 1);
+    assert_eq!(fact["diagnostics"]["groupStopped"], true);
+    assert_eq!(data["state"]["attempts"], json!({"J1/format":1}));
+    assert_eq!(data["state"]["result"]["status"], "cancelled");
+}
+
 fn scenarios() {
     use sha2::{Digest, Sha256};
     let hashes = include_str!("specs/SHA256SUMS");
@@ -1344,6 +1420,7 @@ fn scenarios() {
                 ADMISSION => admission_report(&report["data"]),
                 RETRY => retry_report(&report["data"]),
                 RESOURCES => resources_report(&report["data"]),
+                CANCEL => cancel_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }
