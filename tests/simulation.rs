@@ -1030,6 +1030,7 @@ fn catalog() {
 }
 
 const ADMISSION: &str = "model-check-admission";
+const RETRY: &str = "model-check-retry";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
@@ -1040,37 +1041,49 @@ fn invariants(scenarios: &[serde_json::Value]) {
         .filter_map(|row| row.split('|').nth(1))
         .map(|cell| cell.trim().trim_matches('`'))
         .collect();
-    for number in 1..=5 {
-        let id = format!("INV-{number:03}");
-        let occurrences = ids.iter().filter(|&&cell| cell == id).count();
-        assert_eq!(occurrences, 1, "{id} in docs/invariants.md");
-    }
+    for (first, last, scenario) in [(1, 5, ADMISSION), (6, 10, RETRY)] {
+        for number in first..=last {
+            let id = format!("INV-{number:03}");
+            let occurrences = ids.iter().filter(|&&cell| cell == id).count();
+            assert_eq!(occurrences, 1, "{id} in docs/invariants.md");
+        }
 
-    let commands: Vec<_> = registry
-        .lines()
-        .filter(|line| line.starts_with("autopilot simulate "))
-        .collect();
-    assert_eq!(
-        commands,
-        [format!(
-            "autopilot simulate --scenario {ADMISSION} --seed 42 --json"
-        )]
-    );
-    assert!(scenarios.iter().any(|name| name == ADMISSION));
+        let range = format!("INV-{first:03}–INV-{last:03}.");
+        let commands: Vec<_> = registry
+            .split("\n## ")
+            .filter(|section| section.starts_with(&range))
+            .flat_map(str::lines)
+            .filter(|line| line.starts_with("autopilot simulate "))
+            .collect();
+        assert_eq!(
+            commands,
+            [format!(
+                "autopilot simulate --scenario {scenario} --seed 42 --json"
+            )],
+            "{range} in docs/invariants.md"
+        );
+        assert!(scenarios.iter().any(|name| name == scenario));
+    }
 }
 
-fn admission_report(data: &serde_json::Value) {
-    assert_eq!(data["plan"]["workflow"], "parallel-join");
+fn model_history<'a>(data: &'a serde_json::Value, events: &[&str]) -> &'a [serde_json::Value] {
     let history = data["history"].as_array().unwrap();
-    let events = [
-        "begin", "pause", "resume", "admit", "admit", "finished", "finished",
-    ];
     assert_eq!(history.len(), events.len());
     for (time, event) in events.iter().enumerate() {
         assert_eq!(history[time]["time"], time);
         assert_eq!(history[time]["event"]["type"], *event);
     }
+    history
+}
 
+fn admission_report(data: &serde_json::Value) {
+    assert_eq!(data["plan"]["workflow"], "parallel-join");
+    let history = model_history(
+        data,
+        &[
+            "begin", "pause", "resume", "admit", "admit", "finished", "finished",
+        ],
+    );
     let starts = history[0]["actions"].as_array().unwrap();
     assert_eq!(starts.len(), 2);
     assert!(history[1..6].iter().all(|r| r["actions"] == json!([])));
@@ -1079,6 +1092,10 @@ fn admission_report(data: &serde_json::Value) {
     };
     assert_eq!(join["nodeId"], "C");
     assert_eq!(data["state"]["nodes"]["C"]["attemptId"], join["attemptId"]);
+    let left = &history[5]["changes"]["A"]["outputs"]["text"];
+    let right = &history[6]["changes"]["B"]["outputs"]["text"];
+    assert_ne!(left["value"], right["value"]);
+    assert_ne!(left["version"], right["version"]);
     for (i, node, port) in [(0, "A", "left"), (1, "B", "right")] {
         let start = starts.iter().find(|a| a["nodeId"] == node).unwrap();
         let id = start["attemptId"].as_str().unwrap();
@@ -1087,11 +1104,76 @@ fn admission_report(data: &serde_json::Value) {
         assert_eq!(finished["event"]["attemptId"], id);
         assert_eq!(finished["event"]["diagnostics"]["groupStopped"], true);
         assert_eq!(finished["changes"][node]["status"], "succeeded");
+        let accepted = &finished["changes"][node]["outputs"]["text"];
+        assert!(accepted["value"].is_string());
+        assert!(accepted["version"].is_u64());
+        assert_eq!(
+            accepted["value"],
+            finished["event"]["outcome"]["outputs"]["text"]
+        );
         let input = &join["inputs"][port];
-        assert_eq!(input["value"], "ok");
+        assert_eq!(input["value"], accepted["value"]);
+        assert_eq!(input["version"], accepted["version"]);
         assert_eq!(input["source"], format!("{node}.text"));
         assert_eq!(input["attemptId"], id);
     }
+}
+
+fn retry_report(data: &serde_json::Value) {
+    assert_eq!(data["plan"]["workflow"], "protocol");
+    let history = model_history(
+        data,
+        &[
+            "begin",
+            "admit",
+            "reconciled",
+            "answer",
+            "reconciled",
+            "wake",
+            "admit",
+            "reconciled",
+        ],
+    );
+    for (i, record) in history.iter().enumerate() {
+        if i != 0 && i != 5 {
+            assert_eq!(record["actions"], json!([]));
+        }
+    }
+
+    let mut ids = BTreeSet::new();
+    for start in [0, 5] {
+        let [action] = history[start]["actions"].as_array().unwrap().as_slice() else {
+            panic!("expected one assignment at {start} ms");
+        };
+        assert_eq!(action["nodeId"], "one");
+        let id = action["attemptId"].as_str().unwrap();
+        assert!(ids.insert(id));
+        let admit = &history[start + 1]["event"];
+        assert_eq!(admit["attemptId"], id);
+        assert_eq!(admit["site"]["workspace"], "/simulation");
+        let fact = &history[start + 2]["event"];
+        assert_eq!(fact["attemptId"], id);
+        assert_eq!(fact["diagnostics"]["programStart"], "confirmed");
+        assert_eq!(fact["diagnostics"]["groupStopped"], true);
+    }
+
+    assert_eq!(history[2]["event"]["outcome"]["status"], "unknown");
+    assert_eq!(history[2]["changes"]["one"]["status"], "blocked");
+    assert_eq!(history[3]["event"]["answer"], "approve");
+    assert!(history[3]["event"]["requestId"].is_string());
+    assert_eq!(history[4]["event"], history[2]["event"]);
+
+    let last = &history[7];
+    assert_eq!(last["event"]["outcome"]["status"], "completed");
+    let node = &last["changes"]["one"];
+    assert_eq!(node["status"], "succeeded");
+    let text = &node["outputs"]["text"];
+    assert_eq!(text["attemptId"], last["event"]["attemptId"]);
+    assert_eq!(text["source"], "one.text");
+    assert_eq!(text["value"], last["event"]["outcome"]["outputs"]["text"]);
+    assert_eq!(data["state"]["nodes"]["one"], *node);
+    assert_eq!(data["state"]["requests"], json!({}));
+    assert_eq!(data["state"]["result"]["status"], "succeeded");
 }
 
 fn scenarios() {
@@ -1182,6 +1264,7 @@ fn scenarios() {
 
             match name {
                 ADMISSION => admission_report(&report["data"]),
+                RETRY => retry_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }

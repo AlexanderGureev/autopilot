@@ -1,0 +1,383 @@
+use super::{Effect, Examples, begin, events, explore, probe};
+use crate::app::{
+    Answer, Diagnostics, Event, Intent, Outcome, ProgramStart, RequestKind, Session, Status, Values,
+};
+use crate::simulation::{Simulation, site};
+
+pub(in crate::simulation) const NAME: &str = "model-check-retry";
+const DEPTH: usize = 6;
+const NODE: &str = "one";
+
+const UNKNOWN: &str = "Unknown(T1)";
+const SUCCESS: &str = "Success(T1)";
+const ADMIT_2: &str = "Admit(T2)";
+const UNKNOWN_2: &str = "Unknown(T2)";
+const SUCCESS_2: &str = "Success(T2)";
+const YES: &str = "Approve(Q1)";
+const NO: &str = "Reject(Q1)";
+const ISSUE: [&str; 3] = [YES, UNKNOWN, "Wake"];
+const RECONSIDER: [&str; 5] = [NO, "Resume", "Approve(Q2)", UNKNOWN, "Wake"];
+const REPORT: [&str; 5] = [YES, UNKNOWN, "Wake", ADMIT_2, SUCCESS_2];
+
+pub(in crate::simulation) fn mismatch(reason: String) -> String {
+    format!(
+        "protocol, one external step, confirmed start and stop, 4 requests + 2 per question + 3 for T2, depth {DEPTH} after Begin → Admit(T1) → Unknown(T1): {reason}"
+    )
+}
+
+fn unknown(id: &str) -> Event {
+    Event::Reconciled {
+        attempt_id: id.into(),
+        outcome: Outcome::Unknown {
+            message: "result missing".into(),
+        },
+        diagnostics: Diagnostics {
+            program_start: Some(ProgramStart::Confirmed),
+            group_stopped: Some(true),
+            ..Default::default()
+        },
+    }
+}
+
+fn open_question(session: &Session, id: &str) -> bool {
+    let requests = session.state.requests();
+    requests.len() == 1
+        && requests.values().any(|q| {
+            q.node_id == NODE
+                && q.attempt_id.as_deref() == Some(id)
+                && matches!(q.kind, RequestKind::Approval { retry: true, .. })
+        })
+}
+
+fn requests(
+    session: &Session,
+    outcome: &Outcome,
+    diagnostics: &Diagnostics,
+) -> (usize, Vec<(String, Event)>) {
+    let step = session.step(NODE);
+    let first = &step.attempts[0].action.attempt_id;
+    let second = step.attempts.get(1);
+    let width = 4 + 2 * step.questions.len() + if second.is_some() { 3 } else { 0 };
+    let success = |id: &str| Event::Reconciled {
+        attempt_id: id.into(),
+        outcome: outcome.clone(),
+        diagnostics: diagnostics.clone(),
+    };
+    let mut variants = vec![
+        ("Resume".into(), Event::Resume),
+        ("Wake".into(), Event::Wake),
+        (UNKNOWN.into(), unknown(first)),
+        (SUCCESS.into(), success(first)),
+    ];
+    // Closed questions remain addressable by their original IDs.
+    for (i, q) in step.questions.iter().enumerate() {
+        for (verb, answer) in [("Approve", Answer::Approve), ("Reject", Answer::Reject)] {
+            variants.push((
+                format!("{verb}(Q{})", i + 1),
+                Event::Answer {
+                    request_id: q.id.clone(),
+                    answer,
+                },
+            ));
+        }
+    }
+    if let Some(second) = second {
+        let action = second.action;
+        let id = &action.attempt_id;
+        variants.push((
+            ADMIT_2.into(),
+            Event::Admit {
+                attempt_id: id.clone(),
+                site: site(&session.plan, action),
+            },
+        ));
+        variants.push((UNKNOWN_2.into(), unknown(id)));
+        variants.push((SUCCESS_2.into(), success(id)));
+    }
+    (width, variants)
+}
+
+pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+    let started = begin(&initial, &sim.run_id)?;
+    let Some(Intent::Start(first)) = started.history[0].actions.first() else {
+        return Err("expected one assignment at Begin, got different actions".into());
+    };
+    let id = &first.attempt_id;
+    if first.node_id != NODE
+        || !started.state.pending(id)
+        || started.state.assigned(id) != Some(first)
+        || !started.state.requests().is_empty()
+    {
+        return Err(format!("expected a reservation for one, got invalid {id}"));
+    }
+
+    check(
+        &initial,
+        &started.history[0].event,
+        Effect::Recorded,
+        &started,
+    )?;
+    if started.history[0].actions.len() != 1 {
+        return Err("expected only T1 at Begin, got extra actions".into());
+    }
+
+    let (
+        admit,
+        Event::Finished {
+            outcome,
+            diagnostics,
+            ..
+        },
+    ) = events(&mut sim, &started, first)?
+    else {
+        return Err("expected successful reply for one, got different event".into());
+    };
+    let run = &sim.run_id;
+    let (effect, admitted) = probe(&started, run, &admit)?;
+    check(&started, &admit, effect, &admitted)?;
+    if effect != Effect::Recorded
+        || admitted.state.pending(id)
+        || admitted.state.receipt(id).is_some()
+        || !admitted.history[1].actions.is_empty()
+        || !admitted.state.requests().is_empty()
+    {
+        return Err(format!(
+            "expected only admission of {id} at 1 ms, got {effect:?} or unexpected state"
+        ));
+    }
+
+    let missing = unknown(id);
+    let (effect, root) = probe(&admitted, run, &missing)?;
+    check(&admitted, &missing, effect, &root)?;
+    if effect != Effect::Recorded
+        || !open_question(&root, id)
+        || !root.history[2].actions.is_empty()
+    {
+        return Err(format!(
+            "expected one retry question for {id} at 2 ms, got {effect:?} or unexpected state"
+        ));
+    }
+
+    use Effect::{Recorded, Redundant, Rejected, Stale};
+    let mut examples = Examples {
+        required: vec![
+            (&[UNKNOWN], Redundant),
+            (&[YES, YES], Redundant),
+            (&[YES, NO], Stale),
+            (&[NO, "Resume"], Recorded),
+            (&[NO, "Resume", YES], Stale),
+            (&RECONSIDER, Recorded),
+            (&[YES, "Wake"], Recorded),
+            (&[YES, UNKNOWN, UNKNOWN], Redundant),
+            (&[SUCCESS], Recorded),
+            (&[YES, SUCCESS], Recorded),
+            (&[YES, UNKNOWN, SUCCESS], Recorded),
+            (&[SUCCESS, YES], Stale),
+            (&[SUCCESS, SUCCESS], Rejected),
+            (&ISSUE, Recorded),
+            (&[YES, UNKNOWN, "Wake", "Wake"], Recorded),
+            (&[YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2], Recorded),
+            (
+                &[YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2, "Wake"],
+                Recorded,
+            ),
+            (&[YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2, YES], Redundant),
+            (&REPORT, Recorded),
+        ],
+        report: &REPORT,
+        saved: None,
+    };
+    explore(
+        root,
+        run,
+        DEPTH,
+        |parent| requests(parent, &outcome, &diagnostics),
+        |path, parent, event, effect, branch| {
+            check(parent, event, effect, branch)?;
+            if examples.observe(path, effect, branch)? {
+                example(path, branch)?;
+            }
+            Ok(())
+        },
+    )?;
+    examples.finish(run)
+}
+
+fn example(path: &[String], session: &Session) -> Result<(), String> {
+    let step = session.step(NODE);
+    let attempts = &step.attempts;
+    if (path == ISSUE || path == RECONSIDER)
+        && (attempts.len() != 2 || attempts[1].issued != session.history.len() - 1)
+    {
+        return Err(
+            "required example: expected T2 issued on Wake, got different assignments".into(),
+        );
+    }
+
+    if path == [YES, "Wake"] && attempts.len() != 1
+        || path == [YES, UNKNOWN, "Wake", "Wake"] && attempts.len() != 2
+    {
+        return Err("required example: expected no assignment on Wake, got another attempt".into());
+    }
+    if path == [NO, "Resume"] || path.iter().any(|p| p == UNKNOWN_2) {
+        let id = &attempts.last().unwrap().action.attempt_id;
+        if step.questions.len() != 2
+            || step.questions[0].id == step.questions[1].id
+            || !open_question(session, id)
+            || !session.state.requests().contains_key(&step.questions[1].id)
+        {
+            return Err(format!(
+                "required example: expected a new open retry question for {id}, got different questions"
+            ));
+        }
+    }
+    if path == REPORT {
+        let Event::Reconciled {
+            attempt_id,
+            outcome: Outcome::Completed { outputs, .. },
+            ..
+        } = &session.history.last().unwrap().event
+        else {
+            return Err("expected final reconciliation, got different event".into());
+        };
+        if attempts.len() != 2
+            || attempt_id != &attempts[1].action.attempt_id
+            || !succeeded(session, attempt_id, outputs)
+        {
+            return Err(format!(
+                "expected closed success with material of {attempt_id}, got different result"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Read the actual Start decisions and the question lifetimes reconstructed by
+// Session. The engine's current retry permission is not evidence of consent.
+fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> Result<(), String> {
+    // Session::step joins every recorded reconciliation to its receipt.
+    for record in &branch.history {
+        if let Event::Reconciled { attempt_id, .. } = &record.event
+            && branch.state.receipt(attempt_id).is_none()
+        {
+            return Err(format!(
+                "expected recorded reconciliation for {attempt_id}, got no receipt"
+            ));
+        }
+    }
+
+    let step = branch.step(NODE);
+    let first = &step.attempts[0].action.attempt_id;
+    let at = parent.history.len();
+    let violation = |reason: &str| {
+        let attempts = step
+            .attempts
+            .iter()
+            .map(|a| a.action.attempt_id.as_str())
+            .collect::<Vec<_>>();
+        let questions = step
+            .questions
+            .iter()
+            .map(|q| q.id.as_str())
+            .collect::<Vec<_>>();
+        format!(
+            "{reason} (attempts [{}], questions [{}])",
+            attempts.join(", "),
+            questions.join(", ")
+        )
+    };
+
+    if effect == Effect::Recorded
+        && matches!(event, Event::Reconciled { .. })
+        && parent.history.iter().any(|r| &r.event == event)
+        && (step.attempts.iter().any(|a| a.issued == at)
+            || step.questions.iter().any(|q| q.index == at))
+    {
+        return Err(violation(
+            "INV-010: expected no new assignment or question for a repeated fact, got another",
+        ));
+    }
+
+    // Include the submitted event, even if the engine rejected a late receipt.
+    if step.attempts.get(1).is_none_or(|t| t.issued >= at)
+        && let Some(outputs) = parent
+            .history
+            .iter()
+            .map(|r| &r.event)
+            .chain([event])
+            .find_map(|e| match e {
+                Event::Reconciled {
+                    attempt_id,
+                    outcome: Outcome::Completed { outputs, .. },
+                    ..
+                } if attempt_id == first => Some(outputs),
+                _ => None,
+            })
+        && (step.attempts.len() != 1 || !succeeded(branch, first, outputs))
+    {
+        return Err(violation(&format!(
+            "INV-009: expected closed success with T1 material and no question or retry, got {effect:?}, node {}, T1 material match {}, {} open questions",
+            branch.state.status(NODE).map_or("missing", Status::label),
+            material_matches(branch, first, outputs),
+            branch.state.requests().len()
+        )));
+    }
+
+    for (i, next) in step.attempts.iter().enumerate().skip(1) {
+        if next.issued != at {
+            continue;
+        }
+        let prior = &step.attempts[..i];
+        if prior
+            .iter()
+            .any(|a| a.action.attempt_id == next.action.attempt_id)
+        {
+            return Err(violation(
+                "INV-007: expected a fresh attempt ID, got a reused ID",
+            ));
+        }
+
+        let previous = &step.attempts[i - 1];
+        let id = &previous.action.attempt_id;
+        let consent = step.questions.iter().find_map(|q| {
+            let closed = q.closed?;
+            (q.retry
+                && q.attempt.as_ref() == Some(id)
+                && q.index >= previous.issued
+                && q.index < closed
+                && matches!(q.resolution(branch), Some((_, Some(Answer::Approve)))))
+            .then_some(closed)
+        });
+        let Some(approved) = consent else {
+            return Err(violation(if i == 1 {
+                "INV-006: expected recorded approval for the previous attempt, got assignment without consent"
+            } else {
+                "INV-007: expected fresh consent, got another assignment on a spent approval"
+            }));
+        };
+        let reconciled = parent.history.iter().skip(approved + 1).any(|r| {
+            matches!(&r.event, Event::Reconciled {
+                attempt_id, outcome: Outcome::Unknown { .. }, ..
+            } if attempt_id == id)
+        });
+        if !reconciled {
+            return Err(violation(
+                "INV-008: expected a new Unknown after approval, got assignment without reconciliation",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn succeeded(session: &Session, id: &str, facts: &Values) -> bool {
+    matches!(session.state.result(), Status::Succeeded { .. })
+        && session.state.requests().is_empty()
+        && material_matches(session, id, facts)
+}
+
+fn material_matches(session: &Session, id: &str, facts: &Values) -> bool {
+    matches!(session.state.status(NODE), Some(Status::Succeeded { outputs })
+            if outputs.get("text").is_some_and(|text|
+                text.attempt_id.as_deref() == Some(id) && text.source == "one.text"
+                    && facts.get("text") == Some(&text.value)))
+}

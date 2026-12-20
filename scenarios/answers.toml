@@ -7,6 +7,9 @@ A = { delay = 2, stdout = '{"status":"completed","message":"A","outputs":{"text"
 B = { delay = 5, stdout = '{"status":"completed","message":"B","outputs":{"text":"ok"}}' }
 C = { stdout = '{"status":"completed","message":"done","outputs":{"report":"ready"}}' }
 
+[model-check-admission]
+A = { delay = 2, stdout = '{"status":"completed","message":"A","outputs":{"text":"first"}}' }
+
 [nested-join]
 "A/draft" = { delay = 1, stdout = '{"status":"completed","message":"draft","outputs":{"text":"ok"}}' }
 "A/verify" = { delay = 8 }

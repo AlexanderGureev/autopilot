@@ -1,6 +1,6 @@
-use super::{Effect, begin, explore};
-use crate::app::{Action, Event, Intent, Outcome, Record, Session, Status, Storage, protocol};
-use crate::simulation::{Memory, Simulation, site};
+use super::{Effect, Examples, begin, events, explore};
+use crate::app::{Action, Event, Intent, Outcome, Record, Session, Status};
+use crate::simulation::Simulation;
 
 pub(in crate::simulation) const NAME: &str = "model-check-admission";
 const WIDTH: usize = 8;
@@ -41,32 +41,6 @@ fn original<'a>(root: &'a Session, node: &'a str) -> Result<&'a Action, String> 
     Ok(action)
 }
 
-fn events(sim: &mut Simulation, root: &Session, action: &Action) -> Result<(Event, Event), String> {
-    let site = site(&root.plan, action);
-    let external = protocol::request(&site.workspace, &sim.run_id, action).is_some();
-    let attempt = &action.attempt_id;
-    let reply = sim
-        .replies
-        .remove(&action.node_id)
-        .ok_or_else(|| format!("expected reply for {attempt}, got none"))?;
-    let finished = reply.event(attempt, external);
-    if !matches!(&finished, Event::Finished {
-        attempt_id, outcome: Outcome::Completed { outputs, .. }, diagnostics
-    } if attempt_id == attempt && outputs.contains_key("text") && diagnostics.group_stopped == Some(true))
-    {
-        return Err(format!(
-            "expected success and stopped group for {attempt}, got invalid reply"
-        ));
-    }
-    Ok((
-        Event::Admit {
-            attempt_id: attempt.clone(),
-            site,
-        },
-        finished,
-    ))
-}
-
 pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
     let root = begin(&initial, &sim.run_id)?;
     if let Some(c) = issued(&root.history[0], "C").next() {
@@ -98,7 +72,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     ];
 
     use Effect::{Recorded, Rejected};
-    let mut required: Vec<(&[&str], Effect)> = vec![
+    let required: Vec<(&[&str], Effect)> = vec![
         (&[ADMIT_A, ADMIT_B, FINISH_A, FINISH_B], Recorded),
         (&[ADMIT_A, ADMIT_B, FINISH_B, FINISH_A], Recorded),
         (&[ADMIT_A, ADMIT_A], Rejected),
@@ -111,47 +85,38 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         (&[ADMIT_A, "Cancel", FINISH_A, ADMIT_B], Rejected),
         (&REPORT, Recorded),
     ];
-    let mut report = None;
+    let mut examples = Examples {
+        required,
+        report: &REPORT,
+        saved: None,
+    };
     explore(
         root,
         &sim.run_id,
-        &requests,
         DEPTH,
-        |path, effect, branch| {
+        |_| {
+            (
+                WIDTH,
+                requests
+                    .iter()
+                    .map(|(label, event)| (label.to_string(), event.clone()))
+                    .collect(),
+            )
+        },
+        |path, _, _, effect, branch| {
             if effect == Recorded {
                 check(branch, &ids)?;
             }
-
-            if let Some(index) = required.iter().position(|(example, _)| *example == path) {
-                let (_, expected) = required.remove(index);
-                if expected != effect {
-                    return Err(format!(
-                        "required example: expected {expected:?}, got {effect:?}"
-                    ));
-                }
-                if matches!(path, [.., FINISH_A, FINISH_B] | [.., FINISH_B, FINISH_A])
-                    && issued(branch.history.last().unwrap(), "C").next().is_none()
-                {
-                    return Err("required example: expected C, got no assignment".into());
-                }
-                if path == REPORT {
-                    report = Some(Memory::snapshot(branch));
-                }
+            if examples.observe(path, effect, branch)?
+                && matches!(path, [.., a, b] if (a == FINISH_A && b == FINISH_B) || (a == FINISH_B && b == FINISH_A))
+                && issued(branch.history.last().unwrap(), "C").next().is_none()
+            {
+                return Err("required example: expected C, got no assignment".into());
             }
             Ok(())
         },
     )?;
-
-    if let Some((example, expected)) = required.first() {
-        return Err(format!(
-            "missing required example {}: expected {expected:?}, got no probe",
-            example.join(" → ")
-        ));
-    }
-    report
-        .ok_or("expected report example, got no branch")?
-        .read(&sim.run_id)
-        .map_err(|_| "expected report replay, got replay error".into())
+    examples.finish(&sim.run_id)
 }
 
 fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
@@ -250,15 +215,12 @@ fn check_input(
                 record.changes.get(node)
             && branch.state.status(node) == Some(status)
             && let Some(text) = materials.get("text")
-            && outputs.get("text") == Some(&text.value)
-            && text.source == format!("{node}.text")
-            && text.attempt_id.as_deref() == Some(id)
         {
-            return Some(text);
+            return Some((text, outputs));
         }
         None
     });
-    let Some(text) = accepted else {
+    let Some((text, outputs)) = accepted else {
         return Err(format!(
             "INV-005: expected accepted {node}.text of {id}, got premature {}",
             c.attempt_id
@@ -270,18 +232,33 @@ fn check_input(
             c.attempt_id
         ));
     };
-    if input.source != text.source || input.attempt_id != text.attempt_id {
-        return Err(format!(
-            "INV-005: expected {port} from {node}.text of {id}, got {} of {} for {}",
-            input.source,
-            input.attempt_id.as_deref().unwrap_or("unknown attempt"),
-            c.attempt_id
-        ));
+    for (at, material) in [("accepted result", text), (port, input)] {
+        if material.source != format!("{node}.text") {
+            return Err(format!(
+                "INV-005: expected source {node}.text of {id} at {at}, got {} of {} for {}",
+                material.source,
+                material.attempt_id.as_deref().unwrap_or("unknown attempt"),
+                c.attempt_id
+            ));
+        }
+        if material.attempt_id.as_deref() != Some(id) {
+            return Err(format!(
+                "INV-005: expected attempt ID {id} at {at}, got {} for {}",
+                material.attempt_id.as_deref().unwrap_or("unknown attempt"),
+                c.attempt_id
+            ));
+        }
     }
-    if input.value != text.value {
+    if input.value != text.value || outputs.get("text") != Some(&text.value) {
         return Err(format!(
             "INV-005: expected {port} from {node}.text of {id}, got a different value for {}",
             c.attempt_id
+        ));
+    }
+    if input.version != text.version {
+        return Err(format!(
+            "INV-005: expected {port} version {} of {id}, got version {} for {}",
+            text.version, input.version, c.attempt_id
         ));
     }
     Ok(())
