@@ -1,5 +1,6 @@
 mod command;
 pub(crate) mod output;
+pub(crate) mod server;
 pub(crate) mod transfer;
 use command::isolate;
 mod files;
@@ -12,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 
 use nix::poll::{PollFd, PollFlags, poll};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,7 @@ struct Running {
     revoked: bool,
     group_to_kill: Option<Pid>,
     guard: Option<Child>,
+    password: Option<(&'static str, String)>,
     admitted: Instant,
     timeout_ms: Option<u64>,
     directory: PathBuf,
@@ -80,16 +82,42 @@ fn drain(
     stream: usize,
     protocol: bool,
     lines: bool,
+    password: Option<String>,
 ) -> io::Result<Pipe> {
     thread::Builder::new().spawn(move || {
         let mut bytes = [0; 16384];
         let mut length = 0;
+        let mut pending = 0;
         loop {
-            let n = match pipe.read(&mut bytes) {
-                Ok(0) => break,
+            let read = match pipe.read(&mut bytes[pending..]) {
+                Ok(0) if pending == 0 => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,
             };
+            let end = pending + read;
+            pending = 0;
+            if let Some(password) = &password {
+                if bytes[..end]
+                    .windows(password.len())
+                    .any(|w| w == password.as_bytes())
+                {
+                    return Err(io::Error::other("server password in provider output"));
+                }
+                if read != 0 {
+                    // A literal password can straddle two reads. Keep just
+                    // the possible prefix until the next chunk or EOF.
+                    pending = bytes[..end]
+                        .iter()
+                        .rev()
+                        .take(password.len() - 1)
+                        .take_while(|byte| byte.is_ascii_hexdigit())
+                        .count();
+                }
+            }
+            let n = end - pending;
+            if n == 0 {
+                continue;
+            }
             file.write_all(&bytes[..n])?;
             marks::received(&marks, stream, n);
             if protocol {
@@ -104,6 +132,9 @@ fn drain(
                         length = 0;
                     }
                 }
+            }
+            if pending != 0 {
+                bytes.copy_within(n..end, 0);
             }
         }
         Ok(())
@@ -152,6 +183,7 @@ impl Running {
         runtime: &Processes,
         directory: PathBuf,
         admitted: Instant,
+        previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> io::Result<Self> {
         let store = runtime.root.join("artifacts");
 
@@ -193,7 +225,7 @@ impl Running {
                     .get(executor)
                     .ok_or_else(|| io::Error::other(format!("unsupported executor {executor}")))?;
                 let (cmd, bytes, call) =
-                    selected.command(program, action, &directory, request.unwrap())?;
+                    selected.command(program, action, &directory, request.unwrap(), previous)?;
                 (cmd, Some(bytes), Some(selected), Some(call))
             } else {
                 let argv = def.operation.argv().unwrap();
@@ -225,7 +257,44 @@ impl Running {
             .stderr(Stdio::null())
             .env("AUTOPILOT_OUTPUT_DIR", &directory);
 
+        let server = provider.and_then(|p| p.server());
+        let mut guard = if server.is_some() {
+            Command::new((runtime.executable)()?)
+        } else {
+            Command::new("/bin/sh")
+        };
+        isolate(&mut guard);
+        guard.process_group(0).stdin(Stdio::piped());
+        let password = if let Some(spec) = &server {
+            let (client, service) = UnixStream::pair()?;
+            let mut random = [0; 32];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let password = receipt::hex(&random);
+            gate.stdout(OwnedFd::from(client))
+                .env(spec.password_env, &password);
+            guard
+                .arg0(server::GUARD)
+                .current_dir(&workspace)
+                .env(spec.password_env, &password)
+                .stdout(OwnedFd::from(service))
+                .stderr(Stdio::piped());
+            Some((spec.password_env, password))
+        } else {
+            guard
+                .args([
+                    "-c",
+                    r#"IFS= read -r done || kill -KILL -"$1""#,
+                    "autopilot-guard",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            None
+        };
+
         let child = gate.spawn()?;
+        // The guardian must observe a closed launcher socket even on a
+        // failure to publish the registration below.
+        drop(gate);
         let group = Pid::from_raw(child.id() as i32);
         let mut running = Self {
             anchor: child,
@@ -238,6 +307,7 @@ impl Running {
             revoked: false,
             group_to_kill: Some(group),
             guard: None,
+            password,
             admitted,
             timeout_ms: action.timeout_ms,
             directory,
@@ -265,26 +335,28 @@ impl Running {
 
         // A pipe owned only by this driver closes even on SIGKILL. The
         // guardian can then stop its own attempt without trusting a saved PID.
-        let mut guard = Command::new("/bin/sh");
-        isolate(&mut guard);
-        running.guard = Some(
-            guard
-                .args([
-                    "-c",
-                    r#"IFS= read -r done || kill -KILL -"$1""#,
-                    "autopilot-guard",
-                ])
-                .arg(group.to_string())
-                .process_group(0)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
+        guard.arg(group.to_string());
+        if let Some(spec) = &server {
+            guard.arg(program).args(spec.args);
+        }
+        running.guard = Some(guard.spawn()?);
+        drop(guard);
 
-        receipt::publish_file(&running.directory.join("pid"), |file| {
-            writeln!(file, "{group}")
-        })?;
+        let path = running.directory.join("pid");
+        if server.is_some() {
+            let guardian = running.guard.as_ref().unwrap().id();
+            receipt::publish(
+                &path,
+                &(
+                    &runtime.run_id,
+                    &action.attempt_id,
+                    group.as_raw(),
+                    guardian,
+                ),
+            )?;
+        } else {
+            receipt::publish_file(&path, |file| writeln!(file, "{group}"))?;
+        }
 
         Ok(running)
     }
@@ -299,8 +371,10 @@ impl Running {
     }
 
     fn remaining(&self) -> Duration {
-        match (self.group_to_kill, self.timeout_ms) {
-            (Some(_), Some(limit)) => {
+        let draining =
+            self.password.is_some() && !self.revoked && matches!(self.stage, Stage::Running(_));
+        match self.timeout_ms {
+            Some(limit) if self.group_to_kill.is_some() || draining => {
                 Duration::from_millis(limit).saturating_sub(self.admitted.elapsed())
             }
             _ => Duration::MAX,
@@ -336,12 +410,16 @@ impl Running {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some((name, password)) = &self.password {
+            cmd.env(name, password).stderr(Stdio::null());
+        }
+
         if receipt::identity(&self.workspace)? != self.identity {
             return Err(io::Error::other("workspace identity changed"));
         }
 
         self.mark("pending", "released")?;
-        if self.expired() {
+        if self.expired() || self.server_lost()? {
             self.mark("released", "pending")?;
             return Ok(());
         }
@@ -349,7 +427,10 @@ impl Running {
             Ok(child) => child,
             Err(e) => {
                 self.mark("released", "pending")?;
-                self.stage = Stage::Refused(unstarted(e));
+                self.stage = Stage::Refused(unstarted(io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", self.program),
+                )));
                 return Ok(());
             }
         };
@@ -367,15 +448,19 @@ impl Running {
             0,
             self.external,
             self.provider.is_some(),
+            self.password.as_ref().map(|(_, secret)| secret.clone()),
         )?);
-        self.pipes.push(drain(
-            child.stderr.take().unwrap(),
-            self.stderr.try_clone()?,
-            marks,
-            1,
-            false,
-            false,
-        )?);
+        if let Some(stderr) = child.stderr.take() {
+            self.pipes.push(drain(
+                stderr,
+                self.stderr.try_clone()?,
+                marks,
+                1,
+                false,
+                false,
+                None,
+            )?);
+        }
 
         let mut stdin = child.stdin.take().unwrap();
         if let Some(bytes) = self.request.take() {
@@ -386,7 +471,60 @@ impl Running {
         Ok(())
     }
 
+    fn server_lost(&self) -> io::Result<bool> {
+        let Some(pipe) = self.guard.as_ref().and_then(|guard| guard.stderr.as_ref()) else {
+            return Ok(false);
+        };
+        let mut fd = [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)];
+        loop {
+            match poll(&mut fd, 0u8) {
+                Err(Errno::EINTR) => continue,
+                result => return Ok(result? != 0),
+            }
+        }
+    }
+
     fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.password.is_some() && self.group_to_kill.is_some() && self.server_lost()? {
+            if matches!(self.stage, Stage::Running(_)) {
+                self.errors.push("server exited during run".into());
+            } else {
+                self.stage = Stage::Refused(unstarted(io::Error::other(format!(
+                    "{}: server unavailable",
+                    self.program
+                ))));
+            }
+            self.kill_group()?;
+        }
+
+        let Some(status) = self.poll_client()? else {
+            return Ok(None);
+        };
+        if self.password.is_some() {
+            self.kill_group()?;
+            let guard = self.guard.as_mut().unwrap();
+            if let Some(mut input) = guard.stdin.take()
+                && let Err(e) = input.write_all(b"done\n")
+            {
+                self.errors.push(format!("server guardian: {e}"));
+            }
+            // Reap the client leader independently of a draining server.
+            let leader = self.anchor.try_wait()?;
+            let Some(exit) = guard.try_wait()? else {
+                return Ok(None);
+            };
+            if leader.is_none() || alive(self.anchor.id() as i32)? || alive(guard.id() as i32)? {
+                return Ok(None);
+            }
+            if !exit.success() && matches!(self.stage, Stage::Running(_)) {
+                self.errors.push("server failed".into());
+            }
+            self.guard.take();
+        }
+        Ok(Some(status))
+    }
+
+    fn poll_client(&mut self) -> io::Result<Option<ExitStatus>> {
         // Do not wait for a blocked writer after its consumer has failed.
         while let Some(i) = self.pipes.iter().position(JoinHandle::is_finished) {
             if let Err(e) = join(self.pipes.swap_remove(i)) {
@@ -415,7 +553,10 @@ impl Running {
 
     fn finish_guard(&mut self) -> io::Result<()> {
         if let Some(mut guard) = self.guard.take() {
-            let result = guard.stdin.take().unwrap().write_all(b"done\n");
+            let result = guard
+                .stdin
+                .take()
+                .map_or(Ok(()), |mut input| input.write_all(b"done\n"));
             let status = guard.wait()?;
             result?;
             if !status.success() {
@@ -536,8 +677,19 @@ impl Running {
                     message: "session lost, restoring in a fresh session".into(),
                 },
                 Ok(provider::Reply::Response { session, outcome }) => {
-                    diagnostics.session = Some(session);
-                    outcome
+                    // Decoding escapes or joining events may reconstruct a
+                    // password that never appeared in one piece on the wire.
+                    if let Some((_, secret)) = &self.password
+                        && (session.contains(secret)
+                            || serde_json::to_string(&outcome)?.contains(secret))
+                    {
+                        Outcome::Failed {
+                            message: format!("{}: server password in response", provider.program()),
+                        }
+                    } else {
+                        diagnostics.session = Some(session);
+                        outcome
+                    }
                 }
                 Err(message) => Outcome::Failed { message },
             };
@@ -590,6 +742,14 @@ impl Running {
         }
 
         Ok(event)
+    }
+}
+
+fn alive(group: i32) -> io::Result<bool> {
+    match killpg(Pid::from_raw(group), None) {
+        Ok(()) => Ok(true),
+        Err(Errno::ESRCH) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -720,6 +880,7 @@ impl Programs for Processes<'_> {
         site: &Site,
         tools: Option<PreparedTools>,
         admitted: Instant,
+        previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), String> {
         if self.root.join("artifacts").is_symlink() {
             return Err("unsafe process storage".into());
@@ -727,7 +888,7 @@ impl Programs for Processes<'_> {
 
         let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
             .map_err(|e| e.to_string())?;
-        match Running::spawn(site, tools, action, self, directory, admitted) {
+        match Running::spawn(site, tools, action, self, directory, admitted, previous) {
             Ok(running) => {
                 self.running.insert(action.attempt_id.clone(), running);
             }
@@ -816,7 +977,26 @@ impl Programs for Processes<'_> {
         }
         let pid = directory.join("pid");
 
-        if pid.try_exists().map_err(error)? {
+        if action
+            .assignment
+            .provider()
+            .and_then(|key| self.providers.get(key))
+            .and_then(|p| p.server())
+            .is_some()
+        {
+            let Some((run, id, client, server)) =
+                receipt::read::<(String, String, i32, i32)>(&pid).map_err(error)?
+            else {
+                return Ok(None);
+            };
+            if run != self.run_id || id != attempt || client <= 1 || server <= 1 || client == server
+            {
+                return Err("invalid saved process groups".into());
+            }
+            if alive(client).map_err(error)? || alive(server).map_err(error)? {
+                return Ok(None);
+            }
+        } else if pid.try_exists().map_err(error)? {
             let dir = files::attempt(&directory).map_err(error)?;
             let mut contents = String::new();
             receipt::regular(&dir, "pid")
@@ -829,10 +1009,8 @@ impl Programs for Processes<'_> {
                 return Err("invalid process group".into());
             }
 
-            match killpg(Pid::from_raw(group), None) {
-                Ok(()) => return Ok(None),
-                Err(Errno::ESRCH) => {}
-                Err(e) => return Err(error(e.into())),
+            if alive(group).map_err(error)? {
+                return Ok(None);
             }
         }
 
@@ -918,11 +1096,18 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
                 .ok_or_else(|| io::Error::other("missing directory"))?,
         );
         let result = if let Some(call) = call {
-            providers
+            let provider = providers
                 .get(&call.executor)
-                .ok_or_else(|| io::Error::other("unknown executor"))?
+                .ok_or_else(|| io::Error::other("unknown executor"))?;
+            provider
                 .probe(&program, &call, &mut args)
-                .map(|()| args)
+                .and_then(|()| {
+                    if let Some(spec) = provider.server() {
+                        server::connect(spec, &program, &call, &mut args)
+                            .map_err(|e| io::Error::other(format!("{program}: {e}")))?;
+                    }
+                    Ok(args)
+                })
                 .map_err(|e| e.to_string())
         } else {
             Ok(args)

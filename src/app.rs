@@ -190,6 +190,7 @@ pub(crate) trait Runtime {
         action: &Action,
         site: &Site,
         admitted: Instant,
+        previous: impl FnOnce() -> Option<protocol::TurnAddress>,
     ) -> Result<(), String>;
     fn release(&mut self, attempt_id: &str) -> Result<(), String>;
     fn stop(&mut self, attempt_id: &str) -> Result<(), String>;
@@ -445,7 +446,9 @@ impl Session {
                 } else {
                     let action = self.state.assigned(&attempt_id).unwrap();
                     runtime
-                        .start(&self.plan, action, &site, admitted)
+                        .start(&self.plan, action, &site, admitted, || {
+                            self.previous_turn(id, action)
+                        })
                         .map_err(Error::Runtime)?;
                 }
             }

@@ -42,7 +42,25 @@ impl app::Catalog {
             development::routes,
         )?;
         catalog.check_sources()?;
+        let providers = providers();
+        catalog.check_declarations(|key, settings| {
+            if let Some(provider) = providers.get(key) {
+                provider.declaration(settings)?;
+            }
+            Ok(())
+        })?;
         Ok(catalog)
+    }
+
+    pub(crate) fn check_assignments(&self, plan: &app::Plan) -> Result<(), Error> {
+        let providers = providers();
+        self.check_calls(plan, |key, settings| {
+            if let Some(provider) = providers.get(key) {
+                provider.assignment(settings)?;
+            }
+            Ok(())
+        })
+        .map_err(Error::Project)
     }
 }
 
@@ -221,12 +239,16 @@ fn executor() -> bool {
 }
 
 fn main() -> ExitCode {
-    if std::env::args_os()
-        .next()
-        .is_some_and(|s| s == process::LAUNCHER)
-        && std::env::var("AUTOPILOT_ROLE").as_deref() == Ok("executor")
-    {
-        return process::launch(&providers());
+    if std::env::var("AUTOPILOT_ROLE").as_deref() == Ok("executor") {
+        match std::env::args_os()
+            .next()
+            .and_then(|s| s.into_string().ok())
+            .as_deref()
+        {
+            Some(process::LAUNCHER) => return process::launch(&providers()),
+            Some(process::server::GUARD) => return process::server::guard(),
+            _ => {}
+        }
     }
 
     if std::env::args_os().len() == 1
@@ -586,6 +608,10 @@ fn read_output(
 
 fn providers() -> app::Map<process::Provider> {
     app::Map::from([
+        (
+            "opencode2".into(),
+            &process::provider::opencode2::OpenCode as process::Provider,
+        ),
         (
             "agy".into(),
             &process::provider::agy::Agy as process::Provider,

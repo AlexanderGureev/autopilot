@@ -51,6 +51,7 @@ pub(crate) trait Programs {
         site: &Site,
         tools: Option<runs::PreparedTools>,
         admitted: Instant,
+        previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), String>;
     fn release(&mut self, attempt: &str) -> Result<(), String>;
     fn stop(&mut self, attempt: &str) -> Result<(), String>;
@@ -92,6 +93,38 @@ impl<R, G> Environment<R, G> {
 }
 
 impl super::Session {
+    pub(super) fn previous_turn(
+        &self,
+        run: &str,
+        action: &Action,
+    ) -> Option<super::protocol::TurnAddress> {
+        let session = action.session.as_deref()?;
+        let provider = action.assignment.provider()?;
+        self.current_attempts()
+            .filter_map(|attempt| {
+                let previous = attempt.action;
+                let result = attempt.result?;
+                (previous.job_id == action.job_id
+                    && previous.node_id == action.node_id
+                    && previous.assignment.provider() == Some(provider)
+                    && !result.withdrawn
+                    && matches!(
+                        result.outcome,
+                        Outcome::Blocked { .. } | Outcome::Completed { .. }
+                    )
+                    && result.diagnostics.program_start == Some(super::ProgramStart::Confirmed)
+                    && result.diagnostics.session.as_deref() == Some(session))
+                .then_some(previous)
+            })
+            .last()
+            .map(|previous| super::protocol::TurnAddress {
+                run_id: run.into(),
+                job_id: previous.job_id.clone(),
+                node_id: previous.node_id.clone(),
+                attempt_id: previous.attempt_id.clone(),
+            })
+    }
+
     pub(super) fn previous_workspace(&self, action: &Action) -> Option<&str> {
         let queue = self.plan.queue.as_ref()?;
         let local = action.work.is_none();
@@ -191,10 +224,13 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         action: &Action,
         site: &Site,
         admitted: Instant,
+        previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), String> {
         if !action.assignment.git() {
             let tools = runs::PreparedTools::for_action(plan, action, site.workspace.clone());
-            return self.processes.start(action, site, tools, admitted);
+            return self
+                .processes
+                .start(action, site, tools, admitted, previous);
         }
 
         self.submit_git(plan, action, site, GitTask::Perform)

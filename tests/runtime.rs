@@ -234,6 +234,9 @@ fn after_start(mode: &str) {
 }
 
 pub(super) fn boundaries() {
+    for mode in ["stop", "timeout", "crash"] {
+        private_server(mode);
+    }
     blocked_input();
     closed_gate();
     for mode in ["crash", "timeout", "late", "stop"] {
@@ -272,4 +275,132 @@ inputs.payload={type="string"}
         fs::read_to_string(s.root.path().join("effect")).unwrap(),
         "once"
     );
+}
+
+// Closing the client group (even during preparation) does not release the
+// independently draining server. Its stdin also has to close on driver death.
+fn private_server(mode: &str) {
+    use nix::sys::signal::killpg;
+
+    let s = super::open_code_project();
+    let root = s.root.path();
+    let rows = |name: &str| super::provider_calls(&s, name);
+    let count = |name: &str| fs::read_to_string(root.join(name)).map_or(0, |s| s.lines().count());
+    let stopping = mode == "stop";
+    let crash = mode == "crash";
+    let n = if stopping { 2 } else { 1 };
+    let key = format!("1:ask:{n}");
+    let mut driver;
+    let run;
+    let mut stop = None;
+    if stopping {
+        let first = s.cli(&["run", "--workflow", "w"], 3);
+        run = first["runId"].as_str().unwrap().to_owned();
+        super::open_code_answer(&s, &first);
+        s.write("hold-server", "");
+        s.write("mode", "hangExport");
+        driver = s.start(&["resume", "--run", &run, "--json"]);
+        until(|| count("export.calls") == 1);
+        stop = Some(s.start(&["stop", "--run", &run]));
+    } else {
+        if !crash {
+            let path = "workflows/w.toml";
+            let mut graph = fs::read_to_string(root.join(path)).unwrap();
+            graph.push_str(
+                "timeout='2s'\n[[nodes]]\nid='waiting'\nuses='slot@1'\nresources=['slot']\n",
+            );
+            s.write(path, &graph);
+            let mut project = fs::read_to_string(root.join("autopilot.toml")).unwrap();
+            project.push_str(
+                r#"
+[operations."slot@1"]
+kind="command"
+argv=["/bin/sh","-c","if test -f exited; then echo free; else echo early; fi > acquired"]
+"#,
+            );
+            s.write("autopilot.toml", &project);
+        }
+        s.write("hold-server", "");
+        s.write("mode", "hangRun");
+        driver = s.start(&["run", "--workflow", "w", "--json"]);
+        until(|| count("ask.calls") == 1);
+        run = s.cli(&["status", "--workflow", "w"], 0)["runId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if crash {
+            driver.child.kill().unwrap();
+            driver.child.wait().unwrap();
+        }
+    }
+    let server = &rows("serve")[n - 1];
+    let client = &rows(if stopping { "export" } else { "ask" })[0];
+    let group = |row: &Value| Pid::from_raw(row["group"].as_i64().unwrap() as i32);
+    assert_ne!(group(server), group(client));
+    until(|| count("eof") == n && killpg(group(client), None) == Err(Errno::ESRCH));
+    assert_eq!(count("exited"), n - 1);
+    assert_eq!(killpg(group(server), None), Ok(()));
+    let invoked = count("invoked");
+    let resume = ["resume", "--run", &run];
+    let inspect = || s.cli(&["inspect", "--run", &run, "--attempt", &key], 0)["data"].take();
+    if crash {
+        s.cli(&resume, 3);
+        assert_eq!(inspect()["state"], "needsReconciliation");
+    }
+    let pending = inspect();
+    assert_ne!(pending["groupStopped"], true);
+    let status = s.cli(&["status", "--run", &run], 0);
+    assert_eq!(status["data"]["counts"]["active"], 1);
+    assert_eq!(status["data"]["counts"]["attempts"], n);
+    assert!(!root.join("acquired").exists());
+    assert_eq!(count("ask.calls"), 1);
+    assert_eq!(count("invoked"), invoked);
+
+    s.write("release-server", "");
+    if !crash {
+        driver.wait(3);
+    }
+    if let Some(stop) = stop {
+        stop.wait(0);
+    }
+    until(|| count("exited") == n && killpg(group(server), None) == Err(Errno::ESRCH));
+    if crash {
+        let receipt = attempt(&s, &run).join("pid");
+        let groups = fs::read(&receipt).unwrap();
+        fs::write(&receipt, b"1").unwrap();
+        s.cli(&resume, 1);
+        assert_ne!(inspect()["groupStopped"], true);
+        fs::write(receipt, groups).unwrap();
+        s.cli(&resume, 3);
+    }
+    let after = inspect();
+    assert_eq!(after["groupStopped"], true);
+    assert_ne!(after["decision"]["status"], "succeeded");
+    assert_eq!(count("invoked"), invoked);
+    assert_eq!(
+        s.cli(&["status", "--run", &run], 0)["data"]["counts"]["active"],
+        0
+    );
+    if stopping {
+        assert_eq!(after["programStart"], "notStarted");
+        let pending = s.cli(&resume, 3);
+        let request = pending["data"]["status"]["attention"][0]["requestId"]
+            .as_str()
+            .unwrap();
+        s.cli(&["answer", request, "--approve", "--run", &run], 0);
+        s.write("mode", "");
+        s.cli(&resume, 0);
+        let calls = rows("ask");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["task"]["request"]["attemptId"], "1:ask:3");
+        assert_eq!(count("export.calls"), 2);
+        assert_eq!(count("exited"), 3);
+    } else {
+        assert_eq!(after["programStart"], "confirmed");
+        assert_eq!(after["resultKnown"], false);
+        if !crash {
+            assert_eq!(after["stopReason"], "attempt_timeout");
+            assert_eq!(fs::read_to_string(root.join("acquired")).unwrap(), "free\n");
+        }
+    }
 }

@@ -146,7 +146,7 @@ outputs.count = { type = "integer" }
 
 В [report](../examples/article/workflows/report.toml) два агента передают заметки [вложенному автору](../examples/article/workflows/submission.toml). Два рецензента проверяют одну редакцию. Затем владелец разрешает экспорт.
 
-1. У `agent` укажите `executor` (`codex`, `claude` или `agy`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны.
+1. У `agent` укажите `executor` (`codex`, `claude`, `agy` или `opencode2`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны.
 2. У каждого рецензента задайте `check = true`, общий `inputs.subject` и булев выход `accepted`. Без `check` это обычный выход.
 3. У автора `maxRepairs = 1` разрешает один общий возврат со всеми замечаниями. После исправления все рецензенты проверяют новую версию заново. По умолчанию автоматических доработок нет.
 4. Поставьте шаг `approve` с операцией `approval` после всех проверок. Передайте вопрос через `inputs.question`, редакцию через `inputs.subject`. Для экспорта читайте `approve.subject`. При смене редакции нужно новое согласие.
@@ -230,6 +230,48 @@ uses = "summary@1"
 Проверьте план командой `autopilot plan --workflow overview --json`. Команда `autopilot simulate --workflow overview --json` остановится в ожидании результата с кодом 3. Обе команды работают без установки `agy`.
 
 Каждая попытка выполняет один ход в [потоковом режиме Antigravity](https://antigravity.google/docs/cli/headless/) со встроенным сервером. Для ответа на вопрос или доработки Autopilot передаёт ID назначенной беседы через `--conversation`. Если беседа недоступна или CLI возвращает другой ID, попытка завершается отказом. Autopilot не отправляет задание повторно в новую беседу. Сверьте `requestedSession` и `session` в `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`.
+
+#### OpenCode 2
+
+Добавьте команду `opencode2` в PATH и проверьте её через `opencode2 --version`. Заранее настройте доступ к модели и разрешения на действия в OpenCode. Для каждой попытки Autopilot запускает отдельный сервер на свободном локальном порту `127.0.0.1`. Автоматическое одобрение действий не включается.
+
+```toml
+# autopilot.toml
+version = 2
+
+[operations."review@1"]
+kind = "agent"
+executor = "opencode2"
+model = "acme/review"
+effort = "medium"
+instruction = "Проверь request.inputs.topic без правок и запиши вывод в outputs.text."
+inputs.topic = { type = "string" }
+outputs.text = { type = "string" }
+```
+
+```toml
+# workflows/opencode-review.toml
+version = 1
+
+[[nodes]]
+id = "docs"
+uses = "review@1"
+inputs.topic = { value = "Примеры в документации" }
+
+[[nodes]]
+id = "logic"
+uses = "review@1"
+effort = "high"
+inputs.topic = { value = "Переходы состояния" }
+```
+
+Посмотрите выбор каждого узла через `autopilot plan --workflow opencode-review --json`. Без программы и учётных данных можно также выполнить `autopilot simulate --workflow opencode-review --json`. Она остановится в ожидании результата с кодом 3.
+
+Условная модель `acme/review` наследуется обоими узлами. Вариант задавайте только в `effort`. Для него нужна модель в операции или узле. В TOML символ `#` запрещён в обоих полях. Адаптер сам добавит разделитель в аргумент `--model acme/review#high` для `logic`. Если оба поля пропущены, модель выбирает OpenCode.
+
+Схема ответа передаётся в задании. После генерации Autopilot проверяет весь текст последнего шага как один объект JSON с полем `response`. У ответа со статусом `completed` обязательны `outputs`, даже если это пустой объект. При ошибке автоматического запроса на исправление нет.
+
+До конца работы сохраняйте сессию и её рабочую папку. При продолжении после ответа владельца или для доработки Autopilot сверяет экспорт с ID сессии, каталогом и последним подтверждённым ходом узла. Если подтверждения нет, попытка останавливается до передачи задания. Причина и ID видны в `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`. Экспорт и отправка задания выполняются двумя вызовами CLI. Внешнее удаление или подмена сессии между вызовами остаются возможными.
 
 ### Срок программы
 

@@ -156,6 +156,7 @@ impl Runtime for Simulation {
         action: &crate::app::Action,
         site: &crate::app::Site,
         _admitted: std::time::Instant,
+        _: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), String> {
         self.submitted.push(action.attempt_id.clone());
         let request = protocol::request(&site.workspace, &self.run_id, action);

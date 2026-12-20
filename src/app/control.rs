@@ -706,13 +706,14 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let root = self.host.workspace()?;
+        let compile = |root| {
+            let catalog = self.host.catalog()?;
+            let plan = catalog.plan(root, &name, &input)?;
+            catalog.check_assignments(&plan)?;
+            plan.inspect_inputs()
+        };
         if !start {
-            return Ok(Reply::Plan(Box::new(
-                self.host
-                    .catalog()?
-                    .plan(root, &name, &input)?
-                    .inspect_inputs()?,
-            )));
+            return Ok(Reply::Plan(Box::new(compile(root)?)));
         }
 
         let (mut db, incoming) = self.open(Use::Create)?;
@@ -722,11 +723,7 @@ impl<H: Host> Operator<'_, H> {
             Selection::Direct(root.clone(), name.clone()),
             Use::Create,
         )?;
-        let plan = self
-            .host
-            .catalog()?
-            .plan(root, &name, &input)?
-            .inspect_inputs()?;
+        let plan = compile(root)?;
         if let Some((id, mut session)) = selected.current {
             if plan != session.plan {
                 return Err(Error::Request(format!("conflict with active run {id}")));
@@ -863,6 +860,7 @@ impl<H: Host> Operator<'_, H> {
                 }
                 other => other,
             })?;
+        catalog.check_assignments(&proposal.plan)?;
         proposal.plan = proposal.plan.inspect_inputs()?;
         let plan = &proposal.plan;
         let after = plan.queue.as_ref().unwrap();

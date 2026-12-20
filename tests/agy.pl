@@ -83,5 +83,5 @@ print "hidden-garbage\n" if $node eq "broken";
 step(5,state=>"DONE") if $node eq "late";
 exit 23 if $node eq "exit";
 if ($node eq "ask" && $answer) {
-    until (-e "finish-agy") { select undef,undef,undef,0.01 }
+    until (-e "finish-agent") { select undef,undef,undef,0.01 }
 }

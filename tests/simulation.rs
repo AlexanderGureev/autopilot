@@ -626,47 +626,68 @@ fn schemas() {
     assert_eq!(schemas["version"], 2);
 
     let guide = include_str!("../docs/guide.md");
-    for (file, schema) in [
-        ("autopilot.toml", "project"),
-        ("workflows/reviews.toml", "workflow"),
+    for (heading, name, executor, model) in [
+        (
+            "#### Модель и уровень рассуждения",
+            "reviews",
+            "codex",
+            "gpt-5.4",
+        ),
+        (
+            "#### OpenCode 2",
+            "opencode-review",
+            "opencode2",
+            "acme/review",
+        ),
     ] {
-        let marker = format!("```toml\n# {file}\n");
-        let (_, block) = guide.split_once(&marker).unwrap();
-        let (source, _) = block.split_once("\n```").unwrap();
-        validate(
-            &schemas[schema],
-            &toml::from_str::<serde_json::Value>(source).unwrap(),
-        );
-        dir.write(file, source);
-    }
-    let card = ["get", "operations", "review@1"];
-    settings(&dir.cli(&card, 0)["data"], Some("gpt-5.4"), Some("medium"));
-    let text = dir.start(&card).wait(0);
-    assert!(text.contains("gpt-5.4") && text.contains("medium"));
-    let args = ["plan", "--workflow", "reviews"];
-    let plan = dir.cli(&args, 0);
-    validate(&help["data"]["resultSchema"], &plan);
-    for (id, effort) in [("docs", "medium"), ("logic", "high")] {
-        settings(&plan["data"]["nodes"][id], Some("gpt-5.4"), Some(effort));
-    }
-    for view in [&args[..], &["plan", "--workflow", "reviews", "--graph"]] {
-        let text = dir.start(view).wait(0);
-        for (id, effort) in [("docs", "medium"), ("logic", "high")] {
-            assert!(
-                text.lines()
-                    .any(|line| line.contains(&format!("{id}  codex"))
-                        && line.contains("model = gpt-5.4")
-                        && line.contains(&format!("effort = {effort}"))),
-                "{text}"
+        let dir = Sandbox::new();
+        let guide = guide.split_once(heading).unwrap().1;
+        for (file, schema) in [
+            ("autopilot.toml", "project"),
+            (&*format!("workflows/{name}.toml"), "workflow"),
+        ] {
+            let marker = format!("```toml\n# {file}\n");
+            let (_, block) = guide.split_once(&marker).unwrap();
+            let (source, _) = block.split_once("\n```").unwrap();
+            validate(
+                &schemas[schema],
+                &toml::from_str::<serde_json::Value>(source).unwrap(),
             );
+            dir.write(file, source);
         }
-    }
-    let simulated = dir.cli(&["simulate", "--workflow", "reviews"], 3);
-    assert_eq!(simulated["data"]["plan"], plan["data"]);
-    let action = &simulated["data"]["waitingFor"]["action"];
-    let step = &plan["data"]["nodes"][action["nodeId"].as_str().unwrap()];
-    for field in ["model", "effort"] {
-        assert_eq!(action["assignment"]["operation"][field], step[field]);
+        let card = ["get", "operations", "review@1"];
+        settings(&dir.cli(&card, 0)["data"], Some(model), Some("medium"));
+        let text = dir.start(&card).wait(0);
+        assert!(text.contains(model) && text.contains("medium"));
+        let args = ["plan", "--workflow", name];
+        let plan = dir.cli(&args, 0);
+        validate(&help["data"]["resultSchema"], &plan);
+        for (id, effort) in [("docs", "medium"), ("logic", "high")] {
+            settings(&plan["data"]["nodes"][id], Some(model), Some(effort));
+        }
+        for view in [&args[..], &["plan", "--workflow", name, "--graph"]] {
+            let text = dir.start(view).wait(0);
+            for (id, effort) in [("docs", "medium"), ("logic", "high")] {
+                assert!(
+                    text.lines()
+                        .any(|line| line.contains(&format!("{id}  {executor}"))
+                            && line.contains(&format!("model = {model}"))
+                            && line.contains(&format!("effort = {effort}"))),
+                    "{text}"
+                );
+            }
+        }
+        let definition = &plan["data"]["definitions"]["review@1"];
+        assert_eq!(definition["executor"], executor);
+        settings(definition, Some(model), Some("medium"));
+        let simulated = dir.cli(&["simulate", "--workflow", name], 3);
+        assert_eq!(simulated["data"]["plan"], plan["data"]);
+        let action = &simulated["data"]["waitingFor"]["action"];
+        assert_eq!(action["assignment"]["operation"]["executor"], executor);
+        let step = &plan["data"]["nodes"][action["nodeId"].as_str().unwrap()];
+        for field in ["model", "effort"] {
+            assert_eq!(action["assignment"]["operation"][field], step[field]);
+        }
     }
 
     for project in ["examples/checks", "scenarios"] {
@@ -880,7 +901,90 @@ skill="ask"
     }
 }
 
+fn opencode_settings() {
+    let dir = Sandbox::new();
+    let project = r#"version=2
+[git]
+verify=["verify"]
+[operations."nested@1"]
+kind="workflow"
+workflow="child"
+[operations."other@1"]
+kind="agent"
+executor="claude"
+instruction="review"
+effort="Level"
+[operations."ask@1"]
+kind="agent"
+executor="opencode2"
+skill="ask"
+"#;
+    let graph = "version=1\n[[nodes]]\nid='request'\nuses='ask@1'";
+    let outer = "version=1\n[[nodes]]\nid='call'\nuses='nested@1'";
+    dir.write("workflows/child.toml", graph);
+    dir.write("workflows/graph.toml", outer);
+    dir.write("autopilot.toml", &format!("{project}effort='Custom'"));
+    let reject = |args: &[&str], parts: &[&str]| {
+        let error = dir.cli(args, 2);
+        assert_eq!(error["error"]["code"], "invalid_project");
+        let message = error["error"]["message"].as_str().unwrap();
+        for part in parts.iter().chain([&"opencode2"]) {
+            assert!(message.contains(part), "expected {part} in {message}");
+        }
+    };
+    for command in ["plan", "simulate", "run"] {
+        reject(
+            &[command, "--workflow", "graph"],
+            &[
+                "workflows/child.toml",
+                "call/request",
+                "ask@1",
+                "effort",
+                "model",
+            ],
+        );
+    }
+    dir.write("workflows/other.toml", &graph.replace("ask@1", "other@1"));
+    let other = dir.cli(&["plan", "--workflow", "other"], 0);
+    settings(&other["data"]["nodes"]["request"], None, Some("Level"));
+    dir.write(
+        "workflows/child.toml",
+        &format!("{graph}\nmodel='Provider/Unknown'"),
+    );
+    let plan = dir.cli(PLAN, 0);
+    settings(
+        &plan["data"]["nodes"]["call/request"],
+        Some("Provider/Unknown"),
+        Some("Custom"),
+    );
+
+    dir.write(
+        "autopilot.toml",
+        &format!("{project}model='acme/review#high'"),
+    );
+    let hint = [
+        "autopilot.toml",
+        "ask@1",
+        "model = \"acme/review\"",
+        "effort = \"high\"",
+    ];
+    reject(PLAN, &hint);
+    dir.write("workflows/child.toml", graph);
+    reject(PLAN, &hint);
+    dir.write(
+        "autopilot.toml",
+        &format!("{project}[implementation]\nexecutor='opencode2'\neffort='x#y'"),
+    );
+    reject(PLAN, &["autopilot.toml", "implementation", "effort", "#"]);
+    dir.write("autopilot.toml", project);
+    for field in ["model", "effort"] {
+        dir.write("workflows/child.toml", &format!("{graph}\n{field}='x#y'"));
+        reject(PLAN, &["child.toml", "request", field, "#"]);
+    }
+}
+
 fn compilation() {
+    opencode_settings();
     agent_settings();
     invalid_agent_settings();
     let dir = Sandbox::new();
@@ -2239,6 +2343,41 @@ elsif($args!~/diff|ls-files/){die $args}
     }
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
+    // The same virtual checkout also covers the optional Resolve phase.
+    let opencode = project
+        .replacen("executor = \"codex\"", "executor = \"opencode2\"", 2)
+        .replace("model='resolver'\n", "");
+    dir.write("autopilot.toml", &opencode);
+    dir.write(heavy, &workflow.replace("model='custom'", ""));
+    let card = dir.cli(&["get", "operations", "spec.author@1"], 0);
+    assert_eq!(card["data"]["executor"], "opencode2");
+    let add = ["add", "001", "--workflow", "implement-heavy", "--dry-run"];
+    let refusal = dir.cli(&add, 2);
+    assert_eq!(refusal["error"]["code"], "invalid_project");
+    let message = refusal["error"]["message"].as_str().unwrap();
+    for part in [
+        "implement-heavy.toml",
+        "J1/candidate",
+        "opencode2",
+        "project.resolve@1",
+        "model",
+        "effort",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    dir.write(heavy, &workflow);
+    let preview = dir.cli(&add, 0);
+    let checked = &preview["data"]["plan"];
+    assert_eq!(
+        checked["definitions"]["spec.author@1"]["executor"],
+        "opencode2"
+    );
+    settings(
+        &checked["nodes"]["J1/candidate"],
+        Some("custom"),
+        Some("deep"),
+    );
+    dir.write("autopilot.toml", &project);
     let listing = dir.cli(&["available"], 0);
     validate(
         &dir.cli(&["get", "available"], 0)["data"]["resultSchema"],

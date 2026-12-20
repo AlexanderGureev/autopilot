@@ -13,24 +13,49 @@ use crate::app::activity::{Activity, Batch, CallId, Entry};
 pub(crate) mod agy;
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod opencode2;
 
 pub(crate) type Provider = &'static dyn Adapter;
+
+pub(crate) struct Server {
+    pub args: &'static [&'static str],
+    pub password_env: &'static str,
+    pub connect: fn(&str, &Invocation, &str, &mut Vec<String>) -> io::Result<()>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Invocation {
     pub executor: String,
     settings: crate::app::AgentSettings,
     session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<protocol::TurnAddress>,
 }
 
 pub(crate) trait Adapter: Sync {
     fn program(&self) -> &'static str;
 
+    fn declaration(&self, _: &crate::app::AgentSettings) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn assignment(&self, _: &crate::app::AgentSettings) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn verify_previous_turn(&self) -> bool {
+        false
+    }
+
+    fn server(&self) -> Option<Server> {
+        None
+    }
+
     fn isolate(&self, cmd: &mut Command) {
         super::command::isolate(cmd);
     }
 
-    fn input(&self, task: Value) -> io::Result<Vec<u8>> {
+    fn input(&self, task: Value, _: &Map<Value>) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&task)?)
     }
 
@@ -122,6 +147,24 @@ fn help(provider: &dyn Adapter, program: &str, args: &[&str]) -> io::Result<Stri
     Ok(text)
 }
 
+fn choice(declaration: &str, expected: &str) -> bool {
+    // A later sentence or another option may mention an unrelated value.
+    let values = declaration.trim_start_matches([' ', '\t', '=']);
+    let values = values
+        .split("--")
+        .next()
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    let choices = values
+        .split_once('(')
+        .and_then(|(_, list)| list.split_once(')'))
+        .map(|(list, _)| list.trim_start_matches("choices:"))
+        .or_else(|| values.split_whitespace().next());
+    choices.is_some_and(|list| list.split([',', '|']).any(|v| v.trim() == expected))
+}
+
 fn supports<'a>(
     command: &str,
     text: &'a str,
@@ -181,6 +224,7 @@ impl dyn Adapter {
         action: &Action,
         folder: &Path,
         request: protocol::Request<'_>,
+        previous: impl FnOnce() -> Option<protocol::TurnAddress>,
     ) -> io::Result<(Command, Vec<u8>, Invocation)> {
         let def = &action.assignment;
         let Operation::Agent {
@@ -195,6 +239,13 @@ impl dyn Adapter {
             executor: executor.clone(),
             settings: settings.clone(),
             session: action.session.clone(),
+            previous: if action.session.is_some() && self.verify_previous_turn() {
+                Some(previous().ok_or_else(|| {
+                    io::Error::other(format!("{}: no confirmed previous turn", self.program()))
+                })?)
+            } else {
+                None
+            },
         };
         let mut cmd = Command::new(program);
         self.arguments(&mut cmd, folder, &call, &def.outputs)?;
@@ -206,7 +257,7 @@ impl dyn Adapter {
                 crate::app::Phase::Resolve=>json!({"target":w.target,"source":w.source,"candidate":w.candidate,"diagnostic":w.detail}),
                 _=>json!({"base":w.base})
             }),"request":request
-        }))?;
+        }), &def.outputs)?;
 
         Ok((cmd, bytes, call))
     }

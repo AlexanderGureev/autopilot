@@ -185,6 +185,92 @@ impl Entry {
     }
 }
 
+impl super::Catalog {
+    fn agent<'a>(&'a self, uses: &'a str) -> Option<(&'a str, &'a str)> {
+        let name = self
+            .definitions
+            .get(uses)?
+            .role
+            .and_then(|role| role.agent(self.config.integration.as_ref()))
+            .unwrap_or(uses);
+        let super::Operation::Agent { executor, .. } = &self.definitions[name].operation else {
+            return None;
+        };
+        Some((name, executor))
+    }
+
+    pub(crate) fn check_declarations(
+        &self,
+        check: impl Fn(&str, &super::AgentSettings) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(author) = &self.config.implementation {
+            check(&author.executor, &author.settings)
+                .map_err(|e| format!("autopilot.toml [implementation] {}: {e}", author.executor))?;
+        }
+        for (name, def) in &self.definitions {
+            if let super::Operation::Agent {
+                executor, settings, ..
+            } = &def.operation
+            {
+                check(executor, settings)
+                    .map_err(|e| format!("autopilot.toml operations.{name} {executor}: {e}"))?;
+            }
+        }
+        for (name, graph) in &self.graphs {
+            for node in &graph.source.nodes {
+                if let Some((_, executor)) = self.agent(&node.uses) {
+                    check(executor, &node.settings).map_err(|e| {
+                        format!("workflows/{name}.toml {} {executor}: {e}", node.id)
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Only the chosen plan has to supply a complete combination. In
+    // particular, an operation may leave the model to individual callers.
+    pub(crate) fn check_calls(
+        &self,
+        plan: &Plan,
+        check: impl Fn(&str, &super::AgentSettings) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (id, step) in &plan.nodes {
+            if step.internal_to.is_some() {
+                continue;
+            }
+            let Some((uses, executor)) = self.agent(&step.uses) else {
+                continue;
+            };
+            if let Err(e) = check(executor, &step.settings) {
+                let workflow = step
+                    .parent
+                    .as_ref()
+                    .and_then(|parent| {
+                        match &plan.definitions[&plan.nodes[parent].uses].operation {
+                            super::Operation::Workflow { workflow } => Some(workflow),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or(&plan.workflow);
+                let node = id.rsplit('/').next().unwrap();
+                let inherited = self.graphs[workflow].source.nodes.iter().any(|n| {
+                    n.id == node && n.settings.effort.is_none() && step.settings.effort.is_some()
+                });
+                let origin = if inherited {
+                    format!(" (effort from {uses})")
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "workflows/{workflow}.toml {id} {executor}: {e}{origin}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn executable(workspace: &str, uses: &str, program: &str) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;

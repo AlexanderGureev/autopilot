@@ -441,6 +441,7 @@ fn managed() {
     agents(&Sandbox::new());
     provider_options(&Sandbox::new());
     agy(&Sandbox::new());
+    opencode2();
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
 
@@ -823,12 +824,24 @@ print encode_json($_),"\n" for
 
 const AGY: &str = concat!(include_str!("common/provider.pl"), include_str!("agy.pl"));
 
-fn agy_calls(dir: &Sandbox, node: &str) -> Vec<Value> {
+fn provider_calls(dir: &Sandbox, node: &str) -> Vec<Value> {
     fs::read_to_string(dir.root.path().join(format!("{node}.calls")))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+// Start the observer only after the driver has acquired its lease and
+// delivered this turn. A concurrent status probe also tests that lease.
+fn wait_for_turn(dir: &Sandbox, count: usize) {
+    until(|| {
+        fs::read_to_string(dir.root.path().join("ask.calls"))
+            .unwrap()
+            .matches('\n')
+            .count()
+            == count
+    });
 }
 
 // The real CLI boundary includes the encoding of the nested request, exactly
@@ -893,18 +906,12 @@ inputs.topic={value="hidden-input \"A\"\nB"}
     let answer = "Use \"A\"\nthen B";
     dir.cli(&["answer", request, "--text", answer, "--run", id], 0);
     let driver = dir.start(&["resume", "--run", id, "--json"]);
-    until(|| {
-        fs::read_to_string(dir.root.path().join("ask.calls"))
-            .unwrap()
-            .matches('\n')
-            .count()
-            == 2
-    });
+    wait_for_turn(dir, 2);
     let pending = info("1:ask:2");
     assert_eq!(pending["requestedSession"], "chat-ask");
     assert_eq!(pending["session"]["status"], "pending");
     dir.write("send-init", "");
-    observation::agy(dir, id);
+    observation::agent(dir, id, "1:ask:2", true);
     driver.wait(0);
     let second = info("1:ask:2");
     assert_eq!(
@@ -918,9 +925,9 @@ inputs.topic={value="hidden-input \"A\"\nB"}
         40011
     );
     assert_eq!(second["decision"]["status"], "succeeded");
-    terminal::agy(dir, id);
+    terminal::agent(dir, id);
 
-    let calls = agy_calls(dir, "ask");
+    let calls = provider_calls(dir, "ask");
     assert_eq!(calls.len(), 2);
     for (i, call) in calls.iter().enumerate() {
         let task = &call["task"];
@@ -1024,7 +1031,7 @@ inputs.topic={value="hidden-input \"A\"\nB"}
     );
     let ok = dir.cli(&run(), 0);
     assert_eq!(ok["data"]["state"]["nodes"]["plain"]["status"], "succeeded");
-    let plain = agy_calls(dir, "plain");
+    let plain = provider_calls(dir, "plain");
     assert_eq!(plain[0]["argv"].as_array().unwrap().len(), 7);
     assert_eq!(plain[0]["task"]["assignment"]["skill"], "explain");
     dir.write(
@@ -1067,14 +1074,14 @@ effort="high"
             .unwrap()
             .contains("--conversation")
     );
-    assert_eq!(agy_calls(dir, "resume").len(), 1);
+    assert_eq!(provider_calls(dir, "resume").len(), 1);
     dir.cli(&["stop", "--abandon", "--run", id], 4);
     for (node, flag, value) in [
         ("model", "--model", "literal"),
         ("level", "--effort", "high"),
     ] {
         assert_eq!(
-            &agy_calls(dir, node)[0]["argv"].as_array().unwrap()[7..],
+            &provider_calls(dir, node)[0]["argv"].as_array().unwrap()[7..],
             &[flag, value]
         );
     }
@@ -1093,6 +1100,452 @@ const INVALID_AGENT_REPLIES: [(&str, &str); 2] = [
         r#"{"response":{"status":"completed","message":"ok"}}"#,
     ),
 ];
+
+const OPENCODE: &str = include_str!("opencode2.pl");
+
+fn open_code_project() -> Sandbox {
+    let dir = Sandbox::new();
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    install_provider(
+        &dir,
+        "opencode",
+        "#!/bin/sh\necho wrong > other-cli; exit 1\n",
+    );
+    install_provider(&dir, "opencode2", OPENCODE);
+    dir.write(
+        "autopilot.toml",
+        r#"version=2
+[execution]
+maxParallel=4
+maxRetries=1
+[resources]
+slot=1
+[operations."ask@1"]
+kind="agent"
+executor="opencode2"
+model="acme/review"
+effort="medium"
+instruction="review"
+inputs.topic={type="string"}
+outputs.text={type="string"}
+[operations."plain@1"]
+kind="agent"
+executor="opencode2"
+skill="review"
+"#,
+    );
+    dir.write(
+        "workflows/w.toml",
+        r#"version=1
+[[nodes]]
+id="ask"
+uses="ask@1"
+effort="high"
+resources=["slot"]
+inputs.topic={value="first line\nsecond line"}
+"#,
+    );
+    dir
+}
+
+fn open_code_answer(dir: &Sandbox, blocked: &Value) {
+    let request = blocked["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    dir.cli(
+        &[
+            "answer",
+            request,
+            "--text",
+            "Use A",
+            "--run",
+            blocked["runId"].as_str().unwrap(),
+        ],
+        0,
+    );
+}
+
+fn stopped_servers(dir: &Sandbox, count: usize) -> Vec<Value> {
+    let servers = provider_calls(dir, "serve");
+    assert_eq!(servers.len(), count);
+    for server in &servers {
+        let pid = Pid::from_raw(server["pid"].as_i64().unwrap() as i32);
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+        assert_eq!(
+            server["argv"],
+            json!(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
+        );
+        assert_eq!(
+            server["dir"],
+            json!(dir.root.path().canonicalize().unwrap())
+        );
+    }
+    assert!(!dir.root.path().join("other-cli").exists());
+    servers
+}
+
+fn open_code_turns() {
+    use sha2::{Digest, Sha256};
+    let dir = open_code_project();
+    let first = dir.cli(&["run", "--workflow", "w"], 3);
+    let id = first["runId"].as_str().unwrap();
+    assert!(!dir.root.path().join("export.calls").exists());
+    open_code_answer(&dir, &first);
+    dir.write("mode", "askAgain");
+    let second = dir.cli(&["resume", "--run", id], 3);
+    open_code_answer(&dir, &second);
+    dir.write("mode", "observe");
+    let third = dir.start(&["resume", "--run", id, "--json"]);
+    wait_for_turn(&dir, 3);
+    observation::agent(&dir, id, "1:ask:3", false);
+    let result = third.wait(0);
+    terminal::agent(&dir, id);
+
+    let servers = stopped_servers(&dir, 3);
+    let calls = provider_calls(&dir, "ask");
+    let exports = provider_calls(&dir, "export");
+    assert_eq!((calls.len(), exports.len()), (3, 2));
+    let mut passwords = std::collections::BTreeSet::new();
+    for (i, call) in calls.iter().enumerate() {
+        let server = &servers[i];
+        let url = server["url"].as_str().unwrap();
+        let digest = server["digest"].as_str().unwrap();
+        assert!(passwords.insert(digest));
+        assert_eq!(call["digest"], digest);
+        assert_ne!(call["group"], server["group"]);
+        let task = &call["task"];
+        let request = &task["request"];
+        assert_eq!(task["assignment"]["instruction"], "review");
+        assert!(
+            task["protocol"]
+                .as_str()
+                .unwrap()
+                .contains("responseSchema")
+        );
+        assert!(task["work"].is_null() && task["recovery"] == json!([]));
+        assert_eq!(request["inputs"]["topic"], "first line\nsecond line");
+        assert_eq!(request["runId"], id);
+        let key = format!("1:ask:{}", i + 1);
+        assert_eq!(request["attemptId"], key);
+        let schema = &task["responseSchema"];
+        validate(
+            schema,
+            &json!({"response":{"status":"blocked","message":"?"}}),
+        );
+        validate(
+            schema,
+            &json!({"response":{"status":"completed","message":"ok","outputs":{"text":"A"}}}),
+        );
+        let port = &schema["properties"]["response"]["anyOf"][0]["properties"]["outputs"];
+        assert_eq!(port["properties"], task["outputs"]);
+        assert_eq!(port["required"], json!(["text"]));
+
+        let mut args = vec![
+            "run",
+            "--server",
+            url,
+            "--format",
+            "json",
+            "--model",
+            "acme/review#high",
+        ];
+        let info = dir.cli(&["inspect", "--run", id, "--attempt", &key], 0)["data"].take();
+        assert_eq!(
+            info["site"]["program"],
+            json!(dir.root.path().join("no-tools/opencode2"))
+        );
+        assert_eq!(info["session"], "ses_ask");
+        assert_eq!(info["groupStopped"], true);
+        if i == 0 {
+            assert_eq!(info["requestedSession"], Value::Null);
+            assert!(request.get("answer").is_none());
+        } else {
+            let export = &exports[i - 1];
+            assert_eq!(
+                export["argv"],
+                json!(["session", "export", "ses_ask", "--server", url])
+            );
+            assert_eq!(export["digest"], digest);
+            assert_eq!(export["dir"], server["dir"]);
+            assert_eq!(export["group"], call["group"]);
+            assert_eq!(info["requestedSession"], "ses_ask");
+            assert_eq!(request["answer"], "Use A");
+            assert!(request["requestId"].is_string());
+            args.extend(["--session", "ses_ask"]);
+        }
+        assert_eq!(call["argv"], json!(args));
+        if i == 2 {
+            assert_eq!(
+                info["outcome"]["outputs"]["text"].as_str().unwrap().len(),
+                40011
+            );
+        }
+    }
+    // The fixture records only digests. Check all the persisted streams,
+    // launcher receipts and public history for a leaked environment value.
+    let clean = |bytes: &[u8]| {
+        for token in bytes
+            .split(|b| !b.is_ascii_hexdigit())
+            .filter(|s| s.len() == 64)
+        {
+            let mut hash = String::new();
+            for byte in Sha256::digest(token) {
+                use std::fmt::Write;
+                write!(hash, "{byte:02x}").unwrap();
+            }
+            assert!(!passwords.contains(hash.as_str()), "server password leaked");
+        }
+    };
+    clean(result.as_bytes());
+    let attempts = dir
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(id)
+        .join("attempts");
+    for attempt in fs::read_dir(attempts).unwrap() {
+        for file in fs::read_dir(attempt.unwrap().path()).unwrap() {
+            let bytes = fs::read(file.unwrap().path()).unwrap();
+            clean(&bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("hidden-stderr") && !text.contains("hidden-transcript"));
+        }
+    }
+}
+
+fn open_code_history() {
+    for case in [
+        "stale",
+        "open",
+        "failed",
+        "interrupted",
+        "idleError",
+        "exportError",
+        "twoExports",
+        "lostDescendant",
+        "asInfo",
+        "asUser",
+        "asAssistant",
+        "asIdle",
+        "otherId",
+        "otherDir",
+        "empty",
+        "otherNode",
+        "unanswered",
+        "changed",
+        "noSession",
+        "noExport",
+    ] {
+        let dir = open_code_project();
+        let first = dir.cli(&["run", "--workflow", "w"], 3);
+        let id = first["runId"].as_str().unwrap();
+        open_code_answer(&dir, &first);
+        let previous = if case == "stale" {
+            dir.write("mode", "askAgain");
+            let second = dir.cli(&["resume", "--run", id], 3);
+            open_code_answer(&dir, &second);
+            2
+        } else {
+            1
+        };
+        dir.write("mode", case);
+        match case {
+            "noSession" => install_provider(
+                &dir,
+                "opencode2",
+                &OPENCODE.replace("--session, -s", "--other, -s"),
+            ),
+            "noExport" => install_provider(
+                &dir,
+                "opencode2",
+                &OPENCODE.replace("--server string\\n", "--other string\\n"),
+            ),
+            _ => {}
+        }
+        let failed = dir.cli(&["resume", "--run", id], 1);
+        let why = failed["data"]["state"]["nodes"]["ask"]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            why.contains("opencode2") && !why.contains("hidden-"),
+            "{case}: {why}"
+        );
+        let sent = case == "changed";
+        let probed = !matches!(case, "noSession" | "noExport");
+        let key = format!("1:ask:{}", previous + 1);
+        let info = dir.cli(&["inspect", "--run", id, "--attempt", &key], 0)["data"].take();
+        assert_eq!(
+            info["programStart"],
+            if sent { "confirmed" } else { "notStarted" },
+            "{case}"
+        );
+        assert_eq!(info["groupStopped"], true);
+        assert_eq!(
+            provider_calls(&dir, "ask").len(),
+            previous + usize::from(sent),
+            "{case}"
+        );
+        if probed {
+            assert_eq!(provider_calls(&dir, "export").len(), previous, "{case}");
+        }
+        stopped_servers(&dir, previous + usize::from(probed));
+    }
+}
+
+fn open_code_refusals() {
+    let run = ["run", "--workflow", "w"];
+    let missing = open_code_project();
+    fs::remove_file(missing.root.path().join("no-tools/opencode2")).unwrap();
+    let error = missing.cli(&run, 1);
+    assert_eq!(error["error"]["code"], "missing_tool");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("opencode2")
+    );
+    assert!(!missing.root.path().join("other-cli").exists());
+
+    for (old, new, flag) in [
+        ("--stdio\\n", "--no-stdio\\n", "--stdio"),
+        ("--model, -m", "--other, -m", "--model"),
+        (
+            "default, json)",
+            "default). For json use --other",
+            "--format json",
+        ),
+    ] {
+        let dir = open_code_project();
+        install_provider(&dir, "opencode2", &OPENCODE.replace(old, new));
+        let error = dir.cli(&run, 1);
+        let why = error["data"]["state"]["nodes"]["ask"]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(why.contains("opencode2") && why.contains(flag), "{why}");
+        assert!(!dir.root.path().join("ask.calls").exists());
+        assert!(!dir.root.path().join("serve.calls").exists());
+    }
+    for mode in [
+        "serverError",
+        "rejected",
+        "http://localhost:1234",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://user@127.0.0.1:1234",
+        "http://127.0.0.1:1234/x",
+        "http://127.0.0.1:1234/?q",
+        "http://127.0.0.1:1234#fragment",
+    ] {
+        let dir = open_code_project();
+        dir.write(
+            if mode.starts_with("http") {
+                "url"
+            } else {
+                "mode"
+            },
+            mode,
+        );
+        let failed = dir.cli(&run, 1);
+        let reason = failed["data"]["state"]["nodes"]["ask"]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains("opencode2") && !reason.contains("hidden-"),
+            "{reason}"
+        );
+        stopped_servers(&dir, 1);
+        if mode == "rejected" {
+            assert_eq!(provider_calls(&dir, "ask").len(), 1);
+            assert!(reason.contains("23"));
+        } else {
+            assert!(!dir.root.path().join("ask.calls").exists());
+        }
+    }
+}
+
+fn open_code_events() {
+    let dir = open_code_project();
+    let mut graph = "version=1\n".to_owned();
+    for (name, raw) in INVALID_AGENT_REPLIES {
+        dir.write(&format!("{name}.reply"), raw);
+    }
+    let cases = [
+        "noFinish",
+        "reusedStep",
+        "leak",
+        "splitLeak",
+        "model",
+        "noText",
+        "tool",
+        "twice",
+        "prose",
+        "truncated",
+        "length",
+        "duplicate",
+        "wrongPart",
+        "emptyId",
+        "foreign",
+        "error",
+        "broken",
+        "exit",
+    ];
+    let names = cases
+        .into_iter()
+        .chain(INVALID_AGENT_REPLIES.map(|(name, _)| name));
+    for node in names.clone() {
+        graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='plain@1'\n"));
+        if node == "model" {
+            graph.push_str("model='Acme/$future'\n");
+        }
+    }
+    dir.write("workflows/events.toml", &graph);
+    let failed = dir.cli(&["run", "--workflow", "events"], 1);
+    stopped_servers(&dir, names.clone().count());
+    for name in names {
+        let node = &failed["data"]["state"]["nodes"][name];
+        let calls = provider_calls(&dir, name);
+        assert_eq!(calls.len(), 1);
+        let argv = calls[0]["argv"].as_array().unwrap();
+        assert_eq!(calls[0]["task"]["assignment"]["skill"], "review");
+        match name {
+            "noFinish" => {
+                assert_eq!(node["status"], "succeeded", "{node}");
+                assert_eq!(argv.len(), 5);
+            }
+            "model" => {
+                assert_eq!(node["status"], "succeeded", "{node}");
+                assert_eq!(&argv[5..], &[json!("--model"), json!("Acme/$future")]);
+            }
+            _ => {
+                assert_eq!(node["status"], "failed", "{name}: {node}");
+                let why = node["reason"].as_str().unwrap();
+                assert!(
+                    why.contains("opencode2") && !why.contains("hidden-"),
+                    "{name}: {why}"
+                );
+            }
+        }
+    }
+    let logs = dir.cli(
+        &[
+            "logs",
+            "1",
+            "--run",
+            failed["runId"].as_str().unwrap(),
+            "--tail",
+            "200",
+        ],
+        0,
+    );
+    assert!(!logs.to_string().contains("hidden-"));
+}
+
+fn opencode2() {
+    open_code_turns();
+    open_code_history();
+    open_code_refusals();
+    open_code_events();
+}
 
 fn invalid_agy(dir: &Sandbox) {
     install_provider(dir, "agy", AGY);
@@ -1176,7 +1629,7 @@ fn invalid_agy(dir: &Sandbox) {
     }
     let failed = dir.cli(&["resume", "--run", id], 1);
     for node in ["changed", "lost"] {
-        assert_eq!(agy_calls(dir, node).len(), 2);
+        assert_eq!(provider_calls(dir, node).len(), 2);
         let reason = failed["data"]["state"]["nodes"][node]["reason"]
             .as_str()
             .unwrap();

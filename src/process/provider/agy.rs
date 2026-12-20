@@ -15,24 +15,6 @@ fn options(call: &Invocation) -> impl Iterator<Item = (&'static str, &str)> {
     .filter_map(|(flag, value)| Some((flag, value.as_deref()?)))
 }
 
-fn supports_stream(declaration: &str) -> bool {
-    // The rest of the input description can also discuss stream-json output.
-    let values = declaration.trim_start_matches([' ', '\t', '=']);
-    let values = values
-        .split("--")
-        .next()
-        .unwrap()
-        .split('.')
-        .next()
-        .unwrap();
-    let choices = values
-        .split_once('(')
-        .and_then(|(_, list)| list.split_once(')'))
-        .map(|(list, _)| list)
-        .or_else(|| values.split_whitespace().next());
-    choices.is_some_and(|list| list.split([',', '|']).any(|v| v.trim() == "stream-json"))
-}
-
 impl Adapter for Agy {
     fn program(&self) -> &'static str {
         "agy"
@@ -71,7 +53,7 @@ impl Adapter for Agy {
         let text = help(self, program, &[])?;
         let declared = supports(program, &text, &flags)?;
         for flag in ["--input-format", "--output-format"] {
-            if !supports_stream(&declared[flag][flag.len()..]) {
+            if !super::choice(&declared[flag][flag.len()..], "stream-json") {
                 return Err(io::Error::other(format!(
                     "{program} missing capability {flag} stream-json"
                 )));
@@ -80,7 +62,7 @@ impl Adapter for Agy {
         Ok(())
     }
 
-    fn input(&self, task: Value) -> io::Result<Vec<u8>> {
+    fn input(&self, task: Value, _: &Map<Value>) -> io::Result<Vec<u8>> {
         let mut line = serde_json::to_vec(&json!({
             "event": "user", "message": {"content": task.to_string()}
         }))?;
@@ -129,7 +111,7 @@ impl Adapter for Agy {
                 if name.is_none() && step["step_type"] != "tool" {
                     return;
                 }
-                let id = Some(CallId::Step(index));
+                let id = Some(CallId::Step(index.to_string()));
                 match (step["state"].as_str(), name) {
                     (Some("ACTIVE"), Some(name)) => entries.push(Activity::Tool {
                         id,

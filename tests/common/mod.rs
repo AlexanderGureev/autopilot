@@ -61,6 +61,7 @@ impl Sandbox {
             .env("TMPDIR", self.root.path())
             .env("USER", "autopilot-fixture")
             .env("TEST_SECRET", "never-record-901487")
+            .env("OPENCODE_PASSWORD", "never-record-901487")
             .current_dir(self.root.path())
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().unwrap())

@@ -479,16 +479,16 @@ inputs.subject={from="draft.draft"}
 
 // Wait for a real subscription, then for its report of the oversized record.
 // Neither marker depends on a delay between the pipe and the journal commit.
-pub(super) fn agy(dir: &Sandbox, id: &str) {
+pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) {
     use std::io::{BufRead, BufReader, Read};
 
-    let key = "1:ask:2";
+    let tail = if hidden_stderr { "0" } else { "1" };
     until(|| {
         let status = dir.cli(&["status", "--run", id], 0);
         let executor = &status["data"]["executors"][0];
         executor["attemptId"] == key
             && executor["current"]["kind"] == "tool"
-            && executor["notice"].is_string()
+            && (!hidden_stderr || executor["notice"].is_string())
     });
     let detail = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
     assert_eq!(detail["data"]["current"]["callId"], "2");
@@ -497,7 +497,7 @@ pub(super) fn agy(dir: &Sandbox, id: &str) {
         dir,
         id,
         "logs",
-        &["--attempt", key, "--tail", "0", "--follow", "--json"],
+        &["--attempt", key, "--tail", tail, "--follow", "--json"],
     )
     .stdout(Stdio::piped())
     .spawn()
@@ -505,7 +505,10 @@ pub(super) fn agy(dir: &Sandbox, id: &str) {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut text = String::new();
     reader.read_line(&mut text).unwrap();
-    assert_eq!(rows(&text)[0]["kind"], "notice");
+    assert_eq!(
+        rows(&text)[0]["kind"],
+        if hidden_stderr { "notice" } else { "tool" }
+    );
     dir.write("send-result", "");
     while !text.contains("Длинная запись пропущена") {
         assert_ne!(reader.read_line(&mut text).unwrap(), 0, "{text}");
@@ -517,7 +520,7 @@ pub(super) fn agy(dir: &Sandbox, id: &str) {
             "{current}"
         );
     }
-    dir.write("finish-agy", "");
+    dir.write("finish-agent", "");
     reader.read_to_string(&mut text).unwrap();
     assert!(child.wait().unwrap().success());
     let history = logs("30");

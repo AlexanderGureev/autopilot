@@ -20,7 +20,7 @@ pub(crate) enum Range {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CallId {
     Opaque(String),
-    Step(u64),
+    Step(String),
 }
 
 pub(crate) enum Activity {
@@ -221,8 +221,7 @@ impl Entry {
             kind: m.kind,
             success: m.success,
             call_id: call_id.map(|id| match id {
-                CallId::Opaque(id) => id.clone(),
-                CallId::Step(n) => n.to_string(),
+                CallId::Opaque(id) | CallId::Step(id) => id.clone(),
             }),
             reason,
             line,

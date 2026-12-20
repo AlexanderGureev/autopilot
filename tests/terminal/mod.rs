@@ -850,7 +850,7 @@ pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
     screen.finish(0);
 }
 
-pub(super) fn agy(dir: &Sandbox, id: &str) {
+pub(super) fn agent(dir: &Sandbox, id: &str) {
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("Сессия");
     watch.input.write_all(b"\r").unwrap();

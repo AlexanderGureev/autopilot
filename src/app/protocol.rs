@@ -5,6 +5,16 @@ use serde_json::Value;
 
 pub(crate) const RESPONSE: usize = 8 * 1024 * 1024;
 
+// Only this address crosses the private launcher boundary for a resume check.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnAddress {
+    pub run_id: String,
+    pub job_id: String,
+    pub node_id: String,
+    pub attempt_id: String,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(extend("not"={"required":["answer","repair"]}))]
