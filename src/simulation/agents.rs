@@ -18,10 +18,14 @@ macro_rules! require {
 }
 
 fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
+    plan_with_retries(slots, limit, 1)
+}
+
+fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan, String> {
     Catalog::read(
         &PROJECT.replace(
             "maxParallel = 2",
-            &format!("maxParallel = {slots}\nmaxRetries = 1"),
+            &format!("maxParallel = {slots}\nmaxRetries = {retries}"),
         ),
         &Map::from([
             ("report".into(), REPORT.into()),
@@ -556,6 +560,107 @@ fn temporary() -> Outcome {
     }
 }
 
+// Attempt numbers follow the recorded Start actions. Admission and spending
+// a retry are separate observations, including after driver recovery.
+fn check_turn(
+    s: &Session,
+    node: &str,
+    issued: usize,
+    admitted: &[usize],
+    retries: usize,
+) -> Result<(), String> {
+    let attempts = s.step(node).attempts;
+    let ids: Vec<_> = attempts.iter().map(|a| &a.action.attempt_id).collect();
+    let actual: Vec<_> = s
+        .history
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::Admit { attempt_id, .. } => {
+                ids.iter().position(|id| *id == attempt_id).map(|i| i + 1)
+            }
+            _ => None,
+        })
+        .collect();
+    let spent = s.state.retries().get(node).copied().unwrap_or_default();
+    if ids.len() != issued
+        || actual != admitted
+        || spent != retries
+        || attempts.iter().enumerate().any(|(i, a)| {
+            ids[..i].contains(&ids[i])
+                || a.action.inputs != attempts[0].action.inputs
+                || a.action.turn != attempts[0].action.turn
+        })
+    {
+        return Err(format!(
+            "INV-021: {node} maxRetries {}, expected {issued} distinct assignments for the same turn and inputs, admissions {admitted:?}, retries {retries}, got {ids:?}, admissions {actual:?}, retries {spent}",
+            s.plan.execution.max_retries
+        ));
+    }
+    Ok(())
+}
+
+fn no_launch(s: &Session, id: &str) -> Result<(), String> {
+    use crate::app::{Intent, ProgramStart};
+    let releases = s
+        .history
+        .iter()
+        .filter(|r| {
+            matches!(&r.event,
+                Event::Reconciled {attempt_id, outcome: Outcome::Unstarted {..}, diagnostics}
+                if attempt_id == id && diagnostics.program_start == Some(ProgramStart::NotStarted)
+            )
+        })
+        .count();
+    let stopped = s
+        .history
+        .iter()
+        .flat_map(|r| &r.actions)
+        .any(|intent| matches!(intent, Intent::Stop {attempt_id} if attempt_id == id));
+    if releases != 1
+        || stopped
+        || s.state.pending(id)
+        || s.state.running().any(|a| a == id)
+        || !matches!(s.state.receipt(id), Some((Outcome::Unstarted {..}, d)) if d.program_start == Some(ProgramStart::NotStarted))
+    {
+        return Err(format!(
+            "INV-021: expected one release of unadmitted {id} without Stop, got {releases} releases, stop {stopped}, receipt {:?}",
+            s.state.receipt(id)
+        ));
+    }
+    Ok(())
+}
+
+fn launch_limits() -> Result<(), String> {
+    for (limit, failure) in [
+        (0, temporary()),
+        (
+            1,
+            Outcome::Unstarted {
+                message: "permanent launch failure".into(),
+                temporary: false,
+            },
+        ),
+    ] {
+        let mut s = Session::new(plan_with_retries(2, 1, limit)?);
+        send(
+            &mut s,
+            Event::Begin {
+                run_id: "simulation".into(),
+            },
+        )?;
+        respond(&mut s, "left", failure)?;
+        check_turn(&s, "left", 1, &[1], 0)?;
+        require!(matches!(
+            s.state.status("left"),
+            Some(crate::app::Status::Failed { .. })
+        ));
+        restart(&mut s)?;
+        resume(&mut s)?;
+        check_turn(&s, "left", 1, &[1], 0)?;
+    }
+    Ok(())
+}
+
 fn admission() -> Result<(), String> {
     use super::{BeforeAdmission, Memory, Simulation, Storage};
     use crate::app::{Error, Status};
@@ -589,7 +694,30 @@ fn admission() -> Result<(), String> {
             require!(pending["executors"][0]["durationMs"] == 0);
         }
         require!(restored.state.unknown().is_empty());
+        for node in ["left", "right"] {
+            check_turn(&restored, node, 1, &[], 0)?;
+            let original = &restored.state.latest(node).unwrap().attempt_id;
+            if paused || failed {
+                require!(
+                    restored.state.pending(original) && restored.state.receipt(original).is_none()
+                );
+            } else {
+                no_launch(&restored, original)?;
+            }
+        }
+
         restored.execute(&mut runtime, &mut db.journal(), id, Event::Resume)?;
+        for node in ["left", "right"] {
+            if paused {
+                check_turn(&restored, node, 1, &[1], 0)?;
+            } else {
+                check_turn(&restored, node, 2, &[2], 0)?;
+                no_launch(
+                    &restored,
+                    &restored.step(node).attempts[0].action.attempt_id,
+                )?;
+            }
+        }
         require!(runtime.submitted.len() == 2);
         require!(runtime.submitted.contains(&first) == paused);
         restored.replay()?;
@@ -645,6 +773,7 @@ fn admission() -> Result<(), String> {
 }
 
 pub(super) fn recovery(seed: u64) -> Result<Session, String> {
+    launch_limits()?;
     admission()?;
     changed_path()?;
     let mut s = Session::new(plan(2, 1)?);
@@ -676,10 +805,18 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
         2,
     )?;
     require!(s.state.paused() && s.state.attempts()["left"] == 1);
+    check_turn(&s, "left", 1, &[1], 0)?;
+    restart(&mut s)?;
+    resume(&mut s)?;
+    check_turn(&s, "left", 2, &[1, 2], 1)?;
+
+    respond(&mut s, "right", temporary())?;
+    check_turn(&s, "right", 2, &[1, 2], 1)?;
+    send(&mut s, Event::Pause)?;
+    restart(&mut s)?;
     resume(&mut s)?;
     respond(&mut s, "right", temporary())?;
-    restart(&mut s)?;
-    respond(&mut s, "right", temporary())?;
+    check_turn(&s, "right", 2, &[1, 2], 1)?;
     require!(
         s.wait("r", true, true, 0, None)
             .map(|(code, data)| (code, serde_json::json!(data)))
@@ -724,8 +861,28 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     resume(&mut s)?;
     decide(&mut s, "right", Answer::Approve)?;
     resume(&mut s)?;
+    check_turn(&s, "right", 3, &[1, 2, 3], 1)?;
     finish(&mut s, "right", json!({"notes":"ready"}))?;
     let attempt_id = action(&s, AUTHOR)?.attempt_id.clone();
+
+    let mut expired = Session::restore(s.plan.clone(), s.history.clone())?;
+    let mut expired_db = super::Memory::snapshot(&expired);
+    expired.apply(
+        &mut expired_db.journal(),
+        "simulation",
+        Event::AttemptTimeout {
+            attempt_id: attempt_id.clone(),
+            elapsed_ms: 1000,
+        },
+        expired.time() + 1000,
+    )?;
+    // Even proof of a temporary refusal cannot turn an expired attempt into an automatic retry.
+    respond(&mut expired, AUTHOR, temporary())?;
+    resume(&mut expired)?;
+    check_turn(&expired, AUTHOR, 1, &[1], 0)?;
+    require!(expired.state.expired(&attempt_id) && expired.state.finished());
+    expired.replay()?;
+
     let unknown = Event::Reconciled {
         attempt_id,
         outcome: Outcome::Unknown {
@@ -734,6 +891,7 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
         diagnostics: super::stopped(),
     };
     send(&mut s, unknown.clone())?;
+    check_turn(&s, AUTHOR, 1, &[1], 0)?;
     decide(&mut s, AUTHOR, Answer::Reject)?;
     resume(&mut s)?;
     decide(&mut s, AUTHOR, Answer::Approve)?;
@@ -745,6 +903,7 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     let mut db = super::Memory::snapshot(&s);
     s.execute(&mut runtime, &mut db.journal(), "simulation", Event::Resume)?;
     require!(s.state.attempts()[AUTHOR] == 2);
+    check_turn(&s, AUTHOR, 2, &[1, 2], 0)?;
 
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
@@ -2165,6 +2324,48 @@ pub(super) fn lifecycle(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
+fn lost_before_admission(s: &Session) -> Result<(), String> {
+    use super::{BeforeAdmission, Memory, Simulation, Storage, site};
+    use crate::app::{Error, Mode};
+
+    let run = "lease";
+    let mut db = Memory::snapshot(s);
+    let mut driver = Simulation::default();
+    db.before_admission = Some(BeforeAdmission::Failure);
+    let mut prior = db.read(run)?;
+    let result = prior.execute(&mut driver, &mut db.journal(), run, Event::Resume);
+    require!(matches!(result, Err(Error::Storage(_))) && driver.submitted.is_empty());
+
+    let mut restored = db.read(run)?;
+    check_turn(&restored, "left", 2, &[1], 0)?;
+    let second = action(&restored, "left")?;
+    let id = second.attempt_id.clone();
+    let late = Event::Admit {
+        attempt_id: id.clone(),
+        site: site(&restored.plan, second),
+    };
+    require!(restored.state.mode() == Mode::Normal && restored.state.pending(&id));
+
+    let mut replacement = Simulation::default();
+    restored.execute(&mut replacement, &mut db.journal(), run, Event::Resume)?;
+    check_turn(&restored, "left", 3, &[1, 3], 0)?;
+    no_launch(&restored, &id)?;
+    let step = restored.step("left");
+    let [question] = step.questions.as_slice() else {
+        return Err("INV-021: expected a single question before recovery".into());
+    };
+    require!(matches!(
+        question.resolution(&restored),
+        Some((_, Some(Answer::Approve)))
+    ));
+    let third = action(&restored, "left")?;
+    require!(replacement.submitted == [third.attempt_id.clone()]);
+    let count = restored.history.len();
+    let result = restored.apply(&mut db.journal(), run, late, restored.time());
+    require!(matches!(result, Err(Error::Request(_))) && restored.history.len() == count);
+    restored.replay()
+}
+
 fn release_before_retry(seed: u64) -> Result<(), String> {
     use crate::app::{ProgramStart, Status};
 
@@ -2239,6 +2440,7 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
 
     finish(&mut s, "right", json!({"notes":"independent"}))?;
     send(&mut s, released)?;
+    lost_before_admission(&s)?;
     resume(&mut s)?;
     let repeated = action(&s, "left")?.attempt_id.clone();
     require!(id != repeated && s.state.retries().is_empty());
@@ -2259,6 +2461,7 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
         matches!(s.state.status("left"),Some(Status::Failed{reason}) if reason=="command refused")
     );
     require!(s.state.unknown().is_empty() && s.state.requests().is_empty());
+    check_turn(&s, "left", 2, &[1, 2], 0)?;
     require!(s.step("right").attempts.len() == 1);
     let failure =
         serde_json::json!(s.inspect_attempt(&s.attempt(&repeated)?, "lease", true, s.time()));
@@ -2318,7 +2521,7 @@ fn stopped_repair() -> Result<(), String> {
             message: "missing session".into(),
         },
     )?;
-    require!(action(&lost, AUTHOR)?.session.is_none());
+    require!(action(&lost, AUTHOR)?.session.is_none() && lost.state.retries().is_empty());
     respond(
         &mut lost,
         AUTHOR,

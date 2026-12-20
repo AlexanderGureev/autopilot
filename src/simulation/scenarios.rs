@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::model_checking::{admission, cancel, resources, retry};
+use super::model_checking::{admission, cancel, resources, retry, timeout};
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
@@ -102,6 +102,14 @@ const SCENARIOS: &[(&str, Scenario)] = &[
                 .map_err(|_| "expected resources plan, got fixture error".into())
                 .and_then(|(sim, session)| resources::run(&sim.run_id, session))
                 .map_err(resources::mismatch)
+        }),
+    ),
+    (
+        timeout::NAME,
+        Check(|seed| {
+            graph(timeout::NAME, "protocol", seed)
+                .map_err(|_| "expected protocol plan and replies, got fixture error".into())
+                .and_then(|(sim, session)| timeout::run(sim, session))
         }),
     ),
     ("parallel-failure", Graph("parallel-join")),
@@ -279,6 +287,7 @@ fn fixture(
     let graph = files.get_mut(workflow).unwrap();
 
     match name {
+        timeout::NAME => graph.push_str("\ntimeout = '1s'\n"),
         "numeric-chain" => {
             let mut predecessor = "first".to_owned();
 

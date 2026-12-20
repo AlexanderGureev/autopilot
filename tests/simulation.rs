@@ -1033,6 +1033,7 @@ const ADMISSION: &str = "model-check-admission";
 const RETRY: &str = "model-check-retry";
 const RESOURCES: &str = "model-check-resources";
 const CANCEL: &str = "model-check-cancel";
+const TIMEOUT: &str = "model-check-timeout";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
@@ -1068,6 +1069,8 @@ fn invariants(scenarios: &[serde_json::Value]) {
                 "parallel-review",
             ],
         ),
+        (19, 20, Some(TIMEOUT), &[]),
+        (21, 21, None, &["recovery", "engine-state"]),
     ] {
         let coverage = match (model, simulation) {
             (Some(_), []) => "Model Checked",
@@ -1119,11 +1122,15 @@ fn invariants(scenarios: &[serde_json::Value]) {
     }
 }
 
-fn model_history<'a>(data: &'a serde_json::Value, events: &[&str]) -> &'a [serde_json::Value] {
+fn model_history<'a>(
+    data: &'a serde_json::Value,
+    tick_ms: usize,
+    events: &[&str],
+) -> &'a [serde_json::Value] {
     let history = data["history"].as_array().unwrap();
     assert_eq!(history.len(), events.len());
     for (time, event) in events.iter().enumerate() {
-        assert_eq!(history[time]["time"], time);
+        assert_eq!(history[time]["time"], time * tick_ms);
         assert_eq!(history[time]["event"]["type"], *event);
     }
     history
@@ -1133,6 +1140,7 @@ fn admission_report(data: &serde_json::Value) {
     assert_eq!(data["plan"]["workflow"], "parallel-join");
     let history = model_history(
         data,
+        1,
         &[
             "begin", "pause", "resume", "admit", "admit", "finished", "finished",
         ],
@@ -1176,6 +1184,7 @@ fn retry_report(data: &serde_json::Value) {
     assert_eq!(data["plan"]["workflow"], "protocol");
     let history = model_history(
         data,
+        1,
         &[
             "begin",
             "admit",
@@ -1216,7 +1225,10 @@ fn retry_report(data: &serde_json::Value) {
     assert!(history[3]["event"]["requestId"].is_string());
     assert_eq!(history[4]["event"], history[2]["event"]);
 
-    let last = &history[7];
+    protocol_result(data, &history[7]);
+}
+
+fn protocol_result(data: &serde_json::Value, last: &serde_json::Value) {
     assert_eq!(last["event"]["outcome"]["status"], "completed");
     let node = &last["changes"]["one"];
     assert_eq!(node["status"], "succeeded");
@@ -1236,6 +1248,7 @@ fn resources_report(data: &serde_json::Value) {
     assert_eq!(plan["resources"]["gpu"], 1);
     let history = model_history(
         data,
+        1,
         &[
             "begin",
             "admit",
@@ -1307,7 +1320,7 @@ fn resources_report(data: &serde_json::Value) {
 }
 
 fn cancel_report(data: &serde_json::Value) {
-    let history = model_history(data, &["revise", "begin", "admit", "cancel", "finished"]);
+    let history = model_history(data, 1, &["revise", "begin", "admit", "cancel", "finished"]);
     let plan = &data["plan"];
     assert_eq!(plan["execution"]["queueWorkspace"], "local");
     assert_eq!(plan["queue"]["revision"], 1);
@@ -1328,6 +1341,73 @@ fn cancel_report(data: &serde_json::Value) {
     assert_eq!(fact["diagnostics"]["groupStopped"], true);
     assert_eq!(data["state"]["attempts"], json!({"J1/format":1}));
     assert_eq!(data["state"]["result"]["status"], "cancelled");
+}
+
+fn timeout_report(data: &serde_json::Value) {
+    let plan = &data["plan"];
+    assert_eq!(plan["workflow"], "protocol");
+    assert_eq!(plan["execution"]["maxRetries"], 0);
+    let history = model_history(
+        data,
+        1000,
+        &[
+            "begin",
+            "admit",
+            "attempt_timeout",
+            "reconciled",
+            "resume",
+            "reconciled",
+            "answer",
+            "reconciled",
+            "wake",
+            "admit",
+            "reconciled",
+        ],
+    );
+    for (i, r) in history.iter().enumerate() {
+        if !matches!(i, 0 | 2 | 8) {
+            assert_eq!(r["actions"], json!([]));
+        }
+    }
+    for index in [0, 8] {
+        let [start] = history[index]["actions"].as_array().unwrap().as_slice() else {
+            panic!("expected one assignment at record {index}");
+        };
+        assert_eq!(start["nodeId"], "one");
+        assert_eq!(start["timeoutMs"], 1000);
+        let id = &start["attemptId"];
+        assert!(id.is_string());
+        assert_eq!(history[index + 1]["event"]["attemptId"], *id);
+    }
+    let first = &history[0]["actions"][0]["attemptId"];
+    let second = &history[8]["actions"][0]["attemptId"];
+    assert_ne!(first, second);
+    assert_eq!(history[2]["event"]["attemptId"], *first);
+    assert_eq!(history[2]["event"]["elapsedMs"], 1000);
+    assert_eq!(
+        history[2]["actions"],
+        json!([{"type":"stop", "attemptId":first}])
+    );
+    for i in [3, 5, 7, 10] {
+        let fact = &history[i]["event"];
+        assert_eq!(&fact["attemptId"], if i == 10 { second } else { first });
+        assert_eq!(fact["diagnostics"]["programStart"], "confirmed");
+        assert_eq!(fact["diagnostics"]["groupStopped"], i != 3);
+        if i != 10 {
+            assert_eq!(fact["outcome"]["status"], "unknown");
+        }
+    }
+    assert!(
+        history[1..5]
+            .iter()
+            .all(|r| r["changes"].get("one").is_none())
+    );
+    assert_eq!(history[5]["changes"]["one"]["status"], "blocked");
+    assert_eq!(history[6]["event"]["answer"], "approve");
+    assert!(history[6]["event"]["requestId"].is_string());
+    assert_eq!(data["state"]["attempts"], json!({"one": 2}));
+    assert_eq!(data["state"]["retries"], json!({}));
+    protocol_result(data, &history[10]);
 }
 
 fn scenarios() {
@@ -1421,6 +1501,7 @@ fn scenarios() {
                 RETRY => retry_report(&report["data"]),
                 RESOURCES => resources_report(&report["data"]),
                 CANCEL => cancel_report(&report["data"]),
+                TIMEOUT => timeout_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }

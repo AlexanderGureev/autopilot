@@ -1,12 +1,14 @@
 pub(super) mod admission;
 pub(super) mod cancel;
+mod protocol;
 pub(super) mod resources;
 pub(super) mod retry;
+pub(super) mod timeout;
 
 use super::{Memory, Simulation, site};
 use crate::app::{
     Action, Error, Event, Intent, Outcome, ProgramStart, Record, RequestKind, Session, Storage,
-    protocol,
+    protocol::request,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,7 +20,15 @@ enum Effect {
 }
 
 fn probe(parent: &Session, run: &str, event: &Event) -> Result<(Effect, Session), String> {
-    let time = parent.history.len() as u64;
+    probe_at(parent, run, event, parent.history.len() as u64)
+}
+
+fn probe_at(
+    parent: &Session,
+    run: &str,
+    event: &Event,
+    time: u64,
+) -> Result<(Effect, Session), String> {
     let mut db = Memory::snapshot(parent);
     let mut branch = db
         .read(run)
@@ -112,7 +122,7 @@ fn retry_question(session: &Session, node: &str, id: &str) -> bool {
 
 fn events(sim: &mut Simulation, root: &Session, action: &Action) -> Result<(Event, Event), String> {
     let site = site(&root.plan, action);
-    let external = protocol::request(&site.workspace, &sim.run_id, action).is_some();
+    let external = request(&site.workspace, &sim.run_id, action).is_some();
     let attempt = &action.attempt_id;
     let reply = sim
         .replies
@@ -150,6 +160,16 @@ impl Examples<'_> {
         effect: Effect,
         branch: &Session,
     ) -> Result<bool, String> {
+        if effect != Effect::Recorded
+            && self
+                .required
+                .iter()
+                .any(|(p, _)| p.len() > path.len() && p[..path.len()] == *path)
+        {
+            return Err(format!(
+                "required prefix: expected Recorded, got {effect:?}"
+            ));
+        }
         let Some(index) = self.required.iter().position(|(p, _)| *p == path) else {
             return Ok(false);
         };
@@ -188,16 +208,48 @@ fn explore(
     requests: impl Fn(&Session) -> (usize, Vec<(String, Event)>),
     mut check: impl FnMut(&[String], &Session, &Event, Effect, &Session) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut frontier = vec![(Vec::new(), root)];
-    let mut parents = 1;
-    let mut completed = 0;
-    for depth in 1..=limit {
+    let mut frontier = Frontier::new(root, limit);
+    for _ in 1..=limit {
+        frontier.advance(run, 1, &requests, &mut check)?;
+    }
+    frontier.finish()
+}
+
+// Models with several starting histories advance one level at a time in
+// start order. No failure at depth d + 1 can mask a shorter one at depth d.
+struct Frontier {
+    histories: Vec<(Vec<String>, Session)>,
+    parents: usize,
+    completed: usize,
+    limit: usize,
+}
+
+impl Frontier {
+    fn new(root: Session, limit: usize) -> Self {
+        Self {
+            histories: vec![(Vec::new(), root)],
+            parents: 1,
+            completed: 0,
+            limit,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        run: &str,
+        tick_ms: u64,
+        requests: impl Fn(&Session) -> (usize, Vec<(String, Event)>),
+        mut check: impl FnMut(&[String], &Session, &Event, Effect, &Session) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let depth = self.completed + 1;
+        let parents = self.parents;
         let mut visited = 0;
         let mut next = Vec::new();
         let mut expected = 0;
         let mut probes = 0;
         let mut recorded = 0;
-        for (prefix, parent) in frontier {
+        for (prefix, parent) in self.histories.drain(..) {
+            let time = parent.history.len() as u64 * tick_ms;
             let (width, variants) = requests(&parent);
             if variants.len() != width {
                 return Err(format!(
@@ -220,13 +272,25 @@ fn explore(
 
                 let mut path = prefix.clone();
                 path.push(label.clone());
-                let trace = |reason: String| format!("{}: {reason}", path.join(" → "));
-                let (effect, branch) = probe(&parent, run, event).map_err(trace)?;
+                let trace = |reason: String| {
+                    let ids: Vec<_> = parent
+                        .history
+                        .iter()
+                        .flat_map(starts)
+                        .map(|a| a.attempt_id.as_str())
+                        .collect();
+                    format!(
+                        "{}: {reason} (assignments [{}])",
+                        path.join(" → "),
+                        ids.join(", ")
+                    )
+                };
+                let (effect, branch) = probe_at(&parent, run, event, time).map_err(trace)?;
                 check(&path, &parent, event, effect, &branch).map_err(trace)?;
                 probes += 1;
                 if effect == Effect::Recorded {
                     recorded += 1;
-                    if depth < limit {
+                    if depth < self.limit {
                         next.push((path, branch));
                     }
                 }
@@ -244,14 +308,21 @@ fn explore(
                 "incomplete coverage at depth {depth}: expected {expected} probes, got {probes}"
             ));
         }
-        frontier = next;
-        parents = recorded;
-        completed += 1;
+        self.histories = next;
+        self.parents = recorded;
+        self.completed = depth;
+        Ok(())
     }
-    if completed != limit {
-        return Err(format!(
-            "incomplete coverage: expected depth {limit}, got {completed}"
-        ));
+
+    fn finish(self) -> Result<(), String> {
+        let Self {
+            completed, limit, ..
+        } = self;
+        if completed != limit {
+            return Err(format!(
+                "incomplete coverage: expected depth {limit}, got {completed}"
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }

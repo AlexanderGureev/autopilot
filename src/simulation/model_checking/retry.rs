@@ -1,43 +1,23 @@
-use super::{Effect, Examples, begin, events, explore, probe, retry_question};
-use crate::app::{
-    Answer, Diagnostics, Event, Intent, Outcome, ProgramStart, Session, Status, Values,
+use super::protocol::{
+    ADMIT_2, NODE, REPORT, SUCCESS, SUCCESS_2, UNKNOWN, UNKNOWN_2, YES, approval, material_matches,
+    protocol_events, succeeded, success, unknown,
 };
+use super::{Effect, Examples, begin, explore, probe, retry_question};
+use crate::app::{Answer, Diagnostics, Event, Intent, Outcome, Session, Status, Values};
 use crate::simulation::{Simulation, site};
 
 pub(in crate::simulation) const NAME: &str = "model-check-retry";
 const DEPTH: usize = 6;
-const NODE: &str = "one";
 
-const UNKNOWN: &str = "Unknown(T1)";
-const SUCCESS: &str = "Success(T1)";
-const ADMIT_2: &str = "Admit(T2)";
-const UNKNOWN_2: &str = "Unknown(T2)";
-const SUCCESS_2: &str = "Success(T2)";
-const YES: &str = "Approve(Q1)";
 const NO: &str = "Reject(Q1)";
 const ISSUE: [&str; 3] = [YES, UNKNOWN, "Wake"];
 const RECONSIDER: [&str; 5] = [NO, "Resume", "Approve(Q2)", UNKNOWN, "Wake"];
-const REPORT: [&str; 5] = [YES, UNKNOWN, "Wake", ADMIT_2, SUCCESS_2];
 const LATE: [&str; DEPTH] = [YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2, SUCCESS];
 
 pub(in crate::simulation) fn mismatch(reason: String) -> String {
     format!(
         "protocol, one external step, confirmed start and stop, 4 requests + 2 per question + 3 for T2, depth {DEPTH} after Begin → Admit(T1) → Unknown(T1): {reason}"
     )
-}
-
-fn unknown(id: &str) -> Event {
-    Event::Reconciled {
-        attempt_id: id.into(),
-        outcome: Outcome::Unknown {
-            message: "result missing".into(),
-        },
-        diagnostics: Diagnostics {
-            program_start: Some(ProgramStart::Confirmed),
-            group_stopped: Some(true),
-            ..Default::default()
-        },
-    }
 }
 
 fn requests(
@@ -48,15 +28,10 @@ fn requests(
     let first = &step.attempts[0].action.attempt_id;
     let second = step.attempts.get(1);
     let width = 4 + 2 * step.questions.len() + if second.is_some() { 3 } else { 0 };
-    let success = |id: &str, (outcome, diagnostics): &(Outcome, Diagnostics)| Event::Reconciled {
-        attempt_id: id.into(),
-        outcome: outcome.clone(),
-        diagnostics: diagnostics.clone(),
-    };
     let mut variants = vec![
         ("Resume".into(), Event::Resume),
         ("Wake".into(), Event::Wake),
-        (UNKNOWN.into(), unknown(first)),
+        (UNKNOWN.into(), unknown(first, true)),
         (SUCCESS.into(), success(first, &successes[0])),
     ];
     // Closed questions remain addressable by their original IDs.
@@ -81,7 +56,7 @@ fn requests(
                 site: site(&session.plan, action),
             },
         ));
-        variants.push((UNKNOWN_2.into(), unknown(id)));
+        variants.push((UNKNOWN_2.into(), unknown(id, true)));
         variants.push((SUCCESS_2.into(), success(id, &successes[1])));
     }
     (width, variants)
@@ -114,28 +89,7 @@ fn prepare(
         return Err("expected only T1 at Begin, got extra actions".into());
     }
 
-    let (admit, second) = events(sim, &started, first)?;
-    sim.replies.insert(
-        NODE.into(),
-        crate::simulation::Reply {
-            stdout: r#"{"status":"completed","message":"ok","outputs":{"text":"first"}}"#.into(),
-            ..Default::default()
-        },
-    );
-    let (_, first) = events(sim, &started, first)?;
-    let success = |event| match event {
-        Event::Finished {
-            outcome,
-            diagnostics,
-            ..
-        } => Ok((outcome, diagnostics)),
-        _ => Err("expected successful reply for one, got different event"),
-    };
-    let successes = [success(first)?, success(second)?];
-    if successes[0].0 == successes[1].0 {
-        return Err("expected distinct success facts for T1 and T2".into());
-    }
-
+    let (admit, successes) = protocol_events(sim, &started, first)?;
     let run = &sim.run_id;
     let (effect, admitted) = probe(&started, run, &admit)?;
     check(&started, &admit, effect, &admitted)?;
@@ -150,7 +104,7 @@ fn prepare(
         ));
     }
 
-    let missing = unknown(id);
+    let missing = unknown(id, true);
     let (effect, root) = probe(&admitted, run, &missing)?;
     check(&admitted, &missing, effect, &root)?;
     if effect != Effect::Recorded
@@ -431,15 +385,10 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
 
         let previous = &step.attempts[i - 1];
         let id = &previous.action.attempt_id;
-        let consent = step.questions.iter().find_map(|q| {
-            let closed = q.closed?;
-            (q.retry
-                && q.attempt.as_ref() == Some(id)
-                && q.index >= previous.issued
-                && q.index < closed
-                && matches!(q.resolution(branch), Some((_, Some(Answer::Approve)))))
-            .then_some(closed)
-        });
+        let consent = step
+            .questions
+            .iter()
+            .find_map(|q| approval(branch, q, id, previous.issued));
         let Some(approved) = consent else {
             return Err(violation(if i == 1 {
                 "INV-006: expected recorded approval for the previous attempt, got assignment without consent"
@@ -459,17 +408,4 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
         }
     }
     Ok(())
-}
-
-fn succeeded(session: &Session, id: &str, facts: &Values) -> bool {
-    matches!(session.state.result(), Status::Succeeded { .. })
-        && session.state.requests().is_empty()
-        && material_matches(session, id, facts)
-}
-
-fn material_matches(session: &Session, id: &str, facts: &Values) -> bool {
-    matches!(session.state.status(NODE), Some(Status::Succeeded { outputs })
-            if outputs.get("text").is_some_and(|text|
-                text.attempt_id.as_deref() == Some(id) && text.source == "one.text"
-                    && facts.get("text") == Some(&text.value)))
 }
