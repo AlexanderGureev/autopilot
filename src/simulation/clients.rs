@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use super::{Memory, Simulation};
 use crate::app::{
-    Answer, Build, Catalog, Delivery, Error, Map, Plan, Recovery, Runtime, Session, Storage,
+    Answer, Build, Catalog, Delivery, Error, Event, Map, Plan, Recovery, Runtime, Session, Storage,
     Target, WriteError,
     activity::Open,
     control::{Change, Host, Operator, Registry, Reply, Request},
@@ -58,6 +58,70 @@ impl<'a> Client<'a> {
     }
 }
 
+// State equality includes running attempts, reservations, requests and results.
+// Compare the next committed decision too, including its actions and notices.
+pub(super) fn continuation(
+    db: &Memory,
+    id: &str,
+    mut local: Session,
+    next: Event,
+) -> Result<Session, String> {
+    db.sync(id, &mut local)?;
+    let mut full = db.read(id)?;
+    let same = |a: &Session, b: &Session| {
+        a.plan == b.plan && a.history == b.history && a.state == b.state && a.receipts == b.receipts
+    };
+    if !same(&local, &full) || full.history != db.records {
+        return Err("INV-025: synchronization and full replay disagree".into());
+    }
+
+    let now = full.time() + 1;
+    for s in [&mut local, &mut full] {
+        let mut copy = Memory::snapshot(s);
+        s.apply(&mut copy.journal(), id, next.clone(), now)?;
+        if copy.records != s.history || s.history.len() != db.records.len() + 1 {
+            return Err("INV-025: expected one published continuation".into());
+        }
+    }
+    if !same(&local, &full) {
+        return Err("INV-025: different decisions after synchronization and replay".into());
+    }
+    Ok(full)
+}
+
+fn competing_answers(session: &Session, key: &str) -> Result<(), String> {
+    let answer = |value: &str| Event::Answer {
+        request_id: key.into(),
+        answer: Answer::Text(value.into()),
+    };
+    let now = session.time() + 1;
+    for value in ["go", "other"] {
+        let mut db = Memory::snapshot(session);
+        let mut winner = db.read(ID)?;
+        let mut peer = db.read(ID)?;
+        winner.apply(&mut db.journal(), ID, answer("go"), now)?;
+        let result = peer.apply(&mut db.journal(), ID, answer(value), now);
+        if !matches!(
+            (value, result),
+            ("go", Ok(())) | ("other", Err(Error::Stale))
+        ) || db.conflicts != 1
+            || db.records.len() != session.history.len() + 1
+            || db.records != winner.history
+            || peer.history != db.records
+            || !db
+                .records
+                .last()
+                .is_some_and(|r| r.event == answer("go") && r.actions.is_empty())
+        {
+            return Err(format!(
+                "INV-025: expected one published answer after competing {value}"
+            ));
+        }
+        continuation(&db, ID, peer, Event::Wake)?;
+    }
+    Ok(())
+}
+
 pub(super) fn answers(session: &Session) -> Result<Memory, String> {
     let store = RefCell::new(Memory::snapshot(session));
     let build = Build {
@@ -72,6 +136,7 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
         .keys()
         .next()
         .ok_or("expected question")?;
+    competing_answers(session, key)?;
     let answer = |value: &str| {
         let text = value.to_owned();
         Change::Answer {
@@ -189,7 +254,7 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
 }
 
 pub(super) fn cancellation(s: &Session, job: crate::app::queue::Add) -> Result<(), String> {
-    use crate::app::{Event, queue::Add};
+    use crate::app::queue::Add;
 
     if s.state.finished() || s.state.issued("J3") {
         return Err("expected occupied slots and waiting J3".into());

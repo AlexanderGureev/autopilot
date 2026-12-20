@@ -564,7 +564,7 @@ pub(super) fn blocked() -> Result<Session, String> {
     Ok(s)
 }
 
-fn temporary() -> Outcome {
+pub(super) fn temporary() -> Outcome {
     Outcome::Unstarted {
         message: "temporary launch failure".into(),
         temporary: true,
@@ -697,7 +697,23 @@ fn admission() -> Result<(), String> {
             result?;
         }
 
-        require!(runtime.submitted.is_empty());
+        if !runtime.submitted.is_empty()
+            || db.conflicts != usize::from(!failed)
+            || db.before_admission.is_some()
+            || s.history != db.records
+            || !matches!(
+                (failed, paused, db.records.get(1).map(|r| &r.event)),
+                (true, _, None)
+                    | (false, true, Some(Event::Pause))
+                    | (false, false, Some(Event::Stop))
+            )
+        {
+            return Err(format!(
+                "INV-025: expected no submission on lost Admit (pause={paused}, storage failure={failed}), got {:?}",
+                runtime.submitted
+            ));
+        }
+        super::clients::continuation(&db, id, s, Event::Resume)?;
         let mut restored = db.read(id)?;
         let first = restored.state.latest("left").unwrap().attempt_id.clone();
         if failed {

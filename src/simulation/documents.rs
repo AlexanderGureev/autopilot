@@ -13,6 +13,7 @@ use crate::app::{
 const PROJECT: &str = r#"version=2
 [execution]
 maxParallel=2
+maxRetries=1
 [sources.first]
 adapter="files"
 directory="inbox"
@@ -420,6 +421,10 @@ argv=["ask"]
     )?;
     send(&mut s, Event::Stop)?;
 
+    ensure(
+        s.state.issued("J3") && s.plan.queue.as_ref().unwrap().jobs[2].after.contains("J2"),
+        "INV-026: expected issued consumer J3 of J2",
+    )?;
     let question = request(&s)?;
     let cursor = s.history.len();
     for key in ["A", "J1", "z.txt"] {
@@ -458,6 +463,10 @@ argv=["ask"]
 }
 
 fn failure(c: &Catalog, outcome: Outcome) -> Result<Session, String> {
+    failure_in(c, outcome, "run")
+}
+
+fn failure_in(c: &Catalog, outcome: Outcome, run: &str) -> Result<Session, String> {
     let mut s = local(c);
     let items = inventory("original");
     import(
@@ -478,28 +487,88 @@ fn failure(c: &Catalog, outcome: Outcome) -> Result<Session, String> {
             ..add("z.txt")
         },
     )?;
-    send(
-        &mut s,
-        Event::Begin {
-            run_id: "run".into(),
-        },
-    )?;
+    send(&mut s, Event::Begin { run_id: run.into() })?;
     finish(&mut s, "J2/step", ok())?;
     finish(&mut s, "J1/step", outcome)?;
     send(&mut s, Event::Stop)?;
     Ok(s)
 }
 
+fn correction() -> Add {
+    Add {
+        replace: true,
+        ..add("A")
+    }
+}
+
 fn replace(s: &mut Session, c: &Catalog) -> Result<(), String> {
-    import(
-        s,
-        c,
-        &inventory("fixed"),
-        Add {
-            replace: true,
-            ..add("A")
-        },
-    )
+    import(s, c, &inventory("fixed"), correction())
+}
+
+pub(super) fn replacement(run: &str) -> Result<(Session, impl Fn(usize) -> [Event; 2]), String> {
+    let catalog = Catalog::read(PROJECT, &workflows())?;
+    let mut s = failure_in(&catalog, failed(), run)?;
+    send(&mut s, Event::Resume)?;
+    send(&mut s, Event::Stop)?;
+
+    let edit = s.select(&catalog, &mut inventory("fixed"), correction())?;
+    let proposal = s.plan.propose(&s.state, &catalog, edit)?;
+    let review = proposal.review.ok_or("expected a withdrawal subject")?;
+    let old = s.plan.queue.as_ref().ok_or("expected local queue")?;
+    let new = proposal
+        .plan
+        .queue
+        .as_ref()
+        .ok_or("expected revised queue")?;
+    let job = old.producer("first", "A").ok_or("missing document A")?;
+    let fixed = new.producer("first", "A").ok_or("missing correction")?;
+    let source = job.source.as_ref().unwrap();
+    let changed = fixed.source.as_ref().unwrap();
+    ensure(
+        old.target.is_none()
+            && old.jobs.len() == 3
+            && job.job_id == "J1"
+            && job.generation == 0
+            && job.workflow == "read"
+            && old.dependencies(&old.jobs[1])?.is_empty()
+            && old.dependencies(&old.jobs[2])? == Names::from(["J1".into()])
+            && new.revision == old.revision + 1
+            && fixed.generation == 1
+            && fixed.job_id == job.job_id
+            && fixed.workflow == job.workflow
+            && fixed.inputs == job.inputs
+            && fixed.after == job.after
+            && changed.fields == source.fields
+            && changed.requires == source.requires
+            && changed
+                .document
+                .as_ref()
+                .is_some_and(|d| d.path == "inbox/A")
+            && source
+                .document
+                .as_ref()
+                .is_some_and(|d| d.path == "inbox/A")
+            && source.revision != changed.revision
+            && s.plan.inputs["J1/prompt"] == "original"
+            && proposal.plan.inputs["J1/prompt"] == "fixed"
+            && review.run_id == run
+            && review.job_id == "J1"
+            && review.generation == 0
+            && review.attempts == ["J1:J1/step:1"],
+        "expected only the text revision of first/A to change, with a review of J1 generation 0",
+    )?;
+    Ok((s, move |revision| {
+        [
+            Event::ReviewReplacement {
+                revision,
+                review: review.clone(),
+            },
+            Event::Revise {
+                revision,
+                plan: Box::new(proposal.plan.clone()),
+            },
+        ]
+    }))
 }
 
 fn approval(key: &str) -> Event {
@@ -514,16 +583,8 @@ fn request(s: &Session) -> Result<String, String> {
     Ok(s.state.requests().keys().next().unwrap().clone())
 }
 
-fn races(c: &Catalog, seed: u64) -> Result<(), String> {
-    let mut s = failure(
-        c,
-        Outcome::Unknown {
-            message: "interrupted".into(),
-        },
-    )?;
-    ensure(replace(&mut s, c).is_err(), "unknown outcome replaced")?;
-    let stale = request(&s)?;
-    let late = |effect| Event::Reconciled {
+pub(super) fn late(effect: bool) -> Event {
+    Event::Reconciled {
         attempt_id: "J1:J1/step:1".into(),
         outcome: failed(),
         diagnostics: Diagnostics {
@@ -531,7 +592,26 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
             program_start: Some(ProgramStart::Confirmed),
             ..super::stopped()
         },
-    };
+    }
+}
+
+fn races(c: &Catalog, seed: u64) -> Result<(), String> {
+    let mut s = failure(
+        c,
+        Outcome::Unknown {
+            message: "interrupted".into(),
+        },
+    )?;
+    let before = s.clone();
+    ensure(
+        s.state.unresolved("J1/step").is_some()
+            && replace(&mut s, c).is_err()
+            && s.plan == before.plan
+            && s.history == before.history
+            && s.state == before.state,
+        "INV-026: unknown outcome replaced",
+    )?;
+    let stale = request(&s)?;
     if seed.is_multiple_of(2) {
         send(&mut s, approval(&stale))?;
     }
@@ -541,14 +621,10 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
     let retry = request(&s)?;
     let mut store = Memory::snapshot(&s);
     let mut other = store.read("run")?;
-    let edit = s.select(
-        c,
-        &mut inventory("fixed"),
-        Add {
-            replace: true,
-            ..add("A")
-        },
-    )?;
+    s = store.read("run")?;
+    let initial = s.plan.clone();
+    let cursor = s.history.len();
+    let edit = s.select(c, &mut inventory("fixed"), correction())?;
     let next = s.plan.propose(&s.state, c, edit)?;
     if seed.is_multiple_of(2) {
         other.apply(&mut store.journal(), "run", approval(&retry), 1)?;
@@ -556,19 +632,22 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
             matches!(
                 s.revise(&mut store.journal(), "run", next, 1, || Ok(())),
                 Err(Error::Conflict(_))
-            ) && replace(&mut other, c).is_err(),
-            "replacement superseded authorized retry",
+            ) && s.history.len() == cursor
+                && replace(&mut other, c).is_err(),
+            "INV-025: replacement superseded authorized retry",
         )?;
+        clients::continuation(&store, "run", s, Event::Resume)?;
     } else {
         s.revise(&mut store.journal(), "run", next, 1, || Ok(()))?;
         ensure(
             matches!(
                 other.apply(&mut store.journal(), "run", approval(&retry), 1),
                 Err(Error::Stale)
-            ),
-            "retry survived withdrawal",
+            ) && other.history == store.records,
+            "INV-025: retry survived withdrawal",
         )?;
         let withdraw = request(&s)?;
+        clients::continuation(&store, "run", other, approval(&withdraw))?;
         if seed % 4 == 1 {
             send(&mut s, approval(&withdraw))?;
         }
@@ -581,7 +660,25 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
         )?;
         s.replay()?;
     }
-    Ok(())
+    let published = store.read("run")?;
+    ensure(
+        store.conflicts == 1
+            && published.plan == initial
+            && store.records.len() == cursor + 1
+            && store.records[cursor].actions.is_empty()
+            && if seed.is_multiple_of(2) {
+                store.records[cursor].event == approval(&retry)
+                    && published.state.requests().is_empty()
+            } else {
+                matches!(store.records[cursor].event, Event::ReviewReplacement { .. })
+                    && published
+                        .state
+                        .requests()
+                        .values()
+                        .any(|q| q.replacement.is_some())
+            },
+        "INV-025: expected one answer or withdrawal request without changing the queue",
+    )
 }
 
 fn later_evidence(c: &Catalog, seed: u64) -> Result<(), String> {
@@ -646,6 +743,23 @@ fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), String> {
         .attempt_id
         .clone();
     send(&mut stopped, Event::Stop)?;
+    let cursor = stopped.history.len();
+    ensure(
+        stopped.state.running().eq([&id])
+            && import(
+                &mut stopped,
+                c,
+                &inventory("fixed"),
+                Add {
+                    replace: true,
+                    ..add("J1")
+                },
+            )
+            .is_err()
+            && stopped.history.len() == cursor
+            && stopped.state.running().eq([&id]),
+        "INV-026: replaced J2 before release",
+    )?;
     replace(&mut stopped, c)?;
     let key = request(&stopped)?;
     let review = stopped.state.requests()[&key]
@@ -704,6 +818,64 @@ fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), String> {
     Ok(())
 }
 
+fn budgets(c: &Catalog, mut s: Session) -> Result<(), String> {
+    let temporary = |s: &mut Session, node: &str| {
+        let attempt_id = s
+            .state
+            .latest(node)
+            .ok_or("missing attempt")?
+            .attempt_id
+            .clone();
+        send(
+            s,
+            Event::Finished {
+                attempt_id,
+                outcome: super::agents::temporary(),
+                diagnostics: Diagnostics {
+                    program_start: Some(ProgramStart::NotStarted),
+                    ..super::stopped()
+                },
+            },
+        )
+    };
+    for node in ["J1/step", "J2/step"] {
+        temporary(&mut s, node)?;
+    }
+    finish(&mut s, "J2/step", ok())?;
+    finish(&mut s, "J1/step", failed())?;
+    send(&mut s, Event::Stop)?;
+    let both = Map::from([("J1/step".into(), 1), ("J2/step".into(), 1)]);
+    ensure(
+        s.state.retries() == both,
+        "INV-026: expected one retry per job",
+    )?;
+    replace(&mut s, c)?;
+    let review = request(&s)?;
+    send(&mut s, approval(&review))?;
+    ensure(
+        s.state.retries() == both,
+        "INV-026: consent reset retry budgets",
+    )?;
+    replace(&mut s, c)?;
+    ensure(
+        s.state.retries() == Map::from([("J2/step".into(), 1)]) && s.attempts().len() == 4,
+        "INV-026: expected only the J1 budget to reset, keeping both histories",
+    )?;
+
+    send(&mut s, Event::Resume)?;
+    send(&mut s, Event::Wake)?;
+    temporary(&mut s, "J1/step")?;
+    ensure(
+        s.state.retries() == both
+            && s.state.latest("J1/step").is_some_and(|a| {
+                a.attempt_id == "J1:J1/step:4" && a.inputs["prompt"].value == "fixed"
+            })
+            && s.step("J1/step").attempts.len() == 2,
+        "INV-026: new generation did not receive its own retry",
+    )?;
+    s.replay()
+}
+
 fn multiple(c: &Catalog) -> Result<(), String> {
     let mut s = local(c);
     let mut batch = add("A");
@@ -715,6 +887,7 @@ fn multiple(c: &Catalog) -> Result<(), String> {
             run_id: "run".into(),
         },
     )?;
+    budgets(c, s.clone())?;
     finish(&mut s, "J1/step", failed())?;
     cancel_withdrawal(c, Memory::snapshot(&s).read("run")?)?;
     finish(&mut s, "J2/step", failed())?;
@@ -773,8 +946,8 @@ fn multiple(c: &Catalog) -> Result<(), String> {
     s.replay()
 }
 
-pub(super) fn run(seed: u64) -> Result<Session, String> {
-    let files = Map::from([
+fn workflows() -> Map<String> {
+    Map::from([
         ("read".into(), READ.into()),
         ("outer".into(), READ.replace("read@1", "child@1")),
         (
@@ -782,7 +955,11 @@ pub(super) fn run(seed: u64) -> Result<Session, String> {
             READ.replace("prompt", "other")
                 .replace("inputs.other", "inputs.prompt"),
         ),
-    ]);
+    ])
+}
+
+pub(super) fn run(seed: u64) -> Result<Session, String> {
+    let files = workflows();
     for bad in [
         PROJECT.replace("files", "missing"),
         PROJECT.replace("from=\"text\"", "from=\"text\",value=\"x\""),
@@ -852,29 +1029,64 @@ pub(super) fn run(seed: u64) -> Result<Session, String> {
             && s.plan.queue.as_ref().unwrap().jobs[0].generation == 1,
         "replacement launched a program",
     )?;
-    import(
-        &mut s,
-        &c,
-        &inventory("final"),
-        Add {
-            replace: true,
-            ..add("A")
-        },
-    )?;
-    ensure(
-        s.state.requests().is_empty() && s.plan.queue.as_ref().unwrap().jobs[0].generation == 2,
-        "unissued generation required consent",
-    )?;
+    let expected = if seed.is_multiple_of(2) {
+        import(&mut s, &c, &inventory("final"), correction())?;
+        ensure(
+            s.state.requests().is_empty() && s.plan.queue.as_ref().unwrap().jobs[0].generation == 2,
+            "unissued generation required consent",
+        )?;
+        "final"
+    } else {
+        "fixed"
+    };
     send(&mut s, Event::Resume)?;
-    send(&mut s, Event::Wake)?;
-    let latest = s.state.latest("J1/step").ok_or("missing new attempt")?;
+    // Keep the reservation visible until the late receipt and duplicate answer.
+    let mut db = Memory::snapshot(&s);
+    s.apply(&mut db.journal(), "run", Event::Wake, s.time())?;
+    let latest = s
+        .state
+        .latest("J1/step")
+        .ok_or("missing new attempt")?
+        .clone();
     ensure(
         latest.attempt_id == "J1:J1/step:2"
-            && latest.inputs["prompt"].value == "final"
-            && s.state.latest("J3/step").is_none(),
-        "wrong replacement dispatch",
+            && latest.inputs["prompt"].value == expected
+            && s.state.latest("J3/step").is_none()
+            && s.state.reservations().eq([&latest])
+            && s.state.requests().is_empty()
+            && s.state.withdrawals().is_empty(),
+        "INV-026: wrong replacement dispatch",
+    )?;
+    let before = db.read("run")?;
+    ensure(
+        matches!(
+            s.apply(&mut db.journal(), "run", late(true), s.time()),
+            Err(Error::Request(_))
+        ),
+        "INV-026: old receipt accepted after replacement",
+    )?;
+    s.apply(&mut db.journal(), "run", approval(&review), s.time())?;
+    ensure(
+        db.records == before.history
+            && s.history == before.history
+            && s.plan == before.plan
+            && s.state == before.state,
+        "INV-026: old receipt or consent changed the new reservation",
+    )?;
+    let site = super::site(&s.plan, &latest);
+    send(
+        &mut s,
+        Event::Admit {
+            attempt_id: latest.attempt_id,
+            site,
+        },
     )?;
     finish(&mut s, "J1/step", ok())?;
+    ensure(
+        s.state.running().eq(["J3:J3/step:1"])
+            && matches!(s.state.status("J1"), Some(Status::Succeeded { .. })),
+        "INV-026: expected J3 after corrected J1",
+    )?;
     finish(&mut s, "J3/step", ok())?;
     ensure(
         matches!(s.state.result(), Status::Succeeded { .. }) && s.attempts().len() == 4,

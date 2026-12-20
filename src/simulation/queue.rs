@@ -1971,7 +1971,36 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
 pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut pending = empty(c);
     select(&mut pending, c, report("first"))?;
-    select(&mut pending, c, report("second"))?;
+    let mut db = Memory::snapshot(&pending);
+    let mut starter = db.read("run")?;
+    pending = db.read("run")?;
+    let second = pending.select(c, &mut inventory(), report("second"))?;
+    let proposal = pending.plan.propose(&pending.state, c, second)?;
+    pending.revise(&mut db.journal(), "run", proposal, 1, || Ok(()))?;
+
+    let begin_event = Event::Begin {
+        run_id: "run".into(),
+    };
+    let mut driver = super::Simulation::default();
+    ensure(
+        matches!(
+            starter.execute(&mut driver, &mut db.journal(), "run", begin_event.clone()),
+            Err(crate::app::Error::Conflict(_))
+        ) && db.conflicts == 1
+            && starter.history.len() == 1
+            && db.records == pending.history
+            && db.records.len() == 2
+            && db.records.iter().all(|r| r.actions.is_empty())
+            && driver.submitted.is_empty()
+            && !starter.state.begun(),
+        "INV-025: stale Begin bypassed the addition of J2",
+    )?;
+    let fresh = super::clients::continuation(&db, "run", starter, begin_event)?;
+    ensure(
+        fresh.plan == pending.plan && fresh.state.issued("J1") && fresh.state.issued("J2"),
+        "INV-025: fresh Begin did not reserve both jobs",
+    )?;
+
     super::clients::edits(&pending)?;
     let mut renamed = begin(c, heavy())?;
     drive(&mut renamed, seed, |s, a, phase| {
@@ -1995,8 +2024,9 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         },
     )?;
     ensure(
-        change(&mut renamed, c, edit).is_err(),
-        "issued assignment changed",
+        renamed.state.issued("J1")
+            && matches!(change(&mut renamed, c, edit), Err(reason) if reason.contains("already issued in Git")),
+        "INV-026: expected refusal to replace issued Git assignment",
     )?;
     ensure(
         renamed
@@ -2035,7 +2065,8 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     )?;
     let mut s = begin(c, add(&["009a", "010"]))?;
     let mut db = Memory::snapshot(&s);
-    let mut stale = Session::restore(s.plan.clone(), s.history.clone())?;
+    let mut stale = db.read("run")?;
+    s = db.read("run")?;
     let before = s
         .attempts()
         .iter()
@@ -2043,19 +2074,25 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         .collect::<Vec<_>>();
     let edit = s.select(c, &mut inventory(), add(&["abcd0001"]))?;
     let next = s.plan.propose(&s.state, c, edit)?;
-    s.revise(&mut db.journal(), "run", next.clone(), 0, || Ok(()))?;
+    let other = stale.select(c, &mut inventory(), add(&["abcd0002"]))?;
+    let competing = stale.plan.propose(&stale.state, c, other)?;
+    s.revise(&mut db.journal(), "run", next, 0, || Ok(()))?;
     ensure(
         matches!(
-            stale.revise(&mut db.journal(), "run", next, 0, || Ok(())),
+            stale.revise(&mut db.journal(), "run", competing, 0, || Ok(())),
             Err(crate::app::Error::Conflict(_))
-        ) && s
-            .attempts()
-            .iter()
-            .map(|a| a.action.clone())
-            .collect::<Vec<_>>()
-            == before,
-        "two clients and pinned attempts",
+        ) && db.conflicts == 1
+            && db.records == s.history
+            && s.history.len() == stale.history.len() + 1
+            && s.history.last().unwrap().actions.is_empty()
+            && s.attempts()
+                .iter()
+                .map(|a| a.action.clone())
+                .collect::<Vec<_>>()
+                == before,
+        "INV-025: two clients and pinned attempts",
     )?;
+    super::clients::continuation(&db, "run", stale, Event::Pause)?;
     drive(&mut s, seed, |s, a, p| {
         Some(if p == Author && a.node_id == "J1/impl" {
             failed()
@@ -2072,6 +2109,13 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
             key: "J1".into(),
             abandon: true,
         },
+    )?;
+    let cursor = s.history.len();
+    ensure(
+        !s.closed()
+            && matches!(select(&mut s, c, add(&["009a"])), Err(reason) if reason.contains("already issued and removed"))
+            && s.history.len() == cursor,
+        "INV-026: reimported retired key before closure",
     )?;
     send(&mut s, Event::Wake)?;
     settle(&mut s, 1)?;

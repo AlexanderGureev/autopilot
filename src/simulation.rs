@@ -345,6 +345,7 @@ enum BeforeAdmission {
 struct Memory {
     plan: Plan,
     records: Vec<Record>,
+    conflicts: usize,
     reject: bool,
     before_admission: Option<BeforeAdmission>,
     answer_during_notification: Option<String>,
@@ -384,6 +385,7 @@ impl Memory {
         Self {
             plan: session.plan.clone(),
             records: session.history.clone(),
+            conflicts: 0,
             reject: false,
             before_admission: None,
             answer_during_notification: None,
@@ -468,6 +470,7 @@ impl Storage for Memory {
             return Err(WriteError::Storage("write refused".into()));
         }
         if commit.before.history.len() != self.records.len() {
+            self.conflicts += 1;
             return Err(WriteError::Conflict(
                 "Курсор изменён другим клиентом".into(),
             ));

@@ -1035,6 +1035,7 @@ const RESOURCES: &str = "model-check-resources";
 const CANCEL: &str = "model-check-cancel";
 const TIMEOUT: &str = "model-check-timeout";
 const REVIEW: &str = "model-check-review";
+const REPLACEMENT: &str = "model-check-replacement";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
@@ -1106,6 +1107,18 @@ fn invariants(scenarios: &[serde_json::Value]) {
                 "queue-delivery",
                 "queue-editions",
             ],
+        ),
+        (
+            25,
+            25,
+            None,
+            &["recovery", "operator", "queue-edits", "documents"],
+        ),
+        (
+            26,
+            26,
+            Some(REPLACEMENT),
+            &["documents", "engine-state", "queue-edits"],
         ),
     ] {
         let coverage = match (model, simulation) {
@@ -1487,6 +1500,53 @@ fn review_report(data: &serde_json::Value) {
     assert_eq!(data["state"]["attempts"]["export"], 1);
 }
 
+fn replacement_report(data: &serde_json::Value) {
+    let history = data["history"].as_array().unwrap();
+    let tail = ["reviewReplacement", "answer", "revise", "resume", "wake"];
+    let split = history.len() - tail.len();
+    for (i, kind) in tail.into_iter().enumerate() {
+        let record = &history[split + i];
+        assert_eq!(record["event"]["type"], kind);
+        assert_eq!(record["time"], split + i);
+        if kind != "wake" {
+            assert_eq!(record["actions"], json!([]));
+        }
+    }
+    let first = &history[2]["actions"][0];
+    let review = &history[split]["event"];
+    assert_eq!(review["revision"], split);
+    assert_eq!(review["review"]["generation"], 0);
+    assert_eq!(review["review"]["jobId"], "J1");
+    assert_eq!(review["review"]["attempts"], json!([first["attemptId"]]));
+    assert_eq!(history[split + 1]["event"]["answer"], "approve");
+    let revision = &history[split + 2]["event"];
+    assert_eq!(revision["revision"], split + 2);
+    assert_eq!(revision["plan"], data["plan"]);
+    assert_eq!(data["plan"]["queue"]["revision"], 3);
+    let job = &data["plan"]["queue"]["jobs"][0];
+    assert_eq!(job["generation"], 1);
+    assert_eq!(job["source"]["name"], "first");
+    assert_eq!(job["source"]["key"], "A");
+    let [new] = history.last().unwrap()["actions"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one replacement reservation");
+    };
+    assert_eq!(first["attemptId"], "J1:J1/step:1");
+    assert_eq!(new["attemptId"], "J1:J1/step:2");
+    assert_eq!(first["inputs"]["prompt"]["value"], "original");
+    assert_eq!(new["inputs"]["prompt"]["value"], "fixed");
+    assert_eq!(data["state"]["attempts"], json!({"J1/step":2, "J2/step":1}));
+    assert_eq!(
+        data["state"]["nodes"]["J1/step"]["attemptId"],
+        new["attemptId"]
+    );
+    assert_eq!(data["state"]["nodes"]["J2"]["status"], "succeeded");
+    assert_eq!(data["state"]["nodes"]["J3"]["status"], "waiting");
+}
+
 fn scenarios() {
     use sha2::{Digest, Sha256};
     let hashes = include_str!("specs/SHA256SUMS");
@@ -1580,6 +1640,7 @@ fn scenarios() {
                 CANCEL => cancel_report(&report["data"]),
                 TIMEOUT => timeout_report(&report["data"]),
                 REVIEW => review_report(&report["data"]),
+                REPLACEMENT => replacement_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }

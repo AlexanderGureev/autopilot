@@ -1,6 +1,7 @@
 pub(super) mod admission;
 pub(super) mod cancel;
 mod protocol;
+pub(super) mod replacement;
 pub(super) mod resources;
 pub(super) mod retry;
 pub(super) mod review;
@@ -17,6 +18,7 @@ enum Effect {
     Recorded,
     Rejected,
     Stale,
+    Conflict,
     Redundant,
 }
 
@@ -57,9 +59,19 @@ fn probe_from(
         Ok(()) => Effect::Redundant,
         Err(Error::Request(_)) => Effect::Rejected,
         Err(Error::Stale) if matches!(event, Event::Answer { .. }) => Effect::Stale,
+        Err(Error::Conflict(_)) => Effect::Conflict,
         Err(Error::Storage(_)) => return Err("expected in-memory commit, got storage error".into()),
         Err(_) => return Err("expected a decision, got application error".into()),
     };
+
+    let outdated = matches!(event,
+        Event::Revise {revision, ..} | Event::ReviewReplacement {revision, ..}
+        if *revision != parent.history.len());
+    if outdated != (effect == Effect::Conflict) {
+        return Err(format!(
+            "expected version conflict={outdated}, got {effect:?}"
+        ));
+    }
 
     let expected_plan = match (effect, event) {
         (Effect::Recorded, Event::Revise { plan, .. }) => plan.as_ref(),
@@ -304,8 +316,21 @@ impl Frontier {
                         .flat_map(starts)
                         .map(|a| a.attempt_id.as_str())
                         .collect();
+                    let position = parent.plan.queue.as_ref().map_or_else(String::new, |q| {
+                        let generations: Vec<_> =
+                            q.jobs.iter().map(|j| (&j.job_id, j.generation)).collect();
+                        let submitted = match event {
+                            Event::ReviewReplacement {revision,..} | Event::Revise {revision,..} => format!("submitted {revision}, "),
+                            _ => String::new()
+                        };
+                        format!(
+                            "cursor {}, {submitted}queue revision {}, generations {generations:?}, ",
+                            parent.history.len(),
+                            q.revision
+                        )
+                    });
                     format!(
-                        "{}: {reason} (assignments [{}])",
+                        "{}: {reason} ({position}assignments [{}])",
                         path.join(" → "),
                         ids.join(", ")
                     )
