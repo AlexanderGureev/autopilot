@@ -13,7 +13,9 @@ trap 'rm -rf "$package"' EXIT
 tested=$archive
 tar -xzf "$dist/$archive" -C "$package"
 test -x "$package/autopilot"
-for path in LICENSE Cargo.lock README.md skills/autopilot/SKILL.md docs/guide.md docs/architecture.md docs/measurements/README.md docs/measurements/*.jsonl
+for path in LICENSE Cargo.lock README.md skills/autopilot/SKILL.md \
+    docs/guide.md docs/architecture.md docs/invariants.md docs/release.md \
+    docs/measurements/README.md docs/measurements/*.jsonl
 do
     cmp "$path" "$package/$path"
 done

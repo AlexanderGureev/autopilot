@@ -17,11 +17,11 @@ function workbench(root) {
   const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'spec.author@1': { kind: 'agent', executor: 'codex', description: 'Работа в дереве задания.', inputs: { spec: 'string' }, outputs: {} },
-    'git.snapshot@1': { kind: 'local', description: 'Снимок рабочего дерева задания', inputs: {}, outputs: { tree: 'string' } },
-    'git.verify@1': { kind: 'local', description: 'Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
-    'git.candidate@1': { kind: 'local', description: 'Только назначение. Сверить цель и исходный коммит, собрать и проверить кандидата. При несовместимо…', inputs: { source: 'string' }, outputs: { commit: 'string' } },
-    'git.deliver@1': { kind: 'local', description: 'Приёмка проверенной пары SHA в журнал запуска.', inputs: { candidate: 'string' }, outputs: { commit: 'string', base: 'string' } }
+    'spec.author@1': { kind: 'agent', executor: 'codex', description: 'Автор в дереве задания', inputs: { spec: 'string' }, outputs: {} },
+    'git.snapshot@1': { kind: 'local', description: 'Снимок подготовленного рабочего дерева задания', inputs: {}, outputs: { tree: 'string' } },
+    'git.verify@1': { kind: 'local', description: 'Проверка снимка и создание коммита автора', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
+    'git.candidate@1': { kind: 'local', description: 'Интеграция с предыдущим результатом и повтор verify на SHA кандидата', inputs: { source: 'string' }, outputs: { commit: 'string' } },
+    'git.deliver@1': { kind: 'local', description: 'Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.', inputs: { candidate: 'string' }, outputs: { commit: 'string', base: 'string' } }
   }
 
   const article = {
@@ -63,6 +63,8 @@ after = ["format"]
       critic: 'facts',
       note: 'Год первого запуска указан неверно, проверьте источник.',
       source: `version = 1
+inputs = []
+outputs = {}
 
 [[nodes]]
 id = "write"
@@ -102,6 +104,8 @@ inputs.document = { from = "approve.subject" }
       note: 'Во втором разделе нет вывода, допишите итог.',
       source: `version = 1
 description = "Два исследования, вложенный автор, две рецензии, согласование и экспорт"
+inputs = []
+outputs = {}
 
 [[nodes]]
 id = "left"
@@ -658,7 +662,8 @@ commit = { from = "deliver.commit" }
   function planText(plan, preset, name) {
     const queue = Boolean(preset.spec)
     const steps = queue ? jobSteps(plan, preset, name) : workflowSteps(plan, preset)
-    const header = queue ? queueHeader(plan, preset, name) : [`<i>План ${name}@1  ·  задача 1  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0</i>`, `<i>Каталог  ~/autopilot/${preset.directory}</i>`]
+    const header = queue ? queueHeader(plan, preset, name) : [`<i>План ${name}@2  ·  задача 1  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0</i>`, `<i>Каталог  ~/autopilot/${preset.directory}</i>`]
+    header.splice(2, 0, '<i>timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.</i>')
     const tail = []
 
     if (!queue) {
@@ -673,8 +678,10 @@ commit = { from = "deliver.commit" }
   function addition(preset, name) {
     return [
       `<b>ap add ${preset.spec} --workflow ${name}</b>`,
-      'Ветка refs/heads/main  ·  задач 0 → 1',
+      'Среда refs/heads/main  ·  задач 0 → 1',
       `Добавление  ${job(preset, name)}`,
+      'Приоритет       J1',
+      'Интеграция      J1',
       'Доставка до     —',
       'Доставка после  J1',
       'Изменения записаны.',
@@ -682,7 +689,7 @@ commit = { from = "deliver.commit" }
     ]
   }
 
-  const job = (preset, name) => `J1  ·  ${preset.spec}  ${preset.title}  ·  ${name}  ·  приоритет 1  ·  зависимости нет`
+  const job = (preset, name) => `J1  ·  specs / "${preset.spec}"  ${preset.title}  ·  ${name}  ·  приоритет 1  ·  зависимости нет`
 
   function queueHeader(plan, preset, name) {
     const lines = [
@@ -785,7 +792,7 @@ commit = { from = "deliver.commit" }
       item.prepare = !['git.deliver@1', 'git.snapshot@1','spec.author@1'].includes(item.uses)
     }
 
-    const base = { id: 'J1/@base', uses: '@base', op: { kind: 'local', description: 'Зафиксировать принятую базу, создать отдельное рабочее дерево' }, inputs: [], after: [], needs: new Set(), exports: [] }
+    const base = { id: 'J1/@base', prepare: true, uses: '@base', op: { kind: 'local', description: 'Зафиксировать принятую базу, создать отдельное рабочее дерево' }, inputs: [], after: [], needs: new Set(), exports: [] }
     const call = {
       id: 'J1',
       uses: '@workflow/' + name,

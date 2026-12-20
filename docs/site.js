@@ -519,7 +519,7 @@ const hud = find('.hud')
 const rail = find('.rail')
 const railItems = findAll('.rail li')
 const sections = railItems.map(item => find(find('a', item).getAttribute('href')))
-const titles = ['Одно сообщение агенту', 'Один экран, все блокеры', 'Пример: от задачи до коммита', 'Что меняется', 'Песочница', 'Надёжность', 'Быстрый старт']
+const titles = ['Одно сообщение агенту', 'Один экран, вся очередь', 'Пример: от задачи до коммита', 'Что меняется', 'Песочница', 'Надёжность', 'Быстрый старт']
 const island = find('.island')
 const islandState = find('.island-state')
 const islandStep = find('.island-step')
@@ -633,7 +633,6 @@ function escapeText(text) {
   const hint = find('.resume-hint')
   const resumeButton = find('.resume-run')
   const runId = '1797459601835728000-17993'
-  const version = find('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '1.3.0'
 
   const PLAIN = ''
   const BOLD = 'b'
@@ -985,7 +984,7 @@ function escapeText(text) {
     first.spaces(2)
     first.sides([[tone, `${icon} ${text}`], [BOLD, `   ${elapsed(demo.clock)}`]], line => {
       line.put(BOLD, 'Autopilot')
-      if (f.cols >= 76) line.put(FAINT, `  v${version}`)
+      if (f.cols >= 76) line.put(FAINT, '  nightly')
       line.put(STRONG, demo.driver ? '   RUN' : '   WATCH')
       line.spaces(4)
       line.put(PLAIN, 'article')

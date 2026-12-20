@@ -1765,6 +1765,14 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
   .primary, .secondary { font-size: 13px; padding-inline: .85em; }
 }
 
+@media (max-width: 760px) and (max-height: 730px) {
+  .focus { width: min(65vw, 27svh); }
+  .explanation { padding-top: 2svh; }
+  .slides article h2 { font-size: 26px; }
+  .slides article p { font-size: 14px; }
+  .slides article pre { line-height: 1.45; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root, .session { scroll-behavior: auto; }
   *, *::before, *::after { transition: none !important; animation: none !important; }

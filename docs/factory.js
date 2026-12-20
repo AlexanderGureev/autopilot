@@ -3,7 +3,7 @@
 // would recomposite on every frame.
 const shaft = new Promise((resolve, reject) => {
   const image = new Image()
-  image.src = 'assets/shaft.webp'
+  image.src = new URL('assets/shaft.webp', document.currentScript.src).href
   image.decode().then(() => {
     const art = document.createElement('canvas')
     art.width = image.naturalWidth

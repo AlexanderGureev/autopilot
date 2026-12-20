@@ -31,7 +31,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
 cp "$bin" LICENSE README.md Cargo.lock "$stage/"
-for path in docs/guide.md docs/architecture.md docs/assets/banner.webp skills/autopilot/SKILL.md \
+for path in docs/guide.md docs/architecture.md docs/invariants.md docs/release.md \
+    docs/assets/banner.webp skills/autopilot/SKILL.md \
     docs/measurements/README.md docs/measurements/025-before.jsonl docs/measurements/025-after.jsonl \
     docs/measurements/025-control.jsonl docs/measurements/025-revised.jsonl \
     scenarios/answers.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml

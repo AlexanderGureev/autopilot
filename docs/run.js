@@ -25,8 +25,6 @@ function runScreen(root) {
   const PROJECT = 'shop'
   const BRANCH = 'main'
   const FLOW = 'implement-heavy'
-  // The release stamps the stable version into the footer; the screen follows it.
-  const VERSION = document.querySelector('.colophon span')?.textContent.match(/\d+\.\d+\.\d+/)?.[0] ?? '1.3.0'
   const SPEED = 20
   const SLOTS = 3
   const FRAME = 80
@@ -55,13 +53,13 @@ function runScreen(root) {
 
   const STEPS = [
     { id: 'prepare', label: 'Подготовка', who: 'git', after: '│' },
-    { id: 'impl', who: 'codex', uses: 'spec.author@1', after: '│', about: 'Работа в дереве задания.' },
-    { id: 'snapshot', who: 'git', uses: 'git.snapshot@1', after: '├─╮', about: 'Снимок рабочего дерева задания' },
+    { id: 'impl', who: 'codex', uses: 'spec.author@1', after: '│', about: 'Автор в дереве задания' },
+    { id: 'snapshot', who: 'git', uses: 'git.snapshot@1', after: '├─╮', about: 'Снимок подготовленного рабочего дерева задания' },
     { id: 'architecture', who: 'codex', uses: 'project.architecture@1', check: true, rails: '  │', after: '│ │', about: 'Проверить архитектуру изменения' },
     { id: 'review', who: 'claude', uses: 'project.review@1', check: true, lane: 1, rails: '│  ', after: '│ │', about: 'Проверить код и тесты' },
-    { id: 'verify', who: 'git', command: 'npm test', uses: 'git.verify@1', before: '├─╯', after: '│', about: 'Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный коммит. Без check и maxRepairs.' },
-    { id: 'candidate', who: 'git', uses: 'git.candidate@1', after: '│', about: 'Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимости возможен объявленный resolve. Исходная ветка не меняется.' },
-    { id: 'deliver', who: 'git', uses: 'git.deliver@1', after: '│', about: 'Приёмка проверенной пары SHA в журнал запуска.' },
+    { id: 'verify', who: 'git', command: 'npm test', uses: 'git.verify@1', before: '├─╯', after: '│', about: 'Проверка снимка и создание коммита автора' },
+    { id: 'candidate', who: 'git', uses: 'git.candidate@1', after: '│', about: 'Интеграция с предыдущим результатом и повтор verify на SHA кандидата' },
+    { id: 'deliver', who: 'git', uses: 'git.deliver@1', after: '│', about: 'Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.' },
     { id: 'cleanup', label: 'Очистка', who: 'git', about: 'Освободить собственные чистые деревья после приёмки' }
   ]
   const STEP = Object.fromEntries(STEPS.map(step => [step.id, step]))
@@ -73,14 +71,21 @@ function runScreen(root) {
 
   // `ap plan` captured from the real CLI for the same project: specs 010–014
   // added to main, workflows/implement-heavy.toml as on the page, maxParallel = 3 and
-  // npm test as the verification. Only the directory is replaced.
+  // npm test as the verification. The directory is a sample path and hashes are abbreviated.
   const PLAN = `План очереди  ·  refs/heads/main  ·  задач 5  ·  редакция 1  ·  maxParallel = 3  ·  maxRetries = 0
 Каталог  /Users/you/work/shop
-Задача J1  ·  010  Экспорт в CSV  ·  implement-heavy  ·  приоритет 1  ·  зависимости нет
-Задача J2  ·  011  Фильтр по дате  ·  implement-heavy  ·  приоритет 2  ·  зависимости нет
-Задача J3  ·  012  Импорт клиентов  ·  implement-heavy  ·  приоритет 3  ·  зависимости нет
-Задача J4  ·  013  Тёмная тема  ·  implement-heavy  ·  приоритет 4  ·  зависимости нет
-Задача J5  ·  014  Поиск по заказам  ·  implement-heavy  ·  приоритет 5  ·  зависимости нет
+timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.
+Исходная база  d9b27846…
+Задача J1  ·  specs / "010"  export-csv  ·  git:d9b27846…  ·  SHA-256 13635e0e…  ·  implement-heavy  ·  приоритет 1  ·  зависимости нет
+    specs  ·  обязательная проверка J1/snapshot.tree до J1/verify
+Задача J2  ·  specs / "011"  date-filter  ·  git:d9b27846…  ·  SHA-256 8048e187…  ·  implement-heavy  ·  приоритет 2  ·  зависимости нет
+    specs  ·  обязательная проверка J2/snapshot.tree до J2/verify
+Задача J3  ·  specs / "012"  import-clients  ·  git:d9b27846…  ·  SHA-256 c34babbf…  ·  implement-heavy  ·  приоритет 3  ·  зависимости нет
+    specs  ·  обязательная проверка J3/snapshot.tree до J3/verify
+Задача J4  ·  specs / "013"  dark-theme  ·  git:d9b27846…  ·  SHA-256 e15ba38c…  ·  implement-heavy  ·  приоритет 4  ·  зависимости нет
+    specs  ·  обязательная проверка J4/snapshot.tree до J4/verify
+Задача J5  ·  specs / "014"  order-search  ·  git:d9b27846…  ·  SHA-256 d510fa9a…  ·  implement-heavy  ·  приоритет 5  ·  зависимости нет
+    specs  ·  обязательная проверка J5/snapshot.tree до J5/verify
 Приёмка в результат запуска  ·  J1 → J2 → J3 → J4 → J5
 Проверка  npm test  ·  предел доработок проекта 1
 Вход J1/spec = «spec/actual/010-export-csv.md»
@@ -96,80 +101,113 @@ function runScreen(root) {
   J5/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
   J1  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска  ·  ∥ J2, J3, J4, J5
     input.J1/spec → J1.spec
+    J1 ждёт J1/@base
     J1/deliver.commit → J1.commit
-  J1/impl  codex  [spec.author@1]  ·  Работа в дереве задания.  ·  ∥ J2/impl, J3/impl, J4/impl, J5/impl
+  J1/impl  codex  [spec.author@1]  ·  Автор в дереве задания  ·  ∥ J2/impl, J3/impl, J4/impl, J5/impl
+    Вызов J1 · @workflow/implement-heavy
     input.J1/spec → J1/impl.spec
-  J1/snapshot  локально  [git.snapshot@1]
+    Предел возвратов  maxRepairs = 1
+  J1/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания  ·  ∥ J2/snapshot, J3/snapshot, J4/snapshot, J5/snapshot
+    Вызов J1 · @workflow/implement-heavy
     J1/impl → J1/snapshot (after)
+    J1/snapshot ждёт J1/@base
     Проверки одной редакции  J1/architecture ∥ J1/review
     Замечания и предыдущий результат ↩ J1/impl  ·  maxRepairs = 1
     После доработки заново  J1/architecture, J1/review
   J1/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка  ·  ∥ J1/review, J2/architecture, J2/review, J3/architecture, J3/review, J4/architecture, J4/review, J5/architecture, J5/review
+    Вызов J1 · @workflow/implement-heavy
     J1/snapshot.tree → J1/architecture.subject
   J1/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    Вызов J1 · @workflow/implement-heavy
     J1/snapshot.tree → J1/review.subject
-  J1/verify  локально  [git.verify@1]  ·  Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …  ·  ∥ J2/verify, J3/verify, J4/verify, J5/verify  ·  объединение
+  J1/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  ∥ J2/verify, J3/verify, J4/verify, J5/verify  ·  объединение
+    Вызов J1 · @workflow/implement-heavy
     J1/snapshot.tree → J1/verify.subject
     J1/architecture → J1/verify (after)
     J1/review → J1/verify (after)
-  J1/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…
+  J1/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата
+    Вызов J1 · @workflow/implement-heavy
     J1/verify.commit → J1/candidate.source
     J1/candidate ждёт J1/architecture
     J1/candidate ждёт J1/review
-  J1/deliver  локально  [git.deliver@1]  ·  Приёмка проверенной пары SHA в журнал запуска.
+    Повтор verify на коммите кандидата и сверка файлов
+  J1/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
+    Вызов J1 · @workflow/implement-heavy
     J1/candidate.commit → J1/deliver.candidate
     J1/deliver ждёт J1/architecture
     J1/deliver ждёт J1/review
+    Сверка объекта и приёмка пары SHA в журнал запуска
   J2  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
     input.J2/spec → J2.spec
+    J2 ждёт J2/@base
     J2/deliver.commit → J2.commit
-  J2/impl  codex  [spec.author@1]  ·  Работа в дереве задания.
+  J2/impl  codex  [spec.author@1]  ·  Автор в дереве задания
+    Вызов J2 · @workflow/implement-heavy
     input.J2/spec → J2/impl.spec
-  J2/snapshot  локально  [git.snapshot@1]
+    Предел возвратов  maxRepairs = 1
+  J2/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
+    Вызов J2 · @workflow/implement-heavy
     J2/impl → J2/snapshot (after)
+    J2/snapshot ждёт J2/@base
     Проверки одной редакции  J2/architecture ∥ J2/review
     Замечания и предыдущий результат ↩ J2/impl  ·  maxRepairs = 1
     После доработки заново  J2/architecture, J2/review
   J2/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    Вызов J2 · @workflow/implement-heavy
     J2/snapshot.tree → J2/architecture.subject
   J2/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    Вызов J2 · @workflow/implement-heavy
     J2/snapshot.tree → J2/review.subject
-  J2/verify  локально  [git.verify@1]  ·  Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …  ·  объединение
+  J2/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
+    Вызов J2 · @workflow/implement-heavy
     J2/snapshot.tree → J2/verify.subject
     J2/architecture → J2/verify (after)
     J2/review → J2/verify (after)
-  J2/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J1  ·  объединение
+  J2/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J1  ·  объединение
+    Вызов J2 · @workflow/implement-heavy
     J2/verify.commit → J2/candidate.source
     J2/candidate ждёт J1/architecture
     J2/candidate ждёт J1/deliver
     J2/candidate ждёт J1/review
     J2/candidate ждёт J2/architecture
     J2/candidate ждёт J2/review
-  J2/deliver  локально  [git.deliver@1]  ·  Приёмка проверенной пары SHA в журнал запуска.
+    Повтор verify на коммите кандидата и сверка файлов
+  J2/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
+    Вызов J2 · @workflow/implement-heavy
     J2/candidate.commit → J2/deliver.candidate
     J2/deliver ждёт J1/architecture
     J2/deliver ждёт J1/review
     J2/deliver ждёт J2/architecture
     J2/deliver ждёт J2/review
+    Сверка объекта и приёмка пары SHA в журнал запуска
   J3  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
     input.J3/spec → J3.spec
+    J3 ждёт J3/@base
     J3/deliver.commit → J3.commit
-  J3/impl  codex  [spec.author@1]  ·  Работа в дереве задания.
+  J3/impl  codex  [spec.author@1]  ·  Автор в дереве задания
+    Вызов J3 · @workflow/implement-heavy
     input.J3/spec → J3/impl.spec
-  J3/snapshot  локально  [git.snapshot@1]
+    Предел возвратов  maxRepairs = 1
+  J3/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
+    Вызов J3 · @workflow/implement-heavy
     J3/impl → J3/snapshot (after)
+    J3/snapshot ждёт J3/@base
     Проверки одной редакции  J3/architecture ∥ J3/review
     Замечания и предыдущий результат ↩ J3/impl  ·  maxRepairs = 1
     После доработки заново  J3/architecture, J3/review
   J3/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    Вызов J3 · @workflow/implement-heavy
     J3/snapshot.tree → J3/architecture.subject
   J3/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    Вызов J3 · @workflow/implement-heavy
     J3/snapshot.tree → J3/review.subject
-  J3/verify  локально  [git.verify@1]  ·  Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …  ·  объединение
+  J3/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
+    Вызов J3 · @workflow/implement-heavy
     J3/snapshot.tree → J3/verify.subject
     J3/architecture → J3/verify (after)
     J3/review → J3/verify (after)
-  J3/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J2  ·  объединение
+  J3/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J2  ·  объединение
+    Вызов J3 · @workflow/implement-heavy
     J3/verify.commit → J3/candidate.source
     J3/candidate ждёт J1/architecture
     J3/candidate ждёт J1/review
@@ -178,7 +216,9 @@ function runScreen(root) {
     J3/candidate ждёт J2/review
     J3/candidate ждёт J3/architecture
     J3/candidate ждёт J3/review
-  J3/deliver  локально  [git.deliver@1]  ·  Приёмка проверенной пары SHA в журнал запуска.
+    Повтор verify на коммите кандидата и сверка файлов
+  J3/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
+    Вызов J3 · @workflow/implement-heavy
     J3/candidate.commit → J3/deliver.candidate
     J3/deliver ждёт J1/architecture
     J3/deliver ждёт J1/review
@@ -186,25 +226,35 @@ function runScreen(root) {
     J3/deliver ждёт J2/review
     J3/deliver ждёт J3/architecture
     J3/deliver ждёт J3/review
+    Сверка объекта и приёмка пары SHA в журнал запуска
   J4  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
     input.J4/spec → J4.spec
+    J4 ждёт J4/@base
     J4/deliver.commit → J4.commit
-  J4/impl  codex  [spec.author@1]  ·  Работа в дереве задания.
+  J4/impl  codex  [spec.author@1]  ·  Автор в дереве задания
+    Вызов J4 · @workflow/implement-heavy
     input.J4/spec → J4/impl.spec
-  J4/snapshot  локально  [git.snapshot@1]
+    Предел возвратов  maxRepairs = 1
+  J4/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
+    Вызов J4 · @workflow/implement-heavy
     J4/impl → J4/snapshot (after)
+    J4/snapshot ждёт J4/@base
     Проверки одной редакции  J4/architecture ∥ J4/review
     Замечания и предыдущий результат ↩ J4/impl  ·  maxRepairs = 1
     После доработки заново  J4/architecture, J4/review
   J4/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    Вызов J4 · @workflow/implement-heavy
     J4/snapshot.tree → J4/architecture.subject
   J4/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    Вызов J4 · @workflow/implement-heavy
     J4/snapshot.tree → J4/review.subject
-  J4/verify  локально  [git.verify@1]  ·  Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …  ·  объединение
+  J4/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
+    Вызов J4 · @workflow/implement-heavy
     J4/snapshot.tree → J4/verify.subject
     J4/architecture → J4/verify (after)
     J4/review → J4/verify (after)
-  J4/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J3  ·  объединение
+  J4/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J3  ·  объединение
+    Вызов J4 · @workflow/implement-heavy
     J4/verify.commit → J4/candidate.source
     J4/candidate ждёт J1/architecture
     J4/candidate ждёт J1/review
@@ -215,7 +265,9 @@ function runScreen(root) {
     J4/candidate ждёт J3/review
     J4/candidate ждёт J4/architecture
     J4/candidate ждёт J4/review
-  J4/deliver  локально  [git.deliver@1]  ·  Приёмка проверенной пары SHA в журнал запуска.
+    Повтор verify на коммите кандидата и сверка файлов
+  J4/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
+    Вызов J4 · @workflow/implement-heavy
     J4/candidate.commit → J4/deliver.candidate
     J4/deliver ждёт J1/architecture
     J4/deliver ждёт J1/review
@@ -225,25 +277,35 @@ function runScreen(root) {
     J4/deliver ждёт J3/review
     J4/deliver ждёт J4/architecture
     J4/deliver ждёт J4/review
+    Сверка объекта и приёмка пары SHA в журнал запуска
   J5  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
     input.J5/spec → J5.spec
+    J5 ждёт J5/@base
     J5/deliver.commit → J5.commit
-  J5/impl  codex  [spec.author@1]  ·  Работа в дереве задания.
+  J5/impl  codex  [spec.author@1]  ·  Автор в дереве задания
+    Вызов J5 · @workflow/implement-heavy
     input.J5/spec → J5/impl.spec
-  J5/snapshot  локально  [git.snapshot@1]
+    Предел возвратов  maxRepairs = 1
+  J5/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
+    Вызов J5 · @workflow/implement-heavy
     J5/impl → J5/snapshot (after)
+    J5/snapshot ждёт J5/@base
     Проверки одной редакции  J5/architecture ∥ J5/review
     Замечания и предыдущий результат ↩ J5/impl  ·  maxRepairs = 1
     После доработки заново  J5/architecture, J5/review
   J5/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
+    Вызов J5 · @workflow/implement-heavy
     J5/snapshot.tree → J5/architecture.subject
   J5/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
+    Вызов J5 · @workflow/implement-heavy
     J5/snapshot.tree → J5/review.subject
-  J5/verify  локально  [git.verify@1]  ·  Только назначение. После всех вердиктов проверить subject из выхода tree снимка, затем создать локальный …  ·  объединение
+  J5/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
+    Вызов J5 · @workflow/implement-heavy
     J5/snapshot.tree → J5/verify.subject
     J5/architecture → J5/verify (after)
     J5/review → J5/verify (after)
-  J5/candidate  локально  [git.candidate@1]  ·  Только назначение. Собрать кандидата от принятого коммита запуска и проверить его. При несовместимо…  ·  ∥ @cleanup/J4  ·  объединение
+  J5/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J4  ·  объединение
+    Вызов J5 · @workflow/implement-heavy
     J5/verify.commit → J5/candidate.source
     J5/candidate ждёт J1/architecture
     J5/candidate ждёт J1/review
@@ -256,7 +318,9 @@ function runScreen(root) {
     J5/candidate ждёт J4/review
     J5/candidate ждёт J5/architecture
     J5/candidate ждёт J5/review
-  J5/deliver  локально  [git.deliver@1]  ·  Приёмка проверенной пары SHA в журнал запуска.
+    Повтор verify на коммите кандидата и сверка файлов
+  J5/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
+    Вызов J5 · @workflow/implement-heavy
     J5/candidate.commit → J5/deliver.candidate
     J5/deliver ждёт J1/architecture
     J5/deliver ждёт J1/review
@@ -268,16 +332,19 @@ function runScreen(root) {
     J5/deliver ждёт J4/review
     J5/deliver ждёт J5/architecture
     J5/deliver ждёт J5/review
+    Сверка объекта и приёмка пары SHA в журнал запуска
   @cleanup/J1  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
     @cleanup/J1 ждёт J1
     @cleanup/J1 ждёт J1/architecture
     @cleanup/J1 ждёт J1/review
+    Уборка собственных деревьев с сохранением ссылок
   @cleanup/J2  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
     @cleanup/J2 ждёт J1/architecture
     @cleanup/J2 ждёт J1/review
     @cleanup/J2 ждёт J2
     @cleanup/J2 ждёт J2/architecture
     @cleanup/J2 ждёт J2/review
+    Уборка собственных деревьев с сохранением ссылок
   @cleanup/J3  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
     @cleanup/J3 ждёт J1/architecture
     @cleanup/J3 ждёт J1/review
@@ -286,6 +353,7 @@ function runScreen(root) {
     @cleanup/J3 ждёт J3
     @cleanup/J3 ждёт J3/architecture
     @cleanup/J3 ждёт J3/review
+    Уборка собственных деревьев с сохранением ссылок
   @cleanup/J4  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
     @cleanup/J4 ждёт J1/architecture
     @cleanup/J4 ждёт J1/review
@@ -296,6 +364,7 @@ function runScreen(root) {
     @cleanup/J4 ждёт J4
     @cleanup/J4 ждёт J4/architecture
     @cleanup/J4 ждёт J4/review
+    Уборка собственных деревьев с сохранением ссылок
   @cleanup/J5  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
     @cleanup/J5 ждёт J1/architecture
     @cleanup/J5 ждёт J1/review
@@ -308,6 +377,7 @@ function runScreen(root) {
     @cleanup/J5 ждёт J5
     @cleanup/J5 ждёт J5/architecture
     @cleanup/J5 ждёт J5/review
+    Уборка собственных деревьев с сохранением ссылок
 Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan --json`
 
   const QUESTION = {
@@ -859,7 +929,7 @@ function runScreen(root) {
 
     const title = line => {
       line.put(BOLD, 'Autopilot')
-      if (f.cols >= 76) line.put(FAINT, `  v${VERSION}`)
+      if (f.cols >= 76) line.put(FAINT, '  nightly')
       line.put(STRONG, ui.driver ? '   RUN' : '   WATCH')
     }
     const place = line => {

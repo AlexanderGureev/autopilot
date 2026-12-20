@@ -137,9 +137,9 @@
 
     <div class="copy">
       <div class="brand"><img src="../docs/assets/logo.svg" alt="">Autopilot</div>
-      <p class="eyebrow">Локальный CLI для процессов</p>
-      <h1>Один файл.<br>Весь процесс<i>.</i></h1>
-      <p class="deck"><b>Скажите агенту словами</b>, какой нужен процесс. Агенты и&nbsp;скрипты сделают работу, а&nbsp;вас позовут только с&nbsp;блокирующим вопросом.</p>
+      <p class="eyebrow">Локальный CLI · Публичная альфа</p>
+      <h1>Один граф.<br>Весь процесс<i>.</i></h1>
+      <p class="deck">Свяжите скрипты и&nbsp;ИИ‑агентов в&nbsp;TOML. Например, один агент исправит ошибку, другой <b class="word">проверит код</b>, а&nbsp;затем Autopilot запустит тесты.</p>
     </div>
   </div>
 
@@ -150,7 +150,6 @@
     const host = document.querySelector('.scene')
     const canvas = host.querySelector('canvas')
     const scene = factory(canvas)
-    scene.wall.src = '../docs/assets/shaft.webp'
 
     // The painted shaft ends at x = 1200, so the right edge cuts the last conveyor as on the landing.
     const crop = { right: 1200, y: 62, height: 828 }
@@ -166,7 +165,7 @@
       document.body.dataset.ready = 'true'
     }
 
-    Promise.all([document.fonts.ready, scene.wall.decode()]).then(render)
+    Promise.all([document.fonts.ready, scene.ready]).then(render)
   </script>
 </body>
 </html>

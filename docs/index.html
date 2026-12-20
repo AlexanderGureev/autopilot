@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050505">
-  <title>Autopilot — один файл, весь процесс</title>
-  <meta name="description" content="Скажите агенту словами, какой нужен процесс: он соберёт конвейер в TOML и поставит задачи в очередь, а ap run покажет всю работу на одном экране. ИИ‑агенты и скрипты пишут, проверяют и дорабатывают сами, человека зовут только с блокирующим вопросом.">
+  <title>Autopilot — один граф, весь процесс</title>
+  <meta name="description" content="Autopilot запускает скрипты и ИИ-агентов по графу TOML. Проверьте план, следите за очередью в терминале и принимайте решения по конкретной версии результата.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Autopilot — один файл, весь процесс">
-  <meta property="og:description" content="Локальный конвейер для ИИ‑агентов и скриптов. Работу делают они, решения принимаете вы.">
+  <meta property="og:title" content="Autopilot — один граф, весь процесс">
+  <meta property="og:description" content="Соберите процесс разработки в TOML. Autopilot запустит агентов, ревью и тесты и сохранит проверенный коммит локально.">
   <meta property="og:image" content="assets/og.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -84,8 +84,8 @@
 
         <div class="intro">
           <p class="eyebrow">Локальный CLI · Публичная альфа</p>
-          <h1 id="title"><span class="line"><span>Один файл.</span></span><span class="line"><span>Весь процесс<i>.</i></span></span></h1>
-          <p class="deck">Файл напишет ваш агент: <b class="word">скажите ему словами</b>, какой нужен процесс, и&nbsp;он соберёт конвейер. Агенты пишут, проверяют и&nbsp;дорабатывают сами, а&nbsp;вас позовут только с&nbsp;блокирующим вопросом.</p>
+          <h1 id="title"><span class="line"><span>Один граф.</span></span><span class="line"><span>Весь процесс<i>.</i></span></span></h1>
+          <p class="deck">Свяжите скрипты и&nbsp;ИИ‑агентов в&nbsp;TOML. Например, один агент исправит ошибку, другой <b class="word">проверит код</b>, а&nbsp;затем Autopilot запустит тесты.</p>
           <div class="actions">
             <a class="primary" href="#start"><span>Начать</span> <svg><use href="#arrow"/></svg></a>
             <a class="secondary" href="#chat"><svg><use href="#play"/></svg> Как это работает</a>
@@ -93,7 +93,7 @@
           <ol class="path" aria-label="Работа в трёх действиях">
             <li><a href="#chat"><b>01</b>Опишите процесс агенту</a></li>
             <li><a href="#run"><b>02</b>Запустите <code>ap run</code></a></li>
-            <li><a href="#run"><b>03</b>Отвечайте на&nbsp;блокеры</a></li>
+            <li><a href="#run"><b>03</b>Отвечайте на&nbsp;вопросы</a></li>
           </ol>
         </div>
 
@@ -122,7 +122,7 @@
             <p class="eyebrow">Шаг 1 · сообщение агенту</p>
             <h2 id="chat-title">Одно сообщение<br>агенту<i>.</i></h2>
           </div>
-          <p class="lead">TOML можно не учить. Напишите своему агенту, какой процесс нужен, как написали бы коллеге. Он прочитает справку Autopilot, соберёт граф, проверит план и&nbsp;поставит задачи в&nbsp;очередь. Вам останется одна команда.</p>
+          <p class="lead">Расскажите агенту, кто пишет код, кто проверяет и&nbsp;когда позвать вас. Попросите собрать граф, проверить план и&nbsp;поставить задачи в&nbsp;очередь.</p>
         </div>
 
         <div class="talk">
@@ -135,7 +135,7 @@
 
             <ol class="thread" aria-label="Переписка с агентом">
               <li class="msg request">
-                <p class="said">Собери конвейер: <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">проверенный коммит запуска</b>. Поставь в&nbsp;очередь <b class="word" data-to="tasks">спеки 010–014</b>, <b class="word" data-to="slots">до&nbsp;трёх агентов одновременно</b>. <b class="word" data-to="notify">Если понадобится решение, пусть придёт уведомление</b>.</p>
+                <p class="said">Настрой процесс. <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">коммит</b>. Поставь в&nbsp;очередь <b class="word" data-to="tasks">спеки 010–014</b>, <b class="word" data-to="slots">до&nbsp;трёх шагов одновременно</b>. <b class="word" data-to="notify">Уведоми меня, если нужен ответ</b>.</p>
               </li>
               <li class="msg tools">
                 <button type="button" class="tools-head" aria-expanded="true"><i class="tick"></i><span class="tools-title">4 шага: справка, граф, план, очередь</span><svg><use href="#arrow"/></svg></button>
@@ -146,7 +146,7 @@
                   <li><i class="tick"></i><code>autopilot add 010 011 012 013 014</code><span>5 задач в&nbsp;очереди</span></li>
                 </ol>
               </li>
-              <li class="msg agent done"><p><small>autopilot queue · ○ Waiting · → autopilot run</small>Готово: граф проверен, пять задач ждут в&nbsp;очереди. Запустите в&nbsp;терминале <a class="cmd" href="#run" data-launch>ap run</a>. Там видно всю очередь и&nbsp;граф каждой задачи. Если агенту понадобится решение, придёт уведомление.</p></li>
+              <li class="msg agent done"><p><small>autopilot queue · ○ Waiting · → autopilot run</small>План проверен. В&nbsp;очереди пять задач. Для старта выполните <a class="cmd" href="#run" data-launch>ap run</a>. Если понадобится решение, придёт уведомление.</p></li>
             </ol>
 
             <div class="composer" aria-hidden="true">
@@ -156,7 +156,7 @@
           </div>
 
           <div class="board">
-            <p class="sr-only">Граф из пяти шагов: Codex пишет код, затем Codex и Claude Code параллельно проверяют его, потом тесты и коммит. Пять задач стоят в очереди, одновременно работают до трёх агентов. Если понадобится решение, придёт уведомление на рабочий стол.</p>
+            <p class="sr-only">Codex пишет код. Codex и Claude Code параллельно проверяют снимок. После тестов проверяется коммит кандидата. Пять задач стоят в очереди, одновременно работают до трёх агентов. Если понадобится решение, придёт уведомление на рабочий стол.</p>
             <div class="board-top" aria-hidden="true">
               <span class="file">workflows/implement-heavy.toml</span>
               <span class="bell" data-key="notify"><svg><use href="#bell"/></svg>desktop</span>
@@ -190,16 +190,16 @@
             </div>
           </div>
         </div>
-        <p class="footnote">Иллюстрация: команды и&nbsp;файлы как в&nbsp;настоящей сессии, время ускорено.</p>
+        <p class="footnote">Демонстрация nightly на&nbsp;примере магазина. Уведомления на&nbsp;рабочем столе доступны в&nbsp;macOS.</p>
       </section>
 
       <section id="run" class="watch frame" aria-labelledby="run-title">
         <div class="watch-head">
           <div>
             <p class="eyebrow">Шаг 2 · каждый день</p>
-            <h2 id="run-title">Один экран.<br>Все блокеры<i>.</i></h2>
+            <h2 id="run-title">Один экран.<br>Вся очередь<i>.</i></h2>
           </div>
-          <p class="lead"><code>ap run</code> показывает всю очередь: кто над чем работает, что идёт параллельно и&nbsp;где задача ждёт. Когда агенту нужно решение, строка загорается жёлтым и&nbsp;приходит уведомление. Вы отвечаете одной строкой, и&nbsp;работа продолжается.</p>
+          <p class="lead"><code>ap run</code> показывает очередь, активные шаги и&nbsp;причины ожидания. Нажмите Enter для графа задачи или «?», чтобы открыть вопрос.</p>
         </div>
 
         <div class="desk">
@@ -211,7 +211,7 @@
               <button type="button" class="window-again" hidden><svg><use href="#reset"/></svg>Заново</button>
             </div>
             <div class="window-body">
-              <pre class="tty" tabindex="0" aria-roledescription="терминал" aria-label="Экран ap run. Стрелки выбирают строку, Enter открывает граф и сессию шага, вопросительный знак открывает вопрос, t начинает ответ, q сворачивает экран."><span class="ln">  Autopilot   RUN    shop  /  main                       ◆ Нужно решение   04:12</span><span class="ln">  Очередь · 5 задач    0 готово    3 в работе    1 требует внимания    1 ждёт</span><span class="ln">  ━━━━━━────────────────────────   7 из 40 шагов               Исполнители  3 из 3</span><span class="ln"> </span><span class="ln">    ID  ЗАДАЧА                    ШАГИ   СЕЙЧАС / ОЖИДАНИЕ</span><span class="ln">    J1  010  Экспорт в CSV        3/8    architecture + review</span><span class="ln">    J2  011  Фильтр по дате       2/8    review</span><span class="ln">    J3  012  Импорт клиентов      1/8    ? Нужен ответ · Импортировать клиентов только из CSV или ещё из Excel?</span><span class="ln">    J4  013  Тёмная тема          1/8    impl</span><span class="ln">    J5  014  Поиск по заказам     0/8    ○ Ждёт свободного исполнителя</span></pre>
+              <pre class="tty" tabindex="0" aria-roledescription="терминал" aria-label="Экран ap run. Стрелки выбирают строку, Enter открывает граф и сессию шага, вопросительный знак открывает вопрос, t начинает ответ, q сворачивает экран."><span class="ln">  Autopilot   RUN    shop  /  main                       ◆ Нужно решение   04:12</span><span class="ln">  Очередь · 5 задач    0 готово    2 в работе    1 требует внимания    2 ждут</span><span class="ln">  ━━━━━━────────────────────────   8 из 45 шагов               Исполнители  3 из 3</span><span class="ln"> </span><span class="ln">    ID  ЗАДАЧА                    ШАГИ   СЕЙЧАС / ОЖИДАНИЕ</span><span class="ln">    J1  010  Экспорт в CSV        3/9    architecture + review</span><span class="ln">    J2  011  Фильтр по дате       4/9    review</span><span class="ln">    J3  012  Импорт клиентов      1/9    ? Нужен ответ · Импортировать клиентов только из CSV или ещё из Excel?</span><span class="ln">    J4  013  Тёмная тема          0/9    ○ Ждёт свободного исполнителя</span><span class="ln">    J5  014  Поиск по заказам     0/9    ○ Ждёт свободного исполнителя</span></pre>
               <input class="tty-input" aria-hidden="true" tabindex="-1" autocomplete="off" autocapitalize="off" spellcheck="false">
             </div>
             <ol class="tour" aria-label="Попробуйте в терминале">
@@ -260,7 +260,7 @@
             <div class="slides" aria-live="polite">
               <article>
                 <h2>Агент пишет код<i>.</i></h2>
-                <p>В&nbsp;шапке спеки формата&nbsp;1 укажите зависимости и&nbsp;номера критериев для вашей приёмки. Codex работает в&nbsp;отдельной копии репозитория. Вопросы и&nbsp;ответы остаются в&nbsp;истории запуска.</p>
+                <p>В&nbsp;задаче про фильтр по&nbsp;дате Codex добавит тест на&nbsp;последний день месяца и&nbsp;исправит код. Для работы он получит отдельное дерево Git.</p>
                 <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"impl"</em>
@@ -274,7 +274,7 @@ after = [<em>"impl"</em>]</code></pre>
               </article>
               <article hidden>
                 <h2>Два ревью сразу<i>.</i></h2>
-                <p>Codex проверяет архитектуру, Claude Code&nbsp;— код и&nbsp;тесты. Замечания уходят обратно агенту, который писал код, и&nbsp;он дорабатывает его без вашего участия.</p>
+                <p>Codex проверяет архитектуру, Claude Code&nbsp;— код и&nbsp;тесты. Автор получает замечания вместе. Здесь разрешена одна автоматическая доработка.</p>
                 <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"review"</em>
@@ -283,8 +283,8 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
 <mark>check = <strong>true</strong></mark></code></pre>
               </article>
               <article hidden>
-                <h2>Тесты после «да»<i>.</i></h2>
-                <p>Пока оба рецензента не согласны, тесты не запустятся. Они проверят ровно ту версию кода, которую одобрили. Порядок задаёт одна строка.</p>
+                <h2>Тесты после ревью<i>.</i></h2>
+                <p>Когда оба рецензента одобрят правки, Autopilot запустит тесты на&nbsp;той&nbsp;же версии кода. После доработки ревью повторится.</p>
                 <div class="source">workflows/implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"verify"</em>
@@ -294,7 +294,7 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
               </article>
               <article hidden>
                 <h2>Проверенный коммит<i>.</i></h2>
-                <p>Проверенные коммиты останутся в&nbsp;локальном репозитории за&nbsp;запуском до&nbsp;<code>clean</code>. Сравните изменения и&nbsp;решите, применять ли их к&nbsp;своей ветке.</p>
+                <p>Autopilot снова запустит тесты на&nbsp;готовом коммите. Ваша ветка останется прежней. Сохраните результат отдельной веткой до&nbsp;<code>clean</code>.</p>
                 <div class="source">autopilot.toml</div>
                 <pre><code><b>[git]</b>
 <mark>verify = [<em>"npm"</em>, <em>"test"</em>]</mark></code></pre>
@@ -314,9 +314,9 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
       <div class="glue-pin frame">
         <div class="glue-copy">
           <p class="eyebrow" id="glue-title">Что меняется</p>
-          <p class="glue-text">Без Autopilot клей между программами&nbsp;— это вы. Запускаете <b class="chip"><svg><use href="#kind-command"/></svg>скрипт</b>, ждёте, копируете результат <b class="chip"><svg><use href="#kind-agent"/></svg>агенту</b>, носите код <b class="chip"><svg><use href="#kind-agent"/></svg>рецензенту</b> и&nbsp;обратно, а&nbsp;каждое решение, даже мелкое, ждёт <b class="chip"><svg><use href="#kind-approval"/></svg>вас</b>. После сбоя всё начинается сначала.</p>
+          <p class="glue-text">Вручную вы запускаете <b class="chip"><svg><use href="#kind-command"/></svg>скрипт</b>, ждёте, копируете результат <b class="chip"><svg><use href="#kind-agent"/></svg>агенту</b>, передаёте код <b class="chip"><svg><use href="#kind-agent"/></svg>рецензенту</b> и&nbsp;возвращаете правки автору. Каждый шаг ждёт <b class="chip"><svg><use href="#kind-approval"/></svg>вас</b>.</p>
           <p class="glue-answer">Autopilot берёт это на&nbsp;себя<i>.</i></p>
-          <p class="glue-after">Агенты и&nbsp;скрипты работают по&nbsp;описанному конвейеру: передают результаты, дорабатывают по&nbsp;замечаниям, продолжают после сбоя. Вам остаются решения, которые меняют подход.</p>
+          <p class="glue-after">Граф связывает шаги, передаёт результаты и&nbsp;возвращает замечания автору. Вы выбираете, для каких действий нужно согласие.</p>
         </div>
         <ol class="glue-flow" aria-hidden="true">
           <li class="stop"><svg><use href="#kind-command"/></svg><b>скрипт</b><small>command</small></li>
@@ -337,7 +337,7 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
           <p class="eyebrow">Песочница</p>
           <h2 id="bench-title">Попробуйте<br>без установки<i>.</i></h2>
         </div>
-        <p class="lead">Выберите пример и&nbsp;измените TOML. Песочница перестроит граф и&nbsp;подсветит ошибки в&nbsp;связях. Нажмите «Запустить», чтобы увидеть работу шагов.</p>
+        <p class="lead">Измените TOML и&nbsp;посмотрите, как меняется граф. Нажмите «Запустить», чтобы пройти шаги на&nbsp;примере.</p>
       </div>
 
       <div class="bench">
@@ -362,6 +362,8 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
             <pre class="gutter" aria-hidden="true"></pre>
             <div class="code">
               <pre class="paint" aria-hidden="true"><code>version = 1
+inputs = []
+outputs = {}
 
 [[nodes]]
 id = "write"
@@ -411,14 +413,14 @@ inputs.document = { from = "approve.subject" }</code></pre>
           <p class="sr-only" role="status"></p>
         </div>
       </div>
-      <p class="footnote">Браузер проверяет часть правил и&nbsp;ничего не&nbsp;запускает. Полную проверку сделает <code>ap plan</code>, прогон без моделей&nbsp;— <code>ap simulate</code>.</p>
+      <p class="footnote">В&nbsp;браузере работает демонстрация. В&nbsp;проекте проверьте граф через <code>ap plan</code>, а&nbsp;первый шаг без запуска программ&nbsp;— через <code>ap simulate</code>.</p>
     </section>
 
     <section id="resume" class="resume frame" aria-labelledby="resume-title">
       <div class="resume-copy">
         <p class="eyebrow">Надёжность</p>
-        <h2 id="resume-title">Можно выдернуть шнур<i>.</i></h2>
-        <p class="lead">Autopilot записывает каждое решение в&nbsp;локальную базу до того, как действовать. После сбоя <code>resume</code> сверит, что успело завершиться, и&nbsp;продолжит с&nbsp;того же места. Если исход шага неизвестен, Autopilot не станет повторять его вслепую, а&nbsp;спросит вас.</p>
+        <h2 id="resume-title">После сбоя<i>.</i></h2>
+        <p class="lead">Autopilot сохраняет решение до&nbsp;выполнения действия. После сбоя <code>resume</code> сверит результаты. Если исход неизвестен, вы решите, можно ли повторить шаг.</p>
       </div>
 
       <div class="console" data-power="on">
@@ -438,17 +440,17 @@ inputs.document = { from = "approve.subject" }</code></pre>
 
     <section id="start" class="start frame" aria-labelledby="quick-start">
       <div class="lesson">
-        <p class="eyebrow">Быстрый старт</p>
+        <p class="eyebrow">Быстрый старт · nightly</p>
         <h2 id="quick-start">Первый запуск<i>.</i></h2>
-        <p class="lead">Пример для Bash или Zsh использует <code>curl</code>, <code>tar</code> и&nbsp;<code>/bin/echo</code>. В&nbsp;альфе форматы могут меняться. Перед обновлением сохраните старую установку, сборки и&nbsp;данные по&nbsp;разделу «Переход на&nbsp;формат&nbsp;6» в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
+        <p class="lead">Скопируйте блок в&nbsp;Bash или Zsh. Он установит nightly и&nbsp;запустит пример из&nbsp;той&nbsp;же сборки. Нужны <code>curl</code> и&nbsp;<code>tar</code>. Перед обновлением проверьте формат хранилища в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
         <div class="training">
           <div class="chapters">
             <ol>
-              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS и&nbsp;Linux с&nbsp;glibc 2.39+ на ARM64 и&nbsp;x86-64. В&nbsp;Windows используйте WSL&nbsp;2. Скрипт проверит SHA-256 и&nbsp;положит CLI в&nbsp;<code>~/.local/bin</code>.</p></li>
+              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS или Linux на&nbsp;ARM64 и&nbsp;x86-64. Для Linux рекомендуем glibc 2.39+, для Windows&nbsp;— WSL&nbsp;2. Скрипт проверит SHA-256 и&nbsp;установит CLI в&nbsp;<code>~/.local/bin</code>.</p></li>
               <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p>Скачайте пример. <code>plan</code> покажет шаги и&nbsp;связи, ничего не&nbsp;запуская. <code>test</code> ждёт <code>format</code>.</p></li>
               <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p>Оба шага просто печатают свои имена. <code>✓ Completed</code> означает, что оба прошли. Полный отчёт сохранится в&nbsp;<code>run.json</code>.</p></li>
             </ol>
-            <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases/latest"><svg><use href="#download"/></svg>Архивы выпуска <small>GitHub</small></a>
+            <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases"><svg><use href="#download"/></svg>Все сборки <small>GitHub</small></a>
           </div>
           <div class="terminal">
             <div class="terminal-top">
@@ -465,7 +467,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   cd "$work"
   printf 'Каталог примера — %s\n' "$work"
   repo=https://github.com/AlexanderGureev/autopilot
-  version=1.3.0
+  version=1.4.0-nightly.11
   download() {
     curl -qfsSL --proto '=https' --proto-redir '=https' \
       --connect-timeout 10 --max-time 120 -o "$1" "$repo/$2"
@@ -484,13 +486,13 @@ inputs.document = { from = "approve.subject" }</code></pre>
   autopilot status --workflow checks
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
-autopilot 1.3.0
+autopilot 1.4.0-nightly.11
 Установлено в /Users/you/.local/bin/autopilot
 Создана ссылка /Users/you/.local/bin/ap → autopilot
 Чтобы команда autopilot запускала эту версию, выполните
   echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; ~/.zshrc
   export PATH="$HOME/.local/bin:$PATH"</samp>
-<samp data-cwd="…/examples/checks">План checks@1  ·  задача 1  ·  maxParallel = 1  ·  maxRetries = 0
+<samp data-cwd="…/examples/checks">План checks@2  ·  задача 1  ·  maxParallel = 1  ·  maxRetries = 0
 Каталог  /…/examples/checks
 timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.
   <u>format</u>  /bin/echo format  [project.format@1]  ·  Print the format step
@@ -514,13 +516,13 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
         <div class="handover">
           <div class="handover-copy">
             <h3><span>04</span>Выберите свой процесс</h3>
-            <p>Работайте сами или делитесь с&nbsp;коллегами графами TOML, скриптами и&nbsp;разрешёнными входными файлами. Каждый запускает проект на&nbsp;своей машине. Общего сервера нет. Выбирайте доверенные программы и&nbsp;провайдеров. CLI не&nbsp;изолирует чужой код.</p>
+            <p>Откройте пример через <code>ap get examples</code>. Запускайте только доверенные программы. Они работают с&nbsp;вашими правами и&nbsp;могут передать данные модели.</p>
             <p><code>ap get examples generate</code><br>Запустите скрипт в&nbsp;Git. Сравните вклад задачи в&nbsp;<code>ap inspect J1</code> и&nbsp;всю серию в&nbsp;<code>ap status</code>. Сохраните коммит до&nbsp;<code>clean</code>. Ветку обновляете вы.</p>
-            <p><code>ap get examples research</code><br>Сопоставьте два анализа одного документа и&nbsp;одобрите экспорт отчёта.</p>
+            <p><code>ap get examples research</code><br>Два шага считают слова и&nbsp;строки в&nbsp;документе. Проверьте отчёт перед экспортом.</p>
             <p><code>ap get examples drawings</code><br>Получите отчёты по&nbsp;SVG и&nbsp;PDF и&nbsp;замените повреждённый файл. Оба примера с&nbsp;документами работают без Git и&nbsp;моделей.</p>
           </div>
           <figure class="brief">
-            <blockquote id="brief">Прочитай <code>autopilot get</code> и&nbsp;собери конвейер Autopilot для этого репозитория: Codex пишет код, Claude Code его проверяет, потом тесты и&nbsp;проверенный коммит запуска. Проверь план и&nbsp;поставь в&nbsp;очередь спеки формата&nbsp;1 из&nbsp;<code>spec/actual</code>.</blockquote>
+            <blockquote id="brief">Прочитай <code>autopilot get</code>. Настрой граф для этого репозитория. Codex пишет код, Claude Code проверяет, затем идут тесты и&nbsp;приёмка коммита. Проверь план и&nbsp;поставь в&nbsp;очередь согласованные задачи из&nbsp;<code>spec/actual</code>.</blockquote>
             <figcaption><button type="button" class="brief-copy"><svg><use href="#copy"/></svg><span>Скопировать сообщение</span></button></figcaption>
           </figure>
         </div>
@@ -564,7 +566,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
           </svg>
           <div>
             <p class="finale-name">Autopilot</p>
-            <p class="finale-about">Локальный конвейер для ИИ‑агентов и&nbsp;скриптов. Работу делают они, решения принимаете вы.</p>
+            <p class="finale-about">Локальный CLI для запуска скриптов и&nbsp;ИИ‑агентов по&nbsp;графу TOML.</p>
           </div>
         </div>
         <nav class="finale-links" aria-label="Разделы">
@@ -586,7 +588,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
         </nav>
       </div>
       <div class="colophon">
-        <span>Autopilot 1.3.0</span>
+        <span>Autopilot 1.4.0-nightly.11</span>
         <span>Rust · SQLite · Git · работает локально</span>
         <a class="top" href="#home">Наверх <svg><use href="#arrow"/></svg></a>
       </div>
