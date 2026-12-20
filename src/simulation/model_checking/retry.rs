@@ -1,6 +1,6 @@
-use super::{Effect, Examples, begin, events, explore, probe};
+use super::{Effect, Examples, begin, events, explore, probe, retry_question};
 use crate::app::{
-    Answer, Diagnostics, Event, Intent, Outcome, ProgramStart, RequestKind, Session, Status, Values,
+    Answer, Diagnostics, Event, Intent, Outcome, ProgramStart, Session, Status, Values,
 };
 use crate::simulation::{Simulation, site};
 
@@ -37,16 +37,6 @@ fn unknown(id: &str) -> Event {
             ..Default::default()
         },
     }
-}
-
-fn open_question(session: &Session, id: &str) -> bool {
-    let requests = session.state.requests();
-    requests.len() == 1
-        && requests.values().any(|q| {
-            q.node_id == NODE
-                && q.attempt_id.as_deref() == Some(id)
-                && matches!(q.kind, RequestKind::Approval { retry: true, .. })
-        })
 }
 
 fn requests(
@@ -150,7 +140,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     let (effect, root) = probe(&admitted, run, &missing)?;
     check(&admitted, &missing, effect, &root)?;
     if effect != Effect::Recorded
-        || !open_question(&root, id)
+        || !retry_question(&root, NODE, id)
         || !root.history[2].actions.is_empty()
     {
         return Err(format!(
@@ -223,7 +213,7 @@ fn example(path: &[String], session: &Session) -> Result<(), String> {
         let id = &attempts.last().unwrap().action.attempt_id;
         if step.questions.len() != 2
             || step.questions[0].id == step.questions[1].id
-            || !open_question(session, id)
+            || !retry_question(session, NODE, id)
             || !session.state.requests().contains_key(&step.questions[1].id)
         {
             return Err(format!(

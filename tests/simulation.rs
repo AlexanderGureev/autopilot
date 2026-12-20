@@ -1031,6 +1031,7 @@ fn catalog() {
 
 const ADMISSION: &str = "model-check-admission";
 const RETRY: &str = "model-check-retry";
+const RESOURCES: &str = "model-check-resources";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
@@ -1041,7 +1042,7 @@ fn invariants(scenarios: &[serde_json::Value]) {
         .filter_map(|row| row.split('|').nth(1))
         .map(|cell| cell.trim().trim_matches('`'))
         .collect();
-    for (first, last, scenario) in [(1, 5, ADMISSION), (6, 10, RETRY)] {
+    for (first, last, scenario) in [(1, 5, ADMISSION), (6, 10, RETRY), (11, 15, RESOURCES)] {
         for number in first..=last {
             let id = format!("INV-{number:03}");
             let occurrences = ids.iter().filter(|&&cell| cell == id).count();
@@ -1176,6 +1177,83 @@ fn retry_report(data: &serde_json::Value) {
     assert_eq!(data["state"]["result"]["status"], "succeeded");
 }
 
+fn resources_report(data: &serde_json::Value) {
+    let plan = &data["plan"];
+    assert_eq!(plan["workflow"], "resources");
+    assert_eq!(plan["execution"]["maxParallel"], 2);
+    assert_eq!(plan["resources"]["gpu"], 1);
+    let history = model_history(
+        data,
+        &[
+            "begin",
+            "admit",
+            "admit",
+            "finished",
+            "finished",
+            "reconciled",
+            "wake",
+        ],
+    );
+
+    let mut ids = BTreeSet::new();
+    for (time, nodes) in [(0, &["A", "E"][..]), (4, &["F"]), (6, &["B"])] {
+        let actions = history[time]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), nodes.len());
+        for &node in nodes {
+            let start = actions.iter().find(|a| a["nodeId"] == node).unwrap();
+            let id = start["attemptId"].as_str().unwrap();
+            assert!(ids.insert(id));
+            assert_eq!(start["type"], "start");
+            assert_eq!(history[time]["changes"][node]["attemptId"], id);
+            let resources = if matches!(node, "A" | "B") {
+                json!(["gpu"])
+            } else {
+                json!([])
+            };
+            assert_eq!(plan["nodes"][node]["resources"], resources);
+            if time != 0 {
+                assert_eq!(data["state"]["nodes"][node]["status"], "running");
+                assert_eq!(data["state"]["nodes"][node]["attemptId"], id);
+            }
+        }
+    }
+    for time in [1, 2, 3, 5] {
+        assert_eq!(history[time]["actions"], json!([]));
+    }
+
+    let a = &history[0]["changes"]["A"]["attemptId"];
+    let e = &history[0]["changes"]["E"]["attemptId"];
+    for (time, id) in [(1, a), (2, e)] {
+        let admit = &history[time]["event"];
+        assert_eq!(admit["attemptId"], *id);
+        assert_eq!(admit["site"]["workspace"], "/simulation");
+    }
+    for (time, id, status, stopped) in [
+        (3, a, "unknown", false),
+        (4, e, "completed", true),
+        (5, a, "unknown", true),
+    ] {
+        let fact = &history[time]["event"];
+        assert_eq!(fact["attemptId"], *id);
+        assert_eq!(fact["outcome"]["status"], status);
+        assert_eq!(fact["diagnostics"]["groupStopped"], stopped);
+        assert_eq!(fact["diagnostics"]["programStart"], "confirmed");
+    }
+    assert_eq!(history[4]["event"]["diagnostics"]["exitCode"], 0);
+    assert_eq!(history[4]["changes"]["E"]["status"], "succeeded");
+    assert_eq!(history[5]["changes"]["A"]["status"], "blocked");
+    let state = &data["state"];
+    assert_eq!(state["nodes"]["A"], history[5]["changes"]["A"]);
+    assert_eq!(state["attempts"]["A"], 1);
+    let questions = state["requests"].as_object().unwrap();
+    assert_eq!(questions.len(), 1);
+    let q = questions.values().next().unwrap();
+    assert_eq!(q["nodeId"], "A");
+    assert_eq!(q["attemptId"], *a);
+    assert_eq!(q["kind"], "approval");
+    assert_eq!(q["retry"], true);
+}
+
 fn scenarios() {
     use sha2::{Digest, Sha256};
     let hashes = include_str!("specs/SHA256SUMS");
@@ -1265,6 +1343,7 @@ fn scenarios() {
             match name {
                 ADMISSION => admission_report(&report["data"]),
                 RETRY => retry_report(&report["data"]),
+                RESOURCES => resources_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }

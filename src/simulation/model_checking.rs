@@ -1,8 +1,12 @@
 pub(super) mod admission;
+pub(super) mod resources;
 pub(super) mod retry;
 
 use super::{Memory, Simulation, site};
-use crate::app::{Action, Error, Event, Outcome, ProgramStart, Session, Storage, protocol};
+use crate::app::{
+    Action, Error, Event, Intent, Outcome, ProgramStart, Record, RequestKind, Session, Storage,
+    protocol,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Effect {
@@ -62,6 +66,38 @@ fn begin(initial: &Session, run: &str) -> Result<Session, String> {
         return Err(format!("expected Begin at 0 ms, got {effect:?}"));
     }
     Ok(session)
+}
+
+fn starts(record: &Record) -> impl Iterator<Item = &Action> {
+    record.actions.iter().filter_map(|action| match action {
+        Intent::Start(a) => Some(a.as_ref()),
+        Intent::Stop { .. } => None,
+    })
+}
+
+fn original<'a>(root: &'a Session, node: &str) -> Result<&'a Action, String> {
+    let action = starts(&root.history[0])
+        .find(|a| a.node_id == node)
+        .ok_or_else(|| format!("expected {node} at Begin, got no assignment"))?;
+    if !root.state.pending(&action.attempt_id)
+        || root.state.assigned(&action.attempt_id) != Some(action)
+    {
+        return Err(format!(
+            "expected reservation, got invalid attempt {}",
+            action.attempt_id
+        ));
+    }
+    Ok(action)
+}
+
+fn retry_question(session: &Session, node: &str, id: &str) -> bool {
+    let requests = session.state.requests();
+    requests.len() == 1
+        && requests.values().any(|q| {
+            q.node_id == node
+                && q.attempt_id.as_deref() == Some(id)
+                && matches!(q.kind, RequestKind::Approval { retry: true, .. })
+        })
 }
 
 fn events(sim: &mut Simulation, root: &Session, action: &Action) -> Result<(Event, Event), String> {

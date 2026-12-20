@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::model_checking::{admission, retry};
+use super::model_checking::{admission, resources, retry};
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
@@ -85,6 +85,15 @@ const SCENARIOS: &[(&str, Scenario)] = &[
                 .map_err(|_| "expected protocol plan and replies, got fixture error".into())
                 .and_then(|(sim, session)| retry::run(sim, session))
                 .map_err(retry::mismatch)
+        }),
+    ),
+    (
+        resources::NAME,
+        Check(|seed| {
+            graph(resources::NAME, "resources", seed)
+                .map_err(|_| "expected resources plan, got fixture error".into())
+                .and_then(|(sim, session)| resources::run(&sim.run_id, session))
+                .map_err(resources::mismatch)
         }),
     ),
     ("parallel-failure", Graph("parallel-join")),

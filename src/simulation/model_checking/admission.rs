@@ -1,5 +1,5 @@
-use super::{Effect, Examples, begin, events, explore};
-use crate::app::{Action, Event, Intent, Outcome, Record, Session, Status};
+use super::{Effect, Examples, begin, events, explore, original, starts};
+use crate::app::{Action, Event, Outcome, Session, Status};
 use crate::simulation::Simulation;
 
 pub(in crate::simulation) const NAME: &str = "model-check-admission";
@@ -16,34 +16,9 @@ pub(in crate::simulation) fn mismatch(reason: String) -> String {
     format!("parallel-join, {WIDTH} requests, depth {DEPTH} after Begin: {reason}")
 }
 
-fn issued<'a>(record: &'a Record, node: &'a str) -> impl Iterator<Item = &'a Action> {
-    record
-        .actions
-        .iter()
-        .filter_map(move |action| match action {
-            Intent::Start(a) if a.node_id == node => Some(a.as_ref()),
-            _ => None,
-        })
-}
-
-fn original<'a>(root: &'a Session, node: &'a str) -> Result<&'a Action, String> {
-    let action = issued(&root.history[0], node)
-        .next()
-        .ok_or_else(|| format!("expected {node} at Begin, got no assignment"))?;
-    if !root.state.pending(&action.attempt_id)
-        || root.state.assigned(&action.attempt_id) != Some(action)
-    {
-        return Err(format!(
-            "expected reservation, got invalid attempt {}",
-            action.attempt_id
-        ));
-    }
-    Ok(action)
-}
-
 pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
     let root = begin(&initial, &sim.run_id)?;
-    if let Some(c) = issued(&root.history[0], "C").next() {
+    if let Some(c) = starts(&root.history[0]).find(|a| a.node_id == "C") {
         return Err(format!(
             "INV-005: expected no C at Begin, got {}",
             c.attempt_id
@@ -109,7 +84,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
             }
             if examples.observe(path, effect, branch)?
                 && matches!(path, [.., a, b] if (a == FINISH_A && b == FINISH_B) || (a == FINISH_B && b == FINISH_A))
-                && issued(branch.history.last().unwrap(), "C").next().is_none()
+                && !starts(branch.history.last().unwrap()).any(|a| a.node_id == "C")
             {
                 return Err("required example: expected C, got no assignment".into());
             }
@@ -173,7 +148,7 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
                         "INV-004: expected only a late fact for {attempt_id}, got {node} success"
                     ));
                 }
-                if let Some(c) = issued(last, "C").next() {
+                if let Some(c) = starts(last).find(|a| a.node_id == "C") {
                     return Err(format!(
                         "INV-004: expected no C after late {attempt_id}, got {}",
                         c.attempt_id
@@ -183,7 +158,7 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
         }
     }
 
-    for c in issued(last, "C") {
+    for c in starts(last).filter(|a| a.node_id == "C") {
         if paused || stopped.is_some() {
             return Err(format!(
                 "INV-005: expected no C during pause or after stop/cancel, got {}",
