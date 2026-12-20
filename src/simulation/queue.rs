@@ -1607,7 +1607,12 @@ pub(super) fn invalid_graphs() -> Result<Session, String> {
 
 pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
     let mut last = None;
-    for max in ["", "maxRepairs = 0", "maxRepairs = 2"] {
+    for (max, used, code) in [
+        ("", 0, 3),
+        ("maxRepairs = 0", 0, 1),
+        ("maxRepairs = 1", 1, 1),
+        ("maxRepairs = 2", 2, 1),
+    ] {
         let mut files = workflows();
         files.insert(
             "implement-heavy".into(),
@@ -1623,10 +1628,20 @@ pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
             })
         })?;
         ensure(
-            actions(&s, Author).len() == if max.ends_with('2') { 3 } else { 1 }
+            actions(&s, Author).len() == used + 1
+                && s.state.author_repairs("J1/impl") == used
+                && s.state
+                    .repairs()
+                    .get("J1/impl")
+                    .copied()
+                    .unwrap_or_default()
+                    == used
                 && actions(&s, Commit).is_empty()
-                && s.exit_code() == if max.is_empty() { 3 } else { 1 },
-            "review exhaustion",
+                && s.exit_code() == code,
+            &format!(
+                "INV-024: expected {used} author rounds for '{max}', got {:?}",
+                s.state.repairs()
+            ),
         )?;
         last = Some(s);
     }

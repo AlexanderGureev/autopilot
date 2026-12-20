@@ -105,7 +105,18 @@ fn compilation(seed: u64) -> Result<(), String> {
             "author-specific capture",
         )?;
     }
-    let extra = "version=1\ninputs=['v']\n[[nodes]]\nid='check'\nuses='project.arch-review@1'\ninputs.subject={from='input.v'}\ncheck=true";
+    let extra = r#"version=1
+inputs=['v']
+[[nodes]]
+id='independent'
+uses='project.report@1'
+inputs.topic={value='fixed'}
+[[nodes]]
+id='check'
+uses='project.arch-review@1'
+after=['independent']
+inputs.subject={from='input.v'}
+check=true"#;
     let mut files = workflows();
     files.insert("inside".into(), extra.into());
     files.insert("implement-heavy".into(),HEAVY.replace("id = \"architecture\"","id='audit_check'").replace("id = \"performance\"\nuses = \"project.perf-review@1\"\ninputs.subject = { from = \"snapshot.tree\" }\ncheck = true","id='group'\nuses='nested@1'\ninputs.v={from='snapshot.tree'}").replace("audit_check","group_check").replace("after = [\"architecture\", \"performance\"]","after=['group_check','group']"));
@@ -113,15 +124,41 @@ fn compilation(seed: u64) -> Result<(), String> {
         &Catalog::read(&format!("{PROJECT}{actor}"), &files)?,
         heavy(),
     )?;
-    settle(&mut branches, seed)?;
-    let slots: Names = actions(&branches, Copy)
-        .iter()
-        .filter(|a| branches.plan.nodes[&a.node_id].check)
-        .map(|a| a.work.as_ref().unwrap().slot.clone())
-        .collect();
+    drive(&mut branches, seed, |s, a, phase| {
+        Some(
+            if phase == Execute && a.node_id == "J1/group/check" && actions(s, Capture).len() == 1 {
+                out("accepted", json!(false))
+            } else {
+                automatic(s, a)
+            },
+        )
+    })?;
+    let calls = actions(&branches, Execute);
+    let count = |node: &str| calls.iter().filter(|a| a.node_id == node).count();
     ensure(
-        slots.len() == 2 && branches.closed(),
-        "review workspace collision",
+        count("J1/group/independent") == 1 && count("J1/group/check") == 2,
+        &format!(
+            "INV-024: expected one independent execution and two checks, got {:?}",
+            calls.iter().map(|a| &a.attempt_id).collect::<Vec<_>>()
+        ),
+    )?;
+    let mut slots = Map::<Names>::new();
+    for a in actions(&branches, Copy) {
+        if branches.plan.nodes[&a.node_id].check {
+            slots
+                .entry(
+                    a.inputs["subject"]
+                        .attempt_id
+                        .clone()
+                        .ok_or("missing tree attempt")?,
+                )
+                .or_default()
+                .insert(a.work.as_ref().unwrap().slot.clone());
+        }
+    }
+    ensure(
+        slots.len() == 2 && slots.values().all(|pair| pair.len() == 2) && branches.closed(),
+        &format!("review workspace collision: expected two slots per tree, got {slots:?}"),
     )?;
     for condition in ["true", "false"] {
         let mut files = workflows();
@@ -643,7 +680,10 @@ inputs.question = { value = "Confirm?" }"#,
             )?;
             ensure(
                 new.node_id == "J1/approve"
-                    && new.inputs["subject"] != old
+                    && new.inputs["subject"].source == old.source
+                    && new.inputs["subject"].attempt_id != old.attempt_id
+                    && new.inputs["subject"].version > old.version
+                    && new.inputs["subject"].value != old.value
                     && new.request_id != first.request_id
                     && actions(&s, CheckTarget).is_empty()
                     && actions(&s, Integrate).len() == 1
@@ -651,7 +691,40 @@ inputs.question = { value = "Confirm?" }"#,
                     && actions(&s, Recheck).len() == 2,
                 "wrong decision scope after repair",
             )?;
+            ensure(
+                s.state.repairs() == Map::from([("J1/snapshot".into(), 1)])
+                    && s.state.author_repairs("J1/candidate") == 0
+                    && s.state.author_repairs("J1/edit") == 0,
+                &format!(
+                    "INV-024: expected only shared integration charge, got {:?}",
+                    s.state.repairs()
+                ),
+            )?;
             let request_id = new.request_id.clone();
+            let current = new.clone();
+            let prior = s.history.len();
+            send(
+                &mut s,
+                Event::Answer {
+                    request_id: first.request_id.clone(),
+                    answer: Answer::Approve,
+                },
+            )?;
+            ensure(
+                s.history.len() == prior,
+                "INV-023: repeated approval recorded",
+            )?;
+            send(&mut s, Event::Wake)?;
+            ensure(
+                s.state.requests().get(&request_id) == Some(&current)
+                    && actions(&s, CheckTarget).is_empty()
+                    && actions(&s, Execute)
+                        .iter()
+                        .filter(|a| a.node_id == "J1/audit")
+                        .count()
+                        == 1,
+                "INV-023: old consent released the new candidate",
+            )?;
             send(
                 &mut s,
                 Event::Answer {
@@ -662,8 +735,23 @@ inputs.question = { value = "Confirm?" }"#,
             restart(&mut s)?;
             settle(&mut s, seed)?;
             ensure(
-                actions(&s, CheckTarget).len() == 1 && actions(&s, Author).len() == 2,
-                "repeated independent work",
+                actions(&s, CheckTarget).len() == 1
+                    && actions(&s, Author)
+                        .iter()
+                        .filter(|a| a.job_id == "J1")
+                        .count()
+                        == 1
+                    && actions(&s, Author)
+                        .iter()
+                        .filter(|a| a.job_id == "J2")
+                        .count()
+                        == 1
+                    && actions(&s, Execute)
+                        .iter()
+                        .filter(|a| a.node_id == "J1/audit")
+                        .map(|a| &a.inputs["subject"])
+                        .eq([&old, &current.inputs["subject"]]),
+                "INV-023: repeated independent work or audit on wrong candidate",
             )?;
             answer(&mut s, Answer::Approve)?;
             settle(&mut s, seed)?;

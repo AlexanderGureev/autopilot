@@ -3,6 +3,7 @@ pub(super) mod cancel;
 mod protocol;
 pub(super) mod resources;
 pub(super) mod retry;
+pub(super) mod review;
 pub(super) mod timeout;
 
 use super::{Memory, Simulation, site};
@@ -29,10 +30,27 @@ fn probe_at(
     event: &Event,
     time: u64,
 ) -> Result<(Effect, Session), String> {
-    let mut db = Memory::snapshot(parent);
-    let mut branch = db
+    probe_from(&restore(parent, run)?, run, event, time)
+}
+
+fn restore(parent: &Session, run: &str) -> Result<Session, String> {
+    let replay = Memory::snapshot(parent)
         .read(run)
         .map_err(|_| "expected parent replay, got a replay error")?;
+    if replay.state != parent.state || replay.plan != parent.plan {
+        return Err("expected identical parent state and plan, got replay mismatch".into());
+    }
+    Ok(replay)
+}
+
+fn probe_from(
+    parent: &Session,
+    run: &str,
+    event: &Event,
+    time: u64,
+) -> Result<(Effect, Session), String> {
+    let mut db = Memory::snapshot(parent);
+    let mut branch = parent.clone();
     let result = branch.apply(&mut db.journal(), run, event.clone(), time);
     let effect = match result {
         Ok(()) if branch.history.len() > parent.history.len() => Effect::Recorded,
@@ -63,9 +81,12 @@ fn probe_at(
         if record.event != *event || record.time != time {
             return Err("expected submitted event and time, got different record".into());
         }
-        branch
-            .replay()
-            .map_err(|_| "expected identical decisions and state, got replay mismatch")?;
+        let mut copy = parent.clone();
+        copy.extend(vec![record.clone()])
+            .map_err(|_| "expected identical decisions, got replay mismatch")?;
+        if copy.state != branch.state || copy.plan != branch.plan {
+            return Err("expected identical state and plan, got replay mismatch".into());
+        }
     } else if branch.history != parent.history
         || branch.state != parent.state
         || branch.receipts != parent.receipts
@@ -249,6 +270,10 @@ impl Frontier {
         let mut probes = 0;
         let mut recorded = 0;
         for (prefix, parent) in self.histories.drain(..) {
+            // Replay the common prefix once. Each child extends an independent
+            // copy of that replay with its own committed decision.
+            let replay = restore(&parent, run)
+                .map_err(|e| format!("after [{}]: {e}", prefix.join(" → ")))?;
             let time = parent.history.len() as u64 * tick_ms;
             let (width, variants) = requests(&parent);
             if variants.len() != width {
@@ -285,7 +310,7 @@ impl Frontier {
                         ids.join(", ")
                     )
                 };
-                let (effect, branch) = probe_at(&parent, run, event, time).map_err(trace)?;
+                let (effect, branch) = probe_from(&replay, run, event, time).map_err(trace)?;
                 check(&path, &parent, event, effect, &branch).map_err(trace)?;
                 probes += 1;
                 if effect == Effect::Recorded {

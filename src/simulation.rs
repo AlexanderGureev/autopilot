@@ -17,6 +17,40 @@ use crate::app::{
 
 pub(crate) mod scenarios;
 
+// For direct, completed attempts the accepting record supplies the revision.
+// Check the producer against the fact before comparing consumers with it.
+fn accepted<'a>(
+    session: &'a Session,
+    action: &crate::app::Action,
+    port: &str,
+) -> Result<&'a crate::app::Material, String> {
+    let id = &action.attempt_id;
+    let source = format!("{}.{port}", action.node_id);
+    for (i, record) in session.history.iter().enumerate() {
+        if let Event::Finished {
+            attempt_id,
+            outcome: Outcome::Completed { outputs, .. },
+            diagnostics,
+        } = &record.event
+            && attempt_id == id
+            && let Some(crate::app::Status::Succeeded { outputs: materials }) =
+                record.changes.get(&action.node_id)
+            && let Some(material) = materials.get(port)
+            && material.source == source
+            && material.attempt_id.as_ref() == Some(id)
+            && material.version == i as u64 + 1
+            && Some(&material.value) == outputs.get(port)
+            && material.artifact.as_ref() == diagnostics.artifacts.get(port)
+            && session.state.status(&action.node_id) == record.changes.get(&action.node_id)
+        {
+            return Ok(material);
+        }
+    }
+    Err(format!(
+        "INV-022: expected {source} from Finished({id}), got missing or inconsistent material"
+    ))
+}
+
 fn checks() -> Result<crate::app::Catalog, String> {
     crate::app::Catalog::read(
         include_str!("../examples/checks/autopilot.toml"),

@@ -160,6 +160,22 @@ fn inputs() -> Result<(), String> {
                 && s.state.running().count() == 1,
             "job lost input contract",
         )?;
+        for (port, material) in &a.inputs {
+            let key = if port == "second" { "text" } else { port };
+            let key = if queued {
+                format!("J1/{key}")
+            } else {
+                key.to_owned()
+            };
+            ensure(
+                material.source == format!("input.{key}")
+                    && material.attempt_id.is_none()
+                    && material.version == 0
+                    && s.plan.inputs.get(&key) == Some(&material.value)
+                    && s.plan.input_artifacts.get(&key) == material.artifact.as_ref(),
+                "INV-022: input acquired an attempt or changed material",
+            )?;
+        }
         let output = a.inputs["obj"].value.clone();
         done(&mut s, id, out("value", output.clone()))?;
         let result = if queued {

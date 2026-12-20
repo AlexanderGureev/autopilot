@@ -196,6 +196,7 @@ pub(crate) trait Runtime {
     fn wait(&mut self, limit: Duration, interactive: bool) -> Result<(), String>;
 }
 
+#[derive(Clone)]
 pub(crate) struct Question {
     pub id: String,
     pub message: String,
@@ -224,6 +225,7 @@ pub(crate) struct Build {
     pub sha256: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Session {
     pub build: Option<Build>,
     pub plan: Plan,

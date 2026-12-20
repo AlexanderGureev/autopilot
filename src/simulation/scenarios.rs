@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::model_checking::{admission, cancel, resources, retry, timeout};
+use super::model_checking::{admission, cancel, resources, retry, review, timeout};
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
@@ -112,6 +112,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
                 .and_then(|(sim, session)| timeout::run(sim, session))
         }),
     ),
+    (review::NAME, Check(review::run)),
     ("parallel-failure", Graph("parallel-join")),
     ("nested-join", Graph("nested-join")),
     ("nested-failure", Graph("nested-join")),
@@ -335,6 +336,8 @@ fn fixture(
             if name == "missing-input" {
                 node.remove("when");
             } else {
+                // Only the condition may fail on the skipped output.
+                node["inputs"]["left"]["from"] = "gate.text".into();
                 node["when"]["from"] = "A.text".into();
             }
 
@@ -537,7 +540,25 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
         }
     }
-    if name == "conditions" {
+    let skipped = |id: &str| matches!(session.state.status(id), Some(Status::Skipped { .. }));
+    if matches!(name, "conditions" | "missing-output") {
+        let index = session
+            .history
+            .iter()
+            .position(|r| matches!(r.changes.get("B"), Some(Status::Skipped { .. })));
+        if !skipped("B") || index.is_none_or(|i| i > starts["C"].0) || !accepted.contains_key("C") {
+            return Err(
+                "INV-022: expected C after skipped B, got inconsistent order or result".into(),
+            );
+        }
+    }
+    if matches!(
+        name,
+        "conditions" | "missing-input" | "missing-condition" | "missing-output"
+    ) {
+        if super::accepted(session, starts["gate"].1, "text")?.value != "no" {
+            return Err("INV-022: expected negative gate, got different condition".into());
+        }
         let nodes = serde_json::json!(session.inspect("A", "simulation", true)?);
         let state = &nodes["nodes"]["A"]["state"];
         if state["status"] != "skipped"
@@ -589,7 +610,23 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 }
             }
         }
-        "enum" if !reason("C").contains("enum") || !accepted.contains_key("B") => {
+        "skip-call"
+            if !skipped("A")
+                || !skipped(&a)
+                || !skipped("A/verify")
+                || !accepted.contains_key("B")
+                || !reason("C").contains(&format!("{a}.text")) =>
+        {
+            return Err(
+                "INV-022: expected skipped A, successful B and unavailable A output at C".into(),
+            );
+        }
+        "enum"
+            if !reason("C").contains("enum")
+                || !reason("C").contains("B.text")
+                || !accepted.contains_key("A")
+                || super::accepted(session, starts["B"].1, "text")?.value != "wrong" =>
+        {
             return Err("expected producer success and C enum rejection".into());
         }
         "blocked"
@@ -597,13 +634,16 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         {
             return Err(format!("expected complete Markdown, got {}", reason("one")));
         }
-        "missing-input" | "missing-condition" if !reason("B").contains("A.text") => {
+        "missing-input" | "missing-condition"
+            if !matches!(session.state.status("B"), Some(Status::Failed { .. }))
+                || !reason("B").contains("A.text") =>
+        {
             return Err(format!("expected missing A.text, got {}", reason("B")));
         }
         "missing-output"
             if !state["result"]["reason"]
                 .as_str()
-                .is_some_and(|r| r.contains("required output")) =>
+                .is_some_and(|r| r.contains("required output") && r.contains("A.text")) =>
         {
             return Err("expected unavailable required output".into());
         }
@@ -648,8 +688,11 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
         }
         "parallel-join" | "nested-join" => {
-            if state["result"]["outputs"]["report"]["value"] != "ready" {
-                return Err("expected ready report".into());
+            let result = super::accepted(session, starts["C"].1, "report")?;
+            if result.value != "ready"
+                || !matches!(session.state.result(), Status::Succeeded { outputs } if outputs.get("report") == Some(result))
+            {
+                return Err("INV-022: expected accepted C.report at workflow output".into());
             }
 
             after("C", "A")?;
@@ -662,21 +705,23 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 (a.as_str(), b.as_str())
             };
 
-            for (port, source) in [("left", left), ("right", right)] {
-                let value = inputs
-                    .get(port)
-                    .ok_or_else(|| format!("missing input {port}"))?;
-
-                if value.value != "ok"
-                    || value.source != format!("{source}.text")
-                    || value.attempt_id.as_ref() != Some(&starts[source].1.attempt_id)
+            for (port, call, source) in [("left", "A", left), ("right", "B", right)] {
+                let text = super::accepted(session, starts[source].1, "text")?;
+                if text.value != "ok"
+                    || inputs.get(port) != Some(text)
+                    || !matches!(session.state.status(call), Some(Status::Succeeded { outputs }) if outputs.get("text") == Some(text))
                 {
-                    return Err(format!("expected ok from {source} at {port}"));
+                    return Err(format!(
+                        "INV-022: expected {source}.text through {call} at C.{port}, got different material"
+                    ));
                 }
             }
         }
-        "parallel-failure" if !accepted.contains_key("B") => {
-            return Err("expected independent B success".into());
+        "parallel-failure"
+            if !accepted.contains_key("B")
+                || !matches!(session.state.status("A"), Some(Status::Failed { .. })) =>
+        {
+            return Err("INV-022: expected A failure and independent B success".into());
         }
         "resources" => {
             let times: Vec<_> = ["A", "B", "C", "D", "E", "F"]
@@ -702,7 +747,11 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 .get("left")
                 .is_none_or(|v| v.value != json!({"id":"001"}))
                 || inputs.get("right").is_none_or(|v| {
-                    v.source != "combine.inputs.b" || v.value != json!({"from":"draft.text"})
+                    v.source != "combine.inputs.b"
+                        || v.attempt_id.is_some()
+                        || v.version != 0
+                        || v.artifact.is_some()
+                        || v.value != json!({"from":"draft.text"})
                 })
                 || state["result"]["outputs"]["result"]["value"] != json!({"id":"001"})
             {

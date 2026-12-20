@@ -7,7 +7,7 @@ use crate::app::{
 const PROJECT: &str = include_str!("../../examples/article/autopilot.toml");
 const REPORT: &str = include_str!("../../examples/article/workflows/report.toml");
 const SUBMISSION: &str = include_str!("../../examples/article/workflows/submission.toml");
-const AUTHOR: &str = "article/write";
+pub(super) const AUTHOR: &str = "article/write";
 
 macro_rules! require {
     ($test:expr) => {
@@ -22,20 +22,28 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
 }
 
 fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan, String> {
-    Catalog::read(
+    report_plan(
         &PROJECT.replace(
             "maxParallel = 2",
             &format!("maxParallel = {slots}\nmaxRetries = {retries}"),
         ),
+        SUBMISSION.replace(
+            "maxRepairs = 1",
+            &format!("maxRepairs = {limit}\ntimeout=\"1s\""),
+        ),
+    )
+}
+
+pub(super) fn report() -> Result<Plan, String> {
+    report_plan(PROJECT, SUBMISSION.into())
+}
+
+fn report_plan(project: &str, submission: String) -> Result<Plan, String> {
+    Catalog::read(
+        project,
         &Map::from([
             ("report".into(), REPORT.into()),
-            (
-                "submission".into(),
-                SUBMISSION.replace(
-                    "maxRepairs = 1",
-                    &format!("maxRepairs = {limit}\ntimeout=\"1s\""),
-                ),
-            ),
+            ("submission".into(), submission),
         ]),
     )?
     .plan("/simulation".into(), "report", &[])
@@ -84,7 +92,12 @@ fn action<'a>(s: &'a Session, id: &str) -> Result<&'a Action, String> {
 }
 
 fn respond(s: &mut Session, id: &str, outcome: Outcome) -> Result<Event, String> {
-    let a = action(s, id)?;
+    let event = finished(action(s, id)?, outcome);
+    send(s, event.clone())?;
+    Ok(event)
+}
+
+pub(super) fn finished(a: &Action, outcome: Outcome) -> Event {
     let mut diagnostics = super::stopped();
 
     if matches!(outcome, Outcome::Completed { .. } | Outcome::Blocked { .. }) {
@@ -102,13 +115,11 @@ fn respond(s: &mut Session, id: &str, outcome: Outcome) -> Result<Event, String>
             .insert("draft".into(), format!("content-{}", a.attempt_id));
     }
 
-    let event = Event::Finished {
+    Event::Finished {
         attempt_id: a.attempt_id.clone(),
         outcome,
         diagnostics,
-    };
-    send(s, event.clone())?;
-    Ok(event)
+    }
 }
 
 fn finish(s: &mut Session, id: &str, outputs: Value) -> Result<Event, String> {
@@ -1155,7 +1166,9 @@ inputs.text={from="write.summary"}
     };
     let before = request(&s)?;
     finish(&mut s, "write", json!({"draft":"A","summary":"A"}))?;
-    let revision = action(&s, "review")?.inputs["subject"].version;
+    let draft = super::accepted(&s, s.state.latest("write").unwrap(), "draft")?;
+    require!(action(&s, "review")?.inputs.get("subject") == Some(draft));
+    let revision = draft.version;
     finish(&mut s, "review", json!({"accepted":seed==11}))?;
     if seed == 11 {
         require!(s.exit_code() == 1 && !s.state.attempts().contains_key("send"));
@@ -1207,11 +1220,26 @@ inputs.text={from="write.summary"}
         require!(s.exit_code() == 1 && !s.state.attempts().contains_key("send"));
     } else {
         finish(&mut s, "write", json!({"draft":"B","summary":"B"}))?;
+        let writer = s.state.latest("write").unwrap();
+        let draft = super::accepted(&s, writer, "draft")?;
+        let summary = super::accepted(&s, writer, "summary")?.clone();
+        require!(
+            draft.version > revision
+                && draft.value == "B"
+                && action(&s, "review")?.inputs.get("subject") == Some(draft)
+        );
         finish(&mut s, "review", json!({"accepted":true}))?;
         if seed % 3 == 1 {
+            require!(action(&s, "second")?.inputs.get("subject") == Some(&summary));
             finish(&mut s, "second", json!({"accepted":true}))?;
         }
-        require!(action(&s, "send")?.inputs["text"].value == "B");
+        let verdict = super::accepted(&s, s.state.latest("review").unwrap(), "accepted")?;
+        require!(
+            verdict.value == true
+                && verdict.version > summary.version
+                && summary.value == "B"
+                && action(&s, "send")?.inputs.get("text") == Some(&summary)
+        );
         finish(&mut s, "send", json!({}))?;
     }
     Ok(s)
@@ -1900,7 +1928,9 @@ pub(super) fn material(seed: u64) -> Result<Session, String> {
     require!(
         s.exit_code() == 1
             && s.state.requests().is_empty()
-            && !s.state.attempts().contains_key("export")
+            && ["facts", "review", "export"]
+                .iter()
+                .all(|id| !s.state.attempts().contains_key(*id))
     );
     restart(&mut s)?;
     Ok(s)
@@ -2492,7 +2522,9 @@ fn stopped_repair() -> Result<(), String> {
             },
         },
     )?;
-    require!(s.state.repairs()[AUTHOR] == 0 && s.state.finished());
+    require!(
+        s.state.repairs()[AUTHOR] == 0 && s.state.author_repairs(AUTHOR) == 0 && s.state.finished()
+    );
     resume(&mut s)?;
     decide(&mut s, AUTHOR, Answer::Approve)?;
     resume(&mut s)?;
@@ -2503,7 +2535,7 @@ fn stopped_repair() -> Result<(), String> {
             && next.session.is_some()
             && matches!(next.turn, Turn::Repair { .. })
     );
-    require!(s.state.repairs()[AUTHOR] == 1);
+    require!(s.state.repairs()[AUTHOR] == 1 && s.state.author_repairs(AUTHOR) == 1);
     send(
         &mut s,
         Event::AttemptTimeout {
@@ -2530,7 +2562,11 @@ fn stopped_repair() -> Result<(), String> {
             temporary: false,
         },
     )?;
-    require!(lost.state.repairs()[AUTHOR] == 0 && lost.state.finished());
+    require!(
+        lost.state.repairs()[AUTHOR] == 0
+            && lost.state.author_repairs(AUTHOR) == 0
+            && lost.state.finished()
+    );
     lost.replay()?;
 
     respond(
@@ -2544,11 +2580,17 @@ fn stopped_repair() -> Result<(), String> {
     restart(&mut s)?;
     resume(&mut s)?;
     require!(
-        matches!(action(&s, AUTHOR)?.turn, Turn::Answer { .. }) && s.state.repairs()[AUTHOR] == 1
+        matches!(action(&s, AUTHOR)?.turn, Turn::Answer { .. })
+            && s.state.repairs()[AUTHOR] == 1
+            && s.state.author_repairs(AUTHOR) == 1
     );
     respond(&mut s, AUTHOR, temporary())?;
     respond(&mut s, AUTHOR, temporary())?;
-    require!(s.state.repairs()[AUTHOR] == 1 && s.state.retries()[AUTHOR] == 1);
+    require!(
+        s.state.repairs()[AUTHOR] == 1
+            && s.state.author_repairs(AUTHOR) == 1
+            && s.state.retries()[AUTHOR] == 1
+    );
     s.replay()
 }
 

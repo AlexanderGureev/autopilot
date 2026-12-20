@@ -1034,6 +1034,7 @@ const RETRY: &str = "model-check-retry";
 const RESOURCES: &str = "model-check-resources";
 const CANCEL: &str = "model-check-cancel";
 const TIMEOUT: &str = "model-check-timeout";
+const REVIEW: &str = "model-check-review";
 
 fn invariants(scenarios: &[serde_json::Value]) {
     let registry = include_str!("../docs/invariants.md");
@@ -1071,6 +1072,41 @@ fn invariants(scenarios: &[serde_json::Value]) {
         ),
         (19, 20, Some(TIMEOUT), &[]),
         (21, 21, None, &["recovery", "engine-state"]),
+        (
+            22,
+            22,
+            None,
+            &[
+                "conditions",
+                "missing-input",
+                "missing-condition",
+                "missing-output",
+                "parallel-failure",
+                "enum",
+                "nested-failure",
+                "skip-call",
+                "nested-join",
+                "parallel-join",
+                "bindings",
+                "queue-jobs",
+                "material",
+                "external-repair",
+            ],
+        ),
+        (23, 23, Some(REVIEW), &["queue-delivery"]),
+        (
+            24,
+            24,
+            Some(REVIEW),
+            &[
+                "parallel-review",
+                "review-interruption",
+                "engine-state",
+                "queue-review-budget",
+                "queue-delivery",
+                "queue-editions",
+            ],
+        ),
     ] {
         let coverage = match (model, simulation) {
             (Some(_), []) => "Model Checked",
@@ -1410,6 +1446,47 @@ fn timeout_report(data: &serde_json::Value) {
     protocol_result(data, &history[10]);
 }
 
+fn review_report(data: &serde_json::Value) {
+    assert_eq!(data["plan"]["workflow"], "report");
+    assert_eq!(data["plan"]["execution"]["maxParallel"], 2);
+    let h = model_history(
+        data,
+        1,
+        &[
+            "begin", "admit", "admit", "finished", "finished", "admit", "finished", "admit",
+            "admit", "finished", "finished", "admit", "finished", "admit", "admit", "finished",
+            "finished", "answer", "resume", "wake", "answer", "wake",
+        ],
+    );
+    let draft = |i: usize| &h[i]["changes"]["article"]["outputs"]["draft"];
+    let (first, second) = (draft(6), draft(12));
+    assert_eq!(first["value"], "article.txt");
+    assert_eq!(first["value"], second["value"]);
+    for field in ["artifact", "attemptId", "version"] {
+        assert_ne!(first[field], second[field]);
+    }
+    for (i, yes) in [(9, false), (10, true), (15, true), (16, true)] {
+        assert_eq!(h[i]["event"]["outcome"]["outputs"]["accepted"], yes);
+    }
+    assert_eq!(
+        h[10]["actions"][0]["turn"]["previousOutputs"]["draft"],
+        *first
+    );
+    assert_eq!(h[17]["event"]["answer"], "reject");
+    assert_eq!(h[20]["event"]["answer"], "approve");
+    let run = h[0]["event"]["runId"].as_str().unwrap();
+    for (i, q) in [(17, "Q1"), (20, "Q2")] {
+        assert_eq!(h[i]["event"]["requestId"], format!("{q}-{run}"));
+    }
+    assert_eq!(h[20]["changes"]["approve"]["outputs"]["subject"], *second);
+    let [export] = h[21]["actions"].as_array().unwrap().as_slice() else {
+        panic!("expected one export reservation");
+    };
+    assert_eq!(export["nodeId"], "export");
+    assert_eq!(export["inputs"]["document"], *second);
+    assert_eq!(data["state"]["attempts"]["export"], 1);
+}
+
 fn scenarios() {
     use sha2::{Digest, Sha256};
     let hashes = include_str!("specs/SHA256SUMS");
@@ -1502,6 +1579,7 @@ fn scenarios() {
                 RESOURCES => resources_report(&report["data"]),
                 CANCEL => cancel_report(&report["data"]),
                 TIMEOUT => timeout_report(&report["data"]),
+                REVIEW => review_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }

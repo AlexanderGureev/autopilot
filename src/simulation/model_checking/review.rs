@@ -1,0 +1,775 @@
+use super::{Effect, Examples, Frontier, begin, probe, starts};
+use crate::app::{
+    Action, Answer, Event, Map, Material, Mode, Outcome, RequestKind, Session, Status, Turn,
+};
+use crate::simulation::{
+    accepted,
+    agents::{self, AUTHOR},
+    site,
+};
+use serde_json::json;
+
+use Effect::{Recorded, Redundant, Rejected, Stale};
+
+pub(in crate::simulation) const NAME: &str = "model-check-review";
+const CHECKS: [&str; 2] = ["facts", "review"];
+const REPORT: &[&str] = &["Reject(Q1)", "Resume", "Wake", "Approve(Q2)", "Wake"];
+
+struct Round {
+    writer: Action,
+    draft: Material,
+    checks: [Action; 2],
+    start: usize,
+}
+
+fn append(s: &Session, run: &str, event: &Event, expected: &[&str]) -> Result<Session, String> {
+    let (effect, branch) = probe(s, run, event)?;
+    let issued: Vec<_> = branch
+        .history
+        .last()
+        .into_iter()
+        .flat_map(starts)
+        .map(|a| a.node_id.as_str())
+        .collect();
+    if effect != Recorded
+        || issued.len() != expected.len()
+        || expected.iter().any(|id| !issued.contains(id))
+    {
+        return Err(format!(
+            "at {} ms expected Recorded with {expected:?}, got {effect:?} with {issued:?}",
+            s.history.len()
+        ));
+    }
+    Ok(branch)
+}
+
+fn admit(s: &mut Session, run: &str, node: &str) -> Result<Action, String> {
+    let a = s
+        .state
+        .reservations()
+        .find(|a| a.node_id == node)
+        .ok_or_else(|| format!("expected {node} reservation, got none"))?
+        .clone();
+    let event = Event::Admit {
+        attempt_id: a.attempt_id.clone(),
+        site: site(&s.plan, &a),
+    };
+    *s = append(s, run, &event, &[]).map_err(|e| format!("Admit({}): {e}", a.attempt_id))?;
+    if s.state.pending(&a.attempt_id) || !s.state.running().any(|id| id == &a.attempt_id) {
+        return Err(format!("expected live {}, got no admission", a.attempt_id));
+    }
+    Ok(a)
+}
+
+fn completed(a: &Action, port: &str, value: &str) -> Event {
+    agents::finished(
+        a,
+        Outcome::Completed {
+            message: a.node_id.clone(),
+            outputs: Map::from([(port.into(), json!(value))]),
+        },
+    )
+}
+
+fn submit(mut s: Session, run: &str) -> Result<(Session, Round), String> {
+    let writer = admit(&mut s, run, AUTHOR)?;
+    let event = completed(&writer, "draft", "article.txt");
+    s = append(&s, run, &event, &CHECKS)
+        .map_err(|e| format!("Finished({}): {e}", writer.attempt_id))?;
+    let draft = accepted(&s, &writer, "draft")?.clone();
+    let checks = [admit(&mut s, run, "facts")?, admit(&mut s, run, "review")?];
+    for a in &checks {
+        if a.inputs.get("subject") != Some(&draft) || a.session.is_some() {
+            return Err(format!(
+                "expected fresh {} on {}, got different subject or inherited session",
+                a.attempt_id, writer.attempt_id
+            ));
+        }
+    }
+    if !matches!(s.state.status("article"), Some(Status::Succeeded {outputs}) if outputs.get("draft") == Some(&draft))
+        || !s.state.requests().is_empty()
+        || !s.step("approve").questions.is_empty()
+    {
+        return Err(format!(
+            "expected article output from {} before approval, got inconsistent call or early question",
+            writer.attempt_id
+        ));
+    }
+    let start = s.history.len();
+    Ok((
+        s,
+        Round {
+            writer,
+            draft,
+            checks,
+            start,
+        },
+    ))
+}
+
+fn first(run: &str) -> Result<(Session, Round), String> {
+    let plan = agents::report().map_err(|_| "expected report plan, got fixture error")?;
+    if plan.execution.max_parallel != 2 {
+        return Err(format!(
+            "expected two slots, got {}",
+            plan.execution.max_parallel
+        ));
+    }
+    let mut s = begin(&Session::new(plan), run)?;
+    let left = admit(&mut s, run, "left")?;
+    let right = admit(&mut s, run, "right")?;
+    s = append(&s, run, &completed(&left, "notes", "history"), &[])?;
+    s = append(&s, run, &completed(&right, "notes", "usage"), &[AUTHOR])?;
+    let writer = s.state.latest(AUTHOR).ok_or("expected author, got none")?;
+    for a in [&left, &right] {
+        if writer.inputs.get(&a.node_id) != Some(accepted(&s, a, "notes")?) {
+            return Err(format!(
+                "expected accepted notes of {}, got different inputs",
+                a.attempt_id
+            ));
+        }
+    }
+    submit(s, run)
+}
+
+fn verdict(a: &Action, yes: bool) -> Event {
+    // The prose deliberately disagrees with the typed decision.
+    let text = if yes { "reject" } else { "approve" };
+    agents::finished(
+        a,
+        Outcome::Completed {
+            message: format!("{}: {text}", a.attempt_id),
+            outputs: Map::from([("accepted".into(), json!(yes))]),
+        },
+    )
+}
+
+fn verdicts(round: &Round, old: &[Event]) -> Vec<(String, Event)> {
+    let mut variants: Vec<_> = CHECKS
+        .into_iter()
+        .zip(old)
+        .map(|(id, e)| (format!("V1({id})"), e.clone()))
+        .collect();
+    for a in &round.checks {
+        for (sign, yes) in [("+", true), ("-", false)] {
+            variants.push((format!("{}{sign}", a.node_id), verdict(a, yes)));
+        }
+    }
+    variants.extend([
+        ("Pause".into(), Event::Pause),
+        ("Resume".into(), Event::Resume),
+        ("Wake".into(), Event::Wake),
+        ("Cancel".into(), Event::Cancel),
+    ]);
+    variants
+}
+
+fn answers(s: &Session) -> (usize, Vec<(String, Event)>) {
+    let mut variants = vec![
+        ("Resume".into(), Event::Resume),
+        ("Wake".into(), Event::Wake),
+        ("Pause".into(), Event::Pause),
+        ("Cancel".into(), Event::Cancel),
+    ];
+    let questions = s.step("approve").questions;
+    for (i, q) in questions.iter().enumerate() {
+        for (verb, answer) in [
+            ("Approve", Answer::Approve),
+            ("Reject", Answer::Reject),
+            ("Text", Answer::Text("yes".into())),
+        ] {
+            variants.push((
+                format!("{verb}(Q{})", i + 1),
+                Event::Answer {
+                    request_id: q.id.clone(),
+                    answer,
+                },
+            ));
+        }
+    }
+    (4 + questions.len() * 3, variants)
+}
+
+fn rounds(second: bool) -> Examples<'static> {
+    let mut required: Vec<(&[&str], Effect)> = vec![
+        (&["facts+", "review+"], Recorded),
+        (&["review+", "facts+"], Recorded),
+        (&["facts-", "review+"], Recorded),
+        (&["review+", "facts-"], Recorded),
+        (&["facts+", "review-"], Recorded),
+        (&["review-", "facts+"], Recorded),
+        (&["facts-", "review-"], Recorded),
+        (&["review-", "facts-"], Recorded),
+        (&["review+", "Pause", "facts-"], Recorded),
+        (&["facts+", "Pause", "review+"], Recorded),
+    ];
+    if second {
+        required.push((&["V1(facts)"], Rejected));
+        required.push((&["V1(review)"], Rejected));
+    }
+    Examples {
+        required,
+        report: &["facts+", "review+"],
+        saved: None,
+    }
+}
+
+fn questions() -> Examples<'static> {
+    Examples {
+        required: vec![
+            (REPORT, Recorded),
+            (&["Reject(Q1)", "Resume", "Wake", "Approve(Q1)"], Stale),
+            (
+                &["Pause", "Approve(Q1)", "Wake", "Resume", "Wake"],
+                Recorded,
+            ),
+            (&["Approve(Q1)", "Wake", "Wake"], Recorded),
+            (&["Cancel", "Approve(Q1)"], Stale),
+            (&["Text(Q1)"], Rejected),
+            (&["Approve(Q1)", "Approve(Q1)"], Redundant),
+            (&["Approve(Q1)", "Reject(Q1)"], Stale),
+        ],
+        report: REPORT,
+        saved: None,
+    }
+}
+
+fn resubmit(
+    v1: &Session,
+    one: &Round,
+    old: &[Event; 2],
+    run: &str,
+) -> Result<(Session, Round), String> {
+    let refused = append(v1, run, &old[0], &[]).map_err(|e| format!("facts-: {e}"))?;
+    let returned =
+        append(&refused, run, &old[1], &[AUTHOR]).map_err(|e| format!("facts- → review+: {e}"))?;
+    let (v2, two) =
+        submit(returned, run).map_err(|e| format!("facts- → review+ → resubmit: {e}"))?;
+    if !matches!(one.writer.turn, Turn::Initial)
+        || !matches!(two.writer.turn, Turn::Repair { .. })
+        || two.draft.artifact.is_none()
+        || one.draft.artifact.is_none()
+        || two.draft.artifact == one.draft.artifact
+        || two.draft.value != one.draft.value
+        || two.draft.attempt_id == one.draft.attempt_id
+        || two.draft.version <= one.draft.version
+        || one
+            .checks
+            .iter()
+            .zip(&two.checks)
+            .any(|(a, b)| a.attempt_id == b.attempt_id)
+    {
+        return Err(
+            "expected new attempts and artifact at same path, got inconsistent editions".into(),
+        );
+    }
+    Ok((v2, two))
+}
+
+fn ask(v2: &Session, two: &Round, run: &str) -> Result<Session, String> {
+    let first = append(v2, run, &verdict(&two.checks[0], true), &[])
+        .map_err(|e| format!("INV-024: facts+: {e}"))?;
+    let q1 = append(&first, run, &verdict(&two.checks[1], true), &[])
+        .map_err(|e| format!("INV-024: facts+ → review+: {e}"))?;
+    check_round(&q1, run, two)?;
+    Ok(q1)
+}
+
+enum Probes<'a> {
+    Verdicts(&'a Round, usize, Vec<(String, Event)>),
+    Answers(&'a Material),
+}
+
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
+    let run = &format!("{NAME}-{seed}");
+    let (v1, one) = first(run).map_err(|e| format!("report setup V1: INV-024: {e}"))?;
+    let old = [
+        verdict(&one.checks[0], false),
+        verdict(&one.checks[1], true),
+    ];
+    // A defect in a short branch can also prevent a later start from
+    // being built. Search all available starts before reporting setup failure.
+    let next = resubmit(&v1, &one, &old, run);
+    let mut cases = vec![(
+        "V1, 8 requests",
+        Frontier::new(v1, 3),
+        rounds(false),
+        Probes::Verdicts(&one, 8, verdicts(&one, &[])),
+    )];
+    let setup = match next {
+        Err(e) => Err(format!("report setup V2: INV-024: {e}")),
+        Ok((v2, ref two)) => {
+            let question = ask(&v2, two, run);
+            cases.push((
+                "V2, 10 requests",
+                Frontier::new(v2, 3),
+                rounds(true),
+                Probes::Verdicts(two, 10, verdicts(two, &old)),
+            ));
+            question
+                .map(|q1| {
+                    cases.push((
+                        "Q1, 4 requests + 3 per question",
+                        Frontier::new(q1, 5),
+                        questions(),
+                        Probes::Answers(&two.draft),
+                    ));
+                })
+                .map_err(|e| format!("report setup Q1: {e}"))
+        }
+    };
+    for depth in 1..=5 {
+        for (label, frontier, examples, variants) in &mut cases {
+            if depth > frontier.limit {
+                continue;
+            }
+            let limit = frontier.limit;
+            let id = match variants {
+                Probes::Verdicts(..) => "INV-024",
+                Probes::Answers(..) => "INV-023",
+            };
+            frontier
+                .advance(
+                    run,
+                    1,
+                    |s| match &*variants {
+                        Probes::Verdicts(_, width, requests) => (*width, requests.clone()),
+                        Probes::Answers(_) => answers(s),
+                    },
+                    |path, parent, event, effect, branch| {
+                        let check = || {
+                            check_effect(parent, event, effect, branch)?;
+                            match &*variants {
+                                Probes::Verdicts(round, ..) => check_round(branch, run, round),
+                                Probes::Answers(draft) => {
+                                    check_owner(parent, event, effect, branch, run, draft)
+                                }
+                            }
+                        };
+                        check()
+                            .and_then(|()| examples.observe(path, effect, branch))
+                            .map(|_| ())
+                            .map_err(|e| format!("{id}: {e}"))
+                    },
+                )
+                .map_err(|e| format!("report, two slots, {label}, depth {limit}: {e}"))?;
+        }
+    }
+    let mut report = None;
+    for (label, frontier, examples, probes) in cases {
+        let verified = frontier
+            .finish()
+            .and_then(|()| examples.finish(run))
+            .map_err(|e| format!("report, {label}: {e}"))?;
+        if matches!(probes, Probes::Answers(_)) {
+            report = Some(verified);
+        }
+    }
+    setup?;
+    report.ok_or_else(|| "report: expected Q1 example, got no branch".into())
+}
+
+fn reservations(s: &Session, expected: &[&Action]) -> Result<(), String> {
+    let cancelled = s.state.mode() == Mode::Abandon;
+    if s.state.reservations().ne(expected.iter().copied())
+        || expected.iter().any(|a| {
+            !s.state.pending(&a.attempt_id) || s.state.withdrawn(&a.attempt_id) != cancelled
+        })
+    {
+        return Err(format!(
+            "expected reservations {:?}, withdrawn={cancelled}, got {:?}",
+            expected.iter().map(|a| &a.attempt_id).collect::<Vec<_>>(),
+            s.state
+                .reservations()
+                .map(|a| (&a.attempt_id, s.state.withdrawn(&a.attempt_id)))
+                .collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
+fn check_effect(
+    parent: &Session,
+    event: &Event,
+    effect: Effect,
+    s: &Session,
+) -> Result<(), String> {
+    let mode = parent.state.mode();
+    let expected = match event {
+        Event::Answer { request_id, answer } => {
+            let q = parent
+                .step("approve")
+                .questions
+                .into_iter()
+                .find(|q| q.id == *request_id)
+                .ok_or_else(|| format!("expected question {request_id}, got none"))?;
+            match q.resolution(parent) {
+                Some((_, Some(prior))) if prior == answer => Redundant,
+                Some(_) => Stale,
+                None if matches!(answer, Answer::Text(_)) => Rejected,
+                None => Recorded,
+            }
+        }
+        Event::Finished { attempt_id, .. }
+            if parent.history.iter().any(
+                |r| matches!(&r.event, Event::Finished { attempt_id: id, .. } if id == attempt_id),
+            ) =>
+        {
+            Rejected
+        }
+        Event::Pause if mode != Mode::Normal => Redundant,
+        Event::Resume | Event::Cancel if mode == Mode::Abandon => Redundant,
+        Event::Wake if parent.closed() => Rejected,
+        _ => Recorded,
+    };
+    if effect != expected {
+        let id = match event {
+            Event::Answer { request_id, .. } => request_id,
+            Event::Finished { attempt_id, .. } => attempt_id,
+            _ => "command",
+        };
+        return Err(format!("{id}: expected {expected:?}, got {effect:?}"));
+    }
+    if effect == Recorded {
+        let expected = match event {
+            Event::Pause => Mode::Paused,
+            Event::Resume => Mode::Normal,
+            Event::Cancel => Mode::Abandon,
+            _ => mode,
+        };
+        if s.state.mode() != expected {
+            return Err(format!(
+                "expected mode {expected:?}, got {:?}",
+                s.state.mode()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_question(s: &Session, run: &str, draft: &Material) -> Result<(), String> {
+    let questions = s.step("approve").questions;
+    let author = draft
+        .attempt_id
+        .as_deref()
+        .ok_or("expected author attempt, got none")?;
+    let subject = format!("approve {}", draft.source);
+    let revision = format!("{author}:{}:{}", draft.source, draft.version);
+    let mut open = 0;
+    for (i, q) in questions.iter().enumerate() {
+        let id = format!("Q{}-{run}", i + 1);
+        let closed = s
+            .history
+            .iter()
+            .enumerate()
+            .skip(q.index + 1)
+            .find_map(|(index, r)| match &r.event {
+                Event::Answer { request_id, answer } if request_id == &id => {
+                    Some((index, Some(answer)))
+                }
+                Event::Cancel => Some((index, None)),
+                _ => None,
+            });
+        if q.id != id
+            || q.attempt.is_some()
+            || q.retry
+            || q.opened != q.index as u64
+            || !matches!(&q.approval, Some((name, v)) if name == &subject && v == &revision)
+            || q.closed != closed.map(|(index, _)| index)
+            || q.resolution(s) != closed.map(|(index, answer)| (index as u64, answer))
+        {
+            return Err(format!(
+                "expected {id} about {revision}, closure {closed:?}, got {} closed at {:?}",
+                q.id, q.closed
+            ));
+        }
+        if closed.is_none() {
+            open += 1;
+            if !s.state.requests().get(&id).is_some_and(|request| {
+                request.request_id == id
+                    && request.node_id == "approve"
+                    && request.job_id == "1"
+                    && request.inputs.get("subject") == Some(draft)
+                    && matches!(&request.kind, RequestKind::Approval { retry: false, .. })
+            }) {
+                return Err(format!(
+                    "expected open {id} for job 1 approve on {revision}, got missing or different request"
+                ));
+            }
+        }
+    }
+    if open > 1 || s.state.requests().len() != open {
+        return Err(format!(
+            "expected {open} approval requests, got {:?}",
+            s.state.requests().keys()
+        ));
+    }
+    Ok(())
+}
+
+fn check_owner(
+    parent: &Session,
+    event: &Event,
+    effect: Effect,
+    s: &Session,
+    run: &str,
+    draft: &Material,
+) -> Result<(), String> {
+    check_question(s, run, draft)?;
+    let previous = parent.step("approve").questions;
+    let last = previous.last().ok_or("expected Q1, got none")?;
+    let wake = effect == Recorded && *event == Event::Wake && s.state.mode() == Mode::Normal;
+    let reopen = wake
+        && matches!(last.resolution(parent), Some((_, Some(Answer::Reject))))
+        && parent.history[last.closed.unwrap() + 1..]
+            .iter()
+            .any(|r| r.event == Event::Resume);
+    let questions = s.step("approve").questions;
+    if questions.len() != previous.len() + usize::from(reopen)
+        || reopen
+            && questions
+                .last()
+                .is_none_or(|q| q.index != parent.history.len())
+        || previous
+            .iter()
+            .zip(&questions)
+            .any(|(a, b)| a.index != b.index || a.id != b.id)
+    {
+        return Err(format!(
+            "expected {} questions after {}, got {}",
+            previous.len() + usize::from(reopen),
+            last.id,
+            questions.len()
+        ));
+    }
+
+    let approved = questions
+        .iter()
+        .any(|q| matches!(q.resolution(s), Some((_, Some(Answer::Approve)))));
+    match s.state.status("approve") {
+        Some(Status::Succeeded { outputs })
+            if approved && outputs.get("subject") == Some(draft) => {}
+        Some(Status::Succeeded { .. }) => {
+            return Err(format!(
+                "expected consent on {}, got wrong approval output",
+                last.id
+            ));
+        }
+        _ if approved => {
+            return Err(format!(
+                "expected approved material for {}, got none",
+                last.id
+            ));
+        }
+        _ => {}
+    }
+    let prior = parent
+        .history
+        .iter()
+        .flat_map(starts)
+        .any(|a| a.node_id == "export");
+    let issue = prior || approved && wake;
+    let exports: Vec<_> = s
+        .history
+        .iter()
+        .skip(previous[0].index)
+        .flat_map(starts)
+        .collect();
+    if exports.len() != usize::from(issue)
+        || exports.iter().any(|a| {
+            a.node_id != "export" || a.job_id != "1" || a.inputs.get("document") != Some(draft)
+        })
+    {
+        return Err(format!(
+            "{}: expected {} export reservations on v{}, got {:?}",
+            last.id,
+            usize::from(issue),
+            draft.version,
+            exports
+                .iter()
+                .map(|a| (&a.attempt_id, a.inputs.get("document").map(|m| m.version)))
+                .collect::<Vec<_>>()
+        ));
+    }
+    reservations(s, &exports)
+}
+
+// Count only facts about this submission recorded before withdrawal.
+// A paused finish contributes to the group even when it cannot issue work.
+fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
+    let records = &s.history[round.start..];
+    let mut paused = false;
+    let mut facts = Map::new();
+    let mut selected = None;
+    for (i, record) in records.iter().enumerate() {
+        match &record.event {
+            Event::Cancel => break,
+            Event::Pause => paused = true,
+            Event::Resume => paused = false,
+            Event::Finished {
+                attempt_id,
+                outcome: outcome @ Outcome::Completed { outputs, message },
+                diagnostics,
+            } => {
+                if !round.checks.iter().any(|a| a.attempt_id == *attempt_id)
+                    || s.state.receipt(attempt_id) != Some((outcome, diagnostics))
+                    || diagnostics.group_stopped != Some(true)
+                    || diagnostics.session.is_none()
+                {
+                    return Err(format!(
+                        "expected current stopped reviewer {attempt_id}, got stale or changed fact"
+                    ));
+                }
+                let yes = outputs
+                    .get("accepted")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| {
+                        format!("expected boolean verdict from {attempt_id}, got none")
+                    })?;
+                facts.insert(attempt_id.clone(), (yes, message));
+            }
+            _ => {}
+        }
+        if !paused
+            && facts.len() == 2
+            && matches!(record.event, Event::Finished { .. } | Event::Wake)
+        {
+            selected.get_or_insert(round.start + i);
+        }
+    }
+
+    let rejected: Vec<_> = round
+        .checks
+        .iter()
+        .filter_map(|a| {
+            let (yes, message) = facts.get(&a.attempt_id)?;
+            (!yes).then_some((&a.node_id, *message))
+        })
+        .collect();
+    let repair = facts.len() == 2 && !rejected.is_empty();
+    let second = matches!(round.writer.turn, Turn::Repair { .. });
+    let issue = repair && !second && selected.is_some();
+    let issued: Vec<_> = records.iter().flat_map(starts).collect();
+    if issued.len() != usize::from(issue) || issued.iter().any(|a| a.node_id != AUTHOR) {
+        return Err(format!(
+            "expected {} author reservations and no other work, got {:?}",
+            usize::from(issue),
+            issued.iter().map(|a| &a.attempt_id).collect::<Vec<_>>()
+        ));
+    }
+    reservations(s, &issued)?;
+    let expected = usize::from(second || issue);
+    if s.state.author_repairs(AUTHOR) != expected
+        || s.state.repairs().get(AUTHOR).copied().unwrap_or_default() != expected
+    {
+        return Err(format!(
+            "expected {expected} charged repairs, got {:?}",
+            s.state.repairs()
+        ));
+    }
+
+    let approval = selected.filter(|_| !repair);
+    let questions = s.step("approve").questions;
+    if questions.iter().map(|q| q.index).ne(approval)
+        || matches!(s.state.status("approve"), Some(Status::Succeeded { .. }))
+    {
+        return Err(format!(
+            "expected approval opening at {approval:?} and no consent, got {:?}, status {:?}",
+            questions.iter().map(|q| &q.id).collect::<Vec<_>>(),
+            s.state.status("approve").map(Status::label)
+        ));
+    }
+    if repair {
+        check_repair(s, round, &rejected, issued.first().copied())?;
+    } else {
+        for a in &round.checks {
+            if facts.contains_key(&a.attempt_id) {
+                accepted(s, a, "accepted")?;
+            } else if s.state.mode() != Mode::Abandon
+                && !s.state.running().any(|id| id == &a.attempt_id)
+            {
+                return Err(format!(
+                    "expected pending {}, got lost reviewer",
+                    a.attempt_id
+                ));
+            }
+        }
+        if !matches!(s.state.status(AUTHOR), Some(Status::Succeeded { outputs }) if outputs.get("draft") == Some(&round.draft))
+        {
+            return Err(format!(
+                "expected intact submission {}, got invalidation",
+                round.writer.attempt_id
+            ));
+        }
+    }
+    if repair && second && records.last().is_some_and(|r| r.event == Event::Resume) {
+        if !super::retry_question(s, AUTHOR, &round.writer.attempt_id) {
+            return Err(format!(
+                "expected retry question after limit for {}, got none",
+                round.writer.attempt_id
+            ));
+        }
+    } else {
+        check_question(s, run, &round.draft)?;
+    }
+    Ok(())
+}
+
+fn check_repair(
+    s: &Session,
+    round: &Round,
+    rejected: &[(&String, &String)],
+    issued: Option<&Action>,
+) -> Result<(), String> {
+    let author = &round.writer.attempt_id;
+    let Some(
+        turn @ Turn::Repair {
+            previous_outputs,
+            repair,
+        },
+    ) = s.state.turn(AUTHOR)
+    else {
+        return Err(format!("expected feedback about {author}, got no repair"));
+    };
+    if previous_outputs.len() != 1
+        || previous_outputs.get("draft") != Some(&round.draft)
+        || repair.len() != rejected.len()
+        || repair.iter().zip(rejected).any(|(item, (node, message))| {
+            item.attempt_id != *author
+                || item.output != "draft"
+                || &item.node_id != *node
+                || &item.message != *message
+        })
+    {
+        return Err(format!(
+            "expected previous draft of {author} and feedback from {:?}, got different repair",
+            rejected.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        ));
+    }
+    if let Some(a) = issued {
+        let session = s
+            .state
+            .receipt(author)
+            .and_then(|(_, d)| d.session.as_ref());
+        if session.is_none()
+            || a.session.as_ref() != session
+            || a.attempt_id == *author
+            || a.inputs != round.writer.inputs
+            || &a.turn != turn
+        {
+            return Err(format!(
+                "expected new repair of {author} in original session, got inconsistent {}",
+                a.attempt_id
+            ));
+        }
+    } else if matches!(round.writer.turn, Turn::Repair { .. })
+        && s.state.mode() != Mode::Abandon
+        && !matches!(s.state.status(AUTHOR), Some(Status::Failed {reason}) if reason.contains("maxRepairs=1"))
+        && !super::retry_question(s, AUTHOR, author)
+    {
+        return Err(format!(
+            "expected exhausted repair limit for {author}, got no failure or retry question"
+        ));
+    }
+    Ok(())
+}
