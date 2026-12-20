@@ -7,12 +7,10 @@ use std::path::Path;
 
 use super::{Provider, files};
 use crate::app::Map;
-use crate::app::activity::{Activity, Batch, Entry, Range, Read};
+use crate::app::activity::{Activity, Batch, Entry, RECORD, Range, Read};
 use crate::app::steps::Source;
 
 use super::marks::WINDOW;
-
-const RECORD: usize = 32 * 1024;
 
 pub(crate) fn reader(
     root: &Path,
@@ -43,7 +41,10 @@ pub(crate) fn reader(
             range
         };
         first = false;
-        let mut batch = Batch::default();
+        let mut batch = Batch {
+            message_from_result: matches!(format, Format::Provider(p) if p.message_from_result()),
+            ..Batch::default()
+        };
         if let Err(e) = reader.read(&path, format, range, done, &mut batch) {
             batch.error = Some(e.to_string());
             batch.missing = [true, true];

@@ -146,7 +146,7 @@ outputs.count = { type = "integer" }
 
 В [report](../examples/article/workflows/report.toml) два агента передают заметки [вложенному автору](../examples/article/workflows/submission.toml). Два рецензента проверяют одну редакцию. Затем владелец разрешает экспорт.
 
-1. У `agent` укажите `executor` (`codex` или `claude`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны.
+1. У `agent` укажите `executor` (`codex`, `claude` или `agy`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны.
 2. У каждого рецензента задайте `check = true`, общий `inputs.subject` и булев выход `accepted`. Без `check` это обычный выход.
 3. У автора `maxRepairs = 1` разрешает один общий возврат со всеми замечаниями. После исправления все рецензенты проверяют новую версию заново. По умолчанию автоматических доработок нет.
 4. Поставьте шаг `approve` с операцией `approval` после всех проверок. Передайте вопрос через `inputs.question`, редакцию через `inputs.subject`. Для экспорта читайте `approve.subject`. При смене редакции нужно новое согласие.
@@ -200,6 +200,36 @@ effort = "medium"
 ```
 
 Эти значения получат `spec.author@1` в `implement` и `prompt.author@1` в `develop`, в том числе при вызове этих операций из своих графов. У [кандидата](../examples/development/workflows/implement-heavy.toml) с `uses = "git.candidate@1"` можно переопределить настройки агента из `integration.resolve`. Они действуют только при исправлении интеграции (`Resolve`). Чистое слияние с успешными проверками обходится без этого вызова.
+
+#### Antigravity CLI
+
+Чтобы поручить шаг Antigravity, задайте `executor = "agy"`. Для запуска добавьте программу `agy` в PATH, заранее войдите в учётную запись и настройте разрешения в самом CLI. Autopilot не включает автоматическое одобрение действий. Модель в примере условная.
+
+```toml
+# autopilot.toml
+version = 2
+
+[operations."summary@1"]
+kind = "agent"
+executor = "agy"
+model = "gemini-3-pro"
+effort = "high"
+instruction = "Запиши назначение проекта одним предложением в outputs.summary."
+outputs.summary = { type = "string" }
+```
+
+```toml
+# workflows/overview.toml
+version = 1
+
+[[nodes]]
+id = "describe"
+uses = "summary@1"
+```
+
+Проверьте план командой `autopilot plan --workflow overview --json`. Команда `autopilot simulate --workflow overview --json` остановится в ожидании результата с кодом 3. Обе команды работают без установки `agy`.
+
+Каждая попытка выполняет один ход в [потоковом режиме Antigravity](https://antigravity.google/docs/cli/headless/) со встроенным сервером. Для ответа на вопрос или доработки Autopilot передаёт ID назначенной беседы через `--conversation`. Если беседа недоступна или CLI возвращает другой ID, попытка завершается отказом. Autopilot не отправляет задание повторно в новую беседу. Сверьте `requestedSession` и `session` в `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`.
 
 ### Срок программы
 

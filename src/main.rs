@@ -587,6 +587,10 @@ fn read_output(
 fn providers() -> app::Map<process::Provider> {
     app::Map::from([
         (
+            "agy".into(),
+            &process::provider::agy::Agy as process::Provider,
+        ),
+        (
             "codex".into(),
             &process::provider::codex::Codex as process::Provider,
         ),

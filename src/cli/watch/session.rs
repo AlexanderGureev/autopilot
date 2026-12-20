@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use super::frame::{Frame, elapsed, reason, state};
 use super::pages::{Item, paint};
 use super::paint::*;
-use crate::app::activity::{Activity, Entry, Feed, Open};
+use crate::app::activity::{Activity, CallId, Entry, Feed, Open};
 use crate::app::steps::{Attempt, Completion, Source, Step};
 use crate::app::{Answer, Event, Fact, Outcome, Question, Session, Status};
 use crate::cli::command_line;
@@ -106,14 +106,22 @@ fn stamp(start: u64, time: Option<u64>) -> String {
 }
 
 fn activity(entry: &Entry, start: u64) -> Item {
+    let step = |id: &Option<CallId>| match id {
+        Some(CallId::Step(n)) => format!("#{n} "),
+        _ => String::new(),
+    };
     let (tone, text) = match &entry.activity {
         Activity::Stdout(text) => (PLAIN, format!("stdout  {text}")),
         Activity::Stderr(text) => (GOLD, format!("stderr  {text}")),
         Activity::Message(text) => (PLAIN, format!("Сообщение  {text}")),
-        Activity::Tool { name, target, .. } => (BLUE, format!("Инструмент  {name} {target}")),
+        Activity::Tool { name, target, id } => {
+            (BLUE, format!("Инструмент  {}{name} {target}", step(id)))
+        }
         Activity::Damage(text) => (RED, format!("! {text}")),
         Activity::Result {
-            success, output, ..
+            success,
+            output,
+            id,
         } => {
             let text = output.trim_end();
             let cut = text
@@ -131,7 +139,8 @@ fn activity(entry: &Entry, start: u64) -> Item {
             (
                 color,
                 format!(
-                    "{label}  {}{}",
+                    "{label}  {}{}{}",
+                    step(id),
                     if cut > 0 { "… " } else { "" },
                     &text[cut..]
                 ),
@@ -246,6 +255,7 @@ fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec
             (GREEN, "completed".into())
         }
         Outcome::Completed { message, .. } => (GREEN, format!("completed · {}", preview(message))),
+        Outcome::Blocked { message } if Some(message.as_str()) == shown => (GOLD, "blocked".into()),
         Outcome::Blocked { message } => (GOLD, format!("blocked · {}", preview(message))),
         Outcome::Failed { message } => (RED, format!("failed · {}", preview(message))),
         Outcome::Unstarted { message, .. } => (RED, format!("не запущено · {}", preview(message))),
@@ -427,7 +437,8 @@ impl Transcript {
                 tail.push(Item::Text(RED, format!("! Вывод недоступен · {error}")));
                 for row in a.log_fallback(self.feed.missing).iter().rev().take(2) {
                     let name = row.kind.as_str();
-                    if row.kind == "message" && a.rejection().is_some() {
+                    if name == "message" {
+                        // The conclusion or its question already renders the recorded message.
                         continue;
                     }
                     let line = row.line.as_str();
@@ -444,7 +455,12 @@ impl Transcript {
                 tail.push(Item::Text(MUTED, "Ожидание вывода…".into()));
             }
             if let Some(result) = a.result {
-                tail.extend(conclusion(a, result, shown));
+                let question = step
+                    .questions
+                    .iter()
+                    .find(|q| q.attempt.as_deref() == Some(result.id))
+                    .and_then(|_| a.agent_message());
+                tail.extend(conclusion(a, result, question.or(shown)));
             }
         } else if step.questions.is_empty() {
             let why = reason(s, node)

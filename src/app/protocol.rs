@@ -66,12 +66,18 @@ pub(crate) enum Response {
 }
 
 // The provider may wrap { status, outputs } in both a result and a response.
+const PROVIDER_LAYERS: usize = 4;
+
 pub(crate) fn packet(text: &str) -> Result<Value, String> {
-    crate::core::json_with_envelope(text, 4)
+    crate::core::json_with_envelope(text, PROVIDER_LAYERS)
 }
 
 pub(crate) fn object(text: &str) -> Result<Value, String> {
-    let value = packet(text)?;
+    object_with_envelope(text, PROVIDER_LAYERS)
+}
+
+pub(crate) fn object_with_envelope(text: &str, layers: usize) -> Result<Value, String> {
+    let value = crate::core::json_with_envelope(text, layers)?;
     if !value.is_object() {
         return Err("expected JSON object".into());
     }
@@ -129,9 +135,13 @@ pub(crate) fn request<'a>(
     })
 }
 
-fn parse(text: &str) -> Result<Outcome, String> {
-    let mut value = crate::core::json_with_envelope(text, 2)
+pub(crate) fn parse(text: &str) -> Result<Outcome, String> {
+    let value = crate::core::json_with_envelope(text, 2)
         .map_err(|e| format!("expected one external response: {e}"))?;
+    response(value)
+}
+
+pub(crate) fn response(mut value: Value) -> Result<Outcome, String> {
     if !value.is_object() {
         return Err("expected one external response: expected JSON object".into());
     }

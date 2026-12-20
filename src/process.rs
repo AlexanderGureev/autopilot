@@ -505,9 +505,11 @@ impl Running {
             });
         }
         if !errors.is_empty() && (!self.revoked || status.code().is_some()) {
-            let outcome = Outcome::Failed {
-                message: errors.join(", "),
-            };
+            let mut message = errors.join(", ");
+            if let Some(provider) = self.provider {
+                message = format!("{}: {message}", provider.program());
+            }
+            let outcome = Outcome::Failed { message };
             return Ok(Event::Finished {
                 attempt_id: attempt,
                 outcome,
@@ -528,33 +530,30 @@ impl Running {
             });
         };
 
-        if let Some(provider) = self.provider {
-            match provider.parse(&self.stdout, self.expected.as_deref(), exit_code) {
-                Ok(provider::Reply::Lost) => {
-                    return Ok(Event::Finished {
-                        attempt_id: attempt,
-                        outcome: Outcome::Lost {
-                            message: "session lost, restoring in a fresh session".into(),
-                        },
-                        diagnostics,
-                    });
-                }
-                Ok(provider::Reply::Response { session, payload }) => {
+        let mut event = if let Some(provider) = self.provider {
+            let outcome = match provider.parse(&self.stdout, self.expected.as_deref(), exit_code) {
+                Ok(provider::Reply::Lost) => Outcome::Lost {
+                    message: "session lost, restoring in a fresh session".into(),
+                },
+                Ok(provider::Reply::Response { session, outcome }) => {
                     diagnostics.session = Some(session);
-                    diagnostics.stdout = payload;
+                    outcome
                 }
-                Err(e) => errors.push(e),
+                Err(message) => Outcome::Failed { message },
+            };
+            Event::Finished {
+                attempt_id: attempt,
+                outcome,
+                diagnostics,
             }
         } else {
             let limit = if self.external { RESPONSE } else { PREVIEW };
-            match read(&self.stdout, limit, self.external) {
-                Ok(text) => diagnostics.stdout = text,
-                Err(e) => errors.push(e.to_string()),
-            }
-        }
-
-        let error = (!errors.is_empty()).then(|| errors.join(", "));
-        let mut event = protocol::finished(attempt, self.external, diagnostics, error);
+            let error = read(&self.stdout, limit, self.external)
+                .map(|text| diagnostics.stdout = text)
+                .err()
+                .map(|e| e.to_string());
+            protocol::finished(attempt, self.external, diagnostics, error)
+        };
 
         if let Event::Finished {
             outcome,

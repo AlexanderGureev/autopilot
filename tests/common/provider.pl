@@ -8,13 +8,24 @@ die if exists $ENV{TEST_SECRET};
 die unless $ENV{AUTOPILOT_ROLE} eq "executor";
 
 my $codex = basename($0) eq "codex";
-if ($^O eq "darwin" && !$codex) {
+if ($^O eq "darwin" && basename($0) eq "claude") {
     die unless ($ENV{USER} // '') eq "autopilot-fixture";
 } else {
     die if exists $ENV{USER};
 }
 if ($ARGV[-1] eq "--help") {
-    if ($codex) {
+    if (basename($0) eq "agy") {
+        die unless @ARGV == 1;
+        print <<'HELP';
+  --no-server
+  --input-format    Input format (text, stream-json). Requires --output-format stream-json
+  --output-format   Output format (text, json, stream-json)
+  --json-schema     Schema for stream-json
+  --model
+  --effort
+  --conversation
+HELP
+    } elsif ($codex) {
         print $ARGV[1] eq "resume" ? "Usage: codex exec resume [SESSION_ID]\n" :
             "Commands:\n  resume   Continue a session\nOptions:\n      --json\n      --output-schema <FILE>\n";
         print "  -m, --model <MODEL>\n  -c, --config <key=value>\n";

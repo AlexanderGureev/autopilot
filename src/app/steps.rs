@@ -377,11 +377,10 @@ impl Attempt<'_> {
         if let Some(result) = self.result {
             return result.diagnostics.session.as_deref();
         }
-        observed
-            .filter(|s| {
-                !s.trim().is_empty() && self.action.session.as_deref().is_none_or(|id| id == *s)
-            })
-            .or(self.action.session.as_deref())
+        // A requested session is not a confirmation from the current process.
+        observed.filter(|s| {
+            !s.trim().is_empty() && self.action.session.as_deref().is_none_or(|id| id == *s)
+        })
     }
 
     pub fn output_done(&self, live: bool) -> bool {

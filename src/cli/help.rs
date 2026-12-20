@@ -555,7 +555,7 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         Operation::External { .. } | Operation::Agent { .. }
     ) {
         entry["continuation"] = json!(
-            r#"Фрагменты разных запросов к исполнителю. Имена выходов и пути условны. У external эти поля в корне JSON stdin, у agent внутри request рядом с request.inputs. Верхние поля пакета агента включают assignment, outputs (схемы) и recovery.
+            r#"Фрагменты разных запросов к исполнителю. Имена выходов и пути условны. У external эти поля в корне JSON в stdin. В общем пакете агента они находятся внутри request рядом с request.inputs. Пакет также содержит assignment, outputs (схемы), work, recovery и protocol. Способ передачи через stdin выбирает адаптер CLI. Например, agy получает одну строку JSON с событием user и текстом всего пакета в message.content.
 Первый ход  {"inputs":{"topic":"Тема"}}
 Доработка  {"inputs":{"topic":"Тема"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
 Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md"},"repair":[{"attemptId":"J1:J1/author:2","output":"J1/ship/snapshot.tree","nodeId":"J1/ship/snapshot","message":"Отсутствует лог"}],"previousOutputs":{}}

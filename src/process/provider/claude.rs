@@ -1,7 +1,7 @@
 use super::message;
 use super::{
-    Activity, Adapter, Command, File, Invocation, Map, Path, Reply, Value, events, help, io, reply,
-    schema, supports, visible_message,
+    Activity, Adapter, CallId, Command, File, Invocation, Map, Path, Reply, Value, events, help,
+    io, reply, schema, supports, visible_message,
 };
 
 pub(crate) struct Claude;
@@ -197,14 +197,16 @@ impl Adapter for Claude {
                     .unwrap_or_default();
 
                     entries.push(Activity::Tool {
-                        id: block["id"].as_str().map(str::to_owned),
+                        id: block["id"].as_str().map(|id| CallId::Opaque(id.into())),
                         name: name.into(),
                         target: target.into(),
                     });
                 }
                 (Some("user"), Some("tool_result")) => {
                     entries.push(Activity::Result {
-                        id: block["tool_use_id"].as_str().map(str::to_owned),
+                        id: block["tool_use_id"]
+                            .as_str()
+                            .map(|id| CallId::Opaque(id.into())),
                         success: block["is_error"].as_bool().map(|error| !error),
                         output: block["content"].as_str().unwrap_or_default().into(),
                     });

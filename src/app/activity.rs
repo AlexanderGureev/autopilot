@@ -8,11 +8,19 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) const RECORD: usize = 32 * 1024;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Range {
     Window,
     Tail(usize),
     All,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CallId {
+    Opaque(String),
+    Step(u64),
 }
 
 pub(crate) enum Activity {
@@ -22,12 +30,12 @@ pub(crate) enum Activity {
     Tool {
         name: String,
         target: String,
-        id: Option<String>,
+        id: Option<CallId>,
     },
     Result {
         success: Option<bool>,
         output: String,
-        id: Option<String>,
+        id: Option<CallId>,
     },
     Damage(String),
 }
@@ -40,6 +48,7 @@ pub(crate) struct Entry {
 #[derive(Default)]
 pub(crate) struct Batch {
     pub entries: Vec<Entry>,
+    pub message_from_result: bool,
     pub partial: Vec<(usize, Entry)>,
     pub session: Option<String>,
     pub gap: Option<String>,
@@ -196,15 +205,25 @@ impl Entry {
                 (s.clone(), None, None)
             }
             Activity::Damage(s) => (s.clone(), None, Some(s.clone())),
-            Activity::Tool { name, target, id } => (format!("{name} {target}"), id.clone(), None),
-            Activity::Result { output, id, .. } => (output.clone(), id.clone(), None),
+            Activity::Tool { name, target, id } => {
+                let line = if target.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} {target}")
+                };
+                (line, id.as_ref(), None)
+            }
+            Activity::Result { output, id, .. } => (output.clone(), id.as_ref(), None),
         };
         Line {
             attempt_id: attempt.into(),
             time: Some(m.time),
             kind: m.kind,
             success: m.success,
-            call_id,
+            call_id: call_id.map(|id| match id {
+                CallId::Opaque(id) => id.clone(),
+                CallId::Step(n) => n.to_string(),
+            }),
             reason,
             line,
             ..Line::default()
@@ -327,6 +346,19 @@ impl Attempt<'_> {
         }
     }
 
+    pub fn agent_message(&self) -> Option<&str> {
+        let result = self.result?;
+        if !matches!(self.source, Source::Agent(_)) || result.diagnostics.session.is_none() {
+            return None;
+        }
+        match result.outcome {
+            Outcome::Completed { message, .. }
+            | Outcome::Blocked { message }
+            | Outcome::Failed { message } => Some(message),
+            _ => None,
+        }
+    }
+
     pub fn log_fallback(&self, missing: [bool; 2]) -> Vec<Line> {
         self.fallback(missing, true)
     }
@@ -357,12 +389,9 @@ impl Attempt<'_> {
                 // A failed response can be an adapter error, already shown
                 // as a notice even if the session was known before validation.
                 (Source::Agent(_), Outcome::Failed { .. }) if log => {}
-                (
-                    Source::Agent(_),
-                    Outcome::Completed { message, .. }
-                    | Outcome::Blocked { message }
-                    | Outcome::Failed { message },
-                ) if d.session.is_some() => add("message", message),
+                (Source::Agent(_), _) if let Some(message) = self.agent_message() => {
+                    add("message", message)
+                }
                 _ => {}
             }
         }
@@ -419,7 +448,7 @@ impl Attempt<'_> {
                 .map_or_else(|| unknown("Не удалось подтвердить время приёма"), Known);
         }
 
-        let mut calls = super::Map::new();
+        let mut calls = std::collections::BTreeMap::new();
         let mut last = None;
         for entry in &batch.entries {
             match &entry.activity {
@@ -429,7 +458,7 @@ impl Attempt<'_> {
                     continue;
                 }
                 Activity::Tool { id: Some(key), .. } => {
-                    calls.insert(key.clone(), entry);
+                    calls.insert(key, entry);
                 }
                 Activity::Result { id: Some(key), .. } => {
                     calls.remove(key);
@@ -439,7 +468,11 @@ impl Attempt<'_> {
             }
             last = Some(entry);
         }
-        if let Some(entry) = last {
+        if batch.message_from_result
+            && let Some(line) = self.message_line()
+        {
+            data.last_activity = Known(fallback(line));
+        } else if let Some(entry) = last {
             data.last_activity = Known(project(entry));
         } else if let Some(entry) = self.fallback(batch.missing, false).pop() {
             data.last_activity = Known(fallback(entry));
@@ -453,6 +486,23 @@ impl Attempt<'_> {
             };
         }
         data
+    }
+
+    fn message_line(&self) -> Option<Line> {
+        let r = self.result?;
+        let text = self.agent_message()?;
+        const SUFFIX: &str = "… [усечено]";
+        let mut row = if text.len() > RECORD {
+            let end = text.floor_char_boundary(RECORD - SUFFIX.len());
+            let mut row = Line::new(r.id, "message", &text[..end]);
+            row.line.push_str(SUFFIX);
+            row
+        } else {
+            Line::new(r.id, "message", text)
+        };
+        row.time = Some(Known(r.record.time));
+        row.source = Some("outcome".into());
+        Some(row)
     }
 }
 
@@ -559,7 +609,7 @@ impl Output {
             self.seen |= !matches!(entry.activity, Activity::Damage(_));
             lines.push_back(entry.data(id));
         }
-        if !a.active && batch.missing.iter().any(|v| *v) {
+        if !a.active && !batch.message_from_result && batch.missing.iter().any(|v| *v) {
             let missing = std::array::from_fn(|i| batch.missing[i] && !self.received[i]);
             let extra = a.fallback(missing, self.log);
             self.seen |= !extra.is_empty();
@@ -569,6 +619,19 @@ impl Output {
             }
         }
         if !self.more {
+            if self.log
+                && batch.message_from_result
+                && let Some(message) = a.message_line()
+            {
+                self.seen = true;
+                // Failures already carry this message in the refusal notice.
+                if !a
+                    .result
+                    .is_some_and(|r| matches!(r.outcome, Outcome::Failed { .. }))
+                {
+                    lines.push_back(message);
+                }
+            }
             if !live && a.active {
                 lines.push_back(notice(
                     "Ведущий процесс отсутствует, нужна сверка",
@@ -621,16 +684,27 @@ impl Output {
 // Keep just the last message actually delivered for this attempt. The
 // shared tail can evict it even after its own stream has finished.
 #[derive(Default)]
-pub(super) struct Shown {
-    message: Option<String>,
+pub(super) enum Shown {
+    #[default]
+    Nothing,
+    Stream(String),
+    Outcome,
 }
 
 impl Shown {
     pub fn present(&mut self, row: &mut Line, rejection: Option<&str>) {
         if row.kind == "message" {
-            self.message = Some(row.line.clone());
+            *self = if row.source.as_deref() == Some("outcome") {
+                Self::Outcome
+            } else {
+                Self::Stream(row.line.clone())
+            };
         } else if row.kind == "notice" && row.status.as_deref() == Some("rejected") {
-            include_feedback(row, rejection, self.message.as_deref());
+            match self {
+                Self::Outcome => {}
+                Self::Stream(text) => include_feedback(row, rejection, Some(text)),
+                Self::Nothing => include_feedback(row, rejection, None),
+            }
         }
     }
 }

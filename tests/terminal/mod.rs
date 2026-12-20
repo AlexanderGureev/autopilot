@@ -849,3 +849,28 @@ pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
     screen.input.write_all(b"q").unwrap();
     screen.finish(0);
 }
+
+pub(super) fn agy(dir: &Sandbox, id: &str) {
+    let mut watch = Terminal::open(dir, &["watch", "--run", id]);
+    watch.expect("Сессия");
+    watch.input.write_all(b"\r").unwrap();
+    let mut seen = watch.expect("Инструмент  ");
+    let start = seen.find("Инструмент  ").unwrap();
+    if !seen[start..].contains("Движок") {
+        seen.push_str(&watch.expect("Движок"));
+    }
+    let loaded = &seen[start..];
+    for activity in [
+        "Инструмент  #2 read_file",
+        "Инструмент  #4 read_file",
+        "× Ошибка  #4 read_file",
+        "✓ Результат  #2",
+        "× Ошибка  #3 write_file",
+    ] {
+        assert!(loaded.contains(activity), "{activity}: {seen}");
+    }
+    assert!(!seen.contains("hidden-"), "{seen}");
+    assert_eq!(loaded.matches("ready in full").count(), 1, "{seen}");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+}

@@ -476,3 +476,81 @@ inputs.subject={from="draft.draft"}
         assert!(text.contains("accepted=false") && text.contains("exit 0") && text.contains("gap"));
     }
 }
+
+// Wait for a real subscription, then for its report of the oversized record.
+// Neither marker depends on a delay between the pipe and the journal commit.
+pub(super) fn agy(dir: &Sandbox, id: &str) {
+    use std::io::{BufRead, BufReader, Read};
+
+    let key = "1:ask:2";
+    until(|| {
+        let status = dir.cli(&["status", "--run", id], 0);
+        let executor = &status["data"]["executors"][0];
+        executor["attemptId"] == key
+            && executor["current"]["kind"] == "tool"
+            && executor["notice"].is_string()
+    });
+    let detail = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
+    assert_eq!(detail["data"]["current"]["callId"], "2");
+    fs::create_dir(dir.home.path().join("observer")).unwrap();
+    let mut child = outside(
+        dir,
+        id,
+        "logs",
+        &["--attempt", key, "--tail", "0", "--follow", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    reader.read_line(&mut text).unwrap();
+    assert_eq!(rows(&text)[0]["kind"], "notice");
+    dir.write("send-result", "");
+    while !text.contains("Длинная запись пропущена") {
+        assert_ne!(reader.read_line(&mut text).unwrap(), 0, "{text}");
+    }
+    let logs = |n| dir.cli(&["logs", "--attempt", key, "--run", id, "--tail", n], 0)["data"].take();
+    for current in [&text, &logs("30").to_string()] {
+        assert!(
+            !current.contains("ready in full") && !current.contains("hidden-"),
+            "{current}"
+        );
+    }
+    dir.write("finish-agy", "");
+    reader.read_to_string(&mut text).unwrap();
+    assert!(child.wait().unwrap().success());
+    let history = logs("30");
+    for batch in [
+        rows(&text),
+        history.as_array().unwrap().clone(),
+        logs("1").as_array().unwrap().clone(),
+    ] {
+        let visible: Vec<_> = batch
+            .iter()
+            .filter(|r| !matches!(r["kind"].as_str(), Some("notice" | "gap")))
+            .collect();
+        let last = visible.last().unwrap();
+        assert_eq!(last["kind"], "message");
+        assert_eq!(last["line"], "ready in full");
+        let recorded = serde_json::to_string(&batch).unwrap();
+        assert_eq!(recorded.matches("ready in full").count(), 1, "{recorded}");
+        assert!(!recorded.contains("hidden-"), "{recorded}");
+        assert!(recorded.contains("Длинная запись пропущена"));
+    }
+    let entries = history.as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|r| r["kind"] == "tool" && r["callId"] == "2" && r["line"] == "read_file")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|r| r["kind"] == "result" && r["callId"] == "2" && r["success"] == true)
+    );
+    assert!(entries.iter().any(|r| r["kind"] == "result"
+        && r["callId"] == "3"
+        && r["success"] == false
+        && r["line"] == "write_file"));
+}

@@ -1,6 +1,6 @@
 use super::{
-    Activity, Adapter, Command, File, Invocation, Map, Path, Reply, Value, events, help, io, reply,
-    schema, supports, visible_message,
+    Activity, Adapter, CallId, Command, File, Invocation, Map, Path, Reply, Value, events, help,
+    io, reply, schema, supports, visible_message,
 };
 use crate::app::protocol;
 
@@ -73,7 +73,7 @@ impl Adapter for Codex {
                 )));
             }
         }
-        if options.contains("--skip-git-repo-check") {
+        if options.contains_key("--skip-git-repo-check") {
             args.insert(1, "--skip-git-repo-check".into());
         }
         Ok(())
@@ -164,7 +164,7 @@ impl Adapter for Codex {
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {
         let item = &event["item"];
         let kind = event["type"].as_str();
-        let call = || item["id"].as_str().map(str::to_owned);
+        let call = || item["id"].as_str().map(|id| CallId::Opaque(id.into()));
 
         match (kind, item["type"].as_str()) {
             (Some("thread.started"), _) => {

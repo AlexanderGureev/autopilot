@@ -440,12 +440,14 @@ fn managed() {
     pipes(&Sandbox::new());
     agents(&Sandbox::new());
     provider_options(&Sandbox::new());
+    agy(&Sandbox::new());
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
 
     for abandon in [false, true] {
-        probe_stop(&Sandbox::new(), abandon);
+        probe_stop(&Sandbox::new(), "claude", abandon);
     }
+    probe_stop(&Sandbox::new(), "agy", false);
 
     vanished(&Sandbox::new());
 }
@@ -501,6 +503,16 @@ autopilot() { echo "$@" >> "$HOME/unexpected"; }
     assert!(!dir.root.path().join("install.sh").exists());
 }
 
+fn install_provider(dir: &Sandbox, name: &str, source: &str) {
+    let path = format!("no-tools/{name}");
+    dir.write(&path, source);
+    fs::set_permissions(
+        dir.root.path().join(path),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+}
+
 // Provider flags, provider envelopes, pipe EOF and persistence of actual
 // file copies are outside the virtual executor's observation.
 fn agents(dir: &Sandbox) {
@@ -511,19 +523,14 @@ fn agents(dir: &Sandbox) {
     )
     .unwrap();
     for name in ["codex", "claude"] {
-        let relative = format!("no-tools/{name}");
-        dir.write(
-            &relative,
+        install_provider(
+            dir,
+            name,
             concat!(
                 include_str!("common/provider.pl"),
                 include_str!("provider.pl")
             ),
         );
-        fs::set_permissions(
-            dir.root.path().join(relative),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
     }
     let project = r#"version=2
 [execution]
@@ -724,15 +731,7 @@ print encode_json($_),"\n" for
     {type=>"turn.completed"};
 "#
     );
-    let install = |name: &str, source: &str| {
-        let path = format!("no-tools/{name}");
-        dir.write(&path, source);
-        fs::set_permissions(
-            dir.root.path().join(path),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-    };
+    let install = |name: &str, source: &str| install_provider(dir, name, source);
     install(
         "codex",
         &program
@@ -820,6 +819,395 @@ print encode_json($_),"\n" for
             json!("-")
         ]
     );
+}
+
+const AGY: &str = concat!(include_str!("common/provider.pl"), include_str!("agy.pl"));
+
+fn agy_calls(dir: &Sandbox, node: &str) -> Vec<Value> {
+    fs::read_to_string(dir.root.path().join(format!("{node}.calls")))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+// The real CLI boundary includes the encoding of the nested request, exactly
+// one line followed by EOF, and the difference between a probe and a turn.
+fn agy(dir: &Sandbox) {
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    dir.write(
+        "autopilot.toml",
+        r#"version=2
+[execution]
+maxParallel=4
+[operations."ask@1"]
+kind="agent"
+executor="agy"
+model='literal/$name'
+instruction="hidden-assignment"
+inputs.topic={type="string"}
+outputs.text={type="string",description="hidden-description"}
+[operations."plain@1"]
+kind="agent"
+executor="agy"
+skill="explain"
+[operations."seq@1"]
+kind="agent"
+executor="agy"
+instruction="nested"
+outputs.seq={type="array"}
+[operations."next@1"]
+kind="command"
+argv=["/bin/echo","next"]
+"#,
+    );
+    dir.write(
+        "workflows/ask.toml",
+        r#"version=1
+[[nodes]]
+id="ask"
+uses="ask@1"
+effort='hi"gh\tail'
+inputs.topic={value="hidden-input \"A\"\nB"}
+"#,
+    );
+    let unavailable = dir.cli(&["run", "--workflow", "ask"], 1);
+    assert_eq!(unavailable["error"]["code"], "missing_tool");
+    assert!(
+        unavailable["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("agy")
+    );
+    install_provider(dir, "agy", AGY);
+    let blocked = dir.cli(&["run", "--workflow", "ask"], 3);
+    let id = blocked["runId"].as_str().unwrap();
+    let request = blocked["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    let info = |key: &str| dir.cli(&["inspect", "--run", id, "--attempt", key], 0)["data"].take();
+    let first = info("1:ask:1");
+    assert_eq!(first["requestedSession"], Value::Null);
+    assert_eq!(first["session"], "chat-ask");
+    assert_eq!(first["outcome"]["message"], "Which version?");
+    let answer = "Use \"A\"\nthen B";
+    dir.cli(&["answer", request, "--text", answer, "--run", id], 0);
+    let driver = dir.start(&["resume", "--run", id, "--json"]);
+    until(|| {
+        fs::read_to_string(dir.root.path().join("ask.calls"))
+            .unwrap()
+            .matches('\n')
+            .count()
+            == 2
+    });
+    let pending = info("1:ask:2");
+    assert_eq!(pending["requestedSession"], "chat-ask");
+    assert_eq!(pending["session"]["status"], "pending");
+    dir.write("send-init", "");
+    observation::agy(dir, id);
+    driver.wait(0);
+    let second = info("1:ask:2");
+    assert_eq!(
+        second["site"]["program"],
+        json!(dir.root.path().join("no-tools/agy"))
+    );
+    assert_eq!(second["requestedSession"], "chat-ask");
+    assert_eq!(second["session"], "chat-ask");
+    assert_eq!(
+        second["outcome"]["outputs"]["text"].as_str().unwrap().len(),
+        40011
+    );
+    assert_eq!(second["decision"]["status"], "succeeded");
+    terminal::agy(dir, id);
+
+    let calls = agy_calls(dir, "ask");
+    assert_eq!(calls.len(), 2);
+    for (i, call) in calls.iter().enumerate() {
+        let task = &call["task"];
+        assert_eq!(task["assignment"]["instruction"], "hidden-assignment");
+        assert_eq!(
+            task["outputs"]["text"],
+            json!({"type":"string","description":"hidden-description"})
+        );
+        assert!(task["work"].is_null() && task["recovery"] == json!([]));
+        let q = &task["request"];
+        assert_eq!(q["runId"], id);
+        assert_eq!(q["attemptId"], format!("1:ask:{}", i + 1));
+        assert_eq!(q["inputs"]["topic"], "hidden-input \"A\"\nB");
+        let argv = call["argv"].as_array().unwrap();
+        let schema: Value = serde_json::from_str(argv[6].as_str().unwrap()).unwrap();
+        validate(
+            &schema,
+            &json!({"response":{"status":"blocked","message":"?"}}),
+        );
+        validate(
+            &schema,
+            &json!({"response":{"status":"completed","message":"ok","outputs":{"text":"a"}}}),
+        );
+        let completion = schema["properties"]["response"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|s| s["properties"].get("outputs"))
+            .unwrap();
+        assert_eq!(completion["properties"], task["outputs"]);
+        assert_eq!(completion["required"], json!(["text"]));
+        let mut args = vec![
+            "--no-server",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--json-schema",
+            argv[6].as_str().unwrap(),
+            "--model",
+            "literal/$name",
+            "--effort",
+            r#"hi"gh\tail"#,
+        ];
+        if i == 0 {
+            assert!(q.get("answer").is_none() && q.get("requestId").is_none());
+        } else {
+            assert_eq!(q["requestId"], request);
+            assert_eq!(q["answer"], answer);
+            args.extend(["--conversation", "chat-ask"]);
+        }
+        assert_eq!(argv, &args);
+    }
+
+    let plain = "version=1\n[[nodes]]\nid='plain'\nuses='plain@1'\n";
+    dir.write("workflows/plain.toml", plain);
+    let run = || ["run", "--workflow", "plain"];
+    for (old, new, missing) in [
+        (
+            "(text, stream-json). Requires",
+            "(text). For stream-json output use",
+            "--input-format stream-json",
+        ),
+        (
+            "Input format (text, stream-json). Requires --output-format stream-json",
+            "text   For output use --output-format (json, stream-json)",
+            "--input-format stream-json",
+        ),
+        (
+            "(text, json, stream-json)",
+            "(text, json)",
+            "--output-format stream-json",
+        ),
+        (
+            "--no-server",
+            "--not-server   See --no-server",
+            "--no-server",
+        ),
+    ] {
+        install_provider(dir, "agy", &AGY.replace(old, new));
+        let refusal = dir.cli(&run(), 1);
+        let why = refusal["data"]["state"]["nodes"]["plain"]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(why.contains("agy") && why.contains(missing), "{why}");
+        assert!(!dir.root.path().join("plain.calls").exists());
+        dir.cli(
+            &[
+                "stop",
+                "--abandon",
+                "--run",
+                refusal["runId"].as_str().unwrap(),
+            ],
+            4,
+        );
+    }
+    install_provider(
+        dir,
+        "agy",
+        &AGY.replace("  --model\n  --effort\n  --conversation\n", ""),
+    );
+    let ok = dir.cli(&run(), 0);
+    assert_eq!(ok["data"]["state"]["nodes"]["plain"]["status"], "succeeded");
+    let plain = agy_calls(dir, "plain");
+    assert_eq!(plain[0]["argv"].as_array().unwrap().len(), 7);
+    assert_eq!(plain[0]["task"]["assignment"]["skill"], "explain");
+    dir.write(
+        "workflows/settings.toml",
+        r#"version=1
+[[nodes]]
+id="model"
+uses="plain@1"
+model="literal"
+[[nodes]]
+id="level"
+uses="plain@1"
+effort="high"
+"#,
+    );
+    let bad = dir.cli(&["run", "--workflow", "settings"], 1);
+    for (node, flag) in [("model", "--model"), ("level", "--effort")] {
+        let reason = &bad["data"]["state"]["nodes"][node]["reason"];
+        assert!(reason.as_str().unwrap().contains(flag), "{bad}");
+        assert!(!dir.root.path().join(format!("{node}.calls")).exists());
+    }
+    let run = bad["runId"].as_str().unwrap();
+    dir.cli(&["stop", "--abandon", "--run", run], 4);
+    install_provider(dir, "agy", &AGY.replace("  --conversation\n", ""));
+    dir.cli(&["run", "--workflow", "settings"], 0);
+    dir.write(
+        "workflows/resume.toml",
+        "version=1\n[[nodes]]\nid='resume'\nuses='plain@1'",
+    );
+    let blocked = dir.cli(&["run", "--workflow", "resume"], 3);
+    let id = blocked["runId"].as_str().unwrap();
+    let request = blocked["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    dir.cli(&["answer", request, "--text", "yes", "--run", id], 0);
+    let refused = dir.cli(&["resume", "--run", id], 1);
+    assert!(
+        refused["data"]["state"]["nodes"]["resume"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("--conversation")
+    );
+    assert_eq!(agy_calls(dir, "resume").len(), 1);
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    for (node, flag, value) in [
+        ("model", "--model", "literal"),
+        ("level", "--effort", "high"),
+    ] {
+        assert_eq!(
+            &agy_calls(dir, node)[0]["argv"].as_array().unwrap()[7..],
+            &[flag, value]
+        );
+    }
+    invalid_agy(dir);
+}
+
+// These two malformed replies would succeed on a portless operation if the
+// optional external wrapper or the default empty outputs were applied first.
+const INVALID_AGENT_REPLIES: [(&str, &str); 2] = [
+    (
+        "bare",
+        r#"{"status":"completed","message":"ok","outputs":{}}"#,
+    ),
+    (
+        "implicit",
+        r#"{"response":{"status":"completed","message":"ok"}}"#,
+    ),
+];
+
+fn invalid_agy(dir: &Sandbox) {
+    install_provider(dir, "agy", AGY);
+    let mut graph = String::from("version=1\n");
+    for (node,raw) in INVALID_AGENT_REPLIES.into_iter().chain([
+        ("extra",r#"{"response":{"status":"completed","message":"ok","outputs":{}},"other":"hidden-extra"}"#),
+        ("duplicate",r#"{"response":{"status":"completed","message":"hidden-dup","message":"ok","outputs":{}}}"#),
+        ("question",r#"{"response":{"status":"blocked","message":"hidden-question","outputs":{}}}"#),
+        ("null",r#"{"response":{"status":"completed","message":"hidden-null","outputs":null}}"#),
+        ("invalid",r#"{"response":{"status":"invalid","message":"hidden-invalid"}}"#),
+    ]) {
+        dir.write(&format!("{node}.reply"),raw);
+        graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='plain@1'\n[[nodes]]\nid='next-{node}'\nuses='next@1'\nafter=['{node}']\n"));
+    }
+    let cases = [
+        "text",
+        "cut",
+        "twice",
+        "wrongStep",
+        "wrongResult",
+        "noInit",
+        "secondInit",
+        "invalidId",
+        "exit",
+        "status",
+        "error",
+        "broken",
+        "late",
+        "failure",
+        "wrong",
+        "deeper",
+    ];
+    for node in cases {
+        let (op, input) = match node {
+            "wrong" => ("ask", "inputs.topic={value='hidden-input'}"),
+            "deeper" => ("seq", ""),
+            _ => ("plain", ""),
+        };
+        graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='{op}@1'\n{input}\n"));
+    }
+    dir.write("workflows/invalid.toml", &graph);
+    let bad = dir.cli(&["run", "--workflow", "invalid"], 1);
+    let state = &bad["data"]["state"];
+    let id = bad["runId"].as_str().unwrap();
+    for (name, node) in state["nodes"].as_object().unwrap() {
+        if name.starts_with("next-") {
+            assert!(state["attempts"].get(name).is_none(), "{name}");
+            continue;
+        }
+        assert_eq!(node["status"], "failed", "{name} {node}");
+        let reason = node["reason"].as_str().unwrap();
+        assert!(!reason.contains("hidden-"), "{name}: {reason}");
+        match name.as_str() {
+            "failure" => assert_eq!(reason, "declined by agent"),
+            "wrong" => assert!(reason.contains("expected string"), "{reason}"),
+            _ => assert!(reason.contains("agy"), "{name}: {reason}"),
+        }
+    }
+    let logs = dir
+        .cli(&["logs", "1", "--run", id, "--tail", "100"], 0)
+        .to_string();
+    assert!(!logs.contains("hidden-"), "{logs}");
+    assert_eq!(logs.matches("declined by agent").count(), 1);
+    let wrong = dir.cli(&["inspect", "--run", id, "--attempt", "1:wrong:1"], 0);
+    assert_eq!(wrong["data"]["outcome"]["status"], "completed");
+    assert_eq!(wrong["data"]["decision"]["status"], "failed");
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
+    dir.write(
+        "workflows/context.toml",
+        "version=1\n[[nodes]]\nid='changed'\nuses='plain@1'\n[[nodes]]\nid='lost'\nuses='plain@1'",
+    );
+    let blocked = dir.cli(&["run", "--workflow", "context"], 3);
+    let id = blocked["runId"].as_str().unwrap();
+    for request in blocked["data"]["state"]["requests"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        dir.cli(&["answer", request, "--text", "yes", "--run", id], 0);
+    }
+    let failed = dir.cli(&["resume", "--run", id], 1);
+    for node in ["changed", "lost"] {
+        assert_eq!(agy_calls(dir, node).len(), 2);
+        let reason = failed["data"]["state"]["nodes"][node]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains("agy") && !reason.contains("hidden-"),
+            "{reason}"
+        );
+    }
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
+    dir.write(
+        "workflows/deep.toml",
+        "version=1\n[[nodes]]\nid='deep'\nuses='seq@1'",
+    );
+    let result = dir.start(&["run", "--workflow", "deep", "--json"]).wait(0);
+    let value = format!(r#""seq":{}"end"{}"#, "[".repeat(127), "]".repeat(127));
+    assert!(result.contains(&value));
+    let status = dir.cli(&["status", "--workflow", "deep"], 0);
+    let logs = dir.cli(
+        &["logs", "deep", "--run", status["runId"].as_str().unwrap()],
+        0,
+    );
+    let message = logs["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "message")
+        .unwrap()["line"]
+        .as_str()
+        .unwrap();
+    assert!(message.len() <= 32 * 1024 && message.ends_with("[усечено]"));
 }
 
 fn article(dir: &Sandbox) {
@@ -1808,30 +2196,28 @@ uses="provider@1"
 
 // Only concurrent CLI processes can release the driver lease between the
 // stop request and the caller's next read of the SQLite journal.
-fn probe_stop(dir: &Sandbox, abandon: bool) {
+fn probe_stop(dir: &Sandbox, provider: &str, abandon: bool) {
     fs::create_dir(dir.root.path().join("no-tools")).unwrap();
-    dir.write(
-        "no-tools/claude",
+    install_provider(
+        dir,
+        provider,
         r#"#!/usr/bin/perl
 if ($ARGV[0] eq "--help") {
     open(my $f,">","probe") or die;
     print $f $$;
     close $f;
     sleep 60;
-    print "--print\n--resume\n--json-schema\n--output-format stream-json\n--verbose";
+    print "--print\n--resume\n--json-schema\n--output-format stream-json\n--verbose\n--input-format stream-json\n--no-server";
 } else {
     open(my $f,">","forbidden") or die;
 }
 "#,
     );
-    fs::set_permissions(
-        dir.root.path().join("no-tools/claude"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     dir.write(
         "autopilot.toml",
-        "version=2\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='ask'",
+        &format!(
+            "version=2\n[operations.'a@1']\nkind='agent'\nexecutor='{provider}'\ninstruction='ask'"
+        ),
     );
     dir.write(
         "workflows/w.toml",
