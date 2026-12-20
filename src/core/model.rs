@@ -1,4 +1,6 @@
-pub(crate) use crate::contract::{Counts, Edition, Fact, Phase, Proof, Role, Submission, Work};
+pub(crate) use crate::contract::{
+    AgentSettings, Counts, Edition, Fact, Phase, Proof, Role, Submission, Work,
+};
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -89,6 +91,8 @@ pub(crate) struct Step {
     )]
     pub revoke_with: Names,
     pub uses: String,
+    #[serde(flatten)]
+    pub settings: AgentSettings,
     pub inputs: Map<Resolved>,
     pub after: Names,
     pub when: Option<Condition>,
@@ -123,6 +127,8 @@ pub(crate) enum Operation {
     Approval,
     Agent {
         executor: String,
+        #[serde(flatten)]
+        settings: AgentSettings,
         #[serde(flatten)]
         task: Task,
     },

@@ -14,6 +14,12 @@ if ($^O eq "darwin" && !$codex) {
     die if exists $ENV{USER};
 }
 if ($ARGV[-1] eq "--help") {
-    print $codex ? "exec resume SESSION_ID --json --output-schema" : "--print --resume --output-format stream-json --verbose --json-schema";
+    if ($codex) {
+        print $ARGV[1] eq "resume" ? "Usage: codex exec resume [SESSION_ID]\n" :
+            "Commands:\n  resume   Continue a session\nOptions:\n      --json\n      --output-schema <FILE>\n";
+        print "  -m, --model <MODEL>\n  -c, --config <key=value>\n";
+    } else {
+        print "  -p, --print\n  --resume [id]\n  --output-format <format> (stream-json)\n  --verbose\n  --json-schema <schema>\n  --model <model>\n  --effort <level>\n";
+    }
     exit;
 }

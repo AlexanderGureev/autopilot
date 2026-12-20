@@ -186,29 +186,31 @@ impl Running {
             &(&runtime.run_id, &action.attempt_id),
         )?;
 
-        let (command, request, provider) = if let Operation::Agent { executor, .. } = &def.operation
-        {
-            let selected = *runtime
-                .providers
-                .get(executor)
-                .ok_or_else(|| io::Error::other(format!("unsupported executor {executor}")))?;
-            let (cmd, bytes) = selected.command(program, action, &directory, request.unwrap())?;
-            (cmd, Some(bytes), Some(selected))
-        } else {
-            let argv = def.operation.argv().unwrap();
-            let mut cmd = Command::new(program);
-            cmd.args(&argv[1..]);
-            (
-                cmd,
-                request.as_ref().map(serde_json::to_vec).transpose()?,
-                None,
-            )
-        };
+        let (command, request, provider, call) =
+            if let Operation::Agent { executor, .. } = &def.operation {
+                let selected = *runtime
+                    .providers
+                    .get(executor)
+                    .ok_or_else(|| io::Error::other(format!("unsupported executor {executor}")))?;
+                let (cmd, bytes, call) =
+                    selected.command(program, action, &directory, request.unwrap())?;
+                (cmd, Some(bytes), Some(selected), Some(call))
+            } else {
+                let argv = def.operation.argv().unwrap();
+                let mut cmd = Command::new(program);
+                cmd.args(&argv[1..]);
+                (
+                    cmd,
+                    request.as_ref().map(serde_json::to_vec).transpose()?,
+                    None,
+                    None,
+                )
+            };
 
         // Register the process group before allowing either probes or exec.
         let mut gate = Command::new((runtime.executable)()?);
         gate.arg0(LAUNCHER)
-            .arg(action.assignment.provider().unwrap_or(""))
+            .arg(serde_json::to_string(&call)?)
             .arg(command.get_program())
             .args(command.get_args());
         match provider {
@@ -904,9 +906,10 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
         }
 
         let mut args = std::env::args().skip(1);
-        let kind = args
+        let call = args
             .next()
             .ok_or_else(|| io::Error::other("missing operation"))?;
+        let call: Option<provider::Invocation> = serde_json::from_str(&call)?;
         let program = args
             .next()
             .ok_or_else(|| io::Error::other("missing program"))?;
@@ -915,15 +918,15 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
             std::env::var_os("AUTOPILOT_OUTPUT_DIR")
                 .ok_or_else(|| io::Error::other("missing directory"))?,
         );
-        let result = if kind.is_empty() {
-            Ok(args)
-        } else {
+        let result = if let Some(call) = call {
             providers
-                .get(&kind)
+                .get(&call.executor)
                 .ok_or_else(|| io::Error::other("unknown executor"))?
-                .probe(&program, &mut args)
+                .probe(&program, &call, &mut args)
                 .map(|()| args)
                 .map_err(|e| e.to_string())
+        } else {
+            Ok(args)
         };
         receipt::publish(&dir.join("ready"), &result)?;
         nix::unistd::read(io::stdin(), &mut go)?;

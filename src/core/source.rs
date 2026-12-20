@@ -1,4 +1,4 @@
-use crate::contract::{Git, Implementation, Integration, Milestone};
+use crate::contract::{AgentSettings, Git, Implementation, Integration, Milestone};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -77,6 +77,8 @@ pub(crate) enum Declaration {
     Agent {
         description: Option<String>,
         executor: String,
+        #[serde(flatten, deserialize_with = "AgentSettings::read")]
+        settings: AgentSettings,
         instruction: Option<String>,
         skill: Option<String>,
         #[serde(default, deserialize_with = "schemas")]
@@ -107,6 +109,8 @@ pub(crate) struct Workflow {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Node {
     pub id: String,
+    #[serde(flatten, deserialize_with = "AgentSettings::read")]
+    pub settings: AgentSettings,
     #[schemars(regex(pattern = "^[1-9][0-9]*[smh]$"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
@@ -210,7 +214,13 @@ fn check_json(value: &toml::Value, path: &str) -> Result<(), String> {
         }
         toml::Value::Array(a) => {
             for (i, v) in a.iter().enumerate() {
-                check_json(v, &format!("{path}[{i}]"))?;
+                let mut item = format!("{path}[{i}]");
+                if path.ends_with(".nodes")
+                    && let Some(id) = v.get("id").and_then(toml::Value::as_str)
+                {
+                    item.push_str(&format!(" {id}"));
+                }
+                check_json(v, &item)?;
             }
         }
         _ => {}

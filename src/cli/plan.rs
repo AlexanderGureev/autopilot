@@ -185,10 +185,36 @@ fn action(operation: &Operation) -> String {
         Operation::Approval => "согласование версии владельцем".into(),
         Operation::Workflow { workflow } => format!("процесс {workflow}"),
         Operation::Local => "локально".into(),
-        Operation::Agent { executor, task } => match task {
+        Operation::Agent { executor, task, .. } => match task {
             AgentTask::Skill(skill) => format!("{executor}  ·  навык {}", brief(skill)),
             AgentTask::Instruction(_) => executor.clone(),
         },
+    }
+}
+
+fn planned_action(plan: &Plan, id: &str) -> String {
+    let resolve = plan
+        .queue
+        .as_ref()
+        .and_then(|q| q.routes.get(id))
+        .is_some_and(|route| route.contains(&Phase::Resolve));
+    let assignment = plan.assignment(id, resolve.then_some(Phase::Resolve));
+    let mut text = action(&assignment.operation);
+    if let Operation::Agent { settings, .. } = &assignment.operation {
+        if let Some(model) = &settings.model {
+            write!(text, "  ·  model = {model}").unwrap();
+        }
+        if let Some(effort) = &settings.effort {
+            write!(text, "  ·  effort = {effort}").unwrap();
+        }
+    }
+    if resolve {
+        format!(
+            "локально  ·  возможное исправление интеграции (Resolve)  ·  {}  ·  {text}",
+            assignment.uses
+        )
+    } else {
+        text
     }
 }
 
@@ -367,7 +393,7 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     for (index, &id) in ordered.iter().enumerate() {
         let step = &plan.nodes[id];
         let def = &plan.definitions[&step.uses];
-        let mut line = format!("{id}  {}  [{}]", action(&def.operation), step.uses);
+        let mut line = format!("{id}  {}  [{}]", planned_action(plan, id), step.uses);
         if let Some(desc) = &def.description {
             write!(line, "  ·  {}", brief(desc)).unwrap();
         }

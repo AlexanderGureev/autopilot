@@ -175,7 +175,7 @@ def developer():
 import json, sys
 from pathlib import Path
 if "--help" in sys.argv:
-    print("exec resume SESSION_ID --json --output-schema")
+    print("Usage: codex exec resume [SESSION_ID]" if sys.argv[2] == "resume" else "Commands:\n  resume\nOptions:\n  --json\n  --output-schema <FILE>")
     sys.exit()
 r = json.load(sys.stdin)["request"]
 if "spec" in r["inputs"]:

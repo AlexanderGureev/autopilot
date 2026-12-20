@@ -20,7 +20,7 @@ sub mark {
 if($ARGV[0] eq "--help"){
     mark("probe",$$);
     until(-e "$ENV{HOME}/go"){select undef,undef,undef,.01}
-    print "--print --resume --json-schema --output-format stream-json --verbose";
+    print "--print\n--resume\n--json-schema\n--output-format stream-json\n--verbose";
     exit;
 }
 my $payload=decode_json(do {local $/;<STDIN>});
@@ -75,7 +75,7 @@ fn closed_gate() {
     let s = agent();
     let mut child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
         .arg0("autopilot:exec")
-        .arg("claude")
+        .arg(r#"{"executor":"claude","settings":{},"session":null}"#)
         .arg(s.root.path().join("no-tools/claude"))
         .env_clear()
         .env("HOME", s.home.path())

@@ -93,6 +93,7 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
             let mut def = Definition::local(&[port], &[], "Автор в дереве задания", None);
             def.operation = Operation::Agent {
                 executor: implementation.executor.clone(),
+                settings: implementation.settings.clone(),
                 task: Task::Instruction(task.into()),
             };
             add(key, def)?;
@@ -823,9 +824,17 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
     let step = &plan.nodes[id];
     let declared = |uses: &str| {
         let def = &plan.definitions[uses];
+        let operation = match &def.operation {
+            Operation::Agent { executor, task, .. } => Operation::Agent {
+                executor: executor.clone(),
+                task: task.clone(),
+                settings: step.settings.clone(),
+            },
+            other => other.clone(),
+        };
         Assignment {
             uses: uses.into(),
-            operation: def.operation.clone(),
+            operation,
             outputs: def.contract.outputs.clone(),
         }
     };

@@ -1377,6 +1377,15 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
 
 pub(super) fn candidates(seed: u64) -> Result<Session, String> {
     let mut last = None;
+    let project = PROJECT
+        .replace(
+            "[implementation]",
+            "[implementation]\nmodel='writer'\neffort='medium'",
+        )
+        .replace(
+            "[operations.\"project.resolve@1\"]",
+            "[operations.\"project.resolve@1\"]\nmodel='merger'\neffort='high'",
+        );
     for mode in [
         "direct",
         "reject",
@@ -1392,12 +1401,33 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
         "retry-command",
         "stopped",
     ] {
-        let mut project = PROJECT.to_owned();
+        let mut project = project.clone();
         if mode == "manual" {
             project = project.replace("[integration]\nresolve = \"project.resolve@1\"", "");
         }
-        let c = Catalog::read(&project, &workflows())?;
-        let mut s = begin(&c, add(&["010"]))?;
+        let mut files = workflows();
+        let job = if mode == "question" {
+            files.insert(
+                "implement-heavy".into(),
+                HEAVY.replace("id = \"candidate\"", "id = \"candidate\"\nmodel='custom'"),
+            );
+            heavy()
+        } else {
+            add(&["010"])
+        };
+        let c = Catalog::read(&project, &files)?;
+        let mut s = begin(&c, job)?;
+        if mode == "question" {
+            let before = json!(s.inspect("J1/candidate", "run", true)?);
+            let node = &before["nodes"]["J1/candidate"];
+            ensure(
+                node["planned"]["uses"] == "git.candidate@1"
+                    && node["planned"]["model"] == "custom"
+                    && node["planned"]["effort"] == "high"
+                    && node["executor"] == json!({"kind":"local"}),
+                "unissued candidate",
+            )?;
+        }
         drive(&mut s, seed, |s, a, p| {
             Some(match p {
                 Recheck if mode == "reject" && actions(s, Recheck).len() == 1 => failed(),
@@ -1461,6 +1491,18 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
             )?;
         }
         if mode == "conflict" {
+            let author = json!(actions(&s, Author)[0].assignment.operation);
+            ensure(
+                author["model"] == "writer" && author["effort"] == "medium",
+                "author settings",
+            )?;
+            for action in actions(&s, Resolve) {
+                let agent = json!(action.assignment.operation);
+                ensure(
+                    agent["model"] == "merger" && agent["effort"] == "high",
+                    "resolver settings",
+                )?;
+            }
             ensure(
                 actions(&s, Prepare)
                     .iter()
@@ -1473,7 +1515,9 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
         }
         match mode {
             "direct" => ensure(
-                actions(&s, Recheck).len() == 1 && s.exit_code() == 0,
+                actions(&s, Recheck).len() == 1
+                    && actions(&s, Resolve).is_empty()
+                    && s.exit_code() == 0,
                 "direct commit must be verified",
             )?,
             "reject" | "defect" => ensure(
@@ -1538,13 +1582,13 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
                 )?;
             }
             "question" => {
-                let key = actions(&s, Resolve)[0].attempt_id.clone();
-                let a =
-                    serde_json::json!(s.inspect_attempt(&s.attempt(&key)?, "run", false, s.time()));
+                let node = json!(s.inspect("J1/candidate", "run", false)?);
+                let agent = json!(actions(&s, Resolve)[0].assignment.operation);
                 ensure(
-                    a["phase"] == "resolve"
-                        && a["operation"] == "project.resolve@1"
-                        && a["executor"]["kind"] == "agent",
+                    agent["kind"] == "agent"
+                        && agent["model"] == "custom"
+                        && agent["effort"] == "high"
+                        && node["nodes"]["J1/candidate"]["executor"] == agent,
                     "wrong conflict executor",
                 )?;
                 answer(&mut s, Answer::Text("only integration".into()))?;
@@ -1568,6 +1612,46 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
                 ensure(
                     actions(&s, Resolve)[1].session.is_some() && actions(&s, Author).len() == 1,
                     "resolve answer",
+                )?;
+                for phase in [Integrate, PrepareResolve, Resolve, Seal, Prepare, Recheck] {
+                    let mut seen = false;
+                    for a in actions(&s, phase)
+                        .into_iter()
+                        .filter(|a| a.node_id == "J1/candidate")
+                    {
+                        seen = true;
+                        let view = json!(s.inspect_attempt(
+                            &s.attempt(&a.attempt_id)?,
+                            "run",
+                            false,
+                            s.time()
+                        ));
+                        let op = json!(a.assignment.operation);
+                        if phase == Resolve {
+                            ensure(
+                                view["phase"] == "resolve"
+                                    && view["operation"] == "project.resolve@1"
+                                    && view["executor"] == agent
+                                    && op == agent,
+                                "changed resolve assignment",
+                            )?;
+                        } else {
+                            for executor in [&op, &view["executor"]] {
+                                ensure(
+                                    executor.get("model").is_none()
+                                        && executor.get("effort").is_none()
+                                        && executor["kind"] != "agent",
+                                    "resolver leaked to another phase",
+                                )?;
+                            }
+                        }
+                    }
+                    ensure(seen, &format!("missing candidate {phase:?}"))?;
+                }
+                let after = json!(s.inspect("J1/candidate", "run", false)?);
+                ensure(
+                    after["nodes"]["J1/candidate"]["executor"] == json!({"kind":"git"}),
+                    "last candidate executor",
                 )?;
             }
             "drift" | "changed-author" => {

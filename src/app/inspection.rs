@@ -289,7 +289,10 @@ impl Session {
                 current_turn: self.state.turn(id).cloned(),
                 operation: step.uses.clone(),
                 planned: step.clone(),
-                executor: Executor::Operation(self.plan.definitions[&step.uses].operation.clone()),
+                executor: attempts.last().map_or_else(
+                    || Executor::Operation(self.plan.assignment(id, None).operation),
+                    Attempt::executor,
+                ),
                 request_id: self
                     .state
                     .requests()
@@ -305,7 +308,6 @@ impl Session {
                 review: None,
             };
             if let Some(a) = attempts.last() {
-                info.executor = a.executor();
                 info.site = a.site.cloned();
                 info.notice = a.hidden().then(|| HIDDEN.into());
                 info.stop_reason = a.expired.then(|| "attempt_timeout".into());

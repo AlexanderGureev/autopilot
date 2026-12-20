@@ -439,6 +439,7 @@ fn managed() {
     checks(&Sandbox::new());
     pipes(&Sandbox::new());
     agents(&Sandbox::new());
+    provider_options(&Sandbox::new());
     damaged_material(&Sandbox::new());
     invalid_provider(&Sandbox::new());
 
@@ -524,30 +525,32 @@ fn agents(dir: &Sandbox) {
         )
         .unwrap();
     }
-    dir.write(
-        "autopilot.toml",
-        r#"version=2
+    let project = r#"version=2
 [execution]
 maxParallel=2
 [operations."a@1"]
 kind="agent"
 executor="codex"
+model='literal/$name'
 instruction="ask"
 [operations."b@1"]
 kind="agent"
 executor="claude"
+effort='future-level'
 skill="ask"
-"#,
-    );
+"#;
+    dir.write("autopilot.toml", project);
     dir.write(
         "workflows/two.toml",
         r#"version=1
 [[nodes]]
 id="one"
 uses="a@1"
+effort='hi"gh\tail'
 [[nodes]]
 id="two"
 uses="b@1"
+model='other;model'
 "#,
     );
 
@@ -564,6 +567,15 @@ uses="b@1"
             && pending.contains("Открытых вопросов: 2")
     );
     assert!(pending.contains(id) && !pending.contains("history"));
+    dir.write(
+        "autopilot.toml",
+        &project
+            .replace("literal/$name", "changed")
+            .replace("future-level", "changed"),
+    );
+    let conflict = dir.cli(&["run", "--workflow", "two"], 2);
+    assert_eq!(conflict["error"]["code"], "invalid_request");
+    assert!(conflict["error"]["message"].as_str().unwrap().contains(id));
 
     let inbox = dir.cli(&["inbox", "--run", id], 0);
     let requests = inbox["data"].as_array().unwrap();
@@ -690,6 +702,124 @@ uses="b@1"
         "succeeded"
     );
     observation::verdict(dir);
+}
+
+// Count actual program starts separately from --help, including a refusal
+// after stdin. A missing capability must never deliver the assignment.
+fn provider_options(dir: &Sandbox) {
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    let program = concat!(
+        include_str!("common/provider.pl"),
+        r#"
+open my $f, ">>", "starts" or die;
+print $f encode_json(\@ARGV), "\n";
+close $f or die;
+my $q=decode_json(do {local $/;<STDIN>})->{request};
+exit 23 if $q->{nodeId} eq "reject";
+my $result = $q->{nodeId} eq "ask" ? {status=>"blocked",message=>"continue?"} :
+    {status=>"completed",message=>"ok",outputs=>{}};
+print encode_json($_),"\n" for
+    {type=>"thread.started",thread_id=>"thread"},
+    {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($result)}},
+    {type=>"turn.completed"};
+"#
+    );
+    let install = |name: &str, source: &str| {
+        let path = format!("no-tools/{name}");
+        dir.write(&path, source);
+        fs::set_permissions(
+            dir.root.path().join(path),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    };
+    install(
+        "codex",
+        &program
+            .replace("[SESSION_ID]", r"[OPTIONS]\nOptions:\n      --list  Passing SESSION_ID is unsupported.")
+            .replace("-c, --config <key=value>",
+                r"    --skip-git-repo-check   Works with -c overrides\n          -c key=value is only supported outside exec"),
+    );
+    install(
+        "claude",
+        &program.replace(
+            "--effort <level>",
+            r"--effort-limit  See --effort\n                --effort is unavailable",
+        ),
+    );
+    let starts = || {
+        fs::read_to_string(dir.root.path().join("starts"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let run = |name: &str, executor: &str, fields: &str, code| {
+        dir.write("autopilot.toml", &format!(
+            "version=2\n[operations.'a@1']\nkind='agent'\nexecutor='{executor}'\ninstruction='ask'"
+        ));
+        dir.write(
+            &format!("workflows/{name}.toml"),
+            &format!("version=1\n[[nodes]]\nid='{name}'\nuses='a@1'\n{fields}"),
+        );
+        dir.cli(&["run", "--workflow", name], code)
+    };
+
+    run("plain", "codex", "", 0);
+    let ask = run("ask", "codex", "model='resume'", 3);
+    let calls = starts();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0][1], "--skip-git-repo-check");
+    assert_eq!(&calls[0].as_array().unwrap()[5..], &[json!("-")]);
+    assert_eq!(
+        &calls[1].as_array().unwrap()[5..],
+        &[json!("--model"), json!("resume"), json!("-")]
+    );
+
+    let id = ask["runId"].as_str().unwrap();
+    let question = ask["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    dir.cli(&["answer", question, "--run", id, "--text", "yes"], 0);
+    let resumed = dir.cli(&["resume", "--run", id], 1);
+    let refused = |result: &Value, node: &str, executor: &str, missing: &str| {
+        let reason = result["data"]["state"]["nodes"][node]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains(executor) && reason.contains(&format!("missing capability {missing}")),
+            "{reason}"
+        );
+        assert_eq!(starts(), calls);
+    };
+    refused(&resumed, "ask", "codex", "SESSION_ID");
+    refused(
+        &run("config", "codex", "effort='high'", 1),
+        "config",
+        "codex",
+        "-c",
+    );
+    refused(
+        &run("level", "claude", "effort='high'", 1),
+        "level",
+        "claude",
+        "--effort",
+    );
+
+    install("codex", program);
+    let rejected = run("reject", "codex", "effort='future-level'", 1);
+    let reason = &rejected["data"]["state"]["nodes"]["reject"]["reason"];
+    assert!(reason.as_str().unwrap().contains("23"), "{reason}");
+    let calls = starts();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        &calls[2].as_array().unwrap()[4..],
+        &[
+            json!("-c"),
+            json!(r#"model_reasoning_effort="future-level""#),
+            json!("-")
+        ]
+    );
 }
 
 fn article(dir: &Sandbox) {
@@ -1688,7 +1818,7 @@ if ($ARGV[0] eq "--help") {
     print $f $$;
     close $f;
     sleep 60;
-    print "--print --resume --json-schema --output-format stream-json --verbose";
+    print "--print\n--resume\n--json-schema\n--output-format stream-json\n--verbose";
 } else {
     open(my $f,">","forbidden") or die;
 }

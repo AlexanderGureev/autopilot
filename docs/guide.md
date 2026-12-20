@@ -153,6 +153,54 @@ outputs.count = { type = "integer" }
 
 Без моделей выполните `ap simulate --scenario parallel-review --seed 42 --json`. Для запуска откройте `ap get examples report`.
 
+#### Модель и уровень рассуждения
+
+В `autopilot.toml` укажите `model` и `effort` рядом с `executor`. Например, два вызова одной операции могут проверить разные стороны проекта.
+
+```toml
+# autopilot.toml
+version = 2
+
+[operations."review@1"]
+kind = "agent"
+executor = "codex"
+model = "gpt-5.4"
+effort = "medium"
+instruction = "Проверь inputs.topic без правок и перечисли замечания в message."
+inputs.topic = { type = "string" }
+```
+
+```toml
+# workflows/reviews.toml
+version = 1
+
+[[nodes]]
+id = "docs"
+uses = "review@1"
+inputs.topic = { value = "Примеры в документации" }
+
+[[nodes]]
+id = "logic"
+uses = "review@1"
+effort = "high"
+inputs.topic = { value = "Переходы состояния" }
+```
+
+`autopilot get operations review@1` покажет настройки операции. Выполните `autopilot plan --workflow reviews` или добавьте `--graph` для просмотра связей. У обоих вызовов модель `gpt-5.4`, у `docs` уровень `medium`, у `logic` — `high`. В `--json` исходные значения находятся в `data.definitions`, итоговые — в `data.nodes`. Предпросмотр работает без CLI провайдера и учётных данных.
+
+Каждое поле узла заменяет только одноимённое поле операции. Если вы пропустили поле на обоих уровнях, выбор остаётся за CLI. Задавайте непустые строки без пробельных и управляющих символов и без начального `-`. Названия в примере условны. Поддержку модели и уровня проверяет установленный CLI при исполнении. В `inspect` поле `executor` показывает запрос Autopilot. Фактический выбор провайдера может отличаться.
+
+В проекте с [очередью Git](#очередь-локальной-ветки) настройте обоих встроенных авторов в `autopilot.toml` без копирования графов.
+
+```toml
+[implementation]
+executor = "codex"
+model = "gpt-5.4"
+effort = "medium"
+```
+
+Эти значения получат `spec.author@1` в `implement` и `prompt.author@1` в `develop`, в том числе при вызове этих операций из своих графов. У [кандидата](../examples/development/workflows/implement-heavy.toml) с `uses = "git.candidate@1"` можно переопределить настройки агента из `integration.resolve`. Они действуют только при исправлении интеграции (`Resolve`). Чистое слияние с успешными проверками обходится без этого вызова.
+
 ### Срок программы
 
 | Параметр | Действие |

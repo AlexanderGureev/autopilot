@@ -29,7 +29,13 @@ if ($codex) {
     die unless join(" ",@ARGV[0..2]) eq "exec --json --output-schema";
     open(my $file,"<",$ARGV[3]) or die;
     $schema = decode_json(do {local $/; <$file>});
-    die unless join(" ", @ARGV[4..$#ARGV]) eq ($answer && !$restoring ? "resume $id -" : "-");
+    my @expected = ("--model", 'literal/$name', "-c", "model_reasoning_effort=".encode_json('hi"gh\tail'));
+    if ($answer && !$restoring) {
+        unshift @expected, "resume";
+        push @expected, $id;
+    }
+    push @expected, "-";
+    die unless encode_json([@ARGV[4..$#ARGV]]) eq encode_json(\@expected);
     if ($answer && !$restoring) {
         print STDERR "hidden-after-lost\n";
         print encode_json({type=>"turn.failed",error=>{code=>"session_not_found"}}),"\n";
@@ -39,7 +45,9 @@ if ($codex) {
 } else {
     die unless join(" ",@ARGV[0..4]) eq "-p --output-format stream-json --verbose --json-schema";
     $schema = decode_json($ARGV[5]);
-    die unless join(" ", @ARGV[6..$#ARGV]) eq ($answer ? "--resume $id" : "");
+    my @expected = ("--model", 'other;model', "--effort", 'future-level');
+    push @expected, "--resume", $id if $answer;
+    die unless encode_json([@ARGV[6..$#ARGV]]) eq encode_json(\@expected);
 }
 die unless $schema->{properties}->{response};
 

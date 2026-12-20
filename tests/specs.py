@@ -191,7 +191,7 @@ def author(case):
 import json, os, sys
 from pathlib import Path
 if "--help" in sys.argv:
-    print("exec resume SESSION_ID --json --output-schema")
+    print("Usage: codex exec resume [SESSION_ID]" if sys.argv[2] == "resume" else "Commands:\n  resume\nOptions:\n  --json\n  --output-schema <FILE>")
     sys.exit()
 home = Path(os.environ["HOME"])
 with (home / "starts").open("a") as starts:
@@ -486,7 +486,7 @@ inputs.prompt={from='text'}
 import json, sys
 from pathlib import Path
 if "--help" in sys.argv:
-    print("exec resume SESSION_ID --json --output-schema")
+    print("Usage: codex exec resume [SESSION_ID]" if sys.argv[2] == "resume" else "Commands:\n  resume\nOptions:\n  --json\n  --output-schema <FILE>")
     sys.exit()
 prompt = json.load(sys.stdin)["request"]["inputs"]["prompt"]
 if prompt == "draft":

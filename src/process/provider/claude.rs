@@ -1,7 +1,7 @@
 use super::message;
 use super::{
-    Action, Activity, Adapter, Command, File, Path, Reply, Value, events, io, reply, schema,
-    supports, visible_message,
+    Activity, Adapter, Command, File, Invocation, Map, Path, Reply, Value, events, help, io, reply,
+    schema, supports, visible_message,
 };
 
 pub(crate) struct Claude;
@@ -49,7 +49,13 @@ impl Adapter for Claude {
         }
     }
 
-    fn arguments(&self, cmd: &mut Command, _folder: &Path, action: &Action) -> io::Result<()> {
+    fn arguments(
+        &self,
+        cmd: &mut Command,
+        _folder: &Path,
+        call: &Invocation,
+        outputs: &Map<Value>,
+    ) -> io::Result<()> {
         cmd.args([
             "-p",
             "--output-format",
@@ -57,27 +63,35 @@ impl Adapter for Claude {
             "--verbose",
             "--json-schema",
         ])
-        .arg(schema(&action.assignment.outputs).to_string());
-        if let Some(session) = &action.session {
+        .arg(schema(outputs).to_string());
+        if let Some(model) = &call.settings.model {
+            cmd.arg("--model").arg(model);
+        }
+        if let Some(effort) = &call.settings.effort {
+            cmd.arg("--effort").arg(effort);
+        }
+        if let Some(session) = &call.session {
             cmd.arg("--resume").arg(session);
         }
         Ok(())
     }
 
-    fn probe(&self, program: &str, _args: &mut Vec<String>) -> io::Result<()> {
-        supports(
-            self,
-            program,
-            &[],
-            &[
-                "--print",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--json-schema",
-                "--resume",
-            ],
-        )?;
+    fn probe(&self, program: &str, call: &Invocation, _args: &mut Vec<String>) -> io::Result<()> {
+        let mut flags = vec![
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--json-schema",
+            "--resume",
+        ];
+        if call.settings.model.is_some() {
+            flags.push("--model");
+        }
+        if call.settings.effort.is_some() {
+            flags.push("--effort");
+        }
+        supports(program, &help(self, program, &[])?, &flags)?;
         Ok(())
     }
 

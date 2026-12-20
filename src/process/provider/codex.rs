@@ -1,6 +1,6 @@
 use super::{
-    Action, Activity, Adapter, Command, File, Path, Reply, Value, events, io, reply, schema,
-    supports, visible_message,
+    Activity, Adapter, Command, File, Invocation, Map, Path, Reply, Value, events, help, io, reply,
+    schema, supports, visible_message,
 };
 use crate::app::protocol;
 
@@ -11,32 +11,69 @@ impl Adapter for Codex {
         "codex"
     }
 
-    fn arguments(&self, cmd: &mut Command, folder: &Path, action: &Action) -> io::Result<()> {
+    fn arguments(
+        &self,
+        cmd: &mut Command,
+        folder: &Path,
+        call: &Invocation,
+        outputs: &Map<Value>,
+    ) -> io::Result<()> {
         let path = folder.join("schema.json");
-        serde_json::to_writer(
-            File::create_new(&path)?,
-            &schema(&action.assignment.outputs),
-        )?;
+        serde_json::to_writer(File::create_new(&path)?, &schema(outputs))?;
 
         cmd.args(["exec", "--json", "--output-schema"]).arg(path);
-        if let Some(session) = &action.session {
-            cmd.arg("resume").arg(session);
+        if call.session.is_some() {
+            cmd.arg("resume");
+        }
+        if let Some(model) = &call.settings.model {
+            cmd.arg("--model").arg(model);
+        }
+        if let Some(effort) = &call.settings.effort {
+            // For a control-free string JSON quoting is also TOML basic-string quoting.
+            let value = serde_json::to_string(effort)?;
+            cmd.arg("-c").arg(format!("model_reasoning_effort={value}"));
+        }
+        if let Some(session) = &call.session {
+            cmd.arg(session);
         }
         cmd.arg("-");
         Ok(())
     }
 
-    fn probe(&self, program: &str, args: &mut Vec<String>) -> io::Result<()> {
-        let help = supports(
-            self,
-            program,
-            &["exec"],
-            &["--json", "--output-schema", "resume"],
-        )?;
-        if args.iter().any(|arg| arg == "resume") {
-            supports(self, program, &["exec", "resume"], &["SESSION_ID"])?;
+    fn probe(&self, program: &str, call: &Invocation, args: &mut Vec<String>) -> io::Result<()> {
+        let mut exec = vec!["--json", "--output-schema", "resume"];
+        let mut resume = Vec::new();
+        let flags = if call.session.is_some() {
+            &mut resume
+        } else {
+            &mut exec
+        };
+        if call.settings.model.is_some() {
+            flags.push("--model");
         }
-        if help.contains("--skip-git-repo-check") {
+        if call.settings.effort.is_some() {
+            flags.push("-c");
+        }
+        let text = help(self, program, &["exec"])?;
+        let options = supports(&format!("{program} exec"), &text, &exec)?;
+        if call.session.is_some() {
+            let usage = help(self, program, &["exec", "resume"])?;
+            supports(&format!("{program} exec resume"), &usage, &resume)?;
+            let session = |word: &str| matches!(word, "[SESSION_ID]" | "<SESSION_ID>");
+            if !usage.lines().any(|line| {
+                let mut words = line.split_whitespace();
+                match words.next() {
+                    Some("Usage:") => words.any(session),
+                    Some(first) => session(first),
+                    None => false,
+                }
+            }) {
+                return Err(io::Error::other(format!(
+                    "{program} exec resume missing capability SESSION_ID"
+                )));
+            }
+        }
+        if options.contains("--skip-git-repo-check") {
             args.insert(1, "--skip-git-repo-check".into());
         }
         Ok(())

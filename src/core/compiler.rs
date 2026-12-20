@@ -50,6 +50,7 @@ pub(crate) struct Catalog {
 
 pub(crate) struct Graph {
     timeouts: Map<u64>,
+    agents: Map<AgentSettings>,
     pub source: Workflow,
     pub contract: Contract,
     order: Vec<usize>,
@@ -332,11 +333,31 @@ impl Catalog {
         };
 
         let mut timeouts = Map::new();
+        let mut agents = Map::new();
         let mut incoming = Map::new();
 
         for node in &source.nodes {
             let id = &node.id;
             let def = &self.definitions[&node.uses];
+            let operation = def
+                .role
+                .and_then(|role| role.agent(self.config.integration.as_ref()))
+                .map_or(&def.operation, |key| &self.definitions[key].operation);
+            if let Operation::Agent { settings, .. } = operation {
+                let AgentSettings { model, effort } = &node.settings;
+                agents.insert(
+                    id.clone(),
+                    AgentSettings {
+                        model: model.as_ref().or(settings.model.as_ref()).cloned(),
+                        effort: effort.as_ref().or(settings.effort.as_ref()).cloned(),
+                    },
+                );
+            } else if node.settings.model.is_some() {
+                return Err(format!("{id}.model requires an agent"));
+            } else if node.settings.effort.is_some() {
+                return Err(format!("{id}.effort requires an agent"));
+            }
+
             if let Some(value) = &node.timeout {
                 if !def.operation.is_program() && !def.role.is_some_and(Role::timed) {
                     return Err(format!("{id}.timeout requires a managed program"));
@@ -475,6 +496,7 @@ impl Catalog {
 
         Ok(Graph {
             timeouts,
+            agents,
             source,
             contract,
             order,
@@ -615,6 +637,7 @@ impl Catalog {
                     max_repairs: node.max_repairs,
                     revoke_with: Names::new(),
                     uses: node.uses.clone(),
+                    settings: graph.agents.get(&node.id).cloned().unwrap_or_default(),
                     inputs: bound,
                     after,
                     when,
@@ -672,6 +695,7 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
         Declaration::Agent {
             description,
             executor,
+            settings,
             instruction,
             skill,
             inputs,
@@ -689,7 +713,11 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
 
             (
                 description,
-                Operation::Agent { executor, task },
+                Operation::Agent {
+                    executor,
+                    settings,
+                    task,
+                },
                 ports(inputs, outputs)?,
             )
         }

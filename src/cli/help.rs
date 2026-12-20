@@ -597,8 +597,17 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         ));
         entry["permissions"] =
             json!("Согласие владельца на конкретную версию. subject сохраняет исходный тип.");
-    } else if let Operation::Agent { executor, .. } = &def.operation {
+    } else if let Operation::Agent {
+        executor, settings, ..
+    } = &def.operation
+    {
         entry["executor"] = json!(executor);
+        if let Some(model) = &settings.model {
+            entry["model"] = json!(model);
+        }
+        if let Some(effort) = &settings.effort {
+            entry["effort"] = json!(effort);
+        }
         entry["permissions"] = json!(
             "Ключ executor выбирает адаптер и программу. Отдельная сессия в выданной рабочей папке, права текущего пользователя. Обычный агент получает instruction или skill из проекта."
         );

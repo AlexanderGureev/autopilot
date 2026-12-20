@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::Path;
@@ -14,6 +15,13 @@ pub(crate) mod codex;
 
 pub(crate) type Provider = &'static dyn Adapter;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Invocation {
+    pub executor: String,
+    settings: crate::app::AgentSettings,
+    session: Option<String>,
+}
+
 pub(crate) trait Adapter: Sync {
     fn program(&self) -> &'static str;
 
@@ -21,8 +29,14 @@ pub(crate) trait Adapter: Sync {
         super::command::isolate(cmd);
     }
 
-    fn arguments(&self, cmd: &mut Command, folder: &Path, action: &Action) -> io::Result<()>;
-    fn probe(&self, program: &str, args: &mut Vec<String>) -> io::Result<()>;
+    fn arguments(
+        &self,
+        cmd: &mut Command,
+        folder: &Path,
+        call: &Invocation,
+        outputs: &Map<Value>,
+    ) -> io::Result<()>;
+    fn probe(&self, program: &str, call: &Invocation, args: &mut Vec<String>) -> io::Result<()>;
     fn parse(&self, stdout: &File, expected: Option<&str>, exit_code: i32)
     -> Result<Reply, String>;
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>);
@@ -33,12 +47,43 @@ pub(crate) enum Reply {
     Response { session: String, payload: String },
 }
 
-fn supports(
-    provider: &dyn Adapter,
-    program: &str,
-    args: &[&str],
-    flags: &[&str],
-) -> io::Result<String> {
+// Clap aligns standalone long options with the long alias in "-m, --model".
+// Wrapped descriptions can also start with a dash, in a different column.
+fn options(help: &str) -> BTreeSet<&str> {
+    let rows = help.lines().filter_map(|line| {
+        let row = line.trim_start();
+        row.starts_with('-')
+            .then_some((line.len() - row.len(), row))
+    });
+    let mut names = BTreeSet::new();
+    let Some(left) = rows.clone().map(|(column, _)| column).min() else {
+        return names;
+    };
+    let mut long = None;
+    for (column, row) in rows.clone() {
+        if column != left {
+            continue;
+        }
+        let name = row.split([',', ' ', '\t', '=']).next().unwrap();
+        names.insert(name);
+        if name.starts_with("--") {
+            long = Some(left);
+        } else if let Some(alias) = row[name.len()..].strip_prefix(',').map(str::trim_start)
+            && alias.starts_with("--")
+        {
+            long.get_or_insert(left + row.len() - alias.len());
+            names.insert(alias.split([' ', '\t', '=']).next().unwrap());
+        }
+    }
+    for (column, row) in rows {
+        if Some(column) == long && row.starts_with("--") {
+            names.insert(row.split([' ', '\t', '=']).next().unwrap());
+        }
+    }
+    names
+}
+
+fn help(provider: &dyn Adapter, program: &str, args: &[&str]) -> io::Result<String> {
     let mut cmd = Command::new(program);
     provider.isolate(&mut cmd);
     let mut file = tempfile::tempfile()?;
@@ -61,15 +106,26 @@ fn supports(
         )));
     }
 
+    Ok(text)
+}
+
+fn supports<'a>(command: &str, text: &'a str, flags: &[&str]) -> io::Result<BTreeSet<&'a str>> {
+    let options = options(text);
     for flag in flags {
-        if !text.contains(flag) {
+        let supported = if flag.starts_with('-') {
+            options.contains(flag)
+        } else {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+                .any(|word| word == *flag)
+        };
+        if !supported {
             return Err(io::Error::other(format!(
-                "{program} {args:?} missing capability {flag}"
+                "{command} missing capability {flag}"
             )));
         }
     }
 
-    Ok(text)
+    Ok(options)
 }
 
 // The outer object lets providers requiring an object root use a discriminated
@@ -108,13 +164,23 @@ impl dyn Adapter {
         action: &Action,
         folder: &Path,
         request: protocol::Request<'_>,
-    ) -> io::Result<(Command, Vec<u8>)> {
+    ) -> io::Result<(Command, Vec<u8>, Invocation)> {
         let def = &action.assignment;
-        let Operation::Agent { task, .. } = &def.operation else {
+        let Operation::Agent {
+            executor,
+            task,
+            settings,
+        } = &def.operation
+        else {
             unreachable!()
         };
+        let call = Invocation {
+            executor: executor.clone(),
+            settings: settings.clone(),
+            session: action.session.clone(),
+        };
         let mut cmd = Command::new(program);
-        self.arguments(&mut cmd, folder, action)?;
+        self.arguments(&mut cmd, folder, &call, &def.outputs)?;
 
         let bytes = serde_json::to_vec(&json!({
             "assignment":task,"outputs":def.outputs, "recovery":action.recovery,
@@ -125,7 +191,7 @@ impl dyn Adapter {
             }),"request":request
         }))?;
 
-        Ok((cmd, bytes))
+        Ok((cmd, bytes, call))
     }
 
     pub(super) fn activity(&self, line: &[u8], time: Option<u64>, batch: &mut Batch) {

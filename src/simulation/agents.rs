@@ -23,28 +23,33 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
 
 fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan, String> {
     report_plan(
-        &PROJECT.replace(
-            "maxParallel = 2",
-            &format!("maxParallel = {slots}\nmaxRetries = {retries}"),
-        ),
+        &PROJECT
+            .replace(
+                "maxParallel = 2",
+                &format!("maxParallel = {slots}\nmaxRetries = {retries}"),
+            )
+            .replace(
+                "[operations.\"project.collect@1\"]",
+                "[operations.\"project.collect@1\"]\nmodel='research'\neffort='medium'",
+            ),
+        REPORT
+            .replace("id = \"left\"", "id = \"left\"\neffort='high'")
+            .replace("id = \"right\"", "id = \"right\"\nmodel='other'"),
         SUBMISSION.replace(
             "maxRepairs = 1",
-            &format!("maxRepairs = {limit}\ntimeout=\"1s\""),
+            &format!("maxRepairs = {limit}\ntimeout=\"1s\"\nmodel='writer'\neffort='deep'"),
         ),
     )
 }
 
 pub(super) fn report() -> Result<Plan, String> {
-    report_plan(PROJECT, SUBMISSION.into())
+    report_plan(PROJECT, REPORT.into(), SUBMISSION.into())
 }
 
-fn report_plan(project: &str, submission: String) -> Result<Plan, String> {
+fn report_plan(project: &str, report: String, submission: String) -> Result<Plan, String> {
     Catalog::read(
         project,
-        &Map::from([
-            ("report".into(), REPORT.into()),
-            ("submission".into(), submission),
-        ]),
+        &Map::from([("report".into(), report), ("submission".into(), submission)]),
     )?
     .plan("/simulation".into(), "report", &[])
     .map_err(String::from)
@@ -340,6 +345,9 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
         );
         let a = action(&s, AUTHOR)?;
         require!(a.session.as_deref() == Some("session-1:article/write:1"));
+        let writer = json!(a.assignment.operation);
+        require!(writer["model"] == "writer" && writer["effort"] == "deep");
+        require!(writer == json!(s.attempt("1:article/write:1")?.action.assignment.operation));
         let Turn::Repair {
             previous_outputs,
             repair,
@@ -468,12 +476,19 @@ fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), String> {
 
 pub(super) fn blocked() -> Result<Session, String> {
     let mut s = Session::new(plan(2, 1)?);
+    let before = super::public("inspect", s.inspect("left", "simulation", false)?)?;
+    let left = &before["nodes"]["left"];
+    require!(left["planned"]["model"] == "research" && left["planned"]["effort"] == "high");
+    require!(left["executor"]["model"] == "research" && left["executor"]["effort"] == "high");
     send(
         &mut s,
         Event::Begin {
             run_id: "simulation".into(),
         },
     )?;
+    let right = json!(action(&s, "right")?.assignment.operation);
+    require!(right["model"] == "other" && right["effort"] == "medium");
+    require!(json!(action(&s, "left")?.assignment.operation) == left["executor"]);
     let text = "Yes.\n\n2. later.\n";
     let blocked = || Outcome::Blocked {
         message: "1. Format?\n\n2. Style?".into(),
@@ -492,6 +507,7 @@ pub(super) fn blocked() -> Result<Session, String> {
     check_cause(&s, "left", "ответ на вопрос")?;
     let a = action(&s, "left")?;
     require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts()["right"] == 1);
+    require!(json!(a.assignment.operation) == left["executor"]);
     let raw: Value = serde_json::to_value(protocol::request(&s.plan.workspace, "run", a).unwrap())
         .map_err(|e| e.to_string())?;
     require!(
@@ -528,7 +544,14 @@ pub(super) fn blocked() -> Result<Session, String> {
     check_cause(&s, "left", "восстановление сессии")?;
     let restored = action(&s, "left")?;
     let attempt = s.attempt(&restored.attempt_id)?;
-    let view = serde_json::json!(s.inspect_attempt(&attempt, "run", true, s.time()));
+    let view = super::public(
+        "inspect",
+        s.inspect_attempt(&attempt, "run", true, s.time()),
+    )?;
+    require!(
+        view["executor"] == left["executor"]
+            && json!(restored.assignment.operation) == left["executor"]
+    );
     require!(
         restored.session.is_none()
             && !restored.recovery.is_empty()
@@ -542,11 +565,9 @@ pub(super) fn blocked() -> Result<Session, String> {
             .to_string()
             .contains("hidden-recovery")
     );
-    require!(
-        !serde_json::json!(s.inspect("left", "r", true)?)
-            .to_string()
-            .contains("hidden-recovery")
-    );
+    let after = json!(s.inspect("left", "r", true)?);
+    require!(after["nodes"]["left"]["executor"] == left["executor"]);
+    require!(!after.to_string().contains("hidden-recovery"));
     finish(&mut s, "left", json!({"notes":"done"}))?;
     require!(action(&s, AUTHOR)?.inputs["right"].value == "independent");
     finish(&mut s, AUTHOR, json!({"draft":"report.md"}))?;
@@ -836,6 +857,8 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     resume(&mut s)?;
     check_turn(&s, "left", 2, &[1, 2], 1)?;
+    let retried = json!(action(&s, "left")?.assignment.operation);
+    require!(retried["model"] == "research" && retried["effort"] == "high");
 
     respond(&mut s, "right", temporary())?;
     check_turn(&s, "right", 2, &[1, 2], 1)?;
