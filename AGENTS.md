@@ -14,7 +14,7 @@ Autopilot — локальный CLI на Rust для выполнения гр�
 - **Переходы и состояние запуска** — `src/core/engine.rs`, `src/core/engine/state.rs`. Правила разработки и поставляемые графы — `src/development.rs`, `src/development/`. Контракты — `src/contract.rs`, подключение в `src/main.rs`.
 - **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Регистрация в `src/main.rs`.
 - **Материалы, каталоги local, квитанции и очистка** — `src/app/materials.rs`, `src/app/receipt.rs`, `src/app/cleanup.rs`. Деревья, объекты и служебные ссылки запуска — `src/git.rs`, `src/git/cleanup.rs`. SQLite и сохранность материалов — `src/storage.rs`, `src/storage/`.
-- **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`.
+- **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`. [Реестр инвариантов](docs/invariants.md) и проверка модели — `src/simulation/model_checking.rs`, `src/simulation/model_checking/`.
 - **Примеры и руководство** — `examples/`, `docs/`, `src/cli/examples.rs`, `src/cli/help.rs`, `src/cli/keys.rs`.
 - **Проверки, сборка и публикация** — `tools/`, `.github/workflows/`.
 

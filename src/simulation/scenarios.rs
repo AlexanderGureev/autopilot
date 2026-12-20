@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::model_checking::admission;
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
 
@@ -68,6 +69,15 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("review-interruption", Check(agents::interruptions)),
     ("checks", Graph("checks")),
     ("parallel-join", Graph("parallel-join")),
+    (
+        admission::NAME,
+        Check(|seed| {
+            graph(admission::NAME, "parallel-join", seed)
+                .map_err(|_| "expected parallel-join plan and replies, got fixture error".into())
+                .and_then(|(sim, session)| admission::run(sim, session))
+                .map_err(admission::mismatch)
+        }),
+    ),
     ("parallel-failure", Graph("parallel-join")),
     ("nested-join", Graph("nested-join")),
     ("nested-failure", Graph("nested-join")),
@@ -115,14 +125,17 @@ pub(crate) fn named(name: &str, seed: u64) -> Option<Result<Value, String>> {
     }))
 }
 
-fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, String> {
+fn graph(name: &str, workflow: &str, seed: u64) -> Result<(Simulation, Session), String> {
     let mut simulation = Simulation {
         run_id: format!("{name}-{seed}"),
         ..Default::default()
     };
     let plan = fixture(name, workflow, seed, &mut simulation)?;
-    let mut session = Session::new(plan);
+    Ok((simulation, Session::new(plan)))
+}
 
+fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, String> {
+    let (mut simulation, mut session) = graph(name, workflow, seed)?;
     let result = simulation
         .begin(&mut session)
         .map_err(String::from)

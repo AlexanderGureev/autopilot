@@ -3,6 +3,7 @@ mod agents;
 mod clients;
 mod documents;
 mod jobs;
+mod model_checking;
 mod queue;
 use std::collections::BTreeMap;
 
@@ -25,6 +26,25 @@ struct Reply {
     error: Option<String>,
     cancelled: bool,
     foreign: bool,
+}
+
+impl Reply {
+    fn event(self, attempt: &str, external: bool) -> Event {
+        if self.cancelled {
+            return cancelled(attempt);
+        }
+
+        let diagnostics = Diagnostics {
+            program_start: Some(crate::app::ProgramStart::Confirmed),
+            group_stopped: Some(true),
+            duration_ms: self.delay,
+            exit_code: Some(self.exit),
+            stdout: self.stdout,
+            ..Default::default()
+        };
+        let id = if self.foreign { "foreign" } else { attempt };
+        protocol::finished(id.into(), external, diagnostics, self.error)
+    }
 }
 
 #[derive(Default)]
@@ -109,26 +129,6 @@ impl Runtime for Simulation {
         };
 
         let attempt = &action.attempt_id;
-        let event = if reply.cancelled {
-            cancelled(attempt)
-        } else {
-            let diagnostics = Diagnostics {
-                program_start: Some(crate::app::ProgramStart::Confirmed),
-                group_stopped: Some(true),
-                duration_ms: reply.delay,
-                exit_code: Some(reply.exit),
-                stdout: reply.stdout,
-                ..Default::default()
-            };
-            let id = if reply.foreign {
-                "foreign".into()
-            } else {
-                attempt.clone()
-            };
-
-            protocol::finished(id, request.is_some(), diagnostics, reply.error)
-        };
-
         let time = self
             .now
             .checked_add(reply.delay)
@@ -144,7 +144,10 @@ impl Runtime for Simulation {
                 },
             );
         }
-        self.pending.insert((time, attempt.clone()), event);
+        self.pending.insert(
+            (time, attempt.clone()),
+            reply.event(attempt, request.is_some()),
+        );
         Ok(())
     }
 

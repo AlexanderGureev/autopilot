@@ -1029,6 +1029,71 @@ fn catalog() {
     assert_eq!(fs::read_dir(dir.root.path()).unwrap().count(), 2);
 }
 
+const ADMISSION: &str = "model-check-admission";
+
+fn invariants(scenarios: &[serde_json::Value]) {
+    let registry = include_str!("../docs/invariants.md");
+    let ids: Vec<_> = registry
+        .lines()
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|row| row.split('|').nth(1))
+        .map(|cell| cell.trim().trim_matches('`'))
+        .collect();
+    for number in 1..=5 {
+        let id = format!("INV-{number:03}");
+        let occurrences = ids.iter().filter(|&&cell| cell == id).count();
+        assert_eq!(occurrences, 1, "{id} in docs/invariants.md");
+    }
+
+    let commands: Vec<_> = registry
+        .lines()
+        .filter(|line| line.starts_with("autopilot simulate "))
+        .collect();
+    assert_eq!(
+        commands,
+        [format!(
+            "autopilot simulate --scenario {ADMISSION} --seed 42 --json"
+        )]
+    );
+    assert!(scenarios.iter().any(|name| name == ADMISSION));
+}
+
+fn admission_report(data: &serde_json::Value) {
+    assert_eq!(data["plan"]["workflow"], "parallel-join");
+    let history = data["history"].as_array().unwrap();
+    let events = [
+        "begin", "pause", "resume", "admit", "admit", "finished", "finished",
+    ];
+    assert_eq!(history.len(), events.len());
+    for (time, event) in events.iter().enumerate() {
+        assert_eq!(history[time]["time"], time);
+        assert_eq!(history[time]["event"]["type"], *event);
+    }
+
+    let starts = history[0]["actions"].as_array().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(history[1..6].iter().all(|r| r["actions"] == json!([])));
+    let [join] = history[6]["actions"].as_array().unwrap().as_slice() else {
+        panic!("expected one assignment after both results");
+    };
+    assert_eq!(join["nodeId"], "C");
+    assert_eq!(data["state"]["nodes"]["C"]["attemptId"], join["attemptId"]);
+    for (i, node, port) in [(0, "A", "left"), (1, "B", "right")] {
+        let start = starts.iter().find(|a| a["nodeId"] == node).unwrap();
+        let id = start["attemptId"].as_str().unwrap();
+        assert_eq!(history[3 + i]["event"]["attemptId"], id);
+        let finished = &history[5 + i];
+        assert_eq!(finished["event"]["attemptId"], id);
+        assert_eq!(finished["event"]["diagnostics"]["groupStopped"], true);
+        assert_eq!(finished["changes"][node]["status"], "succeeded");
+        let input = &join["inputs"][port];
+        assert_eq!(input["value"], "ok");
+        assert_eq!(input["source"], format!("{node}.text"));
+        assert_eq!(input["attemptId"], id);
+    }
+}
+
 fn scenarios() {
     use sha2::{Digest, Sha256};
     let hashes = include_str!("specs/SHA256SUMS");
@@ -1047,6 +1112,8 @@ fn scenarios() {
     let dir = Sandbox::new();
     dir.write("autopilot.toml", "this file must never be opened");
     let names = dir.cli(&["get", "simulate"], 0);
+    let scenarios = names["data"]["scenarios"].as_array().unwrap();
+    invariants(scenarios);
     let page = dir.start(&["simulate", "--help"]).wait(0);
     let listed: Vec<_> = page
         .split_once("Сценарии (--scenario)")
@@ -1070,7 +1137,7 @@ fn scenarios() {
         )
     };
 
-    for item in names["data"]["scenarios"].as_array().unwrap() {
+    for item in scenarios {
         let name = item.as_str().unwrap();
 
         if matches!(name, "foreign-attempt" | "deadline" | "missing-response") {
@@ -1114,6 +1181,7 @@ fn scenarios() {
             assert_eq!(report["data"]["seed"], 42);
 
             match name {
+                ADMISSION => admission_report(&report["data"]),
                 "queue-edits" => {
                     scenario(name, 1, 0);
                 }
