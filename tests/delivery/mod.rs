@@ -830,6 +830,12 @@ sleep 60;
         .map(|s| Pid::from_raw(s.parse().unwrap()))
         .collect();
     assert_eq!(pids.len(), 2);
+    // Prove overlap with the blocked checkout before starting the observer.
+    // Its own startup and wait can outlast the remaining attempt deadline.
+    for p in &pids {
+        kill(*p, None).unwrap();
+    }
+
     let wait = s.cli(
         &[
             "wait",
@@ -843,9 +849,6 @@ sleep 60;
         1,
     );
     assert_eq!(wait["error"]["code"], "wait_timeout");
-    for p in &pids {
-        kill(*p, None).unwrap();
-    }
     until(|| pids.iter().all(|p| kill(*p, None) == Err(Errno::ESRCH)));
 
     let key = "J1:J1/slow:1";

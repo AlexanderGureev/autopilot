@@ -14,6 +14,7 @@ pub struct Sandbox {
 
 pub struct Invocation {
     pub child: Child,
+    scenario: Option<String>,
     progress: PathBuf,
     stdout: File,
     stderr: File,
@@ -70,6 +71,9 @@ impl Sandbox {
             .unwrap();
 
         Invocation {
+            scenario: args
+                .starts_with(&["simulate", "--scenario"])
+                .then(|| args.join(" ")),
             progress: self.home.path().join(format!("progress-{}", child.id())),
             child,
             stdout,
@@ -125,13 +129,16 @@ impl Invocation {
                 last_progress = Instant::now();
             }
 
-            if last_progress.elapsed() > Duration::from_secs(15)
-                || started.elapsed() > Duration::from_secs(300)
-            {
+            // Scenarios compute in memory and only report at exit. Apply the
+            // overall deadline without treating silence as a stalled Git fixture.
+            let stalled =
+                self.scenario.is_none() && last_progress.elapsed() > Duration::from_secs(15);
+            if stalled || started.elapsed() > Duration::from_secs(300) {
                 self.child.kill().unwrap();
                 self.child.wait().unwrap();
                 panic!(
-                    "CLI timed out after {:?}, {completed} operations completed, idle for {:?}",
+                    "{} timed out after {:?}, {completed} operations completed, idle for {:?}",
+                    self.scenario.as_deref().unwrap_or("CLI"),
                     started.elapsed(),
                     last_progress.elapsed()
                 );
