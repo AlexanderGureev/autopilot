@@ -1,29 +1,29 @@
 {
   "skills": {
     "impl": {
-      "commit": "7f898acb38026a1b7257da13d6de8e2eb2f6581f",
-      "computedHash": "3141fa0672ec1049fa54b8472912b3a04fa49a5c12a7b5ac8b2e51c5966b5589",
+      "commit": "815890383f9208f13b9b11733e6dbd94b47bfbe7",
+      "computedHash": "5fedf598d37df38c36d1fba89982f5851e824e96a1a90425ce70370f103233ef",
       "skillPath": "skills/impl/SKILL.md",
       "source": "AlexanderGureev/ai-skills",
       "sourceType": "github"
     },
     "review": {
-      "commit": "7f898acb38026a1b7257da13d6de8e2eb2f6581f",
-      "computedHash": "54cce39ba7c26cce99d690192b81aa32b0bcaf39c412fa04d00e7e6262198ed7",
+      "commit": "815890383f9208f13b9b11733e6dbd94b47bfbe7",
+      "computedHash": "c3075bcd9713dfc7200ce1859cc2fd739d19fc14a01aba27b3033d7f70b718ba",
       "skillPath": "skills/review/SKILL.md",
       "source": "AlexanderGureev/ai-skills",
       "sourceType": "github"
     },
     "setup": {
-      "commit": "7f898acb38026a1b7257da13d6de8e2eb2f6581f",
-      "computedHash": "e0415920b4fb511c58bbe05b22299831adb0501cdbc035af74a1248db15d0da8",
+      "commit": "815890383f9208f13b9b11733e6dbd94b47bfbe7",
+      "computedHash": "d6c5b9916bf55bf1c2367b920e58ccecd269e63ddcfcf7313bfef253cc3c3ad2",
       "skillPath": "skills/setup/SKILL.md",
       "source": "AlexanderGureev/ai-skills",
       "sourceType": "github"
     },
     "spec": {
-      "commit": "7f898acb38026a1b7257da13d6de8e2eb2f6581f",
-      "computedHash": "4bd0e301da488c2a1a781f6b64519a63bfceb173bbd8d7cc1385dc68d3f0fbc9",
+      "commit": "815890383f9208f13b9b11733e6dbd94b47bfbe7",
+      "computedHash": "b38a676fbb2ef31e272d4dc092789f5956d241a82fd9402c16fa0fde450de6a2",
       "skillPath": "skills/spec/SKILL.md",
       "source": "AlexanderGureev/ai-skills",
       "sourceType": "github"

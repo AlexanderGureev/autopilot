@@ -1,0 +1,69 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+maxParallel = 2
+
+[sources.specs]
+adapter = "specs"
+directory = "spec/actual"
+workflow = "implement"
+inputs.spec = { from = "path" }
+
+[git]
+verify = ["./tools/check"]
+maxRepairs = 2
+
+[operations."project.implement@1"]
+kind = "agent"
+description = "Реализация одной спеки с логом для внешней приёмки"
+executor = "codex"
+model = "gpt-6.3-astra"
+effort = "xhigh"
+inputs.spec = { type = "string", minLength = 1 }
+instruction = """
+В request.workspace выполни $impl для request.inputs.spec по AGENTS.md и .agents/skills/impl/SKILL.md.
+Проведи самопроверку без запуска других агентов. Не меняй индекс и HEAD.
+Это внешняя сдача. Приёмка конкретной версии и сбор согласий владельца переданы внешней системе.
+Если нужно решение, верни blocked с вопросом в message. При продолжении сверь recovery и разбери все замечания request.repair.
+Проверь результат через ./tools/check. Для сдачи перенеси в spec/archive только назначенную спеку без изменений
+и её лог с доказательствами и state = "completed". После переноса продолжай на той же паре в архиве.
+"""
+
+[operations."project.codex-review@1"]
+kind = "agent"
+description = "Проверка критериев готовности и поиск ошибок"
+executor = "codex"
+model = "gpt-6.3-astra"
+effort = "xhigh"
+inputs.subject = { type = "string" }
+inputs.spec = { type = "string" }
+outputs.accepted = { type = "boolean" }
+instruction = """
+Проведи независимое $review по AGENTS.md и .agents/skills/review/SKILL.md без правок.
+Проверь весь diff от HEAD до дерева request.inputs.subject. Исходная спека находится в HEAD по пути
+request.inputs.spec, сданная пара в spec/archive. Это внешняя сдача.
+Сверь каждый критерий готовности с кодом, тестами и доказательствами в логе.
+Ищи ошибки поведения, пропущенные граничные случаи и регрессии. Для дефекта укажи, как его воспроизвести.
+При подтверждённых замечаниях верни completed с outputs.accepted = false и всеми замечаниями в message.
+При успешной проверке верни completed с outputs.accepted = true.
+"""
+
+[operations."project.agy-review@1"]
+kind = "agent"
+description = "Ревью архитектуры и сложности"
+executor = "agy"
+model = "gemini-4-neon"
+effort = "xhigh"
+inputs.subject = { type = "string" }
+inputs.spec = { type = "string" }
+outputs.accepted = { type = "boolean" }
+instruction = """
+Проведи независимое ревью по AGENTS.md и .agents/skills/review/SKILL.md без правок.
+Проверь весь diff от HEAD до дерева request.inputs.subject. Исходная спека находится в HEAD по пути
+request.inputs.spec, сданная пара в spec/archive. Это внешняя сдача.
+Проверь границы модулей и направление зависимостей, владение состоянием и ресурсами, детерминизм и сложность.
+Ищи дублирование правил, обход обязательных проверок и абстракции без потребителя.
+При подтверждённых замечаниях верни completed с outputs.accepted = false и всеми замечаниями в message.
+При успешной проверке верни completed с outputs.accepted = true.
+"""

@@ -1,0 +1,48 @@
+version = 1
+description = "Реализация спеки, параллельное ревью Codex и Gemini, проверка и локальный коммит"
+inputs = ["spec"]
+
+[[nodes]]
+id = "impl"
+uses = "project.implement@1"
+inputs.spec = { from = "input.spec" }
+maxRepairs = 2
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
+
+[[nodes]]
+id = "codex"
+uses = "project.codex-review@1"
+inputs.subject = { from = "snapshot.tree" }
+inputs.spec = { from = "input.spec" }
+check = true
+
+[[nodes]]
+id = "agy"
+uses = "project.agy-review@1"
+inputs.subject = { from = "snapshot.tree" }
+inputs.spec = { from = "input.spec" }
+check = true
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+after = ["codex", "agy"]
+
+[[nodes]]
+id = "candidate"
+uses = "git.candidate@1"
+inputs.source = { from = "verify.commit" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "candidate.commit" }
+
+[outputs]
+commit = { from = "deliver.commit" }
+base = { from = "deliver.base" }

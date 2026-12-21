@@ -222,10 +222,19 @@ for item in [dict(type="thread.started",thread_id="author-session"),
              dict(type="turn.completed")]:
     print(json.dumps(item))
 ''')
-    write(root / "tools/check", """#!/bin/sh
+    # Exercise the real check script without recursively building the project.
+    # Even ignored Cargo output keeps a Git worktree from being released.
+    (root / "tools").mkdir()
+    shutil.copy(examples.parent / "tools/check", root / "tools/check")
+    (root / ".gitignore").write_text("/target/\n")
+    write(home / "bin/cargo", """#!/bin/sh
 set -eu
 /usr/bin/grep -q completed spec/archive/010-label-log.md
-echo checked >> "$HOME/checks"
+out=${CARGO_TARGET_DIR:-target}
+mkdir -p "$out"
+if test -f "$out/built"; then exit 0; fi
+touch "$out/built"
+(cd "$out" && pwd -P) >> "$HOME/checks"
 if test -f "$HOME/interrupt"; then
     /bin/mv "$HOME/interrupt" "$HOME/failed"
     exit 17
@@ -262,7 +271,9 @@ exec /usr/bin/git "$@"
     b = done["status"]["gitResult"]["resultSha"]
     text = git("show", b + ":" + report)
     assert "Revised" in text and "private" not in text
-    assert len((home / "checks").read_text().splitlines()) == (3 if case == "interrupt" else 2)
+    targets = (home / "checks").read_text().splitlines()
+    assert len(targets) == (3 if case == "interrupt" else 2)
+    assert all(not Path(target).exists() for target in targets), targets
 
 
 

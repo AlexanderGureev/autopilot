@@ -3,6 +3,13 @@ set -eu
 cd "$(dirname "$0")/.."
 export CARGO_NET_OFFLINE=true
 
+# Ignored build files would keep a disposable Git worktree alive after delivery.
+if [ "${AUTOPILOT_ROLE:-}" = executor ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    build=$(mktemp -d)
+    trap 'rm -rf "$build"' EXIT
+    export CARGO_TARGET_DIR="$build"
+fi
+
 cargo fmt --all -- --check
 cargo check --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
