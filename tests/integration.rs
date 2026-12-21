@@ -486,7 +486,9 @@ curl() {
         *) return 22 ;;
     esac
 }
-autopilot() { echo "$@" >> "$HOME/unexpected"; }
+autopilot() {
+    if [ "$1" = --version ]; then echo "autopilot 1.0.0"; else echo "$@" >> "$HOME/unexpected"; fi
+}
 "#;
 
     let output = std::process::Command::new("/bin/sh")

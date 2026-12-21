@@ -20,10 +20,10 @@ Autopilot запускает команды и ИИ-агентов на ваше
 
 ## Первый запуск
 
-Установите текущую сборку **nightly** на macOS или Linux (включая WSL 2). Выполните блок целиком в Bash или Zsh.
+Установите последнюю стабильную версию на macOS или Linux (включая WSL 2). Выполните блок целиком в Bash или Zsh.
 
 ```sh
-url=https://alexandergureev.github.io/autopilot/nightly.sh
+url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
 installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' \
   --connect-timeout 10 --max-time 60 "$url") &&
 printf '%s\n' "$installer" | sh &&

@@ -929,7 +929,6 @@ timeout ограничивает запуск программы. wait --timeout
 
     const title = line => {
       line.put(BOLD, 'Autopilot')
-      if (f.cols >= 76) line.put(FAINT, '  nightly')
       line.put(STRONG, ui.driver ? '   RUN' : '   WATCH')
     }
     const place = line => {

@@ -18,10 +18,10 @@
 
 macOS, Linux или [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install). На Linux нужна glibc от 2.39 для ARM64, от 2.34 для x86-64. На 2.35 возможны предупреждения. Версию покажет `getconf GNU_LIBC_VERSION`.
 
-Для первой установки текущей сборки **nightly** выполните блок в Bash или Zsh. **Если уже есть запуски, [проверьте формат хранилища](#переход-на-формат-6).**
+Для первой установки последней стабильной версии выполните блок в Bash или Zsh. **Если уже есть запуски, [проверьте формат хранилища](#переход-на-формат-6).**
 
 ```sh
-url=https://alexandergureev.github.io/autopilot/nightly.sh
+url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
 installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' \
   --connect-timeout 10 --max-time 60 "$url") &&
 printf '%s\n' "$installer" | sh &&

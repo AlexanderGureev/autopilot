@@ -328,11 +328,8 @@ def pages(repo):
     nightly = newest(inventory, nightly=True)
     installer = verified_installer(repo, nightly) if nightly else None
 
-    # Keep the tutorial and its example on the same verified build as nightly.sh.
-    # Before the first nightly the only published build is Latest.
-    tag = (nightly or stable)["tag_name"]
     html = Path("docs/index.html").read_text()
-    for prefix in ("^  version=", "^autopilot ", "<span>Autopilot "):
+    for prefix in ("^autopilot ", "<span>Autopilot "):
         html, count = re.subn(rf"({prefix}){version}(?:-nightly\.\d+)?", rf"\g<1>{tag[1:]}", html, flags=re.MULTILINE)
         require(count == 1, f"Expected one version after {prefix}")
 

@@ -323,6 +323,7 @@ def pages(tag, nightly=None):
     html = (dist / "index.html").read_text()
     assert f"\nautopilot {tag[1:]}\n" in html and f"<span>Autopilot {tag[1:]}</span>" in html
     commands = html.split('<kbd id="quickstart">')[1].split("</kbd>")[0]
+    # Latest can change after Pages renders the sample output.
     offline = """
 curl() {
     for argument do url=$argument; done
@@ -330,13 +331,13 @@ curl() {
     : > install.sh
 }
 tar() { mkdir -p "autopilot-$version/examples/checks"; }
-autopilot() { :; }
+autopilot() { if [ "$1" = --version ]; then echo "autopilot 9.8.7"; fi; }
 """
     output = subprocess.check_output(["/bin/sh", "-c", offline + commands], text=True)
     base = "https://github.com/AlexanderGureev/autopilot"
     assert [line for line in output.splitlines() if line.startswith("https://")] == [
-        f"{base}/releases/download/{tag}/install.sh",
-        f"{base}/archive/refs/tags/{tag}.tar.gz",
+        f"{base}/releases/latest/download/install.sh",
+        f"{base}/archive/refs/tags/v9.8.7.tar.gz",
     ]
 
 
@@ -369,7 +370,7 @@ def scenario():
 
     first = prepare(tag, earlier, native=True)
     conflicts(tag, earlier)
-    pages(tag, first)
+    pages(legacy, first)
 
     later = commit("0.1.10")
     higher = identity(main, later, 100)
@@ -396,7 +397,7 @@ def scenario():
     prepare(last, tip)
     publish(last, tip, "disconnect", True)
     assert read()["releases"][last]["draft"]
-    pages(higher, second)
+    pages(legacy, second)
     assert (dist / "guide.md").read_text() == "New guide"
 
     asset = next(a for a in after["releases"][higher]["assets"] if a["name"] == "install.sh")
@@ -452,7 +453,7 @@ def scenario():
         assert read() == public
     git("switch", "-q", "main")
     commit("0.2.0")
-    pages(higher, second)
+    pages(stable, second)
 
 
 if Path(sys.argv[0]).name == "gh":

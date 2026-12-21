@@ -984,7 +984,6 @@ function escapeText(text) {
     first.spaces(2)
     first.sides([[tone, `${icon} ${text}`], [BOLD, `   ${elapsed(demo.clock)}`]], line => {
       line.put(BOLD, 'Autopilot')
-      if (f.cols >= 76) line.put(FAINT, '  nightly')
       line.put(STRONG, demo.driver ? '   RUN' : '   WATCH')
       line.spaces(4)
       line.put(PLAIN, 'article')

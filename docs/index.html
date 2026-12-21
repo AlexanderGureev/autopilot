@@ -190,7 +190,7 @@
             </div>
           </div>
         </div>
-        <p class="footnote">Демонстрация nightly на&nbsp;примере магазина. Уведомления на&nbsp;рабочем столе доступны в&nbsp;macOS.</p>
+        <p class="footnote">Демонстрация на&nbsp;примере магазина. Уведомления на&nbsp;рабочем столе доступны в&nbsp;macOS.</p>
       </section>
 
       <section id="run" class="watch frame" aria-labelledby="run-title">
@@ -440,9 +440,9 @@ inputs.document = { from = "approve.subject" }</code></pre>
 
     <section id="start" class="start frame" aria-labelledby="quick-start">
       <div class="lesson">
-        <p class="eyebrow">Быстрый старт · nightly</p>
+        <p class="eyebrow">Быстрый старт · stable</p>
         <h2 id="quick-start">Первый запуск<i>.</i></h2>
-        <p class="lead">Скопируйте блок в&nbsp;Bash или Zsh. Он установит nightly и&nbsp;запустит пример из&nbsp;той&nbsp;же сборки. Нужны <code>curl</code> и&nbsp;<code>tar</code>. Перед обновлением проверьте формат хранилища в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
+        <p class="lead">Скопируйте блок в&nbsp;Bash или Zsh. Он установит последнюю стабильную версию и&nbsp;запустит пример из&nbsp;той&nbsp;же сборки. Нужны <code>curl</code> и&nbsp;<code>tar</code>. Перед обновлением проверьте формат хранилища в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
         <div class="training">
           <div class="chapters">
             <ol>
@@ -450,7 +450,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
               <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p>Скачайте пример. <code>plan</code> покажет шаги и&nbsp;связи, ничего не&nbsp;запуская. <code>test</code> ждёт <code>format</code>.</p></li>
               <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p>Оба шага просто печатают свои имена. <code>✓ Completed</code> означает, что оба прошли. Полный отчёт сохранится в&nbsp;<code>run.json</code>.</p></li>
             </ol>
-            <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases"><svg><use href="#download"/></svg>Все сборки <small>GitHub</small></a>
+            <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases/latest"><svg><use href="#download"/></svg>Стабильный релиз <small>GitHub</small></a>
           </div>
           <div class="terminal">
             <div class="terminal-top">
@@ -467,15 +467,16 @@ inputs.document = { from = "approve.subject" }</code></pre>
   cd "$work"
   printf 'Каталог примера — %s\n' "$work"
   repo=https://github.com/AlexanderGureev/autopilot
-  version=1.4.0-nightly.11
   download() {
     curl -qfsSL --proto '=https' --proto-redir '=https' \
       --connect-timeout 10 --max-time 120 -o "$1" "$repo/$2"
   }
-  download install.sh "releases/download/v$version/install.sh"
+  download install.sh "releases/latest/download/install.sh"
   sh install.sh
   export PATH="$HOME/.local/bin:$PATH"
 
+  version=$(autopilot --version)
+  version=${version#autopilot }
   download example.tar.gz "archive/refs/tags/v$version.tar.gz"
   tar -xzf example.tar.gz
   cd "./autopilot-$version/examples/checks"
@@ -486,7 +487,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
   autopilot status --workflow checks
 )</kbd>
 <samp>Каталог примера — /…/tmp.autopilot
-autopilot 1.4.0-nightly.11
+autopilot 1.4.0
 Установлено в /Users/you/.local/bin/autopilot
 Создана ссылка /Users/you/.local/bin/ap → autopilot
 Чтобы команда autopilot запускала эту версию, выполните
@@ -588,7 +589,7 @@ RUN 1797459601835728000-17993  succeeded  88 мс  ведущий процесс
         </nav>
       </div>
       <div class="colophon">
-        <span>Autopilot 1.4.0-nightly.11</span>
+        <span>Autopilot 1.4.0</span>
         <span>Rust · SQLite · Git · работает локально</span>
         <a class="top" href="#home">Наверх <svg><use href="#arrow"/></svg></a>
       </div>
