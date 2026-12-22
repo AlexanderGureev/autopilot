@@ -77,6 +77,8 @@ simulate вместо run остановится перед первым нуж�
 remainingRequests, затем needsResume. После согласия на отзыв повторите
 add --replace до resume. При unknown сначала проверьте внешние эффекты.
 
+В экране run и resume клавиша q оставляет работу в фоне и освобождает
+терминал. Вернитесь через ap watch --run ID.
 Ctrl+C в ведущем run или resume выполняет stop. В watch и wait закрывает
 только просмотр. Окончательная отмена — ap stop --abandon --run ID.
 До clean скопируйте файлы и сохраните gitResult.resultSha своей веткой

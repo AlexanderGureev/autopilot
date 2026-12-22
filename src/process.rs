@@ -1,4 +1,5 @@
 mod command;
+pub(crate) mod foreground;
 pub(crate) mod output;
 pub(crate) mod server;
 pub(crate) mod transfer;
@@ -924,7 +925,7 @@ impl Programs for Processes<'_> {
         Ok(())
     }
 
-    fn wait(&self, limit: Duration, interactive: bool) -> Result<(), String> {
+    fn wait(&self, limit: Duration, monitor: crate::app::Monitor) -> Result<(), String> {
         // SQLite commits and the launcher's ready file have no signal.
         let mut delay = limit.min(Duration::from_millis(100));
         for process in self.running.values() {
@@ -934,12 +935,19 @@ impl Programs for Processes<'_> {
             }
         }
 
+        // Partial frames and newly typed keys need the terminal as soon
+        // as it is writable. An idle or detached driver must not spin.
         let stdin = io::stdin();
+        let stdout = io::stdout();
         let mut fds = [
             PollFd::new(self.signals.get_read().as_fd(), PollFlags::POLLIN),
             PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+            PollFd::new(stdout.as_fd(), PollFlags::POLLOUT),
         ];
-        let count = if interactive { 2 } else { 1 };
+        let count = match monitor {
+            crate::app::Monitor::Terminal { output } => 2 + usize::from(output),
+            _ => 1,
+        };
         let millis = delay.as_nanos().div_ceil(1_000_000) as u16;
         match poll(&mut fds[..count], millis) {
             Ok(_) | Err(Errno::EINTR) => Ok(()),

@@ -118,10 +118,10 @@ impl Adapter for Agy {
                         name: name.into(),
                         target: String::new(),
                     }),
-                    // A short call may only have a DONE event.
-                    (Some("DONE"), name) => entries.push(Activity::Result {
+                    // A short call may only have a terminal event.
+                    (Some(state @ ("DONE" | "ERROR")), name) => entries.push(Activity::Result {
                         id,
-                        success: Some(info["error"].is_null()),
+                        success: Some(state == "DONE" && info["error"].is_null()),
                         output: name.unwrap_or_default().into(),
                     }),
                     _ => {}
@@ -153,6 +153,20 @@ impl Agy {
                     session_id(&value["conversation_id"], session.as_deref())?;
                     if value["status"] != "SUCCESS" || !value["error"].is_null() {
                         return Err("CLI reported an error".into());
+                    }
+                    if value["structured_output"].is_null() {
+                        // A denied tool doesn't invalidate an otherwise valid verdict.
+                        // Report only the category, never the path or provider text.
+                        let detail = match value["denied_actions"].as_array() {
+                            Some(actions) if actions.iter().any(|a| a["action"] == "read_file") => {
+                                " · отказ в чтении файла (read_file в denied_actions)"
+                            }
+                            Some(actions) if !actions.is_empty() => {
+                                " · есть запрещённые действия (denied_actions)"
+                            }
+                            _ => "",
+                        };
+                        return Err(format!("нет result.structured_output{detail}"));
                     }
                     result = Some(value["structured_output"].take());
                 }

@@ -10,6 +10,15 @@ use serde_json::Value;
 
 pub(crate) const RECORD: usize = 32 * 1024;
 
+pub(crate) fn record_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const SUFFIX: &str = "… [усечено]";
+    if text.len() <= RECORD {
+        return text.into();
+    }
+    let end = text.floor_char_boundary(RECORD - SUFFIX.len());
+    format!("{}{SUFFIX}", &text[..end]).into()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Range {
     Window,
@@ -187,7 +196,7 @@ impl Entry {
 }
 
 impl Line {
-    fn new(attempt: &str, kind: &str, line: &str) -> Self {
+    fn new(attempt: &str, kind: &str, line: impl Into<String>) -> Self {
         Self {
             attempt_id: attempt.into(),
             kind: kind.into(),
@@ -489,16 +498,7 @@ impl Attempt<'_> {
 
     fn message_line(&self) -> Option<Line> {
         let r = self.result?;
-        let text = self.agent_message()?;
-        const SUFFIX: &str = "… [усечено]";
-        let mut row = if text.len() > RECORD {
-            let end = text.floor_char_boundary(RECORD - SUFFIX.len());
-            let mut row = Line::new(r.id, "message", &text[..end]);
-            row.line.push_str(SUFFIX);
-            row
-        } else {
-            Line::new(r.id, "message", text)
-        };
+        let mut row = Line::new(r.id, "message", record_text(self.agent_message()?));
         row.time = Some(Known(r.record.time));
         row.source = Some("outcome".into());
         Some(row)

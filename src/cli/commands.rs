@@ -24,10 +24,27 @@ fn observed(
             run: Some(id.into()),
             change,
         },
-        |_, _| false,
+        |_, _| app::Monitor::Batch,
         || {},
     )
     .map_err(Into::into)
+}
+
+fn driver(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Run { .. } | Command::Saved(Control::Resume { .. })
+    )
+}
+
+pub(crate) fn interactive_driver(args: &super::Args) -> bool {
+    driver(&args.command) && super::terminal::interactive(args.json)
+}
+
+pub(crate) fn detached(id: &str) {
+    super::terminal::report(&format!(
+        "Запуск в фоне. Для просмотра откройте ap watch --run {id}\n"
+    ));
 }
 
 pub(crate) fn execute(
@@ -36,8 +53,10 @@ pub(crate) fn execute(
     run_id: &mut Option<String>,
     host: &impl Host,
     preview: impl FnOnce(app::Plan, String, bool) -> Result<(u8, Value), Error>,
+    detach: impl Fn(&str) -> std::io::Result<()>,
 ) -> Result<(u8, Value), Failure> {
-    let outbox = matches!(command, Command::Run { .. }).then(app::Outbox::default);
+    let driver = driver(&command);
+    let outbox = driver.then(app::Outbox::default);
     let mut operator = Operator {
         host,
         run_id,
@@ -48,10 +67,7 @@ pub(crate) fn execute(
         machine,
         |id, cmd, revision| observed(host, id, cmd, revision, outbox.as_ref()),
         host.output(),
-    );
-    let driver = matches!(
-        command,
-        Command::Run { .. } | Command::Saved(Control::Resume { .. })
+        detach,
     );
     let graph = matches!(command, Command::Plan { graph: true, .. });
     let simulate = matches!(command, Command::Simulate { .. });

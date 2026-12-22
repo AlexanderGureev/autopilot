@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 
-use super::frame::{Frame, elapsed, reason, state};
+use super::actions::Actions;
+use super::frame::{Frame, elapsed, reason, stamp, state};
 use super::pages::{Item, paint};
 use super::paint::*;
-use crate::app::activity::{Activity, CallId, Entry, Feed, Open};
+use super::preview as brief;
+use crate::app::activity::{Activity, CallId, Entry, Feed, Open, record_text as preview};
 use crate::app::steps::{Attempt, Completion, Source, Step};
 use crate::app::{Answer, Event, Fact, Outcome, Question, Session, Status};
 use crate::cli::command_line;
@@ -13,12 +15,21 @@ pub(super) struct Transcript {
     attempt: Option<usize>,
     pinned: Option<usize>,
     feed: Feed,
+    agent: bool,
+    expanded: bool,
     width: usize,
-    cache: VecDeque<(usize, Vec<String>)>,
+    cache: VecDeque<Block>,
+    live: bool,
     position: Option<Position>,
     lines: Vec<(Anchor, usize)>,
     total: usize,
     end: usize,
+}
+
+struct Block {
+    first: usize,
+    last: usize,
+    rows: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialOrd, PartialEq)]
@@ -41,12 +52,18 @@ impl Transcript {
             *self = Self {
                 attempt: Some(index),
                 pinned: self.pinned,
+                agent: matches!(attempt.source, Source::Agent(_)),
+                expanded: self.expanded,
                 ..Default::default()
             };
             if !matches!(attempt.source, Source::Git) {
                 self.feed = Feed::open(run, attempt, open);
             }
         }
+    }
+
+    pub(super) fn tools_expanded(&self) -> Option<bool> {
+        self.agent.then_some(self.expanded)
     }
 
     pub(super) fn navigate(&mut self, key: u8, step: &Step) {
@@ -58,12 +75,18 @@ impl Transcript {
 
         let current = self.pinned.or_else(|| step.preferred());
         let Some(index) = current else { return };
-        let next = if key == b'[' {
-            index.saturating_sub(1)
-        } else {
-            (index + 1).min(step.attempts.len() - 1)
-        };
-        self.pinned = Some(next);
+        match key {
+            b'[' => self.pinned = Some(index.saturating_sub(1)),
+            b']' => self.pinned = Some((index + 1).min(step.attempts.len() - 1)),
+            _ if matches!(step.attempts[index].source, Source::Agent(_)) => {
+                self.expanded = !self.expanded;
+                self.cache.clear();
+                if let Some(p) = &mut self.position {
+                    p.row = 0;
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn scroll(&mut self, at: usize) {
@@ -82,40 +105,114 @@ impl Transcript {
     }
 
     fn output(&mut self, c: Canvas, attempt: &Attempt, live: bool) {
-        self.feed.poll(attempt.output_done(live));
+        let done = attempt.output_done(live);
+        self.feed.poll(done);
+        let live = !done && self.feed.error.is_none();
+        let entries = &self.feed.entries;
         let first = self.feed.dropped + 1;
+        let end = first + entries.len();
         if self.width != c.width {
             self.width = c.width;
             self.cache.clear();
         }
-        while self.cache.front().is_some_and(|(id, _)| *id < first) {
+        while self.cache.front().is_some_and(|b| b.last < first) {
             self.cache.pop_front();
         }
-        for (i, entry) in self.feed.entries.iter().enumerate().skip(self.cache.len()) {
-            let item = activity(entry, attempt.start);
-            self.cache.push_back((first + i, paint(&[item], c)));
+        if self.cache.front().is_some_and(|b| b.first < first) {
+            self.cache.clear();
+        }
+        // Only the final group can grow. Keep anchors in original event
+        // coordinates so unfolding a block never changes the attempt or count.
+        if !self.expanded
+            && let Some(b) = self.cache.back()
+            && (b.last + 1 < end || self.live != live)
+            && is_tool(&entries[b.last - first])
+        {
+            self.cache.pop_back();
+        }
+        self.live = live;
+        let mut at = self.cache.back().map_or(first, |b| b.last + 1);
+        while at < end {
+            let entry = &entries[at - first];
+            let mut last = at;
+            let rows = if !self.expanded && is_tool(entry) {
+                while last + 1 < end && is_tool(&entries[last + 1 - first]) {
+                    last += 1;
+                }
+                let group = entries.range(at - first..=last - first);
+                action_rows(group, attempt.start, live && last + 1 == end, c)
+            } else {
+                paint(&[activity(entry, attempt.start, self.expanded)], c)
+            };
+            self.cache.push_back(Block {
+                first: at,
+                last,
+                rows,
+            });
+            at = last + 1;
         }
     }
 }
 
-fn stamp(start: u64, time: Option<u64>) -> String {
-    let Some(ms) = time.map(|t| t.saturating_sub(start)) else {
-        return "??:??".into();
-    };
-    format!("+{}.{:03}", elapsed(ms), ms % 1000)
+fn is_tool(entry: &Entry) -> bool {
+    matches!(
+        entry.activity,
+        Activity::Tool { .. } | Activity::Result { .. }
+    )
 }
 
-fn activity(entry: &Entry, start: u64) -> Item {
-    let step = |id: &Option<CallId>| match id {
-        Some(CallId::Step(n)) => format!("#{n} "),
-        _ => String::new(),
-    };
+fn call_id(id: &Option<CallId>) -> Option<&str> {
+    match id.as_ref()? {
+        CallId::Step(n) | CallId::Opaque(n) => Some(n),
+    }
+}
+
+fn action_rows<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    start: u64,
+    live: bool,
+    c: Canvas,
+) -> Vec<String> {
+    let mut actions = Actions::default();
+    let mut time = None;
+    for e in entries {
+        time = e.time;
+        match &e.activity {
+            Activity::Tool { name, target, id } => actions.start(call_id(id), name, target),
+            Activity::Result { id, success, .. } => actions.finish(call_id(id), *success),
+            _ => unreachable!(),
+        }
+    }
+    let tone = if actions.errors() == 0 { MUTED } else { GOLD };
+    let mut items = vec![
+        Item::Gap,
+        Item::Field(stamp(start, time), tone, format!("▸ {}", actions.summary())),
+    ];
+    if let Some(text) = actions.detail(live) {
+        items.push(Item::Field(
+            String::new(),
+            if actions.errors() == 0 { BLUE } else { GOLD },
+            text,
+        ));
+    }
+    items.push(Item::Gap);
+    paint(&items, c)
+}
+
+fn activity(entry: &Entry, start: u64, expanded: bool) -> Item {
+    let step = |id| call_id(id).map_or_else(String::new, |n| format!("#{} ", clean(n)));
     let (tone, text) = match &entry.activity {
         Activity::Stdout(text) => (PLAIN, format!("stdout  {text}")),
         Activity::Stderr(text) => (GOLD, format!("stderr  {text}")),
-        Activity::Message(text) => (PLAIN, format!("Сообщение  {text}")),
+        Activity::Message(text) if !expanded => (PLAIN, format!("● {}", brief::message(text))),
+        Activity::Message(text) => (PLAIN, format!("● Сообщение  {text}")),
         Activity::Tool { name, target, id } => {
-            (BLUE, format!("Инструмент  {}{name} {target}", step(id)))
+            let label = if name == "$" {
+                ""
+            } else {
+                "Инструмент  "
+            };
+            (BLUE, format!("› {label}{}{name} {target}", step(id)))
         }
         Activity::Damage(text) => (RED, format!("! {text}")),
         Activity::Result {
@@ -123,12 +220,6 @@ fn activity(entry: &Entry, start: u64) -> Item {
             output,
             id,
         } => {
-            let text = output.trim_end();
-            let cut = text
-                .rmatch_indices('\n')
-                .nth(4)
-                .map_or(0, |(i, _)| i + 1)
-                .max(text.ceil_char_boundary(text.len().saturating_sub(1024)));
             let (color, label) = if success.is_none() {
                 (MUTED, "Результат")
             } else if *success == Some(true) {
@@ -136,18 +227,15 @@ fn activity(entry: &Entry, start: u64) -> Item {
             } else {
                 (RED, "× Ошибка")
             };
-            (
-                color,
-                format!(
-                    "{label}  {}{}{}",
-                    step(id),
-                    if cut > 0 { "… " } else { "" },
-                    &text[cut..]
-                ),
-            )
+            let body = if output.trim().is_empty() && *success == Some(false) {
+                "нет вывода"
+            } else {
+                output.trim_end()
+            };
+            (color, format!("{label}  {}{body}", step(id)))
         }
     };
-    Item::Text(tone, format!("{}  {text}", stamp(start, entry.time)))
+    Item::Field(stamp(start, entry.time), tone, text)
 }
 
 fn actor(attempt: &Attempt) -> String {
@@ -166,9 +254,10 @@ fn actor(attempt: &Attempt) -> String {
 fn introduction(s: &Session, attempt: &Attempt) -> Vec<Item> {
     let a = attempt.action;
     let cause = s.issuance(attempt).cause;
-    let mut items = vec![Item::Text(
+    let mut items = vec![Item::Field(
+        "+00:00.000".into(),
         MUTED,
-        format!("+00:00  Выдано {} · {cause}", a.attempt_id),
+        format!("Выдано {} · {cause}", a.attempt_id),
     )];
     match attempt.source {
         Source::Command(argv) | Source::External(argv) => {
@@ -220,14 +309,6 @@ fn verdict<'a>(
     }
 }
 
-fn preview(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.len() <= 8192 {
-        text.into()
-    } else {
-        format!("{}… [усечено]", &text[..text.floor_char_boundary(8192)]).into()
-    }
-}
-
 fn git_fact(fact: &Fact) -> String {
     let (kind, text) = match fact {
         Fact::ReadyToSeal => return "Git · чистое слияние, требуется коммит".into(),
@@ -241,7 +322,13 @@ fn git_fact(fact: &Fact) -> String {
     format!("Git · {kind} · {}", preview(text))
 }
 
-fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec<Item> {
+fn conclusion(
+    attempt: &Attempt,
+    result: Completion,
+    shown: Option<&str>,
+    question: Option<&Question>,
+    compact: bool,
+) -> Vec<Item> {
     let t = stamp(attempt.start, Some(result.record.time));
     let code = result
         .diagnostics
@@ -260,6 +347,20 @@ fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec
         Outcome::Failed { message } => (RED, format!("failed · {}", preview(message))),
         Outcome::Unstarted { message, .. } => (RED, format!("не запущено · {}", preview(message))),
         Outcome::Lost { message } => (RED, format!("сессия потеряна · {}", preview(message))),
+        Outcome::Unknown { .. }
+            if result.diagnostics.group_stopped == Some(true)
+                && matches!(result.record.event, Event::Finished { .. }) =>
+        {
+            let cause = if attempt.expired {
+                "Истёк лимит времени. "
+            } else {
+                ""
+            };
+            (
+                GOLD,
+                format!("{cause}Процесс остановлен. Последствия неизвестны."),
+            )
+        }
         Outcome::Unknown { message } => (GOLD, format!("исход неизвестен · {}", preview(message))),
         Outcome::Fact { fact } => (BLUE, git_fact(fact)),
         Outcome::Cancelled => (RED, "отменено".into()),
@@ -269,7 +370,30 @@ fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec
     } else {
         "Итог"
     };
-    let mut items = vec![Item::Text(tone, format!("{t}  {label}  {code}{text}"))];
+    let mut items = vec![Item::Gap];
+    match result.outcome {
+        Outcome::Completed { message, .. } if compact => {
+            if Some(message.as_str()) != shown && attempt.rejection().is_none() {
+                items.push(Item::Field(
+                    t.clone(),
+                    PLAIN,
+                    format!("● {}", brief::message(message)),
+                ));
+            }
+        }
+        Outcome::Failed { message } if compact => {
+            items.push(Item::Field(
+                t.clone(),
+                RED,
+                format!("× {}", brief::message(message)),
+            ));
+        }
+        _ => items.push(Item::Field(
+            t.clone(),
+            tone,
+            format!("{label}  {code}{text}"),
+        )),
+    }
     if matches!(result.outcome, Outcome::Completed { .. })
         && let Some(problem) = attempt.problem(shown)
     {
@@ -277,46 +401,63 @@ fn conclusion(attempt: &Attempt, result: Completion, shown: Option<&str>) -> Vec
     }
     let (tone, decision, why) = if attempt.rejection().is_some() {
         (RED, "отрицательный вердикт", None)
+    } else if let Some(q) = question
+        && matches!(result.record.changes.get(&attempt.action.node_id), Some(Status::Blocked { reason }) if *reason == q.message)
+    {
+        let decision = if q.retry {
+            "запросил разрешение на повтор"
+        } else {
+            "запросил ответ"
+        };
+        (GOLD, decision, None)
     } else {
         verdict(result, &attempt.action.node_id)
     };
     let detail = match result.record.changes.get(&attempt.action.node_id) {
-        Some(Status::Running{attempt_id})=>format!(" · {attempt_id}"),
-        _=>why.filter(|reason|!matches!(result.outcome,
-            Outcome::Blocked{message} | Outcome::Failed{message} | Outcome::Unstarted{message,..} if message==reason))
-            .map_or_else(String::new,|reason|format!(" · {}",preview(reason))),
+        Some(Status::Running { attempt_id }) => format!(" · {attempt_id}"),
+        _ => why.filter(|reason| !matches!(result.outcome,
+            Outcome::Blocked { message } | Outcome::Failed { message } | Outcome::Unstarted { message, .. } if message == reason))
+            .map_or_else(String::new, |reason| format!(" · {}", preview(reason))),
     };
-    items.push(Item::Text(tone, format!("{t}  Движок  {decision}{detail}")));
+    if !compact {
+        items.push(Item::Field(t, tone, format!("Движок  {decision}{detail}")));
+    } else if !matches!(result.outcome, Outcome::Failed { .. }) || !detail.is_empty() {
+        items.push(Item::Field(
+            "Решение".into(),
+            tone,
+            format!("{decision}{detail}"),
+        ));
+    }
     items
 }
 
 fn question(s: &Session, q: &Question, start: u64) -> Vec<Item> {
-    let mut items = vec![Item::Text(
-        GOLD,
-        format!(
-            "{}  Вопрос {} · {}",
+    let mut items = vec![
+        Item::Gap,
+        Item::Field(
             stamp(start, Some(q.opened)),
-            q.id,
-            preview(&q.message)
+            GOLD,
+            format!("Вопрос {}\n{}", q.id, preview(&q.message)),
         ),
-    )];
+    ];
     if let Some((subject, revision)) = &q.approval {
-        items.push(Item::Text(PLAIN, format!("Предмет  {subject}")));
-        items.push(Item::Text(PLAIN, format!("Версия  {revision}")));
+        items.push(Item::Field("Предмет".into(), PLAIN, subject.clone()));
+        items.push(Item::Field("Версия".into(), PLAIN, revision.clone()));
     }
     let resolution = match q.resolution(s) {
-        None => "Ждёт ответа · ? открыть".into(),
+        None => Item::Text(BOLD, "Ждёт ответа · ? открыть".into()),
         Some((time, answer)) => {
             let decision = match answer {
+                Some(Answer::Approve) if q.retry => "Повтор одобрен",
                 Some(Answer::Approve) => "Одобрено",
                 Some(Answer::Reject) => "Отклонено",
                 Some(Answer::Text(_)) => "Ответ принят",
                 None => "Запрос отозван",
             };
-            format!("{}  {decision}", stamp(start, Some(time)))
+            Item::Field(stamp(start, Some(time)), BOLD, decision.into())
         }
     };
-    items.push(Item::Text(BOLD, resolution));
+    items.push(resolution);
     items
 }
 
@@ -335,7 +476,11 @@ impl Transcript {
         let c = frame.canvas;
         let (tone, icon, status) = state(s, node, frame.live, frame.tick);
         let mut current = format!("{node}   {icon} {status}");
-        if let Some(active) = step.attempts.last().filter(|a| a.active) {
+        if let Some(active) = step
+            .attempts
+            .last()
+            .filter(|a| a.active && (self.expanded || !matches!(a.source, Source::Agent(_))))
+        {
             current.push_str(&format!(" · {}", actor(active)));
         }
         if let Some(q) = step.questions.iter().find(|q| q.closed.is_none()) {
@@ -350,6 +495,7 @@ impl Transcript {
         if let Some(index) = index {
             self.select(&step, index, run, open);
             let a = &step.attempts[index];
+            let compact = self.agent && !self.expanded;
             self.output(c, a, frame.live);
             start = a.start;
             let count = step.attempts.len();
@@ -404,24 +550,39 @@ impl Transcript {
             } else {
                 "Длительность"
             };
-            head.extend(paint(
-                &[
-                    Item::Text(
-                        style,
-                        format!("{mode}  {}/{} · {} · {state}", index + 1, count, actor(a)),
-                    ),
-                    Item::Text(
+            let selected = format!("{mode}  {}/{} · {}", index + 1, count, actor(a));
+            if compact {
+                let state = if index + 1 < count {
+                    format!(" · {state}")
+                } else {
+                    String::new()
+                };
+                head.extend(paint(
+                    &[Item::Text(
                         MUTED,
-                        format!("{duration_label} {duration} · Активность {age}"),
-                    ),
-                ],
-                c,
-            ));
-            intro = introduction(s, a);
-            if let Source::Agent(_) = a.source
-                && let Some(session) = a.session(self.feed.session.as_deref())
-            {
-                intro.push(Item::Text(BLUE, format!("Сеанс  {}", preview(session))));
+                        format!("{selected}{state} · {duration} · Активность {age}"),
+                    )],
+                    c,
+                ));
+                intro.push(Item::Text(FAINT, s.issuance(a).cause.into()));
+                intro.push(Item::Gap);
+            } else {
+                head.extend(paint(
+                    &[
+                        Item::Text(style, format!("{selected} · {state}")),
+                        Item::Text(
+                            MUTED,
+                            format!("{duration_label} {duration} · Активность {age}"),
+                        ),
+                    ],
+                    c,
+                ));
+                intro = introduction(s, a);
+                if let Source::Agent(_) = a.source
+                    && let Some(session) = a.session(self.feed.session.as_deref())
+                {
+                    intro.push(Item::Text(BLUE, format!("Сеанс  {}", preview(session))));
+                }
             }
 
             let shown = self
@@ -458,9 +619,10 @@ impl Transcript {
                 let question = step
                     .questions
                     .iter()
-                    .find(|q| q.attempt.as_deref() == Some(result.id))
-                    .and_then(|_| a.agent_message());
-                tail.extend(conclusion(a, result, question.or(shown)));
+                    .copied()
+                    .find(|q| q.attempt.as_deref() == Some(result.id));
+                let message = question.and_then(|_| a.agent_message()).or(shown);
+                tail.extend(conclusion(a, result, message, question, compact));
             }
         } else if step.questions.is_empty() {
             let why = reason(s, node)
@@ -506,7 +668,7 @@ impl Transcript {
             .map(|(i, (after, e))| {
                 (
                     Anchor::Output(*after, i + 1),
-                    paint(&[activity(e, start)], c),
+                    paint(&[activity(e, start, self.expanded)], c),
                 )
             })
             .collect();
@@ -514,7 +676,7 @@ impl Transcript {
             .chain(
                 self.cache
                     .iter()
-                    .map(|(id, rows)| (Anchor::Output(*id, 0), rows)),
+                    .map(|b| (Anchor::Output(b.first, 0), &b.rows)),
             )
             .chain(
                 tail.iter()
@@ -534,10 +696,18 @@ impl Transcript {
 
         let mut notes = Vec::new();
         if let Some(p) = &self.position {
+            let anchor = match p.entry {
+                Anchor::Output(id, 0) => self
+                    .cache
+                    .iter()
+                    .find(|b| b.first <= id && id <= b.last)
+                    .map_or(p.entry, |b| Anchor::Output(b.first, 0)),
+                _ => p.entry,
+            };
             *scroll = self
                 .lines
                 .iter()
-                .position(|&key| key >= (p.entry, p.row))
+                .position(|&key| key >= (anchor, p.row))
                 .unwrap_or(lines.len());
             if let Anchor::Output(id, part) = p.entry
                 && (id < self.feed.dropped || id == self.feed.dropped && part == 0)
@@ -550,7 +720,11 @@ impl Transcript {
             ));
         }
         if let Some(gap) = &self.feed.gap {
-            notes.push(gap.clone());
+            notes.push(if self.agent && !self.expanded {
+                "Часть журнала пропущена · Enter для подробностей".into()
+            } else {
+                gap.clone()
+            });
         }
         if self.feed.dropped != 0 {
             notes.push(format!("Вытеснено {}", self.feed.dropped));

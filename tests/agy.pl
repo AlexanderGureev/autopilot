@@ -59,7 +59,7 @@ if (!$answer && $node =~ /^(ask|changed|lost|resume)$/) {
     my $value = "end";
     $value = [$value] for 1..($node eq "deep" ? 127 : 128);
     $reply->{outputs} = {seq=>$value};
-    $reply->{message} = "a".("\x{42f}" x 20000) if $node eq "deep";
+    $reply->{message} = "a".("\x{42f}" x 16200)."\ninside-record!\n".("\x{42f}" x 3800) if $node eq "deep";
 }
 my $result = {conversation_id=>$id,status=>"SUCCESS",response=>'{"response":{"status":"completed","message":"hidden-copy","outputs":{}}}',
               json_schema=>"hidden-schema",structured_output=>{response=>$reply}};
@@ -73,6 +73,12 @@ if (-e "$node.reply") {
     exit;
 }
 delete $result->{structured_output} if $node eq "text";
+if ($node eq "denied") {
+    step(7,step_type=>"tool",state=>"ERROR",tool_name=>"read_file",
+        tool_info=>{parameters=>{Path=>"hidden-file"},error=>{type=>"TOOL_ERROR",message=>"hidden-denial"}});
+    $result->{denied_actions} = [{action=>"read_file",display_name=>"hidden-name"}];
+    delete $result->{structured_output};
+}
 $result->{conversation_id} = "foreign" if $node eq "wrongResult";
 $result->{status} = "ERROR" if $node eq "status" || ($node eq "lost" && $answer);
 $result->{error} = "session not found: hidden-error" if $node eq "error" || ($node eq "lost" && $answer);

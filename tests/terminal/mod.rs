@@ -78,7 +78,10 @@ impl Terminal {
     fn finish(&mut self, code: i32) {
         until(|| self.child.try_wait().unwrap().is_some());
         assert_eq!(self.child.wait().unwrap().code(), Some(code));
+        self.assert_restored();
+    }
 
+    fn assert_restored(&self) {
         let flags = tcgetattr(&self.output).unwrap().local_modes;
         assert!(flags.contains(LocalModes::ICANON | LocalModes::ECHO));
     }
@@ -169,6 +172,23 @@ print encode_json($request->{answer} eq "ready"
     let mut watch = Terminal::open(dir, &["watch", "--workflow", "feature"]);
     let view = watch.expect("Review now?");
     assert!(view.contains("WATCH") && view.contains("review"));
+    // The first screen should fit the fork, join and pending question.
+    // A captured CLI plan cannot show live state or switch detail levels.
+    watch.input.write_all(b"f").unwrap();
+    let plan = watch.expect("Прокрутка");
+    assert!(
+        plan.contains("ДЕЙСТВИЕ") && plan.contains("ПОСЛЕ"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("check, lint") && plan.contains("Ждёт ответа"),
+        "{plan}"
+    );
+    assert!(!plan.contains("maxParallel") && !plan.contains("review@1"));
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("build@1");
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("ДЕЙСТВИЕ");
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
 
@@ -218,8 +238,31 @@ inputs.question={value="Final approval?"}
     let id = saved["runId"].as_str().unwrap();
     let pending = dir.cli(&["inbox", "--run", id], 0);
     let question = pending["data"][0]["requestId"].as_str().unwrap();
-    dir.cli(&["answer", question, "--run", id, "--text", "ready"], 0);
-    dir.cli(&["resume", "--run", id], 0);
+    let mut resumed = Terminal::open(dir, &["resume", "--run", id]);
+    let screen = resumed.expect("Review now?");
+    assert!(screen.contains("RESUME"), "{screen}");
+    resumed.input.write_all(b"q").unwrap();
+    resumed.expect(&format!("ap watch --run {id}"));
+    resumed.finish(0);
+    drop(resumed);
+
+    // A detached driver must still accept a peer's answer at an idle
+    // question without a second resume, even after its terminal is gone.
+    assert_eq!(dir.cli(&["status", "--run", id], 0)["data"]["live"], true);
+    let answered = dir.cli(&["answer", question, "--run", id, "--text", "ready"], 0);
+    assert_eq!(answered["data"]["needsResume"], false);
+    dir.cli(
+        &[
+            "wait",
+            "--run",
+            id,
+            "--for",
+            "completed",
+            "--timeout",
+            "10s",
+        ],
+        0,
+    );
 
     // Losing the master also makes terminal cleanup and the final report
     // unable to rely on the display. Deliver the shell's hangup explicitly.
@@ -233,6 +276,20 @@ inputs.question={value="Final approval?"}
 
     let saved = dir.cli(&["status", "--workflow", "feature"], 0);
     assert_eq!(saved["data"]["mode"], "stopped");
+    let id = saved["runId"].as_str().unwrap();
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
+
+    // A killed launcher cannot forward SIGHUP. Its driver must neither
+    // consume the shell's input nor treat the crash as an intentional q.
+    let mut orphan = Terminal::open(dir, &["run", "--workflow", "feature"]);
+    orphan.expect("Review now?");
+    orphan.child.kill().unwrap();
+    orphan.child.wait().unwrap();
+    let status = || dir.cli(&["status", "--workflow", "feature"], 0);
+    until(|| status()["data"]["live"] == false);
+    let saved = status();
+    assert_eq!(saved["data"]["mode"], "stopped");
+    orphan.assert_restored();
     let id = saved["runId"].as_str().unwrap();
     dir.cli(&["stop", "--abandon", "--run", id], 4);
 }
@@ -256,7 +313,16 @@ pub(super) fn completed_queue(dir: &Sandbox) {
 
     // The question tab remains reachable without pending questions.
     watch.input.write_all(b"\x1b[C").unwrap();
-    watch.expect("Полный план");
+    let plan = watch.expect("Прокрутка");
+    assert!(
+        plan.contains("Полный план") && plan.contains("010  one"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Приёмка") && plan.contains("J1 → J2 → J3"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SHA-256") && !plan.contains("longRunningAfter"));
     watch.input.write_all(b"\x1b[C").unwrap();
     watch.expect("Операция");
     watch.input.write_all(b"\x1b[C").unwrap();
@@ -297,11 +363,23 @@ pub(super) fn agents(dir: &Sandbox) {
     watch.input.write_all(b"k\r").unwrap();
     let codex = watch.expect("cargo check --offline");
     assert!(!codex.contains("piece") && !codex.contains("src/second.rs"));
+    assert!(codex.contains("progress 124") && !codex.contains("#tool-one"));
+    assert!(codex.contains("$ cargo check --offline"));
+    assert!(!codex.contains("/bin/zsh") && !codex.contains("CARGO_"));
+    assert!(!codex.contains("echo extra"));
+
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("end-of-command");
+    watch.input.write_all(&[b'k'; 36]).unwrap();
+    let expanded = watch.expect("CARGO_TARGET_DIR");
+    assert!(expanded.contains("/bin/zsh -lc") && expanded.contains("CARGO_NET_OFFLINE"));
+    watch.input.write_all(b"\rG").unwrap();
+    watch.expect("cargo check --offline");
 
     assert!(!codex.contains("progress 100"));
     watch.input.write_all(&[b'k'; 30]).unwrap();
     let beginning = watch.expect("progress 100");
-    assert!(beginning.contains("session-one-1") && !beginning.contains("never-record-901487"));
+    assert!(beginning.contains("первая выдача") && !beginning.contains("never-record-901487"));
 
     let status = dir.cli(&["status", "--workflow", "two"], 0);
     let id = status["runId"].as_str().unwrap();
@@ -317,6 +395,11 @@ pub(super) fn agents(dir: &Sandbox) {
             .collect();
         assert_eq!(records.len(), 1, "{logs}");
         assert_eq!(records[0]["callId"], call, "{logs}");
+        if call == "tool-one" {
+            let raw = records[0]["line"].as_str().unwrap();
+            assert!(raw.starts_with("$ /bin/zsh -lc 'export CARGO_NET_OFFLINE="));
+            assert!(raw.ends_with("end-of-command'"));
+        }
         assert!(!logs.to_string().contains("never-record-901487"));
     }
     let timeline = dir
@@ -343,7 +426,10 @@ pub(super) fn agents(dir: &Sandbox) {
     assert_eq!(row["callId"], last["callId"]);
     dir.write("finish-line", "");
     watch.input.write_all(b"G").unwrap();
-    watch.expect("piece complete");
+    watch.expect("1 команда");
+    watch.input.write_all(b"\r").unwrap();
+    let completed = watch.expect("piece complete");
+    assert!(completed.contains("✓ Результат  #tool-one"));
     let after = dir.cli(&["status", "--run", id], 0);
     assert_eq!(after["data"]["cursor"], status["data"]["cursor"]);
     assert_eq!(
@@ -357,15 +443,43 @@ pub(super) fn agents(dir: &Sandbox) {
     watch.input.write_all(b"\x1b").unwrap();
     watch.expect("ИСПОЛНИТЕЛЬ");
 
-    watch.input.write_all(b"j\r").unwrap();
-    let claude = watch.expect("src/second.rs");
+    // Both Enter keys can arrive in one PTY read, before the first session frame.
+    watch.input.write_all(b"j\r\r").unwrap();
+    let claude = watch.expect("✓ Результат  #parallel");
+    assert!(claude.contains("#tool-two Read src/second.rs"), "{claude}");
     assert!(!claude.contains("piece complete") && !claude.contains("never-record-901487"));
     assert!(claude.contains("[1/3] Checking ") && !claude.contains("\x1b[2Jproject"));
+
+    // The last record closes the parallel call. The first read is still active.
+    watch.input.write_all(b"\r").unwrap();
+    let summary = watch.expect("Сейчас  Чтение файла src/second.rs");
+    assert!(summary.contains("2 чтения"), "{summary}");
 
     watch.input.write_all(b"d").unwrap();
     watch.expect("Операция");
     watch.input.write_all(b"q").unwrap();
     watch.expect("\x1b[?1049l");
+    watch.finish(0);
+}
+
+// The persisted decision and the current run state must both be clear
+// when opening a fresh terminal after the owner has already answered.
+pub(super) fn approved_retry(dir: &Sandbox, run: &str) {
+    let mut watch = Terminal::open(dir, &["watch", "--run", run]);
+    let graph = watch.expect(&format!("ap resume --run {run}"));
+    assert!(
+        graph.contains("Остановлен") && graph.contains("Нужна сверка"),
+        "{graph}"
+    );
+    watch.input.write_all(b"\r").unwrap();
+    let session = watch.expect("Повтор одобрен");
+    assert!(session.contains("Процесс остановлен"), "{session}");
+    assert_eq!(
+        session.matches("Разрешить один повтор").count(),
+        1,
+        "{session}"
+    );
+    watch.input.write_all(b"q").unwrap();
     watch.finish(0);
 }
 
@@ -418,6 +532,76 @@ after=["one"]
     run.input.write_all(b"\x03").unwrap();
     until(|| status()["mode"] == "stopped");
     run.finish(3);
+}
+
+// Only a real PTY can prove that q releases the invoking process, restores
+// the terminal, and leaves the original command running after a hangup.
+pub(super) fn background(dir: &Sandbox) {
+    dir.write(
+        "autopilot.toml",
+        r#"version=2
+[notifications]
+channels=["terminal"]
+[operations."go@1"]
+kind="command"
+argv=["/usr/bin/perl","-e",'alarm 30; open my $f,">>","starts" or die; print $f "started\n"; close $f; until (-e "finish") { select undef,undef,undef,.02 }']
+[operations."after@1"]
+kind="command"
+argv=["/bin/sh","-c","touch next"]
+"#,
+    );
+    dir.write(
+        "workflows/job.toml",
+        r#"version=1
+[[nodes]]
+id="job"
+uses="go@1"
+[[nodes]]
+id="next"
+uses="after@1"
+after=["job"]
+"#,
+    );
+    let mut run = Terminal::open(dir, &["run", "--workflow", "job"]);
+    run.expect("Выполняется");
+    let starts = dir.root.path().join("starts");
+    until(|| starts.exists());
+    let before = dir.cli(&["status", "--workflow", "job"], 0);
+    let id = before["runId"].as_str().unwrap();
+    run.input.write_all(b"q").unwrap();
+    run.expect(&format!("ap watch --run {id}"));
+    run.finish(0);
+    drop(run);
+
+    let status = dir.cli(&["status", "--run", id], 0);
+    assert_eq!(status["data"]["live"], true);
+    assert_eq!(status["data"]["cursor"], before["data"]["cursor"]);
+    let mut watch = Terminal::open(dir, &["watch", "--run", id]);
+    watch.expect("Выполняется");
+    watch.input.write_all(b"\x03").unwrap();
+    watch.finish(0);
+
+    dir.write("finish", "");
+    dir.cli(
+        &[
+            "wait",
+            "--run",
+            id,
+            "--for",
+            "completed",
+            "--timeout",
+            "10s",
+        ],
+        0,
+    );
+    assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\n");
+    assert!(dir.root.path().join("next").exists());
+    until(|| dir.cli(&["status", "--run", id], 0)["data"]["live"] == false);
+    let status = dir.cli(&["status", "--run", id], 0);
+    assert_eq!(
+        status["data"]["notifications"][0]["delivery"]["status"],
+        "failed"
+    );
 }
 
 // Split UTF-8, marker loss, replacement with a FIFO and parallel terminal
@@ -505,7 +689,21 @@ if(!exists $req->{answer}){
     let late = watch.expect("stdout  start-old");
     assert!(late.contains("Активность 00:") && !late.contains("Активность 00:00 назад"));
     watch.input.write_all(b"\x1b").unwrap();
-    watch.expect("ИСПОЛНИТЕЛЬ");
+    let graph = watch.expect("ИСПОЛНИТЕЛЬ");
+
+    // A terminal can reveal the cursor after entering the alternate screen.
+    // The session repaint must not leave it on the last updated line.
+    let updates = format!("{late}{graph}");
+    let after = updates.split_once("stdout  start-old").unwrap().1;
+    assert!(
+        after
+            .split_once("ИСПОЛНИТЕЛЬ")
+            .unwrap()
+            .0
+            .contains("\x1b[?25l\x1b[H"),
+        "cursor left in session text"
+    );
+
     watch.input.write_all(b"j\r").unwrap();
     let waiting = watch.expect("Ждёт script");
     assert!(!waiting.contains("1/1"));
@@ -532,8 +730,26 @@ if(!exists $req->{answer}){
     watch.expect("Новых записей +1");
     dir.write("evict", "");
     watch.expect("Вытеснено");
-    watch.input.write_all(b"G").unwrap();
-    watch.expect("extra 1300");
+    run.expect("extra 1300");
+
+    // A large repaint exceeds the kernel PTY buffer. A reader draining it
+    // must get the last row without an input timeout per partial write,
+    // both in the driver's event loop and in the standalone viewer.
+    for view in [&mut run, &mut watch] {
+        let size = rustix::termios::tcgetwinsize(&view.output).unwrap();
+        let mut tall = size;
+        tall.ws_row = 800;
+        rustix::termios::tcsetwinsize(&view.output, tall).unwrap();
+        let start = Instant::now();
+        view.input.write_all(b"G").unwrap();
+        view.expect("extra 1300");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "slow redraw: {:?}",
+            start.elapsed()
+        );
+        rustix::termios::tcsetwinsize(&view.output, size).unwrap();
+    }
 
     dir.write("lose-index", "");
     let age = watch.expect("Активность 00:01 назад");
@@ -779,7 +995,7 @@ pub(super) fn verdict(dir: &Sandbox, run: &str, missing: bool) {
     let ready = if missing {
         "Вывод недоступен"
     } else {
-        "Сообщение  fix-this"
+        "● fix-this"
     };
     let mut seen = watch.expect(ready);
     assert!(
@@ -850,9 +1066,32 @@ pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
     screen.finish(0);
 }
 
+// Some providers only supply the final message in the recorded outcome.
+// Expanding it must reach the same UTF-8 record boundary as logs.
+pub(super) fn long_message(dir: &Sandbox, id: &str) {
+    let mut watch = Terminal::open(dir, &["watch", "--run", id]);
+    watch.expect("Сессия");
+    watch.input.write_all(b"\r").unwrap();
+    let compact = watch.expect("полностью]");
+    assert!(!compact.contains("inside-record"));
+    watch.input.write_all(b"\r").unwrap();
+    let full = watch.expect("[усечено]");
+    assert!(full.contains("inside-record"), "{full}");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+}
+
 pub(super) fn agent(dir: &Sandbox, id: &str) {
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("Сессия");
+    watch.input.write_all(b"\r").unwrap();
+    // Interleaved calls and results are one group. The standalone error
+    // has no matching start, but still counts as a failure.
+    let compact = watch.expect("2 ошибки");
+    assert!(
+        compact.contains("2 чтения") && !compact.contains("#4 read_file"),
+        "{compact}"
+    );
     watch.input.write_all(b"\r").unwrap();
     let mut seen = watch.expect("Инструмент  ");
     let start = seen.find("Инструмент  ").unwrap();

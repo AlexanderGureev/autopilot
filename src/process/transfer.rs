@@ -21,8 +21,18 @@ fn selected(path: &Path, target: Destination, lease: &File) -> io::Result<Comman
     Ok(command)
 }
 
-pub(crate) fn send(path: &Path, target: Destination, lease: &File) -> io::Error {
-    match selected(path, target, lease) {
+pub(crate) fn send(
+    path: &Path,
+    target: Destination,
+    lease: &File,
+    foreground: Option<&File>,
+) -> io::Error {
+    match selected(path, target, lease).and_then(|mut cmd| {
+        if let Some(pipe) = foreground {
+            super::foreground::inherit(&mut cmd, pipe, nix::unistd::getppid())?;
+        }
+        Ok(cmd)
+    }) {
         Ok(mut command) => command.args(std::env::args_os().skip(1)).exec(),
         Err(e) => e,
     }

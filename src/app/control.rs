@@ -7,8 +7,9 @@ use serde::Serialize;
 
 use super::runs::{self, Destination, Entry, Route, Selection, Use};
 use super::{
-    Answer, Build, Catalog, Edit, Error, Event, Journal, Map, Plan, Queue, Recovery, Runtime,
-    Session, Storage, Target, activity::Open, queue::Add, sources::Inventory, view::AnswerResult,
+    Answer, Build, Catalog, Edit, Error, Event, Journal, Map, Monitor, Plan, Queue, Recovery,
+    Runtime, Session, Storage, Target, activity::Open, queue::Add, sources::Inventory,
+    view::AnswerResult,
 };
 
 pub(crate) trait Registry: Storage {
@@ -539,6 +540,7 @@ impl<H: Host> Operator<'_, H> {
         &mut self,
         run: Option<String>,
         change: Change,
+        mut observe: impl FnMut(&str, &Session) -> Monitor,
         notify: impl FnOnce(),
     ) -> Result<Reply, Error> {
         let event = match change {
@@ -579,7 +581,7 @@ impl<H: Host> Operator<'_, H> {
             edit => {
                 let confirming = matches!(&edit, Change::Add{add,..} if add.confirmation.is_some());
                 return self
-                    .queue(Task::Change(edit), |_, _| false, notify)
+                    .queue(Task::Change(edit), |_, _| Monitor::Batch, notify)
                     .map_err(|e| match e {
                         Error::Request(_) | Error::Project(_) | Error::Io(_) if confirming => {
                             Error::Conflict("Изменились входы, повторите предпросмотр".into())
@@ -606,23 +608,38 @@ impl<H: Host> Operator<'_, H> {
 
         if let Some(lease) = lease {
             db.sync(&id, &mut session).map_err(Error::Storage)?;
-            session.execute(
-                &mut self.host.runtime(&id)?,
-                &mut self.journal(&mut db),
-                &id,
-                event.clone(),
-            )?;
+            let mut runtime = self.host.runtime(&id)?;
+            if matches!(event, Event::Resume) {
+                session.execute_observed(
+                    &mut runtime,
+                    &mut self.journal(&mut db),
+                    &id,
+                    event.clone(),
+                    |s| observe(&id, s),
+                )?;
+            } else {
+                session.execute(&mut runtime, &mut self.journal(&mut db), &id, event.clone())?;
+            }
+            drop(runtime);
             drop(lease);
             if matches!(event, Event::Resume | Event::Cancel) {
                 return self.report(session, &id, false);
             }
         } else {
+            // An independent resume can find a live driver. In that case
+            // this client must finish its own notifications before exiting.
+            let mut journal = if self.observed.is_some() {
+                self.journal(&mut db)
+            } else {
+                self.host.journal(&mut db)
+            };
             session.apply(
-                &mut self.journal(&mut db),
+                &mut journal,
                 &id,
                 event.clone(),
                 super::now().map_err(Error::Runtime)?,
             )?;
+            drop(journal);
             if matches!(event, Event::Stop | Event::Cancel) {
                 while db.refresh(&id, &mut session).map_err(Error::Storage)?
                     && !session.state.finished()
@@ -654,7 +671,7 @@ impl<H: Host> Operator<'_, H> {
         db: &mut H::Database,
         id: &str,
         mut session: Session,
-        mut observe: impl FnMut(&str, &Session) -> bool,
+        mut observe: impl FnMut(&str, &Session) -> Monitor,
     ) -> Result<Reply, Error> {
         session.plan.check_begin()?;
         let Some(_driver) = db.driver(id).map_err(Error::Storage)? else {
@@ -686,7 +703,7 @@ impl<H: Host> Operator<'_, H> {
     pub fn execute(
         &mut self,
         request: Request,
-        observe: impl FnMut(&str, &Session) -> bool,
+        observe: impl FnMut(&str, &Session) -> Monitor,
         notify: impl FnOnce(),
     ) -> Result<Reply, Error> {
         if matches!(request, Request::Run { .. } | Request::Change { .. }) {
@@ -694,7 +711,7 @@ impl<H: Host> Operator<'_, H> {
         }
 
         let (name, input, start) = match request {
-            Request::Change { run, change } => return self.change(run, change, notify),
+            Request::Change { run, change } => return self.change(run, change, observe, notify),
             Request::Queue => return self.queue(Task::Queue, observe, notify),
             Request::Available(source) => {
                 return self.queue(Task::Available(source), observe, notify);
@@ -747,7 +764,7 @@ impl<H: Host> Operator<'_, H> {
     fn queue(
         &mut self,
         task: Task,
-        observe: impl FnMut(&str, &Session) -> bool,
+        observe: impl FnMut(&str, &Session) -> Monitor,
         notify: impl FnOnce(),
     ) -> Result<Reply, Error> {
         if let Task::Change(Change::Add { add, .. }) = &task

@@ -19,7 +19,7 @@ pub(super) fn nearest(id: &str, before: &[&String], ancestors: &Map<Names>) -> V
     deps
 }
 
-fn names(items: &Names) -> String {
+pub(super) fn names(items: &Names) -> String {
     items
         .iter()
         .map(String::as_str)
@@ -27,7 +27,7 @@ fn names(items: &Names) -> String {
         .join(", ")
 }
 
-fn brief(text: &str) -> String {
+pub(super) fn brief(text: &str) -> String {
     let mut result: String = text.chars().take(96).collect();
     if result.len() < text.len() {
         result.push('…');
@@ -35,7 +35,7 @@ fn brief(text: &str) -> String {
     single_line(&result)
 }
 
-fn literal(value: &Value) -> String {
+pub(super) fn literal(value: &Value) -> String {
     match value {
         Value::Array(items) => format!("список из {} элементов", items.len()),
         Value::Object(fields) => format!("объект из {} полей", fields.len()),
@@ -178,7 +178,7 @@ fn header(plan: &Plan) -> String {
     text
 }
 
-fn action(operation: &Operation) -> String {
+pub(super) fn action(operation: &Operation) -> String {
     match operation {
         Operation::Command { argv } => command_line(argv),
         Operation::External { argv } => format!("external  {}", command_line(argv)),
@@ -192,7 +192,7 @@ fn action(operation: &Operation) -> String {
     }
 }
 
-fn planned_action(plan: &Plan, id: &str) -> String {
+pub(super) fn planned_action(plan: &Plan, id: &str) -> String {
     let resolve = plan
         .queue
         .as_ref()
@@ -218,24 +218,24 @@ fn planned_action(plan: &Plan, id: &str) -> String {
     }
 }
 
-fn details(plan: &Plan, id: &str) -> String {
+// Keep the facts and their order common to the terminal, text and Markdown plans.
+// The terminal can group and wrap them without parsing the printed CLI output.
+pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
     let step = &plan.nodes[id];
-    let mut lines = String::new();
+    let mut lines = Vec::new();
     if let Some(limit) = step.timeout_ms {
-        write!(
-            lines,
-            "    timeout = {}s на каждый запуск программы",
-            limit / 1000
-        )
-        .unwrap();
+        let mut text = format!("timeout = {}s на каждый запуск программы", limit / 1000);
         for phase in &step.timed_phases {
             let assignment = plan.assignment(id, Some(*phase));
-            write!(lines, " · {phase:?} ({})", action(&assignment.operation)).unwrap();
+            write!(text, " · {phase:?} ({})", action(&assignment.operation)).unwrap();
         }
-        lines.push('\n');
+        lines.push(("Лимит", text));
     }
     if let Some(parent) = &step.parent {
-        writeln!(lines, "    Вызов {parent} · {}", plan.nodes[parent].uses).unwrap();
+        lines.push((
+            "Процесс",
+            format!("Вызов {parent} · {}", plan.nodes[parent].uses),
+        ));
     }
     let mut implicit = step.needs.clone();
     for (port, binding) in &step.inputs {
@@ -248,49 +248,52 @@ fn details(plan: &Plan, id: &str) -> String {
             }
             Resolved::Literal { value, .. } => literal(value),
         };
-        writeln!(lines, "    {value} → {id}.{port}").unwrap();
+        lines.push(("Вход", format!("{value} → {id}.{port}")));
     }
     for after in &step.after {
         implicit.remove(after);
-        writeln!(lines, "    {after} → {id} (after)").unwrap();
+        lines.push(("Порядок", format!("{after} → {id} (after)")));
     }
     if let Some(w) = &step.when {
         if let Some((node, _)) = w.from.split_once('.') {
             implicit.remove(node);
         }
-        writeln!(lines, "    {} → {id} (when == {})", w.from, literal(&w.eq)).unwrap();
+        lines.push((
+            "Условие",
+            format!("{} → {id} (when == {})", w.from, literal(&w.eq)),
+        ));
     }
     for need in implicit {
-        writeln!(lines, "    {id} ждёт {need}").unwrap();
+        lines.push(("Зависимость", format!("{id} ждёт {need}")));
     }
     for (port, source) in &step.exports {
-        writeln!(lines, "    {source} → {id}.{port}").unwrap();
+        lines.push(("Выход", format!("{source} → {id}.{port}")));
     }
 
     if let Some(route) = plan.queue.as_ref().and_then(|q| q.routes.get(id)) {
         if route.contains(&Phase::Recheck) {
-            writeln!(
-                lines,
-                "    Повтор verify на коммите кандидата и сверка файлов"
-            )
-            .unwrap();
+            lines.push((
+                "Проверка",
+                "Повтор verify на коммите кандидата и сверка файлов".into(),
+            ));
         }
         if route.contains(&Phase::CheckTarget) {
-            writeln!(
-                lines,
-                "    Сверка объекта и приёмка пары SHA в журнал запуска"
-            )
-            .unwrap();
+            lines.push((
+                "Приёмка",
+                "Сверка объекта и приёмка пары SHA в журнал запуска".into(),
+            ));
         }
         if route.contains(&Phase::Cleanup) {
-            writeln!(
-                lines,
-                "    Уборка собственных деревьев с сохранением ссылок"
-            )
-            .unwrap();
+            lines.push((
+                "Очистка",
+                "Уборка собственных деревьев с сохранением ссылок".into(),
+            ));
         }
         if route.contains(&Phase::CheckCriteria) {
-            writeln!(lines, "    Согласование критериев владельцем до доставки").unwrap();
+            lines.push((
+                "Согласование",
+                "Согласование критериев владельцем до доставки".into(),
+            ));
         }
         if route.iter().any(|p| {
             matches!(
@@ -298,7 +301,7 @@ fn details(plan: &Plan, id: &str) -> String {
                 Phase::Prepare | Phase::PrepareBase | Phase::PrepareResolve
             )
         }) {
-            writeln!(lines, "    С подготовкой рабочего дерева").unwrap();
+            lines.push(("Подготовка", "С подготовкой рабочего дерева".into()));
         }
     }
     if let Some(r) = plan.reviews.get(id) {
@@ -308,37 +311,48 @@ fn details(plan: &Plan, id: &str) -> String {
             .map(|g| g.keys().cloned().collect::<Vec<_>>().join(" ∥ "))
             .collect::<Vec<_>>()
             .join(" → ");
-        writeln!(lines, "    Проверки одной редакции  {checks}").unwrap();
+        lines.push(("Проверки", format!("Проверки одной редакции  {checks}")));
         let q = plan.queue.as_ref();
         if let Some(chain) = q.and_then(|q| q.chains.get(plan.job(id)))
             && chain.candidate == id
         {
             if let Some(resolver) = q.unwrap().resolver() {
-                writeln!(
-                    lines,
-                    "    Исправление интеграции ↩ {resolver}  ·  общий maxRepairs = {}",
-                    r.max_repairs
-                )
-                .unwrap();
+                lines.push((
+                    "Доработка",
+                    format!(
+                        "Исправление интеграции ↩ {resolver}  ·  общий maxRepairs = {}",
+                        r.max_repairs
+                    ),
+                ));
             } else {
-                writeln!(lines, "    Ручное исправление интеграции").unwrap();
+                lines.push(("Доработка", "Ручное исправление интеграции".into()));
             }
         } else if q
             .and_then(|q| q.chains.get(plan.job(id)))
             .is_some_and(|c| c.snapshot == id && c.author.is_none())
         {
-            writeln!(lines, "    Повторный снимок после ручного исправления").unwrap();
+            lines.push((
+                "Доработка",
+                "Повторный снимок после ручного исправления".into(),
+            ));
         } else {
-            writeln!(
-                lines,
-                "    Замечания и предыдущий результат ↩ {}  ·  maxRepairs = {}",
-                r.owner, r.max_repairs
-            )
-            .unwrap();
+            lines.push((
+                "Доработка",
+                format!(
+                    "Замечания и предыдущий результат ↩ {}  ·  maxRepairs = {}",
+                    r.owner, r.max_repairs
+                ),
+            ));
         }
-        writeln!(lines, "    После доработки заново  {}", names(&r.repeat)).unwrap();
+        lines.push((
+            "Повтор",
+            format!("После доработки заново  {}", names(&r.repeat)),
+        ));
     } else if let Some(max) = step.max_repairs {
-        writeln!(lines, "    Предел возвратов  maxRepairs = {}", max).unwrap();
+        lines.push((
+            "Доработки",
+            format!("Предел возвратов  maxRepairs = {}", max),
+        ));
     }
 
     lines
@@ -412,10 +426,15 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
             line.push_str("  ·  объединение");
         }
 
-        let mut edges = details(plan, id);
+        let mut edges = String::new();
+        for (_, edge) in details(plan, id) {
+            writeln!(edges, "    {edge}").unwrap();
+        }
         for internal in internals.get(id).into_iter().flatten() {
             writeln!(edges, "    Служебное действие {internal}").unwrap();
-            edges.push_str(&details(plan, internal));
+            for (_, edge) in details(plan, internal) {
+                writeln!(edges, "    {edge}").unwrap();
+            }
         }
         if !graph {
             writeln!(text, "  {line}").unwrap();

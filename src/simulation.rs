@@ -215,7 +215,7 @@ impl Runtime for Simulation {
         Ok(Poll::Pending)
     }
 
-    fn wait(&mut self, limit: std::time::Duration, _: bool) -> Result<(), String> {
+    fn wait(&mut self, limit: std::time::Duration, _: crate::app::Monitor) -> Result<(), String> {
         let event = self.pending.first_key_value().map(|((time, _), _)| *time);
         let elapsed = u64::try_from(limit.as_millis()).ok();
         let deadline = elapsed.map(|ms| self.now.saturating_add(ms));

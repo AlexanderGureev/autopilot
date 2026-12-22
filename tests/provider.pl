@@ -65,7 +65,9 @@ if ($codex) {
         print encode_json({type=>"item.completed",item=>{type=>"reasoning",text=>"never-record-901487" x 8000}}),"\n";
         print encode_json({type=>"item.completed",item=>{type=>"agent_message",text=>"progress $_"}}),"\n"
             for 100..124;
-        print encode_json({type=>"item.started",item=>{type=>"command_execution",id=>"tool-one",command=>"cargo check --offline"}}),"\n";
+        my $command = q{/bin/zsh -lc 'export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="/tmp/temporary build" TMPDIR=/tmp/task/; d=/tmp/task; b=$d/bin; export TERM=dumb; cargo check --offline}
+            . "\n" . ("echo extra\n" x 40) . "echo end-of-command'";
+        print encode_json({type=>"item.started",item=>{type=>"command_execution",id=>"tool-one",command=>$command}}),"\n";
         print '{"type":"item.completed","item":{"type":"command_execution","id":"tool-one","aggregated_output":"piece';
         open(my $ready,">","partial-ready") or die;
         close($ready) or die;
@@ -79,6 +81,14 @@ if ($codex) {
             {type=>"thinking",thinking=>"never-record-901487"},
             {type=>"text",text=>"[1/3] Checking \e[2Jproject"},
             {type=>"tool_use",id=>"tool-two",name=>"Read",input=>{file_path=>"src/second.rs"}}
+        ]}};
+    until (-e "finish-line"){select undef,undef,undef,0.01}
+    print encode_json($_),"\n" for
+        {type=>"assistant",message=>{content=>[
+            {type=>"tool_use",id=>"parallel",name=>"Read",input=>{file_path=>"src/third.rs"}}
+        ]}},
+        {type=>"user",message=>{content=>[
+            {type=>"tool_result",tool_use_id=>"parallel",is_error=>JSON::PP::false}
         ]}};
 }
 until (-e "finish-turn"){select undef,undef,undef,0.01}

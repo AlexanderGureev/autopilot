@@ -1,8 +1,11 @@
+mod actions;
 mod frame;
 mod graph;
 mod marks;
 mod pages;
 mod paint;
+mod plan;
+mod preview;
 mod queue;
 mod session;
 mod view;
@@ -10,14 +13,17 @@ mod view;
 use super::terminal::{interactive, report, terminal};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::time::Instant;
 
+use nix::poll::{PollFd, PollFlags, poll};
+use nix::sys::signal::{Signal, raise};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Command, Control, Failure};
 use crate::app::control::{Change, Reader, Registry, Reply};
-use crate::app::{Names, Session, activity::Open};
+use crate::app::{Monitor, Names, Session, activity::Open};
 use graph::Graph;
 use paint::Canvas;
 
@@ -25,30 +31,57 @@ fn io_error(e: impl std::fmt::Display) -> Failure {
     Failure::execution("watch", e.to_string())
 }
 
-// Called once after preflight and then between driver polls. Closing the
-// display never drops the driver or changes the result of the workflow.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Mode {
+    #[default]
+    Watch,
+    Run,
+    Resume,
+}
+
+// Run shows the preflight plan. Resume starts on the reconciled session.
+// Opening the screen only once is essential after q.
 pub(crate) fn launch<'a>(
     machine: bool,
     mut apply: impl FnMut(&str, Change, usize) -> Result<Reply, Failure> + 'a,
     open: Open,
-) -> impl FnMut(&str, &Session) -> bool + 'a {
+    detach: impl Fn(&str) -> io::Result<()> + 'a,
+) -> impl FnMut(&str, &Session) -> Monitor + 'a {
+    let launcher = nix::unistd::getppid();
     let mut screen = None;
+    let mut first = true;
+    let mut monitor = Monitor::Batch;
 
     move |id, s| {
-        if !s.state.begun() {
+        if first {
+            first = false;
             if interactive(machine) {
-                match Screen::open(true, open) {
+                let mode = if s.state.begun() {
+                    Mode::Resume
+                } else {
+                    Mode::Run
+                };
+                match Screen::open(mode, open) {
                     Ok(view) => screen = Some(view),
                     Err(e) => report(&format!("Autopilot · {}\n", e.message)),
                 }
-            } else {
+            } else if !s.state.begun() {
                 crate::app::diagnostic(super::plan::render(&s.plan, false));
             }
         }
 
         let Some(view) = screen.as_mut() else {
-            return false;
+            return monitor;
         };
+        // After setsid the launcher is the shell's only foreground process.
+        // If it dies without forwarding a hangup, the shell owns input again.
+        if nix::unistd::getppid() != launcher {
+            drop(screen.take());
+            if let Err(e) = raise(Signal::SIGHUP) {
+                report(&format!("Autopilot · SIGHUP · {e}\n"));
+            }
+            return Monitor::Batch;
+        }
         if s.closed() {
             let mut rows = view.ui.result_rows(s, view.canvas());
             // A final answer can close the graph before the next repaint.
@@ -65,17 +98,20 @@ pub(crate) fn launch<'a>(
 
             drop(screen.take());
             report(&format!("{}\n", rows.join("\n")));
-            return false;
+            return Monitor::Batch;
         }
 
         match view.update(s, id, true, &mut |cmd, rev| apply(id, cmd, rev)) {
-            Ok(true) => return true,
+            Ok(true) => {
+                return Monitor::Terminal {
+                    output: !view.pending.is_empty() || view.last.is_none(),
+                };
+            }
             Ok(false) => {
                 drop(screen.take());
-                if !s.state.finished() {
-                    report(&format!(
-                        "Выполнение продолжается. Для просмотра откройте ap watch --run {id}\n"
-                    ));
+                match detach(id) {
+                    Ok(()) => monitor = Monitor::Background,
+                    Err(e) => report(&format!("Не удалось перейти в фон · {e}\n")),
                 }
             }
             Err(e) => {
@@ -83,7 +119,7 @@ pub(crate) fn launch<'a>(
                 report(&format!("Autopilot · {}\n", e.message));
             }
         }
-        false
+        monitor
     }
 }
 
@@ -95,7 +131,7 @@ pub(crate) fn watch(
     open: Open,
 ) -> Result<(), Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
-    let mut screen = Screen::open(false, open)?;
+    let mut screen = Screen::open(Mode::Watch, open)?;
     screen.ui.writable = writable;
 
     while signals.pending().next().is_none() {
@@ -124,7 +160,8 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(driver: bool, open: Open) -> Result<Self, Failure> {
+    fn open(role: Mode, open: Open) -> Result<Self, Failure> {
+        let driver = role != Mode::Watch;
         let terminal = terminal().map_err(io_error)?;
         let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
         let mut mode = saved.clone();
@@ -146,8 +183,13 @@ impl Screen {
                 mode.special_codes[SpecialCodeIndex::VSTATUS] = nix::libc::_POSIX_VDISABLE;
             }
         }
+        if driver {
+            // Start the new session before any process groups are created.
+            // The launcher forwards foreground signals until detach.
+            nix::unistd::setsid().map_err(io_error)?;
+        }
         mode.special_codes[SpecialCodeIndex::VMIN] = 0;
-        mode.special_codes[SpecialCodeIndex::VTIME] = u8::from(!driver);
+        mode.special_codes[SpecialCodeIndex::VTIME] = 0;
         termios::tcsetattr(io::stdin(), OptionalActions::Now, &mode).map_err(io_error)?;
 
         let screen = Self {
@@ -158,7 +200,7 @@ impl Screen {
             open,
             ui: Browser {
                 writable: driver,
-                driver,
+                role,
                 follow: true,
                 ..Browser::default()
             },
@@ -188,22 +230,51 @@ impl Screen {
     }
 
     fn flush_frame(&mut self) -> Result<(), Failure> {
-        if self.written < self.pending.len() {
+        while self.written < self.pending.len() {
             match self.terminal.write(&self.pending[self.written..]) {
+                Ok(0) => return Err(io_error(io::ErrorKind::WriteZero)),
                 Ok(n) => self.written += n,
                 Err(e)
                     if matches!(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
+                    ) =>
+                {
+                    return Ok(());
+                }
                 Err(e) => return Err(io_error(e)),
             }
         }
-        if self.written == self.pending.len() {
-            self.pending.clear();
-            self.written = 0;
-        }
+        self.pending.clear();
+        self.written = 0;
         Ok(())
+    }
+
+    // A PTY may only accept a fraction of a frame. Drain it as soon as
+    // space is available, without delaying input or restarting the clock.
+    fn wait_for_input(&mut self, tick: usize) -> Result<(), Failure> {
+        let stdin = io::stdin();
+        let deadline = (tick as u128 + 1) * paint::FRAME_MS;
+        loop {
+            let timeout = deadline.saturating_sub(self.start.elapsed().as_millis());
+            if timeout == 0 {
+                return Ok(());
+            }
+            let mut fds = [
+                PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+                PollFd::new(self.terminal.as_fd(), PollFlags::POLLOUT),
+            ];
+            let count = if self.pending.is_empty() { 1 } else { 2 };
+            match poll(&mut fds[..count], timeout as u16) {
+                Ok(0) | Err(nix::errno::Errno::EINTR) => return Ok(()),
+                Err(e) => return Err(io_error(e)),
+                Ok(_) if fds[0].any() == Some(true) => return Ok(()),
+                Ok(_) => self.flush_frame()?,
+            }
+            if self.pending.is_empty() && self.last.is_none() {
+                return Ok(());
+            }
+        }
     }
 
     fn update(
@@ -245,6 +316,11 @@ impl Screen {
                     write!(output, "\x1b[{};1H{line}\x1b[K", i + 1).map_err(io_error)?;
                 }
             }
+            // Some terminals reveal the hardware cursor during updates.
+            // Park it in the empty left margin, even while the editor draws its own caret.
+            if !output.is_empty() {
+                output.extend_from_slice(b"\x1b[?25l\x1b[H");
+            }
 
             self.pending = output;
             self.flush_frame()?;
@@ -252,10 +328,13 @@ impl Screen {
             self.last = Some(stamp);
         }
 
-        if self.ui.driver && !s.state.begun() {
+        if self.ui.role != Mode::Watch && !s.state.begun() {
             return Ok(true);
         }
 
+        if self.ui.role == Mode::Watch {
+            self.wait_for_input(tick)?;
+        }
         let mut keys = [0; 512];
         let n = match io::stdin().read(&mut keys) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(true),
@@ -271,9 +350,9 @@ impl Screen {
             self.ui.escape = Escape::None;
         }
         for (index, &key) in keys[..n].iter().enumerate() {
-            if key == 3 && self.ui.driver {
+            if key == 3 && self.ui.role != Mode::Watch {
                 // A PTY without a foreground group delivers Ctrl+C as data.
-                nix::sys::signal::raise(nix::sys::signal::Signal::SIGINT).map_err(io_error)?;
+                raise(Signal::SIGINT).map_err(io_error)?;
                 break;
             }
             let was_following = matches!(self.ui.page, Page::Graph) && self.ui.follow;
@@ -326,7 +405,9 @@ enum Page {
     Graph,
     Queue,
     Overview,
-    Plan,
+    Plan {
+        expanded: bool,
+    },
     Details,
     Session(Box<session::Transcript>),
     Help,
@@ -356,9 +437,10 @@ enum Message {
 #[derive(Default)]
 struct Browser {
     writable: bool,
-    driver: bool,
+    role: Mode,
     follow: bool,
     graphs: Vec<Graph>,
+    plan: std::cell::OnceCell<plan::Layout>,
     revision: Option<usize>,
     task: usize,
     queue_scroll: usize,
@@ -388,7 +470,7 @@ impl Browser {
             tabs.insert(index + 1, (b'\r', "Сессия", true));
         }
         tabs.extend([
-            (b'f', "План", matches!(self.page, Page::Plan)),
+            (b'f', "План", matches!(self.page, Page::Plan { .. })),
             (b'd', "Детали", matches!(self.page, Page::Details)),
             (b'?', "Вопросы", matches!(self.page, Page::Question(_))),
         ]);
@@ -456,6 +538,7 @@ impl Browser {
 
         self.revision = revision;
         self.graphs = graphs;
+        self.plan.take();
         Ok(())
     }
 
@@ -647,10 +730,12 @@ impl Browser {
                     view.scroll(self.scroll);
                 }
             }
-            b'[' | b']' | b'G' => {
-                if let Page::Session(view) = &mut self.page {
-                    view.navigate(key, &s.step(&self.selected));
-                }
+            b'[' | b']' | b'G' | b'\r' | b'\n' if let Page::Session(view) = &mut self.page => {
+                view.navigate(key, &s.step(&self.selected));
+            }
+            b'\r' | b'\n' if let Page::Plan { expanded } = &mut self.page => {
+                *expanded = !*expanded;
+                self.scroll = 0;
             }
             b'\r' | b'\n' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
                 self.follow = false;
@@ -708,7 +793,7 @@ impl Browser {
                         }
                         Page::Graph
                     }
-                    b'f' => Page::Plan,
+                    b'f' => Page::Plan { expanded: false },
                     b'd' if self.available(key) => {
                         self.follow = false;
                         Page::Details

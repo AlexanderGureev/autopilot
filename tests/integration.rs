@@ -252,6 +252,7 @@ sleep 120;
     let inbox = dir.cli(&["inbox", "--run", id], 0);
     let key = inbox["data"][0]["requestId"].as_str().unwrap();
     dir.cli(&["answer", key, "--approve", "--run", id], 0);
+    terminal::approved_retry(dir, id);
     dir.write("stop.pl", "exit 0;");
     assert_eq!(
         dir.cli(&["resume", "--run", id], 0)["data"]["status"]["state"],
@@ -414,6 +415,7 @@ fn terminals() {
     observation::flags(&Sandbox::new());
     observation::streams(&Sandbox::new());
     terminal::interactive(&Sandbox::new());
+    terminal::background(&Sandbox::new());
     terminal::backpressure(&Sandbox::new());
     terminal::streams(&Sandbox::new());
 }
@@ -726,6 +728,15 @@ print $f encode_json(\@ARGV), "\n";
 close $f or die;
 my $q=decode_json(do {local $/;<STDIN>})->{request};
 exit 23 if $q->{nodeId} eq "reject";
+if ($q->{nodeId} eq "flagged") {
+    my $message="This content was flagged for possible cybersecurity risk. hidden-provider-details";
+    print encode_json($_),"\n" for
+        {type=>"thread.started",thread_id=>"review"},
+        {type=>"turn.started"},
+        {type=>"error",message=>$message},
+        {type=>"turn.failed",error=>{message=>$message}};
+    exit 1;
+}
 my $result = $q->{nodeId} eq "ask" ? {status=>"blocked",message=>"continue?"} :
     {status=>"completed",message=>"ok",outputs=>{}};
 print encode_json($_),"\n" for
@@ -822,6 +833,17 @@ print encode_json($_),"\n" for
             json!("-")
         ]
     );
+
+    // The process exit alone cannot distinguish a rejected turn from a CLI failure.
+    let bad = run("flagged", "codex", "", 1);
+    let reason = bad["data"]["state"]["nodes"]["flagged"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("turn.failed") && reason.contains("кибербезопасности"),
+        "{reason}"
+    );
+    assert!(!reason.contains("hidden-provider-details"));
 }
 
 const AGY: &str = concat!(include_str!("common/provider.pl"), include_str!("agy.pl"));
@@ -1564,6 +1586,7 @@ fn invalid_agy(dir: &Sandbox) {
     }
     let cases = [
         "text",
+        "denied",
         "cut",
         "twice",
         "wrongStep",
@@ -1603,6 +1626,16 @@ fn invalid_agy(dir: &Sandbox) {
         match name.as_str() {
             "failure" => assert_eq!(reason, "declined by agent"),
             "wrong" => assert!(reason.contains("expected string"), "{reason}"),
+            "text" => assert!(
+                reason.contains("structured_output") && !reason.contains("denied_actions"),
+                "{reason}"
+            ),
+            "denied" => assert!(
+                reason.contains("structured_output")
+                    && reason.contains("denied_actions")
+                    && reason.contains("read_file"),
+                "{reason}"
+            ),
             _ => assert!(reason.contains("agy"), "{name}: {reason}"),
         }
     }
@@ -1611,6 +1644,15 @@ fn invalid_agy(dir: &Sandbox) {
         .to_string();
     assert!(!logs.contains("hidden-"), "{logs}");
     assert_eq!(logs.matches("declined by agent").count(), 1);
+    let denied = dir.cli(&["logs", "denied", "--run", id], 0);
+    assert!(
+        denied["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "result" && row["callId"] == "7" && row["success"] == false),
+        "{denied}"
+    );
     let wrong = dir.cli(&["inspect", "--run", id, "--attempt", "1:wrong:1"], 0);
     assert_eq!(wrong["data"]["outcome"]["status"], "completed");
     assert_eq!(wrong["data"]["decision"]["status"], "failed");
@@ -1650,10 +1692,8 @@ fn invalid_agy(dir: &Sandbox) {
     let value = format!(r#""seq":{}"end"{}"#, "[".repeat(127), "]".repeat(127));
     assert!(result.contains(&value));
     let status = dir.cli(&["status", "--workflow", "deep"], 0);
-    let logs = dir.cli(
-        &["logs", "deep", "--run", status["runId"].as_str().unwrap()],
-        0,
-    );
+    let id = status["runId"].as_str().unwrap();
+    let logs = dir.cli(&["logs", "deep", "--run", id], 0);
     let message = logs["data"]
         .as_array()
         .unwrap()
@@ -1663,6 +1703,8 @@ fn invalid_agy(dir: &Sandbox) {
         .as_str()
         .unwrap();
     assert!(message.len() <= 32 * 1024 && message.ends_with("[усечено]"));
+    assert!(message.contains("inside-record"));
+    terminal::long_message(dir, id);
 }
 
 fn article(dir: &Sandbox) {

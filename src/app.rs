@@ -147,6 +147,13 @@ impl Site {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Monitor {
+    Batch,
+    Terminal { output: bool },
+    Background,
+}
+
 pub(crate) enum Poll {
     Prepared {
         attempt_id: String,
@@ -195,7 +202,7 @@ pub(crate) trait Runtime {
     fn release(&mut self, attempt_id: &str) -> Result<(), String>;
     fn stop(&mut self, attempt_id: &str) -> Result<(), String>;
     fn next(&mut self, can_wait: bool) -> Result<Poll, String>;
-    fn wait(&mut self, limit: Duration, interactive: bool) -> Result<(), String>;
+    fn wait(&mut self, limit: Duration, monitor: Monitor) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -635,7 +642,7 @@ impl Session {
         id: &str,
         command: Event,
     ) -> Result<(), Error> {
-        self.execute_observed(runtime, db, id, command, |_| false)
+        self.execute_observed(runtime, db, id, command, |_| Monitor::Batch)
     }
 
     fn execute_observed(
@@ -644,7 +651,7 @@ impl Session {
         db: &mut Journal,
         id: &str,
         command: Event,
-        observe: impl FnMut(&Session) -> bool,
+        observe: impl FnMut(&Session) -> Monitor,
     ) -> Result<(), Error> {
         db.dispatch = Dispatch::Driver;
         let result = self.drive(runtime, db, id, command, observe);
@@ -661,7 +668,7 @@ impl Session {
         db: &mut Journal,
         id: &str,
         command: Event,
-        mut observe: impl FnMut(&Session) -> bool,
+        mut observe: impl FnMut(&Session) -> Monitor,
     ) -> Result<(), Error> {
         let mut cursor = self.history.len();
         let old = self.state.recovery();
@@ -723,7 +730,7 @@ impl Session {
             self.dispatch_stops(runtime, cursor)?;
             cursor = self.history.len();
 
-            let interactive = observe(self);
+            let monitor = observe(self);
             if self.closed() {
                 let Some(limit) = db.delivery_wait(runtime.monotonic()) else {
                     return Ok(());
@@ -732,7 +739,9 @@ impl Session {
                     db.pending.borrow_mut().clear();
                     return Ok(());
                 }
-                runtime.wait(limit, false).map_err(Error::Runtime)?;
+                runtime
+                    .wait(limit, Monitor::Batch)
+                    .map_err(Error::Runtime)?;
                 continue;
             }
             let idle = !runtime.working()
@@ -740,9 +749,9 @@ impl Session {
                     .state
                     .running()
                     .all(|a| old.contains(a) || self.state.pending(a));
-            // An attached operator can answer or resume in this session. Keep
-            // processing committed commands and cancellation even with no child.
-            let listening = interactive
+            // After detach a peer can still answer or unpause the same
+            // driver. Batch clients continue to return at a decision.
+            let listening = monitor != Monitor::Batch
                 && (self.state.mode() == Mode::Paused
                     || self.state.mode() == Mode::Normal && !self.state.requests().is_empty());
             // Service completions and deadlines between admissions, including
@@ -812,7 +821,7 @@ impl Session {
                             .wait(
                                 db.delivery_wait(runtime.monotonic())
                                     .map_or(reminder, |d| reminder.min(d)),
-                                interactive,
+                                monitor,
                             )
                             .map_err(Error::Runtime)?;
                     }

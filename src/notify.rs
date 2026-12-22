@@ -1,6 +1,12 @@
 use crate::app::write_stderr as write;
 
 pub(crate) fn terminal(message: &str) -> Result<(), String> {
+    // Writing to the background driver's sink cannot deliver a notification.
+    let output = rustix::fs::fstat(std::io::stderr()).map_err(|e| e.to_string())?;
+    let null = rustix::fs::stat("/dev/null").map_err(|e| e.to_string())?;
+    if (output.st_dev, output.st_ino) == (null.st_dev, null.st_ino) {
+        return Err("Терминал отключён".into());
+    }
     write(&format!("\x07Autopilot · {message}\n"))
 }
 

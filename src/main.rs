@@ -66,6 +66,7 @@ impl app::Catalog {
 
 struct Client {
     invocation: Invocation,
+    foreground: std::cell::Cell<Option<std::fs::File>>,
     notifications: std::cell::RefCell<Vec<(std::process::Child, usize)>>,
 }
 
@@ -73,6 +74,7 @@ impl Client {
     fn new(invocation: Invocation) -> Self {
         Self {
             invocation,
+            foreground: Default::default(),
             notifications: Default::default(),
         }
     }
@@ -194,7 +196,20 @@ fn execute(
                 },
             ))
         }
-        command => cli::commands::execute(command, args.json, run_id, host, simulation::preview),
+        command => cli::commands::execute(
+            command,
+            args.json,
+            run_id,
+            host,
+            simulation::preview,
+            |id| {
+                let pipe = host
+                    .foreground
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("нет связи с терминалом"))?;
+                process::foreground::detach(pipe, id)
+            },
+        ),
     }
 }
 
@@ -300,7 +315,19 @@ fn main() -> ExitCode {
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
             .and_then(|invocation| {
-                execute(args, &mut run_id, &Client::new(invocation), &scenarios)
+                let client = Client::new(invocation);
+                if !executor() && cli::commands::interactive_driver(&args) {
+                    use process::foreground::Launch;
+                    match process::foreground::launch().map_err(Error::io)? {
+                        Launch::Driver(pipe) => client.foreground.set(Some(pipe)),
+                        Launch::Exited(code) => return Ok((code, Value::String(String::new()))),
+                        Launch::Detached(id) => {
+                            cli::commands::detached(&id);
+                            return Ok((0, Value::Null));
+                        }
+                    }
+                }
+                execute(args, &mut run_id, &client, &scenarios)
             }),
         // Clap already terminates the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
@@ -404,15 +431,23 @@ impl Host for Client {
             build: copy.build,
             request,
         };
-        Error::build(process::transfer::send(&copy.path, target, &copy.file))
+        Error::build(process::transfer::send(
+            &copy.path,
+            target,
+            &copy.file,
+            self.foreground.take().as_ref(),
+        ))
     }
 
     fn forward(&self, entry: &Entry, access: &std::fs::File) -> Error {
         let a = &entry.address;
         let error = match installation::open(&a.build) {
-            Ok(binary) => {
-                process::transfer::send(&binary.path, Destination::Saved(entry.clone()), access)
-            }
+            Ok(binary) => process::transfer::send(
+                &binary.path,
+                Destination::Saved(entry.clone()),
+                access,
+                self.foreground.take().as_ref(),
+            ),
             Err(e) => e,
         };
         Error::build(owner_error(&a.id, &a.build, error))

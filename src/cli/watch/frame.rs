@@ -19,6 +19,13 @@ pub(super) fn elapsed(ms: u64) -> String {
     }
 }
 
+pub(super) fn stamp(start: u64, time: Option<u64>) -> String {
+    let Some(ms) = time.map(|t| t.saturating_sub(start)) else {
+        return "??:??".into();
+    };
+    format!("+{}.{:03}", elapsed(ms), ms % 1000)
+}
+
 pub(super) fn step_time(ms: Option<&u64>, running: bool) -> String {
     match ms {
         Some(ms) if *ms < 1000 && !running => "< 1 с".into(),
@@ -69,6 +76,7 @@ pub(super) fn state(
         Status::Succeeded { .. } => (GREEN, "✓", "Готово"),
         Status::Skipped { .. } => (MUTED, "–", "Пропущен"),
         Status::Failed { .. } => (RED, "×", "Ошибка"),
+        Status::Blocked { .. } if s.state.verifying(id) => (GOLD, "!", "Нужна сверка"),
         Status::Blocked { .. } => (GOLD, "!", "Блокировка"),
         Status::Held { .. } => (GOLD, "◌", "Задержан"),
         Status::Cancelled => (MUTED, "×", "Отменён"),
@@ -207,6 +215,9 @@ pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
 
 pub(super) fn reason<'a>(s: &'a Session, id: &str) -> Option<&'a str> {
     match s.state.status(id)? {
+        Status::Blocked { .. } if s.state.verifying(id) => {
+            Some("Повтор одобрен. Проверьте последствия предыдущей попытки.")
+        }
         Status::Failed { reason }
         | Status::Blocked { reason }
         | Status::Skipped { reason }

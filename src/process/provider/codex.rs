@@ -90,6 +90,8 @@ impl Adapter for Codex {
         let mut complete = false;
         let mut lost = false;
         let mut active = false;
+        let mut failure = "";
+        let mut detail = "";
         events(stdout, |mut event| {
             let kind = event["type"].as_str();
             if matches!(
@@ -134,8 +136,27 @@ impl Adapter for Codex {
                     }
                     lost = true;
                 }
-                Some("turn.failed") if exit_code == 0 => {
-                    return Err("Codex failed: turn.failed".into());
+                Some("turn.failed" | "error") => {
+                    // Some Codex errors have no typed code. The text can only
+                    // explain an observed failure, never decide an outcome or retry.
+                    if event["error"]["message"]
+                        .as_str()
+                        .or_else(|| event["message"].as_str())
+                        .is_some_and(|s| {
+                            s.starts_with(
+                                "This content was flagged for possible cybersecurity risk.",
+                            )
+                        })
+                    {
+                        detail =
+                            " · сервис остановил ответ из-за возможного риска кибербезопасности";
+                    }
+                    if kind == Some("turn.failed") {
+                        if exit_code == 0 {
+                            return Err(format!("Codex failed: turn.failed{detail}"));
+                        }
+                        failure = " · turn.failed";
+                    }
                 }
                 _ => {}
             }
@@ -151,7 +172,9 @@ impl Adapter for Codex {
             return Ok(Reply::Lost);
         }
         if exit_code != 0 {
-            return Err(format!("Codex CLI exited with code {exit_code}"));
+            return Err(format!(
+                "Codex CLI exited with code {exit_code}{failure}{detail}"
+            ));
         }
         if !complete {
             return Err("missing Codex turn.completed".into());

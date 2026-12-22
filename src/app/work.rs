@@ -56,7 +56,7 @@ pub(crate) trait Programs {
     fn release(&mut self, attempt: &str) -> Result<(), String>;
     fn stop(&mut self, attempt: &str) -> Result<(), String>;
     fn next(&mut self) -> Result<Poll, String>;
-    fn wait(&self, limit: Duration, interactive: bool) -> Result<(), String>;
+    fn wait(&self, limit: Duration, monitor: super::Monitor) -> Result<(), String>;
     fn reconcile(&self, action: &Action, site: &Site) -> Result<Option<Event>, String>;
 }
 
@@ -244,14 +244,14 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         self.processes.stop(attempt)
     }
 
-    fn wait(&mut self, limit: Duration, interactive: bool) -> Result<(), String> {
+    fn wait(&mut self, limit: Duration, monitor: super::Monitor) -> Result<(), String> {
         // A Git worker can finish after its last child has exited.
         let limit = if self.working() {
             limit.min(Duration::from_millis(20))
         } else {
             limit
         };
-        self.processes.wait(limit, interactive)
+        self.processes.wait(limit, monitor)
     }
 
     fn next(&mut self, _can_wait: bool) -> Result<Poll, String> {

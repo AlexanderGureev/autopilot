@@ -2,8 +2,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::frame::*;
 use super::paint::*;
-use crate::app::{RequestKind, inspection::Verdict};
-use crate::cli::{observation, plan::render};
+use super::preview;
+use crate::app::{Outcome, RequestKind, inspection::Verdict};
+use crate::cli::observation;
 
 // Text pages are lists of items, so labels, values and sections share one
 // rhythm and wrap with a hanging indent.
@@ -15,7 +16,7 @@ pub(super) enum Item {
     Gap,
 }
 
-fn field(label: &str, value: impl Into<String>) -> Item {
+pub(super) fn field(label: &str, value: impl Into<String>) -> Item {
     Item::Field(label.into(), PLAIN, value.into())
 }
 
@@ -40,9 +41,14 @@ pub(super) fn paint(items: &[Item], c: Canvas) -> Vec<String> {
                 push(&mut rows, &[(BOLD, title)]);
             }
             Item::Field(label, style, value) => {
-                let indent = 16.min(width / 3);
+                let mut head = label.as_str();
+                if head.width() + 2 > width / 2 {
+                    push(&mut rows, &[(MUTED, head)]);
+                    head = "";
+                }
+                let indent = 16.min(width / 3).max(head.width() + 2);
                 for (i, text) in wrap(value, width - indent).iter().enumerate() {
-                    let head = if i == 0 { label.as_str() } else { "" };
+                    let head = if i == 0 { head } else { "" };
                     let pad = " ".repeat(indent.saturating_sub(head.width()));
                     push(&mut rows, &[(MUTED, head), (PLAIN, &pad), (style, text)]);
                 }
@@ -66,11 +72,67 @@ pub(super) fn paint(items: &[Item], c: Canvas) -> Vec<String> {
     rows
 }
 
-pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
+pub(super) fn next_command(frame: &Frame) -> Option<Item> {
+    let advice = &frame.status.advice;
+    let args = advice.next_read.as_ref().or(advice.next_step.as_ref())?;
+    Some(Item::Field("Дальше".into(), BLUE, observation::hint(args)))
+}
+
+pub(super) fn attention(frame: &Frame) -> Vec<Item> {
+    let st = &frame.status;
+    let mut items = Vec::new();
+    if !st.attention.is_empty() {
+        items.push(Item::Head("Требует внимания".into()));
+        for issue in &st.attention {
+            let (tone, mark, name) = progress(issue.kind);
+            let place = issue.node_id.as_ref().or(issue.job_id.as_ref());
+            let result = issue
+                .attempt_id
+                .as_deref()
+                .and_then(|a| frame.s.state.receipt(a));
+            // The process exit code and the outcome reported by an agent are
+            // independent. Do not expose private program output on this page.
+            let text = if let Some(request) = &issue.request_id {
+                let kind = if issue
+                    .node_id
+                    .as_ref()
+                    .is_some_and(|node| frame.s.state.unresolved(node).is_some())
+                {
+                    "Исход неизвестен"
+                } else {
+                    "Нужен ответ"
+                };
+                format!("{kind}  ·  ? открыть вопрос {request}")
+            } else if place.is_none() {
+                st.advice.resolution.clone()
+            } else if let Some((Outcome::Failed { .. }, d)) = result
+                && d.missing_tool.is_none()
+                && let Some(code) = d.exit_code
+            {
+                if code == 0 {
+                    "Ошибка шага, хотя программа вернула код 0".into()
+                } else {
+                    format!("Программа завершилась с ошибкой, код {code}")
+                }
+            } else {
+                issue.reason.as_deref().unwrap_or(name).to_owned()
+            };
+            items.push(Item::Field(
+                place.cloned().unwrap_or_else(|| "Запуск".into()),
+                tone,
+                format!("{mark} {text}"),
+            ));
+        }
+    }
+    items
+}
+
+pub(super) fn overview(frame: &Frame) -> Vec<Item> {
     let s = frame.s;
+    let run = frame.run();
     let st = &frame.status;
     let plan = &s.plan;
-    let (tone, icon, text) = progress(frame.kind());
+    let (tone, icon, text) = frame.headline();
     let mut items = vec![
         Item::Field(
             "Состояние".into(),
@@ -80,30 +142,24 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
         field("Запуск", run),
         field("Каталог", &plan.workspace),
     ];
-    match &plan.queue {
-        Some(q) => {
-            items.push(field("Среда", q.label().trim_start_matches("refs/heads/")));
-            items.push(field("Версия очереди", q.revision.to_string()));
-        }
-        None => items.push(field("Процесс", &plan.workflow)),
+    if let Some(q) = &plan.queue {
+        items.push(field("Среда", q.label().trim_start_matches("refs/heads/")));
+    } else {
+        items.push(field("Процесс", &plan.workflow));
+        items.push(field(
+            "Исполнители",
+            format!("{} из {}", st.counts.active, plan.execution.max_parallel),
+        ));
+        items.push(field("Шагов в плане", st.counts.nodes.to_string()));
     }
-    items.push(field(
-        "Исполнители",
-        format!(
-            "{} из {}",
-            frame.status.counts.active, plan.execution.max_parallel
-        ),
-    ));
-    items.push(field(
-        "Шагов в плане",
-        frame.status.counts.nodes.to_string(),
-    ));
     items.push(field(
         "Действия",
         crate::cli::observation::issued(frame.status.counts.attempts),
     ));
 
-    if let Some(reason) = st.reason.as_deref() {
+    if st.attention.is_empty()
+        && let Some(reason) = st.reason.as_deref()
+    {
         items.push(Item::Field("Причина".into(), tone, reason.into()));
     }
     for file in &st.artifacts {
@@ -115,9 +171,6 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
             ),
         ));
     }
-    if !st.order.is_empty() {
-        items.push(field("Интеграция", st.order.join(" → ")));
-    }
     if st.git_result.is_some() {
         items.extend(
             observation::series(st)
@@ -126,21 +179,10 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
         );
     }
     items.push(field("Решение", &st.advice.resolution));
-    if let Some(args) = st
-        .advice
-        .next_read
-        .as_ref()
-        .or(st.advice.next_step.as_ref())
-    {
-        items.push(Item::Field(
-            "Дальше".into(),
-            BLUE,
-            crate::cli::observation::hint(args),
-        ));
-    }
+    items.extend(next_command(frame));
 
     let executors = &st.executors;
-    if !executors.is_empty() {
+    if frame.live && !executors.is_empty() {
         items.push(Item::Head("Сейчас выполняются".into()));
         for e in executors {
             let node = e.address.node_id.as_str();
@@ -157,23 +199,7 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
         }
     }
 
-    let attention = &st.attention;
-    if !attention.is_empty() {
-        items.push(Item::Head("Требует внимания".into()));
-        for item in attention {
-            let (tone, ..) = progress(item.kind);
-            let place = item
-                .node_id
-                .as_deref()
-                .or(item.job_id.as_deref())
-                .unwrap_or("Запуск");
-            let mut text = item.reason.as_deref().unwrap_or_default().to_owned();
-            if let Some(q) = item.request_id.as_deref() {
-                text.push_str(&format!("  ·  вопрос {q}"));
-            }
-            items.push(Item::Field(place.into(), tone, text));
-        }
-    }
+    items.extend(attention(frame));
 
     let notifications: Vec<_> = st
         .notifications
@@ -190,37 +216,6 @@ pub(super) fn overview(frame: &Frame, run: &str) -> Vec<Item> {
             ));
         }
     }
-    items
-}
-
-pub(super) fn plan_items(frame: &Frame, run: &str) -> Vec<Item> {
-    let s = frame.s;
-    let text = render(&s.plan, false);
-    let mut items = Vec::new();
-    if s.plan.queue.is_some() {
-        items = overview(frame, run);
-        items.push(Item::Head("Связи всех задач".into()));
-    }
-
-    items.extend(text.lines().enumerate().map(|(i, line)| {
-        let token = line.trim_start().split("  ").next().unwrap_or_default();
-        let style = if i == 0 {
-            BOLD
-        } else if !line.starts_with(' ') {
-            MUTED
-        } else if line.starts_with("  ")
-            && !line.starts_with("   ")
-            && s.plan.nodes.contains_key(token)
-            && !line.contains(" → ")
-            && !line.contains(" ждёт ")
-        {
-            PLAIN
-        } else {
-            MUTED
-        };
-        Item::Text(style, line.to_owned())
-    }));
-
     items
 }
 
@@ -296,19 +291,6 @@ pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) 
         }
     }
 
-    items.push(Item::Head("Подробности".into()));
-    for (title, value) in [
-        ("Запрос", Some(&q.request_id)),
-        ("Операция", Some(&q.operation)),
-        ("Попытка", q.attempt_id.as_ref()),
-        ("Каталог", Some(&q.workspace)),
-        ("Сеанс", q.session.as_ref()),
-        ("Журнал", q.log.as_ref()),
-    ] {
-        if let Some(value) = value {
-            items.push(field(title, value));
-        }
-    }
     use crate::cli::keys::{APPROVE, REJECT, REPLY, SUBMIT};
     if !frame.writable {
         items.push(Item::Text(MUTED, "Только чтение".into()));
@@ -330,6 +312,20 @@ pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) 
                 APPROVE.0, APPROVE.1, REJECT.0, REJECT.1, SUBMIT.0
             ),
         ));
+    }
+
+    items.push(Item::Head("Подробности".into()));
+    for (title, value) in [
+        ("Запрос", Some(&q.request_id)),
+        ("Операция", Some(&q.operation)),
+        ("Попытка", q.attempt_id.as_ref()),
+        ("Каталог", Some(&q.workspace)),
+        ("Сеанс", q.session.as_ref()),
+        ("Журнал", q.log.as_ref()),
+    ] {
+        if let Some(value) = value {
+            items.push(field(title, value));
+        }
     }
     ("Вопрос".into(), label(frame.s, node, frame.heading), items)
 }
@@ -466,9 +462,36 @@ pub(super) fn details(
             "Журнал · команды и сообщения могут содержать секреты".into(),
         ));
         for mut entry in logs {
-            crate::cli::observation::log(frame.run(), &mut entry);
-            let line = crate::cli::observation::line(&entry);
-            items.extend(line.lines().map(|line| Item::Text(MUTED, line.to_owned())));
+            let tone = match entry.kind.as_str() {
+                "tool" => {
+                    entry.line = preview::tool(&entry.line);
+                    BLUE
+                }
+                "result" => {
+                    entry.line = preview::result(&entry.line);
+                    if entry.success == Some(false) {
+                        RED
+                    } else {
+                        MUTED
+                    }
+                }
+                "message" => PLAIN,
+                "stderr" | "gap" => GOLD,
+                _ => MUTED,
+            };
+            observation::log(frame.run(), &mut entry);
+            let time = entry
+                .time
+                .take()
+                .map(|time| match frame.status.started_at.get() {
+                    Some(&start) => stamp(start, time.get().copied()),
+                    None => "??:??".into(),
+                });
+            items.push(Item::Field(
+                time.unwrap_or_default(),
+                tone,
+                observation::line(&entry),
+            ));
         }
     }
     Ok(items)

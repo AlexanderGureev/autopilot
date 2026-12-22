@@ -184,7 +184,7 @@ fn guide() {
         assert!(!purpose.is_empty() && root.contains(purpose) && page.contains(purpose));
         assert!(!page.contains("$defs") && page.contains("Пример"));
         let detail = dir.cli(&["get", name], 0);
-        if matches!(name.as_str(), "watch" | "run") {
+        if matches!(name.as_str(), "watch" | "run" | "resume") {
             let keys = detail["data"]["keys"].as_str().unwrap();
             assert!(
                 include_str!("../docs/guide.md").contains(keys),

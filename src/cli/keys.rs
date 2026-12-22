@@ -16,7 +16,17 @@ pub(super) const SELECT: Key = Key(
 pub(super) const TABS: Key = Key("←→", "Вкладки", "Перейти на соседнюю вкладку по кругу");
 pub(super) const OPEN: Key = Key("Enter", "Граф задачи", "Открыть граф выбранной задачи");
 pub(super) const SESSION: Key = Key("Enter", "Сессия", "Открыть сессию шага для чтения");
+pub(super) const TOOLS: Key = Key(
+    "Enter",
+    "Развернуть",
+    "В сессии агента переключить сводку и подробный журнал",
+);
 pub(super) const GROUP: Key = Key("Enter", "Группа", "Свернуть или раскрыть группу");
+pub(super) const PLAN_DETAILS: Key = Key(
+    "Enter",
+    "Подробнее",
+    "В плане показать или скрыть параметры, входы и связи шагов",
+);
 pub(super) const PREVIOUS: Key = Key(
     "[ ]",
     "Попытка",
@@ -60,7 +70,11 @@ pub(super) const REPLY: Key = Key(
 );
 pub(super) const PAUSE: Key = Key("p", "Пауза", "Пауза или продолжение выдачи новых шагов");
 pub(super) const STOP: Key = Key("Ctrl+C", "Стоп", "Остановить с возможностью resume");
-pub(super) const DETACH: Key = Key("q", "Свернуть", "Скрыть экран до завершения работы");
+pub(super) const DETACH: Key = Key(
+    "q",
+    "В фон",
+    "Продолжить в фоне и освободить терминал. Вернуться к просмотру через ap watch",
+);
 pub(super) const CLOSE: Key = Key(
     "q",
     "Выход",
@@ -74,10 +88,12 @@ pub(super) const VIEW: &[Key] = &[
     OPEN,
     GROUP,
     SESSION,
+    TOOLS,
     PREVIOUS,
     FOLLOW,
     GRAPH,
     Key("f", "План", "Полный план"),
+    PLAN_DETAILS,
     DETAILS,
     QUESTION,
     BACK,
@@ -107,7 +123,7 @@ pub(super) fn table() -> String {
         ("Просмотр", VIEW),
         ("Управление из проекта", CONTROL),
         ("Очередь", QUEUE),
-        ("run", DRIVER),
+        ("run и resume", DRIVER),
         ("watch", WATCH),
     ] {
         for k in bindings {

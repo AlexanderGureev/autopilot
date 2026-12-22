@@ -94,6 +94,11 @@ impl Frame<'_> {
         if let Some(request) = p.request_id.as_deref() {
             return (GOLD, format!("? Нужен ответ · {request}"));
         }
+        if let Some(node) = p.node_id.as_deref()
+            && self.s.state.verifying(node)
+        {
+            return (GOLD, format!("! {node} · Повтор одобрен, нужна сверка"));
+        }
         if kind == Kind::Waiting {
             let text = p
                 .node_id

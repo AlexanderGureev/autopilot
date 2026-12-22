@@ -52,7 +52,7 @@ impl<'a> Client<'a> {
                 run: Some(ID.into()),
                 change,
             },
-            |_, _| false,
+            |_, _| crate::app::Monitor::Batch,
             || {},
         )
     }

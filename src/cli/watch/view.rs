@@ -6,8 +6,8 @@ use super::frame::*;
 use super::graph::{Graph, Row};
 use super::pages::{self, Item};
 use super::paint::*;
-use super::{Browser, Failure, Open, Page, Prompt};
-use crate::app::{Operation, Session, Status};
+use super::{Browser, Failure, Mode as ScreenMode, Open, Page, Prompt};
+use crate::app::{Mode, Operation, Session, Status};
 
 impl Frame<'_> {
     // The dot in the mark repeats the run state in the colours of the table.
@@ -25,14 +25,23 @@ impl Frame<'_> {
         }
     }
 
-    fn header(&self, driver: bool, graphs: &[Graph], size: Size) -> Vec<String> {
-        let c = self.canvas;
-        let plan = &self.s.plan;
-        let (tone, icon, text) = if self.queued() {
+    pub(super) fn headline(&self) -> (&'static str, &'static str, &'static str) {
+        if self.queued() {
             (MUTED, "○", "В очереди")
+        } else if self.status.mode == Mode::Stopped
+            && self.status.counts.requests == 0
+            && !self.s.closed()
+        {
+            (GOLD, "Ⅱ", "Остановлен")
         } else {
             progress(self.kind())
-        };
+        }
+    }
+
+    fn header(&self, role: ScreenMode, graphs: &[Graph], size: Size) -> Vec<String> {
+        let c = self.canvas;
+        let plan = &self.s.plan;
+        let (tone, icon, text) = self.headline();
         let status = format!("{icon} {text}");
         let clock = format!("   {}", self.elapsed);
         let workers = format!(
@@ -49,7 +58,14 @@ impl Frame<'_> {
             if c.width >= 76 {
                 line.put(FAINT, concat!("  v", env!("CARGO_PKG_VERSION")));
             }
-            line.put(STRONG, if driver { "   RUN" } else { "   WATCH" });
+            line.put(
+                STRONG,
+                match role {
+                    ScreenMode::Run => "   RUN",
+                    ScreenMode::Resume => "   RESUME",
+                    ScreenMode::Watch => "   WATCH",
+                },
+            );
         };
         let place = |line: &mut Line| {
             line.put(PLAIN, project);
@@ -598,7 +614,7 @@ impl Browser {
         };
         // Small screens keep the graph and drop the tabs: the page title and
         // the keys below still tell where the user is.
-        let mut lines = frame.header(self.driver, &self.graphs, size);
+        let mut lines = frame.header(self.role, &self.graphs, size);
         if size != Size::Small {
             lines.extend(frame.tabs(self));
         }
@@ -615,8 +631,7 @@ impl Browser {
         } else if let Page::Session(view) = &mut self.page {
             view.render(&frame, space, id, open, &self.selected, &mut self.scroll)
         } else {
-            let (title, note, items) = self.page_items(&frame, id, open);
-            let rows = pages::paint(&items, c);
+            let (title, note, rows) = self.page_rows(&frame, open);
             let count = space.saturating_sub(2);
             self.scroll = self.scroll.min(rows.len().saturating_sub(count));
 
@@ -852,7 +867,7 @@ impl Browser {
 
     fn notice(&self, frame: &Frame) -> Option<(&'static str, String)> {
         let s = frame.s;
-        if self.driver && !s.state.begun() {
+        if self.role != ScreenMode::Watch && !s.state.begun() {
             return Some((GOLD, "Программы могут изменять файлы проекта".into()));
         }
         if let Some(message) = &self.message {
@@ -873,6 +888,17 @@ impl Browser {
         if !frame.writable {
             return Some((MUTED, "Только чтение вне каталога проекта".into()));
         }
+        if !frame.live
+            && frame
+                .status
+                .progress
+                .node_id
+                .as_ref()
+                .is_some_and(|id| s.state.verifying(id))
+            && let Some(args) = &frame.status.advice.next_step
+        {
+            return Some((GOLD, format!("После сверки → ap {}", args.join(" "))));
+        }
         if frame.kind() == Kind::Paused {
             let text = if frame.live {
                 "Пауза  ·  p продолжить"
@@ -892,6 +918,7 @@ impl Browser {
         let s = frame.s;
         let mut line = c.line();
         line.spaces(2);
+        let mut lines = Vec::new();
 
         use crate::cli::keys::*;
         if let Some(prompt) = &self.prompt {
@@ -922,6 +949,15 @@ impl Browser {
             let mut keys = match &self.page {
                 Page::Queue if self.graphs.is_empty() => Vec::new(),
                 Page::Queue => vec![SELECT.hint(), OPEN.hint()],
+                Page::Plan { expanded } => vec![
+                    if *expanded {
+                        (PLAN_DETAILS.0, "Кратко")
+                    } else {
+                        PLAN_DETAILS.hint()
+                    },
+                    (SELECT.0, "Прокрутка"),
+                    BACK.hint(),
+                ],
                 Page::Graph => {
                     let group = !self.selected.is_empty() && s.plan.is_call(&self.selected);
                     let mut keys = vec![
@@ -937,13 +973,24 @@ impl Browser {
                 Page::Session(_) if s.state.latest(&self.selected).is_none() => {
                     vec![(BACK.0, GRAPH.1), (SELECT.0, "Прокрутка"), DETAILS.hint()]
                 }
-                Page::Session(_) => vec![
-                    PREVIOUS.hint(),
-                    FOLLOW.hint(),
-                    (SELECT.0, "Прокрутка"),
-                    (BACK.0, GRAPH.1),
-                    DETAILS.hint(),
-                ],
+                Page::Session(view) => {
+                    let mut keys = Vec::new();
+                    if let Some(expanded) = view.tools_expanded() {
+                        keys.push(if expanded {
+                            (TOOLS.0, "Свернуть")
+                        } else {
+                            TOOLS.hint()
+                        });
+                    }
+                    keys.extend([
+                        PREVIOUS.hint(),
+                        FOLLOW.hint(),
+                        (SELECT.0, "Прокрутка"),
+                        (BACK.0, GRAPH.1),
+                        DETAILS.hint(),
+                    ]);
+                    keys
+                }
                 Page::Question(Some(key)) => {
                     let mut keys = match s.show(key) {
                         Some(_) if !frame.writable => Vec::new(),
@@ -975,20 +1022,26 @@ impl Browser {
             if frame.writable {
                 keys.push(COMMAND.hint());
             }
-            if self.driver {
+            if self.role != ScreenMode::Watch {
                 keys.push(STOP.hint());
             }
 
-            let (leave, quit) = if self.driver {
+            let (leave, quit) = if self.role != ScreenMode::Watch {
                 DETACH.hint()
             } else {
                 CLOSE.hint()
             };
-            let notice = self.notice(frame);
+            let mut notice = self.notice(frame);
             if let Some((tone, text)) = &notice
-                && (text.contains('\n') || text.width() + 4 > line.left)
+                && (text.contains('\n')
+                    || text.width() + 4 > line.left
+                    || gap && text.width() > line.left / 2)
             {
-                return pages::paint(&[Item::Text(tone, text.clone())], c);
+                lines = pages::paint(&[Item::Text(tone, text.clone())], c);
+                if !gap {
+                    return lines;
+                }
+                notice = None;
             }
 
             let reserve = notice.as_ref().map_or(0, |(_, text)| text.width() + 4);
@@ -1020,20 +1073,20 @@ impl Browser {
         {
             let mut warning = c.line();
             warning.put(GOLD, "  :add может сразу выдать работу без run");
-            vec![warning.finish(), line.finish()]
-        } else if gap {
-            vec![String::new(), line.finish()]
-        } else {
-            vec![line.finish()]
+            lines.push(warning.finish());
+        } else if gap && lines.is_empty() {
+            lines.push(String::new());
         }
+        lines.push(line.finish());
+        lines
     }
 
-    fn page_items(&self, frame: &Frame, run: &str, open: Open) -> (String, String, Vec<Item>) {
+    fn page_rows(&self, frame: &Frame, open: Open) -> (String, String, Vec<String>) {
         let s = frame.s;
         let node = &self.selected;
-        match &self.page {
+        let (title, note, items) = match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
-            Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame, run)),
+            Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame)),
             Page::Preview(text, ..) => (
                 "Предпросмотр".into(),
                 format!(
@@ -1054,11 +1107,10 @@ impl Browser {
                     Item::Text(MUTED, format!("{}  назад", crate::cli::keys::BACK.0)),
                 ],
             ),
-            Page::Plan => (
-                "Полный план".into(),
-                s.plan.workflow.clone(),
-                pages::plan_items(frame, run),
-            ),
+            Page::Plan { expanded } => {
+                let layout = self.plan.get_or_init(|| super::plan::Layout::new(s));
+                return super::plan::page(frame, layout, &self.graphs, node, *expanded);
+            }
             Page::Details => (
                 label(s, node, frame.heading),
                 String::new(),
@@ -1067,7 +1119,11 @@ impl Browser {
             Page::Help => (
                 "Клавиши".into(),
                 String::new(),
-                pages::help(self.driver, s.plan.queue.is_some(), frame.writable),
+                pages::help(
+                    self.role != ScreenMode::Watch,
+                    s.plan.queue.is_some(),
+                    frame.writable,
+                ),
             ),
             Page::Question(Some(key)) => pages::question(frame, key),
             Page::Question(None) => (
@@ -1075,6 +1131,7 @@ impl Browser {
                 String::new(),
                 vec![Item::Text(MUTED, "Нет открытых запросов".into())],
             ),
-        }
+        };
+        (title, note, pages::paint(&items, frame.canvas))
     }
 }
