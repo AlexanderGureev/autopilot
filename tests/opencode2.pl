@@ -22,14 +22,14 @@ my $mode = -f "mode" ? read_file("mode") : "";
 my $command = $ARGV[0];
 mark("invoked",join(" ",@ARGV));
 if ($ARGV[-1] eq "--help") {
-    if ($command eq "run") {
+    if (join(" ",@ARGV) eq "run --help") {
         print <<'HELP';
   --session, -s string      Session ID
   --model, -m string        Model to use
   --format choice           Output format (choices: default, json)
   --server string           Server URL
 HELP
-    } elsif ($command eq "serve") {
+    } elsif (join(" ",@ARGV) eq "serve --help") {
         print "  --hostname string\n  --port integer\n  --stdio\n";
     } elsif (join(" ",@ARGV) eq "session export --help") {
         print "session export [<session>]\n  --server string\n";

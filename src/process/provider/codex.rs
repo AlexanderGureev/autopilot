@@ -1,6 +1,6 @@
 use super::{
-    Activity, Adapter, CallId, Command, File, Invocation, Map, Path, Reply, Value, events, help,
-    io, reply, schema, supports, visible_message,
+    Activity, Adapter, AgentSettings, CallId, Command, File, Invocation, Map, Path, Reply, Value,
+    events, help, io, reply, schema, supports, visible_message,
 };
 use crate::app::protocol;
 
@@ -9,6 +9,30 @@ pub(crate) struct Codex;
 impl Adapter for Codex {
     fn program(&self) -> &'static str {
         "codex"
+    }
+
+    fn declaration(&self, settings: &AgentSettings) -> Result<(), String> {
+        super::check_args(settings, |name| {
+            matches!(
+                name,
+                "resume"
+                    | "fork"
+                    | "review"
+                    | "help"
+                    | "--last"
+                    | "--all"
+                    | "--ephemeral"
+                    | "--json"
+                    | "--experimental-json"
+                    | "--output-schema"
+                    | "--skip-git-repo-check"
+                    | "--trust"
+                    | "--model"
+                    | "--config"
+                    | "--cd"
+                    | "--worktree"
+            ) || super::reserved_short(name, &['m', 'c', 'C'])
+        })
     }
 
     fn arguments(
@@ -22,6 +46,7 @@ impl Adapter for Codex {
         serde_json::to_writer(File::create_new(&path)?, &schema(outputs))?;
 
         cmd.args(["exec", "--json", "--output-schema"]).arg(path);
+        cmd.args(call.settings.args.iter().flatten());
         if call.session.is_some() {
             cmd.arg("resume");
         }

@@ -1,6 +1,6 @@
 use super::{
-    Activity, Adapter, CallId, Command, File, Invocation, Map, Path, Reply, Value, event_lines,
-    help, io, json, protocol, schema, session_id, strict_reply, supports,
+    Activity, Adapter, AgentSettings, CallId, Command, File, Invocation, Map, Path, Reply, Value,
+    event_lines, help, io, json, protocol, schema, session_id, strict_reply, supports,
 };
 
 pub(crate) struct Agy;
@@ -18,6 +18,41 @@ fn options(call: &Invocation) -> impl Iterator<Item = (&'static str, &str)> {
 impl Adapter for Agy {
     fn program(&self) -> &'static str {
         "agy"
+    }
+
+    fn declaration(&self, settings: &AgentSettings) -> Result<(), String> {
+        super::check_args(settings, |name| {
+            // Antigravity treats both prefixes as long options, including single letters.
+            name.strip_prefix("--")
+                .or_else(|| name.strip_prefix('-'))
+                .is_some_and(|name| {
+                    matches!(
+                        name,
+                        "help"
+                            | "h"
+                            | "version"
+                            | "v"
+                            | "V"
+                            | "server"
+                            | "no-server"
+                            | "input-format"
+                            | "output-format"
+                            | "json-schema"
+                            | "model"
+                            | "effort"
+                            | "conversation"
+                            | "resume"
+                            | "r"
+                            | "continue"
+                            | "c"
+                            | "print"
+                            | "p"
+                            | "prompt"
+                            | "prompt-interactive"
+                            | "i"
+                    )
+                })
+        })
     }
 
     fn arguments(
@@ -39,6 +74,7 @@ impl Adapter for Agy {
         for (flag, value) in options(call) {
             cmd.arg(flag).arg(value);
         }
+        cmd.args(call.settings.args.iter().flatten());
         Ok(())
     }
 

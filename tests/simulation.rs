@@ -260,6 +260,8 @@ fn guide() {
         for key in [
             "data.files",
             "data.nodes",
+            "args = []",
+            "--dangerously-skip-permissions",
             "get operations",
             "get workflows",
             "get simulate",
@@ -874,11 +876,11 @@ fn development_project() -> String {
     include_str!("../examples/development/autopilot.toml")
         .replace(
             "[implementation]",
-            "[implementation]\nmodel='writer'\neffort='medium'",
+            "[implementation]\nmodel='writer'\neffort='medium'\nargs=['--writer']",
         )
         .replace(
             "[operations.\"project.resolve@1\"]",
-            "[operations.\"project.resolve@1\"]\nmodel='resolver'\neffort='deep'",
+            "[operations.\"project.resolve@1\"]\nmodel='resolver'\neffort='deep'\nargs=['--resolve']",
         )
 }
 
@@ -889,7 +891,9 @@ fn queue_guide() {
     dir.write("autopilot.toml", &project);
     let get = |topic: &str, name: &str| dir.cli(&["get", topic, name], 0)["data"].clone();
     for op in ["spec.author@1", "prompt.author@1"] {
-        settings(&get("operations", op), Some("writer"), Some("medium"));
+        let card = get("operations", op);
+        settings(&card, Some("writer"), Some("medium"));
+        assert_eq!(card["args"], json!(["--writer"]));
     }
     assert_eq!(
         get("workflows", "implement")["example"],
@@ -983,20 +987,7 @@ fn schemas() {
     assert_eq!(schemas["version"], 2);
 
     let guide = include_str!("../docs/guide.md");
-    for (heading, name, executor, model) in [
-        (
-            "#### Модель и уровень рассуждения",
-            "reviews",
-            "codex",
-            "gpt-5.4",
-        ),
-        (
-            "#### OpenCode 2",
-            "opencode-review",
-            "opencode2",
-            "acme/review",
-        ),
-    ] {
+    let example = |heading: &str, name: &str| {
         let dir = Sandbox::new();
         let guide = guide.split_once(heading).unwrap().1;
         for (file, schema) in [
@@ -1012,6 +1003,48 @@ fn schemas() {
             );
             dir.write(file, source);
         }
+        dir
+    };
+    let review = example("#### Дополнительные аргументы агента", "review");
+    let card = review.cli(&["get", "operations", "review@1"], 0);
+    validate(
+        &review.cli(&["get", "get"], 0)["data"]["resultSchema"],
+        &card,
+    );
+    let expected = json!([
+        "--settings",
+        r#"{"permissions":{"allow":["read_file(/tmp/report data)"]}}"#
+    ]);
+    assert_eq!(card["data"]["args"], expected);
+    let plan = review.cli(&["plan", "--workflow", "review"], 0);
+    validate(&help["data"]["resultSchema"], &plan);
+    let data = &plan["data"];
+    assert_eq!(data["definitions"]["review@1"]["args"], expected);
+    assert_eq!(data["nodes"]["withAccess"]["args"], expected);
+    assert_eq!(data["nodes"]["plain"]["args"], json!([]));
+    let simulated = review.cli(&["simulate", "--workflow", "review"], 3);
+    assert_eq!(simulated["data"]["plan"], *data);
+    let action = &simulated["data"]["waitingFor"]["action"];
+    assert_eq!(
+        action["assignment"]["operation"]["args"],
+        data["nodes"][action["nodeId"].as_str().unwrap()]["args"]
+    );
+
+    for (heading, name, executor, model) in [
+        (
+            "#### Модель и уровень рассуждения",
+            "reviews",
+            "codex",
+            "gpt-5.4",
+        ),
+        (
+            "#### OpenCode 2",
+            "opencode-review",
+            "opencode2",
+            "acme/review",
+        ),
+    ] {
+        let dir = example(heading, name);
         let card = ["get", "operations", "review@1"];
         settings(&dir.cli(&card, 0)["data"], Some(model), Some("medium"));
         let text = dir.start(&card).wait(0);
@@ -1109,7 +1142,10 @@ fn agent_settings() {
     let mut project = "version=2\n".to_owned();
     let mut workflow = "version=1\n".to_owned();
     for (op, defaults) in [
-        ("both", "model='gpt-5.4'\neffort='medium'"),
+        (
+            "both",
+            "model='gpt-5.4'\neffort='medium'\nargs=['--first','value']",
+        ),
         ("bare", ""),
         ("model", "model='MiXeD'"),
         ("effort", "effort='Level'"),
@@ -1120,8 +1156,18 @@ fn agent_settings() {
     }
     let calls = [
         ("both", "", Some("gpt-5.4"), Some("medium")),
-        ("both", "effort='high'", Some("gpt-5.4"), Some("high")),
-        ("both", "model='other'", Some("other"), Some("medium")),
+        (
+            "both",
+            "effort='high'\nargs=[]",
+            Some("gpt-5.4"),
+            Some("high"),
+        ),
+        (
+            "both",
+            "model='other'\nargs=['--new']",
+            Some("other"),
+            Some("medium"),
+        ),
         (
             "both",
             "model='other'\neffort='low'",
@@ -1148,6 +1194,12 @@ fn agent_settings() {
     let mut example = toml::from_str::<serde_json::Value>(&workflow).unwrap();
     let validator = jsonschema::validator_for(&schemas["workflow"]).unwrap();
     assert!(validator.is_valid(&example));
+    for bad in [json!(false), json!([1]), json!(["x\0y"]), json!(null)] {
+        example["nodes"][0]["args"] = bad;
+        assert!(!validator.is_valid(&example));
+    }
+    example["nodes"][0]["args"] = json!([]);
+    assert!(validator.is_valid(&example));
     example["nodes"][0]["model"] = json!("A\u{2005}B");
     assert!(!validator.is_valid(&example));
     for (i, (_, _, model, effort)) in calls.into_iter().enumerate() {
@@ -1156,6 +1208,70 @@ fn agent_settings() {
     let defs = &plan["data"]["definitions"];
     settings(&defs["both@1"], Some("gpt-5.4"), Some("medium"));
     settings(&defs["bare@1"], None, None);
+    assert_eq!(defs["both@1"]["args"], json!(["--first", "value"]));
+    assert!(defs["bare@1"].get("args").is_none());
+
+    dir.write(
+        "autopilot.toml",
+        &format!("{project}[operations.'nested@1']\nkind='workflow'\nworkflow='graph'"),
+    );
+    dir.write(
+        "workflows/outer.toml",
+        "version=1\n[[nodes]]\nid='call'\nuses='nested@1'",
+    );
+    let outer = dir.cli(&["plan", "--workflow", "outer"], 0);
+    for (data, prefix) in [(&plan["data"], ""), (&outer["data"], "call/")] {
+        let node = |id| &data["nodes"][format!("{prefix}n{id}")];
+        assert_eq!(node(0)["args"], defs["both@1"]["args"]);
+        assert_eq!(node(1)["args"], json!([]));
+        assert_eq!(node(2)["args"], json!(["--new"]));
+        assert!(node(4).get("args").is_none());
+    }
+
+    let args = json!([
+        "-print-timeout",
+        "--opt=--model",
+        r#"{"key":"--prompt"}"#,
+        "два слова",
+        "",
+        "</summary>&\n\t\u{1b}\u{7f}\u{202e}"
+    ]);
+    let project = format!(
+        "version=2\n[operations.'ask@1']\nkind='agent'\nexecutor='agy'\nskill='ask'\nargs={args}"
+    )
+    .replace('\u{7f}', "\\u007f");
+    let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
+    dir.write("autopilot.toml", &project);
+    dir.write("workflows/graph.toml", graph);
+    dir.write("workflows/outer.toml", graph);
+    let card = ["get", "operations", "ask@1"];
+    assert_eq!(dir.cli(&card, 0)["data"]["args"], args);
+    assert_eq!(dir.cli(PLAN, 0)["data"]["nodes"]["ask"]["args"], args);
+    let graph_view = ["plan", "--workflow", "graph", "--graph"];
+    for command in [&card[..], PLAN, &graph_view] {
+        let text = dir.start(command).wait(0);
+        let line = text
+            .lines()
+            .find(|line| line.contains("[\"-print-timeout"))
+            .unwrap();
+        let list = &line[line.find('[').unwrap()..=line.find("\"]").unwrap() + 1];
+        assert!(!list.contains(['<', '&', '\u{202e}']) && !list.contains(char::is_control));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(list).unwrap(),
+            args
+        );
+        if command != card {
+            assert!(text.contains("расширять полномочия"), "{text}");
+        }
+    }
+    dir.write("workflows/graph.toml", &format!("{graph}\nargs=[]"));
+    for command in [PLAN, &graph_view] {
+        let text = dir.start(command).wait(0);
+        assert!(
+            text.contains("args = []") && !text.contains("расширять полномочия"),
+            "{text}"
+        );
+    }
 }
 
 fn invalid_agent_settings() {
@@ -1180,10 +1296,89 @@ skill="ask"
         } else {
             "autopilot.toml"
         };
+        assert!(!message.contains("private"), "{message}");
         for part in [file, location, field, reason] {
             assert!(message.contains(part), "expected {part} in {message}");
         }
     };
+    reject(
+        &format!("{project}args=false"),
+        graph,
+        "ask@1",
+        "args",
+        "sequence",
+    );
+    for (bad, reason) in [
+        ("1", "string"),
+        (r#""a\u0000b""#, "NUL"),
+        ("'-'", "reserved"),
+        ("'--'", "reserved"),
+        ("'--help'", "reserved"),
+        ("'-V'", "reserved"),
+    ] {
+        reject(
+            project,
+            &format!("{graph}\nargs=['private',{bad}]"),
+            "request",
+            "args[1]",
+            reason,
+        );
+    }
+    for (executor, flags) in [
+        (
+            "codex",
+            &[
+                "resume",
+                "--experimental-json",
+                "--ephemeral",
+                "--trust",
+                "--json=true",
+                "-mVALUE",
+                "-cKEY=VALUE",
+                "-hVALUE",
+            ][..],
+        ),
+        (
+            "claude",
+            &[
+                "--output-format=json",
+                "-rID",
+                "--no-session-persistence",
+                "-Vx",
+            ],
+        ),
+        ("agy", &["-prompt=question", "--conversation", "-c", "--p"]),
+        (
+            "opencode2",
+            &["--server=url", "-sID", "--standalone", "-vVALUE"],
+        ),
+    ] {
+        for flag in flags {
+            let declaration = project.replace("codex", executor);
+            reject(
+                &format!("{declaration}args=['private','{flag}']"),
+                &format!("{graph}\nargs=[]"),
+                "ask@1",
+                "args[1]",
+                "reserved",
+            );
+        }
+    }
+    reject(
+        &format!("{project}[implementation]\nexecutor='claude'\nargs=['-p']"),
+        graph,
+        "implementation",
+        "args[0]",
+        "reserved",
+    );
+    reject(
+        project,
+        &format!("{graph}\nargs=['--all']"),
+        "request",
+        "args[0]",
+        "reserved",
+    );
+
     for (value, reason) in [
         ("''", "nonempty"),
         ("'-flag'", "leading"),
@@ -1228,6 +1423,22 @@ skill="ask"
     ] {
         let other = format!("{project}[operations.'other@1']\nkind='{kind}'\n{extra}");
         reject(
+            &format!("{other}\nargs=[]"),
+            graph,
+            "other@1",
+            "args",
+            "unknown field",
+        );
+        reject(
+            &other,
+            &graph
+                .replace("ask@1", "other@1")
+                .replace("model='override'", "args=[]"),
+            "request",
+            "args",
+            "agent",
+        );
+        reject(
             &format!("{other}\neffort='high'"),
             graph,
             "other@1",
@@ -1248,6 +1459,15 @@ skill="ask"
         "git.candidate@1",
         "git.deliver@1",
     ] {
+        reject(
+            project,
+            &graph
+                .replace("ask@1", uses)
+                .replace("model='override'", "args=[]"),
+            "request",
+            "args",
+            "agent",
+        );
         reject(
             project,
             &graph.replace("ask@1", uses),
@@ -2987,7 +3207,10 @@ fn queue_scope() {
     let workflow = fs::read_to_string(dir.root.path().join(heavy))
         .unwrap()
         .replace("id = \"impl\"", "id = \"impl\"\neffort='high'")
-        .replace("id = \"candidate\"", "id = \"candidate\"\nmodel='custom'");
+        .replace(
+            "id = \"candidate\"",
+            "id = \"candidate\"\nmodel='custom'\nargs=['--custom']",
+        );
     dir.write(heavy, &workflow);
     fs::create_dir(dir.root.path().join("no-tools")).unwrap();
     dir.write(
@@ -3043,6 +3266,23 @@ elsif($args!~/diff|ls-files/){die $args}
     let card = dir.cli(&["get", "operations", "spec.author@1"], 0);
     assert_eq!(card["data"]["executor"], "opencode2");
     let add = ["add", "001", "--workflow", "implement-heavy", "--dry-run"];
+    let queue = dir.cli(&["queue"], 0);
+    dir.write(heavy, &workflow.replace("--custom", "--server=url"));
+    let invalid = dir.cli(&add, 2);
+    assert_eq!(invalid["error"]["code"], "invalid_project");
+    assert_eq!(
+        invalid["error"],
+        dir.cli(
+            &["plan", "--workflow", "report", "--input", "topic=text"],
+            2
+        )["error"]
+    );
+    let message = invalid["error"]["message"].as_str().unwrap();
+    for part in ["implement-heavy.toml", "candidate", "args[0]"] {
+        assert!(message.contains(part), "{message}");
+    }
+    dir.write(heavy, &workflow.replace("model='custom'", ""));
+    assert_eq!(dir.cli(&["queue"], 0), queue);
     let refusal = dir.cli(&add, 2);
     assert_eq!(refusal["error"]["code"], "invalid_project");
     let message = refusal["error"]["message"].as_str().unwrap();
@@ -3098,6 +3338,23 @@ id="audit""#)
         Some("custom"),
         Some("deep"),
     );
+    assert_eq!(
+        checked["definitions"]["project.resolve@1"]["args"],
+        json!(["--resolve"])
+    );
+    assert_eq!(
+        checked["nodes"]["J1/candidate"]["args"],
+        json!(["--custom"])
+    );
+    assert_eq!(checked["nodes"]["J1/impl"]["args"], json!(["--writer"]));
+    dir.write(
+        heavy,
+        &workflow
+            .replace("['--custom']", "[]")
+            .replace("effort='high'", "effort='high'\nargs=[]"),
+    );
+    assert!(!dir.start(&add).wait(0).contains("расширять полномочия"));
+    dir.write(heavy, &workflow);
     dir.write("autopilot.toml", &project);
     let listing = dir.cli(&["available"], 0);
     validate(
@@ -3130,6 +3387,7 @@ id="audit""#)
     for part in [
         "refs/heads/main",
         "0 → 4",
+        "расширять полномочия",
         "J1",
         "001",
         "task",
@@ -3151,6 +3409,7 @@ id="audit""#)
     let author = &preview["data"]["plan"]["nodes"]["J1/impl"];
     assert_eq!(author["uses"], "prompt.author@1");
     settings(author, Some("writer"), Some("medium"));
+    assert_eq!(author["args"], json!(["--writer"]));
     let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
     validate(
         &dir.cli(&["get", "add"], 0)["data"]["resultSchema"],
@@ -3173,6 +3432,7 @@ id="audit""#)
         ])
         .wait(0);
     assert!(replacement.contains("Замена  J1") && replacement.contains("implement-heavy"));
+    assert!(replacement.contains("расширять полномочия"));
     let (_, refusal) = dir
         .start(&["add", "001", "--replace", "--after", "J1"])
         .streams(2);
@@ -3190,6 +3450,7 @@ id="audit""#)
         ])
         .wait(0);
     assert!(report.contains("ручная задача") && report.contains("зависимости J1"));
+    assert!(!report.contains("расширять полномочия"));
     assert_eq!(dir.cli(&["queue"], 0), before);
     let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);
     assert_eq!(err["error"]["code"], "invalid_request");
@@ -3302,7 +3563,8 @@ id="audit""#)
             line.contains("возможное исправление интеграции")
                 && line.contains("codex")
                 && line.contains("model = custom")
-                && line.contains("effort = deep"),
+                && line.contains("effort = deep")
+                && line.contains(r#"args = ["--custom"]"#),
             "{line}"
         );
         assert!(!text.contains("model = resolver"));

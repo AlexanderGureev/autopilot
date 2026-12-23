@@ -1,7 +1,7 @@
 use super::message;
 use super::{
-    Activity, Adapter, CallId, Command, File, Invocation, Map, Path, Reply, Value, events, help,
-    io, reply, schema, supports, visible_message,
+    Activity, Adapter, AgentSettings, CallId, Command, File, Invocation, Map, Path, Reply, Value,
+    events, help, io, reply, schema, supports, visible_message,
 };
 
 pub(crate) struct Claude;
@@ -49,6 +49,27 @@ impl Adapter for Claude {
         }
     }
 
+    fn declaration(&self, settings: &AgentSettings) -> Result<(), String> {
+        super::check_args(settings, |name| {
+            matches!(
+                name,
+                "--print"
+                    | "--input-format"
+                    | "--output-format"
+                    | "--verbose"
+                    | "--json-schema"
+                    | "--model"
+                    | "--effort"
+                    | "--resume"
+                    | "--continue"
+                    | "--session-id"
+                    | "--fork-session"
+                    | "--no-session-persistence"
+                    | "--worktree"
+            ) || super::reserved_short(name, &['p', 'r', 'c', 'w'])
+        })
+    }
+
     fn arguments(
         &self,
         cmd: &mut Command,
@@ -73,6 +94,7 @@ impl Adapter for Claude {
         if let Some(session) = &call.session {
             cmd.arg("--resume").arg(session);
         }
+        cmd.args(call.settings.args.iter().flatten());
         Ok(())
     }
 

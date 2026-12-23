@@ -452,18 +452,25 @@ impl Catalog {
                 .and_then(|role| role.agent(self.config.integration.as_ref()))
                 .map_or(&def.operation, |key| &self.definitions[key].operation);
             if let Operation::Agent { settings, .. } = operation {
-                let AgentSettings { model, effort } = &node.settings;
+                let AgentSettings {
+                    model,
+                    effort,
+                    args,
+                } = &node.settings;
                 agents.insert(
                     id.clone(),
                     AgentSettings {
                         model: model.as_ref().or(settings.model.as_ref()).cloned(),
                         effort: effort.as_ref().or(settings.effort.as_ref()).cloned(),
+                        args: args.as_ref().or(settings.args.as_ref()).cloned(),
                     },
                 );
             } else if node.settings.model.is_some() {
                 return Err(format!("{id}.model requires an agent").into());
             } else if node.settings.effort.is_some() {
                 return Err(format!("{id}.effort requires an agent").into());
+            } else if node.settings.args.is_some() {
+                return Err(format!("{id}.args requires an agent").into());
             }
 
             if let Some(value) = &node.timeout {

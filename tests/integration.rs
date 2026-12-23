@@ -547,6 +547,7 @@ maxParallel=2
 kind="agent"
 executor="codex"
 model='literal/$name'
+args=["--sandbox", "read-only", "--extra", "", "two words", "--extra", "$HOME $(echo *) ' \" ; \\"]
 instruction="ask"
 [operations."b@1"]
 kind="agent"
@@ -566,6 +567,7 @@ effort='hi"gh\tail'
 id="two"
 uses="b@1"
 model='other;model'
+args=["--extra", "claude only"]
 "#,
     );
 
@@ -582,15 +584,17 @@ model='other;model'
             && pending.contains("Открытых вопросов: 2")
     );
     assert!(pending.contains(id) && !pending.contains("history"));
-    dir.write(
-        "autopilot.toml",
-        &project
+    for modified in [
+        project
             .replace("literal/$name", "changed")
             .replace("future-level", "changed"),
-    );
-    let conflict = dir.cli(&["run", "--workflow", "two"], 2);
-    assert_eq!(conflict["error"]["code"], "invalid_request");
-    assert!(conflict["error"]["message"].as_str().unwrap().contains(id));
+        project.replace("read-only", "changed"),
+    ] {
+        dir.write("autopilot.toml", &modified);
+        let conflict = dir.cli(&["run", "--workflow", "two"], 2);
+        assert_eq!(conflict["error"]["code"], "invalid_request");
+        assert!(conflict["error"]["message"].as_str().unwrap().contains(id));
+    }
 
     let inbox = dir.cli(&["inbox", "--run", id], 0);
     let requests = inbox["data"].as_array().unwrap();
@@ -730,7 +734,7 @@ open my $f, ">>", "starts" or die;
 print $f encode_json(\@ARGV), "\n";
 close $f or die;
 my $q=decode_json(do {local $/;<STDIN>})->{request};
-exit 23 if $q->{nodeId} eq "reject";
+exit 23 if grep { $_ eq "--unsupported" } @ARGV;
 if ($q->{nodeId} eq "failed") {
     print encode_json($_),"\n" for
         {type=>"thread.started",thread_id=>"review"},
@@ -821,7 +825,12 @@ print encode_json($_),"\n" for
     );
 
     install("codex", program);
-    let rejected = run("reject", "codex", "effort='future-level'", 1);
+    let rejected = run(
+        "reject",
+        "codex",
+        "effort='future-level'\nargs=['--unsupported']",
+        1,
+    );
     let reason = &rejected["data"]["state"]["nodes"]["reject"]["reason"];
     assert!(reason.as_str().unwrap().contains("23"), "{reason}");
     let calls = starts();
@@ -829,6 +838,7 @@ print encode_json($_),"\n" for
     assert_eq!(
         &calls[2].as_array().unwrap()[4..],
         &[
+            json!("--unsupported"),
             json!("-c"),
             json!(r#"model_reasoning_effort="future-level""#),
             json!("-")
@@ -879,6 +889,7 @@ maxParallel=4
 kind="agent"
 executor="agy"
 model='literal/$name'
+args=["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}', "--dangerously-skip-permissions"]
 instruction="hidden-assignment"
 inputs.topic={type="string"}
 outputs.text={type="string",description="hidden-description"}
@@ -954,6 +965,10 @@ inputs.topic={value="hidden-input \"A\"\nB"}
     for (i, call) in calls.iter().enumerate() {
         let task = &call["task"];
         assert_eq!(task["assignment"]["instruction"], "hidden-assignment");
+        assert!(
+            !task.to_string().contains("--settings")
+                && !task.to_string().contains("--dangerously-skip-permissions")
+        );
         assert_eq!(
             task["outputs"]["text"],
             json!({"type":"string","description":"hidden-description"})
@@ -1001,6 +1016,13 @@ inputs.topic={value="hidden-input \"A\"\nB"}
             assert_eq!(q["answer"], answer);
             args.extend(["--conversation", "chat-ask"]);
         }
+        let extra = [
+            "--settings",
+            r#"{"permissions":{"allow":["read_file(/tmp/report data)"]}}"#,
+            "--dangerously-skip-permissions",
+        ];
+        assert_eq!([&first, &second][i]["executor"]["args"], json!(extra));
+        args.extend(extra);
         assert_eq!(argv, &args);
     }
 
@@ -1147,6 +1169,7 @@ kind="agent"
 executor="opencode2"
 model="acme/review"
 effort="medium"
+args=["--extra","run only"]
 instruction="review"
 inputs.topic={type="string"}
 outputs.text={type="string"}
@@ -1238,6 +1261,7 @@ fn open_code_turns() {
         let task = &call["task"];
         let request = &task["request"];
         assert_eq!(task["assignment"]["instruction"], "review");
+        assert!(!task.to_string().contains("--extra"));
         assert!(
             task["protocol"]
                 .as_str()
@@ -1270,6 +1294,8 @@ fn open_code_turns() {
             "json",
             "--model",
             "acme/review#high",
+            "--extra",
+            "run only",
         ];
         let info = dir.cli(&["inspect", "--run", id, "--attempt", &key], 0)["data"].take();
         assert_eq!(

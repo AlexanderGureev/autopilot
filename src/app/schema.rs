@@ -75,6 +75,10 @@ pub(crate) fn result(command: &str) -> Option<Value> {
         "plan" => json!(generator.subschema_for::<Plan>()),
         "get" => json!({
             "type":["string","array","object"],
+            "allOf":[{
+                "if":{"type":"object","required":["kind"],"properties":{"kind":{"const":"agent"}}},
+                "then":generator.subschema_for::<super::AgentSettings>()
+            }],
             "if":{"type":"object","required":["direct"]},
             "then":{
                 "required":["name","version","inputs","outputs","uses","nodes","example"],

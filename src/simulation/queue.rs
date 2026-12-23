@@ -1429,11 +1429,11 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
     let project = PROJECT
         .replace(
             "[implementation]",
-            "[implementation]\nmodel='writer'\neffort='medium'",
+            "[implementation]\nmodel='writer'\neffort='medium'\nargs=['--author']",
         )
         .replace(
             "[operations.\"project.resolve@1\"]",
-            "[operations.\"project.resolve@1\"]\nmodel='merger'\neffort='high'",
+            "[operations.\"project.resolve@1\"]\nmodel='merger'\neffort='high'\nargs=['--resolver']",
         );
     for mode in [
         "direct",
@@ -1458,7 +1458,10 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
         let job = if mode == "question" {
             files.insert(
                 "implement-heavy".into(),
-                HEAVY.replace("id = \"candidate\"", "id = \"candidate\"\nmodel='custom'"),
+                HEAVY.replace(
+                    "id = \"candidate\"",
+                    "id = \"candidate\"\nmodel='custom'\nargs=['--custom']",
+                ),
             );
             heavy()
         } else {
@@ -1473,6 +1476,7 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
                 node["planned"]["uses"] == "git.candidate@1"
                     && node["planned"]["model"] == "custom"
                     && node["planned"]["effort"] == "high"
+                    && node["planned"]["args"] == json!(["--custom"])
                     && node["executor"] == json!({"kind":"local"}),
                 "unissued candidate",
             )?;
@@ -1542,13 +1546,17 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
         if mode == "conflict" {
             let author = json!(actions(&s, Author)[0].assignment.operation);
             ensure(
-                author["model"] == "writer" && author["effort"] == "medium",
+                author["model"] == "writer"
+                    && author["effort"] == "medium"
+                    && author["args"] == json!(["--author"]),
                 "author settings",
             )?;
             for action in actions(&s, Resolve) {
                 let agent = json!(action.assignment.operation);
                 ensure(
-                    agent["model"] == "merger" && agent["effort"] == "high",
+                    agent["model"] == "merger"
+                        && agent["effort"] == "high"
+                        && agent["args"] == json!(["--resolver"]),
                     "resolver settings",
                 )?;
             }
@@ -1637,6 +1645,7 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
                     agent["kind"] == "agent"
                         && agent["model"] == "custom"
                         && agent["effort"] == "high"
+                        && agent["args"] == json!(["--custom"])
                         && node["nodes"]["J1/candidate"]["executor"] == agent,
                     "wrong conflict executor",
                 )?;
@@ -1689,6 +1698,7 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
                                 ensure(
                                     executor.get("model").is_none()
                                         && executor.get("effort").is_none()
+                                        && executor.get("args").is_none()
                                         && executor["kind"] != "agent",
                                     "resolver leaked to another phase",
                                 )?;

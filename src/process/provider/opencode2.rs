@@ -25,7 +25,19 @@ impl Adapter for OpenCode {
         if settings.effort.as_ref().is_some_and(|s| s.contains('#')) {
             return Err("effort cannot contain '#'".into());
         }
-        Ok(())
+        super::check_args(settings, |name| {
+            matches!(
+                name,
+                "--server"
+                    | "--standalone"
+                    | "--format"
+                    | "--session"
+                    | "--continue"
+                    | "--fork"
+                    | "--model"
+                    | "--worktree"
+            ) || super::reserved_short(name, &['s', 'c', 'm', 'w'])
+        })
     }
 
     fn assignment(&self, settings: &AgentSettings) -> Result<(), String> {
@@ -62,6 +74,7 @@ impl Adapter for OpenCode {
                 None => cmd.arg(model),
             };
         }
+        cmd.args(call.settings.args.iter().flatten());
         Ok(())
     }
 

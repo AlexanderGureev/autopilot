@@ -81,6 +81,34 @@ fn task(queue: &Queue, index: usize) -> String {
     )
 }
 
+pub(super) const ARGS_WARNING: &str = "Параметры args могут расширять полномочия агента.";
+
+pub(super) fn jobs_with_args(plan: &Plan) -> impl Iterator<Item = &str> {
+    plan.nodes.iter().filter_map(|(id, step)| {
+        step.settings
+            .args
+            .as_ref()
+            .filter(|args| !args.is_empty())
+            .map(|_| plan.job(id))
+    })
+}
+
+// Keep the list readable as JSON, including in the Markdown graph.
+pub(super) fn agent_args(args: &[String]) -> String {
+    let mut text = String::new();
+    for c in serde_json::to_string(args).unwrap().chars() {
+        // Escape markup, line separators and bidirectional controls in the displayed argv.
+        if c.is_control()
+            || matches!(c, '<' | '>' | '&' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            write!(text, "\\u{:04x}", c as u32).unwrap();
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
 fn header(plan: &Plan) -> String {
     let mut text = match &plan.queue {
         Some(q) if q.target.is_none() => format!(
@@ -106,6 +134,9 @@ fn header(plan: &Plan) -> String {
     )
     .unwrap();
     writeln!(text, "Каталог  {}", single_line(&plan.workspace)).unwrap();
+    if jobs_with_args(plan).next().is_some() {
+        writeln!(text, "{ARGS_WARNING}").unwrap();
+    }
     if plan.nodes.values().any(|node| node.timeout_ms.is_some()) {
         writeln!(
             text,
@@ -218,6 +249,9 @@ pub(super) fn planned_action(plan: &Plan, id: &str) -> String {
         }
         if let Some(effort) = &settings.effort {
             write!(text, "  ·  effort = {effort}").unwrap();
+        }
+        if let Some(args) = &settings.args {
+            write!(text, "  ·  args = {}", agent_args(args)).unwrap();
         }
     }
     if resolve {
@@ -565,6 +599,7 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
         after.jobs.len()
     );
 
+    let mut changed = std::collections::BTreeSet::new();
     for (i, job) in after.jobs.iter().enumerate() {
         let change = match before.jobs.iter().find(|old| old.job_id == job.job_id) {
             None => "Добавление",
@@ -572,7 +607,18 @@ pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
             Some(_) => continue,
         };
 
+        changed.insert(job.job_id.as_str());
         writeln!(text, "{change}  {}", task(after, i)).unwrap();
+    }
+    if let crate::app::control::RevisionResult::Preview { plan, .. } = &change.result
+        && jobs_with_args(plan).any(|id| {
+            changed.contains(id)
+                || after.audits.get(id).is_some_and(|audit| {
+                    audit.group.iter().any(|job| changed.contains(job.as_str()))
+                })
+        })
+    {
+        writeln!(text, "{ARGS_WARNING}").unwrap();
     }
     {
         let excluded = &change.change.excluded;

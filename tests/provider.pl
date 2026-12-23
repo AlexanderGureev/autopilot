@@ -22,6 +22,7 @@ if ($node eq "check") {
     print encode_json({type=>"turn.completed"}),"\n";
     exit 0;
 }
+die if encode_json($input) =~ /--sandbox|--extra/;
 my $answer = exists $q->{answer};
 my $restoring = @{$input->{recovery}} > 0;
 my $schema;
@@ -34,6 +35,8 @@ if ($codex) {
         unshift @expected, "resume";
         push @expected, $id;
     }
+    # --sandbox is an exec option, and must precede resume.
+    unshift @expected, "--sandbox", "read-only", "--extra", "", "two words", "--extra", q{$HOME $(echo *) ' " ; \\};
     push @expected, "-";
     die unless encode_json([@ARGV[4..$#ARGV]]) eq encode_json(\@expected);
     if ($answer && !$restoring) {
@@ -47,6 +50,7 @@ if ($codex) {
     $schema = decode_json($ARGV[5]);
     my @expected = ("--model", 'other;model', "--effort", 'future-level');
     push @expected, "--resume", $id if $answer;
+    push @expected, "--extra", "claude only";
     die unless encode_json([@ARGV[6..$#ARGV]]) eq encode_json(\@expected);
 }
 die unless $schema->{properties}->{response};

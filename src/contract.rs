@@ -34,6 +34,9 @@ pub(crate) struct AgentSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = AGENT_VALUE), extend("type" = "string"))]
     pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("type" = "array", "items" = {"type":"string", "pattern":r"^[^\u0000]*$"}))]
+    pub args: Option<Vec<String>>,
 }
 
 impl AgentSettings {
@@ -49,6 +52,18 @@ impl AgentSettings {
             {
                 return Err(D::Error::custom(format!(
                     "{field}: expected nonempty string without whitespace, control characters or leading '-'"
+                )));
+            }
+        }
+        for (index, arg) in settings.args.iter().flatten().enumerate() {
+            if arg.contains('\0') {
+                return Err(D::Error::custom(format!(
+                    "args[{index}]: NUL is not allowed"
+                )));
+            }
+            if matches!(arg.as_str(), "-" | "--") {
+                return Err(D::Error::custom(format!(
+                    "args[{index}]: reserved argument"
                 )));
             }
         }

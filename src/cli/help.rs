@@ -95,7 +95,7 @@ fn notes(topic: &str) -> Value {
         }),
         "plan" => json!({
             "checks":r#"На check = true вход array с inputs.issues = { rejections = ["review", "facts"] } получает прежние отказы указанных проверок того же выхода. Условие when = { nonEmpty = "issues" } пропускает сверку при пустом списке. У пропущенного шага нет выходов. Пример — report-recheck в ap get examples report."#,
-            "result":"Проверяет проект версии 2 и показывает план версии 2 без запуска программ. В local Git не нужен. Для --workflow передайте по одному --input имя=значение на порт. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. longRunningAfter только уведомляет. wait --timeout ограничивает наблюдателя. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
+            "result":"Проверяет проект версии 2 и показывает план версии 2 без запуска программ. В local Git не нужен. Аргументы агента (args) и ограничения — ap get. Для --workflow передайте по одному --input имя=значение на порт. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. longRunningAfter только уведомляет. wait --timeout ограничивает наблюдателя. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
             "errors":"При неизвестной ссылке в --json смотрите error.diagnostic. Найдите file, node и field (индексы с нуля), сверьте received с available. Для words.coutn выберите words.count и повторите plan. Если имя операции неизвестно, проверьте [operations] в autopilot.toml или сохранённый список встроенных операций. Для Markdown добавьте --graph.",
         }),
         "status" => {
@@ -283,7 +283,7 @@ pub(crate) fn get(
                 return if topic == "workflows" {
                     workflows(project, name)
                 } else {
-                    operations(project, name)
+                    operations(project, name, machine)
                 };
             }
             let mut text = String::new();
@@ -585,7 +585,7 @@ fn kind(op: &Operation) -> &'static str {
     }
 }
 
-fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
+fn operations(catalog: &Catalog, name: Option<&str>, machine: bool) -> Result<Value, String> {
     let Some(uses) = name else {
         return Ok(Value::Array(catalog.definitions.iter().map(|(uses,def)|{
             json!({"uses":uses,"description":def.description,"kind":kind(&def.operation)})
@@ -669,6 +669,13 @@ previousOutputs.draft.value — путь к копии артефакта. По�
         }
         if let Some(effort) = &settings.effort {
             entry["effort"] = json!(effort);
+        }
+        if let Some(args) = &settings.args {
+            entry["args"] = if machine {
+                json!(args)
+            } else {
+                json!(super::plan::agent_args(args))
+            };
         }
         entry["permissions"] = json!(
             "Ключ executor выбирает адаптер и программу. Отдельная сессия в выданной рабочей папке, права текущего пользователя. Обычный агент получает instruction или skill из проекта."

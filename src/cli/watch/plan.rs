@@ -278,6 +278,9 @@ fn settings(p: &Plan, items: &mut Vec<Item>) {
         format!("до {} одновременно", p.execution.max_parallel),
     ));
     items.push(field("Автоповторы", p.execution.max_retries.to_string()));
+    if plan::jobs_with_args(p).next().is_some() {
+        items.push(field("Внимание", plan::ARGS_WARNING));
+    }
     if let Some(ms) = p.notifications.long_running_ms {
         items.push(field(
             "Уведомление",

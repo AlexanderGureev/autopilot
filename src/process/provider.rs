@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-use crate::app::{Action, Map, Operation, Outcome, protocol};
+use crate::app::{Action, AgentSettings, Map, Operation, Outcome, protocol};
 
 use crate::app::activity::{Activity, Batch, CallId, Entry};
 
@@ -26,7 +26,7 @@ pub(crate) struct Server {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Invocation {
     pub executor: String,
-    settings: crate::app::AgentSettings,
+    settings: AgentSettings,
     session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<protocol::TurnAddress>,
@@ -35,11 +35,9 @@ pub(crate) struct Invocation {
 pub(crate) trait Adapter: Sync {
     fn program(&self) -> &'static str;
 
-    fn declaration(&self, _: &crate::app::AgentSettings) -> Result<(), String> {
-        Ok(())
-    }
+    fn declaration(&self, settings: &AgentSettings) -> Result<(), String>;
 
-    fn assignment(&self, _: &crate::app::AgentSettings) -> Result<(), String> {
+    fn assignment(&self, _: &AgentSettings) -> Result<(), String> {
         Ok(())
     }
 
@@ -78,6 +76,22 @@ pub(crate) trait Adapter: Sync {
     fn parse(&self, stdout: &File, expected: Option<&str>, exit_code: i32)
     -> Result<Reply, String>;
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>);
+}
+
+fn check_args(settings: &AgentSettings, reserved: fn(&str) -> bool) -> Result<(), String> {
+    for (index, arg) in settings.args.iter().flatten().enumerate() {
+        let name = arg.split('=').next().unwrap();
+        if matches!(name, "--help" | "--version") || reserved(name) {
+            return Err(format!("args[{index}]: reserved argument"));
+        }
+    }
+    Ok(())
+}
+
+// CLIs with short options may consume the rest of the element as a value.
+fn reserved_short(name: &str, flags: &[char]) -> bool {
+    name.strip_prefix('-')
+        .is_some_and(|s| s.starts_with(['h', 'v', 'V']) || s.starts_with(flags))
 }
 
 pub(crate) enum Reply {
@@ -235,7 +249,7 @@ impl dyn Adapter {
         else {
             unreachable!()
         };
-        let call = Invocation {
+        let mut call = Invocation {
             executor: executor.clone(),
             settings: settings.clone(),
             session: action.session.clone(),
@@ -249,6 +263,8 @@ impl dyn Adapter {
         };
         let mut cmd = Command::new(program);
         self.arguments(&mut cmd, folder, &call, &def.outputs)?;
+        // The launcher already receives the final argv. Its probes need no extra arguments.
+        call.settings.args = None;
 
         let bytes = self.input(json!({
             "assignment":task,"outputs":def.outputs, "recovery":action.recovery,
