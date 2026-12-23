@@ -1,9 +1,11 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Error, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -13,7 +15,8 @@ const REPOSITORY: &str = "AlexanderGureev/autopilot";
 const STABLE: &str =
     "https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh";
 const NIGHTLY: &str = "https://alexandergureev.github.io/autopilot/nightly.sh";
-const INSTALLER: &str = include_str!("../tools/install.sh.in");
+const HANDOFF_PREFIX: &str = ".pin-";
+const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 
 fn version(text: &str) -> io::Result<(&'static str, [u64; 3])> {
     let invalid = || Error::other(format!("Некорректная версия {text:?}"));
@@ -93,7 +96,7 @@ fn regular(path: &Path) -> io::Result<File> {
 pub(crate) struct Binary {
     pub build: Build,
     pub path: PathBuf,
-    pub file: File,
+    _lease: File,
     verified: (u64, u64, i64, i64),
 }
 
@@ -111,7 +114,7 @@ impl Binary {
         let binary = Self {
             build,
             path,
-            file,
+            _lease: file,
             verified: identity(&meta),
         };
         binary.executable()?;
@@ -207,9 +210,30 @@ impl Invocation {
     }
 }
 
-pub(crate) fn pin(source: &File) -> io::Result<Binary> {
+pub(crate) fn pin(source: &File) -> io::Result<(Binary, String)> {
     let (build, _guard) = prepare(source, env!("CARGO_PKG_VERSION"))?;
-    save(source, &build)
+    let binary = save(source, &build)?;
+    let mut marker = tempfile::Builder::new()
+        .prefix(HANDOFF_PREFIX)
+        .tempfile_in(versions()?)?;
+    marker.write_all(&serde_json::to_vec(&binary.build)?)?;
+    marker.as_file().sync_all()?;
+    let (_, path) = marker.keep().map_err(|e| e.error)?;
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| Error::other("invalid handoff marker"))?
+        .to_owned();
+    Ok((binary, name))
+}
+
+pub(crate) fn release_handoff(name: &str) {
+    if !name.starts_with(HANDOFF_PREFIX) || name.contains('/') || name.contains('\\') {
+        return;
+    }
+    if let Ok(versions) = versions() {
+        let _ = fs::remove_file(versions.join(name));
+    }
 }
 
 pub(crate) fn running() -> io::Result<Invocation> {
@@ -354,9 +378,65 @@ pub(crate) fn bootstrap(tag: &str) -> io::Result<()> {
     Ok(())
 }
 
-// Channel installers are data. Only the local, compiled-in download and
-// verification function runs, with canonical numbers and known filenames.
-fn preparation(script: &str, channel: &str) -> io::Result<(String, String)> {
+fn platform() -> io::Result<&'static str> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("macos-arm64"),
+        ("macos", "x86_64") => Ok("macos-x86_64"),
+        ("linux", "aarch64") => Ok("linux-arm64"),
+        ("linux", "x86_64") => Ok("linux-x86_64"),
+        (os, arch) => Err(Error::other(format!(
+            "Нет сборки Autopilot для {os}-{arch}"
+        ))),
+    }
+}
+
+fn isolated(program: impl AsRef<OsStr>, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .env("PATH", env::var_os("PATH").unwrap_or_default());
+    cmd
+}
+
+fn download(url: &str, dest: &Path, tmp: &Path) -> io::Result<()> {
+    let reply = isolated("curl", tmp)
+        .args([
+            "-qfsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "--output",
+        ])
+        .arg(dest)
+        .args(["--write-out", "%{url_effective}", url])
+        .output()?;
+    if !reply.status.success() {
+        return Err(Error::other(format!(
+            "({}): {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.stderr).trim()
+        )));
+    }
+
+    let effective = String::from_utf8(reply.stdout)
+        .map_err(|_| Error::other("Недопустимый адрес загрузки Autopilot"))?;
+    let allowed = effective == url
+        || effective.starts_with("https://release-assets.githubusercontent.com/")
+        || effective.starts_with("https://objects.githubusercontent.com/");
+    if !allowed {
+        return Err(Error::other("Недопустимый адрес загрузки Autopilot"));
+    }
+    Ok(())
+}
+
+// Channel installers are parsed as data; only fixed local commands run.
+fn channel_release(script: &str, channel: &str, archive: &str) -> io::Result<(String, String)> {
     let invalid = || Error::other("Неполный или неверный ответ канала");
     let prefix = format!("url=\"https://github.com/{REPOSITORY}/releases/download/v");
     let mut tags = script
@@ -370,28 +450,27 @@ fn preparation(script: &str, channel: &str) -> io::Result<(String, String)> {
         return Err(invalid());
     }
 
-    let mut sums = Vec::new();
+    let suffix = format!("  {archive}");
+    let mut expected = None;
     for os in ["macos", "linux"] {
         for arch in ["arm64", "x86_64"] {
-            let suffix = format!("  autopilot-{os}-{arch}.tar.gz");
-            let mut lines = script.lines().filter(|line| line.ends_with(&suffix));
+            let item = format!("  autopilot-{os}-{arch}.tar.gz");
+            let mut lines = script.lines().filter(|line| line.ends_with(&item));
             if let Some(line) = lines.next() {
-                if lines.next().is_some() || !valid_hash(line.strip_suffix(&suffix).unwrap()) {
+                let hash = line.strip_suffix(&item).unwrap();
+                if lines.next().is_some() || !valid_hash(hash) {
                     return Err(invalid());
                 }
-                sums.push(line);
+                if item == suffix {
+                    expected = Some(hash.to_owned());
+                }
             }
         }
     }
-    let (local, _) = INSTALLER.split_once("\ninstall_autopilot() {").unwrap();
-    let prepare = local
-        .replace("@REPOSITORY@", REPOSITORY)
-        .replace("@TAG@", &format!("v{release}"))
-        .replace("@SHA256SUMS@", &sums.join("\n"));
-    Ok((
-        release.into(),
-        format!("{prepare}\ntmp=$PWD\nprepare_autopilot"),
-    ))
+
+    let expected =
+        expected.ok_or_else(|| Error::other(format!("Ошибка проверки SHA-256 для {archive}")))?;
+    Ok((release.into(), expected))
 }
 
 #[derive(serde::Serialize)]
@@ -402,6 +481,7 @@ pub(crate) struct Update {
     pub version: String,
     pub changed: bool,
 }
+
 pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Update> {
     let previous = &current.build;
     let channel = requested.unwrap_or(version(&previous.version)?.0);
@@ -410,43 +490,56 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Upd
     } else {
         STABLE
     };
+    let archive = format!("autopilot-{}.tar.gz", platform()?);
     let tmp = tempfile::tempdir()?;
-    let isolated = |program: &str| {
-        let mut cmd = Command::new(program);
-        cmd.env_clear()
-            .current_dir(tmp.path())
-            .stdin(Stdio::null())
-            .env("PATH", env::var_os("PATH").unwrap_or_default());
-        cmd
-    };
 
-    let (download, _) = INSTALLER.split_once("\nprepare_autopilot() {").unwrap();
-    let reply = isolated("/bin/sh")
-        .args([
-            "-c",
-            &format!("{download}\ndownload_autopilot \"$1\" \"$PWD/channel\""),
-            "update",
-            url,
-        ])
-        .output()?;
-    if !reply.status.success() {
+    let channel_file = tmp.path().join("channel");
+    download(url, &channel_file, tmp.path())
+        .map_err(|e| Error::other(format!("Не удалось загрузить {channel} {e}")))?;
+
+    let (release, expected) =
+        channel_release(&fs::read_to_string(&channel_file)?, channel, &archive)?;
+    let archive_url =
+        format!("https://github.com/{REPOSITORY}/releases/download/v{release}/{archive}");
+    let archive_path = tmp.path().join(&archive);
+    download(&archive_url, &archive_path, tmp.path())
+        .map_err(|e| Error::other(format!("Не удалось загрузить {archive} {e}")))?;
+
+    let actual = materials::copy(File::open(&archive_path)?, io::sink())?;
+    if actual != expected {
         return Err(Error::other(format!(
-            "Не удалось загрузить {channel} ({}): {}",
-            reply.status,
-            String::from_utf8_lossy(&reply.stderr)
+            "Ошибка проверки SHA-256 для {archive}"
         )));
     }
 
-    let (release, script) = preparation(&fs::read_to_string(tmp.path().join("channel"))?, channel)?;
-    let result = isolated("/bin/sh").args(["-c", &script]).output()?;
-    if !result.status.success() {
+    let binary_path = tmp.path().join("autopilot");
+    let out = File::create_new(&binary_path)?;
+    let extract = isolated("tar", tmp.path())
+        .arg("-xOzf")
+        .arg(&archive_path)
+        .arg("autopilot")
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::piped())
+        .spawn()?
+        .wait_with_output()?;
+    if !extract.status.success() {
         return Err(Error::other(format!(
             "Ошибка установки {release}. Требуется выпуск {channel} формата {FORMAT}. {}",
-            String::from_utf8_lossy(&result.stderr)
+            String::from_utf8_lossy(&extract.stderr).trim()
         )));
     }
 
-    let (active, changed) = install(&tmp.path().join("autopilot"), &release, Some(previous))?;
+    fs::set_permissions(&binary_path, fs::Permissions::from_mode(0o755))?;
+    let check = isolated(&binary_path, tmp.path())
+        .arg("--version")
+        .output()?;
+    if !check.status.success() || check.stdout != format!("autopilot {release}\n").as_bytes() {
+        return Err(Error::other(format!(
+            "Версия CLI не совпадает с тегом v{release}"
+        )));
+    }
+
+    let (active, changed) = install(&binary_path, &release, Some(previous))?;
     Ok(Update {
         channel: channel.into(),
         previous_version: previous.version.clone(),
@@ -455,9 +548,32 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Upd
     })
 }
 
-fn idle(dir: &Path, active: Option<&Build>) -> io::Result<Option<Binary>> {
+fn handoff_build(path: &Path, preview: bool) -> io::Result<Option<Build>> {
+    let file = match regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let modified = file.metadata()?.modified()?;
+    let expired = SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= HANDOFF_GRACE);
+    if expired {
+        if !preview {
+            let _ = fs::remove_file(path);
+        }
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_reader(file)?))
+}
+
+fn idle(
+    dir: &Path,
+    active: Option<&Build>,
+    protected: &std::collections::BTreeSet<Build>,
+) -> io::Result<Option<Binary>> {
     let build = owner(dir)?;
-    if Some(&build) == active {
+    if Some(&build) == active || protected.contains(&build) {
         return Ok(None);
     }
 
@@ -523,10 +639,34 @@ pub(crate) fn collect(
         Err(e) => return Err(e),
         Ok(_) => Some(selected()?),
     };
-    let mut candidates = Vec::new();
+    let mut entries = Vec::new();
+    let mut protected = std::collections::BTreeSet::new();
     for item in fs::read_dir(&versions)? {
-        let dir = item?.path();
-        match idle(&dir, active.as_ref().map(|b| &b.build)) {
+        let entry = item?;
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(HANDOFF_PREFIX))
+        {
+            match handoff_build(&path, preview) {
+                Ok(Some(build)) => {
+                    protected.insert(build);
+                }
+                Ok(None) => {}
+                Err(e) => crate::app::diagnostic(format_args!(
+                    "Сохранён {}: {e}. Повторите ap update",
+                    path.display()
+                )),
+            }
+        } else {
+            entries.push(path);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for dir in entries {
+        match idle(&dir, active.as_ref().map(|b| &b.build), &protected) {
             Ok(Some(binary)) => candidates.push(binary),
             Ok(None) => {}
             Err(e) => crate::app::diagnostic(format_args!(

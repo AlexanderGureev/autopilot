@@ -198,6 +198,22 @@ fn guide() {
         dir.start(&args).wait(0);
     }
 
+    for hidden in [
+        "internal-exec",
+        "internal-guard",
+        "internal-install",
+        "internal-transfer",
+    ] {
+        assert!(!root.contains(hidden), "{hidden} leaked into --help");
+        assert!(
+            commands["data"].get(hidden).is_none(),
+            "{hidden} leaked into get commands"
+        );
+        dir.cli(&["help", hidden], 2);
+        dir.cli(&["get", hidden], 2);
+        dir.cli(&[hidden, "--help"], 2);
+    }
+
     for _ in 0..2 {
         for topic in [
             "commands", "get", "update", "history", "clean", "plan", "run", "events", "simulate",

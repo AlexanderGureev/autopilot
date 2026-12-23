@@ -169,7 +169,7 @@ EOF
 set -eu
 /usr/bin/tar "$@" > /dev/null
 printf '%s\n' '#!/bin/sh' 'set -e' "version=$VERSION" 'test -z "${TEST_SECRET-}"' 'test -f version' \
-    'if [ "$1" = --version ]; then echo "autopilot $version"; else test "$AUTOPILOT_INSTALL" = "v$version"; fi'
+    'if [ "$1" = --version ]; then echo "autopilot $version"; else test "$1" = internal-install && test "$2" = "v$version"; fi'
 TAR
     chmod +x "$package/bin/uname" "$package/bin/tar"
     check_install "$path"

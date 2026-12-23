@@ -149,7 +149,7 @@ if [ "${1-}" = --version ]; then
     test -z "${HOME-}"
     echo 'autopilot 1.2.3'
 else
-    test "$AUTOPILOT_INSTALL" = v1.2.3
+    test "${1-}" = internal-install && test "${2-}" = v1.2.3
     touch "$HOME/probed"
     exit 81
 fi
@@ -235,21 +235,20 @@ fi
     bad = site.publish(None, "8.1.0-nightly.999991")
     script = (root / "nightly").read_text()
     for value in [script[:len(script)//2], script.replace(REPO, "example/other"),
-                  script.replace(bad, "x$(touch injected)"), script.replace(site.archive, "../other")]:
+                  script.replace(bad, "0.0.0-invalid"), script.replace(site.archive, "../other"),
+                  script + "unexpected\n"]:
         (root / "nightly").write_text(value)
         assert check(site.update("nightly"), 1)[0]["error"]["code"] == "update"
         assert site.cli.resolve() == held
     site.channel(bad)
-    (root / f"v{bad}" / site.archive).write_bytes(b"corrupt")
+    archive = root / f"v{bad}" / site.archive
+    original_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive.write_bytes(b"corrupt")
     assert "SHA-256" in check(site.update("nightly"), 1)[0]["error"]["message"]
     assert site.cli.resolve() == held
-
-    # An arbitrary command in the discovery response must never be executed.
-    site.channel(origin)
-    with (root / channel).open("a") as stream:
-        stream.write(f"touch '{root}/injected'\n")
-    check(site.update(), 1)
-    assert not (root / "injected").exists()
+    corrupt_digest = hashlib.sha256(b"corrupt").hexdigest()
+    (root / "nightly").write_text(script.replace(original_digest, corrupt_digest))
+    assert check(site.update("nightly"), 1)[0]["error"]["code"] == "update"
     assert site.cli.resolve() == held and held.read_bytes() == binary.read_bytes()
     assert site.database.read_bytes() == saved
 

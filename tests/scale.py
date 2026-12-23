@@ -60,8 +60,8 @@ def build(source, dest):
     timer("core/queue", signature, "Ok(Proposal { plan, review })" if "Proposal" in signature else "Ok(plan)", "propose")
     timer("main", "fn pin(&self, request: Selection, previous: Option<String>) -> Error {",
           "let target = Destination::New {", "pin")
-    for marker, label in [('match selected(path, target, lease) {', 'forward'),
-                          ('nix::unistd::close(fd)?;', 'accept')]:
+    for marker, label in [('match selected(path, target, handoff) {', 'forward'),
+                          ('serde_json::from_str(data)', 'accept')]:
         replace("process/transfer", marker, 'eprintln!("# ' + label +
                 ' {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());\n' + marker)
     timer("git", "fn prepared(&self, commit: &str) -> Outcome {",

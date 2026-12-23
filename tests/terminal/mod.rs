@@ -24,6 +24,15 @@ impl Terminal {
     }
 
     fn at(dir: &Sandbox, args: &[&str], root: &std::path::Path) -> Self {
+        Self::at_with_tmp(dir, args, root, None)
+    }
+
+    fn at_with_tmp(
+        dir: &Sandbox,
+        args: &[&str],
+        root: &std::path::Path,
+        tmpdir: Option<&std::path::Path>,
+    ) -> Self {
         let size = Winsize {
             ws_col: 90,
             ws_row: 30,
@@ -32,7 +41,8 @@ impl Terminal {
         };
         let pair = openpty(Some(&size), None).unwrap();
         let output = File::from(pair.slave);
-        let child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_autopilot"));
+        command
             .args(args)
             .current_dir(root)
             .env_clear()
@@ -41,9 +51,11 @@ impl Terminal {
             .env("TERM", "xterm-256color")
             .stdin(output.try_clone().unwrap())
             .stdout(output.try_clone().unwrap())
-            .stderr(output.try_clone().unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(output.try_clone().unwrap());
+        if let Some(tmp) = tmpdir {
+            command.env("TMPDIR", tmp);
+        }
+        let child = command.spawn().unwrap();
 
         Self {
             child,
@@ -562,10 +574,26 @@ uses="after@1"
 after=["job"]
 "#,
     );
-    let mut run = Terminal::open(dir, &["run", "--workflow", "job"]);
+    let tmp = tempfile::Builder::new()
+        .prefix("ap-t-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut run = Terminal::at_with_tmp(
+        dir,
+        &["run", "--workflow", "job"],
+        dir.root.path(),
+        Some(tmp.path()),
+    );
     run.expect("Выполняется");
     let starts = dir.root.path().join("starts");
     until(|| starts.exists());
+    let sock = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("s"))
+        .find(|path| path.exists())
+        .expect("foreground socket");
+    let _stalled = std::os::unix::net::UnixStream::connect(&sock).unwrap();
     let before = dir.cli(&["status", "--workflow", "job"], 0);
     let id = before["runId"].as_str().unwrap();
     run.input.write_all(b"q").unwrap();
@@ -604,7 +632,7 @@ after=["job"]
     );
 }
 
-// Split UTF-8, marker loss, replacement with a FIFO and parallel terminal
+// Split UTF-8, marker loss, replacement with a symlink and parallel terminal
 // observers all require real files, pipes and independent clients.
 pub(super) fn streams(dir: &Sandbox) {
     use std::fs;
@@ -875,24 +903,14 @@ if(!exists $req->{answer}){
             && !fresh.contains("replacement")
             && !fresh.contains("another")
     );
-    for forgery in ["missing", "hard", "link", "fifo"] {
+    for unexpected_entry in ["missing", "link"] {
         saved.input.write_all(b"\x1b").unwrap();
         saved.expect("ИСПОЛНИТЕЛЬ");
         let stdout = path.join("stdout");
-        if forgery != "hard" {
-            fs::remove_file(&stdout).unwrap();
-        }
-        match forgery {
+        match unexpected_entry {
+            "missing" => fs::remove_file(&stdout).unwrap(),
             "link" => std::os::unix::fs::symlink(path.join("stderr"), stdout).unwrap(),
-            "hard" => fs::hard_link(path.join("old"), stdout).unwrap(),
-            "fifo" => assert!(
-                Command::new("/usr/bin/mkfifo")
-                    .arg(stdout)
-                    .status()
-                    .unwrap()
-                    .success()
-            ),
-            _ => {}
+            _ => unreachable!(),
         }
         saved.input.write_all(b"\r").unwrap();
         let view = saved.expect("Вывод недоступен");

@@ -1859,10 +1859,10 @@ exec /usr/bin/git "$@"
     # Cancelled, stale and partially failed plans must preserve every
     # unconfirmed file and report the exact set that did get removed.
     changed = completed_queue()
-    victim = next((site.state / changed).glob("attempts/*/stdout"))
-    result, _ = prompt(path, b"yes\n", lambda: victim.write_bytes(b"?" * victim.stat().st_size))
+    target_output = next((site.state / changed).glob("attempts/*/stdout"))
+    result, _ = prompt(path, b"yes\n", lambda: target_output.write_bytes(b"?" * target_output.stat().st_size))
     assert result["data"]["runs"] == [] and result["data"]["skipped"][0]["runId"] == changed
-    assert victim.exists()
+    assert target_output.exists()
 
     completed = completed_queue()
     stale = completed_queue()
@@ -1875,7 +1875,7 @@ exec /usr/bin/git "$@"
     assert changed in failed["error"]["message"] and completed in failed["error"]["message"]
     assert stale in failed["error"]["message"] and changed_output.read_text() == "keep"
     gone(path, completed)
-    assert run(path, "status", "--run", changed)["data"]["state"] == "succeeded" and victim.exists()
+    assert run(path, "status", "--run", changed)["data"]["state"] == "succeeded" and target_output.exists()
     with sqlite3.connect(site.database) as db:
         db.execute("DROP TRIGGER reject")
     run(path, "clean", "--run", changed)
@@ -1884,11 +1884,11 @@ exec /usr/bin/git "$@"
     damaged = completed_queue()
     crash(damaged)
     rest = site.state / f".clean-{damaged}"
-    victim = next(rest.glob("attempts/*/stdout"))
-    victim.write_text("substitution")
+    target_output = next(rest.glob("attempts/*/stdout"))
+    target_output.write_text("substitution")
     before = snapshot()
     run(path, "clean", "--run", damaged, code=1)
-    assert snapshot() == before and victim.read_text() == "substitution"
+    assert snapshot() == before and target_output.read_text() == "substitution"
     with sqlite3.connect(site.database) as db:
         assert db.execute("SELECT id FROM cleanups").fetchall() == [(damaged,)]
     shim.unlink()
@@ -1942,8 +1942,23 @@ def older_index():
     site.database.write_bytes(saved)
     assert run(path, "queue")["runId"] == rid
     run(path, "stop", "--abandon", "--run", rid, code=4)
-    run(path, "clean", "--run", rid)
-    assert not owner.exists()
+
+    # A live handoff marker protects an unreferenced build during exec, while
+    # an expired marker is preserved by --dry-run and removed by real collect.
+    handoff = site.versions / ".pin-handoff"
+    handoff.write_bytes(owner.with_name("owner").read_bytes())
+    assert run(path, "clean", "--run", rid, "--dry-run")["data"]["builds"] == []
+    expired = time.time() - 120
+    os.utime(handoff, (expired, expired))
+    preview = run(path, "clean", "--run", rid, "--dry-run")["data"]["builds"]
+    assert build in preview and handoff.is_file()
+    now = time.time()
+    os.utime(handoff, (now, now))
+    assert run(path, "clean", "--run", rid)["data"]["builds"] == []
+    assert owner.is_file() and handoff.is_file()
+    os.utime(handoff, (expired, expired))
+    switch(new)
+    assert not owner.exists() and not handoff.exists()
     run(path, "clean", "--run", direct)
 
 

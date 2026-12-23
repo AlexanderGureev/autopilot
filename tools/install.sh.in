@@ -74,7 +74,7 @@ install_autopilot() {
     trap 'exit 1' HUP INT TERM
 
     prepare_autopilot
-    (cd "$tmp" && env -i HOME="$HOME" PATH="$PATH" AUTOPILOT_INSTALL="$tag" ./autopilot)
+    (cd "$tmp" && env -i HOME="$HOME" PATH="$PATH" ./autopilot internal-install "$tag")
     (cd / && env -i PATH="$PATH" "$dest" --version)
     printf 'Установлено в %s\n' "$dest"
 

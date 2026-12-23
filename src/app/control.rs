@@ -331,7 +331,7 @@ impl<H: Host> Operator<'_, H> {
             return Ok((db, None));
         }
 
-        // Replace the inherited lease before a Git probe can inherit it.
+        // Complete the transfer before any child probe runs.
         let Some((target, token)) = self.host.receive()? else {
             return Ok((db, None));
         };

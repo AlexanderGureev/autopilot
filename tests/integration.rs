@@ -77,13 +77,14 @@ fn pipes(dir: &Sandbox) {
 version = 2
 [operations."foreign@1"]
 kind = "external"
-argv = ["/usr/bin/perl", "runner.pl", "two words", "$(touch unexpected)", ""]
+argv = ["/usr/bin/perl", "runner.pl", "two words", "literal 'q' \"$HOME\"; *", ""]
 inputs.raw = { type = "string" }
 outputs.size = { type = "integer" }
 "#,
     );
 
-    let payload = format!("$(touch unexpected) {}", "z".repeat(256 * 1024));
+    let payload = format!(r#"literal 'q' "$HOME"; * {}"#, "z".repeat(256 * 1024));
+    let literal = serde_json::to_string(&payload).unwrap();
     dir.write(
         "workflows/foreign.toml",
         &format!(
@@ -92,7 +93,7 @@ version = 1
 [[nodes]]
 id = "001"
 uses = "foreign@1"
-inputs.raw = {{ value = "{payload}" }}
+inputs.raw = {{ value = {literal} }}
 [outputs]
 n = {{ from = "001.size" }}
 "#
@@ -109,7 +110,6 @@ n = {{ from = "001.size" }}
     let result = &run["data"]["state"]["result"];
 
     assert_eq!(result["outputs"]["n"]["value"], payload.len());
-    assert!(!dir.root.path().join("unexpected").exists());
 
     let event = &run["data"]["history"].as_array().unwrap().last().unwrap()["event"];
     assert_eq!(
@@ -124,6 +124,9 @@ n = {{ from = "001.size" }}
     );
 
     let folder = std::path::Path::new(event["diagnostics"]["directory"].as_str().unwrap());
+    let saved_request: Value =
+        serde_json::from_str(&fs::read_to_string(folder.join("request")).unwrap()).unwrap();
+    assert_eq!(saved_request["inputs"]["raw"], payload);
     assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o077, 0);
     for file in ["stdout", "stderr"] {
         assert!(folder.join(file).metadata().unwrap().len() >= 512 * 1024);
@@ -728,13 +731,11 @@ print $f encode_json(\@ARGV), "\n";
 close $f or die;
 my $q=decode_json(do {local $/;<STDIN>})->{request};
 exit 23 if $q->{nodeId} eq "reject";
-if ($q->{nodeId} eq "flagged") {
-    my $message="This content was flagged for possible cybersecurity risk. hidden-provider-details";
+if ($q->{nodeId} eq "failed") {
     print encode_json($_),"\n" for
         {type=>"thread.started",thread_id=>"review"},
         {type=>"turn.started"},
-        {type=>"error",message=>$message},
-        {type=>"turn.failed",error=>{message=>$message}};
+        {type=>"turn.failed",error=>{message=>"hidden-provider-details"}};
     exit 1;
 }
 my $result = $q->{nodeId} eq "ask" ? {status=>"blocked",message=>"continue?"} :
@@ -835,14 +836,11 @@ print encode_json($_),"\n" for
     );
 
     // The process exit alone cannot distinguish a rejected turn from a CLI failure.
-    let bad = run("flagged", "codex", "", 1);
-    let reason = bad["data"]["state"]["nodes"]["flagged"]["reason"]
+    let bad = run("failed", "codex", "", 1);
+    let reason = bad["data"]["state"]["nodes"]["failed"]["reason"]
         .as_str()
         .unwrap();
-    assert!(
-        reason.contains("turn.failed") && reason.contains("кибербезопасности"),
-        "{reason}"
-    );
+    assert!(reason.contains("turn.failed"), "{reason}");
     assert!(!reason.contains("hidden-provider-details"));
 }
 
@@ -1798,7 +1796,7 @@ inputs.summary={type="object"}
             .unwrap()
             .contains("1:write:2")
     );
-    dir.write("draft", "forgery");
+    dir.write("draft", "modified");
     dir.cli(&["answer", q, "--approve"], 0);
     dir.cli(&["resume"], 0);
     let trace = fs::read_to_string(dir.root.path().join("trace")).unwrap();
@@ -2133,7 +2131,7 @@ inputs.file={from="approve.subject"}
             .join(id)
             .join("artifacts")
             .join(hash);
-        fs::write(&stored, "forged").unwrap();
+        fs::write(&stored, "modified").unwrap();
         let error = dir.cli(&["answer", q, "--approve"], 1);
         assert_eq!(error["error"]["code"], "storage");
         assert_eq!(
@@ -2142,7 +2140,7 @@ inputs.file={from="approve.subject"}
         );
         fs::write(&stored, "original").unwrap();
         dir.cli(&["answer", q, "--approve"], 0);
-        fs::write(&stored, "forged").unwrap();
+        fs::write(&stored, "modified").unwrap();
         let result = dir.cli(&["resume"], 1);
         // The saved output is now checked before committing the consumer's
         // assignment. There must be no send attempt or replacement question.

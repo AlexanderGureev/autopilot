@@ -74,8 +74,9 @@ fn detail(s: &Sandbox, run: &str) -> Value {
 fn closed_gate() {
     let s = agent();
     let mut child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
-        .arg0("autopilot:exec")
+        .arg("internal-exec")
         .arg(r#"{"executor":"claude","settings":{},"session":null}"#)
+        .arg("--")
         .arg(s.root.path().join("no-tools/claude"))
         .env_clear()
         .env("HOME", s.home.path())

@@ -132,6 +132,9 @@ fn notes(topic: &str) -> Value {
 }
 
 fn page(cmd: clap::Command, scenarios: &[&str]) -> clap::Command {
+    if cmd.is_hide_set() {
+        return cmd;
+    }
     let topic = cmd.get_name();
     let mut text = format!("Пример  {}\n", cmd.get_after_help().unwrap());
     let notes = notes(topic);
@@ -187,6 +190,7 @@ pub(crate) fn local(name: Option<&str>, scenarios: &[&str]) -> Result<String, St
         None => &mut root,
         Some(name) => root
             .find_subcommand_mut(name)
+            .filter(|cmd| !cmd.is_hide_set())
             .ok_or_else(|| format!("Неизвестная команда {name}. Откройте ap get commands"))?,
     };
     Ok(cmd.render_help().to_string().trim_end().to_owned())
@@ -221,7 +225,11 @@ pub(crate) fn get(
     if let Some(extra) = name
         && !matches!(topic, "workflows" | "operations" | "examples")
     {
-        if topic == "commands" || root.find_subcommand(topic).is_some() {
+        if topic == "commands"
+            || root
+                .find_subcommand(topic)
+                .is_some_and(|cmd| !cmd.is_hide_set())
+        {
             return Err(format!("Лишнее имя {extra:?}. Используйте ap get {topic}"));
         }
         return Err(format!(
@@ -233,6 +241,7 @@ pub(crate) fn get(
         "commands" => {
             let commands: Value = root
                 .get_subcommands()
+                .filter(|cmd| !cmd.is_hide_set())
                 .map(|cmd| {
                     (
                         cmd.get_name().to_owned(),
@@ -289,6 +298,7 @@ pub(crate) fn get(
     let mut data = notes(topic);
     let cmd = root
         .find_subcommand_mut(topic)
+        .filter(|cmd| !cmd.is_hide_set())
         .ok_or_else(|| format!("Неизвестная тема {topic}. Откройте ap get commands"))?;
     data["example"] = json!(cmd.get_after_help().unwrap().to_string());
     let text = local(Some(topic), scenarios)?;

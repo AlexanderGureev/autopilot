@@ -2,6 +2,8 @@ mod command;
 pub(crate) mod foreground;
 pub(crate) mod output;
 pub(crate) mod server;
+mod signals;
+mod socket;
 pub(crate) mod transfer;
 use command::isolate;
 mod files;
@@ -14,8 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 
 use nix::poll::{PollFd, PollFlags, poll};
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -25,10 +26,6 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use signal_hook::{
-    consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
-    iterator::{backend::SignalDelivery, exfiltrator::SignalOnly},
-};
 
 use crate::app::{
     Action, Diagnostics, Event, Launch, Map, Operation, Outcome, Poll, ProgramStart, Site,
@@ -58,6 +55,7 @@ struct Running {
     revoked: bool,
     group_to_kill: Option<Pid>,
     guard: Option<Child>,
+    _server_socket: Option<tempfile::TempDir>,
     password: Option<(&'static str, String)>,
     admitted: Instant,
     timeout_ms: Option<u64>,
@@ -240,10 +238,23 @@ impl Running {
                 )
             };
 
+        let server = provider.and_then(|p| p.server());
+        let socket_dir = if server.is_some() {
+            Some(socket::tempdir()?)
+        } else {
+            None
+        };
+        let socket_path = socket_dir.as_ref().map(|dir| dir.path().join("s"));
+
         // Register the process group before allowing either probes or exec.
-        let mut gate = Command::new((runtime.executable)()?);
-        gate.arg0(LAUNCHER)
-            .arg(serde_json::to_string(&call)?)
+        let executable = (runtime.executable)()?;
+        let mut gate = Command::new(executable);
+        gate.arg(LAUNCHER);
+        if let Some(path) = &socket_path {
+            gate.arg("--server-socket").arg(path);
+        }
+        gate.arg(serde_json::to_string(&call)?)
+            .arg("--")
             .arg(command.get_program())
             .args(command.get_args());
         match provider {
@@ -258,43 +269,31 @@ impl Running {
             .stderr(Stdio::null())
             .env("AUTOPILOT_OUTPUT_DIR", &directory);
 
-        let server = provider.and_then(|p| p.server());
-        let mut guard = if server.is_some() {
-            Command::new((runtime.executable)()?)
-        } else {
-            Command::new("/bin/sh")
-        };
+        let mut guard = Command::new(executable);
         isolate(&mut guard);
-        guard.process_group(0).stdin(Stdio::piped());
+        guard
+            .arg(server::GUARD)
+            .process_group(0)
+            .stdin(Stdio::piped());
         let password = if let Some(spec) = &server {
-            let (client, service) = UnixStream::pair()?;
             let mut random = [0; 32];
             File::open("/dev/urandom")?.read_exact(&mut random)?;
             let password = receipt::hex(&random);
-            gate.stdout(OwnedFd::from(client))
-                .env(spec.password_env, &password);
+            gate.env(spec.password_env, &password);
             guard
-                .arg0(server::GUARD)
+                .arg("--server-socket")
+                .arg(socket_path.as_ref().unwrap())
                 .current_dir(&workspace)
                 .env(spec.password_env, &password)
-                .stdout(OwnedFd::from(service))
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             Some((spec.password_env, password))
         } else {
-            guard
-                .args([
-                    "-c",
-                    r#"IFS= read -r done || kill -KILL -"$1""#,
-                    "autopilot-guard",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            guard.stdout(Stdio::null()).stderr(Stdio::null());
             None
         };
 
         let child = gate.spawn()?;
-        // The guardian must observe a closed launcher socket even on a
-        // failure to publish the registration below.
         drop(gate);
         let group = Pid::from_raw(child.id() as i32);
         let mut running = Self {
@@ -308,6 +307,7 @@ impl Running {
             revoked: false,
             group_to_kill: Some(group),
             guard: None,
+            _server_socket: socket_dir,
             password,
             admitted,
             timeout_ms: action.timeout_ms,
@@ -338,10 +338,23 @@ impl Running {
         // guardian can then stop its own attempt without trusting a saved PID.
         guard.arg(group.to_string());
         if let Some(spec) = &server {
-            guard.arg(program).args(spec.args);
+            guard.arg("--").arg(program).args(spec.args);
         }
-        running.guard = Some(guard.spawn()?);
+        let mut guard_child = guard.spawn()?;
+        let ready_pipe = guard_child.stdout.take();
+        running.guard = Some(guard_child);
         drop(guard);
+        if let Some(mut pipe) = ready_pipe {
+            let mut ready = [0u8; 1];
+            match pipe.read_exact(&mut ready) {
+                Ok(()) if ready == *b"r" => {}
+                Ok(()) => return Err(io::Error::other("server guardian failed to start")),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(io::Error::other("server guardian failed to start"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
 
         let path = running.directory.join("pid");
         if server.is_some() {
@@ -799,7 +812,7 @@ pub(crate) struct Processes<'a> {
     run_id: String,
     root: PathBuf,
     providers: Map<Provider>,
-    signals: SignalDelivery<UnixStream, SignalOnly>,
+    signals: signals::Signals,
     running: Map<Running>,
     ready: VecDeque<Event>,
 }
@@ -811,18 +824,12 @@ impl<'a> Processes<'a> {
         executable: impl Fn() -> io::Result<&'a Path> + 'a,
         providers: Map<Provider>,
     ) -> io::Result<Self> {
-        let (read, write) = UnixStream::pair()?;
         Ok(Self {
             run_id,
             root,
             executable: Box::new(executable),
             providers,
-            signals: SignalDelivery::with_pipe(
-                read,
-                write,
-                SignalOnly,
-                [SIGINT, SIGTERM, SIGHUP, SIGCHLD],
-            )?,
+            signals: signals::Signals::new()?,
             running: Map::new(),
             ready: VecDeque::new(),
         })
@@ -866,9 +873,7 @@ impl<'a> Processes<'a> {
 
 impl Programs for Processes<'_> {
     fn interrupted(&mut self) -> bool {
-        self.signals
-            .pending()
-            .any(|s| matches!(s, SIGINT | SIGTERM | SIGHUP))
+        self.signals.take().into_iter().flatten().next().is_some()
     }
 
     fn program(&self, key: &str) -> Option<&'static str> {
@@ -940,7 +945,7 @@ impl Programs for Processes<'_> {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut fds = [
-            PollFd::new(self.signals.get_read().as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.signals.fd(), PollFlags::POLLIN),
             PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
             PollFd::new(stdout.as_fd(), PollFlags::POLLOUT),
         ];
@@ -1079,22 +1084,24 @@ impl Programs for Processes<'_> {
     }
 }
 
-pub(crate) const LAUNCHER: &str = "autopilot:exec";
+pub(crate) const LAUNCHER: &str = "internal-exec";
 
 // The private child leads the group and probes its provider. Only the
 // driver can start the main program, which joins this already guarded group.
-pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
+pub(crate) fn launch(
+    providers: &Map<Provider>,
+    server_socket: Option<PathBuf>,
+    call: &str,
+    argv: Vec<String>,
+) -> std::process::ExitCode {
     let start = || -> io::Result<()> {
         let mut go = [0];
         if nix::unistd::read(io::stdin(), &mut go)? != 1 || go != *b"\n" {
             return Err(io::Error::other("launch not released"));
         }
 
-        let mut args = std::env::args().skip(1);
-        let call = args
-            .next()
-            .ok_or_else(|| io::Error::other("missing operation"))?;
-        let call: Option<provider::Invocation> = serde_json::from_str(&call)?;
+        let call: Option<provider::Invocation> = serde_json::from_str(call)?;
+        let mut args = argv.into_iter();
         let program = args
             .next()
             .ok_or_else(|| io::Error::other("missing program"))?;
@@ -1111,7 +1118,10 @@ pub(crate) fn launch(providers: &Map<Provider>) -> std::process::ExitCode {
                 .probe(&program, &call, &mut args)
                 .and_then(|()| {
                     if let Some(spec) = provider.server() {
-                        server::connect(spec, &program, &call, &mut args)
+                        let socket = server_socket
+                            .as_deref()
+                            .ok_or_else(|| io::Error::other("missing server socket"))?;
+                        server::connect(socket, spec, &program, &call, &mut args)
                             .map_err(|e| io::Error::other(format!("{program}: {e}")))?;
                     }
                     Ok(args)

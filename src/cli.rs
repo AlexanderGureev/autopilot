@@ -183,6 +183,36 @@ pub(crate) enum Command {
         #[arg(long, requires = "scenario", conflicts_with = "workflow")]
         seed: Option<u64>,
     },
+
+    #[command(name = "internal-exec", hide = true, disable_help_flag = true)]
+    InternalExec {
+        #[arg(long, allow_hyphen_values = true)]
+        server_socket: Option<std::path::PathBuf>,
+        call: String,
+        #[arg(last = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+
+    #[command(name = "internal-guard", hide = true, disable_help_flag = true)]
+    InternalGuard {
+        #[arg(long, allow_hyphen_values = true)]
+        server_socket: Option<std::path::PathBuf>,
+        group: i32,
+        #[arg(last = true, allow_hyphen_values = true)]
+        server: Vec<std::ffi::OsString>,
+    },
+
+    #[command(name = "internal-install", hide = true, disable_help_flag = true)]
+    InternalInstall { tag: String },
+
+    #[command(name = "internal-transfer", hide = true, disable_help_flag = true)]
+    InternalTransfer {
+        #[arg(long)]
+        handoff: Option<String>,
+        destination: String,
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -486,8 +516,15 @@ impl Failure {
         let mut root = Args::command();
         root.build();
 
-        let Some(cmd) = root.find_subcommand_mut(command) else {
-            let invalid = if arg.is_empty() { command } else { &arg };
+        let Some(cmd) = root
+            .find_subcommand_mut(command)
+            .filter(|cmd| !cmd.is_hide_set())
+        else {
+            let invalid = if root.find_subcommand(command).is_some() || arg.is_empty() {
+                command
+            } else {
+                &arg
+            };
             return Self::request(format!(
                 "Неизвестная команда или параметр {invalid:?}. Откройте ap get commands"
             ));

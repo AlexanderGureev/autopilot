@@ -66,16 +66,39 @@ impl app::Catalog {
 
 struct Client {
     invocation: Invocation,
-    foreground: std::cell::Cell<Option<std::fs::File>>,
+    transferred: std::cell::Cell<Option<Destination>>,
+    handoff: std::cell::Cell<Option<String>>,
+    foreground: std::cell::Cell<Option<process::foreground::Detach>>,
     notifications: std::cell::RefCell<Vec<(std::process::Child, usize)>>,
 }
 
 impl Client {
-    fn new(invocation: Invocation) -> Self {
+    fn new(invocation: Invocation, transferred: Option<(Destination, Option<String>)>) -> Self {
+        let (transferred, handoff) = match transferred {
+            Some((target, handoff)) => {
+                let owned = matches!(
+                    &target,
+                    Destination::New { build, .. }
+                        if invocation.binary().is_some_and(|b| &b.build == build)
+                );
+                (Some(target), handoff.filter(|_| owned))
+            }
+            None => (None, None),
+        };
         Self {
             invocation,
+            transferred: std::cell::Cell::new(transferred),
+            handoff: std::cell::Cell::new(handoff),
             foreground: Default::default(),
             notifications: Default::default(),
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(handoff) = self.handoff.get_mut().take() {
+            installation::release_handoff(&handoff);
         }
     }
 }
@@ -254,47 +277,90 @@ fn executor() -> bool {
 }
 
 fn main() -> ExitCode {
-    if std::env::var("AUTOPILOT_ROLE").as_deref() == Ok("executor") {
-        match std::env::args_os()
-            .next()
-            .and_then(|s| s.into_string().ok())
-            .as_deref()
-        {
-            Some(process::LAUNCHER) => return process::launch(&providers()),
-            Some(process::server::GUARD) => return process::server::guard(),
-            _ => {}
-        }
-    }
-
-    if std::env::args_os().len() == 1
-        && let Some(transfer) = process::transfer::receive().transpose()
-    {
-        return match transfer.map_err(|e| e.to_string()).and_then(notify_answer) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                app::diagnostic(&e);
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    if std::env::args_os().len() == 1
-        && let Ok(tag) = std::env::var("AUTOPILOT_INSTALL")
-    {
-        return match control::authorize(executor())
-            .map_err(|_| std::io::Error::other("Неверный запрос установки"))
-            .and_then(|()| storage::check_format().map_err(std::io::Error::other))
-            .and_then(|()| installation::bootstrap(&tag))
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                app::diagnostic(e);
-                ExitCode::FAILURE
-            }
-        };
-    }
-
     let mut argv: Vec<_> = std::env::args_os().collect();
+    let scenarios = simulation::scenarios::names();
+    let mut transferred = None;
+
+    let parsed = match cli::help::parse(&mut argv, &scenarios) {
+        Ok(Args {
+            command:
+                Command::InternalExec {
+                    server_socket,
+                    call,
+                    argv,
+                },
+            ..
+        }) => {
+            if std::env::var("AUTOPILOT_ROLE").as_deref() != Ok("executor") {
+                app::diagnostic("launch: forbidden outside executor");
+                return ExitCode::FAILURE;
+            }
+            return process::launch(&providers(), server_socket, &call, argv);
+        }
+        Ok(Args {
+            command:
+                Command::InternalGuard {
+                    server_socket,
+                    group,
+                    server,
+                },
+            ..
+        }) => {
+            if std::env::var("AUTOPILOT_ROLE").as_deref() != Ok("executor") {
+                app::diagnostic("guard: forbidden outside executor");
+                return ExitCode::FAILURE;
+            }
+            return process::server::guard(group, server_socket, server);
+        }
+        Ok(Args {
+            command: Command::InternalInstall { tag },
+            ..
+        }) => {
+            return match control::authorize(executor())
+                .map_err(|_| std::io::Error::other("Неверный запрос установки"))
+                .and_then(|()| storage::check_format().map_err(std::io::Error::other))
+                .and_then(|()| installation::bootstrap(&tag))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    app::diagnostic(e);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(Args {
+            command:
+                Command::InternalTransfer {
+                    handoff,
+                    destination,
+                    args,
+                },
+            ..
+        }) => {
+            let target = match process::transfer::decode(&destination) {
+                Ok(target) => target,
+                Err(e) => {
+                    app::diagnostic(e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            if matches!(target, Destination::Notify { .. }) && args.is_empty() {
+                return match notify_answer(target) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        app::diagnostic(&e);
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            let program = argv.into_iter().next().unwrap();
+            argv = std::iter::once(program).chain(args).collect();
+            transferred = Some((target, handoff));
+            cli::help::parse(&mut argv, &scenarios)
+        }
+        other => other,
+    };
+
     let json_mode = argv[1..]
         .iter()
         .take_while(|arg| *arg != "--")
@@ -306,8 +372,15 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "autopilot".into());
     let mut run_id = None;
 
-    let scenarios = simulation::scenarios::names();
-    let result = match cli::help::parse(&mut argv, &scenarios) {
+    let result = match parsed {
+        Ok(Args {
+            command:
+                Command::InternalExec { .. }
+                | Command::InternalGuard { .. }
+                | Command::InternalInstall { .. }
+                | Command::InternalTransfer { .. },
+            ..
+        }) => Err(Failure::request("Неверный внутренний вызов")),
         Ok(Args {
             command: Command::Update { channel },
             ..
@@ -315,11 +388,11 @@ fn main() -> ExitCode {
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
             .and_then(|invocation| {
-                let client = Client::new(invocation);
+                let client = Client::new(invocation, transferred);
                 if !executor() && cli::commands::interactive_driver(&args) {
                     use process::foreground::Launch;
                     match process::foreground::launch().map_err(Error::io)? {
-                        Launch::Driver(pipe) => client.foreground.set(Some(pipe)),
+                        Launch::Driver(detach) => client.foreground.set(Some(detach)),
                         Launch::Exited(code) => return Ok((code, Value::String(String::new()))),
                         Launch::Detached(id) => {
                             cli::commands::detached(&id);
@@ -340,18 +413,17 @@ fn main() -> ExitCode {
     cli::print_result(&command, json_mode, run_id, result).into()
 }
 
-fn notify_answer((target, fd): (Destination, i32)) -> Result<(), String> {
+fn notify_answer(target: Destination) -> Result<(), String> {
     control::authorize(executor())?;
     let Destination::Notify { entry, slots } = target else {
         return Err("expected saved answer".into());
     };
-    let host = Client::new(installation::running().map_err(|e| e.to_string())?);
+    let host = Client::new(installation::running().map_err(|e| e.to_string())?, None);
     if host.build() != Some(&entry.address.build) || workspace()? != entry.address.workspace {
         return Err("wrong notification owner".into());
     }
     let mut db = storage::Database::open(Use::Control)?;
-    let access = db.bind(&entry)?;
-    host.accept(fd, Some(access))?;
+    let _access = db.bind(&entry)?;
     let id = &entry.address.id;
     let mut session = db.load(id)?;
     session.deliver_answer(&mut host.journal(&mut db), id, entry.version, slots)
@@ -384,46 +456,36 @@ impl Client {
 
         let binary = installation::open(&a.build)
             .map_err(|e| owner_error(&a.id, &a.build, e).to_string())?;
-        process::transfer::status(
-            binary.executable().map_err(|e| e.to_string())?,
-            entry,
-            access,
-        )
+        let _ = access;
+        process::transfer::status(binary.executable().map_err(|e| e.to_string())?, entry)
     }
 }
 
 impl Host for Client {
     type Database = storage::Database;
-    type Transfer = i32;
+    type Transfer = ();
 
     fn build(&self) -> Option<&app::Build> {
         self.invocation.binary().map(|b| &b.build)
     }
 
     fn receive(&self) -> Result<Option<(Destination, Self::Transfer)>, Error> {
-        process::transfer::receive().map_err(Error::build)
+        Ok(self.transferred.take().map(|target| (target, ())))
     }
 
-    fn accept(&self, token: i32, access: Option<&std::fs::File>) -> Result<(), Error> {
-        let lease = match access {
-            Some(access) => access,
-            None => {
-                &self
-                    .invocation
-                    .binary()
-                    .ok_or_else(|| Error::Build("missing pinned CLI".into()))?
-                    .file
-            }
-        };
-        process::transfer::accept(token, lease).map_err(Error::build)
+    fn accept(&self, (): (), _: Option<&std::fs::File>) -> Result<(), Error> {
+        if let Some(handoff) = self.handoff.take() {
+            installation::release_handoff(&handoff);
+        }
+        Ok(())
     }
 
     fn pin(&self, request: Selection, previous: Option<String>) -> Error {
         let Invocation::Local(file) = &self.invocation else {
             unreachable!()
         };
-        let copy = match installation::pin(file) {
-            Ok(copy) => copy,
+        let (copy, handoff) = match installation::pin(file) {
+            Ok(pinned) => pinned,
             Err(e) => return Error::build(e),
         };
         let target = Destination::New {
@@ -431,23 +493,17 @@ impl Host for Client {
             build: copy.build,
             request,
         };
-        Error::build(process::transfer::send(
-            &copy.path,
-            target,
-            &copy.file,
-            self.foreground.take().as_ref(),
-        ))
+        let error = process::transfer::send(&copy.path, target, Some(&handoff));
+        installation::release_handoff(&handoff);
+        Error::build(error)
     }
 
-    fn forward(&self, entry: &Entry, access: &std::fs::File) -> Error {
+    fn forward(&self, entry: &Entry, _: &std::fs::File) -> Error {
         let a = &entry.address;
         let error = match installation::open(&a.build) {
-            Ok(binary) => process::transfer::send(
-                &binary.path,
-                Destination::Saved(entry.clone()),
-                access,
-                self.foreground.take().as_ref(),
-            ),
+            Ok(binary) => {
+                process::transfer::send(&binary.path, Destination::Saved(entry.clone()), None)
+            }
             Err(e) => e,
         };
         Error::build(owner_error(&a.id, &a.build, error))
@@ -491,11 +547,10 @@ impl Host for Client {
         // Reserve its slots until this worker has finished the whole group.
         let used: usize = self.notifications.borrow().iter().map(|(_, n)| n).sum();
         let slots = app::Journal::reserve(used, count)?;
-        let (entry, access) = db.committed(id, seq)?;
+        let (entry, _access) = db.committed(id, seq)?;
         let binary = self.invocation.binary().ok_or("missing owner")?;
         let path = binary.executable().map_err(|e| e.to_string())?;
-        let child =
-            process::transfer::notify(path, entry, access, slots).map_err(|e| e.to_string())?;
+        let child = process::transfer::notify(path, entry, slots).map_err(|e| e.to_string())?;
         self.notifications.borrow_mut().push((child, slots));
         Ok(())
     }
