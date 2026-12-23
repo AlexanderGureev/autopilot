@@ -3,7 +3,7 @@ use std::fmt::Write;
 use serde_json::Value;
 
 use super::{command_line, observation::single_line};
-use crate::app::{AgentTask, Map, Names, Operation, Phase, Plan, Queue, Resolved};
+use crate::app::{AgentTask, Condition, Map, Names, Operation, Phase, Plan, Queue, Resolved};
 
 // Skip predecessors already reached through another visible predecessor.
 pub(super) fn nearest(id: &str, before: &[&String], ancestors: &Map<Names>) -> Vec<String> {
@@ -246,6 +246,10 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
                 }
                 from.clone()
             }
+            Resolved::Rejections { rejections } => {
+                implicit.retain(|id| !rejections.contains(id));
+                format!("rejections [{}]", names(rejections))
+            }
             Resolved::Literal { value, .. } => literal(value),
         };
         lines.push(("Вход", format!("{value} → {id}.{port}")));
@@ -254,14 +258,20 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
         implicit.remove(after);
         lines.push(("Порядок", format!("{after} → {id} (after)")));
     }
-    if let Some(w) = &step.when {
-        if let Some((node, _)) = w.from.split_once('.') {
-            implicit.remove(node);
+    match &step.when {
+        Some(Condition::Equal { from, eq }) => {
+            if let Some((node, _)) = from.split_once('.') {
+                implicit.remove(node);
+            }
+            lines.push((
+                "Условие",
+                format!("{from} → {id} (when == {})", literal(eq)),
+            ));
         }
-        lines.push((
-            "Условие",
-            format!("{} → {id} (when == {})", w.from, literal(&w.eq)),
-        ));
+        Some(Condition::NonEmpty { non_empty }) => {
+            lines.push(("Условие", format!("{id} (when.nonEmpty = {non_empty})")))
+        }
+        None => {}
     }
     for need in implicit {
         lines.push(("Зависимость", format!("{id} ждёт {need}")));
@@ -412,7 +422,11 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
             write!(line, "  ·  {}", brief(desc)).unwrap();
         }
         if step.check {
-            line.push_str("  ·  обязательная проверка");
+            line.push_str(if step.when.is_some() {
+                "  ·  условная проверка"
+            } else {
+                "  ·  обязательная проверка"
+            });
         }
         if !step.resources.is_empty() {
             write!(line, "  ·  ресурсы {}", names(&step.resources)).unwrap();

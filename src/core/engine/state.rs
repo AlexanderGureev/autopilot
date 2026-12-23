@@ -66,9 +66,17 @@ pub(super) enum Retry {
 }
 
 #[derive(Debug, PartialEq, Clone)]
+pub(super) struct Returned {
+    pub feedback: Vec<Feedback>,
+    pub skipped: Map<Status>,
+}
+
+#[derive(Debug, PartialEq, Clone)]
 pub(super) struct Attempt {
     pub action: Action,
     pub order: (u64, usize),
+    // A completed round belongs to the rejected submission, even without an author turn.
+    pub returned: Option<Box<Returned>>,
     pub site: Option<Site>,
     pub withdrawal: Option<Withdrawal>,
     pub receipt: Option<Box<Receipt>>,
@@ -83,6 +91,7 @@ impl Attempt {
         Self {
             action,
             order,
+            returned: None,
             site: None,
             withdrawal: None,
             receipt: None,

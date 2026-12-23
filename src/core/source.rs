@@ -120,12 +120,22 @@ pub(crate) struct Node {
     pub max_repairs: Option<usize>,
     pub uses: String,
     #[serde(default)]
-    pub inputs: Map<Binding>,
+    pub inputs: Map<NodeInput>,
     #[serde(default)]
     pub after: Vec<String>,
     pub when: Option<Condition>,
     #[serde(default)]
     pub resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum NodeInput {
+    Direct(Binding),
+    Rejections {
+        #[schemars(length(min = 1), extend("uniqueItems" = true))]
+        rejections: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -147,11 +157,17 @@ pub(crate) struct Reference {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Condition {
-    pub from: String,
-    #[serde(deserialize_with = "literal")]
-    pub eq: Value,
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Condition {
+    Equal {
+        from: String,
+        #[serde(deserialize_with = "literal")]
+        eq: Value,
+    },
+    NonEmpty {
+        #[serde(rename = "nonEmpty")]
+        non_empty: String,
+    },
 }
 
 // The source language is TOML, so these maps cannot be the private
@@ -187,7 +203,11 @@ pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, St
             .and_then(|i| data["nodes"][i]["id"].as_str())
             .unwrap_or("");
 
-        let hint = if path.contains("inputs.") {
+        let hint = if path.starts_with("nodes[") && path.contains("inputs.") {
+            " (expected from, value or rejections)"
+        } else if path.ends_with(".when") {
+            " (expected from and eq, or nonEmpty)"
+        } else if path.contains("inputs.") {
             " (expected { from = ... } or { value = ... })"
         } else if path.contains("outputs.") {
             " (expected { from = ... })"

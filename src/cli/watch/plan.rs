@@ -198,12 +198,17 @@ fn table(frame: &Frame, graph: &Graph, after: &Map<String>, rows: &mut Vec<Strin
     }
 
     let mut checks = Vec::new();
+    let mut conditional = Vec::new();
     for (id, title) in graph.steps.iter().zip(&names) {
         let (tone, mark, status) = state(frame.s, id, frame.live, frame.tick);
         let status = format!("{mark} {status}");
         let step = &p.nodes[id];
         if step.check {
-            checks.push(title.as_str());
+            if step.when.is_some() {
+                conditional.push(title.as_str());
+            } else {
+                checks.push(title.as_str());
+            }
         }
         let definition = &p.definitions[&step.uses];
         let desc = definition
@@ -256,11 +261,13 @@ fn table(frame: &Frame, graph: &Graph, after: &Map<String>, rows: &mut Vec<Strin
             rows.push(line.finish());
         }
     }
-    if !checks.is_empty() {
-        rows.extend(paint(
-            &[field("Обязательные проверки", checks.join(", "))],
-            c,
-        ));
+    for (label, group) in [
+        ("Обязательные проверки", checks),
+        ("Условные проверки", conditional),
+    ] {
+        if !group.is_empty() {
+            rows.extend(paint(&[field(label, group.join(", "))], c));
+        }
     }
 }
 
@@ -326,11 +333,7 @@ fn step(frame: &Frame, id: &str, items: &mut Vec<Item>) {
     items.push(field("Операция", &node.uses));
     items.push(field("Исполнение", plan::planned_action(p, id)));
     if node.check {
-        items.push(Item::Field(
-            "Проверка".into(),
-            BLUE,
-            "◇ обязательная".into(),
-        ));
+        items.push(pages::check_label(node.when.is_some()));
     }
     if !node.resources.is_empty() {
         items.push(field("Ресурсы", plan::names(&node.resources)));

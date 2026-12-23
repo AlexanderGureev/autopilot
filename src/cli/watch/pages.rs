@@ -3,7 +3,10 @@ use unicode_width::UnicodeWidthStr;
 use super::frame::*;
 use super::paint::*;
 use super::preview;
-use crate::app::{Outcome, RequestKind, inspection::Verdict};
+use crate::app::{
+    Outcome, RequestKind,
+    inspection::{Undecided, Verdict},
+};
 use crate::cli::observation;
 
 // Text pages are lists of items, so labels, values and sections share one
@@ -14,6 +17,15 @@ pub(super) enum Item {
     Key(&'static str, &'static str),
     Text(&'static str, String),
     Gap,
+}
+
+pub(super) fn check_label(conditional: bool) -> Item {
+    let label = if conditional {
+        "◇ условная"
+    } else {
+        "◇ обязательная"
+    };
+    Item::Field("Проверка".into(), BLUE, label.into())
 }
 
 pub(super) fn field(label: &str, value: impl Into<String>) -> Item {
@@ -368,11 +380,7 @@ pub(super) fn details(
         );
     }
     if step.check {
-        items.push(Item::Field(
-            "Проверка".into(),
-            BLUE,
-            "◇ обязательная".into(),
-        ));
+        items.push(check_label(step.when.is_some()));
     }
     if let Some(text) = &s.plan.definitions[&step.uses].description {
         items.push(field("Описание", text));
@@ -438,7 +446,8 @@ pub(super) fn details(
             let (tone, decision) = match verdict.accepted {
                 Verdict::Decided(true) => (GREEN, "✓ принято"),
                 Verdict::Decided(false) => (RED, "× отклонено"),
-                Verdict::Pending(_) => (MUTED, "○ ожидается"),
+                Verdict::Undecided(Undecided::Pending) => (MUTED, "○ ожидается"),
+                Verdict::Undecided(Undecided::Skipped) => (MUTED, "– пропущено"),
             };
             let version = verdict
                 .version

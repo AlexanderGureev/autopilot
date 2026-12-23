@@ -2229,6 +2229,114 @@ fn review_plans() {
             "outputs.summary={type='string',format='artifact'}\noutputs.draft =",
         ),
     );
+    let extended = include_str!("../examples/article/workflows/report-recheck.toml");
+    let direct = format!(
+        "{}{}",
+        graph.split_once("id = \"review\"").unwrap().0,
+        extended[extended.find("id = \"review\"").unwrap()..]
+            .replace("article.draft", "write.draft")
+    );
+    let schemas = &schemas["data"]["schemas"];
+    let queue = dir.cli(&["add", "--workflow", "report-recheck", "--dry-run"], 0);
+    let nested = dir.cli(&["plan", "--workflow", "report-recheck"], 0);
+    let simple = test(&direct, 0);
+    for args in [&plan[..], &["plan", "--workflow", "article", "--graph"][..]] {
+        let text = dir.start(args).wait(0);
+        for marker in [
+            "условная проверка",
+            "обязательная проверка",
+            "when.nonEmpty",
+            "rejections [facts, review]",
+        ] {
+            assert!(text.contains(marker), "{text}");
+        }
+    }
+    for (plan, prefix, author) in [
+        (&simple["data"], "", "write"),
+        (&nested["data"], "", "article/write"),
+        (&queue["data"]["plan"], "J1/", "J1/article/write"),
+    ] {
+        validate(&schemas["plan"], plan);
+        let check = &plan["nodes"][format!("{prefix}recheck")];
+        assert_eq!(
+            check["inputs"]["issues"],
+            json!({"rejections":[format!("{prefix}facts"),format!("{prefix}review")]})
+        );
+        assert_eq!(
+            check["inputs"]["subject"]["from"],
+            format!("{author}.draft")
+        );
+        assert_eq!(check["when"], json!({"nonEmpty":"issues"}));
+        assert_eq!(
+            plan["reviews"][author]["groups"][1][format!("{prefix}recheck")],
+            "draft"
+        );
+    }
+    let workflow = jsonschema::validator_for(&schemas["workflow"]).unwrap();
+    let valid = |s: &str| workflow.is_valid(&json!(toml::from_str::<toml::Value>(s).unwrap()));
+    assert!(valid(&direct));
+    for bad in [
+        direct.replace("[\"review\", \"facts\"]", "[]"),
+        direct.replace("[\"review\", \"facts\"]", "['facts','facts']"),
+        direct.replace("{ rejections", "{ value=[], rejections"),
+        direct.replace("{ rejections", "{ from='review.accepted', rejections"),
+        direct.replace("{ nonEmpty", "{ from='review.accepted', nonEmpty"),
+        direct.replace("{ nonEmpty", "{ eq=true, nonEmpty"),
+        direct.replace("outputs = {}", "outputs.x = {rejections=['facts']}"),
+    ] {
+        assert!(!valid(&bad), "{bad}");
+        test(&bad, 2);
+    }
+    for bad in [
+        direct.replace("\"review\", \"facts\"", "'absent'"),
+        direct.replace("\"review\", \"facts\"", "'write'"),
+        direct.replace("\"review\", \"facts\"", "'recheck'"),
+        direct.replace("\"review\", \"facts\"", "'article/review'"),
+        direct.replace("id = \"facts\"", "id='facts'\nafter=['recheck']"),
+        direct.replace("nonEmpty = \"issues\"", "nonEmpty='subject'"),
+        direct
+            .replace("when = { nonEmpty = \"issues\" }", "")
+            .replace(
+                "check = true\ninputs.subject",
+                "check = false\ninputs.subject",
+            ),
+        direct.replace(
+            "inputs.issues = { rejections = [\"review\", \"facts\"] }",
+            "inputs.issues={value=[]}",
+        ),
+        direct.replace("after = [\"recheck\"]", "after=['review','facts']"),
+        direct.replace("id = \"export\"", "id='export'\nwhen={nonEmpty='document'}"),
+    ] {
+        let error = test(&bad, 2);
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("article.toml"),
+            "{error}"
+        );
+    }
+    let wrong_port = direct.replace("id = \"recheck\"\nuses = \"project.recheck@1\"\ncheck = true\ninputs.subject = { from = \"write.draft\" }",
+        "id='recheck'\nuses='project.recheck@1'\ncheck=true\ninputs.subject={from='write.summary'}");
+    let error = test(&wrong_port, 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("recheck.inputs.issues.rejections"),
+        "{error}"
+    );
+    let branch = extended.replace("id = \"review\"", "id='second'\nuses='project.submission@1'\ninputs.left={from='left.notes'}\ninputs.right={from='right.notes'}\n[[nodes]]\nid='review'")
+        .replacen("article.draft","second.draft",1);
+    let error = test(&branch, 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("recheck.inputs.issues.rejections"),
+        "{error}"
+    );
+
     let early = graph.replace("approve.subject", "write.summary");
     test(&early, 2);
     test(&format!("{early}\nafter=['approve']"), 0);
@@ -2241,6 +2349,23 @@ fn review_plans() {
         "summary"
     );
 
+    let wrong_type = project.replace(
+        "inputs.issues = { type = \"array\" }",
+        "inputs.issues={type='string'}",
+    );
+    dir.write("autopilot.toml", &wrong_type);
+    test(&direct, 2);
+    let bad_source = format!(
+        "{project}\n[sources.files]\nadapter='files'\ndirectory='files'\nworkflow='article'\ninputs.issues={{rejections=['facts']}}"
+    );
+    dir.write("autopilot.toml", &bad_source);
+    assert!(
+        !jsonschema::validator_for(&schemas["project"])
+            .unwrap()
+            .is_valid(&json!(toml::from_str::<toml::Value>(&bad_source).unwrap()))
+    );
+    test(&direct, 2);
+    dir.write("autopilot.toml", project);
     dir.write(
         "autopilot.toml",
         &format!("{project}\n[operations.'inner@1']\nkind='workflow'\nworkflow='inner'"),
@@ -2381,6 +2506,36 @@ elsif($args!~/diff|ls-files/){die $args}
     ] {
         assert!(message.contains(part), "{message}");
     }
+    let checks = workflow.replace("id = \"audit\"", r#"id="first"
+uses="project.arch-review@1"
+check=true
+inputs.subject={from="candidate.commit"}
+
+[[nodes]]
+id="audit""#)
+        .replace("inputs.commit = { from = \"candidate.commit\" }",
+            "inputs.subject={from='candidate.commit'}\ninputs.issues={rejections=['first']}\ncheck=true");
+    let audit = project.replacen(
+        "inputs.commit = { type = \"string\" }",
+        "inputs.subject={type='string'}\ninputs.issues={type='array'}\noutputs.accepted={type='boolean'}",
+        1,
+    );
+    dir.write("autopilot.toml", &audit);
+    dir.write(heavy, &checks);
+    dir.cli(&add, 0);
+    dir.write(
+        heavy,
+        &checks.replace("id=\"audit\"", "id='audit'\nwhen={nonEmpty='issues'}"),
+    );
+    let error = dir.cli(&add, 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("J1/audit.when"),
+        "{error}"
+    );
+    dir.write("autopilot.toml", &opencode);
     dir.write(heavy, &workflow);
     let preview = dir.cli(&add, 0);
     let checked = &preview["data"]["plan"];

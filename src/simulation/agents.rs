@@ -6,6 +6,8 @@ use crate::app::{
 
 const PROJECT: &str = include_str!("../../examples/article/autopilot.toml");
 const REPORT: &str = include_str!("../../examples/article/workflows/report.toml");
+pub(super) const RECHECK: &str =
+    include_str!("../../examples/article/workflows/report-recheck.toml");
 const SUBMISSION: &str = include_str!("../../examples/article/workflows/submission.toml");
 pub(super) const AUTHOR: &str = "article/write";
 
@@ -44,6 +46,14 @@ fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan,
 
 pub(super) fn report() -> Result<Plan, String> {
     report_plan(PROJECT, REPORT.into(), SUBMISSION.into())
+}
+
+pub(super) fn recheck_plan(graph: &str, bounds: &str, limit: usize) -> Result<Plan, String> {
+    report_plan(
+        &PROJECT.replace("type = \"array\"", &format!("type = 'array'{bounds}")),
+        graph.into(),
+        SUBMISSION.replace("maxRepairs = 1", &format!("maxRepairs = {limit}")),
+    )
 }
 
 fn report_plan(project: &str, report: String, submission: String) -> Result<Plan, String> {
@@ -153,7 +163,12 @@ fn decide(s: &mut Session, id: &str, answer: Answer) -> Result<Event, String> {
 }
 
 fn submission(slots: usize, limit: usize) -> Result<Session, String> {
-    let mut s = Session::new(plan(slots, limit)?);
+    start_submission(plan(slots, limit)?)
+}
+
+fn start_submission(plan: Plan) -> Result<Session, String> {
+    let slots = plan.execution.max_parallel;
+    let mut s = Session::new(plan);
     send(
         &mut s,
         Event::Begin {
@@ -310,7 +325,119 @@ fn review_logs() -> Result<(), String> {
     Ok(())
 }
 
+fn paired(s: &mut Session, facts: bool, review: bool) -> Result<(), String> {
+    for (id, yes) in [("review", review), ("facts", facts)] {
+        let a = action(s, id)?;
+        require!(a.session.is_none() && a.inputs.len() == 1 && matches!(a.turn, Turn::Initial));
+        finish(s, id, json!({"accepted":yes}))?;
+    }
+    Ok(())
+}
+
+fn issued_issues(s: &Session) -> Result<Value, String> {
+    let a = action(s, "recheck")?;
+    require!(a.session.is_none() && matches!(a.turn, Turn::Initial));
+    let request = json!(protocol::request("/simulation", "simulation", a));
+    require!(request.get("repair").is_none() && request["inputs"]["subject"] == "article.txt");
+    Ok(request["inputs"]["issues"].clone())
+}
+
+fn skipped_recheck() -> Result<(), String> {
+    let graph = RECHECK.replace(
+        "id = \"export\"",
+        "id='export'\nwhen={from='recheck.accepted',eq=true}",
+    );
+    // The article also depends on right.notes. Its check repeats article
+    // work, but does not own the verdict on the draft.
+    let graph = graph.replace("after = [\"recheck\"]", "after=['notes']")
+        + "\n[[nodes]]\nid='notes'\nuses='notes@1'\ncheck=true\ninputs.subject={from='right.notes'}\nafter=['recheck']";
+    let project = PROJECT.replace("type = \"array\"", "type='array',minItems=1")
+        + "\n[operations.'notes@1']\nkind='agent'\nexecutor='codex'\ninstruction='Review notes'\ninputs.subject={type='string'}\noutputs.accepted={type='boolean'}";
+    let mut s = start_submission(report_plan(&project, graph, SUBMISSION.into())?)?;
+    paired(&mut s, true, true)?;
+    restart(&mut s)?;
+    require!(s.state.latest("recheck").is_none() && s.state.requests().is_empty());
+    let inspect = super::public("inspect", s.inspect("recheck", "simulation", true)?)?;
+    let review = &inspect["nodes"]["recheck"]["review"];
+    let verdict = &review["verdicts"]["recheck"];
+    let writer = json!(s.inspect(AUTHOR, "simulation", true)?);
+    require!(writer["nodes"][AUTHOR]["review"]["author"] == AUTHOR);
+    require!(
+        verdict["accepted"] == "skipped"
+            && verdict["status"]["status"] == "skipped"
+            && verdict["status"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("issues"))
+            && review["pending"] == json!([])
+    );
+    finish(&mut s, "notes", json!({"accepted":true}))?;
+    decide(&mut s, "approve", Answer::Approve)?;
+    resume(&mut s)?;
+    require!(
+        matches!(s.state.status("export"),Some(crate::app::Status::Failed{reason}) if reason.contains("recheck.accepted"))
+            && s.state.latest("export").is_none()
+    );
+    Ok(())
+}
+
+fn recheck_rounds() -> Result<(), String> {
+    skipped_recheck()?;
+    let mut s = start_submission(recheck_plan(RECHECK, ",maxItems=2", 3)?)?;
+    let mut expected = Vec::new();
+    for id in ["review", "facts"] {
+        let subject = action(&s, id)?.inputs["subject"].clone();
+        expected.push(json!({"nodeId":id,"attemptId":subject.attempt_id,"output":"draft","message":format!("{id}\n\n**full**")}));
+        paired(&mut s, id != "facts", id != "review")?;
+        require!(s.state.latest("recheck").is_none() && s.state.requests().is_empty());
+        finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
+    }
+    for accepted in [false, true] {
+        paired(&mut s, true, true)?;
+        restart(&mut s)?;
+        require!(
+            issued_issues(&s)? == json!(expected)
+                && s.step("approve").questions.is_empty()
+                && s.state.latest("export").is_none()
+        );
+        let a = action(&s, "recheck")?;
+        let detail = super::public(
+            "inspect",
+            s.inspect_attempt(&s.attempt(&a.attempt_id)?, "simulation", true, s.time()),
+        )?;
+        require!(
+            detail["inputs"]["issues"]["value"] == json!(expected)
+                && detail["when"] == json!({"nonEmpty":"issues","matched":true})
+        );
+        finish(&mut s, "recheck", json!({"accepted":accepted}))?;
+        if !accepted {
+            require!(
+                matches!(&action(&s,AUTHOR)?.turn,Turn::Repair{repair,..} if repair.len()==1 && repair[0].node_id=="recheck")
+            );
+            finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
+        }
+    }
+    require!(s.state.requests().len() == 1 && s.state.author_repairs(AUTHOR) == 3);
+
+    let unconditional = RECHECK.replace("when = { nonEmpty = \"issues\" }", "");
+    let mut s = start_submission(recheck_plan(&unconditional, ",maxItems=0", 1)?)?;
+    paired(&mut s, true, true)?;
+    require!(issued_issues(&s)? == json!([]));
+    let mut s = start_submission(recheck_plan(RECHECK, ",maxItems=1", 1)?)?;
+    paired(&mut s, false, false)?;
+    finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
+    paired(&mut s, true, true)?;
+    require!(
+        matches!(s.state.status("recheck"),Some(crate::app::Status::Failed{reason}) if reason.contains("maxItems"))
+            && s.state.latest("recheck").is_none()
+            && s.state.requests().is_empty()
+    );
+    Ok(())
+}
+
 pub(super) fn reviews(seed: u64) -> Result<Session, String> {
+    if seed == 42 {
+        recheck_rounds()?;
+    }
     review_logs()?;
     let slots = if seed & 8 == 0 { 2 } else { 1 };
     let mut s = submission(slots, 1)?;
@@ -988,7 +1115,7 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
 }
 
 pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
-    let mut s = submission(2, 0)?;
+    let mut s = start_submission(recheck_plan(RECHECK, "", 0)?)?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     let interruption = match seed % 4 {
         0 => Outcome::Blocked {
@@ -1053,6 +1180,26 @@ pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
             && s.state.repairs()[AUTHOR] == 1
             && s.state.running().count() == 1
     );
+    let mut retried = s.clone();
+    respond(
+        &mut retried,
+        AUTHOR,
+        Outcome::Failed {
+            message: "interrupted".into(),
+        },
+    )?;
+    restart(&mut retried)?;
+    resume(&mut retried)?;
+    decide(&mut retried, AUTHOR, Answer::Approve)?;
+    resume(&mut retried)?;
+    finish(&mut retried, AUTHOR, json!({"draft":"article.txt"}))?;
+    paired(&mut retried, true, true)?;
+    require!(
+        issued_issues(&retried)?
+            == json!([{"nodeId":"facts","attemptId":"1:article/write:1","output":"draft","message":"facts\n\n**full**"}])
+            && retried.state.repairs()[AUTHOR] == 1
+    );
+
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     finish(&mut s, "review", json!({"accepted":true}))?;

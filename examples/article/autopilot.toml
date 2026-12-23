@@ -50,3 +50,11 @@ outputs.draft = { type = "string", format = "artifact" }
 [operations."project.submission@1"]
 kind = "workflow"
 workflow = "submission"
+
+[operations."project.recheck@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Сверь текущую статью с каждым замечанием из inputs.issues. Верни outputs.accepted и опиши оставшиеся проблемы в message."
+inputs.subject = { type = "string", format = "artifact" }
+inputs.issues = { type = "array" }
+outputs.accepted = { type = "boolean" }

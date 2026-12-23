@@ -7,7 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::source::{Condition, Execution};
+pub(crate) use super::source::Condition;
+use super::source::Execution;
 
 pub(crate) use super::source::{Map, Values};
 pub(crate) type Names = BTreeSet<String>;
@@ -66,10 +67,19 @@ pub(crate) struct Review {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Resolved {
-    From { from: String },
-    Literal { value: Value, source: String },
+    Rejections {
+        #[schemars(length(min = 1))]
+        rejections: Names,
+    },
+    From {
+        from: String,
+    },
+    Literal {
+        value: Value,
+        source: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -650,7 +660,7 @@ impl Plan {
                     |reference: &str| repeat.contains(reference.split_once('.').unwrap().0);
                 // Expanded inputs point at the producing leaf. A call's own
                 // condition, in contrast, controls every descendant.
-                if n.when.as_ref().is_some_and(|w| affected(&w.from))
+                if matches!(&n.when, Some(Condition::Equal{from,..}) if affected(from))
                     || n.parent.as_ref().is_some_and(|p| conditional.contains(p))
                 {
                     conditional.insert(id.clone());

@@ -296,6 +296,9 @@ impl Session {
             .keys()
             .map(|name| {
                 let source = match step.inputs.get(name) {
+                    Some(super::Resolved::Rejections { rejections }) => {
+                        format!("rejections {rejections:?}")
+                    }
                     Some(super::Resolved::Literal { source, .. }) => format!("{source} · v0"),
                     Some(super::Resolved::From { from }) => self
                         .state

@@ -288,7 +288,11 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
                 None
             };
             if let Some(gate) = required {
-                unconditional(plan, id)?;
+                // Snapshot checks may skip an empty history. Candidate consumers
+                // and approvals still have to run on every delivery.
+                if gate == &deliver {
+                    unconditional(plan, id)?;
+                }
                 if !before[gate].contains(id) {
                     return Err(format!("{gate} must wait for {id} consuming {source}"));
                 }

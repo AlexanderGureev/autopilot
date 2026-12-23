@@ -958,7 +958,80 @@ fn workflows() -> Map<String> {
     ])
 }
 
+fn replacement_history() -> Result<(), String> {
+    use super::queue::out;
+    use serde_json::json;
+    let project = format!(
+        r#"{}
+[operations."review@1"]
+kind="external"
+argv=["review"]
+inputs.subject={{type="string"}}
+outputs.accepted={{type="boolean"}}
+[operations."recheck@1"]
+kind="external"
+argv=["recheck"]
+inputs.subject={{type="string"}}
+inputs.issues={{type="array"}}
+outputs.accepted={{type="boolean"}}"#,
+        PROJECT.replace(
+            "argv=[\"read\"]",
+            "argv=['read']\noutputs.text={type='string'}"
+        )
+    );
+    let graph = format!(
+        r#"{READ}
+maxRepairs=1
+[[nodes]]
+id="review"
+uses="review@1"
+check=true
+inputs.subject={{from="step.text"}}
+[[nodes]]
+id="recheck"
+uses="recheck@1"
+check=true
+inputs.subject={{from="step.text"}}
+inputs.issues={{rejections=["review"]}}"#
+    );
+    let c = Catalog::read(&project, &Map::from([("read".into(), graph)]))?;
+    let mut s = local(&c);
+    import(&mut s, &c, &inventory("original"), add("A"))?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    finish(&mut s, "J1/step", out("text", json!("same")))?;
+    finish(&mut s, "J1/review", out("accepted", json!(false)))?;
+    for generation in 0..=1 {
+        finish(&mut s, "J1/step", out("text", json!("same")))?;
+        finish(&mut s, "J1/review", out("accepted", json!(true)))?;
+        let a = s.state.latest("J1/recheck").ok_or("missing recheck")?;
+        ensure(
+            a.inputs["issues"]
+                .value
+                .as_array()
+                .is_some_and(|v| v.len() == 1 - generation),
+            "INV-024: stale feedback after replacement",
+        )?;
+        if generation == 0 {
+            finish(&mut s, "J1/recheck", failed())?;
+            send(&mut s, Event::Stop)?;
+            replace(&mut s, &c)?;
+            let consent = approval(&request(&s)?);
+            send(&mut s, consent)?;
+            replace(&mut s, &c)?;
+            send(&mut s, Event::Resume)?;
+            send(&mut s, Event::Wake)?;
+        }
+    }
+    s.replay()
+}
+
 pub(super) fn run(seed: u64) -> Result<Session, String> {
+    replacement_history()?;
     let files = workflows();
     for bad in [
         PROJECT.replace("files", "missing"),

@@ -335,8 +335,8 @@ impl Plan {
                     convert(value)?;
                 }
             }
-            if let Some(condition) = &mut step.when {
-                convert(&mut condition.eq)?;
+            if let Some(super::Condition::Equal { eq, .. }) = &mut step.when {
+                convert(eq)?;
             }
         }
         for definition in self.definitions.values_mut() {

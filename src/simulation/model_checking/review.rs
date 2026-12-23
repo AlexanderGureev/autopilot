@@ -115,11 +115,15 @@ fn first(run: &str) -> Result<(Session, Round), String> {
             plan.execution.max_parallel
         ));
     }
+    submit(prepare(plan, run, &[AUTHOR])?, run)
+}
+
+fn prepare(plan: crate::app::Plan, run: &str, after: &[&str]) -> Result<Session, String> {
     let mut s = begin(&Session::new(plan), run)?;
     let left = admit(&mut s, run, "left")?;
     let right = admit(&mut s, run, "right")?;
     s = append(&s, run, &completed(&left, "notes", "history"), &[])?;
-    s = append(&s, run, &completed(&right, "notes", "usage"), &[AUTHOR])?;
+    s = append(&s, run, &completed(&right, "notes", "usage"), after)?;
     let writer = s.state.latest(AUTHOR).ok_or("expected author, got none")?;
     for a in [&left, &right] {
         if writer.inputs.get(&a.node_id) != Some(accepted(&s, a, "notes")?) {
@@ -129,7 +133,7 @@ fn first(run: &str) -> Result<(Session, Round), String> {
             ));
         }
     }
-    submit(s, run)
+    Ok(s)
 }
 
 fn verdict(a: &Action, yes: bool) -> Event {
@@ -282,6 +286,8 @@ enum Probes<'a> {
 
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     let run = &format!("{NAME}-{seed}");
+    delayed_skip(run).map_err(|e| format!("INV-024 delayed skip: {e}"))?;
+    selected_history(run).map_err(|e| format!("INV-024 selected history: {e}"))?;
     let (v1, one) = first(run).map_err(|e| format!("report setup V1: INV-024: {e}"))?;
     let old = [
         verdict(&one.checks[0], false),
@@ -367,6 +373,182 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     }
     setup?;
     report.ok_or_else(|| "report: expected Q1 example, got no branch".into())
+}
+
+// Enumerate both completion orders, probing stale and duplicate replies at each prefix.
+fn orders(
+    root: Session,
+    run: &str,
+    replies: [Event; 2],
+    late: &[Event],
+    mut check: impl FnMut(&Session, usize, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut seen = [false; 2];
+    super::explore(
+        root,
+        run,
+        2,
+        |_| {
+            let variants = replies
+                .iter()
+                .chain(late)
+                .enumerate()
+                .map(|(i, e)| (format!("reply-{i}"), e.clone()))
+                .collect();
+            (2 + late.len(), variants)
+        },
+        |path, parent, event, effect, branch| {
+            check_effect(parent, event, effect, branch)?;
+            if effect == Recorded {
+                let first = usize::from(path[0] == "reply-1");
+                let done = path.len() == 2;
+                if done {
+                    seen[first] = true;
+                }
+                if !branch.step("approve").questions.is_empty()
+                    || branch.state.latest("export").is_some()
+                {
+                    return Err("early approval or export".into());
+                }
+                check(branch, first, done)?;
+                if done {
+                    for old in late {
+                        if probe(branch, run, old)?.0 != Rejected {
+                            return Err("accepted late V1 verdict".into());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if !seen.into_iter().all(|b| b) {
+        return Err("missing completion order".into());
+    }
+    Ok(())
+}
+
+fn one_return(s: &Session, writer: &Action, check: &str) -> Result<(), String> {
+    let mut issued = s.state.reservations();
+    if !matches!(issued.next(),Some(a) if a.node_id==AUTHOR &&
+        matches!(&a.turn, Turn::Repair{repair,..} if repair.len()==1 && repair[0].attempt_id==writer.attempt_id && repair[0].node_id==check))
+        || issued.next().is_some()
+        || !s.state.requests().is_empty()
+    {
+        return Err(format!(
+            "expected one return from {check} for {}",
+            writer.attempt_id
+        ));
+    }
+    Ok(())
+}
+
+fn delayed_skip(run: &str) -> Result<(), String> {
+    let graph = agents::RECHECK
+        .replace("id = \"review\"", "id='review'\nafter=['facts']")
+        .replace(
+            "rejections = [\"review\", \"facts\"]",
+            "rejections=['facts']",
+        )
+        .replace("id = \"recheck\"", "id='recheck'\nafter=['delay']")
+        .replace("after = [\"recheck\"]", "after=['review','recheck']")
+        + "\n[[nodes]]\nid='delay'\nuses='project.collect@1'\ninputs.topic={value='independent'}\nafter=['right']";
+    let plan = agents::recheck_plan(&graph, "", 1)?;
+    let mut s = prepare(plan, run, &[AUTHOR, "delay"])?;
+    let delay = admit(&mut s, run, "delay")?;
+    let writer = admit(&mut s, run, AUTHOR)?;
+    s = append(
+        &s,
+        run,
+        &completed(&writer, "draft", "article.txt"),
+        &["facts"],
+    )?;
+    let a = admit(&mut s, run, "facts")?;
+    s = append(&s, run, &verdict(&a, true), &["review"])?;
+    let b = admit(&mut s, run, "review")?;
+    orders(
+        s,
+        run,
+        [verdict(&b, false), completed(&delay, "notes", "done")],
+        &[],
+        |s, first, done| {
+            if s.state.latest("recheck").is_some() {
+                return Err("issued empty recheck".into());
+            }
+            if done {
+                one_return(s, &writer, "review")?;
+                let inspect = json!(s.inspect("recheck", run, true)?);
+                let review = &inspect["nodes"]["recheck"]["review"];
+                let c = &review["verdicts"]["recheck"];
+                if review["current"] != false
+                    || c["accepted"] != "skipped"
+                    || c["status"]["status"] != "skipped"
+                    || !c["status"]["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("issues"))
+                {
+                    return Err(format!("lost skip on rejected edition: {c}"));
+                }
+                return Ok(());
+            }
+            reservations(s, &[])?;
+            if matches!(s.state.status("recheck"), Some(Status::Skipped { .. })) != (first == 1) {
+                return Err("expected skip only after delay".into());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn selected_history(run: &str) -> Result<(), String> {
+    let graph = agents::RECHECK
+        .replace(
+            "rejections = [\"review\", \"facts\"]",
+            "rejections=['facts']",
+        )
+        .replace("id = \"recheck\"", "id='recheck'\nafter=['review']")
+        .replace("after = [\"recheck\"]", "after=['final']")
+        + "\n[[nodes]]\nid='final'\nuses='project.review@1'\ninputs.subject={from='article.draft'}\ncheck=true\nafter=['recheck']";
+    let plan = agents::recheck_plan(&graph, ",minItems=1", 2)?;
+    let (v1, one) = submit(prepare(plan, run, &[AUTHOR])?, run)?;
+    for selected in [false, true] {
+        let old = [
+            verdict(&one.checks[0], !selected),
+            verdict(&one.checks[1], selected),
+        ];
+        let (v2, two) = resubmit(&v1, &one, &old, run)?;
+        let replies = [verdict(&two.checks[0], true), verdict(&two.checks[1], true)];
+        orders(v2, run, replies, &old, |s, _, done| {
+            if !done {
+                return reservations(s, &[]);
+            }
+            let mut s = s.clone();
+            if selected {
+                let c = admit(&mut s, run, "recheck")?;
+                if c.inputs["subject"] != two.draft
+                    || c.inputs["issues"].value
+                        != json!([{
+                            "nodeId":"facts","attemptId":one.writer.attempt_id,"output":"draft",
+                            "message":format!("{}: approve",one.checks[0].attempt_id)
+                        }])
+                {
+                    return Err("expected exactly the facts rejection on V2".into());
+                }
+                s = append(&s, run, &verdict(&c, true), &["final"])?;
+            } else if !matches!(s.state.status("recheck"), Some(Status::Skipped { .. }))
+                || s.state.latest("recheck").is_some()
+            {
+                return Err("unselected rejection must skip recheck".into());
+            }
+            let last = admit(&mut s, run, "final")?;
+            if last.inputs["subject"] != two.draft {
+                return Err("wrong final subject".into());
+            }
+            s = append(&s, run, &verdict(&last, false), &[AUTHOR])?;
+            one_return(&s, &two.writer, "final")
+        })?;
+    }
+    Ok(())
 }
 
 fn reservations(s: &Session, expected: &[&Action]) -> Result<(), String> {

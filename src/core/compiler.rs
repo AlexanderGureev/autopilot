@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::model::*;
 use super::ports::{segment, validate_schema, validate_value};
-use super::source::{Binding, Condition, Declaration, Project, Workflow, parse};
+use super::source::{Binding, Declaration, NodeInput, Project, Workflow, parse};
 
 impl Definition {
     pub fn local(inputs: &[&str], outputs: &[&str], description: &str, role: Option<Role>) -> Self {
@@ -374,8 +374,13 @@ impl Catalog {
             );
 
             if matches!(def.operation, Operation::Approval)
-                && (!matches!(node.inputs.get("question"), Some(Binding::Literal { .. }))
-                    || !matches!(node.inputs.get("subject"), Some(Binding::From { .. })))
+                && (!matches!(
+                    node.inputs.get("question"),
+                    Some(NodeInput::Direct(Binding::Literal { .. }))
+                ) || !matches!(
+                    node.inputs.get("subject"),
+                    Some(NodeInput::Direct(Binding::From { .. }))
+                ))
             {
                 return Err(format!(
                     "{id}: approval requires inputs.question value and inputs.subject from a result"
@@ -387,11 +392,13 @@ impl Catalog {
             }
             if node.check
                 && (!def.can_check()
-                    || node.when.is_some()
-                    || !matches!(node.inputs.get("subject"), Some(Binding::From { .. })))
+                    || !matches!(
+                        node.inputs.get("subject"),
+                        Some(NodeInput::Direct(Binding::From { .. }))
+                    ))
             {
                 return Err(format!(
-                    "{id}: unconditional check requires subject reference and boolean accepted"
+                    "{id}: check requires inputs.subject reference and boolean accepted"
                 ));
             }
 
@@ -413,14 +420,30 @@ impl Catalog {
                 deps.insert(name.clone());
             }
 
-            if let Some(when) = &node.when {
-                let schema = output(&when.from).map_err(|e| format!("{id}.when: {e}"))?;
-
-                if schema["type"].is_string() {
-                    validate_value(&json!({"type":schema["type"]}), &when.eq)
-                        .map_err(|e| format!("{id}.when: {e}"))?;
+            match &node.when {
+                Some(Condition::Equal { from, eq }) if !node.check => {
+                    let schema = output(from).map_err(|e| format!("{id}.when: {e}"))?;
+                    if schema["type"].is_string() {
+                        validate_value(&json!({"type":schema["type"]}), eq)
+                            .map_err(|e| format!("{id}.when: {e}"))?;
+                    }
+                    deps.insert(owner(from).into());
                 }
-                deps.insert(owner(&when.from).into());
+                Some(Condition::Equal { .. }) => {
+                    return Err(format!("{id}.when: check only allows nonEmpty"));
+                }
+                Some(Condition::NonEmpty { non_empty })
+                    if !node.check
+                        || !matches!(
+                            node.inputs.get(non_empty),
+                            Some(NodeInput::Rejections { .. })
+                        ) =>
+                {
+                    return Err(format!(
+                        "{id}.when.nonEmpty: expected check input with rejections, got {non_empty:?}"
+                    ));
+                }
+                _ => {}
             }
 
             for (port, binding) in &node.inputs {
@@ -428,11 +451,32 @@ impl Catalog {
                 let location = format!("{id}.inputs.{port}");
 
                 match binding {
-                    Binding::Literal { .. } if schema.artifact() => {
+                    NodeInput::Rejections { rejections } => {
+                        if !node.check || rejections.is_empty() {
+                            return Err(format!(
+                                "{location}.rejections: expected nonempty list on check"
+                            ));
+                        }
+
+                        let mut selected = Names::new();
+                        for check in rejections {
+                            if check == id
+                                || !nodes.get(check).is_some_and(|&i| source.nodes[i].check)
+                                || !selected.insert(check.clone())
+                            {
+                                return Err(format!(
+                                    "{location}.rejections: expected unique other local check, got {check:?}"
+                                ));
+                            }
+                        }
+                        deps.extend(selected);
+                        schema.accepts("array")
+                    }
+                    NodeInput::Direct(Binding::Literal { .. }) if schema.artifact() => {
                         Err("artifact requires a result reference".into())
                     }
-                    Binding::Literal { value } => schema.validate(value),
-                    Binding::From { from } => {
+                    NodeInput::Direct(Binding::Literal { value }) => schema.validate(value),
+                    NodeInput::Direct(Binding::From { from }) => {
                         if let Some(name) = from.strip_prefix("input.") {
                             let current = contract.inputs.get_mut(name).ok_or_else(|| {
                                 format!("{location}: expected declared input, got {from}")
@@ -479,10 +523,18 @@ impl Catalog {
 
         while !incoming.is_empty() {
             let Some((id, _)) = incoming.iter().find(|(_, deps)| deps.is_empty()) else {
-                return Err(format!(
-                    "expected acyclic links, cycle among {:?}",
-                    incoming.keys()
-                ));
+                let mut reason =
+                    format!("expected acyclic links, cycle among {:?}", incoming.keys());
+                for (id, deps) in &incoming {
+                    for (port, binding) in &source.nodes[nodes[id]].inputs {
+                        if let NodeInput::Rejections { rejections } = binding
+                            && rejections.iter().any(|check| deps.contains(check))
+                        {
+                            reason.push_str(&format!(" ({id}.inputs.{port}.rejections)"));
+                        }
+                    }
+                }
+                return Err(reason);
             };
 
             let id = id.clone();
@@ -586,7 +638,12 @@ impl Catalog {
 
             for (port, binding) in &node.inputs {
                 let actual = match binding {
-                    Binding::From { from } => {
+                    NodeInput::Rejections { rejections } => {
+                        let rejections: Names = rejections.iter().map(|s| path(s)).collect();
+                        needs.extend(rejections.iter().cloned());
+                        Resolved::Rejections { rejections }
+                    }
+                    NodeInput::Direct(Binding::From { from }) => {
                         if let Some(name) = from.strip_prefix("input.") {
                             inputs[name].clone()
                         } else {
@@ -596,7 +653,7 @@ impl Catalog {
                             }
                         }
                     }
-                    Binding::Literal { value } => Resolved::Literal {
+                    NodeInput::Direct(Binding::Literal { value }) => Resolved::Literal {
                         value: value.clone(),
                         source: format!("{id}.inputs.{port}"),
                     },
@@ -605,12 +662,15 @@ impl Catalog {
                 bound.insert(port.clone(), actual);
             }
 
-            let when = node.when.as_ref().map(|w| {
-                needs.insert(path(owner(&w.from)));
-                Condition {
-                    from: trace(&w.from, &plan.nodes),
-                    eq: w.eq.clone(),
+            let when = node.when.as_ref().map(|w| match w {
+                Condition::Equal { from, eq } => {
+                    needs.insert(path(owner(from)));
+                    Condition::Equal {
+                        from: trace(from, &plan.nodes),
+                        eq: eq.clone(),
+                    }
                 }
+                Condition::NonEmpty { .. } => w.clone(),
             });
 
             let resources = inherited.iter().chain(&node.resources).cloned().collect();
@@ -844,6 +904,27 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
             return Err(bad());
         };
         let from = plan.origin(from)?;
+        for (name, binding) in &node.inputs {
+            if let Resolved::Rejections { rejections } = binding {
+                for source in rejections {
+                    let subject = &plan.nodes[source].inputs["subject"];
+                    if !matches!(subject, Resolved::From{from: other} if plan.origin(other)? == from)
+                    {
+                        let workflow = node.parent.as_ref().map_or(&plan.workflow, |p| {
+                            let Operation::Workflow { workflow } =
+                                &plan.definitions[&plan.nodes[p].uses].operation
+                            else {
+                                unreachable!()
+                            };
+                            workflow
+                        });
+                        return Err(format!(
+                            "workflows/{workflow}.toml {id}.inputs.{name}.rejections: {source} must check {from}"
+                        ));
+                    }
+                }
+            }
+        }
         let (author, port) = from.split_once('.').ok_or_else(bad)?;
         let producer = plan.nodes.get(author).ok_or_else(bad)?;
 
@@ -907,10 +988,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
                 repeat.insert(id.clone());
             } else if !checks.is_subset(&before[id])
                 && !(plan.definitions[&plan.nodes[&author].uses].role.is_some()
-                    && node
-                        .when
-                        .as_ref()
-                        .is_some_and(|w| checks.contains(owner(&w.from)))
+                    && matches!(&node.when, Some(Condition::Equal {from,..}) if checks.contains(owner(from)))
                     && !node.inputs.values().any(
                         |v| matches!(v,Resolved::From{from} if affected.contains(owner(from))),
                     ))
@@ -982,11 +1060,11 @@ pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
                 .get(owner(source))
                 .is_some_and(|n| matches!(plan.definitions[&n.uses].operation, Operation::Approval))
         };
-        if let Some(w) = &node.when
-            && approval(&w.from)
-            && let Some(schema) = approved_schema(plan, &w.from)?
+        if let Some(Condition::Equal { from, eq }) = &node.when
+            && approval(from)
+            && let Some(schema) = approved_schema(plan, from)?
         {
-            validate_value(&json!({"type":schema["type"]}), &w.eq)
+            validate_value(&json!({"type":schema["type"]}), eq)
                 .map_err(|e| format!("{id}.when: {e}"))?;
         }
 

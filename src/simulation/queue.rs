@@ -799,18 +799,51 @@ inputs.question={value="Accept?"}"#,
     )
 }
 
+fn recheck_project() -> String {
+    format!(
+        r#"{PROJECT}
+[operations."recheck@1"]
+kind="agent"
+executor="codex"
+instruction="Recheck reported issues"
+inputs.subject={{type="string"}}
+inputs.issues={{type="array"}}
+outputs.accepted={{type="boolean"}}"#
+    )
+}
+
+fn recheck_snapshot() -> String {
+    HEAVY
+        .replace(
+            "id = \"verify\"",
+            r#"id="recheck"
+uses="recheck@1"
+check=true
+inputs.subject={from="snapshot.tree"}
+inputs.issues={rejections=["performance","architecture"]}
+when={nonEmpty="issues"}
+
+[[nodes]]
+id = "verify""#,
+        )
+        .replace(
+            "after = [\"architecture\", \"performance\"]",
+            "after=['recheck']",
+        )
+}
+
 pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     let mut files = workflows();
     files.insert(
         "implement-heavy".into(),
-        with_approval(HEAVY)
+        with_approval(&recheck_snapshot())
             .replace("maxRepairs = 1", "maxRepairs = 2")
             .replace("[[nodes]]", "[[nodes]]\ntimeout='10m'")
             .replace("timeout='10m'\nid = \"snapshot\"", "id = \"snapshot\"")
             .replace("timeout='10m'\nid=\"approve\"", "id=\"approve\"")
             .replace("timeout='10m'\nid = \"deliver\"", "id = \"deliver\""),
     );
-    let c = Catalog::read(PROJECT, &files)?;
+    let c = Catalog::read(&recheck_project(), &files)?;
     let mut invalid = begin(&c, heavy())?;
     drive(&mut invalid, seed, |s, a, p| {
         Some(if p == Author {
@@ -923,9 +956,25 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     )?;
     let reviewers: Vec<_> = actions(&s, Execute)
         .into_iter()
-        .filter(|a| s.plan.nodes[&a.node_id].check)
+        .filter(|a| s.plan.nodes[&a.node_id].check && a.node_id != "J1/recheck")
         .collect();
     let commands = actions(&s, Verify);
+    let rechecks: Vec<_> = actions(&s, Execute)
+        .into_iter()
+        .filter(|a| a.node_id == "J1/recheck")
+        .collect();
+    let expected:Vec<_>=["J1/architecture","J1/performance"].iter().map(|node|
+        json!({"nodeId":node,"attemptId":authors[0].attempt_id,"message":"result accepted","output":"J1/snapshot.tree"})
+    ).collect();
+    ensure(
+        rechecks.len() == 2
+            && rechecks.iter().zip(&commands).all(|(a, v)| {
+                a.inputs["issues"].value == json!(expected)
+                    && a.inputs["subject"] == v.inputs["subject"]
+                    && a.session.is_none()
+            }),
+        "INV-024: expected only confirmed snapshot refusals across a verify failure",
+    )?;
     ensure(
         reviewers.len() == 6
             && commands.len() == 2
@@ -1826,7 +1875,65 @@ pub(super) fn invalid_graphs() -> Result<Session, String> {
     Ok(s)
 }
 
+fn manual_snapshot(seed: u64) -> Result<(), String> {
+    let mut files = workflows();
+    files.insert(
+        "implement-heavy".into(),
+        recheck_snapshot().replace("maxRepairs = 1", ""),
+    );
+    let c = Catalog::read(&recheck_project(), &files)?;
+    let mut s = begin(
+        &c,
+        Add {
+            keys: vec!["009a".into(), "010".into()],
+            ..heavy()
+        },
+    )?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(match p {
+            Capture => out("tree", json!("same")),
+            Execute if a.node_id == "J1/architecture" => out("accepted", json!(false)),
+            _ => automatic(s, a),
+        })
+    })?;
+    let snapshot = actions(&s, Capture)
+        .into_iter()
+        .find(|a| a.job_id == "J1")
+        .ok_or("missing snapshot")?
+        .attempt_id
+        .clone();
+    ensure(
+        s.state.requests().len() == 1
+            && s.state.latest("J1/verify").is_none()
+            && matches!(s.state.status("J2/recheck"), Some(Status::Skipped { .. })),
+        "manual return or job isolation",
+    )?;
+    restart(&mut s)?;
+    answer(&mut s, Answer::Approve)?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == Capture {
+            out("tree", json!("same"))
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    let checks: Vec<_> = actions(&s, Execute)
+        .into_iter()
+        .filter(|a| a.node_id.ends_with("/recheck"))
+        .collect();
+    ensure(
+        matches!(checks.as_slice(),[a] if a.node_id=="J1/recheck" && a.inputs["issues"].value==json!([{
+            "nodeId":"J1/architecture","attemptId":snapshot,"output":"J1/snapshot.tree","message":"result accepted"
+        }])) && actions(&s, Author).len() == 2
+            && s.state.repairs().is_empty()
+            && s.exit_code() == 0,
+        "INV-024: expected manual snapshot refusal without author turn or budget charge",
+    )?;
+    s.replay()
+}
+
 pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
+    manual_snapshot(seed)?;
     let mut last = None;
     for (max, used, code) in [
         ("", 0, 3),

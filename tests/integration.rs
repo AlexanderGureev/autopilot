@@ -1706,7 +1706,6 @@ fn invalid_agy(dir: &Sandbox) {
 }
 
 fn article(dir: &Sandbox) {
-    dir.copy("examples/article");
     let project = r#"version=2
 [execution]
 maxParallel=2
@@ -1730,9 +1729,6 @@ inputs.document={type="string",format="artifact"}
 inputs.summary={type="object"}
 "#;
     dir.write("autopilot.toml", project);
-    for name in ["report", "submission"] {
-        fs::remove_file(dir.root.path().join(format!("workflows/{name}.toml"))).unwrap();
-    }
 
     let graph = include_str!("../examples/article/workflows/article.toml")
         .replace(

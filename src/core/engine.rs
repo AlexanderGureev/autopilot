@@ -431,6 +431,39 @@ impl State {
         ))
     }
 
+    fn rejections<'a>(
+        &'a self,
+        plan: &'a Plan,
+        id: &str,
+        port: &str,
+    ) -> Result<(u64, impl Iterator<Item = &'a Feedback>), String> {
+        let step = &plan.nodes[id];
+        let Some(Resolved::Rejections { rejections }) = step.inputs.get(port) else {
+            return Err(format!("{id}.inputs.{port}: missing rejections binding"));
+        };
+        let Resolved::From { from } = &step.inputs["subject"] else {
+            return Err(format!("{id}.inputs.subject: missing producer"));
+        };
+        let subject = self.material(plan, from)?;
+        let (producer, _) = subject
+            .source
+            .split_once('.')
+            .ok_or("missing subject port")?;
+        let history = self.history(producer);
+        if history.is_empty() {
+            return Err(format!(
+                "{id}.inputs.{port}: missing history for {producer}"
+            ));
+        }
+        // Attempts of one producer are sequential. Each return is already in full path order.
+        let entries = history
+            .iter()
+            .filter_map(|a| a.returned.as_ref())
+            .flat_map(|round| &round.feedback)
+            .filter(|item| rejections.contains(&item.node_id));
+        Ok((subject.version, entries))
+    }
+
     fn inputs(&self, plan: &Plan, id: &str) -> Result<Map<Material>, String> {
         let node = &plan.nodes[id];
         let contract = &plan.definitions[&node.uses].contract;
@@ -439,6 +472,16 @@ impl State {
         for (port, binding) in &node.inputs {
             let material = match binding {
                 Resolved::From { from } => self.material(plan, from)?,
+                Resolved::Rejections { .. } => {
+                    let (version, entries) = self.rejections(plan, id, port)?;
+                    Material {
+                        value: entries.map(|item| json!(item)).collect(),
+                        source: format!("{id}.inputs.{port}.rejections"),
+                        attempt_id: None,
+                        version,
+                        artifact: None,
+                    }
+                }
                 Resolved::Literal { value, source } => Material {
                     value: value.clone(),
                     source: source.clone(),
@@ -702,14 +745,22 @@ impl State {
             Readiness::Ready => {}
         }
 
-        if let Some(when) = &node.when {
-            let material = self.material(plan, &when.from)?;
-
-            if !jsonschema::ext::cmp::equal(&material.value, &when.eq) {
+        match &node.when {
+            Some(Condition::Equal { from, eq })
+                if !jsonschema::ext::cmp::equal(&self.material(plan, from)?.value, eq) =>
+            {
                 return Ok(Some(Status::Skipped {
-                    reason: format!("{} != {}", when.from, when.eq),
+                    reason: format!("{from} != {eq}"),
                 }));
             }
+            Some(Condition::NonEmpty { non_empty })
+                if self.rejections(plan, id, non_empty)?.1.next().is_none() =>
+            {
+                return Ok(Some(Status::Skipped {
+                    reason: format!("when.nonEmpty: {non_empty} is empty"),
+                }));
+            }
+            _ => {}
         }
 
         if matches!(plan.definitions[&node.uses].operation, Operation::Approval) {
@@ -750,7 +801,12 @@ impl State {
         Ok(None)
     }
 
-    fn advance(&mut self, rule: ProcessRule, plan: &Plan, actions: &mut Vec<Intent>) {
+    fn advance(
+        &mut self,
+        rule: ProcessRule,
+        plan: &Plan,
+        actions: &mut Vec<Intent>,
+    ) -> Result<(), String> {
         loop {
             let mut changed = false;
 
@@ -766,7 +822,13 @@ impl State {
                 };
 
                 if self.nodes[id].revision.status != next {
+                    let skipped = node.check && matches!(next, Status::Skipped { .. });
                     self.revision(id).status = next;
+                    // A skip can close a group with a refusal. Settle it before
+                    // even selecting the next node, which may open an approval.
+                    if skipped {
+                        self.reviews(rule, plan)?;
+                    }
                     changed = true;
                 }
             }
@@ -794,6 +856,7 @@ impl State {
         }
 
         self.result = self.close(plan, None, &plan.outputs);
+        Ok(())
     }
 
     fn issue(
@@ -1312,6 +1375,50 @@ impl State {
         }
     }
 
+    fn record_return(&mut self, plan: &Plan, producer: &str, feedback: &[Feedback]) {
+        let Some(review) = plan.reviews.get(producer) else {
+            return;
+        };
+        let checks = review.groups.iter().flat_map(|g| g.keys());
+        if !checks.clone().any(|id| {
+            plan.nodes[id]
+                .inputs
+                .values()
+                .any(|v| matches!(v, Resolved::Rejections { .. }))
+        }) {
+            return;
+        }
+
+        // A skip has no action. It may even close the group and be reset
+        // in the same decision, before any status change reaches the journal.
+        let skipped = checks
+            .filter_map(|id| {
+                let status = self.status(id)?;
+                matches!(status, Status::Skipped { .. }).then(|| (id.clone(), status.clone()))
+            })
+            .collect();
+        self.last_mut(producer).returned = Some(Box::new(Returned {
+            feedback: feedback.to_vec(),
+            skipped,
+        }));
+    }
+
+    pub fn review_status(
+        &self,
+        producer: &str,
+        subject: Option<&Material>,
+        check: &str,
+    ) -> &Status {
+        let submission = match subject.and_then(|m| m.attempt_id.as_deref()) {
+            Some(id) => self.attempt(id),
+            None => self.last(producer),
+        };
+        submission
+            .and_then(|a| a.returned.as_ref())
+            .and_then(|round| round.skipped.get(check))
+            .unwrap_or(&self.nodes[check].revision.status)
+    }
+
     fn return_material(
         &mut self,
         plan: &Plan,
@@ -1320,16 +1427,23 @@ impl State {
         mut feedback: Vec<Feedback>,
     ) -> Result<(), String> {
         let chain = &plan.queue.as_ref().unwrap().chains[plan.job(root)];
-        if root == chain.snapshot
-            && let Some(author) = &chain.author
-        {
+        let author = chain.author.as_ref().filter(|_| root == chain.snapshot);
+        if root == chain.snapshot {
+            for entry in &mut feedback {
+                if let Some(author) = author {
+                    entry.attempt_id = self.latest(author).unwrap().attempt_id.clone();
+                }
+                entry.output.clone_from(&chain.output);
+            }
+        }
+
+        if plan.nodes[&feedback[0].node_id].check {
+            self.record_return(plan, root, &feedback);
+        }
+        if let Some(author) = author {
             let Status::Succeeded { outputs } = &self.nodes[author].revision.status else {
                 return Err(format!("{root}: missing author {author}"));
             };
-            for entry in &mut feedback {
-                entry.attempt_id = self.latest(author).unwrap().attempt_id.clone();
-                entry.output.clone_from(&chain.output);
-            }
             self.repair(plan, author, outputs.clone(), feedback);
             self.invalidate(plan, author, true)?;
         } else {
@@ -1349,24 +1463,20 @@ impl State {
 
     fn reviews(&mut self, rule: ProcessRule, plan: &Plan) -> Result<(), String> {
         for (author, review) in &plan.reviews {
-            let Status::Succeeded { outputs } = &self.nodes[author].revision.status else {
+            let Status::Succeeded {
+                outputs: previous_outputs,
+            } = &self.nodes[author].revision.status
+            else {
                 continue;
             };
-            let previous_outputs = outputs.clone();
 
-            for group in &review.groups {
+            'groups: for group in &review.groups {
                 let mut repair = Vec::new();
-
-                if !group
-                    .keys()
-                    .all(|id| matches!(self.nodes[id].revision.status, Status::Succeeded { .. }))
-                {
-                    break;
-                }
-
                 for (check, output) in group {
-                    let Status::Succeeded { outputs } = &self.nodes[check].revision.status else {
-                        unreachable!()
+                    let outputs = match &self.nodes[check].revision.status {
+                        Status::Skipped { .. } => continue,
+                        Status::Succeeded { outputs } => outputs,
+                        _ => break 'groups,
                     };
                     if outputs["accepted"].value == false {
                         repair.push(Feedback {
@@ -1385,6 +1495,8 @@ impl State {
                 if plan.definitions[&plan.nodes[author].uses].role.is_some() {
                     self.return_material(plan, rule, author, repair)?;
                 } else {
+                    let previous_outputs = previous_outputs.clone();
+                    self.record_return(plan, author, &repair);
                     self.repair(plan, author, previous_outputs, repair);
                     self.repeat(plan, &review.repeat)?;
                 }
@@ -1730,7 +1842,9 @@ pub(crate) fn decide(
                 Event::Begin { .. } | Event::Finished { .. } | Event::Wake
             )
         {
-            state.advance(rule, plan, &mut actions);
+            state
+                .advance(rule, plan, &mut actions)
+                .map_err(Rejection::Request)?;
         } else {
             state.result = state.close(plan, None, &plan.outputs);
         }

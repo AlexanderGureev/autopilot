@@ -76,6 +76,7 @@ fn notes(topic: &str) -> Value {
             "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations spec.author@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
+            "checks":r#"На check = true вход array с inputs.issues = { rejections = ["review", "facts"] } получает прежние отказы указанных проверок того же выхода. Условие when = { nonEmpty = "issues" } пропускает сверку при пустом списке. Пример — report-recheck в ap get examples report."#,
             "result":"Проверяет проект версии 2 и показывает план версии 2 без запуска программ. В local Git не нужен. Для --workflow передайте по одному --input имя=значение на порт. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. longRunningAfter только уведомляет. wait --timeout ограничивает наблюдателя. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
             "errors":"При ошибке проверьте имена и версии через autopilot get operations. Для просмотра вложенных шагов в Markdown добавьте --graph.",
         }),
@@ -85,6 +86,7 @@ fn notes(topic: &str) -> Value {
         }
         "inspect" => {
             json!({
+            "review":"В review.verdicts поле accepted содержит true, false, pending или skipped. У пропущенной проверки есть причина в status, выходов нет. Для выданной сверки inspect --attempt показывает inputs и при условии when.nonEmpty также matched=true.",
             "artifacts":"В Git сверяйте delivery.baseSha и candidateSha. Команду diff выполняют в repository. Для успешных выходов inspect JOB --run ID показывает name, path, sizeBytes и sha256. Скопируйте результат до явной очистки запуска.",
             "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Снимок Git — отдельный шаг после подготовки. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
         }
@@ -557,7 +559,8 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
     );
     if def.can_check() {
         entry["checks"] = json!(
-            r#"Для обязательной проверки укажите на узле check = true и inputs.subject = { from = "source.port" }. Замените source.port выходом автора. При completed верните булев outputs.accepted. Ложь возвращает замечания из message автору по его maxRepairs. Группа проверяет одну версию, после доработки проверки начинаются заново. Согласие человека запрашивается отдельно."#
+            r#"Для обязательной проверки укажите на узле check = true и inputs.subject = { from = "source.port" }. Замените source.port выходом автора. При completed верните булев outputs.accepted. Ложь возвращает замечания из message автору по его maxRepairs. Группа проверяет одну версию, после доработки проверки начинаются заново. Согласие человека запрашивается отдельно.
+Для сверки объявите дополнительный порт issues типа array. Привязка inputs.issues = { rejections = ["review", "facts"] } ждёт указанные локальные проверки того же выхода. Каждая запись содержит nodeId, attemptId отклонённой редакции, output и полный message. Без условия приходит и пустой массив. С when = { nonEmpty = "issues" } пустой массив даёт skipped без вердикта. См. ap get examples report."#
         );
     }
 

@@ -159,9 +159,11 @@ J3 отклонит повреждённый section.pdf даже при exit 0.
   chmod +x bin/export-report
   export PATH="$PWD/bin:$PATH"
 По поручению выполните ap run --workflow report. Ветви left и right передают notes вложенному автору. facts и review проверяют одну редакцию article/write.draft. После обеих проверок автор получает все замечания и предыдущий результат. Допускается один возврат. Новую редакцию оба рецензента проверяют независимо, без предыдущих сессий.
-При двух положительных вердиктах проверьте ap inbox и ap show Q. Только согласие владельца на эту редакцию открывает выход approve.subject для экспорта. Передайте решение через ap answer и при needsResume продолжите через ap resume. При отказе в approval запуск остаётся в attention без экспорта. Для пересмотра потребуется resume. Скрипт создаёт report.md и отказывается перезаписывать его."#,
+При двух положительных вердиктах проверьте ap inbox и ap show Q. Только согласие владельца на эту редакцию открывает выход approve.subject для экспорта. Передайте решение через ap answer и при needsResume продолжите через ap resume. При отказе в approval запуск остаётся в attention без экспорта. Для пересмотра потребуется resume. Скрипт создаёт report.md и отказывается перезаписывать его.
+Сравните с ap plan --workflow report-recheck. Копия добавляет проверку recheck перед approve. После доработки она получит отказы review и facts через inputs.issues. Если отказов нет, when.nonEmpty пропустит вызов. Новая сессия ограничивает переданный контекст. Доверенная программа сохраняет доступ к файлам."#,
         "autopilot.toml",
         "workflows/article.toml",
+        "workflows/report-recheck.toml",
         "workflows/report.toml",
         "workflows/submission.toml",
         "bin/export-report",

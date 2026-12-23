@@ -10,7 +10,6 @@ use crate::core::Step;
 use Observed::Known;
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::Value;
 
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -35,12 +34,13 @@ pub(crate) enum Git {
 #[serde(untagged)]
 pub(crate) enum Verdict {
     Decided(bool),
-    Pending(Pending),
+    Undecided(Undecided),
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Pending {
+pub(crate) enum Undecided {
     Pending,
+    Skipped,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -116,8 +116,8 @@ pub(crate) struct Check {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Condition {
-    pub from: String,
-    pub eq: Value,
+    #[serde(flatten)]
+    pub condition: super::Condition,
     pub matched: bool,
 }
 
@@ -329,11 +329,16 @@ impl Session {
                     }
                 }
             }
-            for (author, review) in &self.plan.reviews {
+            // Another producer may also repeat this node through a secondary input.
+            let reviews = &self.plan.reviews;
+            if let Some((author, review)) = reviews
+                .iter()
+                .find(|(author, r)| {
+                    *author == id || &r.owner == id || r.groups.iter().any(|g| g.contains_key(id))
+                })
+                .or_else(|| reviews.iter().find(|(_, r)| r.repeat.contains(id)))
+            {
                 let owner = &review.owner;
-                if owner != id && author != id && !review.repeat.contains(id) {
-                    continue;
-                }
                 let mut verdicts = Map::new();
                 let mut pending = Vec::new();
                 let queue = self.plan.queue.as_ref();
@@ -362,7 +367,10 @@ impl Session {
                 };
                 for group in &review.groups {
                     for (check, port) in group {
-                        let verdict = match self.state.status(check).unwrap() {
+                        let subject = versions.and_then(|v| v.get(port));
+                        let status = self.state.review_status(author, subject, check);
+                        let verdict = match status {
+                            Status::Skipped { .. } => Verdict::Undecided(Undecided::Skipped),
                             Status::Succeeded { outputs } => {
                                 Verdict::Decided(outputs["accepted"].value == true)
                             }
@@ -386,10 +394,10 @@ impl Session {
                                 {
                                     Verdict::Decided(repair.iter().all(|f| f.node_id != *check))
                                 }
-                                _ => Verdict::Pending(Pending::Pending),
+                                _ => Verdict::Undecided(Undecided::Pending),
                             },
                         };
-                        if current && matches!(verdict, Verdict::Pending(_)) {
+                        if current && matches!(verdict, Verdict::Undecided(Undecided::Pending)) {
                             pending.push(check.clone());
                         }
                         verdicts.insert(
@@ -397,8 +405,8 @@ impl Session {
                             Check {
                                 output: port.clone(),
                                 accepted: verdict,
-                                status: self.state.status(check).cloned().unwrap_or_default(),
-                                version: versions.and_then(|v| v.get(port)).map(|m| m.version),
+                                status: status.clone(),
+                                version: subject.map(|m| m.version),
                             },
                         );
                     }
@@ -476,8 +484,7 @@ impl Session {
             .as_ref()
             .map_or(Observed::Missing(Missing::NotApplicable), |w| {
                 Known(Condition {
-                    from: w.from.clone(),
-                    eq: w.eq.clone(),
+                    condition: w.clone(),
                     matched: true,
                 })
             });
