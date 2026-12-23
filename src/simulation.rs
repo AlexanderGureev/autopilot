@@ -1,5 +1,7 @@
 use crate::app::WriteCheck;
 mod agents;
+mod answers;
+pub(crate) use answers::schema as answers_schema;
 mod clients;
 mod documents;
 mod jobs;
@@ -78,14 +80,7 @@ impl Reply {
             return cancelled(attempt);
         }
 
-        let diagnostics = Diagnostics {
-            program_start: Some(crate::app::ProgramStart::Confirmed),
-            group_stopped: Some(true),
-            duration_ms: self.delay,
-            exit_code: Some(self.exit),
-            stdout: self.stdout,
-            ..Default::default()
-        };
+        let diagnostics = answers::diagnostics(self.delay, self.exit, self.stdout);
         let id = if self.foreign { "foreign" } else { attempt };
         protocol::finished(id.into(), external, diagnostics, self.error)
     }
@@ -96,6 +91,7 @@ struct Simulation {
     now: u64,
     epoch: std::cell::OnceCell<std::time::Instant>,
     replies: Map<Reply>,
+    answers: Option<answers::Answers>,
     programs: Map<String>,
     pending: BTreeMap<(u64, String), Event>,
     missing: Option<Expected>,
@@ -159,14 +155,27 @@ impl Runtime for Simulation {
         _: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), String> {
         self.submitted.push(action.attempt_id.clone());
+        if self.answers.is_some() && self.missing.is_some() {
+            return Ok(());
+        }
         let request = protocol::request(&site.workspace, &self.run_id, action);
-        let Some(reply) = self.replies.remove(&action.node_id) else {
+        let result = match &mut self.answers {
+            Some(entries) => answers::program(entries, action),
+            None => self.replies.remove(&action.node_id).map(|reply| {
+                (
+                    reply.delay,
+                    reply.event(&action.attempt_id, request.is_some()),
+                )
+            }),
+        };
+        let Some((delay, event)) = result else {
             self.missing.get_or_insert_with(|| Expected {
                 action: action.clone(),
-                expected: if request.is_some() {
-                    "external response and exit code"
-                } else {
-                    "exit code, stdout and stderr"
+                expected: match (self.answers.is_some(), request.is_some()) {
+                    (true, true) => json!({"response":{"status":"completed","message":"OK"}}),
+                    (true, false) => json!({"exit":0}),
+                    (false, true) => json!("external response and exit code"),
+                    (false, false) => json!("exit code, stdout and stderr"),
                 },
                 outputs: action.assignment.outputs.clone(),
             });
@@ -176,10 +185,10 @@ impl Runtime for Simulation {
         let attempt = &action.attempt_id;
         let time = self
             .now
-            .checked_add(reply.delay)
+            .checked_add(delay)
             .ok_or("virtual clock overflow")?;
         if let Some(ms) = action.timeout_ms
-            && ms < reply.delay
+            && ms < delay
         {
             self.pending.insert(
                 (self.now + ms, attempt.clone()),
@@ -189,10 +198,7 @@ impl Runtime for Simulation {
                 },
             );
         }
-        self.pending.insert(
-            (time, attempt.clone()),
-            reply.event(attempt, request.is_some()),
-        );
+        self.pending.insert((time, attempt.clone()), event);
         Ok(())
     }
 
@@ -274,7 +280,7 @@ fn cancelled(attempt: &str) -> Event {
 #[derive(serde::Serialize)]
 struct Expected {
     action: crate::app::Action,
-    expected: &'static str,
+    expected: Value,
     outputs: crate::app::Values,
 }
 
@@ -282,45 +288,109 @@ pub(crate) fn preview(
     plan: Plan,
     run_id: String,
     machine: bool,
+    answers: Option<&str>,
 ) -> Result<(u8, Value), crate::app::Error> {
+    let entries = answers
+        .map(|text| answers::parse(text, &plan))
+        .transpose()
+        .map_err(|e| crate::app::Error::Request(format!("--answers: {e}")))?;
     let mut simulation = Simulation {
+        answers: entries,
         run_id,
         ..Default::default()
     };
     let mut session = Session::new(plan);
     simulation.begin(&mut session)?;
 
+    let code = if simulation.missing.is_some() && answers.is_some() {
+        3
+    } else {
+        session.exit_code()
+    };
     if !machine {
         let mut text = format!(
             "Симуляция {}  ·  программы не запускались",
             session.plan.workflow
         );
-        if let Some(waiting) = simulation.missing {
+        if answers.is_some() {
             text.push_str(&format!(
-                "\nШаг {} ждёт результата программы ({})",
-                waiting.action.node_id, waiting.expected
+                "\nИтог графа — {}",
+                session.state.result().label()
+            ));
+        }
+        if let Some(waiting) = simulation.missing {
+            let hint = match waiting.expected {
+                Value::String(text) => text,
+                entry => entry.to_string(),
+            };
+            text.push_str(&format!(
+                "\nШаг {} ждёт результата программы ({hint})",
+                waiting.action.node_id
+            ));
+        } else if answers.is_none() {
+            text.push_str(&format!("\n{}", session.state.result().label()));
+        } else if let Some(q) = answers::question(&session) {
+            let hint = match q.kind {
+                crate::app::RequestKind::Question => {
+                    r#"добавьте {"answer":{"text":"Ваш ответ"}} и следующий результат"#
+                }
+                crate::app::RequestKind::Approval { retry: false, .. } => {
+                    r#"добавьте {"answer":"approve"} или {"answer":"reject"}"#
+                }
+                crate::app::RequestKind::Approval { retry: true, .. } => {
+                    "истёк срок попытки. Измените delayMs и начните симуляцию заново"
+                }
+            };
+            text.push_str(&format!(
+                "\nШаг {}, вопрос {} — {hint}",
+                q.node_id, q.request_id
             ));
         } else {
-            text.push_str(&format!("\n{}", session.state.result().label()));
+            if matches!(session.state.result(), crate::app::Status::Failed { .. }) {
+                for (port, source) in &session.plan.outputs {
+                    if session.state.material(&session.plan, source).is_err() {
+                        text.push_str(&format!("\nНедоступен выход {port} из {source}"));
+                    }
+                }
+            }
+
+            for (id, status) in session.state.nodes() {
+                match status {
+                    crate::app::Status::Failed { .. } => {
+                        text.push_str(&format!("\nОшибка шага {id}"))
+                    }
+                    crate::app::Status::Blocked { .. } => {
+                        text.push_str(&format!("\nШаг {id} остановлен без согласия"))
+                    }
+                    _ => (),
+                }
+            }
         }
-        return Ok((session.exit_code(), Value::String(text)));
+        return Ok((code, Value::String(text)));
     }
     let mut report = session.report();
     report["waitingFor"] = json!(simulation.missing);
 
-    Ok((session.exit_code(), report))
+    Ok((code, report))
 }
 
 impl Simulation {
     fn begin(&mut self, s: &mut Session) -> Result<(), crate::app::Error> {
         let mut db = Memory::snapshot(s);
         let id = self.run_id.clone();
-        s.execute(
-            self,
-            &mut db.journal(),
-            &id,
-            Event::Begin { run_id: id.clone() },
-        )
+        let mut journal = db.journal();
+        let mut event = Event::Begin { run_id: id.clone() };
+        loop {
+            s.execute(self, &mut journal, &id, event)?;
+            let Some(entries) = &mut self.answers else {
+                return Ok(());
+            };
+            let missing = self.missing.as_ref().map(|w| w.action.node_id.as_str());
+            let Some(next) = answers::next(entries, s, missing)? else {
+                return Ok(());
+            };
+            event = next;
+        }
     }
 }
 

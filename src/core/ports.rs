@@ -193,7 +193,7 @@ fn pairs<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<(String, Field)>, 
 }
 
 impl Field {
-    fn checked(self, prefixed: bool) -> Result<Value, String> {
+    fn checked(self, prefixed: bool) -> Result<Value, Vec<Value>> {
         let original = |mut s: String| {
             if prefixed {
                 s.remove(0);
@@ -209,18 +209,27 @@ impl Field {
             Field::Array(items) => Value::Array(
                 items
                     .into_iter()
-                    .map(|item| item.checked(prefixed))
+                    .enumerate()
+                    .map(|(i, item)| {
+                        item.checked(prefixed).map_err(|mut path| {
+                            path.push(Value::from(i));
+                            path
+                        })
+                    })
                     .collect::<Result<_, _>>()?,
             ),
             Field::Object(fields) => {
                 let mut object = serde_json::Map::new();
                 for (key, field) in fields {
-                    if object
-                        .insert(original(key), field.checked(prefixed)?)
-                        .is_some()
-                    {
-                        return Err("duplicate JSON field".into());
+                    let key = original(key);
+                    let value = field.checked(prefixed).map_err(|mut path| {
+                        path.push(Value::String(key.clone()));
+                        path
+                    })?;
+                    if object.contains_key(&key) {
+                        return Err(vec![Value::String(key)]);
                     }
+                    object.insert(key, value);
                 }
                 Value::Object(object)
             }
@@ -232,9 +241,18 @@ pub(crate) fn json_value(text: &str) -> Result<Value, String> {
     json_with_envelope(text, 0)
 }
 
+pub(crate) fn json_with_envelope(text: &str, layers: usize) -> Result<Value, String> {
+    json_located(text, layers, |_| "duplicate JSON field".into())
+}
+
 // serde_json accepts 127 nested containers. Count a protocol's fixed layers
 // separately so a valid port can be passed through a request and returned.
-pub(crate) fn json_with_envelope(text: &str, layers: usize) -> Result<Value, String> {
+// Only the caller knows which parts of a duplicate's path are safe to print.
+pub(crate) fn json_located(
+    text: &str,
+    layers: usize,
+    duplicate: impl FnOnce(&[Value]) -> String,
+) -> Result<Value, String> {
     // With arbitrary precision serde_json passes a number to serde as a
     // single-entry map. Namespace real strings before deserialization so
     // user keys, including escaped ones, cannot impersonate that map.
@@ -279,5 +297,8 @@ pub(crate) fn json_with_envelope(text: &str, layers: usize) -> Result<Value, Str
     }
     let field = Field::deserialize(&mut decoder).map_err(|_| "malformed JSON")?;
     decoder.end().map_err(|_| "malformed JSON")?;
-    field.checked(prefixed)
+    field.checked(prefixed).map_err(|mut path| {
+        path.reverse();
+        duplicate(&path)
+    })
 }

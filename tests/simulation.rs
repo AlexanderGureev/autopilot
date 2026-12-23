@@ -80,6 +80,38 @@ fn requests() {
                 "--input",
             ),
             (&["simulate", "--seed", "42"], "--scenario"),
+            (&["simulate", "--answers", "a"], "--workflow"),
+            (
+                &["simulate", "--scenario", "checks", "--answers", "a"],
+                "--answers",
+            ),
+            (
+                &[
+                    "simulate",
+                    "--workflow",
+                    "checks",
+                    "--answers",
+                    "a",
+                    "--seed",
+                    "1",
+                ],
+                "--seed",
+            ),
+            (
+                &[
+                    "simulate",
+                    "--workflow",
+                    "checks",
+                    "--answers",
+                    "a",
+                    "--answers",
+                    "b",
+                ],
+                "--answers",
+            ),
+            (&["plan", "--answers", "a"], "--answers"),
+            (&["run", "--answers", "a"], "--answers"),
+            (&["resume", "--answers", "a"], "--answers"),
             (&["simulate", "--input", "x", "--seed", "42"], "--input"),
             (
                 &[
@@ -312,6 +344,176 @@ fn guide() {
     }
 }
 
+fn workflow_answers(dir: &Sandbox, workflow: &str) {
+    let help = dir.cli(&["get", "simulate"], 0);
+    let schema = &help["data"]["schemas"]["answers"];
+    let example = &help["data"]["examples"][workflow];
+    validate(schema, example);
+    let args = [
+        "simulate",
+        "--workflow",
+        workflow,
+        "--answers",
+        "answers.json",
+    ];
+    let plan = dir.cli(&["plan", "--workflow", workflow], 0);
+    let run = |file: &serde_json::Value, code| {
+        dir.write("answers.json", &file.to_string());
+        dir.cli(&args, code)
+    };
+    let invalid = |source: &str, hint: &str| {
+        dir.write("answers.json", source);
+        let error = dir.cli(&args, 2);
+        assert_eq!(error["error"]["code"], "invalid_request");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(hint) && !message.contains("PRIVATE"),
+            "{message}"
+        );
+    };
+
+    let missing = dir.cli(&args, 2);
+    assert_eq!(missing["error"]["code"], "invalid_request");
+    let full = run(example, 0);
+    assert_eq!(full["runId"], "preview");
+    assert_eq!(full["data"]["plan"], plan["data"]);
+    assert_eq!(full["data"]["state"]["result"]["status"], "succeeded");
+    assert!(full["data"]["waitingFor"].is_null());
+
+    if workflow == "checks" {
+        let preview = dir.cli(&args[..3], 3);
+        assert_eq!(preview["data"]["waitingFor"]["action"]["nodeId"], "format");
+        let mut file = example.clone();
+        file["nodes"]["test"] = json!([]);
+        let partial = run(&file, 3);
+        let waiting = &partial["data"]["waitingFor"];
+        assert_eq!(waiting["action"]["nodeId"], "test");
+        assert_eq!(waiting["outputs"], json!({}));
+        let text = dir.start(&args).wait(3);
+        assert!(text.contains("test") && text.contains("exit"));
+        file["nodes"]["test"] = json!([waiting["expected"]]);
+        validate(schema, &file);
+        run(&file, 0);
+
+        file["nodes"]["format"] = json!([{"exit":7,"stdout":"trouble"}]);
+        let failed = run(&file, 1);
+        assert_eq!(
+            failed["data"]["state"]["nodes"]["format"]["status"],
+            "failed"
+        );
+        assert_eq!(failed["data"]["state"]["attempts"], json!({"format":1}));
+        let history = failed["data"]["history"].as_array().unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|r| r["event"]["diagnostics"]["stdout"] == "trouble")
+        );
+
+        for (source, hint) in [
+            ("PRIVATE", "JSON"),
+            (r#"{"format":2,"nodes":{}}"#, "format"),
+            (r#"{"format":1,"nodes":{},"extra":"PRIVATE"}"#, "format"),
+            (r#"{"format":1,"nodes":{"typo":[]}}"#, "typo"),
+            (
+                r#"{"format":1,"nodes":{"test":[{"exit":0,"\u0065xit":"PRIVATE"}]}}"#,
+                "duplicate",
+            ),
+            (
+                r#"{"format":1,"nodes":{"test":[{"exit":0,"stdout":null}]}}"#,
+                "test[0]",
+            ),
+            (
+                r#"{"format":1,"nodes":{"format":[{"exit":1}],"test":[{"exit":0,"answer":"PRIVATE"}]}}"#,
+                "test[0]",
+            ),
+            (
+                r#"{"format":1,"nodes":{"format":[{"exit":0},{"exit":0}],"test":[{"exit":0},{"exit":0}]}}"#,
+                "format[1]",
+            ),
+        ] {
+            invalid(source, hint);
+        }
+        for entry in [
+            json!({"exit":2147483648_i64}),
+            json!({"exit":0,"delayMs":-1}),
+            json!({"exit":0,"delayMs":0.5}),
+        ] {
+            let file = json!({"format":1,"nodes":{"test":[entry]}});
+            assert!(!jsonschema::is_valid(schema, &file));
+            invalid(&file.to_string(), "test[0]");
+        }
+
+        let project = include_str!("../examples/checks/autopilot.toml")
+            .replace("/bin/echo", "/usr/bin/touch");
+        dir.write("autopilot.toml", &project);
+        run(example, 0);
+        for file in ["format", "test"] {
+            assert!(!dir.root.path().join(file).exists());
+        }
+        dir.write(
+            "autopilot.toml",
+            include_str!("../examples/checks/autopilot.toml"),
+        );
+    } else {
+        let state = &full["data"]["state"];
+        assert_eq!(state["attempts"]["article/write"], 2);
+        assert_eq!(state["attempts"]["recheck"], 1);
+        assert_eq!(state["attempts"]["export"], 1);
+        for file in ["article.txt", "report.md"] {
+            assert!(!dir.root.path().join(file).exists());
+        }
+
+        invalid(r#"{"format":1,"nodes":{"article":[]}}"#, "article");
+        invalid(
+            r#"{"format":1,"nodes":{"left":[{"answer":{"text":"PRIVATE"}}]}}"#,
+            "left[0]",
+        );
+        invalid(
+            r#"{"format":1,"nodes":{"right":[{"response":{"status":"failed","message":"PRIVATE","outputs":{}}}]}}"#,
+            "right[0]",
+        );
+        invalid(
+            r#"{"format":1,"nodes":{"right":[{"response":{"status":"completed","message":"OK","outputs":{"notes":{"PRIVATE":1,"PRIVATE":2}}}}]}}"#,
+            "right",
+        );
+        invalid(
+            r#"{"format":1,"nodes":{"approve":[{"answer":"approve","delayMs":0}]}}"#,
+            "approve[0]",
+        );
+
+        let mut file = example.clone();
+        file["nodes"]["left"] =
+            json!([{"response":{"status":"blocked","message":"Какой вариант?"}}]);
+        let question = run(&file, 3);
+        assert!(question["data"]["waitingFor"].is_null());
+        assert_eq!(
+            question["data"]["state"]["requests"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        file["nodes"]["left"]
+            .as_array_mut()
+            .unwrap()
+            .push(example["nodes"]["left"][0].clone());
+        invalid(&file.to_string(), "left[1]");
+        file["nodes"]["left"][1] = json!({"answer":{"text":"Б"}});
+        let resumed = run(&file, 3);
+        let waiting = &resumed["data"]["waitingFor"];
+        assert_eq!(waiting["action"]["turn"]["answer"], "Б");
+        file["nodes"]["left"]
+            .as_array_mut()
+            .unwrap()
+            .push(waiting["expected"].clone());
+        validate(schema, &file);
+        file["nodes"]["left"][2] = example["nodes"]["left"][0].clone();
+        run(&file, 0);
+    }
+
+    assert_eq!(dir.cli(&["history"], 0)["data"]["runs"], json!([]));
+}
+
 fn examples() {
     let dir = Sandbox::new();
     let article = dir.cli(&["get", "examples", "article"], 2);
@@ -392,6 +594,11 @@ fn examples() {
             dir.write(path, &body);
         }
 
+        match name {
+            "checks" => workflow_answers(&dir, "checks"),
+            "report" => workflow_answers(&dir, "report-recheck"),
+            _ => (),
+        }
         if name == "documents" {
             let items = dir.cli(&["available"], 0);
             assert_eq!(items["data"]["items"][0]["key"], "sample.txt");
@@ -457,6 +664,26 @@ fn examples() {
                             && text.contains("B → C (after)")
                     );
                 }
+            }
+            if name == "conditions" {
+                let source = files["workflows/conditions.toml"].as_str().unwrap();
+                dir.write(
+                    "workflows/conditions.toml",
+                    &format!("{source}\n[outputs]\nrequired = {{ from = 'A.text' }}\n"),
+                );
+                let answers = json!({"format":1,"nodes":{
+                    "gate":[{"response":{"status":"completed","message":"OK","outputs":{"text":"PRIVATE"}}}],
+                    "C":[{"exit":0}]
+                }});
+                dir.write("answers.json", &answers.to_string());
+                let text = dir
+                    .start(&["simulate", "--workflow", name, "--answers", "answers.json"])
+                    .wait(1);
+                assert!(
+                    text.contains("required")
+                        && text.contains("A.text")
+                        && !text.contains("PRIVATE")
+                );
             }
             if name == "report" {
                 assert_eq!(plan["data"]["reviews"]["article/write"]["maxRepairs"], 1);
@@ -2041,6 +2268,13 @@ fn scenarios() {
             assert_eq!(report["data"]["seed"], 42);
 
             match name {
+                "checks" => {
+                    assert_eq!(report["data"]["state"]["result"]["status"], "succeeded");
+                    assert_eq!(
+                        report["data"]["state"]["attempts"],
+                        json!({"format":1, "test":1})
+                    );
+                }
                 ADMISSION => admission_report(&report["data"]),
                 RETRY => retry_report(&report["data"]),
                 RESOURCES => resources_report(&report["data"]),

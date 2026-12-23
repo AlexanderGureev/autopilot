@@ -52,7 +52,7 @@ pub(crate) fn execute(
     machine: bool,
     run_id: &mut Option<String>,
     host: &impl Host,
-    preview: impl FnOnce(app::Plan, String, bool) -> Result<(u8, Value), Error>,
+    preview: impl FnOnce(app::Plan, String, bool, Option<&str>) -> Result<(u8, Value), Error>,
     detach: impl Fn(&str) -> std::io::Result<()>,
 ) -> Result<(u8, Value), Failure> {
     let driver = driver(&command);
@@ -70,16 +70,22 @@ pub(crate) fn execute(
         detach,
     );
     let graph = matches!(command, Command::Plan { graph: true, .. });
-    let simulate = matches!(command, Command::Simulate { .. });
+    let mut simulation = None;
 
     let request = match command {
         Command::Run { workflow, input } => Request::Run { workflow, input },
         Command::Plan {
             workflow, input, ..
-        }
-        | Command::Simulate {
-            workflow, input, ..
         } => Request::Plan { workflow, input },
+        Command::Simulate {
+            workflow,
+            input,
+            answers,
+            ..
+        } => {
+            simulation = Some((preview, answers));
+            Request::Plan { workflow, input }
+        }
         Command::Available { source } => Request::Available(source),
         Command::Queue => Request::Queue,
         change @ (Command::Saved(
@@ -104,17 +110,29 @@ pub(crate) fn execute(
     })?;
 
     let data = match reply {
-        Reply::Plan(plan) if simulate => {
+        Reply::Plan(plan) => {
+            let Some((preview, answers)) = simulation else {
+                let data = if machine {
+                    json!(plan)
+                } else {
+                    Value::String(super::plan::render(&plan, graph))
+                };
+                return Ok((0, data));
+            };
             if run_id.is_none() {
                 *run_id = Some("preview".into());
             }
-            return preview(*plan, "preview".into(), machine).map_err(|e| match e {
-                Error::Runtime(message) => Failure::execution("simulation", message),
-                other => other.into(),
-            });
+            let source = answers
+                .map(std::fs::read_to_string)
+                .transpose()
+                .map_err(|e| Failure::request(format!("--answers: {e}")))?;
+            return preview(*plan, "preview".into(), machine, source.as_deref()).map_err(
+                |e| match e {
+                    Error::Runtime(message) => Failure::execution("simulation", message),
+                    other => other.into(),
+                },
+            );
         }
-        Reply::Plan(plan) if machine => json!(plan),
-        Reply::Plan(plan) => Value::String(super::plan::render(&plan, graph)),
         Reply::Answer(request, result) => {
             let id = run_id.as_deref().unwrap();
             if machine {

@@ -167,7 +167,7 @@ pub(crate) enum Command {
     #[command(flatten)]
     Saved(Control),
 
-    /// Дойти до первого ответа без исполнения или проверить встроенный сценарий
+    /// Смоделировать граф без исполнения или проверить встроенный сценарий
     #[command(after_help = "ap simulate --scenario blocked-and-resume --seed 42")]
     Simulate {
         /// Прямой процесс вместо очереди проекта. Исключает --scenario
@@ -176,6 +176,9 @@ pub(crate) enum Command {
         /// имя=значение для --workflow. Можно повторять
         #[arg(long, requires = "workflow", conflicts_with_all = ["scenario", "seed"])]
         input: Vec<String>,
+        /// JSON с ответами шагов прямого графа. Формат и примеры — ap get simulate
+        #[arg(long, requires = "workflow", conflicts_with_all = ["scenario", "seed"], value_name = "FILE.json")]
+        answers: Option<std::path::PathBuf>,
         /// Сценарий из ap get simulate --json с заданными ответами, без проекта
         #[arg(long)]
         scenario: Option<String>,

@@ -191,6 +191,7 @@ fn execute(
                 name.as_deref(),
                 catalog.as_ref(),
                 scenarios,
+                simulation::answers_schema,
                 args.json,
             )
             .map_err(Failure::request)?;

@@ -22,7 +22,7 @@ pub(crate) mod view;
 pub(crate) mod work;
 
 pub(crate) use crate::core::ProcessRule;
-pub(crate) use crate::core::{Mode, RequestKind, WaitKind, WaitReason};
+pub(crate) use crate::core::{Mode, Request, RequestKind, WaitKind, WaitReason};
 use crate::core::{State, decide};
 use std::time::{Duration, Instant};
 

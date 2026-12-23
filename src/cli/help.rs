@@ -7,6 +7,24 @@ use crate::app::{Catalog, InputSchema, Map, Operation, Plan, Project, Workflow, 
 
 const GUIDE: &str = include_str!("guide.txt");
 
+const CHECKS: &str = r#"{"format":1,"nodes":{"format":[{"exit":0}],"test":[{"exit":0}]}}"#;
+const ARTICLE: &str = r#"{"format":1,"nodes":{
+  "left":[{"response":{"status":"completed","message":"OK","outputs":{"notes":"История"}}}],
+  "right":[{"response":{"status":"completed","message":"OK","outputs":{"notes":"Применение"}}}],
+  "article/write":[
+    {"response":{"status":"completed","message":"Черновик","outputs":{"draft":"article.txt"}}},
+    {"response":{"status":"completed","message":"Исправлено","outputs":{"draft":"article.txt"}}}],
+  "facts":[
+    {"response":{"status":"completed","message":"OK","outputs":{"accepted":true}}},
+    {"response":{"status":"completed","message":"OK","outputs":{"accepted":true}}}],
+  "review":[
+    {"response":{"status":"completed","message":"Добавьте дату","outputs":{"accepted":false}}},
+    {"response":{"status":"completed","message":"OK","outputs":{"accepted":true}}}],
+  "recheck":[{"response":{"status":"completed","message":"Дата есть","outputs":{"accepted":true}}}],
+  "approve":[{"answer":"approve"}],
+  "export":[{"response":{"status":"completed","message":"Экспорт"}}]
+}}"#;
+
 const BUILD: &str = "Справка описывает установленный CLI. Сборку запуска смотрите в data.build через ap status --run ID --json. Старые сборки могут показывать stderr агента в журнале.";
 
 const MODE: &str = "mode управляет выдачей действий. Обычный режим normal возможен и до старта, и при работе, ожидании или успехе. Другие режимы — paused, stopped, abandon.";
@@ -123,7 +141,11 @@ fn notes(topic: &str) -> Value {
             "errors":"Доверенные программы работают с правами пользователя и должны оставаться в своей группе. Проверьте PATH и права запуска. timeout узла включает проверку CLI и паузу выдачи. longRunningAfter только уведомляет. При остановке откройте запрос через show или причину через inspect. Для продолжения см. autopilot get resume. При работающем ведущем resume возвращает сводку. После stop --abandon или самостоятельного resume итог и сводка приходят в полном отчёте.",
         }),
         "simulate" => json!({
-            "result":format!("Без --scenario симуляция идёт до первого недостающего ответа (код 3). Программы не запускаются. Итог — data.state.result.status. {MODE}\n\
+            "answers":format!("Сохраните TOML из ap get examples checks и рядом checks.json\n{CHECKS}\n  ap simulate --workflow checks --answers checks.json --json\n\nВ другой папке сохраните TOML из ap get examples report и рядом article.json\n{ARTICLE}\n  ap simulate --workflow report-recheck --answers article.json --json\nreview вернёт статью автору. Обе проверки повторятся, recheck получит прошлый отказ, approve разрешит условный экспорт второй редакции."),
+            "file":r#"Один файл UTF-8 только для --workflow. В nodes укажите полные пути шагов из plan и массив записей для каждого по порядку. Пропуск не расходует запись. Для command нужен целый exit и возможен строковый stdout. Для external и agent нужен response по схеме ap get run --json. После blocked добавьте {"answer":{"text":"Вариант Б"}} и следующий результат. Для согласования укажите {"answer":"approve"} или {"answer":"reject"}.
+Без файла симуляция ждёт первый результат. При коде 3 дополните массив для шага из data.waitingFor.action.nodeId записью из expected, заполните outputs по схеме порта. Если waitingFor равен null, проверьте data.state.requests. Вопросы обрабатываются по путям. Повторите команду с начала. При отказе экспорт закрыт. Лишние записи при успехе дают код 2.
+К exit или response можно добавить delayMs (целые мс от 0). При таймауте уменьшите delayMs до срока шага или ниже и повторите пробу. Согласовать служебный повтор в файле нельзя. Предел виртуального времени 60000 мс."#,
+            "result":format!("Программы не запускаются. В отчёте preview видны входы и ответы, итог — data.state.result.status. Входные файлы читаются как в plan. У выходных файлов синтетические версии. Симуляция не проверяет байты и качество результата, не сохраняет запуск или согласие. {MODE}\n\
                 Встроенный сценарий работает без проекта. Пример перебора порядков событий\n  autopilot simulate --scenario model-check-admission --seed 42 --json\n\
                 Для model-check-* код 0 подтверждает полный обход в заданных границах. Seed его не сокращает. В data.history одна ветвь. Границы и команды — docs/invariants.md."),
             "errors":"В --json поле waitingFor описывает ожидаемый ответ. Для сценария код 0 означает совпадение с ожиданиями. Для повтора укажите тот же seed (по умолчанию 0).",
@@ -203,6 +225,7 @@ pub(crate) fn get(
     name: Option<&str>,
     catalog: Option<&Catalog>,
     scenarios: &[&str],
+    answers_schema: fn() -> Value,
     machine: bool,
 ) -> Result<Value, String> {
     use clap::CommandFactory;
@@ -337,7 +360,14 @@ pub(crate) fn get(
         "run" => {
             data["schemas"] = json!({"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)})
         }
-        "simulate" => data["scenarios"] = json!(scenarios),
+        "simulate" => {
+            data["scenarios"] = json!(scenarios);
+            data["schemas"] = json!({"answers":answers_schema()});
+            data["examples"] = json!({
+                "checks":serde_json::from_str::<Value>(CHECKS).unwrap(),
+                "report-recheck":serde_json::from_str::<Value>(ARTICLE).unwrap(),
+            });
+        }
         _ => {}
     }
 
