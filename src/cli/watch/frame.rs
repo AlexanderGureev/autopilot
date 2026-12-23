@@ -240,13 +240,6 @@ pub(super) struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    pub(super) fn done(&self, id: &str) -> bool {
-        matches!(
-            self.s.state.status(id),
-            Some(Status::Succeeded { .. } | Status::Skipped { .. })
-        )
-    }
-
     pub(super) fn job(&self, index: usize) -> &Job {
         job(&self.status, index)
     }

@@ -47,10 +47,14 @@ impl Frame<'_> {
         }
     }
 
-    pub(super) fn queue_bar(&self, line: &mut Line, graphs: &[Graph]) {
-        let steps = graphs.iter().flat_map(|g| &g.steps);
-        let total = steps.clone().count();
-        let done = steps.filter(|id| self.done(id)).count();
+    pub(super) fn queue_bar(&self, line: &mut Line) {
+        let steps = &self.status.counts.steps;
+        let total = steps.total;
+        if total == 0 {
+            line.put(MUTED, "Нет шагов");
+            return;
+        }
+        let done = steps.ready();
         let count = format!("{done} из {total} {}", steps_word(total));
         let width = line.left.saturating_sub(count.width() + 3).min(44);
 

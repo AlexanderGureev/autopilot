@@ -1981,6 +1981,18 @@ pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
                 s.state.repairs()
             ),
         )?;
+        if code == 1 {
+            let summary = json!(s.summary("run", false, s.time()));
+            let issue = &summary["attention"][0];
+            ensure(
+                issue["repairLimit"]["scope"] == "author"
+                    && issue["repairLimit"]["limit"] == used
+                    && issue["repairLimit"]["rejectedAttemptId"]
+                        == actions(&s, Author).last().unwrap().attempt_id
+                    && issue.get("attemptId").is_none(),
+                &format!("author budget {issue}"),
+            )?;
+        }
         last = Some(s);
     }
     Ok(last.unwrap())
@@ -2036,7 +2048,12 @@ pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> 
     let first = super::public("show", session.show(key).unwrap())?;
     let checked = session.inspect("J1", "run", false)?;
     ensure(
-        first["delivery"] == json!(checked.delivery)
+        checked
+            .advice
+            .next_read
+            .as_ref()
+            .is_some_and(|args| args[0] == "show" && args[1] == *key)
+            && first["delivery"] == json!(checked.delivery)
             && first["delivery"]["filesChanged"] == 2
             && session
                 .summary("run", false, session.time())
@@ -2650,7 +2667,16 @@ pub(super) fn obstacles(c: &Catalog, seed: u64) -> Result<Session, String> {
         })?;
         ensure(
             !matches!(s.state.status("J1/deliver"), Some(Status::Succeeded { .. }))
-                && s.summary("simulation", true, s.time()).reason.as_deref() == Some(obstruction)
+                && s.summary("simulation", true, s.time())
+                    .advice
+                    .next_read
+                    .as_ref()
+                    .is_some_and(|a| a[0] == "inspect" && a[1] == "J1/deliver")
+                && s.summary("simulation", true, s.time()).attention[0]
+                    .progress
+                    .reason
+                    .as_deref()
+                    == Some(obstruction)
                 && serde_json::json!(s.inspect("J1", "simulation", true)?)
                     .to_string()
                     .contains(obstruction),
@@ -2903,7 +2929,7 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
 
     let mut s = empty(c);
     ensure(
-        super::public("queue", s.summary("run", false, 0))?["resolution"]
+        super::public("queue", s.summary("run", false, 0).into_queue())?["resolution"]
             .as_str()
             .unwrap()
             .contains("add --workflow"),
@@ -2920,6 +2946,14 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         },
     )?;
     check_mode(&s, "normal")?;
+    let queue = super::public("queue", s.summary("run", false, s.time()).into_queue())?;
+    ensure(
+        queue["nextRead"] == json!(["status", "--run", "run", "--json"])
+            && queue.get("waits").is_none()
+            && queue["jobs"][2]["dependencies"] == json!(["J1"])
+            && queue["state"] == "queued",
+        "queued rows",
+    )?;
     let queued = serde_json::json!(s.summary("run", false, s.time()));
     ensure(
         queued["state"] == "queued" && queued["progress"]["kind"] == "waiting",
@@ -2966,6 +3000,23 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         paused["progress"]["kind"] == "paused" && paused["running"] == running["running"],
         "pause lost issued attempt",
     )?;
+    let idle = super::public("status", s.summary("run", false, 5000))?;
+    let detail = super::public("inspect", s.inspect("J3/@base", "run", false)?)?;
+    let waits = &idle["waits"]["J3/@base"];
+    ensure(
+        idle["live"] == false
+            && idle["counts"]["active"] == 2
+            && waits == &detail["nodes"]["J3/@base"]["waits"]
+            && waits
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .take(2)
+                .map(|r| r["kind"].as_str().unwrap())
+                .eq(["noDriver", "pause"]),
+        "missing shared wait reasons",
+    )?;
     let mut stopping = Memory::snapshot(&s).read("run")?;
     send(&mut stopping, Event::Stop)?;
     check_mode(&stopping, "stopped")?;
@@ -3000,7 +3051,7 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
         failure.0 == 1
             && failure.1["progress"]["kind"] == "failed"
             && failure.1["jobs"][1]["progress"]["kind"] == "running"
-            && failure.1["nodeId"] == "J1/report",
+            && failure.1["attention"][0]["nodeId"] == "J1/report",
         "failure priority",
     )?;
 
@@ -3023,6 +3074,17 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && question["executors"][0]["durationMs"] == 5000,
         "stale live time",
     )?;
+    let rows = super::public(
+        "queue",
+        s.summary("run", true, s.time() + 5000).into_queue(),
+    )?;
+    ensure(
+        rows["jobs"][0]["progress"]
+            == json!({"kind":"needsAttention","jobId":"J1","nodeId":"J1/report",
+        "requestId":question["attention"][0]["requestId"],"attemptId":first.attempt_id,"reason":"owner decision"})
+            && question["jobs"][0]["progress"].get("reason").is_none(),
+        "queue progress lost reason",
+    )?;
     let request = question["attention"][0]["requestId"]
         .as_str()
         .ok_or("missing request")?;
@@ -3033,7 +3095,11 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
             && question["jobs"][1]["progress"]["kind"] == "running"
             && question["nextRead"][1] == request
             && detail["nodes"]["J1/report"]["state"]["status"] == "blocked"
-            && detail["nodes"]["J1/report"]["lastAttempt"]["attemptId"] == first.attempt_id
+            && detail["nodes"]["J1/report"]["attemptIds"]
+                .as_array()
+                .unwrap()
+                .last()
+                == Some(&json!(first.attempt_id))
             && serde_json::json!(s.show(request).ok_or("show")?)["message"] == "first\nrunning"
             && s.history.len() == cursor,
         "inconsistent reads",
@@ -3858,6 +3924,14 @@ fn shared_budget(c: &Catalog, seed: u64) -> Result<(), String> {
             _ => automatic(s, a),
         })
     })?;
+    let exhausted = json!(s.summary("run", false, s.time()));
+    let issue = &exhausted["attention"][0];
+    ensure(
+        issue["repairLimit"]["scope"] == "git"
+            && issue["repairLimit"]["limit"] == 2
+            && issue.get("attemptId").is_none(),
+        &format!("shared budget {issue}"),
+    )?;
     restart(&mut s)?;
     let summary = serde_json::json!(s.summary("run", false, s.time()));
     let detail = serde_json::json!(s.inspect("J1/impl", "run", false)?);

@@ -851,9 +851,15 @@ fn after_acceptance(seed: u64) -> Result<(), String> {
     let published = actions(&s, Execute)[0];
     let status = s.summary("run", false, s.time());
     ensure(
-        status.git_result.is_some_and(|g| {
-            !g.complete && g.result_sha.as_deref() == published.inputs["subject"].value.as_str()
-        }) && s.inspect("J1/publish", "run", false)?.delivery.is_none(),
+        status
+            .advice
+            .next_read
+            .as_ref()
+            .is_some_and(|args| args[0] == "inspect" && args[1] == "J1/publish")
+            && status.git_result.is_some_and(|g| {
+                !g.complete && g.result_sha.as_deref() == published.inputs["subject"].value.as_str()
+            })
+            && s.inspect("J1/publish", "run", false)?.delivery.is_none(),
         "accepted SHA lost on export failure",
     )?;
     ensure(

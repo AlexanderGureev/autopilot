@@ -55,6 +55,22 @@ impl Plan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RepairScope {
+    Author,
+    Git,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RepairLimit {
+    pub scope: RepairScope,
+    pub limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_attempt_id: Option<String>,
+}
+
 impl State {
     pub fn begun(&self) -> bool {
         !self.run.id.is_empty()
@@ -105,6 +121,13 @@ impl State {
 
     pub fn latest(&self, id: &str) -> Option<&Action> {
         self.last(id).map(|a| &a.action)
+    }
+
+    // The assignment bounds history. A new phase, turn or invalidation
+    // starts a fresh batch, even if dispatch never becomes possible.
+    pub fn current_attempt(&self, id: &str) -> Option<&Action> {
+        let last = self.last(id)?;
+        (last.batch == self.nodes[id].revision.batch).then_some(&last.action)
     }
 
     pub fn attempts(&self) -> Map<usize> {
@@ -1239,11 +1262,16 @@ impl State {
             }),
             ..Default::default()
         };
-        self.limit(plan, id, owner);
+        self.limit(plan, id);
     }
 
-    fn limit(&mut self, plan: &Plan, id: &str, owner: &str) {
-        let is_author = self.nodes[id].revision.repair.as_ref().unwrap().personal;
+    pub fn repair_limit(&self, plan: &Plan, id: &str) -> Option<RepairLimit> {
+        let revision = &self.nodes[id].revision;
+        let repair = revision.repair.as_ref()?;
+        if self.current_attempt(id).is_some() || revision.batch != repair.round {
+            return None;
+        }
+        let owner = repair.owner.as_str();
         let personal = plan.nodes[id].max_repairs.unwrap_or_default();
         let shared = plan
             .queue
@@ -1251,13 +1279,27 @@ impl State {
             .and_then(|q| q.chains.get(plan.job(owner)))
             .filter(|c| c.owner() == owner)
             .map(|c| c.budget);
-        let limit = if is_author && self.author_repairs(id) >= personal {
-            Some(personal)
+        let (scope, limit) = if repair.personal && self.author_repairs(id) >= personal {
+            (RepairScope::Author, personal)
         } else {
-            shared.filter(|&max| self.repairs().get(owner).copied().unwrap_or_default() >= max)
+            let max = shared
+                .filter(|&max| self.repairs().get(owner).copied().unwrap_or_default() >= max)?;
+            (RepairScope::Git, max)
         };
+        let rejected_attempt_id = match self.turn(id) {
+            Some(Turn::Repair { repair, .. }) => Some(repair[0].attempt_id.clone()),
+            _ => None,
+        };
+        Some(RepairLimit {
+            scope,
+            limit,
+            rejected_attempt_id,
+        })
+    }
 
-        if let Some(max) = limit {
+    fn limit(&mut self, plan: &Plan, id: &str) {
+        if let Some(RepairLimit { limit: max, .. }) = self.repair_limit(plan, id) {
+            let is_author = self.nodes[id].revision.repair.as_ref().unwrap().personal;
             let cause = if is_author {
                 let Turn::Repair {
                     repair,
@@ -1358,7 +1400,7 @@ impl State {
                     round,
                     personal: false,
                 });
-                self.limit(plan, id, &owner);
+                self.limit(plan, id);
             }
             Next::Finish(_) => unreachable!(),
         }

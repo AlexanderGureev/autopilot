@@ -11,9 +11,8 @@ pub(crate) mod watch;
 
 pub(crate) const ACTIVE_QUEUE: &str = "В начатой очереди после записи работающий ведущий процесс может сразу выдать новые задачи без отдельного run.";
 
-use crate::app::view::Summary;
 use clap::{CommandFactory, Parser, Subcommand};
-use observation::{command_line, label, safe, single_line, size};
+use observation::{command_line, safe, single_line, size};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -738,7 +737,7 @@ pub(crate) fn answer(
             if watch {
                 text.push_str(" Следующий вопрос → ?");
             } else {
-                write!(text, "\nДальше → ap inbox --run {run}").unwrap();
+                write!(text, "\nСначала проверить\n→ ap inbox --run {run}").unwrap();
             }
         }
         AfterAnswer::Status => write!(
@@ -748,9 +747,9 @@ pub(crate) fn answer(
         .unwrap(),
         AfterAnswer::Resume { rejected } => {
             if rejected {
-                text.push_str(" Для пересмотра отказа нужен resume. Он может запустить другие разрешённые действия.");
+                text.push_str(" Для пересмотра отказа нужен resume.");
             }
-            write!(text, "\nДля продолжения или сверки → ap resume --run {run}").unwrap();
+            write!(text, "\nПродолжение может запустить другие разрешённые действия.\nПо поручению владельца → ap resume --run {run}").unwrap();
         }
         AfterAnswer::None => {}
     }
@@ -782,103 +781,6 @@ fn append_outputs(
         )
         .unwrap();
     }
-}
-
-fn summary(data: &Summary, full: bool) -> String {
-    let mut text = if full || data.git_result.is_some() {
-        observation::header(data)
-    } else {
-        String::new()
-    };
-    text.push_str(&label(&data.progress));
-    if data.advice.queue_workspace.is_none() {
-        write!(text, "  ·  {}", data.workflow).unwrap();
-    }
-    if let Some(build) = &data.build {
-        write!(text, "  ·  v{}", build.version).unwrap();
-    }
-    let counts = &data.counts;
-    write!(
-        text,
-        "\nЗавершено шагов {} из {}  ·  {}",
-        counts.succeeded,
-        counts.nodes,
-        observation::issued(counts.attempts)
-    )
-    .unwrap();
-    if data.advice.queue_workspace.is_some() {
-        for job in data.jobs.iter().chain(&data.audits) {
-            write!(
-                text,
-                "\n{}  {}  {}",
-                job.job_id,
-                job.workflow,
-                label(&job.progress)
-            )
-            .unwrap();
-            if let Some(g) = job.generation {
-                write!(text, "  поколение {g}").unwrap();
-            }
-            if let Some(n) = job.priority {
-                write!(text, "  приоритет {n}").unwrap();
-            }
-            if let Some(id) = &job.spec {
-                write!(text, "  spec {id}").unwrap();
-            }
-            if !job.dependencies.is_empty() {
-                write!(
-                    text,
-                    "  зависимости {}",
-                    job.dependencies
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-                .unwrap();
-            }
-            if let Some(group) = &job.group {
-                write!(text, "  аудит {}", group.join(", ")).unwrap();
-            }
-            if let Some(v) = &job.accepted {
-                write!(text, "\n{}", observation::candidate(v, 3, false)).unwrap();
-            }
-        }
-        if !data.order.is_empty() {
-            write!(text, "\nПорядок интеграции  {}", data.order.join(" → ")).unwrap();
-        }
-    }
-    if full {
-        observation::activity(&mut text, data);
-    }
-    for artifact in &data.artifacts {
-        write!(
-            text,
-            "\n{}.{} v{} · SHA-256 {}",
-            artifact.job_id, artifact.name, artifact.version, artifact.sha256
-        )
-        .unwrap();
-        if let Some(path) = &artifact.path {
-            write!(text, "  {path}").unwrap();
-        }
-        if let Some(run) = &data.run_id {
-            write!(text, " → ap inspect {} --run {run}", artifact.job_id).unwrap();
-        }
-    }
-    for item in &data.notifications {
-        if !matches!(item.delivery, crate::app::Delivery::Delivered) {
-            write!(
-                text,
-                "\n! notification {} #{} {}",
-                item.channel,
-                item.cursor,
-                json!(item.delivery)
-            )
-            .unwrap();
-        }
-    }
-    observation::next(&mut text, &data.advice);
-    safe(&text)
 }
 
 fn print_text(out: &mut impl std::io::Write, data: &Value, depth: usize) -> std::io::Result<()> {

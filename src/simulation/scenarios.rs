@@ -544,6 +544,14 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             }
         }
     }
+    if name == "conditions" {
+        let summary = super::public("status", session.summary("r", false, session.time()))?;
+        if summary["state"] != "succeeded"
+            || summary["counts"]["steps"] != json!({"total":4, "succeeded":2, "skipped":2})
+        {
+            return Err("skipped steps must count toward completion".into());
+        }
+    }
     let skipped = |id: &str| matches!(session.state.status(id), Some(Status::Skipped { .. }));
     if matches!(name, "conditions" | "missing-output") {
         let index = session
@@ -568,7 +576,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         if state["status"] != "skipped"
             || state["reason"] != "gate.text != \"yes\""
             || nodes["nodes"]["A"]["attemptIds"] != json!([])
-            || !nodes["nodes"]["A"]["lastAttempt"].is_null()
+            || nodes["nodes"]["A"].get("lastAttempt").is_some()
         {
             return Err("missing skipped condition".into());
         }

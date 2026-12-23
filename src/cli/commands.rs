@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
 
-use super::{Command, Control, Failure, observation, summary, watch};
+use super::{
+    Command, Control, Failure,
+    observation::{self, summary},
+    watch,
+};
 use crate::app::{
     self, Error,
     control::{Change, Host, Operator, Reply, Request},
@@ -160,6 +164,8 @@ pub(crate) fn execute(
             }
             return Ok((code, Value::String(text)));
         }
+        Reply::Queue(data) if !machine => Value::String(observation::queue(&data)),
+        Reply::Queue(data) => json!(data),
         Reply::Snapshot(data) => {
             if machine {
                 json!(data)
@@ -308,17 +314,7 @@ fn read<H: Host>(
             if machine {
                 json!(data)
             } else {
-                Value::String(
-                    data.iter()
-                        .map(|q| {
-                            format!(
-                                "{}  {}  {}  → ap show {} --run {}",
-                                q.request_id, q.job_id, q.node_id, q.request_id, reader.id
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                )
+                Value::String(observation::inbox(&data, &id))
             }
         }
         Control::Show { request, .. } => {

@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Event, Map, Mode, Names, Plan, Session, Status};
-use crate::core::Operation;
+use crate::core::{RepairLimit, RepairScope};
 
 impl Plan {
     pub fn display_order(&self) -> Result<(Vec<&String>, Map<Names>), String> {
@@ -125,7 +125,35 @@ pub(crate) struct Progress {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Attention {
+    #[serde(flatten)]
+    pub progress: Progress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_limit: Option<RepairLimit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StepCounts {
+    pub total: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+}
+
+impl StepCounts {
+    pub fn ready(&self) -> usize {
+        self.succeeded + self.skipped
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Totals {
+    pub steps: StepCounts,
     pub jobs: usize,
     pub active: usize,
     pub nodes: usize,
@@ -277,7 +305,7 @@ pub(crate) struct Summary {
     pub plan_version: u8,
     pub storage_version: u32,
     pub cursor: usize,
-    pub attention: Vec<Progress>,
+    pub attention: Vec<Attention>,
     pub running: Vec<String>,
     pub executors: Vec<Active>,
     pub unknown: Map<String>,
@@ -299,12 +327,61 @@ pub(crate) struct Summary {
     pub order: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_result: Option<GitResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
     #[serde(flatten)]
     pub advice: Advice,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueueView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<Build>,
+    pub revision: usize,
+    pub state: RunState,
+    pub mode: Mode,
+    pub live: bool,
+    pub active: bool,
+    pub jobs: Vec<Job>,
+    pub audits: Vec<Job>,
+    pub order: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_replacements: Option<Map<Replacement>>,
+    #[serde(flatten)]
+    pub advice: Advice,
+}
+
+impl Summary {
+    pub fn into_queue(mut self) -> QueueView {
+        // Queue rows stand alone, without the summary's attention list.
+        for row in self.jobs.iter_mut().chain(&mut self.audits) {
+            if let Some(item) = self
+                .attention
+                .iter()
+                .find(|a| a.progress.job_id.as_ref() == Some(&row.job_id))
+            {
+                row.progress = item.progress.clone();
+            }
+        }
+        if let Some(run) = &self.run_id {
+            self.advice.next_read = Some(args(["status", "--run", run, "--json"]));
+        }
+        QueueView {
+            run_id: self.run_id,
+            build: self.build,
+            revision: self.revision.expect("queue plan"),
+            state: self.state,
+            mode: self.mode,
+            live: self.live,
+            active: self.active,
+            jobs: self.jobs,
+            audits: self.audits,
+            order: self.order,
+            approved_replacements: self.approved_replacements,
+            advice: self.advice,
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -415,7 +492,11 @@ impl Attempt<'_> {
 fn args<const N: usize>(words: [&str; N]) -> Vec<String> {
     words.map(String::from).into()
 }
-fn inspect_args(run: &str, key: &str) -> Vec<String> {
+pub(crate) fn attempt_args(run: &str, id: &str) -> Vec<String> {
+    args(["inspect", "--run", run, "--attempt", id, "--json"])
+}
+
+pub(crate) fn inspect_args(run: &str, key: &str) -> Vec<String> {
     if key.starts_with('-') {
         args(["inspect", "--run", run, "--json", "--", key])
     } else {
@@ -515,10 +596,11 @@ impl Session {
         self.questions.keys().any(|id| self.rejected(id))
     }
 
-    fn barrier(&self, item: &Progress) -> Option<&'static str> {
-        let node = item.node_id.as_deref();
-        if item.kind == Kind::Failed
-            && node.is_none_or(|n| self.plan.is_call(n) || self.state.latest(n).is_none())
+    fn barrier(&self, item: &Attention) -> Option<&'static str> {
+        let node = item.progress.node_id.as_deref();
+        if item.progress.kind == Kind::Failed
+            && item.progress.attempt_id.is_none()
+            && item.repair_limit.is_none()
         {
             Some(
                 "Ошибка зафиксированного входа или обязательного выхода. Повтор с тем же входом не поможет. Оператору нужен исправленный план.",
@@ -579,57 +661,82 @@ impl Session {
     }
 
     pub(super) fn primary_block(&self, state: &super::State, id: &str) -> bool {
-        !matches!(
-            self.plan.definitions[&self.plan.nodes[id].uses].operation,
-            Operation::Workflow { .. }
-        ) && !state.requests().values().any(|q| q.node_id == id)
+        !self.plan.is_call(id) && !state.requests().values().any(|q| q.node_id == id)
     }
 
-    pub(super) fn attention(&self, live: bool) -> Vec<Progress> {
+    fn issue(&self, progress: Progress, repair_limit: Option<RepairLimit>) -> Attention {
+        let receipt = progress
+            .attempt_id
+            .as_deref()
+            .and_then(|id| self.state.receipt(id));
+        Attention {
+            progress,
+            repair_limit,
+            outcome: receipt.map(|(o, _)| o.label().into()),
+            exit_code: receipt.and_then(|(_, d)| d.exit_code),
+        }
+    }
+
+    pub(super) fn attention(&self, live: bool) -> Vec<Attention> {
         use Kind::*;
         if self.closed() || !self.state.begun() {
             return vec![];
         }
         if self.state.mode() == Mode::Abandon {
-            return vec![Progress::new(Paused, "abandoning")];
+            return vec![self.issue(Progress::new(Paused, "abandoning"), None)];
         }
         let mut items: Vec<_> = self
             .state
             .requests()
             .values()
-            .map(|q| Progress {
-                job_id: Some(q.job_id.clone()),
-                node_id: Some(q.node_id.clone()),
-                request_id: Some(q.request_id.clone()),
-                attempt_id: q.attempt_id.clone(),
-                ..Progress::new(
-                    NeedsAttention,
-                    if self.state.unresolved(&q.node_id).is_some() {
-                        "unknown outcome"
-                    } else {
-                        "owner decision"
+            .map(|q| {
+                self.issue(
+                    Progress {
+                        job_id: Some(q.job_id.clone()),
+                        node_id: Some(q.node_id.clone()),
+                        request_id: Some(q.request_id.clone()),
+                        attempt_id: q.attempt_id.clone(),
+                        ..Progress::new(
+                            NeedsAttention,
+                            if self.state.unresolved(&q.node_id).is_some() {
+                                "unknown outcome"
+                            } else {
+                                "owner decision"
+                            },
+                        )
                     },
+                    None,
                 )
             })
             .collect();
         let mut obstacles = Vec::new();
         for (id, status) in self.state.nodes() {
-            let (list, kind, reason) = match status {
-                Status::Blocked { reason } if self.primary_block(&self.state, id) => {
-                    (&mut obstacles, NeedsAttention, reason)
+            let (list, kind) = match status {
+                Status::Blocked { .. } if self.primary_block(&self.state, id) => {
+                    (&mut obstacles, NeedsAttention)
                 }
-                Status::Failed { reason } if self.primary_failure(&self.state, id) => {
-                    (&mut items, Failed, reason)
+                Status::Failed { .. } if self.primary_failure(&self.state, id) => {
+                    (&mut items, Failed)
                 }
                 _ => continue,
             };
-            // Free-form failures may include documents, conversation or program output.
-            let cause = match self
-                .state
-                .latest(id)
-                .and_then(|a| self.state.receipt(&a.attempt_id))
-            {
+            let attempt_id = self.state.current_attempt(id).map(|a| a.attempt_id.clone());
+            let limit = if kind == Failed {
+                self.state.repair_limit(&self.plan, id)
+            } else {
+                None
+            };
+            // Only structured evidence belongs in the summary. Executor
+            // messages and the engine's detailed refusal stay in inspect.
+            let cause = match attempt_id.as_deref().and_then(|a| self.state.receipt(a)) {
                 _ if self.rejected(id) => "Владелец отклонил запрос.".into(),
+                _ if let Some(budget) = &limit => {
+                    let scope = match budget.scope {
+                        RepairScope::Author => "автора",
+                        RepairScope::Git => "Git",
+                    };
+                    format!("Исчерпан лимит доработок {scope} ({})", budget.limit)
+                }
                 Some((_, d)) if let Some(tool) = &d.missing_tool => {
                     format!("missing_tool after prepare · {tool}")
                 }
@@ -639,42 +746,41 @@ impl Session {
                     },
                     _,
                 )) => why.clone(),
-                Some((super::Outcome::Unstarted { .. }, _)) => reason.clone(),
-                Some((outcome, d)) => format!(
-                    "{}{} · подробности в inspect",
-                    outcome.label(),
-                    d.exit_code
-                        .map_or(String::new(), |c| format!(" · exit {c}"))
-                ),
-                None if kind == Failed => "Ошибка входа или обязательного выхода".into(),
-                None => "Требуется решение владельца".into(),
+                _ if self.state.verifying(id) => "Нужна сверка последствий".into(),
+                _ if self.state.obstacle(id) => "Препятствие".into(),
+                _ if attempt_id.is_some() && kind == Failed => "Шаг не принят".into(),
+                _ if kind == Failed => "Ошибка входа или обязательного выхода".into(),
+                _ => "Требуется решение владельца".into(),
             };
-            list.push(Progress {
-                job_id: Some(self.plan.job(id).into()),
-                node_id: Some(id.clone()),
-                attempt_id: self.state.latest(id).map(|a| a.attempt_id.clone()),
-                ..Progress::new(kind, cause)
-            });
+            list.push(self.issue(
+                Progress {
+                    job_id: Some(self.plan.job(id).into()),
+                    node_id: Some(id.clone()),
+                    attempt_id,
+                    ..Progress::new(kind, cause)
+                },
+                limit,
+            ));
         }
         items.extend(obstacles);
         if items.is_empty() {
-            if let Status::Failed { .. } = self.state.result() {
-                items.push(Progress {
+            let progress = if let Status::Failed { .. } = self.state.result() {
+                Progress {
                     job_id: Some(self.plan.job_id.clone()),
                     ..Progress::new(Failed, "Ошибка обязательного выхода")
-                })
+                }
             } else if self.state.paused() {
-                items.push(Progress::new(Paused, self.state.mode().label()))
+                Progress::new(Paused, self.state.mode().label())
             } else if self.plan.empty_queue() {
-                items.push(Progress::new(NeedsAttention, "empty queue"))
+                Progress::new(NeedsAttention, "empty queue")
             } else if !live {
-                items.push(Progress::new(
-                    Paused,
-                    "no driver, resume for reconciliation",
-                ))
+                Progress::new(Paused, "no driver, resume for reconciliation")
             } else if self.state.finished() {
-                items.push(Progress::new(Waiting, "resume required"))
-            }
+                Progress::new(Waiting, "resume required")
+            } else {
+                return items;
+            };
+            items.push(self.issue(progress, None));
         }
         items
     }
@@ -741,6 +847,23 @@ impl Session {
             .collect()
     }
 
+    pub fn step_counts<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> StepCounts {
+        let mut counts = StepCounts {
+            total: 0,
+            succeeded: 0,
+            skipped: 0,
+        };
+        for id in ids.into_iter().filter(|id| !self.plan.is_call(id)) {
+            counts.total += 1;
+            match self.state.status(id) {
+                Some(Status::Succeeded { .. }) => counts.succeeded += 1,
+                Some(Status::Skipped { .. }) => counts.skipped += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
     pub fn summary(&self, id: &str, live: bool, now: u64) -> Summary {
         self.snapshot(id, live, now, None)
     }
@@ -752,7 +875,17 @@ impl Session {
         now: u64,
         open: Option<super::activity::Open>,
     ) -> Summary {
-        let attention = self.attention(live);
+        self.snapshot_with_attention(id, live, now, open, self.attention(live))
+    }
+
+    fn snapshot_with_attention(
+        &self,
+        id: &str,
+        live: bool,
+        now: u64,
+        open: Option<super::activity::Open>,
+        attention: Vec<Attention>,
+    ) -> Summary {
         let durations = self.durations(self.observed_time(live, now));
         let executors: Vec<_> = self
             .attempts()
@@ -824,9 +957,13 @@ impl Session {
             }
             if let Some(p) = attention
                 .iter()
+                .map(|item| &item.progress)
                 .find(|p| job.is_none() || p.job_id.as_deref() == job)
             {
-                return p.clone();
+                return Progress {
+                    reason: None,
+                    ..p.clone()
+                };
             }
             if self.state.paused() {
                 return Progress::new(Paused, self.state.mode().label());
@@ -941,6 +1078,7 @@ impl Session {
             _ => RunState::Running,
         };
         let counts = Totals {
+            steps: self.step_counts(self.plan.nodes.keys()),
             jobs: jobs.len(),
             active: executors.len(),
             nodes: self.plan.nodes.len(),
@@ -959,7 +1097,18 @@ impl Session {
             repairs: self.state.repairs(),
             retries: self.state.retries(),
         };
-        let first = attention.first();
+        let mut advice = self.advise(id, live, attention.first(), None);
+        if queue.is_none()
+            && attention.iter().any(|item| {
+                item.progress.node_id.as_ref() == Some(&self.plan.job_id)
+                    && item.progress.request_id.is_none()
+            })
+        {
+            advice.resolution.push_str(&format!(
+                " Результат одноимённого шага в nodes[{:?}].state.",
+                self.plan.job_id
+            ));
+        }
         Summary {
             run_id: (!self.history.is_empty()).then(|| id.into()),
             build: self.build.clone(),
@@ -989,11 +1138,7 @@ impl Session {
             revision: queue.map(|q| q.revision),
             order: queue.map(|q| q.order.clone()).unwrap_or_default(),
             git_result: self.git_result(),
-            reason: first
-                .or_else(|| (state == RunState::Cancelled).then_some(&overall))
-                .and_then(|p| p.reason.clone()),
-            node_id: first.and_then(|p| p.node_id.clone()),
-            advice: self.advise(id, live, first, None),
+            advice,
             attention,
             progress: overall,
         }
@@ -1003,10 +1148,10 @@ impl Session {
         &self,
         run: &str,
         live: bool,
-        issue: Option<&Progress>,
+        issue: Option<&Attention>,
         selected: Option<&str>,
     ) -> Advice {
-        let node = issue.and_then(|p| p.node_id.as_deref());
+        let node = issue.and_then(|p| p.progress.node_id.as_deref());
         let resume = args(["resume", "--run", run]);
         let wait = args([
             "wait",
@@ -1075,7 +1220,7 @@ impl Session {
 
         if let Some(key) = node.or_else(|| {
             issue
-                .is_some_and(|p| p.kind == Kind::Failed)
+                .is_some_and(|p| p.progress.kind == Kind::Failed)
                 .then_some(&self.plan.job_id)
         }) && Some(key) != selected
         {
@@ -1086,7 +1231,7 @@ impl Session {
         let count = self.state.requests().len();
         let mut text = if count > 1
             && selected.is_none()
-            && issue.is_some_and(|p| p.request_id.is_some())
+            && issue.is_some_and(|p| p.progress.request_id.is_some())
         {
             data.next_read = Some(args(["inbox", "--run", run]));
             let resume = if self
@@ -1102,10 +1247,8 @@ impl Session {
             } else {
                 ""
             };
-            format!(
-                "Открытых вопросов: {count}. Проверьте последствия и предмет каждого решения через show.{resume}"
-            )
-        } else if let Some(request) = issue.and_then(|p| p.request_id.as_deref()) {
+            format!("Открытых вопросов: {count}. Сверьте каждую версию через show.{resume}")
+        } else if let Some(request) = issue.and_then(|p| p.progress.request_id.as_deref()) {
             data.next_read = Some(args(["show", request, "--run", run, "--json"]));
             let question = &self.state.requests()[request];
             let mut text = if let Some(a) = self.state.unresolved(&question.node_id) {
@@ -1117,7 +1260,7 @@ impl Session {
             };
             match &question.kind {
                 crate::core::RequestKind::Approval { revision, .. } => {
-                    text.push_str(&format!(" Проверьте версию {revision} и выберите --approve или --reject для answer {request} --run {run}."));
+                    text.push_str(&format!(" Сверьте версию {revision} в show. Для answer выберите --approve или --reject."));
                 }
                 crate::core::RequestKind::Question => {
                     data.next_step = Some(args(["answer", request, "--run", run, "--file", "-"]));
@@ -1142,14 +1285,16 @@ impl Session {
             barrier.into()
         } else if let Some(n) = node {
             data.next_step = Some(resume.clone());
-            if self.state.verifying(n) {
+            if issue.is_some_and(|item| item.repair_limit.is_some()) {
+                "Сверьте замечания к отклонённой редакции в inspect шага. Пересмотр требует решения владельца.".into()
+            } else if self.state.verifying(n) {
                 "Нужна сверка последствий перед повтором.".into()
             } else {
-                "Оператору нужно изучить причину и устранить её. Для пересмотра решения или запроса повтора выполните resume.".into()
+                "Устраните причину перед запросом повтора.".into()
             }
         } else if self.state.paused() || !live || self.state.finished() {
             data.next_step = Some(resume.clone());
-            "Для продолжения оператору нужно выполнить resume.".into()
+            "Для продолжения нужен resume.".into()
         } else {
             data.next_read = Some(wait);
             "Участие владельца не требуется.".into()
@@ -1158,13 +1303,16 @@ impl Session {
         if !replacements.is_empty() {
             let ids = replacements.into_iter().collect::<Vec<_>>().join(", ");
             text.push_str(&format!(" Одобрены отзывы {ids}. Повторите add --replace для каждого файла до resume. Продолжение без замены отменит согласие."));
-        } else if !live && !self.state.finished() {
-            text.push_str(
-                " Ведущий процесс отсутствует. Требуется сверка незавершённых выдач через resume.",
-            );
+        } else if !live && !self.state.finished() && count == 0 {
+            text.push_str(" Требуется сверка незавершённых выдач через resume.");
             data.next_step = Some(resume);
-        } else if self.state.paused() {
-            text.push_str(" Новые выдачи приостановлены.");
+        }
+        if data
+            .next_step
+            .as_ref()
+            .is_some_and(|args| args[0] == "resume")
+        {
+            text.push_str(" Продолжение может запустить и другие разрешённые действия.");
         }
         if live
             && !self.state.paused()
@@ -1200,10 +1348,16 @@ impl Session {
         now: u64,
         open: Option<super::activity::Open>,
     ) -> Option<(u8, Summary)> {
-        if self.closed() || attention && !self.attention(live).is_empty() {
-            return Some((self.exit_code(), self.snapshot(id, live, now, open)));
+        if !self.closed() && !attention {
+            return None;
         }
-        None
+        let issues = self.attention(live);
+        (self.closed() || !issues.is_empty()).then(|| {
+            (
+                self.exit_code(),
+                self.snapshot_with_attention(id, live, now, open, issues),
+            )
+        })
     }
 
     fn resolve(&self, name: &str) -> Result<String, String> {

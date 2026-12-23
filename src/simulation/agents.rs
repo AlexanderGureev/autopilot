@@ -455,6 +455,15 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     let why = serde_json::json!(s.inspect(AUTHOR, "simulation", true)?);
     require!(why["nodes"][AUTHOR]["review"]["verdicts"][order[1]]["accepted"] == "pending");
     let view = &why["nodes"][AUTHOR]["review"];
+    let output = &view["submission"]["outputs"]["draft"];
+    require!(
+        why["result"]["outputs"]["draft"] == json!(old)
+            && output["version"] == old.version
+            && output.get("value").is_none()
+            && view["verdicts"][order[0]]["status"]["outputs"]["accepted"]
+                .get("value")
+                .is_none()
+    );
     require!(
         view["pending"] == json!([order[1]])
             && view["author"] == AUTHOR
@@ -483,6 +492,15 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
             return Err("expected repair".into());
         };
         require!(previous_outputs["draft"] == accepted);
+        let view = json!(s.inspect(AUTHOR, "simulation", true)?);
+        let node = &view["nodes"][AUTHOR];
+        let draft = &node["review"]["repair"]["previousOutputs"]["draft"];
+        require!(
+            draft == &node["currentTurn"]["previousOutputs"]["draft"]
+                && draft.get("value").is_none()
+                && draft["version"] == accepted.version
+                && draft["artifact"] == json!(accepted.artifact)
+        );
         let names: Vec<_> = ["facts", "review"]
             .into_iter()
             .filter(|k| !yes(k))
@@ -531,6 +549,8 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     require!(
         details["nodes"]["approve"]["attemptIds"] == json!([]) && details["nextRead"][0] == "show"
     );
+    let submitted = json!(s.inspect(AUTHOR, "r", true)?);
+    require!(submitted["nextRead"] == details["nextRead"]);
     let approval = s.step("approve");
     require!(
         approval.preferred().is_none()
@@ -618,6 +638,9 @@ pub(super) fn blocked() -> Result<Session, String> {
     let mut s = Session::new(plan(2, 1)?);
     let before = super::public("inspect", s.inspect("left", "simulation", false)?)?;
     let left = &before["nodes"]["left"];
+    require!(before["result"] == json!({"status":"waiting"}) && before["result"] == left["state"]);
+    let planned = json!(s.inspect(AUTHOR, "simulation", false)?);
+    require!(planned["nodes"][AUTHOR]["review"]["verdicts"]["facts"]["accepted"] == "pending");
     require!(left["planned"]["model"] == "research" && left["planned"]["effort"] == "high");
     require!(left["executor"]["model"] == "research" && left["executor"]["effort"] == "high");
     send(
@@ -1014,7 +1037,7 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     require!(
         s.wait("r", true, true, 0, None)
             .map(|(code, data)| (code, serde_json::json!(data)))
-            .is_some_and(|(code, data)| code == 1 && data["nodeId"] == "right")
+            .is_some_and(|(code, data)| code == 1 && data["attention"][0]["nodeId"] == "right")
     );
     let attempt_id = action(&s, "left")?.attempt_id.clone();
     send(
@@ -1179,10 +1202,45 @@ pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
     resume(&mut s)?;
     finish(&mut s, "review", json!({"accepted":true}))?;
     require!(s.exit_code() == 1 && s.state.attempts()[AUTHOR] == 1);
+    let status = super::public("status", s.summary("simulation", false, s.time()))?;
+    let issue = &status["attention"][0];
+    let prior = "1:article/write:1";
+    require!(
+        issue["repairLimit"] == json!({"scope":"author","limit":0,"rejectedAttemptId":prior})
+            && ["attemptId", "outcome", "exitCode"]
+                .iter()
+                .all(|k| issue.get(k).is_none())
+            && issue["nodeId"] == AUTHOR
+            && issue["kind"] == "failed"
+    );
+    let author = super::public("inspect", s.inspect(AUTHOR, "simulation", false)?)?;
+    let previous = &author["nodes"][AUTHOR]["currentTurn"]["previousOutputs"]["draft"];
+    require!(
+        previous.get("value").is_none()
+            && previous["attemptId"] == prior
+            && author["nextRead"].is_null()
+    );
+    let attempt = s.attempt(prior)?;
+    let decision = super::public(
+        "inspect",
+        s.inspect_attempt(&attempt, "simulation", false, s.time()),
+    )?;
+    let original = &decision["decision"]["outputs"]["draft"];
+    require!(
+        previous["version"] == original["version"]
+            && previous["artifact"] == original["artifact"]
+            && previous["source"] == original["source"]
+            && original["value"] == "article.txt"
+    );
+    require!(
+        decision["decision"]["status"] == "succeeded"
+            && decision["outcome"]["status"] == "completed"
+    );
     let view = serde_json::json!(s.inspect("review", "simulation", true)?);
     let review = &view["nodes"]["review"];
     require!(
-        review["lastAttempt"].is_object()
+        review["attemptIds"].as_array().unwrap().len() == 2
+            && review.get("lastAttempt").is_none()
             && review["review"]["verdicts"]["review"]["accepted"] == true
             && review["review"]["verdicts"]["facts"]["accepted"] == false
     );
@@ -1205,6 +1263,13 @@ pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
             message: "interrupted".into(),
         },
     )?;
+    let failed = json!(retried.summary("simulation", false, retried.time()));
+    let issue = &failed["attention"][0];
+    require!(
+        issue["outcome"] == "failed"
+            && issue["attemptId"] == "1:article/write:2"
+            && issue.get("repairLimit").is_none()
+    );
     restart(&mut retried)?;
     resume(&mut retried)?;
     decide(&mut retried, AUTHOR, Answer::Approve)?;
@@ -1503,12 +1568,17 @@ text={from="optional.text"}
         .ok_or("silent nested failure")?;
     require!(
         code == 1
-            && status["nodeId"] == "call"
+            && status["attention"][0]["nodeId"] == "call"
             && status["counts"]["active"] == 1
             && status["progress"]["kind"] == "failed"
             && status["notifications"][0]["notice"]["nodeId"] == "call"
     );
     finish(&mut s, "other", json!({"text":"done"}))?;
+    let summary = json!(s.summary("simulation", false, s.time()));
+    require!(
+        summary["state"] == "attention"
+            && summary["counts"]["steps"] == json!({"total":3,"succeeded":2,"skipped":1})
+    );
     resume(&mut s)?;
     require!(serde_json::json!(s.summary("simulation", false, s.time()))["nextStep"].is_null());
     require!(
@@ -1518,6 +1588,54 @@ text={from="optional.text"}
                 .unwrap()
                 .len()
                 == 1
+    );
+    let c = Catalog::read(
+        project,
+        &Map::from([
+            ("outer".into(), outer.replace("id=\"call\"", "id=\"1\"")),
+            ("inner".into(), inner.into()),
+        ]),
+    )?;
+    let mut s = Session::new(c.plan("/simulation".into(), "outer", &[])?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    let mut blocked = s.clone();
+    finish(&mut blocked, "1/gate", json!({"text":"no"}))?;
+    respond(
+        &mut blocked,
+        "other",
+        Outcome::Blocked {
+            message: "question".into(),
+        },
+    )?;
+    let summary = blocked.summary("simulation", false, blocked.time());
+    require!(
+        summary.advice.next_read.as_ref().unwrap()[0] == "show"
+            && summary.advice.resolution.contains("nodes[\"1\"].state")
+    );
+
+    for (id, text) in [
+        ("1/gate", "yes"),
+        ("1/optional", "nested"),
+        ("other", "other"),
+    ] {
+        finish(&mut s, id, json!({"text":text}))?;
+    }
+    let before = s.report();
+    let root = super::public("inspect", s.inspect("1", "simulation", false)?)?;
+    require!(
+        root.get("nodeId").is_none()
+            && root["result"] == json!({"status":"succeeded","outputs":{}})
+            && root["nodes"]["1"]["attemptIds"] == json!([])
+            && root["nodes"]["1"]["state"]["outputs"]["text"]["value"] == "nested"
+            && root["nodes"]["1/optional"]["state"]["outputs"]["text"]
+                .get("value")
+                .is_none()
+            && s.report() == before
     );
     Ok(())
 }
@@ -1573,7 +1691,7 @@ inputs.arg={from="start.text"}
         resume(&mut session)?;
         let summary = serde_json::json!(session.summary("simulation", false, session.time()));
         require!(
-            summary["nodeId"] == "call"
+            summary["attention"][0]["nodeId"] == "call"
                 && summary["nextStep"].is_null()
                 && summary["resolution"]
                     .as_str()
@@ -1705,7 +1823,117 @@ fn observers(plan: Plan) -> Result<(), String> {
     Ok(())
 }
 
+fn parallel_failures() -> Result<(), String> {
+    let config = r#"version=2
+[execution]
+maxParallel=2
+[operations."test@1"]
+kind="external"
+argv=["test"]
+"#;
+    let graph = r#"version=1
+[[nodes]]
+id="left"
+uses="test@1"
+[[nodes]]
+id="right"
+uses="test@1"
+[[nodes]]
+id="join"
+uses="test@1"
+after=["left","right"]
+"#;
+    let catalog = Catalog::read(config, &Map::from([("branch".into(), graph.into())]))?;
+    let mut s = Session::new(Plan::empty("/simulation".into(), None, &catalog));
+    super::queue::change(
+        &mut s,
+        &catalog,
+        crate::app::Edit::Manual {
+            workflow: "branch".into(),
+            input: vec![],
+            after: Default::default(),
+        },
+    )?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    for (id, code) in [("J1/right", 1), ("J1/left", 0)] {
+        let attempt_id = action(&s, id)?.attempt_id.clone();
+        send(
+            &mut s,
+            Event::Finished {
+                attempt_id,
+                outcome: Outcome::Failed {
+                    message: format!("private {id}"),
+                },
+                diagnostics: Diagnostics {
+                    exit_code: Some(code),
+                    ..super::stopped()
+                },
+            },
+        )?;
+    }
+    for _ in 0..2 {
+        let before = s.report();
+        let status = super::public("status", s.summary("simulation", false, s.time()))?;
+        require!(
+            status["attention"].as_array().unwrap().len() == 2
+                && !status.to_string().contains("private")
+                && status.get("nodeId").is_none()
+                && status.get("reason").is_none()
+                && status["progress"].get("reason").is_none()
+                && status["jobs"][0]["progress"] == status["progress"]
+                && status["nextRead"]
+                    == json!(["inspect", "J1/left", "--run", "simulation", "--json"])
+        );
+        for (code, id) in ["J1/left", "J1/right"].iter().enumerate() {
+            let issue = &status["attention"][code];
+            let step = super::public("inspect", s.inspect(id, "simulation", false)?)?;
+            require!(
+                step["nodeId"] == *id
+                    && step["jobId"] == "J1"
+                    && step["result"]["reason"] == format!("private {id}")
+                    && step["result"] == step["nodes"][id]["state"]
+                    && step["nodes"].as_object().unwrap().len() == 1
+                    && step["nextRead"]
+                        == json!([
+                            "inspect",
+                            "--run",
+                            "simulation",
+                            "--attempt",
+                            issue["attemptId"],
+                            "--json"
+                        ])
+            );
+            require!(
+                issue["nodeId"] == *id
+                    && issue["attemptId"] == format!("J1:{id}:1")
+                    && issue["outcome"] == "failed"
+                    && issue["exitCode"] == code
+                    && issue["kind"] == "failed"
+            );
+        }
+        let join = json!(s.inspect("join", "simulation", false)?);
+        require!(
+            join["nodeId"] == "J1/join"
+                && join["result"]["status"] == "held"
+                && join["nodes"]["J1/join"]["waits"] == status["waits"]["J1/join"]
+        );
+        require!(
+            status["waits"]["J1/join"][0]["nodeId"] == "J1/left"
+                && status["waits"]["J1/join"][1]["nodeId"] == "J1/right"
+        );
+        require!(before == s.report());
+        restart(&mut s)?;
+    }
+    Ok(())
+}
+
 pub(super) fn operator() -> Result<Session, String> {
+    parallel_failures()?;
     nested_failure()?;
     rejected_call_input()?;
     let config = r#"version=2
@@ -1758,6 +1986,16 @@ argv=["ask"]
                     summary["nextRead"][0] == "show" && summary["attention"][0]["nodeId"] == "c"
                 );
             }
+            let detail = super::public("inspect", branch.inspect(id, "r", live)?)?;
+            let q = &detail["nodes"][id]["requestId"];
+            require!(
+                detail["nextRead"] == json!(["show", q, "--run", "r", "--json"])
+                    && summary["attention"].as_array().unwrap().iter().any(
+                        |item| item["requestId"] == *q
+                            && item["outcome"] == "blocked"
+                            && item.get("exitCode").is_none()
+                    )
+            );
             let before = branch.history.len();
             decide(&mut branch, id, Answer::Text("done".into()))?;
             let result = branch.answer_result(live, "q");
@@ -1868,7 +2106,13 @@ argv=["ask"]
         );
         send(&mut retry, reply)?;
         if value == 42 {
-            require!(retry.exit_code() == 1);
+            let issue = &json!(retry.summary("simulation", false, retry.time()))["attention"][0];
+            require!(
+                retry.exit_code() == 1
+                    && issue["kind"] == "failed"
+                    && issue["outcome"] == "completed"
+                    && issue["exitCode"] == 0
+            );
             resume(&mut retry)?;
             decide(&mut retry, "ask", Answer::Approve)?;
             resume(&mut retry)?;
@@ -2036,6 +2280,8 @@ argv=["ask"]
                 .iter()
                 .any(|v| v["nodeId"] == "right"
                     && v["reason"] == "unknown outcome"
+                    && v["attemptId"] == attempt
+                    && v["outcome"] == "completed"
                     && v["requestId"].is_string())
             && unknown["unknown"]["right"] == attempt
     );
@@ -2088,7 +2334,7 @@ argv=["ask"]
         s.wait("r", false, true, 0, None)
             .map(|(code, data)| (code, serde_json::json!(data)))
             .is_some_and(|(code, v)| code == 4
-                && v["reason"].is_string()
+                && v["progress"]["reason"].is_string()
                 && v["progress"]["kind"] == "cancelled"
                 && v["nextStep"].is_null())
     );

@@ -3464,13 +3464,25 @@ id="audit""#)
     assert_eq!(status["data"]["storageVersion"], 6);
     let cursor = status["data"]["cursor"].to_string();
     assert_eq!(dir.cli(&["watch"], 0)["data"], status["data"]);
-    assert_eq!(dir.cli(&["queue"], 0)["data"], status["data"]);
+    validate(
+        &dir.cli(&["get", "queue"], 0)["data"]["resultSchema"],
+        &before,
+    );
+    for (field, value) in before["data"].as_object().unwrap() {
+        if field != "nextRead" {
+            assert_eq!(*value, status["data"][field]);
+        }
+    }
+    assert_eq!(
+        before["data"]["nextRead"],
+        json!(["status", "--run", id, "--json"])
+    );
     let text = dir.start(&["status"]).wait(0);
     assert!(text.contains("○ Waiting") && text.contains("J4"));
     assert!(text.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
-    for command in ["watch", "queue"] {
-        assert_eq!(dir.start(&[command]).wait(0), text);
-    }
+    assert_eq!(dir.start(&["watch"]).wait(0), text);
+    let queue = dir.start(&["queue"]).wait(0);
+    assert!(queue.contains("J4") && queue.contains("Приоритет") && !queue.contains("Ожидание"));
     for command in ["events", "watch"] {
         assert!(
             dir.start(&[command, "--since", &cursor, "--json"])

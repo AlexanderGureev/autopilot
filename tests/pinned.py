@@ -277,14 +277,17 @@ inputs.seq={value=[]}
     reply = site.home / "reply"
     reply.write_text(json.dumps(dict(status="completed", message="ok", outputs=output)))
     local("run")
-    passed = local("inspect", "J1/again", "--run", rid)["data"]["nodes"]["J1/again"]["lastAttempt"]["inputs"]
+    def issued_inputs(node):
+        attempts = local("inspect", node, "--run", rid)["data"]["nodes"][node]["attemptIds"]
+        return local("inspect", "--run", rid, "--attempt", attempts[-1])["data"]["inputs"]
+    passed = issued_inputs("J1/again")
     assert {key: port["value"] for key, port in passed.items()} == output
-    observed=local("inspect","J1/echo","--run",rid)["data"]["nodes"]["J1/echo"]["lastAttempt"]["inputs"]
+    observed = issued_inputs("J1/echo")
     assert observed["obj"]["value"]==item and observed["seq"]["value"]==json.loads(seq)
     local("clean","--run",rid)
 
     rid = local("run", "--workflow", "literal")["runId"]
-    literal = local("inspect", "literal", "--run", rid)["data"]["nodes"]["literal"]["lastAttempt"]["inputs"]
+    literal = issued_inputs("literal")
     assert literal["obj"]["value"] == item and literal["n"]["value"] == 0.25
     local("clean", "--run", rid)
 
@@ -1132,7 +1135,7 @@ def queue():
     run(path, "stop", "--abandon", code=2)
     for args in (["add", "--workflow", "checks", "--dry-run"], ["plan"], ["simulate"]):
         assert run(path, *args, code=(0, 3))["runId"] == run_id
-    assert run(path, "queue")["data"]["cursor"] == 1
+    assert run(path, "status", "--run", run_id)["data"]["cursor"] == 1
     assert run(path, "add", "--workflow", "checks")["runId"] == run_id
     assert run(path, "remove", "J2")["runId"] == run_id
     assert run(path, "run", code=3)["runId"] == run_id
@@ -1179,8 +1182,9 @@ def queue():
     config.write_text(source)
     for cmd in ("queue", "status", "watch"):
         status = run(path, cmd)["data"]
-        assert status["state"] == "cancelled" and status["startedAt"]["status"] == "notApplicable"
-        assert status["counts"]["attempts"] == 0 and "nextStep" not in status
+        assert status["state"] == "cancelled" and "nextStep" not in status
+        if cmd != "queue":
+            assert status["startedAt"]["status"] == "notApplicable" and status["counts"]["attempts"] == 0
     run(path, "resume", "--run", pending, code=4)
     assert not list((site.state / pending / "work").iterdir())
     config.write_text(source)
@@ -1246,7 +1250,7 @@ exec /usr/bin/git "$@"
     os.close(pipe)
     assert check(begin, 2)[0]["error"]["code"] == "version_conflict"
     pending = run(path, "queue")["data"]
-    assert pending["state"] == "queued" and pending["counts"]["attempts"] == 0
+    assert pending["state"] == "queued" and run(path, "status", "--run", selected)["data"]["counts"]["attempts"] == 0
 
     # Only a real exec can separate index selection from replay by the owner.
     # A repeated run must report progress made during that transfer.
@@ -1280,7 +1284,7 @@ exec /usr/bin/git "$@"
             if read:
                 assert doc["data"]["state"] == "cancelled"
             active = run(path, "queue")["data"]
-            assert active["cursor"] == 1 and active["jobs"][0]["jobId"] == "J1"
+            assert run(path, "status", "--run", replacement)["data"]["cursor"] == 1 and active["jobs"][0]["jobId"] == "J1"
             assert active["runId"] == replacement and active["state"] == "queued"
             run(path, "stop", "--abandon", "--run", replacement, code=4)
             if command != ["run"]:

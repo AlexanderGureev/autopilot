@@ -278,7 +278,7 @@ pub(crate) enum Evidence {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub(crate) enum Turn {
+pub(crate) enum Turn<M = Material> {
     Initial,
     Answer {
         #[serde(rename = "requestId")]
@@ -287,7 +287,7 @@ pub(crate) enum Turn {
     },
     Repair {
         #[serde(rename = "previousOutputs")]
-        previous_outputs: Map<Material>,
+        previous_outputs: Map<M>,
         repair: Vec<Feedback>,
     },
 }
@@ -418,7 +418,7 @@ pub(crate) struct Diagnostics {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
-pub(crate) enum Status {
+pub(crate) enum Status<M = Material> {
     #[default]
     Waiting,
     Active,
@@ -440,11 +440,11 @@ pub(crate) enum Status {
     },
     Cancelled,
     Succeeded {
-        outputs: Map<Material>,
+        outputs: Map<M>,
     },
 }
 
-impl Status {
+impl<M> Status<M> {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Waiting => "waiting",

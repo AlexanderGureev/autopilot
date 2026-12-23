@@ -128,7 +128,7 @@ pub(super) fn page(
 fn focus(frame: &Frame, selected: &str) -> Vec<Item> {
     let st = &frame.status;
     let mut items = pages::attention(frame);
-    if st.progress.kind == Kind::Failed && st.node_id.as_deref() == Some(selected) {
+    if st.progress.kind == Kind::Failed && st.progress.node_id.as_deref() == Some(selected) {
         items.push(Item::Field(
             "Дальше".into(),
             BLUE,

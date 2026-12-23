@@ -4,7 +4,7 @@ use super::frame::*;
 use super::paint::*;
 use super::preview;
 use crate::app::{
-    Outcome, RequestKind,
+    RequestKind,
     inspection::{Undecided, Verdict},
 };
 use crate::cli::observation;
@@ -95,40 +95,28 @@ pub(super) fn attention(frame: &Frame) -> Vec<Item> {
     let mut items = Vec::new();
     if !st.attention.is_empty() {
         items.push(Item::Head("Требует внимания".into()));
-        for issue in &st.attention {
+        for item in &st.attention {
+            let issue = &item.progress;
             let (tone, mark, name) = progress(issue.kind);
             let place = issue.node_id.as_ref().or(issue.job_id.as_ref());
-            let result = issue
-                .attempt_id
-                .as_deref()
-                .and_then(|a| frame.s.state.receipt(a));
-            // The process exit code and the outcome reported by an agent are
-            // independent. Do not expose private program output on this page.
-            let text = if let Some(request) = &issue.request_id {
-                let kind = if issue
-                    .node_id
-                    .as_ref()
-                    .is_some_and(|node| frame.s.state.unresolved(node).is_some())
-                {
-                    "Исход неизвестен"
-                } else {
-                    "Нужен ответ"
-                };
-                format!("{kind}  ·  ? открыть вопрос {request}")
+            let mut text = if let Some(request) = &issue.request_id {
+                format!("Нужен ответ  ·  ? открыть вопрос {request}")
             } else if place.is_none() {
                 st.advice.resolution.clone()
-            } else if let Some((Outcome::Failed { .. }, d)) = result
-                && d.missing_tool.is_none()
-                && let Some(code) = d.exit_code
-            {
-                if code == 0 {
-                    "Ошибка шага, хотя программа вернула код 0".into()
-                } else {
-                    format!("Программа завершилась с ошибкой, код {code}")
-                }
             } else {
                 issue.reason.as_deref().unwrap_or(name).to_owned()
             };
+            if let Some(path) = place
+                && st.unknown.contains_key(path)
+            {
+                text.push_str(" · Исход неизвестен");
+            }
+            if let Some(outcome) = &item.outcome {
+                text.push_str(&format!(" · {outcome}"));
+            }
+            if let Some(code) = item.exit_code {
+                text.push_str(&format!(" · код {code}"));
+            }
             items.push(Item::Field(
                 place.cloned().unwrap_or_else(|| "Запуск".into()),
                 tone,
@@ -162,7 +150,7 @@ pub(super) fn overview(frame: &Frame) -> Vec<Item> {
             "Исполнители",
             format!("{} из {}", st.counts.active, plan.execution.max_parallel),
         ));
-        items.push(field("Шагов в плане", st.counts.nodes.to_string()));
+        items.push(field("Шагов в плане", st.counts.steps.total.to_string()));
     }
     items.push(field(
         "Действия",
@@ -170,7 +158,7 @@ pub(super) fn overview(frame: &Frame) -> Vec<Item> {
     ));
 
     if st.attention.is_empty()
-        && let Some(reason) = st.reason.as_deref()
+        && let Some(reason) = st.progress.reason.as_deref()
     {
         items.push(Item::Field("Причина".into(), tone, reason.into()));
     }
@@ -395,7 +383,7 @@ pub(super) fn details(
         .problem
         .as_ref()
         .map(|p| &p.attempt_id)
-        .or_else(|| info.last_attempt.as_ref().map(|a| &a.attempt_id))
+        .or_else(|| info.attempt_ids.last())
     {
         items.push(field("Попытка", attempt));
     }

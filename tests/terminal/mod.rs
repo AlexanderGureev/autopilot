@@ -307,10 +307,25 @@ inputs.question={value="Final approval?"}
 }
 
 // Only a real terminal distinguishes an isolated Esc from an arrow sequence.
+pub(super) fn missing_tool(dir: &Sandbox) {
+    let mut watch = Terminal::open(dir, &["watch"]);
+    watch.expect("WATCH");
+    watch.input.write_all(b"f").unwrap();
+    watch.expect("./missing-review-tool");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+}
+
 // On a closed run no new event can mask a missed redraw after Esc.
 pub(super) fn completed_queue(dir: &Sandbox) {
     let mut watch = Terminal::open(dir, &["watch"]);
     let screen = watch.expect("Граф задачи");
+    let status = dir.cli(&["status"], 0);
+    let steps = &status["data"]["counts"]["steps"];
+    let ready = steps["succeeded"].as_u64().unwrap() + steps["skipped"].as_u64().unwrap();
+    let count = format!("{ready} из {}", steps["total"]);
+    assert!(screen.contains(&count), "{screen}");
+    assert!(dir.start(&["status"]).wait(0).contains(&count));
     assert!(screen.contains("3 задачи") && screen.contains("030  three"));
     assert!(!screen.contains("architecture"));
 

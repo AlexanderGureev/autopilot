@@ -180,6 +180,7 @@ pub(crate) enum Reply {
     Edited(Box<Revision>),
     Report(u8, Box<Report>),
     Snapshot(Box<Summary>),
+    Queue(Box<super::view::QueueView>),
     Available(super::sources::Available),
 }
 
@@ -823,11 +824,8 @@ impl<H: Host> Operator<'_, H> {
             Task::Queue => {
                 let live = !session.history.is_empty()
                     && db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                return Ok(Reply::Snapshot(Box::new(session.observed_summary(
-                    &id,
-                    live,
-                    self.host.output(),
-                )?)));
+                let snapshot = session.summary(&id, live, super::now().map_err(Error::Runtime)?);
+                return Ok(Reply::Queue(Box::new(snapshot.into_queue())));
             }
             Task::Plan => return Ok(Reply::Plan(Box::new(session.plan))),
             Task::Run => {

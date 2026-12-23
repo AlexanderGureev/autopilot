@@ -7,7 +7,7 @@ mod scheduler;
 mod source;
 
 pub(crate) use compiler::{Catalog, ProjectError, ReferenceError, ReferenceKind, duration_ms};
-pub(crate) use engine::{Mode, State, decide};
+pub(crate) use engine::{Mode, RepairLimit, RepairScope, State, decide};
 pub(crate) use model::*;
 pub(crate) use ports::{json_located, json_value, json_with_envelope};
 pub(crate) use queue::{Edit, Import, Proposal};

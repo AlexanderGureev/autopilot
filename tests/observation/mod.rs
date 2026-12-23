@@ -229,6 +229,11 @@ if (mkdir "leader") {
         .unwrap();
     assert_eq!(detail_for(row)["data"]["lastActivity"]["line"], "partial");
     assert_eq!(row["lastActivity"]["time"]["status"], "unknown");
+    let summary = read(dir, id, "status", &[]);
+    assert!(
+        summary.contains("stdout · неизвестно") && !summary.contains("partial"),
+        "{summary}"
+    );
     assert_eq!(unmarked["cursor"], live["cursor"]);
     loop {
         let mut next = String::new();
@@ -246,6 +251,9 @@ if (mkdir "leader") {
     dir.cli(&["pause", "--run", id], 0);
     let paused = detail();
     assert_eq!(paused["mode"], "paused");
+    let paused_text = read(dir, id, "status", &[]);
+    assert_eq!(paused_text.matches("Режим paused").count(), 1);
+    assert!(!paused_text.contains("Выдача остановлена"));
     let waits = paused["nodes"]["join"]["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 2);
     assert_eq!(waits[0]["attemptId"], key);
@@ -268,6 +276,13 @@ if (mkdir "leader") {
         .collect();
     assert_eq!(lines, ["first", "partial", "last"]);
     driver.wait(3);
+    let idle = read(dir, id, "status", &[]);
+    assert!(
+        idle.contains("join")
+            && idle.contains("ожидает выдачи")
+            && idle.matches("ведущего нет").count() == 1,
+        "{idle}"
+    );
     let mut appeared = String::new();
     early_output.read_to_string(&mut appeared).unwrap();
     assert!(early.wait().unwrap().success());
@@ -317,7 +332,15 @@ pub(super) fn flags(dir: &Sandbox) {
             .collect::<Vec<_>>();
         let detail = rows(&dir.start(&args).wait(0)).remove(0);
         assert_eq!(detail["nodes"][name]["state"]["status"], "failed");
-        assert!(detail["nextRead"].is_null());
+        let attempt: Vec<_> = detail["nextRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let issued = rows(&dir.start(&attempt).wait(0)).remove(0);
+        assert_eq!(issued["attemptId"], detail["nodes"][name]["attemptIds"][0]);
+        assert_eq!(issued["decision"], detail["result"]);
         let status = dir.start(&["status", "--run", id]).wait(0);
         let command = status
             .lines()
@@ -328,7 +351,7 @@ pub(super) fn flags(dir: &Sandbox) {
         assert!(
             dir.start(&text)
                 .wait(0)
-                .starts_with(&format!("{name}   FAILED"))
+                .starts_with(&format!("Шаг {name}   FAILED"))
         );
     }
     for args in [
@@ -461,8 +484,20 @@ inputs.subject={from="draft.draft"}
             .any(|r| r["event"]["outcome"]["message"] == "fix-this")
     );
 
+    let job = read(dir, id, "inspect", &["1", "--json"]);
+    assert!(!job.contains("hidden-review"));
+    let nodes = &rows(&job)[0]["nodes"];
+    for node in ["draft", "check"] {
+        let diagnostic = &nodes[node]["diagnostics"];
+        assert!(diagnostic.is_object());
+        for field in ["stdout", "stderr", "stdoutTail", "stderrTail"] {
+            assert!(diagnostic.get(field).is_none());
+        }
+    }
     super::terminal::verdict(dir, id, false);
     let detail = dir.cli(&["inspect", "--run", id, "--attempt", key], 0);
+    assert!(!detail.to_string().contains("hidden-review"));
+    assert_eq!(detail["data"]["inputs"]["subject"]["value"], "A");
     fs::remove_file(
         std::path::Path::new(detail["data"]["diagnostics"]["directory"].as_str().unwrap())
             .join("stdout"),

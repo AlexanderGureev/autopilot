@@ -925,7 +925,19 @@ fn multiple(c: &Catalog) -> Result<(), String> {
             ensure(
                 !cut.answer_result(false, &request).needs_resume
                     && view.advice.next_step.is_none()
-                    && view.advice.resolution.contains("J1"),
+                    && view.advice.resolution.contains("J1")
+                    && view.advice.resolution.contains("add --replace")
+                    && view
+                        .advice
+                        .next_read
+                        .as_ref()
+                        .is_some_and(|a| a[0] == "queue")
+                    && view
+                        .into_queue()
+                        .advice
+                        .next_read
+                        .as_ref()
+                        .is_some_and(|a| a[0] == "status"),
                 "resume would discard consent",
             )?;
         }

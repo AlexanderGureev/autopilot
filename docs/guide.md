@@ -596,7 +596,9 @@ state = "completed"
 | Что выяснить | Команда |
 | --- | --- |
 | Что работает и почему ждёт | `ap status --run ID` или `ap watch --run ID` |
-| Что сделал шаг | `ap inspect J1 --run ID`, затем `ap logs J1 --run ID --tail 20` |
+| Какие задания и зависимости есть в проекте | `ap queue` |
+| Что получилось у задания | `ap inspect J1 --run ID` |
+| Что сделал шаг | `ap inspect J1/words --run ID`, затем `ap logs J1/words --run ID --tail 20` |
 | Что случилось с конкретной попыткой | `ap inspect --run ID --attempt A --json` |
 | Что происходит сейчас | `ap logs --run ID --attempt A --follow` |
 | В каком порядке пришли события | `ap events --run ID --timeline` |
@@ -604,6 +606,18 @@ state = "completed"
 | Закрылся ли запуск за 10 минут | `ap wait --run ID --for completed --timeout 10m` |
 
 Вместо `A` возьмите `attemptId` из `executors` или `attemptIds` в деталях шага. Для прямого `checks` используйте ID задачи `1` или имя шага `format`. `wait` сам работу не продолжает. Без срока `--for completed` может ждать и после паузы или отказа.
+
+Начните с `ap status --run ID --json`. Код 0 означает успешное чтение. Итог запуска даёт `data.state`. Для каждой проблемы в `data.attention` откройте запрос через `show` или шаг через `inspect`. При нескольких запросах начните с `inbox`. В `nextRead` лежат аргументы для чтения. Перед действием из `nextStep` прочитайте `resolution` и получите поручение владельца.
+
+У `inspect` поле `result` относится к выбранному заданию или шагу. В `nodes` видны версии, проверки и список `attemptIds` по порядку выдачи. Если шаг называется `1`, то в прямом графе `inspect 1` показывает итог запуска и полный результат шага в `nodes["1"].state`. Входы, сохранённые потоки и решение движка смотрите через `--attempt`. У агента stderr скрыт.
+
+Сопоставьте `attention[].kind`, `outcome` исполнителя и код процесса `exitCode`. Код 0 возможен при отклонённом результате. Предел `repairLimit.limit` действует для автора (`scope=author`) или всего Git-задания (`scope=git`). Доработка ещё не выдана. Смотрите замечания в `inspect` шага, а по `rejectedAttemptId` — прежнюю редакцию.
+
+Например, из сохранённого полного отчёта `ap run --json > run.json` можно выбрать те же поля через jq.
+
+```sh
+jq '.data.status | {runId, state, steps: .counts.steps, attention, nextRead, resolution, nextStep}' run.json
+```
 
 ### Ответ владельца
 
@@ -708,7 +722,8 @@ longRunningAfter = "45m"
 <summary>Поля status, чтение событий и схемы JSON</summary>
 
 - **Успех.** У `status` ищите `data.state = "succeeded"` и `active = false`. В полном отчёте `run` сводка лежит в `data.status`, результат движка — в `data.state.result.status`. `mode` обозначает режим выдачи, `live` — присутствие ведущего.
-- **Ожидание.** Смотрите `waits`, `attention`, `resolution` и `nextRead`. `counts.attempts` учитывает все выдачи, включая служебные. Фактический старт виден в `diagnostics.programStart`.
+- **Прогресс.** В `counts.steps` готово `succeeded + skipped` из `total`. Каждый шаг вложенного процесса учтён один раз, сам вызов исключён. Даже при всех готовых шагах возможна ошибка обязательного выхода. `counts.nodes` и `counts.succeeded` учитывают и вызовы.
+- **Ожидание.** Для каждого пути из `waitOrder` смотрите все причины в `waits`, включая паузу и отсутствие ведущего. Число таких путей даёт `counts.waiting`. В `counts.active` учтены действующие выдачи. `counts.attempts` учитывает все выдачи, включая служебные. Фактический старт виден в `diagnostics.programStart`.
 - **Журнал.** Для продолжения чтения передайте последний `data.cursor` в `ap events --run ID --since N --json`. `watch` может пропускать промежуточные состояния. `--timeline` даёт разовый срез с начала. Перед публикацией проверьте команды, ответы, входы и диагностику на секреты.
 - **Схемы.** `ap get КОМАНДА --json` показывает `data.resultSchema` для поддерживаемых команд. `ap get plan --json` содержит схемы проекта, процесса и плана.
 

@@ -100,7 +100,7 @@ impl Frame<'_> {
         };
         let bar = |line: &mut Line| {
             if plan.queue.is_some() {
-                self.queue_bar(line, graphs);
+                self.queue_bar(line);
             } else {
                 self.bar(line, &graphs[0].steps, false);
             }
@@ -176,8 +176,13 @@ impl Frame<'_> {
     // One segment per step in graph order, so a glance shows where the run
     // stands and where it stopped. Long runs fall back to a continuous scale.
     pub(super) fn bar(&self, line: &mut Line, steps: &[String], compact: bool) {
-        let done = steps.iter().filter(|id| self.done(id)).count();
-        let total = steps.len();
+        let counts = self.s.step_counts(steps);
+        let total = counts.total;
+        if total == 0 {
+            line.put(MUTED, "Нет шагов");
+            return;
+        }
+        let done = counts.ready();
         let count = if compact {
             format!("/{total}")
         } else {

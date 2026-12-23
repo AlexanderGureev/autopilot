@@ -4,28 +4,82 @@ use crate::app::{
     delivery::{Candidate, Comparison, Resolution, Stage},
     events::{Entry, PublicEvent},
     inspection::{Executor, Inspection},
-    view::{Advice, Kind, Progress, QuestionView, Summary},
+    view::{Advice, Kind, QuestionView, Summary},
 };
 use std::fmt::Write;
+use unicode_width::UnicodeWidthStr;
 
-pub(super) fn label(p: &Progress) -> String {
-    let mut line = match p.kind {
-        Kind::Running => "▶ Running",
-        Kind::Waiting => "○ Waiting",
-        Kind::Paused => "Ⅱ Paused",
-        Kind::NeedsAttention => "? Needs attention",
-        Kind::Failed => "✗ Failed",
-        Kind::Completed => "✓ Completed",
-        Kind::Cancelled => "cancelled",
+fn escaped(value: &str) -> String {
+    let mut text = String::new();
+    for c in value.chars() {
+        if c.is_control() {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
     }
-    .to_owned();
-    for field in [&p.node_id, &p.request_id, &p.reason].into_iter().flatten() {
-        write!(line, "  {}", field.lines().next().unwrap_or_default()).unwrap();
+    text
+}
+
+// Keep long paths and decision subjects intact without widening every row.
+fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String; N]>) {
+    if rows.is_empty() {
+        return;
     }
-    if let Some(ms) = p.duration_ms {
-        write!(line, "  {}", duration(ms)).unwrap();
+    let width = rustix::termios::tcgetwinsize(std::io::stdout())
+        .map(|s| usize::from(s.ws_col))
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(80);
+    let mut widths = titles.map(|s| s.width());
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|row| row.map(|s| escaped(&s)))
+        .collect();
+    for row in &rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.width());
+        }
     }
-    line
+    while widths.iter().sum::<usize>() + 2 * (N - 1) > width {
+        let Some(i) = (0..N)
+            .filter(|&i| widths[i] > titles[i].width())
+            .max_by_key(|&i| widths[i])
+        else {
+            break;
+        };
+        widths[i] = titles[i].width();
+    }
+    text.push('\n');
+    for row in std::iter::once(&titles.map(str::to_owned)).chain(&rows) {
+        text.push('\n');
+        let mut details = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            let value = if cell.width() > widths[i] {
+                write!(details, "\n  {}  {cell}", titles[i]).unwrap();
+                "↳"
+            } else {
+                cell.as_str()
+            };
+            text.push_str(value);
+            if i + 1 < N {
+                text.push_str(&" ".repeat(widths[i] - value.width() + 2));
+            }
+        }
+        text.push_str(&details);
+    }
+}
+
+fn headline(state: app::view::RunState) -> &'static str {
+    use app::view::RunState::*;
+    match state {
+        Queued => "○ Waiting",
+        Running => "▶ Running",
+        Paused => "Ⅱ Paused",
+        Attention => "? Needs attention",
+        Succeeded => "✓ Completed",
+        Cancelled => "cancelled",
+    }
 }
 
 pub(super) fn wait_line(wait: &WaitReason) -> String {
@@ -139,13 +193,21 @@ fn observation(text: &mut String, a: &Observation, now: Option<u64>) {
     }
 }
 
-pub(super) fn next(text: &mut String, data: &Advice) {
-    write!(text, "\n{}", data.resolution).unwrap();
-    if let Some(args) = &data.next_read {
-        write!(text, "\n→ {}", hint(args)).unwrap();
+fn guidance(text: &mut String, data: &Advice, reads: &[Vec<String>]) {
+    if !reads.is_empty() {
+        text.push_str("\n\nСначала проверить");
+        for args in reads {
+            write!(text, "\n→ {}", hint(args)).unwrap();
+        }
     }
+    write!(text, "\n\n{}", data.resolution).unwrap();
     if let Some(args) = &data.next_step {
-        write!(text, "\nВ каталоге {}", data.workspace).unwrap();
+        write!(
+            text,
+            "\nПо поручению владельца · каталог {}",
+            escaped(&data.workspace)
+        )
+        .unwrap();
         if let Some(t) = &data.target {
             write!(text, " · исходная ветка {}", t.branch).unwrap();
         }
@@ -174,7 +236,8 @@ fn comparison(c: &Comparison, sha: &str) -> String {
         .unwrap_or("Внешнее сравнение требует Git с поддержкой --attr-source.");
     format!(
         "{} → {sha}\nВ каталоге {}\n{command}\nЛокальные атрибуты и настройки инструментов могут влиять на внешнее сравнение.",
-        c.base_sha, c.repository
+        c.base_sha,
+        escaped(&c.repository)
     )
 }
 
@@ -212,7 +275,7 @@ pub(super) fn candidate(v: &Candidate, limit: usize, details: bool) -> String {
         )
         .unwrap();
         for path in v.conflict_paths.iter().take(limit) {
-            write!(text, "\n{}", single_line(path)).unwrap();
+            write!(text, "\n{}", escaped(path)).unwrap();
         }
         if v.conflicted_files > limit {
             write!(text, "\n… ещё {}", v.conflicted_files - limit).unwrap();
@@ -256,101 +319,411 @@ pub(super) fn series(data: &Summary) -> String {
     }
     text
 }
-pub(super) fn header(data: &Summary) -> String {
-    let elapsed = match &data.duration_ms {
-        Observed::Known(t) => duration(*t),
-        Observed::Missing(m) => missing(m),
-    };
-    let live = if data.live {
-        "активен"
-    } else {
-        "отсутствует"
-    };
-    let mut text = format!(
-        "RUN {}  {}  {elapsed}  ведущий процесс {live}  {}",
-        data.run_id.as_deref().unwrap_or("—"),
-        data.state.label(),
-        data.advice.workspace
-    );
-    if data.git_result.is_some() {
-        write!(text, "\n{}", series(data)).unwrap();
-    } else if let Some(target) = &data.advice.target {
-        write!(text, "  {}  {}", target.branch, target.base).unwrap();
-    } else if data.advice.queue_workspace.is_some() {
-        text.push_str("  local");
+fn scope(advice: &Advice, workflow: &str) -> String {
+    match advice.queue_workspace {
+        Some(app::QueueWorkspace::Local) => "очередь local".into(),
+        Some(app::QueueWorkspace::Git) => "очередь Git".into(),
+        None => escaped(workflow),
     }
-    let c = &data.counts;
-    writeln!(
-        text,
-        "\nЗадач {}  ·  Шагов в работе {}  Ожидают {}  Вопросов {}",
-        c.jobs, c.active, c.waiting, c.requests
-    )
-    .unwrap();
-    text
 }
 
-pub(super) fn activity(text: &mut String, data: &Summary) {
+fn activity(text: &mut String, data: &Summary) {
+    table(
+        text,
+        ["Шаг", "Выдача", "Исполнитель", "Фаза", "Состояние"],
+        data.executors
+            .iter()
+            .map(|a| {
+                let id = &a.address;
+                [
+                    id.node_id.clone(),
+                    id.attempt_id.clone(),
+                    a.executor.name().into(),
+                    id.phase.map_or_else(|| "—".into(), |p| format!("{p:?}")),
+                    id.state.clone(),
+                ]
+            })
+            .collect(),
+    );
+
     for a in &data.executors {
-        let id = &a.address;
-        let who = a.executor.name();
+        if let Some(obs) = &a.activity {
+            let mark = match &obs.last_activity {
+                Observed::Known(m) => format!("{} · {}", m.kind, observed(&m.time)),
+                Observed::Missing(m) => missing(m),
+            };
+            write!(text, "\n  {} · активность {mark}", a.address.node_id).unwrap();
+            if let Some(gap) = &obs.gap {
+                write!(text, " · {}", escaped(gap)).unwrap();
+            }
+        }
+    }
+
+    let mut waits: Vec<[String; 2]> = Vec::new();
+    for id in &data.wait_order {
+        let mut reasons = data.waits[id]
+            .iter()
+            .filter_map(|w| match w.kind {
+                app::WaitKind::Pause | app::WaitKind::NoDriver => None,
+                app::WaitKind::Barrier => Some(format!("барьер {}", wait_line(w))),
+                app::WaitKind::Dependency => w.node_id.as_ref().map(|id| format!("ждёт {id}")),
+                _ => Some(wait_line(w)),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if reasons.is_empty() {
+            reasons.push_str("ожидает выдачи");
+        }
+        if let Some([paths, last]) = waits.last_mut()
+            && *last == reasons
+        {
+            write!(paths, ", {id}").unwrap();
+        } else {
+            waits.push([id.clone(), reasons]);
+        }
+    }
+    table(text, ["Ожидание", "Причина"], waits);
+}
+
+pub(super) fn queue(data: &app::view::QueueView) -> String {
+    let mut text = format!(
+        "{} · версия {} · {}",
+        scope(&data.advice, ""),
+        data.revision,
+        data.state.label()
+    );
+    if let Some(run) = &data.run_id {
         write!(
             text,
-            "\n  {}  {}  {}  {}  {}",
-            id.job_id, id.node_id, id.attempt_id, who, id.state
+            "\nЗапуск {run} · {}",
+            if data.state == app::view::RunState::Queued {
+                "ещё не начат"
+            } else if data.active {
+                "начат"
+            } else {
+                "закрыт"
+            }
         )
         .unwrap();
-        if let Some(phase) = id.phase {
-            write!(text, " · {phase:?}").unwrap();
+    }
+    if data.jobs.is_empty() && data.state == app::view::RunState::Cancelled {
+        text.push_str("\nОчередь пуста");
+    }
+    let state = |job: &app::view::Job| {
+        let p = &job.progress;
+        let mut value = match p.kind {
+            Kind::NeedsAttention if p.request_id.is_some() => "Вопрос",
+            Kind::NeedsAttention => "Внимание",
+            Kind::Waiting => "Ждёт",
+            Kind::Failed => "Ошибка",
+            Kind::Running => "В работе",
+            Kind::Completed => "Готово",
+            Kind::Paused => "Пауза",
+            Kind::Cancelled => "Отменено",
         }
-        if let Some(site) = &id.site {
-            write!(text, " · {}", site.workspace).unwrap();
+        .to_string();
+        if let Some(id) = &p.node_id {
+            write!(value, " · {id}").unwrap();
         }
-        if let Some(act) = &a.activity {
-            match &act.last_activity {
-                Observed::Known(m) => {
-                    write!(text, "\n    {}  {}", m.kind, observed(&m.time)).unwrap()
-                }
-                Observed::Missing(m) => write!(text, "\n    Сообщения  {}", missing(m)).unwrap(),
-            }
-            if let Some(gap) = &act.gap {
-                write!(text, "\n    {gap}").unwrap();
+        value
+    };
+    table(
+        &mut text,
+        [
+            "ID",
+            "Источник / ключ",
+            "Процесс",
+            "Приоритет",
+            "Пок.",
+            "После",
+            "Состояние",
+        ],
+        data.jobs
+            .iter()
+            .map(|job| {
+                [
+                    job.job_id.clone(),
+                    job.source
+                        .as_ref()
+                        .map_or_else(|| "вручную".into(), |s| format!("{}/{}", s.name, s.key)),
+                    job.workflow.clone(),
+                    job.priority.unwrap().to_string(),
+                    job.generation.unwrap().to_string(),
+                    if job.dependencies.is_empty() {
+                        "—".into()
+                    } else {
+                        job.dependencies
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                    state(job),
+                ]
+            })
+            .collect(),
+    );
+    table(
+        &mut text,
+        ["Аудит", "Процесс", "Группа", "Состояние"],
+        data.audits
+            .iter()
+            .map(|a| {
+                [
+                    a.job_id.clone(),
+                    a.workflow.clone(),
+                    a.group.as_ref().unwrap().join(", "),
+                    state(a),
+                ]
+            })
+            .collect(),
+    );
+    if !data.order.is_empty() {
+        write!(text, "\n\nПорядок интеграции  {}", data.order.join(" → ")).unwrap();
+    }
+    guidance(&mut text, &data.advice, data.advice.next_read.as_slice());
+    safe(&text)
+}
+
+pub(super) fn summary(data: &Summary, full: bool) -> String {
+    let c = &data.counts;
+    let run = data.run_id.as_deref().unwrap_or("—");
+    let mut text = format!(
+        "Запуск {run} · {} · {}",
+        scope(&data.advice, &data.workflow),
+        headline(data.state)
+    );
+    let live = if data.live {
+        "ведущий активен"
+    } else {
+        "ведущего нет"
+    };
+    write!(
+        text,
+        "\nРежим {} · {live} · вопросов {}",
+        data.mode.label(),
+        c.requests
+    )
+    .unwrap();
+    let steps = &c.steps;
+    if steps.total == 0 {
+        text.push_str("\nНет шагов");
+    } else if !full && steps.skipped == 0 {
+        write!(
+            text,
+            "\nГотово {} из {} · пропущено 0",
+            steps.ready(),
+            steps.total
+        )
+        .unwrap();
+    } else {
+        write!(
+            text,
+            "\nГотово {} из {} · выполнено {} · пропущено {}",
+            steps.ready(),
+            steps.total,
+            steps.succeeded,
+            steps.skipped
+        )
+        .unwrap();
+    }
+    if c.active > 0 || full {
+        write!(text, " · активных выдач {} · ждут {}", c.active, c.waiting).unwrap();
+    }
+    if data.state == app::view::RunState::Cancelled
+        && let Some(reason) = &data.progress.reason
+    {
+        write!(text, "\n{reason}").unwrap();
+    }
+
+    let mut reads = Vec::new();
+    if let Some(read) = &data.advice.next_read {
+        reads.push(read.clone());
+    }
+    let mut issues = Vec::new();
+    for item in &data.attention {
+        let p = &item.progress;
+        let Some(path) = p.node_id.as_ref().or(p.job_id.as_ref()) else {
+            continue;
+        };
+        let mut why = if p.request_id.is_some() {
+            "Решение владельца".into()
+        } else {
+            p.reason.clone().unwrap_or_default()
+        };
+        if let Some(id) = data.unknown.get(path)
+            && Some(id) == p.attempt_id.as_ref()
+        {
+            why.push_str(" · эффект неизвестен");
+        }
+        if p.kind == Kind::Failed {
+            why.insert_str(0, "✗ Failed · ");
+        }
+        if let Some(a) = item
+            .repair_limit
+            .as_ref()
+            .and_then(|l| l.rejected_attempt_id.as_deref())
+        {
+            write!(why, " · отклонена редакция {a}").unwrap();
+        }
+        issues.push([
+            path.clone(),
+            why,
+            p.request_id.clone().unwrap_or_else(|| "—".into()),
+            p.attempt_id.clone().unwrap_or_else(|| "—".into()),
+            item.outcome.clone().unwrap_or_else(|| "—".into()),
+            item.exit_code.map_or_else(|| "—".into(), |n| n.to_string()),
+        ]);
+        if p.request_id.is_none()
+            && let Some(run) = &data.run_id
+        {
+            let args = app::view::inspect_args(run, path);
+            if !reads.contains(&args) {
+                reads.push(args);
             }
         }
     }
-    let mut shared = std::collections::BTreeSet::new();
-    for id in &data.wait_order {
-        write!(text, "\n  {id}  waiting").unwrap();
-        for reason in &data.waits[id] {
-            if matches!(
-                reason.kind,
-                app::WaitKind::Queued | app::WaitKind::Pause | app::WaitKind::NoDriver
-            ) && !shared.insert(&reason.kind)
-            {
-                continue;
-            }
-            write!(text, "\n    {}", wait_line(reason)).unwrap();
+    table(
+        &mut text,
+        [
+            "Адрес",
+            "Требует внимания",
+            "Вопрос",
+            "Попытка",
+            "Исход",
+            "Код",
+        ],
+        issues,
+    );
+    if full || c.active > 0 {
+        activity(&mut text, data);
+    }
+    if full || data.state != app::view::RunState::Succeeded {
+        guidance(&mut text, &data.advice, &reads);
+    }
+    for (path, id) in &data.unknown {
+        if !data
+            .attention
+            .iter()
+            .any(|p| p.progress.attempt_id.as_ref() == Some(id))
+        {
+            write!(text, "\nНеизвестный эффект · {path} · {id}").unwrap();
         }
     }
-    for p in data.attention.iter().filter(|p| *p != &data.progress) {
-        write!(text, "\n  ! {}", label(p)).unwrap();
+    for (q, r) in data.approved_replacements.iter().flatten() {
+        write!(
+            text,
+            "\nОдобрен отзыв {q} · {} · поколение {}",
+            r.job_id, r.generation
+        )
+        .unwrap();
     }
-    if let Some(run) = &data.run_id {
-        if let Some(a) = data.executors.first() {
+    for item in &data.notifications {
+        if !matches!(item.delivery, app::Delivery::Delivered) {
             write!(
                 text,
-                "\nДетали → autopilot inspect --run {run} --attempt {}",
-                a.address.attempt_id
+                "\n! notification {} #{} {}",
+                item.channel,
+                item.cursor,
+                serde_json::json!(item.delivery)
             )
             .unwrap();
         }
+    }
+    for file in &data.artifacts {
+        write!(
+            text,
+            "\n{}.{} v{} · SHA-256 {}",
+            file.job_id, file.name, file.version, file.sha256
+        )
+        .unwrap();
+        if let Some(path) = &file.path {
+            write!(text, "\n  {}", escaped(path)).unwrap();
+        }
+    }
+    if data.git_result.is_some() {
+        write!(text, "\n\n{}", series(data)).unwrap();
+    }
+    if full {
+        if data.advice.next_step.is_none() {
+            write!(text, "\n\nКаталог {}", escaped(&data.advice.workspace)).unwrap();
+            if let Some(t) = &data.advice.target {
+                write!(text, "\nВетка {} · {}", t.branch, t.base).unwrap();
+            }
+        }
+        if let Some(build) = &data.build {
+            write!(text, "\nСборка v{}", build.version).unwrap();
+        }
+        write!(
+            text,
+            " · время {} · узлов плана {} · успешных {}",
+            match &data.duration_ms {
+                Observed::Known(t) => duration(*t),
+                Observed::Missing(m) => missing(m),
+            },
+            c.nodes,
+            c.succeeded
+        )
+        .unwrap();
+    }
+    let separator = if !full
+        && data.state == app::view::RunState::Succeeded
+        && data.artifacts.is_empty()
+        && data.git_result.is_none()
+        && data.notifications.is_empty()
+    {
+        " · "
+    } else {
+        "\n"
+    };
+    write!(text, "{separator}{}", issued(c.attempts)).unwrap();
+    if full && data.run_id.is_some() {
         write!(text, "\nИстория → autopilot events --run {run} --timeline").unwrap();
     }
+    multiline(&text)
 }
+
+pub(super) fn inbox(items: &[app::view::InboxItem], run: &str) -> String {
+    if items.is_empty() {
+        return format!("Запуск {run} · открытых запросов нет");
+    }
+    let mut text = format!("Запуск {run} · открытых запросов {}", items.len());
+    for q in items {
+        write!(text, "\n\n{}  {}  {}  ", q.request_id, q.job_id, q.node_id).unwrap();
+        match &q.kind {
+            RequestKind::Question => text.push_str("Вопрос"),
+            RequestKind::Approval {
+                subject,
+                revision,
+                retry,
+            } => {
+                let kind = if *retry {
+                    "Повтор"
+                } else {
+                    "Согласование"
+                };
+                write!(
+                    text,
+                    "{kind}\n  Предмет  {}\n  Версия   {}",
+                    escaped(subject),
+                    escaped(revision)
+                )
+                .unwrap();
+            }
+        }
+        write!(text, "\n→ ap show {} --run {run}", q.request_id).unwrap();
+    }
+    safe(&text)
+}
+
 pub(super) fn question(view: &QuestionView) -> String {
     let q = &view.request;
     let mut text = format!(
-        "{} · {} · {}\n{}",
-        q.job_id, q.node_id, q.request_id, q.message
+        "Запрос {} · {} · {}\n\n{}",
+        q.request_id,
+        q.job_id,
+        q.node_id,
+        multiline(&q.message)
     );
     if let RequestKind::Approval {
         subject,
@@ -358,89 +731,207 @@ pub(super) fn question(view: &QuestionView) -> String {
         retry,
     } = &q.kind
     {
-        write!(text, "\n{subject} · версия {revision}").unwrap();
-        if *retry {
-            text.push_str("\nОдобрение разрешит повтор действия.");
-        }
+        write!(
+            text,
+            "\n\nПредмет  {}\nВерсия   {}",
+            escaped(subject),
+            escaped(revision)
+        )
+        .unwrap();
+        let consequence = if *retry {
+            "До решения проверьте внешние последствия. Согласие разрешит один повтор действия."
+        } else if q.replacement.is_some() {
+            "Согласие разрешит отзыв назначения. Повторите add --replace до resume."
+        } else {
+            "Согласие разрешит продолжить работу с этой версией. Отказ удержит зависимые шаги."
+        };
+        write!(text, "\n{consequence}").unwrap();
+    }
+    if let Some(a) = &q.attempt_id {
+        write!(text, "\nПопытка  {a}").unwrap();
     }
     if let Some(d) = &view.delivery {
-        write!(text, "\n{}", candidate(d, usize::MAX, true)).unwrap();
+        write!(text, "\n\n{}", candidate(d, usize::MAX, true)).unwrap();
     }
     for (port, m) in &q.inputs {
-        writeln!(text, "\n{port} · {} v{} · {}", m.source, m.version, m.value).unwrap();
+        write!(text, "\n\n{port} · {} v{}", m.source, m.version).unwrap();
+        if let Some(a) = &m.attempt_id {
+            write!(text, " · {a}").unwrap();
+        }
+        if let Some(hash) = &m.artifact {
+            write!(text, " · SHA-256 {hash}").unwrap();
+        }
+        if port == "question" && m.value == q.message {
+            text.push_str(" · текст выше");
+        } else if let Some(value) = m.value.as_str() {
+            write!(text, "\n{}", multiline(value)).unwrap();
+        } else {
+            write!(text, "\n{}", m.value).unwrap();
+        }
     }
     write!(
         text,
-        "\nКаталог {} · ещё вопросов {}",
-        q.workspace, view.remaining_requests
+        "\n\nКаталог {} · ещё вопросов {}",
+        escaped(&q.workspace),
+        view.remaining_requests
     )
     .unwrap();
     safe(&text)
+}
+
+fn multiline(value: &str) -> String {
+    value
+        .split('\n')
+        .map(escaped)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn reason<M>(status: &app::Status<M>) -> Option<&str> {
+    match status {
+        app::Status::Failed { reason }
+        | app::Status::Blocked { reason }
+        | app::Status::Held { reason }
+        | app::Status::Skipped { reason } => Some(reason),
+        _ => None,
+    }
 }
 
 pub(super) fn inspect(data: &Inspection, run: &str) -> String {
     let mut text = String::new();
     let advice = match data {
         Inspection::Nodes(d) => {
+            let address = d.node_id.as_ref().unwrap_or(&d.job_id);
+            let title = if d.node_id.is_some() {
+                "Шаг"
+            } else if d.advice.queue_workspace.is_none() {
+                "Запуск"
+            } else {
+                "Задание"
+            };
+            write!(
+                text,
+                "{title} {address}   {}",
+                d.result.label().to_uppercase()
+            )
+            .unwrap();
+            if let Some(reason) = reason(&d.result) {
+                write!(text, "\n{reason}").unwrap();
+            }
+            if let Some(g) = d.generation {
+                write!(text, "\n{} · поколение {g}", d.job_id).unwrap();
+            }
+            if let app::Status::Succeeded { outputs } = &d.result {
+                for (port, m) in outputs {
+                    write!(text, "\n{port} · {} v{} = {}", m.source, m.version, m.value).unwrap();
+                }
+            }
+            if let Some(v) = &d.delivery {
+                write!(text, "\n{}", candidate(v, usize::MAX, true)).unwrap();
+            }
             for file in &d.artifacts {
-                writeln!(
+                write!(
                     text,
-                    "До clean · {}  {}  {} байт  SHA-256 {}",
+                    "\nДо clean · {}  {}  {}  SHA-256 {}",
                     file.name,
-                    file.path.as_deref().unwrap_or("—"),
-                    file.size_bytes.unwrap_or_default(),
+                    escaped(file.path.as_deref().unwrap_or("—")),
+                    size(file.size_bytes),
                     file.sha256
                 )
                 .unwrap();
             }
-            if let Some(v) = &d.delivery {
-                writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
+            if d.node_id.is_none() {
+                table(
+                    &mut text,
+                    ["Шаг", "Состояние", "Операция", "Попытки"],
+                    d.nodes
+                        .iter()
+                        .map(|(id, n)| {
+                            [
+                                id.clone(),
+                                n.state.label().to_owned(),
+                                n.operation.clone(),
+                                n.attempt_ids.join(", "),
+                            ]
+                        })
+                        .collect(),
+                );
             }
             for (id, n) in &d.nodes {
-                write!(
-                    text,
-                    "{id}   {}\nOperation   {}\n{}",
-                    n.state.label().to_uppercase(),
-                    n.operation,
-                    issued(n.attempt_ids.len())
-                )
-                .unwrap();
-                let who = executor(&n.executor);
-                if let Some(last) = n.attempt_ids.last() {
-                    write!(text, "\nИсполнитель последней выдачи {last}    {who}").unwrap();
-                    for key in &n.attempt_ids {
-                        write!(text, "\n  ap inspect --run {run} --attempt {key}").unwrap();
+                let collision = d.advice.queue_workspace.is_none() && id == &d.job_id;
+                if d.node_id.is_none() && !collision {
+                    continue;
+                }
+                if collision {
+                    write!(text, "\n\nШаг {id}   {}", n.state.label().to_uppercase()).unwrap();
+                    if let Some(reason) = reason(&n.state) {
+                        write!(text, "\n{reason}").unwrap();
                     }
-                } else {
-                    write!(text, "\nПо плану    {who}").unwrap();
-                }
-                if let Some(site) = &n.site {
-                    write!(text, "\nКаталог попытки  {}", site.workspace).unwrap();
-                }
-                if let Some(p) = &n.problem {
-                    write!(text, "\n  {}  {}", p.attempt_id, p.line).unwrap();
-                }
-                match &n.state {
-                    app::Status::Failed { reason }
-                    | app::Status::Blocked { reason }
-                    | app::Status::Held { reason }
-                    | app::Status::Skipped { reason } => write!(text, "\n  {reason}").unwrap(),
-                    _ => {
-                        if let Some(m) = &n.message {
-                            write!(text, "\n  {m}").unwrap();
+                    if let app::Status::Succeeded { outputs } = &n.state {
+                        for (port, m) in outputs {
+                            write!(
+                                text,
+                                "\n{port} · {} v{} = {}",
+                                m.source,
+                                m.version,
+                                m.value.as_ref().unwrap()
+                            )
+                            .unwrap();
                         }
                     }
                 }
-                if !n.waits.is_empty() {
-                    text.push_str("\n\nWaiting for");
-                    for wait in &n.waits {
-                        write!(text, "\n  {}", wait_line(wait)).unwrap();
+                if let Some(review) = &n.review {
+                    write!(
+                        text,
+                        "\nПроверки {} · доработок {} из {}",
+                        review.author, review.used, review.max_repairs
+                    )
+                    .unwrap();
+                    for (check, v) in &review.verdicts {
+                        write!(text, "\n  {check} · {}", v.output).unwrap();
+                        if let Some(version) = v.version {
+                            write!(text, " v{version}").unwrap();
+                        }
+                        write!(text, " · вердикт {}", serde_json::json!(v.accepted)).unwrap();
+                    }
+                    if let Some(app::Turn::Repair { repair, .. }) = &review.repair {
+                        for f in repair {
+                            write!(text, "\n  {} → {} · {}", f.node_id, f.attempt_id, f.message)
+                                .unwrap();
+                        }
                     }
                 }
-                text.push('\n');
-            }
-            if let Some(g) = d.generation {
-                writeln!(text, "{} · поколение {g}", d.job_id).unwrap();
+                for wait in &n.waits {
+                    write!(text, "\nОжидание  {}", wait_line(wait)).unwrap();
+                }
+                write!(text, "\n{} · {}", n.operation, issued(n.attempt_ids.len())).unwrap();
+                if let Some(last) = n.attempt_ids.last() {
+                    write!(
+                        text,
+                        "\nПопытки  {}\nИсполнитель последней выдачи {last}    {}",
+                        n.attempt_ids.join(", "),
+                        executor(&n.executor)
+                    )
+                    .unwrap();
+                    let args = app::view::attempt_args(run, last);
+                    if d.advice.next_read.as_ref() != Some(&args) {
+                        write!(text, "\nИстория последней выдачи → {}", hint(&args)).unwrap();
+                    }
+                } else {
+                    write!(text, "\nПо плану    {}", executor(&n.executor)).unwrap();
+                }
+                if let Some(site) = &n.site {
+                    write!(text, "\nКаталог попытки  {}", escaped(&site.workspace)).unwrap();
+                }
+                if let Some(p) = &n.problem {
+                    if reason(&n.state).is_none() {
+                        write!(text, "\n  {}  {}", p.attempt_id, p.line).unwrap();
+                    }
+                } else if let Some(m) = &n.message
+                    && reason(&n.state).is_none()
+                {
+                    write!(text, "\n  {m}").unwrap();
+                }
             }
             &d.advice
         }
@@ -456,6 +947,13 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 executor(&d.executor)
             )
             .unwrap();
+            for (key, v) in [
+                ("exitCode", observed(&d.exit_code)),
+                ("outcome", observed(&d.outcome)),
+                ("decision", observed(&d.decision)),
+            ] {
+                writeln!(text, "{key}  {v}").unwrap();
+            }
             if let Some(v) = &d.delivery {
                 writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
             }
@@ -469,9 +967,6 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 ("finishedAt", observed(&a.finished_at)),
                 ("durationMs", observed(&d.duration_ms)),
                 ("when", observed(&d.when)),
-                ("outcome", observed(&d.outcome)),
-                ("exitCode", observed(&d.exit_code)),
-                ("decision", observed(&d.decision)),
             ] {
                 writeln!(text, "{key}  {v}").unwrap();
             }
@@ -481,9 +976,11 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
             &d.advice
         }
     };
-    text.push_str("\nNext");
-    next(&mut text, advice);
-    safe(&text)
+    if matches!(data, Inspection::Attempt(_)) {
+        write!(text, "\nТекущие рекомендации для запуска {run}").unwrap();
+    }
+    guidance(&mut text, advice, advice.next_read.as_slice());
+    multiline(&text)
 }
 
 pub(super) fn log(run: &str, row: &mut Line) {
@@ -544,10 +1041,10 @@ pub(super) fn event(entry: &Entry) -> String {
             ..
         } => {
             write!(text, "{kind}  {attempt_id}  {}", outcome.label()).unwrap();
-            if let Some(start) = diagnostics.program_start {
+            if let Some(start) = diagnostics.facts.program_start {
                 write!(text, "  programStart={}", serde_json::json!(start)).unwrap();
             }
-            if let Some(stopped) = diagnostics.group_stopped {
+            if let Some(stopped) = diagnostics.facts.group_stopped {
                 write!(text, "  groupStopped={stopped}").unwrap();
             }
             if let Some(next) = &r.next_read {

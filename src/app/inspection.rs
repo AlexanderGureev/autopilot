@@ -1,10 +1,10 @@
 use super::activity::{Line, Missing, Observation, Observed, unknown};
 use super::delivery::Candidate;
-use super::steps::{self, Attempt, HIDDEN, Source, generation};
+use super::steps::{Attempt, HIDDEN, Source, generation};
 use super::view::{Address, Advice, Artifact};
 use super::{
-    Action, Answer, Map, Material, Mode, Operation, Outcome, ProgramStart, Session, Site, Status,
-    Turn, Values, WaitReason, Work,
+    Answer, Map, Material, Mode, Operation, Outcome, ProgramStart, Session, Site, Status, Turn,
+    Values, WaitReason, Work,
 };
 use crate::core::Step;
 use Observed::Known;
@@ -46,6 +46,8 @@ pub(crate) enum Undecided {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub job_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<usize>,
@@ -61,12 +63,84 @@ pub(crate) struct Details {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Output {
+    pub source: String,
+    pub version: u64,
+    pub attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+}
+
+fn outputs(materials: &Map<Material>, include_value: bool) -> Map<Output> {
+    materials
+        .iter()
+        .map(|(k, m)| {
+            (
+                k.clone(),
+                Output {
+                    source: m.source.clone(),
+                    version: m.version,
+                    attempt_id: m.attempt_id.clone(),
+                    artifact: m.artifact.clone(),
+                    value: include_value.then(|| m.value.clone()),
+                },
+            )
+        })
+        .collect()
+}
+
+fn state(status: &Status, include_value: bool) -> Status<Output> {
+    match status {
+        Status::Succeeded { outputs: ports } => Status::Succeeded {
+            outputs: outputs(ports, include_value),
+        },
+        Status::Running { attempt_id } => Status::Running {
+            attempt_id: attempt_id.clone(),
+        },
+        Status::Skipped { reason } => Status::Skipped {
+            reason: reason.clone(),
+        },
+        Status::Failed { reason } => Status::Failed {
+            reason: reason.clone(),
+        },
+        Status::Blocked { reason } => Status::Blocked {
+            reason: reason.clone(),
+        },
+        Status::Held { reason } => Status::Held {
+            reason: reason.clone(),
+        },
+        Status::Active => Status::Active,
+        Status::Waiting => Status::Waiting,
+        Status::Cancelled => Status::Cancelled,
+    }
+}
+
+fn compact_turn(turn: &Turn) -> Turn<Output> {
+    match turn {
+        Turn::Repair {
+            previous_outputs,
+            repair,
+        } => Turn::Repair {
+            previous_outputs: outputs(previous_outputs, false),
+            repair: repair.clone(),
+        },
+        Turn::Answer { request_id, answer } => Turn::Answer {
+            request_id: request_id.clone(),
+            answer: answer.clone(),
+        },
+        Turn::Initial => Turn::Initial,
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Node {
     pub attempt_ids: Vec<String>,
-    pub state: Status,
+    pub state: Status<Output>,
     pub waits: Vec<WaitReason>,
-    pub last_attempt: Option<Action>,
-    pub current_turn: Option<Turn>,
+    pub current_turn: Option<Turn<Output>>,
     pub operation: String,
     pub planned: Step,
     pub executor: Executor,
@@ -78,7 +152,7 @@ pub(crate) struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<DiagnosticView>,
+    pub diagnostics: Option<DiagnosticFacts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<Line>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,7 +165,7 @@ pub(crate) struct Node {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Review {
     pub author: String,
-    pub submission: Status,
+    pub submission: Status<Output>,
     pub used: usize,
     pub remaining: usize,
     pub max_repairs: usize,
@@ -99,7 +173,7 @@ pub(crate) struct Review {
     pub pending: Vec<String>,
     pub verdicts: Map<Check>,
     pub groups: Vec<Map<String>>,
-    pub repair: Option<Turn>,
+    pub repair: Option<Turn<Output>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolver: Option<String>,
 }
@@ -109,7 +183,7 @@ pub(crate) struct Review {
 pub(crate) struct Check {
     pub output: String,
     pub accepted: Verdict,
-    pub status: Status,
+    pub status: Status<Output>,
     pub version: Option<u64>,
 }
 
@@ -184,8 +258,8 @@ pub(crate) struct AttemptView {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiagnosticView {
-    pub duration_ms: u64,
-    pub exit_code: Option<i32>,
+    #[serde(flatten)]
+    pub facts: DiagnosticFacts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +268,13 @@ pub(crate) struct DiagnosticView {
     pub stdout_tail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiagnosticFacts {
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
     pub directory: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -216,12 +297,20 @@ pub(crate) struct DiagnosticView {
 impl DiagnosticView {
     pub(super) fn new(d: &super::Diagnostics, show_stdout: bool, show_stderr: bool) -> Self {
         Self {
-            duration_ms: d.duration_ms,
-            exit_code: d.exit_code,
+            facts: DiagnosticFacts::from(d),
             stdout: show_stdout.then(|| d.stdout.clone()),
             stderr: show_stderr.then(|| d.stderr.clone()),
             stdout_tail: d.stdout_tail.clone().filter(|_| show_stdout),
             stderr_tail: d.stderr_tail.clone().filter(|_| show_stderr),
+        }
+    }
+}
+
+impl From<&super::Diagnostics> for DiagnosticFacts {
+    fn from(d: &super::Diagnostics) -> Self {
+        Self {
+            duration_ms: d.duration_ms,
+            exit_code: d.exit_code,
             directory: d.directory.clone(),
             workspace: d.workspace.clone(),
             session: d.session.clone(),
@@ -261,16 +350,20 @@ impl Session {
 
         let (waits, _) = self.waits(live);
         let attention = self.attention(live);
-        let selected = if name != job && ids.len() == 1 {
-            ids.first().unwrap().as_str()
-        } else {
-            name
-        };
+        let node_id = (name != job).then(|| ids.first().unwrap().clone());
+        let selected = node_id.as_deref().unwrap_or(&job);
         let issue = attention
             .iter()
-            .find(|item| item.node_id.as_deref().is_some_and(|id| ids.contains(id)))
+            .find(|item| {
+                item.progress
+                    .node_id
+                    .as_deref()
+                    .is_some_and(|id| ids.contains(id))
+            })
             .or_else(|| attention.first());
 
+        // A direct plan is inspectable before Begin creates its node states.
+        let planned_status = |id: &str| self.state.status(id).unwrap_or(&Status::Waiting);
         let mut by_node = Map::<Vec<_>>::new();
         for a in self.current_attempts() {
             by_node.entry(a.action.node_id.clone()).or_default().push(a);
@@ -283,10 +376,9 @@ impl Session {
                     .iter()
                     .map(|a| a.action.attempt_id.clone())
                     .collect(),
-                state: self.state.status(id).cloned().unwrap_or_default(),
+                state: state(planned_status(id), id == &self.plan.job_id),
                 waits: waits.get(id).cloned().unwrap_or_default(),
-                last_attempt: self.state.latest(id).map(steps::visible),
-                current_turn: self.state.turn(id).cloned(),
+                current_turn: self.state.turn(id).map(compact_turn),
                 operation: step.uses.clone(),
                 planned: step.clone(),
                 executor: attempts.last().map_or_else(
@@ -312,7 +404,7 @@ impl Session {
                 info.notice = a.hidden().then(|| HIDDEN.into());
                 info.stop_reason = a.expired.then(|| "attempt_timeout".into());
                 if let Some(result) = a.result {
-                    info.diagnostics = Some(a.diagnostics(result));
+                    info.diagnostics = Some(DiagnosticFacts::from(result.diagnostics));
                     let report = attempts
                         .iter()
                         .rev()
@@ -355,7 +447,7 @@ impl Session {
                     },
                 );
                 let turn = self.state.turn(owner);
-                let (versions, current) = match (self.state.status(author).unwrap(), turn) {
+                let (versions, current) = match (planned_status(author), turn) {
                     (Status::Succeeded { outputs }, _) => (Some(outputs), true),
                     (
                         _,
@@ -368,7 +460,11 @@ impl Session {
                 for group in &review.groups {
                     for (check, port) in group {
                         let subject = versions.and_then(|v| v.get(port));
-                        let status = self.state.review_status(author, subject, check);
+                        let status = if self.state.begun() {
+                            self.state.review_status(author, subject, check)
+                        } else {
+                            planned_status(check)
+                        };
                         let verdict = match status {
                             Status::Skipped { .. } => Verdict::Undecided(Undecided::Skipped),
                             Status::Succeeded { outputs } => {
@@ -386,7 +482,7 @@ impl Session {
                                     previous_outputs,
                                     repair,
                                 }) if !matches!(
-                                    self.state.status(author).unwrap(),
+                                    planned_status(author),
                                     Status::Succeeded { .. }
                                 ) && self.state.latest(check).is_some_and(|a| {
                                     a.inputs.get("subject") == previous_outputs.get(port)
@@ -405,7 +501,7 @@ impl Session {
                             Check {
                                 output: port.clone(),
                                 accepted: verdict,
-                                status: status.clone(),
+                                status: state(status, false),
                                 version: subject.map(|m| m.version),
                             },
                         );
@@ -413,7 +509,7 @@ impl Session {
                 }
                 info.review = Some(Review {
                     author: owner.clone(),
-                    submission: self.state.status(author).cloned().unwrap_or_default(),
+                    submission: state(planned_status(author), false),
                     used,
                     remaining: review.max_repairs.saturating_sub(used),
                     max_repairs: review.max_repairs,
@@ -421,17 +517,19 @@ impl Session {
                     pending,
                     verdicts,
                     groups: review.groups.clone(),
-                    repair: turn.cloned(),
+                    repair: turn.map(compact_turn),
                     resolver: integration
                         .map(|_| queue.and_then(|q| q.resolver()).unwrap_or("manual").into()),
                 });
             }
             nodes.insert(id.clone(), info);
         }
-        let result = if job == self.plan.job_id {
+        let result = if let Some(id) = &node_id {
+            planned_status(id)
+        } else if job == self.plan.job_id {
             self.state.result()
         } else {
-            self.state.status(&job).unwrap()
+            planned_status(&job)
         };
 
         let delivery = self
@@ -441,7 +539,18 @@ impl Session {
             .and_then(|q| q.chains.get(&job))
             .filter(|c| name == job || ids.contains(&c.candidate) || ids.contains(&c.deliver))
             .and_then(|_| self.delivery(&job));
+        let mut advice = self.advise(run, live, issue, Some(selected));
+        if let Some(id) = &node_id
+            && issue.is_none_or(|item| {
+                item.progress.request_id.is_none()
+                    && item.progress.node_id.as_ref().is_none_or(|path| path == id)
+            })
+            && let Some(attempt) = self.state.current_attempt(id)
+        {
+            advice.next_read = Some(super::view::attempt_args(run, &attempt.attempt_id));
+        }
         Ok(Details {
+            node_id,
             generation: generation(&self.plan, &job),
             delivery,
             artifacts: self.exports(Some(&job)),
@@ -449,7 +558,7 @@ impl Session {
             result: result.clone(),
             mode: self.state.mode(),
             nodes,
-            advice: self.advise(run, live, issue, Some(selected)),
+            advice,
         })
     }
 
@@ -542,7 +651,7 @@ impl Session {
             && generation(&self.plan, node) == generation(plan, node);
         let issue = attention
             .iter()
-            .find(|p| current && p.node_id.as_ref() == Some(node))
+            .find(|p| current && p.progress.node_id.as_ref() == Some(node))
             .or_else(|| attention.first());
         AttemptView {
             address: a.address(live, now),

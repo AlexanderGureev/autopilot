@@ -453,13 +453,17 @@ after = ["first"]
     git(s, &["commit", "-m", "relative tool after prepare"]);
     s.cli(&["add", "--workflow", "tools"], 0);
     let failed = s.cli(&["run"], 1);
-    assert_eq!(failed["data"]["status"]["nodeId"], "J1/@base");
+    assert_eq!(
+        failed["data"]["status"]["attention"][0]["nodeId"],
+        "J1/@base"
+    );
     assert!(
-        failed["data"]["status"]["reason"]
+        failed["data"]["status"]["attention"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("./missing-review-tool")
     );
+    super::terminal::missing_tool(s);
     assert!(!test.exists());
 
     candidate_input(&Sandbox::new());
@@ -522,7 +526,10 @@ fi
         s.cli(&["answer", key, "--approve"], 0);
     };
     let failed = s.cli(&["run"], 1);
-    assert_eq!(failed["data"]["status"]["nodeId"], "J1/ship/candidate");
+    assert_eq!(
+        failed["data"]["status"]["attention"][0]["nodeId"],
+        "J1/ship/candidate"
+    );
     assert!(!home.join("filter").exists() && !home.join("recheck").exists());
 
     // Restore the checkout, then interrupt verify after another edit. The
@@ -655,7 +662,7 @@ pub(super) fn crash(s: &Sandbox) {
     let draft = folder.join("J1.txt");
     fs::write(&draft, "owner").unwrap();
     let held = s.cli(&["resume", "--run", id], 3);
-    assert_eq!(held["data"]["status"]["nodeId"], "J1/@base");
+    assert_eq!(held["data"]["status"]["attention"][0]["nodeId"], "J1/@base");
     assert_eq!(fs::read_to_string(&draft).unwrap(), "owner");
     assert!(!s.home.path().join("J1").exists());
     fs::remove_file(&draft).unwrap();

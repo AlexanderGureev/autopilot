@@ -611,6 +611,12 @@ args=["--extra", "claude only"]
             assert_eq!(&detail["data"][k], v);
         }
         assert!(q.get("inputs").is_none() && q.get("turn").is_none() && q.get("message").is_none());
+        let step = dir.start(&["inspect", node, "--run", id]).wait(0);
+        assert!(
+            step.contains(&format!("show {request} --run {id}"))
+                && step.matches("--attempt").count() == 1,
+            "{step}"
+        );
         let text = format!("{node}\nline 2\n");
         let args = ["answer", request, "--run", id, "--text", &text];
         let partial = q == &requests[0];
@@ -648,10 +654,14 @@ args=["--extra", "claude only"]
     assert_eq!(restored["data"]["status"]["counts"]["attempts"], 5);
     for scope in ["one", "1"] {
         let text = dir.start(&["inspect", scope, "--run", id]).wait(0);
-        assert!(text.contains("Исполнитель последней выдачи 1:one:3    codex"));
-        assert!(text.contains("Выдано действий 3"));
         for n in 1..=3 {
-            assert!(text.contains(&format!("ap inspect --run {id} --attempt 1:one:{n}")));
+            assert!(text.contains(&format!("1:one:{n}")));
+        }
+        if scope == "one" {
+            assert!(text.contains("Исполнитель последней выдачи 1:one:3    codex"));
+            assert!(text.contains("Выдано действий 3"));
+            assert_eq!(text.matches("--attempt").count(), 1);
+            assert!(text.contains(&format!("inspect --run {id} --attempt 1:one:3")));
         }
     }
     let raw = dir.start(&["events", "--run", id, "--json"]).wait(0);
@@ -2027,7 +2037,7 @@ until (-f "finish") {select undef,undef,undef,0.01}
     let running = dir.start(&["run", "--workflow", "control", "--json"]);
     until(|| dir.root.path().join("pid").exists());
     let attention = dir.cli(&["wait", "--for", "attention,completed"], 1);
-    assert_eq!(attention["data"]["nodeId"], "A");
+    assert_eq!(attention["data"]["attention"][0]["nodeId"], "A");
     assert_eq!(attention["data"]["running"][0], "1:B:1");
     let id = attention["runId"].as_str().unwrap();
     dir.cli(&["pause", "--run", id], 0);
@@ -2071,12 +2081,14 @@ until (-f "finish") {select undef,undef,undef,0.01}
     assert_eq!(fresh["data"]["state"]["nodes"]["B"]["status"], "succeeded");
 
     let failure = dir.start(&["run", "--workflow", "control"]).wait(1);
-    let reason = fresh["data"]["status"]["reason"].as_str().unwrap();
+    let reason = fresh["data"]["status"]["attention"][0]["reason"]
+        .as_str()
+        .unwrap();
     assert!(failure.contains("✗ Failed") && failure.contains(reason));
     assert!(failure.contains("autopilot inspect A --run") && !failure.contains("history"));
 
     assert_eq!(
-        dir.cli(&["wait", "--for", "attention"], 1)["data"]["nodeId"],
+        dir.cli(&["wait", "--for", "attention"], 1)["data"]["attention"][0]["nodeId"],
         "A"
     );
     assert_eq!(
