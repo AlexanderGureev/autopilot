@@ -13,7 +13,7 @@ fn read(path: &Path) -> Result<String, Error> {
 pub(crate) fn queue_workspace() -> Result<QueueWorkspace, Error> {
     let project = read(Path::new("autopilot.toml"))?;
     Ok(Project::read(&project)
-        .map_err(Error::Project)?
+        .map_err(Error::project)?
         .execution
         .queue_workspace)
 }
@@ -39,7 +39,7 @@ pub(crate) fn sources() -> Result<Sources, Error> {
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .ok_or_else(|| Error::Project("expected UTF-8 workflow name".into()))?;
+                .ok_or_else(|| Error::project("expected UTF-8 workflow name".into()))?;
             workflows.insert(name.into(), read(&path)?);
         }
     }
@@ -63,7 +63,7 @@ pub(crate) fn check_paths(folders: &crate::app::Names) -> Result<(), Error> {
                 Err(e) => return Err(Error::io(e)),
                 Ok(meta) if meta.is_dir() && path.canonicalize().map_err(Error::io)? == path => (),
                 Ok(_) => {
-                    return Err(Error::Project(format!(
+                    return Err(Error::project(format!(
                         "autopilot.toml: {folder}: expected directory with exact spelling, check {}",
                         path.display()
                     )));

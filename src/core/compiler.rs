@@ -4,6 +4,41 @@ use super::model::*;
 use super::ports::{segment, validate_schema, validate_value};
 use super::source::{Binding, Declaration, NodeInput, Project, Workflow, parse};
 
+#[derive(Debug)]
+pub(crate) enum ProjectError {
+    Message(String),
+    Reference(Box<ReferenceError>),
+}
+
+impl From<String> for ProjectError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReferenceError {
+    pub kind: ReferenceKind,
+    pub file: String,
+    pub node: String,
+    pub field: String,
+    pub received: String,
+    pub available: Names,
+}
+
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(crate) enum ReferenceKind {
+    #[serde(rename = "unknown_operation")]
+    Operation,
+    #[serde(rename = "unknown_node")]
+    Node,
+    #[serde(rename = "unknown_output")]
+    Output,
+    #[serde(rename = "unknown_input")]
+    Input,
+}
+
 impl Definition {
     pub fn local(inputs: &[&str], outputs: &[&str], description: &str, role: Option<Role>) -> Self {
         let schema = json!({"type":"string","minLength":1});
@@ -172,7 +207,7 @@ impl Catalog {
         register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
         configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
         routes: fn(&mut Plan),
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ProjectError> {
         let sources = Sources {
             project: project.into(),
             workflows: files.clone(),
@@ -183,7 +218,8 @@ impl Catalog {
             if !segment(name) || *count == 0 {
                 return Err(format!(
                     "autopilot.toml resources.{name}: expected positive capacity, got {count}"
-                ));
+                )
+                .into());
             }
         }
 
@@ -202,11 +238,11 @@ impl Catalog {
 
         for (uses, decl) in declarations {
             let Some((name, version)) = uses.split_once('@') else {
-                return Err(format!("autopilot.toml: expected name@version, got {uses}"));
+                return Err(format!("autopilot.toml: expected name@version, got {uses}").into());
             };
 
             if !name.split('.').all(segment) || !version.split('.').all(segment) {
-                return Err(format!("autopilot.toml: expected name@version, got {uses}"));
+                return Err(format!("autopilot.toml: expected name@version, got {uses}").into());
             }
 
             let def =
@@ -223,20 +259,21 @@ impl Catalog {
                 return Err(format!(
                     "{file}: expected workflow name and version 1, got {name}@{}",
                     source.version
-                ));
+                )
+                .into());
             }
 
             if pending.insert(name.clone(), source).is_some() {
-                return Err(format!("{file}: workflow name already registered"));
+                return Err(format!("{file}: workflow name already registered").into());
             }
         }
         for (uses, def) in &catalog.definitions {
             if let Operation::Workflow { workflow } = &def.operation
                 && !pending.contains_key(workflow)
             {
-                return Err(format!(
-                    "autopilot.toml {uses}: missing workflows/{workflow}.toml"
-                ));
+                return Err(
+                    format!("autopilot.toml {uses}: missing workflows/{workflow}.toml").into(),
+                );
             }
         }
 
@@ -262,13 +299,20 @@ impl Catalog {
                     node.id,
                     node.uses,
                     pending.keys()
-                ));
+                )
+                .into());
             };
 
             let name = name.clone();
+            let file = format!("workflows/{name}.toml");
             let graph = catalog
-                .check(pending.remove(&name).unwrap())
-                .map_err(|e| format!("workflows/{name}.toml {e}"))?;
+                .check(&file, pending.remove(&name).unwrap())
+                .map_err(|error| match error {
+                    ProjectError::Message(message) => {
+                        ProjectError::Message(format!("{file} {message}"))
+                    }
+                    other => other,
+                })?;
 
             for def in catalog.definitions.values_mut() {
                 if let Operation::Workflow { workflow } = &def.operation
@@ -284,7 +328,18 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn check(&self, source: Workflow) -> Result<Graph, String> {
+    fn check(&self, file: &str, source: Workflow) -> Result<Graph, ProjectError> {
+        let unknown = |kind, node: &str, field: &str, received: &str, available| {
+            ProjectError::Reference(Box::new(ReferenceError {
+                kind,
+                file: file.into(),
+                node: node.into(),
+                field: field.into(),
+                received: received.into(),
+                available,
+            }))
+        };
+
         let mut contract = Contract::default();
         for name in &source.inputs {
             if !segment(name)
@@ -293,7 +348,7 @@ impl Catalog {
                     .insert(name.clone(), InputSchema::Single(json!({})))
                     .is_some()
             {
-                return Err(format!("inputs: expected unique port name, got {name:?}"));
+                return Err(format!("inputs: expected unique port name, got {name:?}").into());
             }
         }
 
@@ -303,14 +358,23 @@ impl Catalog {
             let id = &node.id;
 
             if !segment(id) || id == "input" || nodes.insert(id.clone(), index).is_some() {
-                return Err(format!("expected unique non-reserved node id, got {id:?}"));
+                return Err(format!("expected unique non-reserved node id, got {id:?}").into());
             }
 
             if !self.definitions.contains_key(&node.uses) {
-                return Err(format!(
-                    "{id}: expected available operation {:?}, got {}. See autopilot get operations",
-                    self.definitions.keys(),
-                    node.uses
+                let name = node.uses.split('@').next().unwrap();
+                let versions = self
+                    .definitions
+                    .keys()
+                    .filter(|key| key.split('@').next() == Some(name))
+                    .cloned()
+                    .collect();
+                return Err(unknown(
+                    ReferenceKind::Operation,
+                    id,
+                    "uses",
+                    &node.uses,
+                    versions,
                 ));
             }
 
@@ -318,19 +382,63 @@ impl Catalog {
                 if !self.config.resources.contains_key(r) {
                     return Err(format!(
                         "{id}: expected resource with capacity >= 1, got undeclared {r}"
-                    ));
+                    )
+                    .into());
                 }
             }
         }
 
-        let output = |reference: &str| -> Result<&Value, String> {
-            let schema = reference.split_once('.').and_then(|(id, port)| {
-                let producer = &source.nodes[*nodes.get(id)?];
-                self.definitions[&producer.uses].contract.outputs.get(port)
-            });
+        let output =
+            |reference: &str, node: Option<&str>, field: &str| -> Result<&Value, ProjectError> {
+                let invalid = || {
+                    let location =
+                        node.map_or_else(|| field.to_owned(), |id| format!("{id}.{field}"));
+                    ProjectError::Message(format!(
+                        "{location}: expected local node.output, got {reference:?}"
+                    ))
+                };
+                let (id, port) = reference
+                    .split_once('.')
+                    .filter(|(id, port)| segment(id) && segment(port))
+                    .ok_or_else(invalid)?;
+                let Some(&index) = nodes.get(id) else {
+                    let consumer = node.ok_or_else(invalid)?;
+                    let available = source
+                        .nodes
+                        .iter()
+                        .filter(|n| {
+                            n.id != consumer
+                                && self.definitions[&n.uses]
+                                    .contract
+                                    .outputs
+                                    .contains_key(port)
+                        })
+                        .map(|n| format!("{}.{port}", n.id))
+                        .collect();
+                    return Err(unknown(
+                        ReferenceKind::Node,
+                        consumer,
+                        field,
+                        reference,
+                        available,
+                    ));
+                };
 
-            schema.ok_or_else(|| format!("expected local node.output, got {reference:?}"))
-        };
+                let producer = &source.nodes[index];
+                let outputs = &self.definitions[&producer.uses].contract.outputs;
+                if let Some(schema) = outputs.get(port) {
+                    return Ok(schema);
+                }
+                let consumer = node.ok_or_else(invalid)?;
+                let available = outputs.keys().map(|key| format!("{id}.{key}")).collect();
+                Err(unknown(
+                    ReferenceKind::Output,
+                    consumer,
+                    field,
+                    reference,
+                    available,
+                ))
+            };
 
         let mut timeouts = Map::new();
         let mut agents = Map::new();
@@ -353,14 +461,14 @@ impl Catalog {
                     },
                 );
             } else if node.settings.model.is_some() {
-                return Err(format!("{id}.model requires an agent"));
+                return Err(format!("{id}.model requires an agent").into());
             } else if node.settings.effort.is_some() {
-                return Err(format!("{id}.effort requires an agent"));
+                return Err(format!("{id}.effort requires an agent").into());
             }
 
             if let Some(value) = &node.timeout {
                 if !def.operation.is_program() && !def.role.is_some_and(Role::timed) {
-                    return Err(format!("{id}.timeout requires a managed program"));
+                    return Err(format!("{id}.timeout requires a managed program").into());
                 }
                 let ms = duration_ms(value).ok_or_else(|| {
                     format!("{id}.timeout: expected positive duration with s, m or h")
@@ -384,11 +492,12 @@ impl Catalog {
             {
                 return Err(format!(
                     "{id}: approval requires inputs.question value and inputs.subject from a result"
-                ));
+                )
+                .into());
             }
 
             if node.max_repairs.is_some() && (node.check || !external) {
-                return Err(format!("{id}: maxRepairs belongs to the producer"));
+                return Err(format!("{id}: maxRepairs belongs to the producer").into());
             }
             if node.check
                 && (!def.can_check()
@@ -399,7 +508,8 @@ impl Catalog {
             {
                 return Err(format!(
                     "{id}: check requires inputs.subject reference and boolean accepted"
-                ));
+                )
+                .into());
             }
 
             if node.inputs.keys().ne(expected.keys()) {
@@ -407,14 +517,22 @@ impl Catalog {
                     "{id}.inputs: expected {:?}, got {:?}",
                     expected.keys(),
                     node.inputs.keys()
-                ));
+                )
+                .into());
             }
 
             let mut deps = Names::new();
 
-            for name in &node.after {
+            for (index, name) in node.after.iter().enumerate() {
                 if !nodes.contains_key(name) {
-                    return Err(format!("{id}.after: expected local node, got {name:?}"));
+                    let available = nodes.keys().filter(|other| *other != id).cloned().collect();
+                    return Err(unknown(
+                        ReferenceKind::Node,
+                        id,
+                        &format!("after[{index}]"),
+                        name,
+                        available,
+                    ));
                 }
 
                 deps.insert(name.clone());
@@ -422,7 +540,7 @@ impl Catalog {
 
             match &node.when {
                 Some(Condition::Equal { from, eq }) if !node.check => {
-                    let schema = output(from).map_err(|e| format!("{id}.when: {e}"))?;
+                    let schema = output(from, Some(id), "when.from")?;
                     if schema["type"].is_string() {
                         validate_value(&json!({"type":schema["type"]}), eq)
                             .map_err(|e| format!("{id}.when: {e}"))?;
@@ -430,7 +548,7 @@ impl Catalog {
                     deps.insert(owner(from).into());
                 }
                 Some(Condition::Equal { .. }) => {
-                    return Err(format!("{id}.when: check only allows nonEmpty"));
+                    return Err(format!("{id}.when: check only allows nonEmpty").into());
                 }
                 Some(Condition::NonEmpty { non_empty })
                     if !node.check
@@ -441,32 +559,45 @@ impl Catalog {
                 {
                     return Err(format!(
                         "{id}.when.nonEmpty: expected check input with rejections, got {non_empty:?}"
-                    ));
+                    ).into());
                 }
                 _ => {}
             }
 
             for (port, binding) in &node.inputs {
                 let schema = &expected[port];
-                let location = format!("{id}.inputs.{port}");
+                let field = format!("inputs.{port}");
+                let location = format!("{id}.{field}");
 
                 match binding {
                     NodeInput::Rejections { rejections } => {
                         if !node.check || rejections.is_empty() {
                             return Err(format!(
                                 "{location}.rejections: expected nonempty list on check"
-                            ));
+                            ).into());
                         }
 
                         let mut selected = Names::new();
-                        for check in rejections {
+                        for (index, check) in rejections.iter().enumerate() {
+                            let Some(&producer) = nodes.get(check) else {
+                                let available = source.nodes.iter()
+                                    .filter(|other| other.check && other.id != *id)
+                                    .map(|other| other.id.clone()).collect();
+                                return Err(unknown(
+                                    ReferenceKind::Node,
+                                    id,
+                                    &format!("{field}.rejections[{index}]"),
+                                    check,
+                                    available,
+                                ));
+                            };
                             if check == id
-                                || !nodes.get(check).is_some_and(|&i| source.nodes[i].check)
+                                || !source.nodes[producer].check
                                 || !selected.insert(check.clone())
                             {
                                 return Err(format!(
                                     "{location}.rejections: expected unique other local check, got {check:?}"
-                                ));
+                                ).into());
                             }
                         }
                         deps.extend(selected);
@@ -478,12 +609,19 @@ impl Catalog {
                     NodeInput::Direct(Binding::Literal { value }) => schema.validate(value),
                     NodeInput::Direct(Binding::From { from }) => {
                         if let Some(name) = from.strip_prefix("input.") {
-                            let current = contract.inputs.get_mut(name).ok_or_else(|| {
-                                format!("{location}: expected declared input, got {from}")
-                            })?;
+                            let Some(current) = contract.inputs.get_mut(name) else {
+                                if !segment(name) {
+                                    return Err(format!(
+                                        "{location}: expected declared input, got {}",
+                                        from.escape_debug()
+                                    ).into());
+                                }
+                                let available = source.inputs.iter().map(|s| format!("input.{s}")).collect();
+                                return Err(unknown(ReferenceKind::Input, id, &field, from, available));
+                            };
                             current.require(schema)
                         } else {
-                            let actual = output(from).map_err(|e| format!("{location}: {e}"))?;
+                            let actual = output(from, Some(id), &field)?;
                             deps.insert(owner(from).into());
                             if actual["type"].is_null() {
                                 continue;
@@ -504,18 +642,16 @@ impl Catalog {
 
         for (name, schema) in &contract.inputs {
             if schema.kind().is_none() {
-                return Err(format!(
-                    "input.{name}: expected a consumer with a typed port"
-                ));
+                return Err(format!("input.{name}: expected a consumer with a typed port").into());
             }
         }
 
         for (name, reference) in &source.outputs {
             if !segment(name) {
-                return Err(format!("outputs: expected port name, got {name:?}"));
+                return Err(format!("outputs: expected port name, got {name:?}").into());
             }
 
-            let schema = output(&reference.from).map_err(|e| format!("outputs.{name}: {e}"))?;
+            let schema = output(&reference.from, None, &format!("outputs.{name}"))?;
             contract.outputs.insert(name.clone(), schema.clone());
         }
 
@@ -534,7 +670,7 @@ impl Catalog {
                         }
                     }
                 }
-                return Err(reason);
+                return Err(reason.into());
             };
 
             let id = id.clone();

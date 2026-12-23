@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
 
 use super::{command_line, observation::single_line};
 use crate::app::{AgentTask, Condition, Map, Names, Operation, Phase, Plan, Queue, Resolved};
@@ -105,9 +106,20 @@ fn header(plan: &Plan) -> String {
     )
     .unwrap();
     writeln!(text, "Каталог  {}", single_line(&plan.workspace)).unwrap();
-    writeln!(text,"timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.").unwrap();
+    if plan.nodes.values().any(|node| node.timeout_ms.is_some()) {
+        writeln!(
+            text,
+            "timeout ограничивает программу, wait --timeout — ожидание наблюдателя."
+        )
+        .unwrap();
+    }
     if let Some(ms) = plan.notifications.long_running_ms {
-        writeln!(text, "longRunningAfter = {}s", ms / 1000).unwrap();
+        writeln!(
+            text,
+            "longRunningAfter = {}s  ·  только уведомление",
+            ms / 1000
+        )
+        .unwrap();
     }
     for (resource, capacity) in &plan.resources {
         writeln!(text, "Ресурс {resource}  ·  лимит {capacity}").unwrap();
@@ -268,13 +280,14 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
                 format!("{from} → {id} (when == {})", literal(eq)),
             ));
         }
-        Some(Condition::NonEmpty { non_empty }) => {
-            lines.push(("Условие", format!("{id} (when.nonEmpty = {non_empty})")))
-        }
+        Some(Condition::NonEmpty { non_empty }) => lines.push((
+            "Условие",
+            format!("{id} (when.nonEmpty = {non_empty})  ·  пустой список → пропуск без выходов"),
+        )),
         None => {}
     }
-    for need in implicit {
-        lines.push(("Зависимость", format!("{id} ждёт {need}")));
+    if !implicit.is_empty() {
+        lines.push(("Зависимость", format!("{id} ждёт {}", names(&implicit))));
     }
     for (port, source) in &step.exports {
         lines.push(("Выход", format!("{source} → {id}.{port}")));
@@ -405,7 +418,7 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     if branches.iter().any(|group| group.len() > 1) {
         writeln!(
             text,
-            "∥ Независимые ветки могут идти параллельно в пределах лимитов и ресурсов."
+            "∥ Ветви могут идти параллельно в пределах лимитов и ресурсов.\nПорядок соседних ветвей не задаёт зависимость."
         )
         .unwrap();
     }
@@ -417,9 +430,14 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     for (index, &id) in ordered.iter().enumerate() {
         let step = &plan.nodes[id];
         let def = &plan.definitions[&step.uses];
-        let mut line = format!("{id}  {}  [{}]", planned_action(plan, id), step.uses);
-        if let Some(desc) = &def.description {
-            write!(line, "  ·  {}", brief(desc)).unwrap();
+        let incoming = nearest(id, &ordered[..index], &ancestors);
+        let mut line = String::new();
+        if !incoming.is_empty() {
+            write!(line, "{} → ", incoming.join(" ∥ ")).unwrap();
+        }
+        write!(line, "{id}  {}", planned_action(plan, id)).unwrap();
+        if matches!(def.operation, Operation::Approval) {
+            line.push_str("  ◇");
         }
         if step.check {
             line.push_str(if step.when.is_some() {
@@ -428,30 +446,44 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
                 "  ·  обязательная проверка"
             });
         }
-        if !step.resources.is_empty() {
-            write!(line, "  ·  ресурсы {}", names(&step.resources)).unwrap();
-        }
-        let peers = &branches[levels[id]];
-        if peers.len() > 1 && peers[0] == id {
-            write!(line, "  ·  ∥ {}", peers[1..].join(", ")).unwrap();
-        }
-        let incoming = nearest(id, &ordered[..index], &ancestors);
         if incoming.len() > 1 {
             line.push_str("  ·  объединение");
         }
 
+        let peers = &branches[levels[id]];
+        if peers.len() > 1 && peers[0] == id {
+            write!(line, "  ·  ∥ {}", peers[1..].join(", ")).unwrap();
+        }
+
+        let mut operation = format!("[{}]", step.uses);
+        if let Some(desc) = &def.description {
+            write!(operation, "  ·  {}", brief(desc)).unwrap();
+        }
+        let indent = "  ".repeat(if graph {
+            1
+        } else {
+            id.matches('/').count() + 1
+        });
         let mut edges = String::new();
+        if graph || indent.len() + line.width() + 2 + operation.width() <= 80 {
+            write!(line, "  {operation}").unwrap();
+        } else {
+            writeln!(edges, "{indent}  {operation}").unwrap();
+        }
+        if !step.resources.is_empty() {
+            writeln!(edges, "{indent}  ресурсы {}", names(&step.resources)).unwrap();
+        }
         for (_, edge) in details(plan, id) {
-            writeln!(edges, "    {edge}").unwrap();
+            writeln!(edges, "{indent}  {edge}").unwrap();
         }
         for internal in internals.get(id).into_iter().flatten() {
-            writeln!(edges, "    Служебное действие {internal}").unwrap();
+            writeln!(edges, "{indent}  Служебное действие {internal}").unwrap();
             for (_, edge) in details(plan, internal) {
-                writeln!(edges, "    {edge}").unwrap();
+                writeln!(edges, "{indent}  {edge}").unwrap();
             }
         }
         if !graph {
-            writeln!(text, "  {line}").unwrap();
+            writeln!(text, "{indent}{line}").unwrap();
             text.push_str(&edges);
             continue;
         }
@@ -462,9 +494,6 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
             }
             groups.pop();
             text.push_str("\n</details>\n");
-        }
-        if !incoming.is_empty() {
-            line = format!("{} → {line}", incoming.join(", "));
         }
         writeln!(text, "\n<details><summary>{}</summary>\n", escape(&line)).unwrap();
         if !edges.is_empty() {
@@ -484,7 +513,7 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     for (port, source) in &plan.outputs {
         writeln!(tail, "{source} → outputs.{port}").unwrap();
     }
-    tail.push_str("Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan");
+    tail.push_str("Программы могут изменять файлы проекта и использовать ресурсы системы.\nПодробности — ap plan");
     if plan.queue.is_none() {
         write!(tail, " --workflow={}", plan.workflow).unwrap();
         for (name, value) in &plan.inputs {

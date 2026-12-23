@@ -33,7 +33,7 @@ impl app::Session {
 }
 
 impl app::Catalog {
-    pub(crate) fn read(project: &str, files: &app::Map<String>) -> Result<Self, String> {
+    pub(crate) fn read(project: &str, files: &app::Map<String>) -> Result<Self, app::ProjectError> {
         let mut catalog = Self::compile(
             project,
             files,
@@ -60,7 +60,7 @@ impl app::Catalog {
             }
             Ok(())
         })
-        .map_err(Error::Project)
+        .map_err(Error::project)
     }
 }
 
@@ -636,7 +636,7 @@ impl Host for Client {
         target: Option<&app::Target>,
         first: bool,
     ) -> Result<app::sources::Inventory, Error> {
-        let adapter = app::sources::Adapter::get(&source.adapter).map_err(Error::Project)?;
+        let adapter = app::sources::Adapter::get(&source.adapter).map_err(Error::project)?;
         (adapter.read)(source, target, first)
     }
 }
@@ -738,13 +738,13 @@ fn catalog() -> Result<app::Catalog, Error> {
     project::check_paths(&catalog.protected)?;
     catalog
         .check_channels(&channels())
-        .map_err(Error::Project)?;
+        .map_err(Error::project)?;
     let providers = providers();
     for (name, def) in &catalog.definitions {
         if let app::Operation::Agent { executor, .. } = &def.operation
             && !providers.contains_key(executor)
         {
-            return Err(Error::Project(format!(
+            return Err(Error::project(format!(
                 "autopilot.toml {name}: unknown executor {executor}, choose {:?}",
                 providers.keys()
             )));

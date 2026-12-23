@@ -90,6 +90,7 @@ pub(crate) struct Step {
     pub timeout_ms: Option<u64>,
     #[serde(rename = "timedPhases", default, skip_serializing_if = "Vec::is_empty")]
     pub timed_phases: Vec<Phase>,
+    #[schemars(extend("type" = "string"))]
     pub parent: Option<String>,
     pub check: bool,
     #[serde(rename = "maxRepairs", skip_serializing_if = "Option::is_none")]
@@ -105,6 +106,7 @@ pub(crate) struct Step {
     pub settings: AgentSettings,
     pub inputs: Map<Resolved>,
     pub after: Names,
+    #[schemars(extend("type" = "object"))]
     pub when: Option<Condition>,
     pub resources: Names,
     // Immediate dependencies include calls whose outputs have been traced to a leaf.

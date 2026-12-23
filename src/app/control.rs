@@ -795,8 +795,8 @@ impl<H: Host> Operator<'_, H> {
         )?;
         let (id, mut session, catalog) = if let Some((id, s)) = selected.current {
             let frozen = &s.plan.queue.as_ref().unwrap().catalog;
-            let catalog =
-                Catalog::read(&frozen.project, &frozen.workflows).map_err(Error::Storage)?;
+            let catalog = Catalog::read(&frozen.project, &frozen.workflows)
+                .map_err(|e| Error::Storage(e.into()))?;
             (id, s, catalog)
         } else {
             let current = self.host.catalog()?;

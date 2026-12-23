@@ -91,12 +91,12 @@ fn notes(topic: &str) -> Value {
             })
         }
         "get" => json!({
-            "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations spec.author@1\n  ap get examples → ap get examples checks\nДаже для одной карточки workflows или operations нужен весь проект. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
+            "errors":"Список → карточка с именем из списка\n  ap get workflows → ap get workflows implement\n  ap get operations → ap get operations spec.author@1\n  ap get examples → ap get examples checks\nВ карточке графа nodes связывает локальный ID с uses, а uses перечисляет вызовы самого графа. Карточки показывают проект на диске. Очередь может использовать закреплённые определения. Сохраните autopilot.toml в текущей папке и все упомянутые вложенные процессы. Проверяются все workflows/*.toml. До создания проекта доступны руководство, команды и встроенные примеры. Чистый TOML — ap get examples implement --json | jq -erj '.data.files[\"autopilot.toml\"]'."
         }),
         "plan" => json!({
-            "checks":r#"На check = true вход array с inputs.issues = { rejections = ["review", "facts"] } получает прежние отказы указанных проверок того же выхода. Условие when = { nonEmpty = "issues" } пропускает сверку при пустом списке. Пример — report-recheck в ap get examples report."#,
+            "checks":r#"На check = true вход array с inputs.issues = { rejections = ["review", "facts"] } получает прежние отказы указанных проверок того же выхода. Условие when = { nonEmpty = "issues" } пропускает сверку при пустом списке. У пропущенного шага нет выходов. Пример — report-recheck в ap get examples report."#,
             "result":"Проверяет проект версии 2 и показывает план версии 2 без запуска программ. В local Git не нужен. Для --workflow передайте по одному --input имя=значение на порт. На [[nodes]] с программой допустим timeout = \"10m\". В плане timeoutMs ограничивает каждую указанную фазу timedPhases отдельно. longRunningAfter только уведомляет. wait --timeout ограничивает наблюдателя. invalid_request относится к запросу и --input, invalid_project к TOML, схеме и связям.",
-            "errors":"При ошибке проверьте имена и версии через autopilot get operations. Для просмотра вложенных шагов в Markdown добавьте --graph.",
+            "errors":"При неизвестной ссылке в --json смотрите error.diagnostic. Найдите file, node и field (индексы с нуля), сверьте received с available. Для words.coutn выберите words.count и повторите plan. Если имя операции неизвестно, проверьте [operations] в autopilot.toml или сохранённый список встроенных операций. Для Markdown добавьте --graph.",
         }),
         "status" => {
             json!({"storageVersion":crate::app::FORMAT,"build":"У сохранённого запуска version и sha256 закреплённого CLI. Показан и после закрытия.",
@@ -358,6 +358,18 @@ pub(crate) fn get(
             data["schemas"] = json!({"version":crate::app::JSON_VERSION,"project":project,"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
         }
         "run" => {
+            data["continuation"] = json!(
+                r#"Фрагменты разных запросов к исполнителю. Имена выходов и пути условны. У external эти поля в корне JSON в stdin. В общем пакете агента они находятся внутри request рядом с request.inputs. Пакет также содержит assignment, outputs (схемы), work, recovery и protocol. Способ передачи через stdin выбирает адаптер CLI. Например, agy получает одну строку JSON с событием user и текстом всего пакета в message.content.
+Первый ход  {"inputs":{"topic":"Тема"}}
+Доработка  {"inputs":{"topic":"Тема"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
+Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md"},"repair":[{"attemptId":"J1:J1/author:2","output":"J1/ship/snapshot.tree","nodeId":"J1/ship/snapshot","message":"Отсутствует лог"}],"previousOutputs":{}}
+Ответ на blocked  {"inputs":{"topic":"Тема"},"requestId":"Q1-run","answer":"С примерами"}
+Для specs исходный inputs.spec сохраняется. Если 010-page.md уже перенесена, найдите по полному ID 010 единственную пару spec/archive/010-page.md и spec/archive/010-page-log.md, продолжайте там. Не создавайте копию в actual.
+В repair указан attemptId автора проверенной редакции. Текущий attemptId новый. Для артефакта previousOutputs.draft.value — относительный путь к выданной копии. Ответ и доработка не совмещаются."#
+            );
+            data["response"] = json!(
+                r#"external завершает процесс с кодом 0 и пишет один JSON в stdout. Пример для проверки с единственным выходом accepted — {"status":"completed","message":"Проверка пройдена","outputs":{"accepted":true}}. Другие статусы — blocked с вопросом и failed с причиной, без outputs. approval — отдельный узел. Агент отвечает по схеме провайдера в поле response. Верните ровно объявленные выходы, без дублей ключей. У встроенного автора outputs пуст, дерево фиксирует Git."#
+            );
             data["schemas"] = json!({"version":1,"request":schema_for!(protocol::Request),"response":schema_for!(protocol::Response)})
         }
         "simulate" => {
@@ -486,6 +498,12 @@ fn workflows(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         .collect();
 
     entry["uses"] = json!(uses);
+    entry["nodes"] = g
+        .source
+        .nodes
+        .iter()
+        .map(|node| (node.id.clone(), json!(node.uses)))
+        .collect();
 
     let mut input = String::new();
     for (name, schema) in &g.contract.inputs {
@@ -585,12 +603,12 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
     }
 
     entry["usage"] = json!(
-        "example — пример узла. Фактические связи, имена выходов и пределы возврата смотрите в ap plan --workflow ИМЯ или ap plan для очереди."
+        "Все порты обязательны. Связи и лимиты — ap plan --workflow ИМЯ или ap plan для очереди."
     );
     if def.can_check() {
         entry["checks"] = json!(
-            r#"Для обязательной проверки укажите на узле check = true и inputs.subject = { from = "source.port" }. Замените source.port выходом автора. При completed верните булев outputs.accepted. Ложь возвращает замечания из message автору по его maxRepairs. Группа проверяет одну версию, после доработки проверки начинаются заново. Согласие человека запрашивается отдельно.
-Для сверки объявите дополнительный порт issues типа array. Привязка inputs.issues = { rejections = ["review", "facts"] } ждёт указанные локальные проверки того же выхода. Каждая запись содержит nodeId, attemptId отклонённой редакции, output и полный message. Без условия приходит и пустой массив. С when = { nonEmpty = "issues" } пустой массив даёт skipped без вердикта. См. ap get examples report."#
+            r#"check = true проверяет inputs.subject = { from = "source.port" }. При outputs.accepted = false автор получает message и дорабатывает версию в пределах maxRepairs. Группа проверяет её заново.
+Для сверки добавьте порт array. inputs.issues = { rejections = ["review", "facts"] } собирает прежние отказы этих проверок того же выхода. С when = { nonEmpty = "issues" } пустой список даёт skipped без вердикта и выходов. Пример — ap get examples report."#
         );
     }
 
@@ -599,17 +617,17 @@ fn operations(catalog: &Catalog, name: Option<&str>) -> Result<Value, String> {
         Operation::External { .. } | Operation::Agent { .. }
     ) {
         entry["continuation"] = json!(
-            r#"Фрагменты разных запросов к исполнителю. Имена выходов и пути условны. У external эти поля в корне JSON в stdin. В общем пакете агента они находятся внутри request рядом с request.inputs. Пакет также содержит assignment, outputs (схемы), work, recovery и protocol. Способ передачи через stdin выбирает адаптер CLI. Например, agy получает одну строку JSON с событием user и текстом всего пакета в message.content.
+            r#"Фрагменты запроса (у агента внутри request, входы в request.inputs)
 Первый ход  {"inputs":{"topic":"Тема"}}
-Доработка  {"inputs":{"topic":"Тема"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
-Повтор без предыдущего выхода при дефекте сдачи  {"inputs":{"spec":"spec/actual/010-page.md"},"repair":[{"attemptId":"J1:J1/author:2","output":"J1/ship/snapshot.tree","nodeId":"J1/ship/snapshot","message":"Отсутствует лог"}],"previousOutputs":{}}
-Ответ на blocked  {"inputs":{"topic":"Тема"},"requestId":"Q1-run","answer":"С примерами"}
-Для specs исходный inputs.spec сохраняется. Если 010-page.md уже перенесена, найдите по полному ID 010 единственную пару spec/archive/010-page.md и spec/archive/010-page-log.md, продолжайте там. Не создавайте копию в actual.
-В repair указан attemptId автора проверенной редакции. Текущий attemptId новый. Для артефакта previousOutputs.draft.value — относительный путь к выданной копии. Ответ и доработка не совмещаются."#
+Ответ на blocked  {"requestId":"Q1","answer":"С примером"}
+Доработка  {"repair":[{"attemptId":"1:write:1","output":"draft","nodeId":"review","message":"Добавьте пример"}],"previousOutputs":{"draft":{"revision":4,"value":"copy.txt"}}}
+previousOutputs.draft.value — путь к копии артефакта. Полный протокол — ap get run --json."#
         );
-        entry["response"] = json!(
-            r#"external завершает процесс с кодом 0 и пишет один JSON в stdout. Пример для проверки с единственным выходом accepted — {"status":"completed","message":"Проверка пройдена","outputs":{"accepted":true}}. Другие статусы — blocked с вопросом и failed с причиной, без outputs. approval — отдельный узел. Агент отвечает по схеме провайдера в поле response. Верните ровно объявленные выходы, без дублей ключей. У встроенного автора outputs пуст, дерево фиксирует Git."#
-        );
+        entry["response"] = json!(if matches!(def.operation, Operation::External { .. }) {
+            "Один JSON в stdout и код 0. При completed верните все outputs, при blocked или failed только status и message."
+        } else {
+            "В response верните status, message и при completed все outputs."
+        });
     }
 
     if def.role.is_some() {

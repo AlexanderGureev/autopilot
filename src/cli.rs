@@ -497,6 +497,7 @@ impl Command {
 }
 
 pub(crate) struct Failure {
+    diagnostic: Option<Box<crate::app::ReferenceError>>,
     code: &'static str,
     message: String,
     exit: u8,
@@ -505,6 +506,7 @@ pub(crate) struct Failure {
 impl Failure {
     pub fn request(message: impl Into<String>) -> Self {
         Self {
+            diagnostic: None,
             code: "invalid_request",
             message: message.into(),
             exit: 2,
@@ -573,6 +575,7 @@ impl Failure {
 
     pub fn stale() -> Self {
         Self {
+            diagnostic: None,
             code: "stale_request",
             message: "Устаревший запрос или другое решение.".into(),
             exit: 2,
@@ -581,6 +584,7 @@ impl Failure {
 
     pub fn execution(code: &'static str, message: String) -> Self {
         Self {
+            diagnostic: None,
             code,
             message,
             exit: 1,
@@ -594,8 +598,13 @@ impl From<crate::app::Error> for Failure {
         let (code, message) = match error {
             Error::Request(message) => return Self::request(message),
             Error::Stale => return Self::stale(),
-            Error::Project(message) => {
+            Error::Project(error) => {
+                let (message, diagnostic) = match error {
+                    crate::app::ProjectError::Message(message) => (message, None),
+                    crate::app::ProjectError::Reference(error) => (error.to_string(), Some(error)),
+                };
                 return Self {
+                    diagnostic,
                     code: "invalid_project",
                     message,
                     exit: 2,
@@ -603,6 +612,7 @@ impl From<crate::app::Error> for Failure {
             }
             Error::Conflict(message) => {
                 return Self {
+                    diagnostic: None,
                     code: "version_conflict",
                     message,
                     exit: 2,
@@ -638,8 +648,9 @@ pub(crate) fn print_result(
 
     let exit = match result {
         Ok((_, Value::Null)) => return 0,
-        Ok((code, data)) => {
+        Ok((code, mut data)) => {
             if machine {
+                crate::app::schema::compact_plans(command, &mut data);
                 envelope["data"] = data;
             } else if let Err(e) = print_text(&mut std::io::stdout().lock(), &data, 0)
                 && e.kind() != std::io::ErrorKind::BrokenPipe
@@ -655,6 +666,9 @@ pub(crate) fn print_result(
                 crate::app::diagnostic(message);
             }
             envelope["error"] = json!({"code":e.code,"message":message});
+            if let Some(diagnostic) = e.diagnostic {
+                envelope["error"]["diagnostic"] = json!(diagnostic);
+            }
             e.exit
         }
     };
@@ -932,8 +946,9 @@ pub(crate) fn stream<T: serde::Serialize>(
     let mut error = None;
     write(&mut |data| {
         let line = if machine {
-            json!({"version":crate::app::JSON_VERSION,"command":command,"runId":run,"data":data})
-                .to_string()
+            let mut entry = json!({"version":crate::app::JSON_VERSION,"command":command,"runId":run,"data":data});
+            crate::app::schema::compact_plans(command, &mut entry["data"]);
+            entry.to_string()
         } else {
             render(&data)
         };

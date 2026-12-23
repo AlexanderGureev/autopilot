@@ -19,7 +19,7 @@ fn manual() -> Add {
 fn catalog(project: &str, body: &str, extra: &[(&str, &str)]) -> Result<Catalog, String> {
     let mut files = Map::from([("generate".into(), body.into())]);
     files.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    Catalog::read(project, &files)
+    Catalog::read(project, &files).map_err(String::from)
 }
 fn rejects(c: &Catalog, parts: &[&str]) -> Result<(), String> {
     let mut s = empty(c);

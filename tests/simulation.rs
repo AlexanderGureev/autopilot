@@ -257,10 +257,20 @@ fn guide() {
         assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
         assert!(guide.contains("plan --workflow checks") && guide.contains("after"));
         dir.cli(&["get"], 0);
+        for key in [
+            "data.files",
+            "data.nodes",
+            "get operations",
+            "get workflows",
+            "get simulate",
+            "--dry-run",
+        ] {
+            assert!(guide.contains(key), "{key}");
+        }
         for line in guide
             .lines()
             .filter_map(|line| line.strip_prefix("  ap get "))
-            .filter(|arg| !arg.starts_with("operations "))
+            .filter(|arg| !arg.starts_with("operations") && !arg.starts_with("workflows"))
         {
             let mut args = vec!["get"];
             let (command, pipe) = line.split_once(" | ").unzip();
@@ -303,9 +313,16 @@ fn guide() {
         "waiting"
     );
 
-    let text = dir.start(&["plan", "--workflow", "checks"]).wait(0);
-    assert!(text.contains("/bin/echo format") && text.contains("format → test"));
-    assert!(!text.contains("{}") && !text.contains("waits for"));
+    assert_eq!(plan["data"]["nodes"]["test"]["after"], json!(["format"]));
+    for view in [
+        &["plan", "--workflow", "checks"][..],
+        &["plan", "--workflow", "checks", "--graph"],
+    ] {
+        let text = dir.start(view).wait(0);
+        assert!(text.contains("/bin/echo format") && text.contains("format → test"));
+        assert!(!text.contains("{}") && !text.contains("waits for"));
+        assert_eq!(text.contains("<details>"), view.contains(&"--graph"));
+    }
 
     let preview = dir.start(&["simulate", "--workflow", "checks"]).wait(3);
     assert!(preview.contains("format") && preview.contains("stdout"));
@@ -514,6 +531,102 @@ fn workflow_answers(dir: &Sandbox, workflow: &str) {
     assert_eq!(dir.cli(&["history"], 0)["data"]["runs"], json!([]));
 }
 
+fn research(files: &serde_json::Map<String, serde_json::Value>) {
+    let dir = Sandbox::new();
+    let path = "workflows/research.toml";
+    let source = files[path].as_str().unwrap();
+    dir.write("autopilot.toml", files["autopilot.toml"].as_str().unwrap());
+    dir.write(path, source);
+    assert_eq!(dir.cli(&["history"], 0)["data"]["runs"], json!([]));
+
+    let schema = |name| dir.cli(&["get", name], 0)["data"]["resultSchema"].clone();
+    let workflows = dir.cli(&["get", "workflows"], 0);
+    let name = workflows["data"][0]["name"].as_str().unwrap();
+    let card = dir.cli(&["get", "workflows", name], 0);
+    validate(&schema("get"), &card);
+    let uses = card["data"]["nodes"]["words"].as_str().unwrap();
+    let operation = dir.cli(&["get", "operations", uses], 0);
+    assert_eq!(operation["data"]["outputs"]["count"]["type"], "integer");
+
+    let plan = ["plan", "--workflow", name, "--input", "text=Notes"];
+    let simulate = ["simulate", "--workflow", name, "--input", "text=Notes"];
+    dir.write(
+        path,
+        &source.replace("input.text", r"input.bad\nnext\u001b[31m"),
+    );
+    let (out, err) = dir.start(&plan).streams(2);
+    assert!(
+        out.is_empty()
+            && err.contains(r"input.bad\nnext")
+            && !err.trim().contains(char::is_control)
+    );
+
+    let broken = source
+        .replace("words.count", "words.coutn")
+        .replace("Экспортировать эту редакцию отчёта?", "private-neighbour");
+    dir.write(path, &broken);
+    let error = dir.cli(&plan, 2);
+    let diagnostic = &error["error"]["diagnostic"];
+    assert_eq!(
+        diagnostic,
+        &json!({
+            "kind":"unknown_output","file":path,"node":"combine","field":"inputs.words",
+            "received":"words.coutn","available":["words.count"]
+        })
+    );
+    assert_eq!(error["error"]["code"], "invalid_project");
+    let message = error["error"]["message"].as_str().unwrap();
+    for fact in [path, "combine.inputs.words", "words.coutn", "words.count"] {
+        assert!(message.contains(fact));
+    }
+    let (out, err) = dir.start(&plan).streams(2);
+    assert!(out.is_empty());
+    assert_eq!(err.trim(), message);
+    validate(&schema("plan"), &error);
+    for args in [
+        &simulate[..],
+        &["get", "workflows", name],
+        &["get", "operations"],
+        &[
+            "add",
+            "--workflow",
+            name,
+            "--input",
+            "text=Notes",
+            "--dry-run",
+        ],
+        &["run", "--workflow", name, "--input", "text=Notes"],
+    ] {
+        let rejected = dir.cli(args, 2);
+        assert_eq!(rejected["error"], error["error"]);
+        assert!(rejected.get("runId").is_none());
+        assert!(!rejected.to_string().contains("private-neighbour"));
+        validate(&schema(args[0]), &rejected);
+    }
+    let fixed = broken.replace(
+        diagnostic["received"].as_str().unwrap(),
+        diagnostic["available"][0].as_str().unwrap(),
+    );
+    dir.write(diagnostic["file"].as_str().unwrap(), &fixed);
+    let checked = dir.cli(&plan, 0);
+    let preview = dir.cli(&simulate, 3);
+    validate(&schema("simulate"), &preview);
+    assert_eq!(checked["data"], preview["data"]["plan"]);
+    assert_eq!(preview["data"]["waitingFor"]["action"]["nodeId"], "lines");
+    let graph = dir
+        .start(&[
+            "plan",
+            "--workflow",
+            name,
+            "--input",
+            "text=</pre>&\u{1b}[31m",
+            "--graph",
+        ])
+        .wait(0);
+    assert!(graph.contains("&lt;/pre&gt;&amp;") && !graph.contains('\u{1b}'));
+    assert_eq!(dir.cli(&["history"], 0)["data"]["runs"], json!([]));
+}
+
 fn examples() {
     let dir = Sandbox::new();
     let article = dir.cli(&["get", "examples", "article"], 2);
@@ -595,6 +708,7 @@ fn examples() {
         }
 
         match name {
+            "research" => research(files),
             "checks" => workflow_answers(&dir, "checks"),
             "report" => workflow_answers(&dir, "report-recheck"),
             _ => (),
@@ -1265,6 +1379,36 @@ verify=["verify"]
         );
     }
     fs::remove_file(dir.root.path().join("workflows/child.toml")).unwrap();
+    let versions = PROJECT.replace("probe@1", "probe@2")
+        + &PROJECT
+            .replace("probe@1", "probe@10")
+            .replace("version = 2", "");
+    dir.write("autopilot.toml", &versions);
+    dir.write("workflows/graph.toml", GRAPH);
+    let error = dir.cli(PLAN, 2);
+    assert_eq!(
+        error["error"]["diagnostic"],
+        json!({
+            "file":"workflows/graph.toml","node":"001","field":"uses",
+            "kind":"unknown_operation","received":"probe@1","available":["probe@10","probe@2"]
+        })
+    );
+    for bad in ["missing@1", "bad\\u001b[31m\\nname@1"] {
+        dir.write("workflows/graph.toml", &GRAPH.replace("probe@1", bad));
+        let error = dir.cli(PLAN, 2);
+        let diagnostic = &error["error"]["diagnostic"];
+        assert_eq!(diagnostic["available"], json!([]));
+        if bad.starts_with("bad") {
+            assert_eq!(diagnostic["received"], "bad\u{1b}[31m\nname@1");
+        }
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("[operations]") && message.contains("autopilot.toml"));
+        assert!(!message.contains("get operations"));
+        let (stdout, stderr) = dir.start(PLAN).streams(2);
+        assert!(stdout.is_empty() && !stderr.trim().contains(char::is_control));
+        assert_eq!(stderr.trim(), message);
+    }
+
     dir.write("autopilot.toml", PROJECT);
     let timed = GRAPH.replace("[[nodes]]", "[[nodes]]\ntimeout='10m'");
     dir.write("workflows/graph.toml", &timed);
@@ -1282,12 +1426,10 @@ verify=["verify"]
     let valid = dir.cli(PLAN, 0);
     assert_eq!(valid["data"]["nodes"]["001"]["uses"], "probe@1");
     check(&valid["data"].to_string(), "TOML");
-    let mut exported = valid["data"].clone();
-    exported["nodes"]["001"]
-        .as_object_mut()
-        .unwrap()
-        .retain(|_, v| !v.is_null());
-    check(&toml::to_string(&exported).unwrap(), "workflows/graph.toml");
+    check(
+        &toml::to_string(&valid["data"]).unwrap(),
+        "workflows/graph.toml",
+    );
 
     for (from, to, port) in [
         ("version = 1", "version = 2", "version"),
@@ -1382,6 +1524,19 @@ verify=["verify"]
     for (value, code) in [("arg=ok", 0), ("arg=bad", 2)] {
         dir.cli(&["plan", "--workflow", "graph", "--input", value], code);
     }
+
+    dir.write(
+        "autopilot.toml",
+        &PROJECT.replace(r#"type = "string", enum = ["ok"]"#, "type = 'object'"),
+    );
+    let object = json!({"parent":null,"when":null,"nodes":{"step":{"when":null}}});
+    let input = format!("--input=arg={object}");
+    let plan = dir.cli(&["plan", "--workflow", "graph", &input], 0);
+    assert_eq!(plan["data"]["inputs"]["arg"], object);
+    assert_eq!(
+        dir.cli(&["simulate", "--workflow", "graph", &input], 3)["data"]["plan"],
+        plan["data"]
+    );
 
     let marker = "private-017";
     let schema = PROJECT.replace("enum = [\"ok\"]", "minLength = 40");
@@ -2369,6 +2524,35 @@ fn main() {
 fn review_plans() {
     let dir = Sandbox::new();
     dir.copy("examples/article");
+    let card = ["get", "workflows", "report"];
+    let report = dir.cli(&card, 0);
+    validate(
+        &dir.cli(&["get", "get"], 0)["data"]["resultSchema"],
+        &report,
+    );
+    let local = &report["data"]["nodes"];
+    assert_eq!(local.as_object().unwrap().len(), 7);
+    assert_eq!(local["left"], "project.collect@1");
+    assert_eq!(local["right"], local["left"]);
+    assert_eq!(report["data"]["uses"], json!([]));
+    let text = dir.start(&card).wait(0);
+    for (id, op) in local.as_object().unwrap() {
+        assert!(text.lines().any(|line| {
+            line.split_whitespace()
+                .eq([id.as_str(), op.as_str().unwrap()])
+        }));
+    }
+
+    let call = local["article"].as_str().unwrap();
+    let operation = dir.cli(&["get", "operations", call], 0);
+    let workflow = operation["data"]["workflow"].as_str().unwrap();
+    let nested = dir.cli(&["get", "workflows", workflow], 0);
+    assert_eq!(nested["data"]["uses"], json!([call]));
+    assert_eq!(
+        nested["data"]["nodes"],
+        json!({"write":"project.compose@1"})
+    );
+
     let source = include_str!("../examples/article/workflows/report.toml");
     dir.write(
         "workflows/report.toml",
@@ -2384,7 +2568,84 @@ fn review_plans() {
                 .contains("workflows/report.toml")
         );
     }
-    dir.write("workflows/report.toml", source);
+    let submission = include_str!("../examples/article/workflows/submission.toml");
+    let path = "workflows/submission.toml";
+    dir.write(path, &submission.replace("input.left", "input.unknown"));
+    let error = dir.cli(&["plan", "--workflow", "report"], 2);
+    assert_eq!(
+        error["error"]["diagnostic"],
+        json!({
+            "file":path,"node":"write","field":"inputs.left","kind":"unknown_input",
+            "received":"input.unknown","available":["input.left","input.right"]
+        })
+    );
+    dir.write(path, submission);
+
+    let report_path = "workflows/report.toml";
+    for (bad, kind, node, field, received, options) in [
+        (
+            source.replace("left.notes", "absent.notes"),
+            "unknown_node",
+            "article",
+            "inputs.left",
+            "absent.notes",
+            json!(["left.notes", "right.notes"]),
+        ),
+        (
+            source.replace("article.draft", "article.typo"),
+            "unknown_output",
+            "review",
+            "inputs.subject",
+            "article.typo",
+            json!(["article.draft"]),
+        ),
+        (
+            source.replace("after = [\"review\"", "after = [\"typo\""),
+            "unknown_node",
+            "approve",
+            "after[0]",
+            "typo",
+            json!(["article", "export", "facts", "left", "review", "right"]),
+        ),
+        (
+            format!("{source}\nwhen={{from='missing.notes',eq='ok'}}"),
+            "unknown_node",
+            "export",
+            "when.from",
+            "missing.notes",
+            json!(["left.notes", "right.notes"]),
+        ),
+        (
+            format!("{source}\nwhen={{from='article.missing',eq='ok'}}"),
+            "unknown_output",
+            "export",
+            "when.from",
+            "article.missing",
+            json!(["article.draft"]),
+        ),
+    ] {
+        dir.write(report_path, &bad);
+        let error = dir.cli(&["get", "workflows", "report"], 2);
+        assert_eq!(
+            error["error"]["diagnostic"],
+            json!({
+                "file":report_path, "kind":kind, "node":node, "field":field, "received":received, "available":options
+            })
+        );
+    }
+    for bad in [
+        "left.",
+        ".notes",
+        "left.no.tes",
+        "miss/ing.notes",
+        "left.no tes",
+    ] {
+        dir.write(report_path, &source.replace("left.notes", bad));
+        let error = dir.cli(&["get", "workflows"], 2);
+        assert!(error["error"].get("diagnostic").is_none(), "{error}");
+    }
+    dir.write(report_path, source);
+
     let project = include_str!("../examples/article/autopilot.toml");
     let graph = include_str!("../examples/article/workflows/article.toml");
     let plan = ["plan", "--workflow", "article"];
@@ -2472,8 +2733,36 @@ fn review_plans() {
     );
     let schemas = &schemas["data"]["schemas"];
     let queue = dir.cli(&["add", "--workflow", "report-recheck", "--dry-run"], 0);
+    validate(&dir.cli(&["get", "add"], 0)["data"]["resultSchema"], &queue);
     let nested = dir.cli(&["plan", "--workflow", "report-recheck"], 0);
     let simple = test(&direct, 0);
+    assert_eq!(
+        nested["data"]["nodes"]["approve"]["after"],
+        json!(["recheck"])
+    );
+    assert_eq!(nested["data"]["reviews"]["article/write"]["maxRepairs"], 1);
+    for args in [
+        &["plan", "--workflow", "report-recheck"][..],
+        &["plan", "--workflow", "report-recheck", "--graph"],
+    ] {
+        let text = dir.start(args).wait(0);
+        for marker in [
+            "left ∥ right → article",
+            "article/write → facts",
+            "article/write → review",
+            "↩ article/write",
+            "maxRepairs = 1",
+            "facts ∥ review → recheck",
+            "условная проверка",
+            "when.nonEmpty",
+            "пропуск без выходов",
+            "recheck → approve",
+            "согласование версии владельцем",
+            "approve → export",
+        ] {
+            assert!(text.contains(marker), "{marker} in {text}");
+        }
+    }
     for args in [&plan[..], &["plan", "--workflow", "article", "--graph"][..]] {
         let text = dir.start(args).wait(0);
         for marker in [
@@ -2491,6 +2780,17 @@ fn review_plans() {
         (&queue["data"]["plan"], "J1/", "J1/article/write"),
     ] {
         validate(&schemas["plan"], plan);
+        assert_eq!(plan["execution"]["maxRetries"], 0);
+        let first = &plan["nodes"][author];
+        assert_eq!(first["check"], false);
+        assert_eq!(first["resources"], json!([]));
+        assert_eq!(first["exports"], json!({}));
+        assert!(first.get("when").is_none());
+        if author == "write" {
+            assert!(first.get("parent").is_none());
+        } else {
+            assert_eq!(plan["nodes"][author]["parent"], format!("{prefix}article"));
+        }
         let check = &plan["nodes"][format!("{prefix}recheck")];
         assert_eq!(
             check["inputs"]["issues"],
@@ -2550,6 +2850,22 @@ fn review_plans() {
             "{error}"
         );
     }
+    let error = test(
+        &direct.replace(r#""review", "facts""#, "'review','unknown'"),
+        2,
+    );
+    assert_eq!(
+        error["error"]["diagnostic"],
+        json!({
+            "file":"workflows/article.toml","node":"recheck","field":"inputs.issues.rejections[1]",
+            "kind":"unknown_node","received":"unknown","available":["facts","review"]
+        })
+    );
+    let error = test(&direct.replace("write.draft", "write.other"), 2);
+    assert_eq!(
+        error["error"]["diagnostic"]["available"],
+        json!(["write.draft", "write.summary"])
+    );
     let wrong_port = direct.replace("id = \"recheck\"\nuses = \"project.recheck@1\"\ncheck = true\ninputs.subject = { from = \"write.draft\" }",
         "id='recheck'\nuses='project.recheck@1'\ncheck=true\ninputs.subject={from='write.summary'}");
     let error = test(&wrong_port, 2);
@@ -2914,6 +3230,12 @@ id="audit""#)
     assert_eq!(nodes["J1/impl"]["uses"], "spec.author@1");
     settings(&nodes["J1/impl"], Some("writer"), Some("medium"));
     settings(&nodes["J1/candidate"], Some("resolver"), Some("deep"));
+    assert!(
+        plan["data"]["queue"]["routes"]["J1/candidate"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("recheck"))
+    );
     assert_eq!(
         plan["data"]["queue"]["audits"]["M1-1"]["group"],
         json!(["J1", "J2", "J3", "J4"])
@@ -2928,6 +3250,7 @@ id="audit""#)
             "J1 → J2 → J3 → J4",
             "npm ci",
             "vp run verify",
+            "Повтор verify на коммите кандидата",
             "Приёмка в результат запуска",
         ] {
             assert!(view.contains(fact), "{fact}");

@@ -343,7 +343,7 @@ fn composition(c: &Catalog) -> Result<Session, String> {
 }
 
 pub(super) fn catalog() -> Result<Catalog, String> {
-    Catalog::read(PROJECT, &workflows())
+    Catalog::read(PROJECT, &workflows()).map_err(String::from)
 }
 
 pub(super) fn reserved(name: &str, seed: u64) -> Result<Session, String> {
@@ -1296,7 +1296,7 @@ after=["{author}1"]
             .replace("after=[\"b1\"]", "after=[\"b2\"]"),
     );
     ensure(
-        Catalog::read(&project, &files).is_err_and(|e| e.contains("cycle")),
+        Catalog::read(&project, &files).is_err_and(|e| String::from(e).contains("cycle")),
         "accepted a cycle without checks",
     )
 }

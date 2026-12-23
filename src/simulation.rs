@@ -61,6 +61,7 @@ fn checks() -> Result<crate::app::Catalog, String> {
             include_str!("../examples/checks/workflows/checks.toml").into(),
         )]),
     )
+    .map_err(String::from)
 }
 
 #[derive(Default, Deserialize)]
@@ -570,8 +571,9 @@ fn missing_output() -> crate::app::events::Timeline<'static> {
 // Exercise the schema shipped by get, including the same outer envelope as the CLI.
 fn public(command: &str, data: impl serde::Serialize) -> Result<Value, String> {
     let schema = crate::app::schema::result(command).ok_or("missing result schema")?;
-    let result =
+    let mut result =
         json!({"version":crate::app::JSON_VERSION,"command":command,"runId":"run","data":data});
+    crate::app::schema::compact_plans(command, &mut result["data"]);
     jsonschema::validator_for(&schema)
         .map_err(|e| e.to_string())?
         .validate(&result)

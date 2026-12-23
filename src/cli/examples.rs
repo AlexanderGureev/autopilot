@@ -79,7 +79,11 @@ const EXAMPLES: &[Example] = &[
         "examples/research",
         "Два анализа одного документа, согласование версии и экспорт без Git",
         "ap add monday.txt --dry-run",
-        r#"Нужны /usr/bin/env и Python 3. Сохраните файлы с их путями в отдельной папке.
+        r#"Для просмотра сохраните два TOML с их путями. Откройте ap get workflows research --json, затем по data.nodes.words запросите ap get operations words@1 --json.
+  ap plan --workflow research --input text=Notes
+  ap simulate --workflow research --input text=Notes --json
+Симуляция ждёт ответ программы с кодом 3. При опечатке words.coutn смотрите error.diagnostic в plan --json, верните words.count и повторите план.
+Для выполнения по поручению нужны /usr/bin/env и Python 3. Сохраните также bin и inbox.
   chmod +x bin/analyse
   ap available
   ap add monday.txt --dry-run
@@ -160,7 +164,7 @@ J3 отклонит повреждённый section.pdf даже при exit 0.
   export PATH="$PWD/bin:$PATH"
 По поручению выполните ap run --workflow report. Ветви left и right передают notes вложенному автору. facts и review проверяют одну редакцию article/write.draft. После обеих проверок автор получает все замечания и предыдущий результат. Допускается один возврат. Новую редакцию оба рецензента проверяют независимо, без предыдущих сессий.
 При двух положительных вердиктах проверьте ap inbox и ap show Q. Только согласие владельца на эту редакцию открывает выход approve.subject для экспорта. Передайте решение через ap answer и при needsResume продолжите через ap resume. При отказе в approval запуск остаётся в attention без экспорта. Для пересмотра потребуется resume. Скрипт создаёт report.md и отказывается перезаписывать его.
-Сравните с ap plan --workflow report-recheck. Копия добавляет проверку recheck перед approve. После доработки она получит отказы review и facts через inputs.issues. Если отказов нет, when.nonEmpty пропустит вызов. Новая сессия ограничивает переданный контекст. Доверенная программа сохраняет доступ к файлам."#,
+Сравните с ap plan --workflow report-recheck. Копия добавляет проверку recheck перед approve. После доработки она получит отказы review и facts через inputs.issues. Если отказов нет, when.nonEmpty пропустит вызов без вердикта и выходов. Новая сессия ограничивает переданный контекст. Доверенная программа сохраняет доступ к файлам."#,
         "autopilot.toml",
         "workflows/article.toml",
         "workflows/report-recheck.toml",

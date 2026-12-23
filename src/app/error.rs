@@ -1,10 +1,55 @@
-use crate::core::Rejection;
+use crate::core::{ProjectError, ReferenceError, ReferenceKind, Rejection};
+
+impl std::fmt::Display for ReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.kind {
+            ReferenceKind::Operation => "Неизвестная операция или версия",
+            ReferenceKind::Node => "Неизвестный шаг",
+            ReferenceKind::Output => "Неизвестный выход",
+            ReferenceKind::Input => "Неизвестный вход графа",
+        };
+        write!(
+            f,
+            "{} {}.{} — {reason} {:?}. ",
+            self.file, self.node, self.field, self.received
+        )?;
+        if self.available.is_empty() {
+            write!(f, "Вариантов нет.")?;
+            if matches!(self.kind, ReferenceKind::Operation) {
+                write!(
+                    f,
+                    " Сверьте [operations] в autopilot.toml или сохранённый список встроенных операций."
+                )?;
+            }
+        } else {
+            write!(
+                f,
+                "Варианты — {}",
+                self.available
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl From<ProjectError> for String {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::Message(message) => message,
+            ProjectError::Reference(reference) => reference.to_string(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum Error {
     Interrupted,
     Request(String),
-    Project(String),
+    Project(ProjectError),
     Stale,
     Conflict(String),
     MissingTool(String),
@@ -17,6 +62,10 @@ pub(crate) enum Error {
 }
 
 impl Error {
+    pub fn project(message: String) -> Self {
+        Self::Project(message.into())
+    }
+
     pub fn io(error: std::io::Error) -> Self {
         Self::Io(error.to_string())
     }
@@ -30,7 +79,7 @@ impl From<Rejection> for Error {
     fn from(error: Rejection) -> Self {
         match error {
             Rejection::Request(message) => Self::Request(message),
-            Rejection::Project(message) => Self::Project(message),
+            Rejection::Project(message) => Self::project(message),
             Rejection::Stale => Self::Stale,
             Rejection::Conflict => Self::Conflict("Изменилась версия запуска".into()),
         }
@@ -64,9 +113,9 @@ impl From<Error> for String {
     fn from(error: Error) -> Self {
         match error {
             Error::Interrupted => "Операция прервана до записи".into(),
+            Error::Project(error) => error.into(),
             Error::WaitTimeout(message)
             | Error::Request(message)
-            | Error::Project(message)
             | Error::Conflict(message)
             | Error::Storage(message)
             | Error::Io(message)

@@ -106,7 +106,37 @@ autopilot status --workflow checks
 
 Ложное `when` пропускает узел. Следующий шаг с `after` может продолжить работу, а обязательный `from` на пропущенный выход даст ошибку. [Задайте одно условие источнику и читателю](../scenarios/workflows/conditions.toml).
 
-`ap get workflows checks` и `ap get operations project.test@1` проверяют все TOML проекта, включая вложенные графы. `plan --graph` показывает связи в Markdown, `plan --json` — полный план. Наличие программ в PATH проверяется при выполнении.
+### Как найти операцию и исправить связь
+
+В пустой папке откройте `ap get examples research --json`. Из `data.files` сохраните [autopilot.toml](../examples/research/autopilot.toml) и [workflows/research.toml](../examples/research/workflows/research.toml) по указанным путям. Для проверки и симуляции этих двух файлов достаточно. Схемы проекта, графа и плана есть в `ap get plan --json`, протокол программы — в `ap get run --json`.
+
+```sh
+ap get workflows
+ap get workflows research --json
+ap get operations words@1 --json
+ap plan --workflow research --input text=Notes
+```
+
+В карточке графа `data.nodes.words` даёт `words@1`. В карточке операции у `data.outputs.count` указан целочисленный тип. Все операции перечисляет `ap get operations`. Вложенный вызов занимает одну строку в `data.nodes`, а в карточке операции есть имя вложенного графа `data.workflow`. Поле `data.uses` карточки графа перечисляет операции, которые вызывают этот граф.
+
+Замените в копии `words.count` на `words.coutn` и выполните `ap plan --workflow research --input text=Notes --json`. Команда завершится с кодом 2 и `error.code = "invalid_project"`. В `error.diagnostic` будут данные для исправления.
+
+```json
+{
+  "kind": "unknown_output",
+  "file": "workflows/research.toml",
+  "node": "combine",
+  "field": "inputs.words",
+  "received": "words.coutn",
+  "available": ["words.count"]
+}
+```
+
+Найдите в `file` узел с указанным `id` и проверьте `received` в его `inputs.words.from`. Выберите подходящую ссылку из `available`, сохраните `words.count` и повторите план. Индексы списков в `field` начинаются с нуля. Варианты показывают имена в контексте ошибки. Совместимость типов проверит следующий `plan`. Если для `unknown_operation` список пуст, сверьте `[operations]` в `autopilot.toml` или ранее полученный список встроенных операций. Каталогу нужны все корректные TOML на диске. Активная очередь может использовать закреплённые определения.
+
+В плане `lines ∥ words → combine` означает, что объединение ждёт обе ветви. Ветви могут идти параллельно в пределах ресурсов и `maxParallel`. Порядок соседних строк не задаёт зависимость. Знак `◇` отмечает решение владельца, `↩` — возврат с лимитом. Вложенные шаги показаны полными путями. Для раскрываемого Markdown добавьте `--graph`. В полном плане `--json` ищите определение по ключу `data.nodes.ID.uses` в `data.definitions`, а итоговые настройки вызова — в самом шаге. У шага без родителя или условия соответствующее поле `parent` или `when` отсутствует.
+
+`plan` проверяет связи, типы и переданные входы. Наличие программ в PATH и результат работы проверяются при исполнении. Команда `ap simulate --workflow research --input text=Notes --json` без ответов остановится перед первым результатом программы с кодом 3. Шаг указан в `data.waitingFor.action.nodeId`. Подробности — `ap get simulate`. План и симуляция не запускают программы и не создают запуск в истории. Для задачи Git проверьте предложение очереди через `ap add --workflow developer --input prompt=Manual --dry-run` в подготовленном [проекте developer](../examples/developer).
 
 ### Внешняя программа
 

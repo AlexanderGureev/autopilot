@@ -1,26 +1,44 @@
-Сначала plan, затем run. Для просмотра используйте status или watch.
+Как проверить граф без запуска программ
 ap — короткое имя autopilot. Если оно занято, пишите autopilot.
 
-Первый запуск без Git и моделей
-  ap get examples checks
-В пустой папке создайте workflows и сохраните оба TOML без строк-меток.
-  ap plan --workflow checks
-  ap run --workflow checks
-  ap status --workflow checks
-Связь after задаёт порядок format → test. Обе команды печатают своё имя.
-Успех — ✓ Completed, 2 из 2. Новый run после успеха повторит работу.
-
-Справка и клавиши
+В пустой папке доступны справка, схемы и примеры
   ap get commands
   ap get watch
   ap get examples
-Для команды ap get ИМЯ и ap ИМЯ --help равнозначны. Схемы TOML и плана
-есть в ap get plan --json, протокол программы — в ap get run --json.
-В проекте ap get workflows и ap get operations проверяют все TOML.
+  ap get examples research --json
+  ap get plan --json
+  ap get run --json
+Сохраните data.files из одного примера по указанным путям. Для проверки
+research достаточно autopilot.toml и workflows/research.toml.
+Схемы проекта, графа и плана — в data.schemas справки plan, протокол
+исполнителей — в справке run. Для команды ap get ИМЯ и ap ИМЯ --help
+равнозначны.
 
-Примеры с файлами доступны без проекта. По одному примеру на папку.
-С --json тексты лежат в data.files. Сохраните пути и права из карточки.
+В корректном проекте пройдите от списка к контракту шага
+  ap get workflows
+  ap get workflows research --json
+  ap get operations
+  ap get operations words@1 --json
+Карточка графа связывает локальные ID с операциями в data.nodes.
+data.uses перечисляет операции, вызывающие сам граф. У вложенного
+вызова имя графа есть в data.workflow карточки операции. Каталог
+проверяет все TOML на диске. У очереди могут быть закреплены другие
+определения. При неизвестной ссылке в --json смотрите error.diagnostic
+с полями kind, file, node, field, received и available. Исправьте TOML
+и повторите plan. Подробности — ap get plan.
 
+Прямой вызов без Git и моделей
+  ap plan --workflow research --input text=Notes
+  ap simulate --workflow research --input text=Notes --json
+  ap get simulate
+Для каждого входа укажите --input имя=значение. Строки передавайте
+буквально, прочие типы в JSON. Симуляция без ответов ждёт результат
+программы (код 3). Подробности и примеры — ap get simulate.
+
+Другие примеры, по одному на папку
+  ap get examples checks
+  ap plan --workflow checks
+Связь after задаёт порядок format → test.
 Условия, файлы, согласование отчёта и замена повреждённого PDF
   ap get examples conditions
   ap get examples documents
@@ -46,18 +64,18 @@ ap — короткое имя autopilot. Если оно занято, пиши
   inputs.left = { from = "A.text" } получить выход A
   inputs.topic = { value = "Тема" } передать строку
   ap plan --workflow ИМЯ --graph    проверить связи в Markdown
-Для прямого вызова укажите --workflow и по одному --input имя=значение
-на вход. Строка передаётся буквально, прочие типы задаются в JSON.
-Без файла ответов simulate остановится перед первым результатом с кодом 3.
-Примеры симуляции — ap get simulate.
 
-Очередь
-  ap available                      записи источника и проблемы
-  ap add --all --dry-run            проверить пакет до записи
+Предпросмотр в проекте Git из примера developer
+  ap add --workflow developer --input prompt=Manual --dry-run
+  ap available --source prompts              записи источника и проблемы
+  ap add --source prompts --all --dry-run    проверить пакет до записи
+  ap queue                                   сверить ID и зависимости
+  ap plan                                    проверить всю очередь
+
+Выполнение только по поручению
+  ap run --workflow checks          выполнить обе команды примера checks
   ap add --workflow checks          добавить одно ручное задание
-  ap queue                          сверить ID и зависимости
-  ap plan                           проверить всю очередь
-  ap run                            начать выполнение
+  ap run                            начать выполнение очереди
 При нескольких источниках укажите --source. В local у задания своя папка.
 Для деревьев Git задайте queueWorkspace = "git" в [execution].
 Первый add закрепляет определения. Повторный ручной add создаёт новую
