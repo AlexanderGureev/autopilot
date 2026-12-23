@@ -219,6 +219,42 @@ pub(super) fn admission(s: &Sandbox, signal: bool) {
 
 // A virtual branch cannot show damage to the live index, an unrelated
 // worktree or a local edit in the owner's checkout.
+// A preview from the current branch must leave a missing private ref
+// missing, even after routing to the pinned binary and cancelling on a PTY.
+pub(super) fn retry_preview(s: &Sandbox) {
+    setup(s);
+    super::install_provider(
+        s,
+        "codex",
+        concat!(
+            include_str!("../common/provider.pl"),
+            r#"
+print encode_json({type=>"turn.failed"}),"\n";
+"#
+        ),
+    );
+    let added = s.cli(&["add", "010"], 0);
+    let id = added["runId"].as_str().unwrap();
+    let failed = s.cli(&["run"], 1);
+    let step = failed["data"]["status"]["attention"][0]["nodeId"]
+        .as_str()
+        .unwrap();
+    assert!(step.ends_with("/impl"), "{step}");
+    let reference = format!("refs/autopilot/bases/{id}");
+    git(s, &["update-ref", "-d", &reference]);
+    let probe = s.home.path().join("probe");
+    super::install_provider(s, "codex", "#!/bin/sh\n: > \"$HOME/probe\"\nexit 1\n");
+    let preview = s.cli(&["retry", step], 3);
+    assert_eq!(preview["runId"], id);
+    super::terminal::cancel_retry(s, step);
+    git_fails(s, &["show-ref", "--verify", &reference]);
+    assert!(!probe.exists());
+    assert_eq!(
+        s.cli(&["status", "--run", id], 0)["data"]["cursor"],
+        preview["data"]["cursor"]
+    );
+}
+
 pub(super) fn route(s: &Sandbox) {
     setup(s);
     s.write(

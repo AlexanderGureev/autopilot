@@ -257,7 +257,17 @@ fn turn(mut stdout: &File, expected: Option<&str>) -> Result<Reply, String> {
         Ok(())
     })?;
 
-    let response =
-        protocol::object_with_envelope(&reply, 3).map_err(|_| "expected one JSON response")?;
-    strict_reply(session.ok_or("missing session")?, response)
+    let response = protocol::object_with_envelope(&reply, 3)
+        .map_err(|_| "expected one JSON response".to_string())
+        .and_then(strict_reply);
+    let session = session.ok_or("missing session")?;
+    // A valid structured reply may itself close a text-only turn. Without
+    // it, only an explicit stop proves that the provider finished.
+    if !matches!(step, Step::Stopped) {
+        return response.map(|outcome| Reply::Response { session, outcome });
+    }
+    Ok(super::confirmed(
+        session,
+        response.map_err(|e| format!("opencode2: {e}")),
+    ))
 }

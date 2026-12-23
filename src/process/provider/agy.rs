@@ -202,17 +202,20 @@ impl Agy {
                             }
                             _ => "",
                         };
-                        return Err(format!("нет result.structured_output{detail}"));
+                        result = Some(Err(format!("нет result.structured_output{detail}")));
+                    } else {
+                        result = Some(strict_reply(value["structured_output"].take()));
                     }
-                    result = Some(value["structured_output"].take());
                 }
                 _ => return Err("invalid event sequence".into()),
             }
             Ok(())
         })?;
-        strict_reply(
+        Ok(super::confirmed(
             session.ok_or("missing init")?,
-            result.ok_or("missing result")?,
-        )
+            result
+                .ok_or("missing result")?
+                .map_err(|e| format!("agy: {e}")),
+        ))
     }
 }

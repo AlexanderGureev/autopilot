@@ -22,7 +22,7 @@ use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Command, Control, Failure};
-use crate::app::control::{Change, Reader, Registry, Reply};
+use crate::app::control::{Change, Host, Operator, Reader, Reply, Request, RetryProposal};
 use crate::app::{Monitor, Names, Session, activity::Open};
 use graph::Graph;
 use paint::Canvas;
@@ -39,13 +39,38 @@ enum Mode {
     Resume,
 }
 
+pub(super) fn observed(
+    host: &impl Host,
+    id: &str,
+    change: Change,
+    revision: usize,
+    outbox: Option<&crate::app::Outbox>,
+) -> Result<Reply, Failure> {
+    Operator {
+        host,
+        run_id: &mut None,
+        observed: Some((id, revision)),
+        outbox,
+    }
+    .execute(
+        Request::Change {
+            run: Some(id.into()),
+            change,
+        },
+        |_, _| Monitor::Batch,
+        || {},
+    )
+    .map_err(Into::into)
+}
+
 // Run shows the preflight plan. Resume starts on the reconciled session.
 // Opening the screen only once is essential after q.
-pub(crate) fn launch<'a>(
+pub(super) fn launch<'a>(
     machine: bool,
     mut apply: impl FnMut(&str, Change, usize) -> Result<Reply, Failure> + 'a,
     open: Open,
     detach: impl Fn(&str) -> io::Result<()> + 'a,
+    mut selected: Option<String>,
 ) -> impl FnMut(&str, &Session) -> Monitor + 'a {
     let launcher = nix::unistd::getppid();
     let mut screen = None;
@@ -62,7 +87,13 @@ pub(crate) fn launch<'a>(
                     Mode::Run
                 };
                 match Screen::open(mode, open) {
-                    Ok(view) => screen = Some(view),
+                    Ok(mut view) => {
+                        if let Some(step) = selected.take() {
+                            view.ui.selected = step;
+                            view.ui.follow = false;
+                        }
+                        screen = Some(view);
+                    }
                     Err(e) => report(&format!("Autopilot · {}\n", e.message)),
                 }
             } else if !s.state.begun() {
@@ -123,25 +154,80 @@ pub(crate) fn launch<'a>(
     }
 }
 
-pub(crate) fn watch(
-    reader: &mut Reader<impl Registry>,
+pub(super) fn watch<H: Host>(
+    reader: &mut Reader<H::Database>,
     writable: bool,
-    mut apply: impl FnMut(Change, usize) -> Result<Reply, Failure>,
-    collect_answers: impl Fn(),
+    host: &H,
+    retry: impl Fn(Vec<String>) -> io::Result<Option<u8>>,
     open: Open,
 ) -> Result<(), Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
-    let mut screen = Screen::open(Mode::Watch, open)?;
-    screen.ui.writable = writable;
+    let mut view = Screen::open(Mode::Watch, open)?;
+    view.ui.writable = writable;
+    let id = reader.id.clone();
 
     while signals.pending().next().is_none() {
-        collect_answers();
+        host.collect_answers();
         let live = reader.refresh()?;
-        if !screen.update(&reader.session, &reader.id, live, &mut apply)? {
+        if !view.update(&reader.session, &id, live, &mut |cmd, rev| {
+            observed(host, &id, cmd, rev, None)
+        })? {
             break;
+        }
+        if let Some(args) = view.ui.takeover.take() {
+            // The observer owns its access lock and terminal directly.
+            // Only a confirmed retry needs a detachable foreground driver.
+            let mut ui = std::mem::take(&mut view.ui);
+            drop(view);
+            let Some(code) = retry(args).map_err(io_error)? else {
+                break;
+            };
+            if code == 2 {
+                ui.result(Err(Failure::request(
+                    "Проверьте обновлённое состояние и заново откройте предложение через R",
+                )));
+            } else if code != 0 || !reader.refresh()? {
+                break;
+            }
+            view = Screen::open(Mode::Watch, open)?;
+            view.ui = ui;
         }
     }
     Ok(())
+}
+
+pub(super) fn confirm(text: &str) -> Result<bool, Failure> {
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
+    let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
+    let mut raw = saved.clone();
+    raw.make_raw();
+    termios::tcsetattr(io::stdin(), OptionalActions::Now, &raw).map_err(io_error)?;
+    let stdin = io::stdin();
+    let result: io::Result<bool> = (|| {
+        writeln!(
+            io::stdout(),
+            "{}\r\nEnter  подтвердить    Esc  отмена\r",
+            text.replace('\n', "\r\n")
+        )?;
+        loop {
+            if signals.pending().next().is_some() {
+                return Ok(false);
+            }
+            let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+            if poll(&mut fds, 100u16).map_err(io::Error::from)? == 0 {
+                continue;
+            }
+            let mut key = [0];
+            io::stdin().read_exact(&mut key)?;
+            match key[0] {
+                3 | 4 | 27 => return Ok(false),
+                b'\r' | b'\n' => return Ok(true),
+                _ => {}
+            }
+        }
+    })();
+    termios::tcsetattr(io::stdin(), OptionalActions::Now, &saved).map_err(io_error)?;
+    result.map_err(io_error)
 }
 
 struct Screen {
@@ -359,6 +445,9 @@ impl Screen {
             if !self.ui.key(key, s, id, live, apply) {
                 return Ok(false);
             }
+            if self.ui.takeover.is_some() || matches!(self.ui.page, Page::Retry(_)) && key == b'R' {
+                break;
+            }
             // An Enter in the same read as g or a task selection must
             // operate on the graph we just opened.
             if index + 1 < n
@@ -414,6 +503,7 @@ enum Page {
     Question(Option<String>),
     Error(String),
     Preview(String, Box<crate::app::queue::Add>, usize),
+    Retry(Box<RetryProposal>),
 }
 
 enum Prompt {
@@ -438,6 +528,7 @@ enum Message {
 struct Browser {
     writable: bool,
     role: Mode,
+    takeover: Option<Vec<String>>,
     follow: bool,
     graphs: Vec<Graph>,
     plan: std::cell::OnceCell<plan::Layout>,
@@ -478,6 +569,7 @@ impl Browser {
         tabs.retain(|&(key, _, _)| self.available(key));
         match self.page {
             Page::Help => tabs.push((b'h', "Помощь", true)),
+            Page::Retry(_) => tabs.push((b'R', "Повтор", true)),
             Page::Preview(..) => tabs.push((b'+', "Предпросмотр", true)),
             Page::Error(_) => tabs.push((b'!', "Ошибка", true)),
             _ => {}
@@ -524,7 +616,13 @@ impl Browser {
             })
         });
 
-        if let Some(index) = index {
+        if first
+            && !self.follow
+            && let Some(index) = graphs.iter().position(|g| g.steps.contains(&self.selected))
+        {
+            self.task = index;
+            self.page = Page::Graph;
+        } else if let Some(index) = index {
             self.task = index;
         } else {
             self.prompt = None;
@@ -625,7 +723,7 @@ impl Browser {
             Escape::None => {}
         }
 
-        if !self.writable && matches!(key, b'p' | b':' | b'a' | b'r' | b't') {
+        if !self.writable && matches!(key, b'R' | b'p' | b':' | b'a' | b'r' | b't') {
             self.message = Some(Message::Info("Только чтение вне каталога проекта".into()));
             return true;
         }
@@ -685,6 +783,34 @@ impl Browser {
         }
 
         match key {
+            b'R' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
+                self.follow = false;
+                self.message = None;
+                self.scroll = 0;
+                match apply(
+                    Change::Retry {
+                        step: self.selected.clone(),
+                        confirmation: None,
+                    },
+                    0,
+                ) {
+                    Ok(Reply::Retry(p)) => self.page = Page::Retry(p),
+                    Ok(Reply::Question(q)) => {
+                        self.page = Page::Question(Some(q.request.request_id))
+                    }
+                    other => self.result(other),
+                }
+            }
+            b'\r' | b'\n' if let Page::Retry(p) = &self.page => {
+                if self.role == Mode::Watch {
+                    self.takeover = Some(super::observation::confirm_args(p, id));
+                    self.back();
+                } else {
+                    let cmd = p.confirm();
+                    self.back();
+                    self.result(apply(cmd, 0));
+                }
+            }
             b'y' if matches!(self.page, Page::Preview(..)) => {
                 let Page::Preview(_, add, revision) =
                     std::mem::replace(&mut self.page, Page::Queue)

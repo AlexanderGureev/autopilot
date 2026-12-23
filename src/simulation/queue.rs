@@ -845,6 +845,57 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
             .replace("timeout='10m'\nid = \"deliver\"", "id = \"deliver\""),
     );
     let c = Catalog::read(&recheck_project(), &files)?;
+    let mut retry = begin(&c, heavy())?;
+    let chosen = "J1/architecture";
+    drive(&mut retry, seed, |s, a, p| {
+        Some(if p == Execute && a.node_id == chosen {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    let first = retry
+        .state
+        .latest(chosen)
+        .ok_or("missing reviewer")?
+        .clone();
+    ensure(
+        actions(&retry, Verify).is_empty()
+            && actions(&retry, AcceptCopy)
+                .iter()
+                .all(|a| a.node_id != chosen),
+        "accepted failed reviewer",
+    )?;
+    let proposal = retry.retry_proposal("run", chosen)?;
+    send(&mut retry, proposal.event())?;
+    send(&mut retry, Event::Wake)?;
+    let second = retry.state.latest(chosen).unwrap();
+    ensure(
+        second.retry.is_some()
+            && second.session == Some(format!("session-{}", first.attempt_id))
+            && second.work == first.work
+            && second.inputs == first.inputs
+            && second.assignment == first.assignment,
+        "review changed copy or session",
+    )?;
+    settle(&mut retry, seed)?;
+    ensure(
+        actions(&retry, AcceptCopy)
+            .iter()
+            .filter(|a| a.node_id == chosen && a.retry.is_none())
+            .count()
+            == 1
+            && actions(&retry, Copy)
+                .iter()
+                .filter(|a| a.node_id == chosen)
+                .count()
+                == 1
+            && actions(&retry, Capture).len() == 1
+            && actions(&retry, Verify).len() == 1,
+        "retry bypassed acceptance or repeated snapshot",
+    )?;
+    retry.replay()?;
+
     let mut invalid = begin(&c, heavy())?;
     drive(&mut invalid, seed, |s, a, p| {
         Some(if p == Author {

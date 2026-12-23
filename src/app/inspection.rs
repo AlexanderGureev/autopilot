@@ -232,6 +232,8 @@ pub(crate) struct AttemptView {
     pub response: Option<Response>,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<crate::core::RetryOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_outcome: Option<Outcome>,
@@ -540,7 +542,19 @@ impl Session {
             .filter(|c| name == job || ids.contains(&c.candidate) || ids.contains(&c.deliver))
             .and_then(|_| self.delivery(&job));
         let mut advice = self.advise(run, live, issue, Some(selected));
+        if node_id.is_none() && ids.contains(&job) && self.state.retryable(&self.plan, &job).is_ok()
+        {
+            advice = self.advise(
+                run,
+                live,
+                attention
+                    .iter()
+                    .find(|item| item.progress.node_id.as_ref() == Some(&job)),
+                Some(&job),
+            );
+        }
         if let Some(id) = &node_id
+            && self.state.retryable(&self.plan, id).is_err()
             && issue.is_none_or(|item| {
                 item.progress.request_id.is_none()
                     && item.progress.node_id.as_ref().is_none_or(|path| path == id)
@@ -670,6 +684,7 @@ impl Session {
             recovery: (!action.recovery.is_empty()).then(|| action.public_recovery()),
             response,
             reason: format!("{} · {}", issuance.cause, action.reason),
+            retry: a.action.retry.clone(),
             previous_attempt_id: issuance.previous.map(|p| p.attempt_id.clone()),
             previous_outcome: previous.map(|r| r.outcome.clone()),
             previous_decision: previous.and_then(|r| r.record.changes.get(node)).cloned(),

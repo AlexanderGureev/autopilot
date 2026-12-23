@@ -132,7 +132,7 @@ fn result(record: &Record) -> Option<&str> {
 }
 
 fn matches_attempt(record: &Record, key: &str, questions: &[QuestionEvent]) -> bool {
-    matches!(&record.event, Event::Admit {attempt_id, ..} | Event::AttemptTimeout{attempt_id,..} if attempt_id == key)
+    matches!(&record.event, Event::Admit {attempt_id, ..} | Event::Retry {attempt_id, ..} | Event::AttemptTimeout{attempt_id,..} if attempt_id == key)
         || result(record) == Some(key)
         || questions
             .iter()
@@ -459,6 +459,7 @@ impl Event {
             Self::Pause => "pause",
             Self::Stop => "stop",
             Self::Resume => "resume",
+            Self::Retry { .. } => "retry",
             Self::Wake => "wake",
             Self::Activity => "activity",
             Self::Reconciled { .. } => "reconciled",

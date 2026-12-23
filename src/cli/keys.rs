@@ -39,6 +39,11 @@ pub(super) const FOLLOW: Key = Key(
 );
 pub(super) const GRAPH: Key = Key("g", "Граф", "Открыть граф и следить за активным шагом");
 pub(super) const DETAILS: Key = Key("d", "Детали", "Открыть детали шага");
+pub(super) const RETRY: Key = Key(
+    "R",
+    "Повторить",
+    "На графе открыть вопрос шага или повтор агента. Enter подтверждает, Esc отменяет",
+);
 pub(super) const QUESTION: Key = Key("?", "Следующий", "Открыть следующий вопрос");
 pub(super) const BACK: Key = Key("Esc", "Назад", "Вернуться или отменить ввод");
 pub(super) const HELP: Key = Key("h", "Помощь", "Открыть справку");
@@ -78,7 +83,7 @@ pub(super) const DETACH: Key = Key(
 pub(super) const CLOSE: Key = Key(
     "q",
     "Выход",
-    "Закрыть просмотр. Ctrl+C в watch также оставляет работу активной",
+    "Закрыть просмотр. Ctrl+C у наблюдателя также оставляет работу активной",
 );
 
 pub(super) const VIEW: &[Key] = &[
@@ -99,7 +104,7 @@ pub(super) const VIEW: &[Key] = &[
     BACK,
     HELP,
 ];
-pub(super) const CONTROL: &[Key] = &[COMMAND, SUBMIT, APPROVE, REJECT, REPLY, PAUSE];
+pub(super) const CONTROL: &[Key] = &[RETRY, COMMAND, SUBMIT, APPROVE, REJECT, REPLY, PAUSE];
 pub(super) const QUEUE: &[Key] = &[
     CONFIRM,
     Key(
@@ -123,8 +128,8 @@ pub(super) fn table() -> String {
         ("Просмотр", VIEW),
         ("Управление из проекта", CONTROL),
         ("Очередь", QUEUE),
-        ("run и resume", DRIVER),
-        ("watch", WATCH),
+        ("Ведущий", DRIVER),
+        ("Наблюдатель", WATCH),
     ] {
         for k in bindings {
             rows.push(format!("| {mode} | `{}` | {} |", k.0, k.2));

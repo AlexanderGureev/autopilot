@@ -153,6 +153,8 @@ impl Adapter for Claude {
             {
                 active |= event["is_error"] == false || event["subtype"] == "success";
                 lost = true;
+            } else if kind == Some("error") || event["error"]["code"] == "session_not_found" {
+                return Err("Claude failed: error".into());
             } else if kind == Some("result") {
                 if !result.is_null() {
                     return Err("ambiguous Claude result".into());
@@ -176,7 +178,7 @@ impl Adapter for Claude {
         }
 
         let payload = result["structured_output"].take();
-        reply(&result["session_id"], expected, payload)
+        reply(&result["session_id"], expected, Ok(payload))
     }
 
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {

@@ -429,7 +429,7 @@ impl Session {
 
         let changed = prior.is_none_or(|(_, _, p)| p.turn != action.turn);
         let cause = match &action.turn {
-            _ if response.is_some_and(|(q, _)| q.retry) => "разрешение повтора владельцем",
+            _ if action.retry.is_some() => "разрешение повтора владельцем",
             _ if !action.recovery.is_empty() => "восстановление сессии",
             Turn::Answer { .. } if changed => "ответ на вопрос",
             Turn::Repair { .. } if changed => "доработка по замечаниям",

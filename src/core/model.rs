@@ -237,8 +237,19 @@ pub(crate) enum Launch {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum RetryOrigin {
+    Manual {
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Action {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     pub job_id: String,
@@ -341,6 +352,14 @@ pub(crate) enum Event {
     Pause,
     Stop,
     Resume,
+    Retry {
+        #[serde(rename = "nodeId")]
+        node_id: String,
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+        cursor: usize,
+        resume: bool,
+    },
     Wake,
     Activity,
     Reconciled {

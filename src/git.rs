@@ -161,7 +161,12 @@ fn check_base(root: &Path, id: &str, target: &Target) -> Result<bool, Error> {
     Ok(false)
 }
 
-pub(crate) fn ensure_base(id: &str, root: &str, target: &Target) -> Result<(), Error> {
+pub(crate) fn ensure_base(
+    id: &str,
+    root: &str,
+    target: &Target,
+    restore: bool,
+) -> Result<(), Error> {
     let root = Path::new(root);
     let reference = base_ref(id);
     let exists = check_base(root, id, target)?;
@@ -169,7 +174,8 @@ pub(crate) fn ensure_base(id: &str, root: &str, target: &Target) -> Result<(), E
         root,
         &["cat-file", "-e", &format!("{}^{{commit}}", target.base)],
     )?;
-    if !exists
+    if restore
+        && !exists
         && let Err(e) = git(
             root,
             &["update-ref", "--no-deref", &reference, &target.base, ""],

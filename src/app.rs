@@ -546,11 +546,22 @@ impl Session {
             match self.commit(time, event.clone(), |commit| {
                 db.storage.append(id, commit, std::mem::take(&mut check))
             }) {
+                Err(error @ Error::Storage(_)) if let Event::Retry { cursor, .. } = &event => {
+                    // A lost append reply is ambiguous. Read back the exact
+                    // consent slot, never resubmit the authorization.
+                    // data_version does not track a connection's own writes.
+                    *self = db.storage.read(id).map_err(Error::Storage)?;
+                    if self.history.get(*cursor).is_some_and(|r| r.event == event) {
+                        return Ok(Instant::now());
+                    }
+                    return Err(error);
+                }
                 Err(Error::Conflict(_))
                     if !self.history.is_empty()
                         && !matches!(
                             event,
-                            Event::Revise { .. }
+                            Event::Retry { .. }
+                                | Event::Revise { .. }
                                 | Event::ReviewReplacement { .. }
                                 | Event::Begin { .. }
                                 | Event::Admit { .. }
@@ -678,7 +689,9 @@ impl Session {
 
         // A crash before admission is proof of non-execution. Only a
         // deliberately paused reservation survives for the next driver.
-        if command == Event::Resume && self.state.mode() == Mode::Normal {
+        if matches!(command, Event::Resume | Event::Retry { .. } | Event::Wake)
+            && self.state.mode() == Mode::Normal
+        {
             while let Some(action) = self.state.reservation() {
                 self.release_reservation(
                     db,
@@ -691,11 +704,22 @@ impl Session {
 
         // Reconciliation can close the last node. Skip the command in that
         // case, but still drain its notifications through the normal loop.
-        let mut wake = matches!(command, Event::Resume);
+        if let Event::Retry {
+            cursor: confirmed, ..
+        } = &command
+            && *confirmed != self.history.len()
+        {
+            return Err(Error::Conflict(
+                "Сверка изменила версию. Заново проверьте шаг через retry".into(),
+            ));
+        }
+        let mut wake = matches!(command, Event::Resume | Event::Retry { .. });
         if !self.closed() {
             let initial = if runtime.interrupted()
-                && matches!(command, Event::Begin { .. } | Event::Resume)
-            {
+                && matches!(
+                    command,
+                    Event::Begin { .. } | Event::Resume | Event::Retry { .. }
+                ) {
                 if !self.state.begun() {
                     return Err(Error::Interrupted);
                 }
@@ -724,7 +748,10 @@ impl Session {
             wake |= self.history[cursor..].iter().any(|r| {
                 matches!(
                     r.event,
-                    Event::Answer { .. } | Event::Resume | Event::Revise { .. }
+                    Event::Answer { .. }
+                        | Event::Resume
+                        | Event::Retry { .. }
+                        | Event::Revise { .. }
                 )
             });
             self.dispatch_stops(runtime, cursor)?;
@@ -753,7 +780,13 @@ impl Session {
             // driver. Batch clients continue to return at a decision.
             let listening = monitor != Monitor::Batch
                 && (self.state.mode() == Mode::Paused
-                    || self.state.mode() == Mode::Normal && !self.state.requests().is_empty());
+                    || self.state.mode() == Mode::Normal
+                        && (!self.state.requests().is_empty()
+                            || matches!(monitor, Monitor::Terminal { .. })
+                                && self.state.nodes().any(|(id, status)| {
+                                    matches!(status, Status::Failed { .. })
+                                        && self.state.retryable(&self.plan, id).is_ok()
+                                })));
             // Service completions and deadlines between admissions, including
             // when a decision reserved many actions at once.
             let immediate = wake && !self.state.paused()

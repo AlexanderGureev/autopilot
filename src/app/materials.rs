@@ -200,8 +200,19 @@ impl super::Commit<'_> {
         if let super::Event::Revise { plan, .. } = &self.record.event {
             required.extend(plan.input_artifacts.values().cloned());
         }
-        for intent in &self.record.actions {
-            let Intent::Start(a) = intent else { continue };
+        let retry = match &self.record.event {
+            super::Event::Retry { attempt_id, .. } => self.before.state.assigned(attempt_id),
+            _ => None,
+        };
+        let issued = self
+            .record
+            .actions
+            .iter()
+            .filter_map(|intent| match intent {
+                Intent::Start(a) => Some(a.as_ref()),
+                Intent::Stop { .. } => None,
+            });
+        for a in issued.chain(retry) {
             let document = plan
                 .queue
                 .as_ref()

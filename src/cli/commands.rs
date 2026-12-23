@@ -10,34 +10,10 @@ use crate::app::{
     control::{Change, Host, Operator, Reply, Request},
 };
 
-fn observed(
-    host: &impl Host,
-    id: &str,
-    change: Change,
-    revision: usize,
-    outbox: Option<&app::Outbox>,
-) -> Result<Reply, Failure> {
-    Operator {
-        host,
-        run_id: &mut None,
-        observed: Some((id, revision)),
-        outbox,
-    }
-    .execute(
-        Request::Change {
-            run: Some(id.into()),
-            change,
-        },
-        |_, _| app::Monitor::Batch,
-        || {},
-    )
-    .map_err(Into::into)
-}
-
 fn driver(command: &Command) -> bool {
     matches!(
         command,
-        Command::Run { .. } | Command::Saved(Control::Resume { .. })
+        Command::Run { .. } | Command::Saved(Control::Resume { .. } | Control::Retry { .. })
     )
 }
 
@@ -58,6 +34,7 @@ pub(crate) fn execute(
     host: &impl Host,
     preview: impl FnOnce(app::Plan, String, bool, Option<&str>) -> Result<(u8, Value), Error>,
     detach: impl Fn(&str) -> std::io::Result<()>,
+    retry: impl Fn(Vec<String>) -> std::io::Result<Option<u8>>,
 ) -> Result<(u8, Value), Failure> {
     let driver = driver(&command);
     let outbox = driver.then(app::Outbox::default);
@@ -67,11 +44,15 @@ pub(crate) fn execute(
         observed: None,
         outbox: outbox.as_ref(),
     };
-    let launch = watch::launch(
+    let mut launch = watch::launch(
         machine,
-        |id, cmd, revision| observed(host, id, cmd, revision, outbox.as_ref()),
+        |id, cmd, revision| watch::observed(host, id, cmd, revision, outbox.as_ref()),
         host.output(),
         detach,
+        match &command {
+            Command::Saved(Control::Retry { step, .. }) => Some(step.clone()),
+            _ => None,
+        },
     );
     let graph = matches!(command, Command::Plan { graph: true, .. });
     let mut simulation = None;
@@ -96,6 +77,7 @@ pub(crate) fn execute(
             Control::Answer { .. }
             | Control::Pause { .. }
             | Control::Stop { .. }
+            | Control::Retry { .. }
             | Control::Resume { .. },
         )
         | Command::Move { .. }
@@ -104,7 +86,7 @@ pub(crate) fn execute(
             let (run, change) = change.change()?;
             Request::Change { run, change }
         }
-        Command::Saved(control) => return read(control, machine, operator),
+        Command::Saved(control) => return read(control, machine, operator, retry),
         _ => unreachable!(),
     };
     let queue_input = matches!(
@@ -115,8 +97,8 @@ pub(crate) fn execute(
                 ..
             }
     );
-    let reply = operator
-        .execute(request, launch, || {
+    let mut reply = operator
+        .execute(request, &mut launch, || {
             if machine {
                 crate::app::diagnostic(super::ACTIVE_QUEUE);
             }
@@ -128,7 +110,50 @@ pub(crate) fn execute(
             other => other.into(),
         })?;
 
+    if let Reply::Retry(proposal) = &reply
+        && super::terminal::interactive(machine)
+    {
+        let id = operator.run_id.clone().unwrap();
+        if !watch::confirm(&observation::proposal(proposal, &id))? {
+            return Ok((4, Value::String("Повтор отменён".into())));
+        }
+        reply = operator.execute(
+            Request::Change {
+                run: Some(id),
+                change: proposal.confirm(),
+            },
+            launch,
+            || {},
+        )?;
+    }
+
     let data = match reply {
+        Reply::Retry(p) => {
+            let id = run_id.as_deref().unwrap();
+            let data = if machine {
+                json!(p)
+            } else {
+                Value::String(format!(
+                    "{}\nПо решению владельца → {}",
+                    observation::proposal(&p, id),
+                    observation::hint(&observation::confirm_args(&p, id))
+                ))
+            };
+            return Ok((3, data));
+        }
+        Reply::Question(q) => {
+            let id = run_id.as_deref().unwrap();
+            let data = if machine {
+                json!(q)
+            } else {
+                Value::String(format!(
+                    "{}\nap show {} --run {id}\nПередайте решение через ap answer.",
+                    observation::question(&q),
+                    q.request.request_id
+                ))
+            };
+            return Ok((3, data));
+        }
         Reply::Plan(plan) => {
             let Some((preview, answers)) = simulation else {
                 let data = if machine {
@@ -198,6 +223,7 @@ fn read<H: Host>(
     command: Control,
     machine: bool,
     mut operator: Operator<'_, H>,
+    retry: impl Fn(Vec<String>) -> std::io::Result<Option<u8>>,
 ) -> Result<(u8, Value), Failure> {
     let (run, workflow) = command.address();
     let Some(mut reader) = operator.read(run.map(str::to_owned), workflow.map(str::to_owned))?
@@ -240,13 +266,7 @@ fn read<H: Host>(
         }
         Control::Watch { .. } => {
             let writable = operator.writable(&reader.session);
-            watch::watch(
-                &mut reader,
-                writable,
-                |cmd, revision| observed(operator.host, &id, cmd, revision, None),
-                || operator.host.collect_answers(),
-                open,
-            )?;
+            watch::watch(&mut reader, writable, operator.host, retry, open)?;
             Value::Null
         }
         Control::Status { .. } => status(reader.status(open)?),

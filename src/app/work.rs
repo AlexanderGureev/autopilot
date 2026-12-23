@@ -110,7 +110,9 @@ impl super::Session {
                     && !result.withdrawn
                     && matches!(
                         result.outcome,
-                        Outcome::Blocked { .. } | Outcome::Completed { .. }
+                        Outcome::Blocked { .. }
+                            | Outcome::Completed { .. }
+                            | Outcome::Failed { .. }
                     )
                     && result.diagnostics.program_start == Some(super::ProgramStart::Confirmed)
                     && result.diagnostics.session.as_deref() == Some(session))

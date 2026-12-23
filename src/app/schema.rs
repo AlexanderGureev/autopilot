@@ -45,7 +45,7 @@ pub(crate) fn compact_plans(command: &str, data: &mut Value) {
             }
         }
         "events" => revision(data),
-        "add" | "move" | "remove" | "run" | "resume" | "stop" | "simulate" => {
+        "add" | "move" | "remove" | "run" | "resume" | "retry" | "stop" | "simulate" => {
             if let Some(plan) = data.get_mut("plan") {
                 compact(plan);
             }
@@ -62,6 +62,9 @@ pub(crate) fn result(command: &str) -> Option<Value> {
     let data = match command {
         "status" => {
             json!({"anyOf":[generator.subschema_for::<Summary>(),{"const":{"active":false,"state":"absent","attention":[],"cursor":0}}]})
+        }
+        "retry" => {
+            json!({"anyOf":[generator.subschema_for::<super::control::RetryProposal>(),generator.subschema_for::<QuestionView>(),generator.subschema_for::<Summary>(),generator.subschema_for::<Report>()]})
         }
         "stop" | "resume" => {
             json!({"anyOf":[generator.subschema_for::<Summary>(),generator.subschema_for::<Report>()]})

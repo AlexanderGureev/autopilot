@@ -47,7 +47,13 @@ impl Terminal {
             .current_dir(root)
             .env_clear()
             .env("HOME", dir.home.path())
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin",
+                    dir.root.path().join("no-tools").display()
+                ),
+            )
             .env("TERM", "xterm-256color")
             .stdin(output.try_clone().unwrap())
             .stdout(output.try_clone().unwrap())
@@ -108,6 +114,165 @@ impl Drop for Terminal {
     }
 }
 
+pub(super) fn cancel_retry(dir: &Sandbox, step: &str) {
+    let mut terminal = Terminal::open(dir, &["retry", step]);
+    terminal.expect("Enter  подтвердить");
+    terminal.input.write_all(b"\x1b").unwrap();
+    terminal.finish(4);
+}
+
+pub(super) fn retry(dir: &Sandbox) {
+    use serde_json::{Value, json};
+    std::fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    super::install_provider(
+        dir,
+        "codex",
+        concat!(
+            include_str!("../common/provider.pl"),
+            r#"
+my $r=decode_json(do {local $/; <STDIN>})->{request};
+my $node=$r->{nodeId};
+open my $file,">>","$node.calls" or die;
+print $file encode_json($r),"\n";
+close $file;
+if ($r->{attemptId} =~ /:1$/) { print encode_json({type=>"turn.failed"}),"\n"; exit }
+my $result={status=>"completed",message=>"done",outputs=>{}};
+print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$node"},
+{type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($result)}},{type=>"turn.completed"});
+"#
+        ),
+    );
+    dir.write("autopilot.toml","version=2\n[execution]\nmaxParallel=2\n[operations.'agent@1']\nkind='agent'\nexecutor='codex'\ninstruction='review'");
+    dir.write(
+        "workflows/two.toml",
+        "version=1\n[[nodes]]\nid='-left'\nuses='agent@1'\n[[nodes]]\nid='right'\nuses='agent@1'",
+    );
+    let bad = dir.cli(&["run", "--workflow", "two"], 1);
+    let id = bad["runId"].as_str().unwrap();
+    let status = || dir.cli(&["status", "--run", id], 0)["data"].take();
+    let start = status();
+    let follow = |cmd: &Value, code| {
+        let args: Vec<_> = cmd
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        serde_json::from_str::<Value>(&dir.start(&args).wait(code)).unwrap()
+    };
+    let inspect = follow(&start["nextRead"], 0);
+    assert_eq!(
+        inspect["data"]["nextRead"],
+        json!(["retry", "--run", id, "--json", "--", "-left"])
+    );
+    let proposal = follow(&inspect["data"]["nextRead"], 3);
+    super::retry_schema(dir, &proposal);
+    follow(&proposal["data"]["nextRead"], 0);
+    let text = dir.start(&["inspect", "--run", id, "--", "-left"]).wait(0);
+    assert!(
+        text.contains(&format!("ap retry --run {id} --json -- -left")),
+        "{text}"
+    );
+    assert_eq!(
+        dir.cli(&["retry", "right", "--confirm", "bad"], 2)["error"]["code"],
+        "invalid_request"
+    );
+    cancel_retry(dir, "right");
+    std::fs::create_dir(dir.home.path().join("observer")).unwrap();
+    outside(dir, id);
+    let mut watch = Terminal::open(dir, &["watch", "--run", id]);
+    watch.expect("Повторить");
+    watch.input.write_all(b"kR").unwrap();
+    watch.expect("1:-left:1");
+    watch.input.write_all(b"\x1b").unwrap();
+    watch.expect("Повторить");
+    assert_eq!(start["cursor"], status()["cursor"]);
+    dir.cli(&["stop", "--run", id], 0);
+    let token = proposal["data"]["confirmation"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &dir.start(&[
+                "retry",
+                "--run",
+                id,
+                "--confirm",
+                token,
+                "--json",
+                "--",
+                "-left"
+            ])
+            .wait(2)
+        )
+        .unwrap()["error"]["code"],
+        "version_conflict"
+    );
+    watch.input.write_all(b"R").unwrap();
+    watch.expect("Продолжить запуск и повторить шаг");
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("RESUME");
+    until(|| {
+        let s = status();
+        s["attention"].as_array().unwrap().len() == 1 && s["running"] == json!([])
+    });
+    assert_eq!(status()["attention"][0]["nodeId"], "right");
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("2/2 · codex");
+    watch.input.write_all(b"[").unwrap();
+    watch.expect("1/2 · codex");
+    watch.input.write_all(b"]").unwrap();
+    watch.expect("2/2 · codex");
+    let p = dir.cli(&["retry", "right", "--run", id], 3);
+    let token = p["data"]["confirmation"].as_str().unwrap();
+    let args = ["retry", "right", "--run", id, "--confirm", token, "--json"];
+    let peers = [dir.start(&args), dir.start(&args)];
+    let mut codes = peers.map(|mut p| p.wait_for_exit().code().unwrap());
+    codes.sort();
+    assert_eq!(codes, [0, 2]);
+    watch.finish(0);
+    assert_eq!(super::provider_calls(dir, "-left").len(), 2);
+    assert_eq!(super::provider_calls(dir, "right").len(), 2);
+    let events = dir.start(&["events", "--run", id, "--json"]).wait(0);
+    let retries: Vec<_> = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["data"]["event"].take())
+        .filter(|e| e["type"] == "retry")
+        .collect();
+    assert_eq!(retries.len(), 2);
+    assert_eq!(retries[0]["resume"], true);
+    assert_eq!(retries[1]["resume"], false);
+    let detail = dir.cli(&["inspect", "--run", id, "--attempt", "1:-left:2"], 0);
+    assert_eq!(
+        detail["data"]["retry"],
+        json!({"kind":"manual","attemptId":"1:-left:1"})
+    );
+
+    // Take the lease from watch again. A detached driver must release
+    // it at the remaining failure, while Ctrl+C must record Stop.
+    for detach in [true, false] {
+        let failed = dir.cli(&["run", "--workflow", "two"], 1);
+        let run = failed["runId"].as_str().unwrap();
+        let mut screen = Terminal::open(dir, &["watch", "--run", run]);
+        screen.expect("Повторить");
+        screen.input.write_all(b"R").unwrap();
+        screen.expect("Повтор агента");
+        screen.input.write_all(b"\r").unwrap();
+        if !screen.expect("RESUME").contains("Готово") {
+            screen.expect("Готово");
+        }
+        if detach {
+            screen.input.write_all(b"q").unwrap();
+            screen.expect(&format!("ap watch --run {run}"));
+        } else {
+            screen.input.write_all(b"\x03").unwrap();
+        }
+        screen.finish(0);
+        let status = || dir.cli(&["status", "--run", run], 0)["data"].take();
+        until(|| status()["live"] == false);
+        assert_eq!(status()["mode"], if detach { "normal" } else { "stopped" });
+        dir.cli(&["stop", "--abandon", "--run", run], 4);
+    }
+}
+
 pub(super) fn outside(dir: &Sandbox, id: &str) {
     let mut screen = Terminal::at(
         dir,
@@ -115,7 +280,7 @@ pub(super) fn outside(dir: &Sandbox, id: &str) {
         &dir.home.path().join("observer"),
     );
     screen.expect("Сессия");
-    screen.input.write_all(b"p").unwrap();
+    screen.input.write_all(b"Rp").unwrap();
     screen.expect("Только чтение");
     screen.input.write_all(b"q").unwrap();
     screen.finish(0);

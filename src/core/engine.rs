@@ -47,6 +47,13 @@ impl Plan {
         self.queue.as_ref().is_some_and(|q| q.jobs.is_empty())
     }
 
+    pub fn check_retry_path(&self, id: &str) -> Result<(), String> {
+        if !self.nodes.contains_key(id) || self.is_call(id) {
+            return Err("Укажите полный путь исполняемого шага из ap status".into());
+        }
+        Ok(())
+    }
+
     pub fn check_begin(&self) -> Result<(), Rejection> {
         if self.empty_queue() {
             return Err(Rejection::Request("empty queue, use add".into()));
@@ -128,6 +135,63 @@ impl State {
     pub fn current_attempt(&self, id: &str) -> Option<&Action> {
         let last = self.last(id)?;
         (last.batch == self.nodes[id].revision.batch).then_some(&last.action)
+    }
+
+    pub fn retryable(&self, plan: &Plan, id: &str) -> Result<&Action, String> {
+        plan.check_retry_path(id)?;
+        if !self.begun() || self.closed() || self.mode == Mode::Abandon {
+            return Err("Нужен начатый незакрытый запуск. Сверьте ap status".into());
+        }
+        if !self.withdrawals.is_empty() || self.requests.values().any(|q| q.replacement.is_some()) {
+            return Err("Идёт отзыв назначения. Ответьте через inbox и answer, завершите замену через add --replace или отмените отзыв через общий resume".into());
+        }
+        if !matches!(self.status(id), Some(Status::Failed { .. })) {
+            return Err(format!(
+                "У шага {id} нет собственного сбоя. Сверьте ap status и вопросы в inbox"
+            ));
+        }
+        let Some(action) = self.current_attempt(id) else {
+            return Err(format!(
+                "Нет попытки текущего хода. Проверьте входы, выходы и предел доработок в inspect {id}"
+            ));
+        };
+        let last = self.last(id).unwrap();
+        if action.assignment.provider().is_none()
+            || !action.work.as_ref().is_none_or(Work::producer)
+        {
+            return Err(
+                "Адресный повтор доступен для вызова агента. Сверьте inspect перед общим resume"
+                    .into(),
+            );
+        }
+        if last.withdrawal.is_some() {
+            return Err("Попытка отозвана или истёк таймаут. Сверьте последствия через inspect перед общим resume".into());
+        }
+        if last.retry != Retry::None {
+            return Err("Повтор уже согласован. Сверьте выдачу через ap status".into());
+        }
+        let Some(receipt) = last.receipt.as_ref().filter(|_| last.released()) else {
+            return Err(
+                "Дождитесь сверки исхода и освобождения ресурса. Проверьте ap status".into(),
+            );
+        };
+        if receipt.diagnostics.irreversible_effect {
+            return Err(
+                "Подтверждён необратимый эффект. Проверьте последствия через inspect".into(),
+            );
+        }
+        if !matches!(
+            receipt.outcome,
+            Outcome::Failed { .. } | Outcome::Unstarted { .. } | Outcome::Lost { .. }
+        ) {
+            return Err(
+                "Нет подтверждённого отказа агента. Сверьте исход и решение через inspect".into(),
+            );
+        }
+        if action.inputs != self.inputs(plan, id)? {
+            return Err("Изменились материалы. Заново сверьте входы в inspect".into());
+        }
+        Ok(action)
     }
 
     pub fn attempts(&self) -> Map<usize> {
@@ -920,7 +984,14 @@ impl State {
         let charge =
             work.as_ref().is_none_or(Work::producer) || work.as_ref().is_some_and(Work::resolving);
 
+        let retry = self
+            .last(&id)
+            .filter(|a| a.retry == Retry::Authorized && a.batch == node.revision.batch)
+            .map(|a| RetryOrigin::Manual {
+                attempt_id: a.action.attempt_id.clone(),
+            });
         let action = Action {
+            retry,
             timeout_ms: if assignment.git() {
                 None
             } else {
@@ -1752,6 +1823,12 @@ pub(crate) fn decide(
         previous.check_edit()?;
     }
 
+    if let Event::Retry { cursor, .. } = &event
+        && *cursor as u64 != previous.run.version
+    {
+        return Err(Rejection::Conflict);
+    }
+
     let mut state = previous.clone();
     let mut actions = Vec::new();
     state.run.version += 1;
@@ -1836,6 +1913,23 @@ pub(crate) fn decide(
                 return Err(Rejection::Request("invalid execution site".into()));
             }
             state.last_mut(&action.node_id).site = Some(site.clone());
+        }
+        Event::Retry {
+            node_id,
+            attempt_id,
+            resume,
+            ..
+        } => {
+            let action = previous
+                .retryable(plan, node_id)
+                .map_err(Rejection::Request)?;
+            if &action.attempt_id != attempt_id || *resume != previous.paused() {
+                return Err(Rejection::Conflict);
+            }
+            state.mode = Mode::Normal;
+            state.last_mut(node_id).retry = Retry::Authorized;
+            state.reopen(plan, node_id);
+            state.release();
         }
         Event::Resume if state.mode != Mode::Abandon => {
             state.resume(plan).map_err(Rejection::Request)?

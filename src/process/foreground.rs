@@ -73,6 +73,10 @@ pub(crate) fn launch() -> io::Result<Launch> {
         return Ok(Launch::Driver(Detach(path)));
     }
 
+    start(std::env::args_os().skip(1))
+}
+
+pub(crate) fn start(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Result<Launch> {
     let mut signals = Signals::new()?;
     let dir = super::socket::tempdir()?;
     let path = dir.path().join("s");
@@ -80,7 +84,7 @@ pub(crate) fn launch() -> io::Result<Launch> {
     listener.set_nonblocking(true)?;
 
     let mut cmd = Command::new(std::env::current_exe()?.canonicalize()?);
-    cmd.args(std::env::args_os().skip(1));
+    cmd.args(args);
     let mut link = OsString::from(format!("{}:", unistd::getpid()));
     link.push(&path);
     cmd.env(LINK, link);

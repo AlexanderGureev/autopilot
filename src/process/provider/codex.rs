@@ -135,6 +135,9 @@ impl Adapter for Codex {
             }
 
             match kind {
+                Some("thread.started") if complete => {
+                    return Err("thread after Codex turn.completed".into());
+                }
                 Some("thread.started") => {
                     if id.is_some() {
                         return Err("ambiguous thread id".into());
@@ -160,6 +163,7 @@ impl Adapter for Codex {
                     }
                     lost = true;
                 }
+                Some("error") => return Err("Codex failed: error".into()),
                 Some("turn.failed") => {
                     if exit_code == 0 {
                         return Err("Codex failed: turn.failed".into());
@@ -186,7 +190,10 @@ impl Adapter for Codex {
             return Err("missing Codex turn.completed".into());
         }
 
-        let result = protocol::object(message.as_str().ok_or("missing final Codex message")?)?;
+        let result = message
+            .as_str()
+            .ok_or_else(|| "missing final Codex message".to_string())
+            .and_then(protocol::object);
         reply(&id.unwrap_or_default(), expected, result)
     }
 

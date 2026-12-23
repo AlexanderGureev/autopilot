@@ -134,6 +134,8 @@ pub(crate) struct Attention {
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repair_limit: Option<RepairLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_read: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -497,10 +499,14 @@ pub(crate) fn attempt_args(run: &str, id: &str) -> Vec<String> {
 }
 
 pub(crate) fn inspect_args(run: &str, key: &str) -> Vec<String> {
+    step_args("inspect", run, key)
+}
+
+fn step_args(command: &str, run: &str, key: &str) -> Vec<String> {
     if key.starts_with('-') {
-        args(["inspect", "--run", run, "--json", "--", key])
+        args([command, "--run", run, "--json", "--", key])
     } else {
-        args(["inspect", key, "--run", run, "--json"])
+        args([command, key, "--run", run, "--json"])
     }
 }
 
@@ -670,6 +676,7 @@ impl Session {
             .as_deref()
             .and_then(|id| self.state.receipt(id));
         Attention {
+            next_read: None,
             progress,
             repair_limit,
             outcome: receipt.map(|(o, _)| o.label().into()),
@@ -884,8 +891,19 @@ impl Session {
         live: bool,
         now: u64,
         open: Option<super::activity::Open>,
-        attention: Vec<Attention>,
+        mut attention: Vec<Attention>,
     ) -> Summary {
+        for item in &mut attention {
+            if item.progress.kind == Kind::Failed {
+                item.next_read = Some(inspect_args(
+                    id,
+                    item.progress
+                        .node_id
+                        .as_deref()
+                        .unwrap_or(&self.plan.job_id),
+                ));
+            }
+        }
         let durations = self.durations(self.observed_time(live, now));
         let executors: Vec<_> = self
             .attempts()
@@ -1225,6 +1243,18 @@ impl Session {
         }) && Some(key) != selected
         {
             data.next_read = Some(inspect_args(run, key));
+        }
+
+        if let Some(path) = node
+            && self.state.retryable(&self.plan, path).is_ok()
+        {
+            data.resolution = format!(
+                "Можно повторить отдельно шаг {path}. Сверьте попытку и расходы. Общий resume пересмотрит и другие препятствия."
+            );
+            if selected == Some(path) {
+                data.next_read = Some(step_args("retry", run, path));
+            }
+            return data;
         }
 
         let replacements = self.replacements();

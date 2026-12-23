@@ -970,6 +970,17 @@ impl Browser {
                         if group { GROUP.hint() } else { SESSION.hint() },
                         DETAILS.hint(),
                     ];
+                    if frame.writable && !group {
+                        if s.state
+                            .requests()
+                            .values()
+                            .any(|q| q.node_id == self.selected)
+                        {
+                            keys.insert(0, (RETRY.0, "К вопросу"));
+                        } else if s.state.retryable(&s.plan, &self.selected).is_ok() {
+                            keys.insert(0, RETRY.hint());
+                        }
+                    }
                     if s.plan.queue.is_some() {
                         keys.push((BACK.0, "Очередь"));
                     }
@@ -1092,6 +1103,14 @@ impl Browser {
         let (title, note, items) = match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
             Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame)),
+            Page::Retry(p) => (
+                "Повтор агента".into(),
+                "Enter  подтвердить    Esc  отмена".into(),
+                crate::cli::observation::proposal(p, frame.status.run_id.as_deref().unwrap())
+                    .lines()
+                    .map(|line| Item::Text(PLAIN, line.to_owned()))
+                    .collect(),
+            ),
             Page::Preview(text, ..) => (
                 "Предпросмотр".into(),
                 format!(

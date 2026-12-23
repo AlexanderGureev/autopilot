@@ -42,11 +42,12 @@ impl<'a> Client<'a> {
 
     fn change(&self, observed: Option<(&str, usize)>, change: Change) -> Result<Reply, Error> {
         let mut run_id = None;
+        let outbox = matches!(change, Change::Retry { .. }).then(crate::app::Outbox::default);
         let mut operator = Operator {
             host: self,
             run_id: &mut run_id,
             observed,
-            outbox: None,
+            outbox: outbox.as_ref(),
         };
         operator.execute(
             Request::Change {
@@ -119,6 +120,68 @@ fn competing_answers(session: &Session, key: &str) -> Result<(), String> {
             ));
         }
         continuation(&db, ID, peer, Event::Wake)?;
+    }
+    Ok(())
+}
+
+pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), String> {
+    let db = RefCell::new(Memory::snapshot(s));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let client = Client {
+        live: true,
+        ..Client::new(&db, &build, &s.plan)
+    };
+    let proposal = s.retry_proposal(ID, step)?;
+    let reply = client.change(None, proposal.confirm())?;
+    let restored = client.read(ID)?;
+    let consent = &restored.history[proposal.cursor];
+    if consent.notifications.len() != 1
+        || !restored
+            .receipts
+            .iter()
+            .any(|(key, d)| !s.receipts.contains_key(key) && *d == Delivery::Delivered)
+    {
+        return Err("independent retry lost long-running notification".into());
+    }
+    if !matches!(reply, Reply::Report(..))
+        || restored
+            .history
+            .iter()
+            .filter(|r| matches!(r.event, Event::Retry { .. }))
+            .count()
+            != 1
+    {
+        return Err("client left a reservation after driver exit".into());
+    }
+    let attempts = restored.step(step).attempts;
+    if attempts.len() != 3
+        || attempts[1].site.is_some()
+        || attempts[2].site.is_none()
+        || attempts[2].action.retry.is_some()
+    {
+        return Err("takeover failed to reissue T2 as T3".into());
+    }
+    Ok(())
+}
+
+pub(super) fn invalid_retry_job(s: &Session) -> Result<(), String> {
+    let db = RefCell::new(Memory::snapshot(s));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let client = Client::new(&db, &build, &s.plan);
+    for confirmation in [None, Some("token".into())] {
+        let change = Change::Retry {
+            step: "J1".into(),
+            confirmation,
+        };
+        if !matches!(client.change(None, change), Err(Error::Request(_))) {
+            return Err("job ID accepted as retry target".into());
+        }
     }
     Ok(())
 }
@@ -424,7 +487,19 @@ impl Storage for Client<'_> {
         commit: crate::app::Commit<'_>,
         check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
-        self.journal.borrow_mut().append(id, commit, check)
+        // The other driver observed consent and reserved T2 but dropped
+        // its lease before admission, before the client can refresh.
+        let race = self.live && matches!(commit.record.event, Event::Retry { .. });
+        let mut db = self.journal.borrow_mut();
+        db.append(id, commit, check)?;
+        if race {
+            let mut driver = db.read(id)?;
+            driver
+                .apply(&mut db.journal(), id, Event::Wake, driver.time())
+                .map_err(String::from)?;
+            self.live = false;
+        }
+        Ok(())
     }
 }
 
@@ -531,7 +606,8 @@ impl Host for Client<'_> {
     }
 
     fn journal<'a>(&self, db: &'a mut Self) -> crate::app::Journal<'a> {
-        crate::app::Journal::new(db, Map::new())
+        let channel = crate::app::Channel::Async(|_| Ok(Box::new(|| Ok(true))));
+        crate::app::Journal::new(db, Map::from([("desktop".into(), channel)]))
     }
 
     fn deliver_answer(&self, _: &Self, _: &str, _: usize, _: usize) -> Result<(), String> {
@@ -563,7 +639,7 @@ impl Host for Client<'_> {
             .ok_or_else(|| Error::Git("no target".into()))
     }
 
-    fn ensure_base(&self, _: &str, _: &str, _: &Target) -> Result<(), Error> {
+    fn ensure_base(&self, _: &str, _: &str, _: &Target, _: bool) -> Result<(), Error> {
         Ok(())
     }
 

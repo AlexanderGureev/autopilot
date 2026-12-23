@@ -66,7 +66,7 @@ fn probe_from(
     };
 
     let outdated = matches!(event,
-        Event::Revise {revision, ..} | Event::ReviewReplacement {revision, ..}
+        Event::Revise {revision, ..} | Event::ReviewReplacement {revision, ..} | Event::Retry {cursor:revision,..}
         if *revision != parent.history.len());
     if outdated != (effect == Effect::Conflict) {
         return Err(format!(

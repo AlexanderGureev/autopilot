@@ -365,23 +365,37 @@ fn session_id<'a>(id: &'a Value, expected: Option<&str>) -> Result<&'a str, Stri
     Ok(session)
 }
 
-fn reply(id: &Value, expected: Option<&str>, result: Value) -> Result<Reply, String> {
-    let session = session_id(id, expected)?;
-    let payload = match result.get("response") {
-        Some(_) if result.as_object().is_some_and(|fields| fields.len() != 1) => {
-            return Err("ambiguous provider response".into());
-        }
-        Some(response) => response,
-        None => &result,
-    };
-    Ok(Reply::Response {
-        session: session.into(),
-        outcome: protocol::parse(&payload.to_string())
-            .unwrap_or_else(|message| Outcome::Failed { message }),
-    })
+// Only a fully validated provider turn may retain its session when the
+// agent's answer fails the response contract.
+fn confirmed(session: String, outcome: Result<Outcome, String>) -> Reply {
+    Reply::Response {
+        session,
+        outcome: outcome.unwrap_or_else(|message| Outcome::Failed { message }),
+    }
 }
 
-fn strict_reply(session: String, mut result: Value) -> Result<Reply, String> {
+fn reply(
+    id: &Value,
+    expected: Option<&str>,
+    result: Result<Value, String>,
+) -> Result<Reply, String> {
+    let session = session_id(id, expected)?;
+    Ok(confirmed(
+        session.into(),
+        result.and_then(|result| {
+            let payload = match result.get("response") {
+                Some(_) if result.as_object().is_some_and(|fields| fields.len() != 1) => {
+                    return Err("ambiguous provider response".into());
+                }
+                Some(response) => response,
+                None => &result,
+            };
+            protocol::parse(&payload.to_string())
+        }),
+    ))
+}
+
+fn strict_reply(mut result: Value) -> Result<Outcome, String> {
     let response = result
         .as_object_mut()
         .filter(|fields| fields.len() == 1)
@@ -396,8 +410,5 @@ fn strict_reply(session: String, mut result: Value) -> Result<Reply, String> {
         }
         _ => {}
     }
-    Ok(Reply::Response {
-        session,
-        outcome: protocol::response(response)?,
-    })
+    protocol::response(response)
 }

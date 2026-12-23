@@ -29,7 +29,7 @@ const BUILD: &str = "Справка описывает установленны�
 
 const MODE: &str = "mode управляет выдачей действий. Обычный режим normal возможен и до старта, и при работе, ожидании или успехе. Другие режимы — paused, stopped, abandon.";
 
-const EDIT_WARNING: &str = "Ограничения\nПри version_conflict сверьте ap queue и предложение заново. При окончательной отмене правки запрещены. data.started отмечает старт даже без ведущего. После записи работающий ведущий может сразу выдать разрешённые задачи. На паузе и после stop выдача ждёт resume.";
+const EDIT_WARNING: &str = "Ограничения\nПри version_conflict сверьте ap queue и предложение заново. При окончательной отмене правки запрещены. data.started отмечает старт даже без ведущего. После записи работающий ведущий может сразу выдать разрешённые задачи. На паузе и после stop выдача ждёт явного продолжения.";
 
 const EXITS: &str = "0 успех, 1 ошибка исполнения или несовпадение сценария, 2 запрос или конфигурация, 3 нужно решение или продолжение, 4 окончательная отмена запуска либо отказ от очистки";
 
@@ -87,7 +87,7 @@ fn notes(topic: &str) -> Value {
         "watch" => json!({
             "keys":super::keys::table(),
             "session":"За пределами корня проекта watch --run ID работает только для чтения. В сессии видны выдачи текущего назначения, вопросы и подтверждённые итоги, в том числе после завершения. Между сообщениями агента показана сводка видимых действий и ошибок. Enter раскрывает сообщения, команды и результаты в пределах ленты. Лента ограничена, возможны пропуски. ?? означает неизвестное время. Команды и вывод могут содержать секреты. Для диагностики всей задачи используйте logs.",
-            "owner":"Проверьте предмет, версию и оставшиеся вопросы. После записи ответа проверьте, требуется ли resume.",
+            "owner":"На графе R открывает вопрос или предложение повтора. После перехода WATCH → RESUME вы ведёте запуск. Теперь q оставляет работу в фоне, Ctrl+C выполняет stop. Проверьте предмет, версию и оставшиеся вопросы. После записи ответа проверьте, требуется ли resume.",
             "queue":format!("Аргументы с пробелами берите в кавычки. При version_conflict проверьте обновлённый состав перед повтором. {}",super::ACTIVE_QUEUE),
             "stream":"Вне TTY — текст. --json всегда выдаёт JSONL со сводками status без ввода. Первый снимок и изменения до выхода ведущего. --since N пропускает уже виденные события. Поздняя квитанция и выход ведущего могут обновить снимок с тем же cursor. Все промежуточные события доступны через get events.",
             "notifications":"В autopilot.toml укажите [notifications]\nchannels = [\"terminal\"]\nlongRunningAfter = \"45m\"\nПорог необязателен, целое число s, m или h. Только на macOS доступен второй канал desktop. В status смотрите delivered, failed или unknown. Повторной отправки нет."
@@ -99,9 +99,9 @@ fn notes(topic: &str) -> Value {
                 "cursor":"JSONL, один документ версии 2 на запись. data.cursor строго больше N, первый курсор 1. Сохраните последний cursor. По умолчанию N = 0.",
                 "history":"Упорядоченные записи time (мс), event, changes по полному пути и actions. notifications содержит зафиксированные сигналы, status показывает доставку.",
                 "event.type":{"reviewReplacement":"сверка и открытие запроса replace-assignment для поколения задания","activity":"достигнут порог активного времени","revise":"неизменяемая ревизия плана","begin":"старт","admit":"допуск одной попытки после проверки версии, site с каталогом и выбранной программой","attempt_timeout":"достигнут предел timeoutMs от допуска, остановка только указанной попытки","cancel":"окончательная отмена","pause":"запрет новых выдач",
-                    "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы",
+                    "stop":"прерывание с сохранением","resume":"снять паузу и рассмотреть отказы","retry":"согласие на повтор nodeId после attemptId по версии cursor, resume=true разрешает продолжение",
                     "wake":"выбор после команды","answer":"решение владельца","reconciled":"сверенный исход","finished":"attemptId, outcome, diagnostics"},
-                "actions.type":{"start":"Назначение до допуска. nodeId, attemptId, inputs с источником и версией, assignment с программой и выходами, session, timeoutMs при наличии, reason","stop":"attemptId"},
+                "actions.type":{"start":"Назначение до допуска. nodeId, attemptId, inputs с источником и версией, assignment с программой и выходами, session, timeoutMs при наличии, reason. У ручного повтора retry.kind=manual и retry.attemptId предыдущей выдачи","stop":"attemptId"},
                 "outcome.status":["fact","completed","failed","blocked","cancelled","unstarted","unknown","lost"],
                 "state":"nodes, waits и result. Успех содержит outputs, отказ содержит reason.",
                 "status":{"waiting":"ожидание","active":"открытый граф","running":"получена попытка",
@@ -121,7 +121,7 @@ fn notes(topic: &str) -> Value {
             json!({"storageVersion":crate::app::FORMAT,"build":"У сохранённого запуска version и sha256 закреплённого CLI. Показан и после закрытия.",
             "result":format!("{MODE} Из любого каталога по --run ID. Результат смотрите в state, при успехе state=succeeded и active=false. В workspace и target указана область управления. Последнее сообщение доступно в inspect --attempt, в сводке видны его тип и время. Для Git gitResult показывает базу и последний принятый коммит, complete и команду diff. У каждого jobs[].accepted своя пара SHA. executors содержит выданные попытки, live означает присутствие ведущего процесса. Код 0 подтверждает чтение даже при ошибке запуска. В полном отчёте run сводка находится в data.status. Скопируйте attemptId для inspect, logs и events --timeline. Если после старта снято последнее задание, состояние attention, на паузе и после stop — paused."),
             "progress":"Готово counts.steps.succeeded + skipped из total. Вызовы workflow исключены. counts.nodes и counts.succeeded охватывают весь план. counts.attempts считает выдачи, включая служебные фазы, counts.active — действующие выдачи, counts.waiting — пути в waits. Выдача не подтверждает старт программы.",
-            "read":"Просмотрите весь attention и waits по waitOrder. kind — состояние шага, outcome — ответ исполнителя, exitCode — код процесса. Если сработал repairLimit, откройте inspect шага и проверьте замечания. rejectedAttemptId относится к отклонённой редакции. nextRead ведёт к inspect, show или inbox. Сверьте resolution. Выполняйте nextStep только по поручению владельца."
+            "read":"Просмотрите весь attention и waits по waitOrder. kind — состояние шага, outcome — ответ исполнителя, exitCode — код процесса. Если сработал repairLimit, откройте inspect шага и проверьте замечания. rejectedAttemptId относится к отклонённой редакции. nextRead ведёт к inspect, show или inbox. У каждого сбоя есть адрес inspect. Для повтора одного агента откройте retry из nextRead шага. Сверьте resolution. Выполняйте nextStep только по поручению владельца."
             })
         }
         "inspect" => {
@@ -129,7 +129,7 @@ fn notes(topic: &str) -> Value {
             "selection":"inspect JOB возвращает result задания или корня запуска. inspect STEP возвращает nodeId и result только выбранного шага с полными outputs. В nodes остаются версии материалов. При совпадении имени шага с корнем inspect 1 возвращает оба результата, включая nodes[1].state. Последняя выдача — последний ID в attemptIds. Фактические входы и доступные потоки читайте через --attempt.",
             "review":"В review.verdicts поле accepted содержит true, false, pending или skipped. У пропущенной проверки есть причина в status, выходов нет. Для выданной сверки inspect --attempt показывает inputs и при условии when.nonEmpty также matched=true.",
             "artifacts":"В Git сверяйте delivery.baseSha и candidateSha. Команду diff выполняют в repository. Для успешных выходов inspect JOB --run ID показывает name, path, sizeBytes и sha256. Скопируйте результат до явной очистки запуска.",
-            "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Снимок Git — отдельный шаг после подготовки. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
+            "result":"План, ожидания, attemptIds текущего назначения и следующий шаг. Исполнитель относится к последней выдаче. В ap inspect --run ID --attempt A сопоставьте phase, executor и reason. При attempt_timeout проверьте timeoutMs, stopReason, resultKnown и nextRead. Смотрите site.workspace, site.program, requestedOutputs и requestedSession. После ручного повтора retry.attemptId указывает предыдущую попытку. diagnostics.programStart — confirmed, notStarted или unknown. groupStopped сообщает об остановке группы. Снимок Git — отдельный шаг после подготовки. У повтора своя причина. Старые назначения доступны по ID выдачи. По attemptId доступны задание, входы, outcome исполнителя и decision движка. При failed сверяйте сообщение адаптера и код выхода. При отказе смотрите также outcome.fact.defect, вердикт accepted, turn.repair и предел maxRepairs. Для имени с дефисом используйте inspect --run ID --json -- --help.",})
         }
         "logs" => json!({
             "result":"Команда — stdout и stderr, external — stderr, агент — сообщения, инструменты и результаты. У Git нет потока. В data массив, при --follow JSONL. kind=notice поясняет, gap отмечает пропуск. Они не расходуют --tail и сохраняют место среди попыток. historical отмечает прошлые попытки, attemptIds перечисляет объединённые фазы Git.",
@@ -147,11 +147,17 @@ fn notes(topic: &str) -> Value {
             "decision":"При stale_request сверьте inbox и show. Повтор того же ответа не создаёт второй записи. question — дословный текст до EOF. approval — только явное решение человека по subject и revision. accepted означает запись ответа. Команда не ждёт подтверждения desktop. Доставку можно сверить в status. Если есть remainingRequests, сначала откройте ap inbox --run ID из nextRead, даже при needsResume=true. Без вопросов устраните препятствия из ap status --run ID. При needsResume=true по поручению выполните ap resume --run ID для продолжения или сверки. Отказ оставляет зависимые шаги остановленными. resume позволяет пересмотреть отказ и может запустить другие разрешённые действия. accept-criteria подтверждает критерии конкретного кандидата. Подтверждение recheck-snapshot разрешает повторный снимок исправленного дерева."})
         }
         "pause" => {
-            json!({"result":"Приостанавливает выдачу и допуск до resume. Уже допущенные действия могут завершиться."})
+            json!({"result":"Приостанавливает выдачу и допуск до resume или явного продолжения в retry. Уже допущенные действия могут завершиться."})
         }
         "stop" => {
             json!({"result":"Обычный stop останавливает исполнителей и оставляет незакрытый запуск в mode=stopped, state=paused. Окончательная отмена только через stop --abandon --run ID. До старта можно закрыть даже пустую очередь после remove без выдачи задач. Обычный stop допускает правки очереди. С записи окончательной отмены состав зафиксирован, вопросы и согласия на отзыв закрыты. История и неизвестные исходы сохраняются. Код отмены 4 после освобождения всех резервов."})
         }
+        "retry" => json!({
+            "result":"В корне проекта выберите полный путь из status и inspect. Для пути с дефисом используйте ap retry --run ID --json -- -step. Без --run запуск выбирается как для resume. Без --confirm с --json или вне терминала код 3 означает предложение или открытый вопрос из show. Ответ на вопрос передайте через answer.",
+            "owner":"Сверьте причину, версию и последствия. Проверьте попытку из nextRead. По явному решению владельца выполните ap retry STEP --run ID --confirm TOKEN с confirmation этого предложения. При version_conflict снова откройте предложение. Запись согласия разрешает одну выдачу. Результат смотрите в сводке или отчёте ведущего.",
+            "terminal":"На графе нажмите R, затем Enter для подтверждения или Esc для отмены (код 4 в отдельной команде). После паузы или stop подтверждение продолжает запуск и может выдать другую разрешённую работу. При открытом отзыве сначала завершите замену или отмените её общим resume.",
+            "keys":super::keys::table(),
+        }),
         "resume" => json!({
             "keys":super::keys::table(),
             "result":"Закреплённая сборка сверяет исполнителей, материалы и результаты. Ctrl+C, SIGHUP и SIGTERM в ведущем процессе выполняют stop. Закрытый запуск возобновить нельзя. Самостоятельный resume для начатой пустой очереди возвращает 3. Пополните её через add или выполните stop --abandon --run ID. При нескольких запросах проверьте весь список через ap inbox --run ID и каждый предмет через ap show Q --run ID. Если ошибка в фиксированных данных графа, изучите status и исправьте план для нового запуска. При unknown эффект не установлен. Проверьте его, затем передайте решение владельца через answer.",
@@ -187,7 +193,7 @@ fn page(cmd: clap::Command, scenarios: &[&str]) -> clap::Command {
     let notes = notes(topic);
 
     for (field, value) in notes.as_object().unwrap() {
-        if matches!(topic, "run" | "resume") && field == "keys" {
+        if matches!(topic, "run" | "resume" | "retry") && field == "keys" {
             writeln!(
                 text,
                 "В интерактивном терминале ведущий открывает экран. {} выполняет stop, {} оставляет работу в фоне и освобождает терминал. Клавиши — ap get watch.",

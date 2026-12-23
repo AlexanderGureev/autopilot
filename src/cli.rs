@@ -10,7 +10,7 @@ pub(crate) mod plan;
 mod terminal;
 pub(crate) mod watch;
 
-pub(crate) const ACTIVE_QUEUE: &str = "При разрешённой выдаче ведущий может сразу выдать задачи после записи.\nНа паузе и после stop для продолжения нужен resume.";
+pub(crate) const ACTIVE_QUEUE: &str = "При разрешённой выдаче ведущий может сразу выдать задачи после записи.\nНа паузе и после stop требуется resume или явное продолжение в retry.";
 
 use clap::{CommandFactory, Parser, Subcommand};
 use observation::{command_line, safe, single_line, size};
@@ -359,6 +359,18 @@ pub(crate) enum Control {
         run: Option<String>,
     },
 
+    /// Показать предложение повтора одного сбоя агента или подтвердить его
+    #[command(after_help = "ap retry J1/agy --run ID --json")]
+    Retry {
+        /// Полный путь шага из status
+        step: String,
+        #[arg(long)]
+        run: Option<String>,
+        /// Явное согласие владельца для показанной версии
+        #[arg(long, value_name = "TOKEN")]
+        confirm: Option<String>,
+    },
+
     /// Из рабочей папки сверить незакрытый запуск, снять паузу и продолжить работу
     #[command(after_help = "ap resume --run ID")]
     Resume {
@@ -427,6 +439,7 @@ impl Control {
             | Self::Answer { run, .. }
             | Self::Pause { run }
             | Self::Stop { run, .. }
+            | Self::Retry { run, .. }
             | Self::Resume { run } => run,
         };
         (run.as_deref(), None)
@@ -483,6 +496,10 @@ impl Command {
                     },
                     Control::Pause { .. } => Change::Pause,
                     Control::Resume { .. } => Change::Resume,
+                    Control::Retry { step, confirm, .. } => Change::Retry {
+                        step,
+                        confirmation: confirm,
+                    },
                     Control::Stop { abandon: true, .. } => Change::Abandon,
                     Control::Stop { .. } => Change::Stop,
                     _ => return Err(Failure::request("expected a control command")),

@@ -1088,6 +1088,46 @@ inputs.issues={{rejections=["review"]}}"#
 
 pub(super) fn run(seed: u64) -> Result<Session, String> {
     replacement_history()?;
+    let agents = Catalog::read(
+        &PROJECT.replace(
+            "kind=\"external\"\nargv=[\"read\"]",
+            "kind='agent'\nexecutor='codex'\ninstruction='read'",
+        ),
+        &workflows(),
+    )?;
+    let mut branch = failure(&agents, failed())?;
+    let step = "J1/step";
+    let old = branch.retry_proposal("run", step)?;
+    let mut changed = branch.clone();
+    send(&mut changed, Event::Resume)?;
+    ensure(
+        send(&mut changed, old.event()).is_err(),
+        "retry after mode change",
+    )?;
+    replace(&mut branch, &agents)?;
+    let review = request(&branch)?;
+    clients::invalid_retry_job(&branch)?;
+    for approved in [false, true] {
+        if approved {
+            send(&mut branch, approval(&review))?;
+        }
+        let history = branch.report();
+        ensure(
+            branch.retry_proposal("run", step).is_err()
+                && send(&mut branch, old.event()).is_err()
+                && branch.report() == history,
+            "INV-026: retry cancelled withdrawal",
+        )?;
+    }
+    replace(&mut branch, &agents)?;
+    send(&mut branch, Event::Resume)?;
+    send(&mut branch, Event::Wake)?;
+    finish(&mut branch, step, failed())?;
+    ensure(
+        send(&mut branch, old.event()).is_err()
+            && branch.retry_proposal("run", step)?.attempt_id != old.attempt_id,
+        "retry crossed generation",
+    )?;
     let files = workflows();
     for bad in [
         PROJECT.replace("files", "missing"),

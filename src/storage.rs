@@ -498,7 +498,7 @@ impl Database {
             }
         }
 
-        let flags = if matches!(usage, Use::Read | Use::Preview) {
+        let flags = if matches!(usage, Use::Read | Use::Preview | Use::RetryPreview) {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE

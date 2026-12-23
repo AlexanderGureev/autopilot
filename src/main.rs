@@ -233,6 +233,17 @@ fn execute(
                     .ok_or_else(|| std::io::Error::other("нет связи с терминалом"))?;
                 process::foreground::detach(pipe, id)
             },
+            |args| {
+                use process::foreground::Launch;
+                match process::foreground::start(args)? {
+                    Launch::Exited(code) => Ok(Some(code)),
+                    Launch::Detached(id) => {
+                        cli::commands::detached(&id);
+                        Ok(None)
+                    }
+                    Launch::Driver(_) => unreachable!(),
+                }
+            },
         ),
     }
 }
@@ -564,8 +575,14 @@ impl Host for Client {
         catalog()
     }
 
-    fn ensure_base(&self, id: &str, root: &str, target: &app::Target) -> Result<(), Error> {
-        git::ensure_base(id, root, target)
+    fn ensure_base(
+        &self,
+        id: &str,
+        root: &str,
+        target: &app::Target,
+        restore: bool,
+    ) -> Result<(), Error> {
+        git::ensure_base(id, root, target, restore)
     }
 
     fn queue_workspace(&self) -> Result<app::QueueWorkspace, Error> {

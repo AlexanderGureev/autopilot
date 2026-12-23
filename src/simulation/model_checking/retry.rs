@@ -120,6 +120,7 @@ fn prepare(
 }
 
 pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+    known_failure(&sim.run_id)?;
     let (root, successes) = prepare(&mut sim, initial)?;
     let run = &sim.run_id;
     use Effect::{Recorded, Redundant, Rejected, Stale};
@@ -166,6 +167,121 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         },
     )?;
     examples.finish(run)
+}
+
+// Both clients submit the identical decision. Keep the original event
+// addressable after every write, including a successful first confirmation.
+fn known_failure(run: &str) -> Result<(), String> {
+    use crate::app::{Catalog, Map};
+    let c = Catalog::read(
+        "version=2\n[operations.'ask@1']\nkind='agent'\nexecutor='codex'\ninstruction='ask'",
+        &Map::from([(
+            "review".into(),
+            "version=1\n[[nodes]]\nid='one'\nuses='ask@1'".into(),
+        )]),
+    )?;
+    let started = begin(
+        &Session::new(c.plan("/simulation".into(), "review", &[])?),
+        run,
+    )?;
+    let first = super::original(&started, "one")?;
+    let site = site(&started.plan, first);
+    let (_, admitted) = probe(
+        &started,
+        run,
+        &Event::Admit {
+            attempt_id: first.attempt_id.clone(),
+            site: site.clone(),
+        },
+    )?;
+    let (_, root) = probe(
+        &admitted,
+        run,
+        &Event::Finished {
+            attempt_id: first.attempt_id.clone(),
+            outcome: crate::simulation::queue::failed(),
+            diagnostics: crate::simulation::stopped(),
+        },
+    )?;
+    let retry = root.retry_proposal(run, "one")?.event();
+    let mut reached = [false; 3];
+    explore(
+        root,
+        run,
+        4,
+        |s| {
+            let mut events = vec![
+                ("Retry".into(), retry.clone()),
+                ("Pause".into(), Event::Pause),
+                ("Resume".into(), Event::Resume),
+                ("Stop".into(), Event::Stop),
+                ("Cancel".into(), Event::Cancel),
+                ("Wake".into(), Event::Wake),
+                (
+                    "Admit".into(),
+                    Event::Admit {
+                        attempt_id: "1:one:2".into(),
+                        site: site.clone(),
+                    },
+                ),
+            ];
+            let fresh = s
+                .retry_proposal(run, "one")
+                .ok()
+                .map(|p| p.event())
+                .filter(|e| e != &retry);
+            let width = 7 + usize::from(fresh.is_some());
+            if let Some(event) = fresh {
+                events.push(("Fresh".into(), event));
+            }
+            (width, events)
+        },
+        |path, _, _, effect, branch| {
+            let mut paused = false;
+            let mut cancelled = false;
+            let mut approvals = 0;
+            let mut issues = 0;
+            for r in branch.history.iter().skip(3) {
+                match &r.event {
+                    Event::Stop | Event::Pause => paused = true,
+                    Event::Cancel => cancelled = true,
+                    Event::Resume => paused = false,
+                    Event::Retry {
+                        resume, attempt_id, ..
+                    } => {
+                        if *resume != paused || *attempt_id != first.attempt_id || cancelled {
+                            return Err("INV-021: consent for wrong mode or attempt".into());
+                        }
+                        paused = false;
+                        approvals += 1;
+                    }
+                    Event::Admit { attempt_id, .. }
+                        if paused || cancelled || issues != 1 || attempt_id != "1:one:2" =>
+                    {
+                        return Err("INV-003/014: admission without live reservation".into());
+                    }
+                    _ => {}
+                }
+                for a in super::starts(r) {
+                    issues += 1;
+                    if paused || cancelled || approvals != 1 || issues != 1 || a.retry.is_none() {
+                        return Err("INV-021: invalid dispatch on consent".into());
+                    }
+                }
+            }
+            if approvals > 1 {
+                return Err("INV-021: duplicate consent".into());
+            }
+            reached[0] |= path == ["Retry", "Wake", "Admit"] && effect == Effect::Recorded;
+            reached[1] |= path == ["Retry", "Retry"] && effect == Effect::Conflict;
+            reached[2] |= path == ["Stop", "Fresh", "Wake", "Admit"] && effect == Effect::Recorded;
+            Ok(())
+        },
+    )?;
+    if reached != [true; 3] {
+        return Err(format!("INV-021: missing witness {reached:?}"));
+    }
+    Ok(())
 }
 
 // This single continuation goes beyond the six probes of the bounded check.

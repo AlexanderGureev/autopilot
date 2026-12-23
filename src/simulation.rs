@@ -419,6 +419,7 @@ struct Memory {
     records: Vec<Record>,
     conflicts: usize,
     reject: bool,
+    lose_reply: bool,
     before_admission: Option<BeforeAdmission>,
     answer_during_notification: Option<String>,
     receipts: Map<Delivery>,
@@ -459,6 +460,7 @@ impl Memory {
             records: session.history.clone(),
             conflicts: 0,
             reject: false,
+            lose_reply: false,
             before_admission: None,
             answer_during_notification: None,
             receipts: session.receipts.clone(),
@@ -556,6 +558,9 @@ impl Storage for Memory {
             return Err(WriteError::Interrupted);
         }
         self.records.push(r.clone());
+        if std::mem::take(&mut self.lose_reply) {
+            return Err(WriteError::Storage("lost append reply".into()));
+        }
         Ok(())
     }
 }

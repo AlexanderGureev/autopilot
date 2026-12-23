@@ -120,12 +120,15 @@ pub(super) fn wait_line(wait: &WaitReason) -> String {
 }
 
 pub(super) fn hint(args: &[String]) -> String {
-    let mut options = true;
+    let mut options = args.first().is_none_or(|cmd| cmd != "retry");
     let words = args.iter().map(String::as_str).filter(|&arg| {
         options &= arg != "--";
         !options || arg != "--json"
     });
-    let bin = if args.first().is_some_and(|cmd| cmd == "inbox") {
+    let bin = if args
+        .first()
+        .is_some_and(|cmd| matches!(cmd.as_str(), "inbox" | "retry"))
+    {
         "ap"
     } else {
         "autopilot"
@@ -739,6 +742,38 @@ pub(super) fn inbox(items: &[app::view::InboxItem], run: &str) -> String {
     safe(&text)
 }
 
+pub(super) fn confirm_args(p: &app::control::RetryProposal, id: &str) -> Vec<String> {
+    let mut args = vec![
+        "retry".into(),
+        "--run".into(),
+        id.into(),
+        "--confirm".into(),
+        p.confirmation.clone(),
+    ];
+    if p.node_id.starts_with('-') {
+        args.push("--".into());
+    }
+    args.push(p.node_id.clone());
+    args
+}
+
+pub(super) fn proposal(p: &app::control::RetryProposal, id: &str) -> String {
+    let mut text = format!(
+        "Запуск {id} · {} · версия {}\nШаг {} · {} · попытка {}\n{}",
+        p.mode.label(),
+        p.cursor,
+        p.node_id,
+        p.executor,
+        p.attempt_id,
+        p.reason
+    );
+    for (name, version) in &p.versions {
+        write!(text, "\nВход {name} · версия {version}").unwrap();
+    }
+    write!(text, "\n{}\nСверить → {}", p.resolution, hint(&p.next_read)).unwrap();
+    safe(&text)
+}
+
 pub(super) fn question(view: &QuestionView) -> String {
     let q = &view.request;
     let mut text = format!(
@@ -981,7 +1016,7 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
             }
             macro_rules! fields {($($key:literal=>$v:expr),*)=>{$(if let Some(v)=&$v{writeln!(text,"{}  {}",$key,serde_json::json!(v)).unwrap();})*};}
-            fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
+            fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"retry"=>d.retry,"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
             if let Executor::Operation(Operation::Agent { task, .. }) = &d.executor {
                 writeln!(text, "{}", serde_json::json!(task)).unwrap();
             }
@@ -1073,6 +1108,18 @@ pub(super) fn event(entry: &Entry) -> String {
             if let Some(next) = &r.next_read {
                 write!(text, "  → {}", hint(next)).unwrap();
             }
+        }
+        PublicEvent::Full(app::Event::Retry {
+            node_id,
+            attempt_id,
+            cursor,
+            resume,
+        }) => {
+            write!(
+                text,
+                "retry  {node_id}  {attempt_id}  cursor={cursor}  resume={resume}"
+            )
+            .unwrap();
         }
         PublicEvent::Full(e) => text.push_str(e.label()),
     }

@@ -2117,7 +2117,7 @@ fn invariants(scenarios: &[serde_json::Value]) {
             ],
         ),
         (19, 20, Some(TIMEOUT), &[]),
-        (21, 21, None, &["recovery", "engine-state"]),
+        (21, 21, Some(RETRY), &["recovery", "engine-state"]),
         (
             22,
             22,

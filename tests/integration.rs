@@ -330,6 +330,13 @@ fn controls() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("retry") {
+        invalid_provider(&Sandbox::new());
+        terminal::retry(&Sandbox::new());
+        delivery::retry_preview(&Sandbox::new());
+        open_code_retry();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("repro") {
         return delivery::repro(&Sandbox::new());
     }
@@ -356,6 +363,7 @@ fn main() {
     delivery::preflight(&Sandbox::new());
     delivery::protected_checkout(&Sandbox::new());
     delivery::route(&Sandbox::new());
+    delivery::retry_preview(&Sandbox::new());
     if std::env::args().nth(1).as_deref() == Some("delivery") {
         delivery::crash(&Sandbox::new());
         return;
@@ -414,6 +422,7 @@ fn pinned(dir: &Sandbox) {
 }
 
 fn terminals() {
+    terminal::retry(&Sandbox::new());
     delivery::diagnostics(&Sandbox::new());
     observation::flags(&Sandbox::new());
     observation::streams(&Sandbox::new());
@@ -1598,7 +1607,94 @@ fn open_code_events() {
     assert!(!logs.to_string().contains("hidden-"));
 }
 
+fn retry(dir: &Sandbox, id: &str, step: &str, code: i32) -> Value {
+    let p = dir.cli(&["retry", step, "--run", id], 3);
+    let answer = dir.cli(
+        &[
+            "retry",
+            step,
+            "--run",
+            id,
+            "--confirm",
+            p["data"]["confirmation"].as_str().unwrap(),
+        ],
+        code,
+    );
+    assert_eq!(answer["command"], "retry");
+    answer
+}
+
+// Only the provider's exported messages establish which request was actually
+// sent. A refused export must not advance the address used by the next probe.
+fn open_code_retry() {
+    let dir = open_code_project();
+    dir.write("ask.reply", "broken JSON");
+    let failed = dir.cli(&["run", "--workflow", "w"], 1);
+    let id = failed["runId"].as_str().unwrap();
+    let info = dir.cli(&["inspect", "--run", id, "--attempt", "1:ask:1"], 0);
+    assert_eq!(info["data"]["session"], "ses_ask");
+    fs::remove_file(dir.root.path().join("ask.reply")).unwrap();
+    let blocked = retry(&dir, id, "ask", 3);
+    assert_eq!(provider_calls(&dir, "export").len(), 1);
+    let q = blocked["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    let show = dir.cli(&["show", q, "--run", id], 0);
+    let same = dir.cli(&["retry", "ask", "--run", id], 3);
+    assert_eq!(same["data"], show["data"]);
+    assert!(same["data"].get("confirmation").is_none());
+    assert!(
+        dir.start(&["retry", "ask", "--run", id])
+            .wait(3)
+            .contains(&format!("ap show {q} --run {id}"))
+    );
+    assert_eq!(
+        dir.cli(&["status", "--run", id], 0)["data"]["cursor"],
+        blocked["data"]["status"]["cursor"]
+    );
+    open_code_answer(&dir, &blocked);
+    dir.write("ask.reply", "malformed");
+    dir.cli(&["resume", "--run", id], 1);
+    for mode in ["stale", "otherNode"] {
+        dir.write("mode", mode);
+        retry(&dir, id, "ask", 1);
+        assert_eq!(provider_calls(&dir, "ask").len(), 3);
+    }
+    dir.write("mode", "valid");
+    dir.write(
+        "ask.reply",
+        r#"{"response":{"status":"failed","message":"refused"}}"#,
+    );
+    retry(&dir, id, "ask", 1);
+    fs::remove_file(dir.root.path().join("ask.reply")).unwrap();
+    let good = retry(&dir, id, "ask", 0);
+    retry_schema(&dir, &good);
+    let calls = provider_calls(&dir, "ask");
+    assert_eq!(calls.len(), 5);
+    for call in &calls[1..] {
+        assert!(
+            call["argv"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair == [json!("--session"), json!("ses_ask")])
+        );
+    }
+    for call in &calls[2..] {
+        assert_eq!(call["task"]["request"]["answer"], "Use A");
+    }
+    assert_eq!(provider_calls(&dir, "export").len(), 6);
+}
+
+fn retry_schema(dir: &Sandbox, response: &Value) {
+    validate(
+        &dir.cli(&["get", "retry"], 0)["data"]["resultSchema"],
+        response,
+    );
+}
+
 fn opencode2() {
+    open_code_retry();
     open_code_turns();
     open_code_history();
     open_code_refusals();
@@ -2632,6 +2728,10 @@ uses="provider@1"
 my $q=decode_json(do {local $/; <STDIN>})->{request};
 my $id=$q->{nodeId};
 my $reply={status=>"blocked",message=>"go?"};
+if ($id =~ /^contradiction/) {
+    print encode_json({type=>"error",error=>{code=>"session_not_found"}}),"\n";
+    $reply={unexpected=>1};
+}
 if ($id eq "value") {
     my $obj={'$serde_json::private::Number'=>"payload-marker"};
     $reply={response=>{status=>"completed",message=>"published",outputs=>{obj=>$obj}}};
@@ -2700,6 +2800,25 @@ id="reply"
 uses="provider@1"
 "#,
     );
+    dir.write(
+        "workflows/contradiction.toml",
+        r#"version=1
+[[nodes]]
+id="contradictionC"
+uses="cmd@1"
+[[nodes]]
+id="contradictionA"
+uses="provider@1"
+"#,
+    );
+    let rejected = dir.cli(&["run", "--workflow", "contradiction"], 1);
+    let id = rejected["runId"].as_str().unwrap();
+    for node in ["contradictionA", "contradictionC"] {
+        let attempt = format!("1:{node}:1");
+        let info = dir.cli(&["inspect", "--run", id, "--attempt", &attempt], 0);
+        assert_eq!(info["data"]["session"]["status"], "unknown", "{node}");
+    }
+    dir.cli(&["stop", "--abandon", "--run", id], 4);
     let blocked = dir.cli(&["run", "--workflow", "lost"], 3);
     let id = blocked["runId"].as_str().unwrap();
     for key in blocked["data"]["state"]["requests"]

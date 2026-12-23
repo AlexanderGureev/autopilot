@@ -89,7 +89,13 @@ pub(crate) trait Host {
 
     fn sources(&self) -> Result<super::Sources, Error>;
 
-    fn ensure_base(&self, id: &str, root: &str, target: &Target) -> Result<(), Error>;
+    fn ensure_base(
+        &self,
+        id: &str,
+        root: &str,
+        target: &Target,
+        restore: bool,
+    ) -> Result<(), Error>;
 
     fn scope(&self, root: &str) -> Result<Target, Error>;
 
@@ -133,6 +139,10 @@ pub(crate) enum Change {
     },
     Pause,
     Resume,
+    Retry {
+        step: String,
+        confirmation: Option<String>,
+    },
     Stop,
     Abandon,
     Add {
@@ -174,12 +184,101 @@ enum Task {
     Change(Change),
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetryProposal {
+    pub node_id: String,
+    pub attempt_id: String,
+    pub cursor: usize,
+    pub mode: Mode,
+    pub executor: String,
+    pub reason: String,
+    pub versions: Map<u64>,
+    pub resolution: String,
+    pub next_read: Vec<String>,
+    pub confirmation: String,
+}
+
+impl RetryProposal {
+    pub fn confirm(&self) -> Change {
+        Change::Retry {
+            step: self.node_id.clone(),
+            confirmation: Some(self.confirmation.clone()),
+        }
+    }
+
+    pub fn event(&self) -> Event {
+        Event::Retry {
+            node_id: self.node_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            cursor: self.cursor,
+            resume: self.mode != Mode::Normal,
+        }
+    }
+}
+
+impl Session {
+    pub fn retry_proposal(&self, run: &str, step: &str) -> Result<RetryProposal, Error> {
+        let a = self
+            .state
+            .retryable(&self.plan, step)
+            .map_err(Error::Request)?;
+        let mode = self.state.mode();
+        let cursor = self.history.len();
+        let token = serde_json::to_vec(&(
+            run,
+            super::steps::generation(&self.plan, step),
+            cursor,
+            mode,
+            a,
+        ))
+        .map_err(|e| Error::Runtime(e.to_string()))?;
+        let (outcome, d) = self.state.receipt(&a.attempt_id).unwrap();
+        let mut reason = match outcome {
+            super::Outcome::Unstarted { .. } => "Отказ до старта".to_string(),
+            super::Outcome::Lost { .. } => "Сессия недоступна".into(),
+            _ => "Ошибка вызова агента".into(),
+        };
+        if let Some(tool) = &d.missing_tool {
+            reason.push_str(&format!(" · не найдена программа {tool}"));
+        }
+        if let Some(code) = d.exit_code {
+            reason.push_str(&format!(" · exit {code}"));
+        }
+        let operation = if self.state.paused() {
+            "Продолжить запуск и повторить шаг. Может начаться и другая разрешённая работа."
+        } else {
+            "Повторить шаг один раз."
+        };
+        Ok(RetryProposal {
+            node_id: step.into(),
+            attempt_id: a.attempt_id.clone(),
+            cursor,
+            mode,
+            executor: a.assignment.provider().unwrap().into(),
+            reason,
+            versions: a
+                .inputs
+                .iter()
+                .map(|(name, m)| (name.clone(), m.version))
+                .collect(),
+            resolution: format!(
+                "{operation} Возможны повторные расходы и внешние эффекты. Сохраняются назначение, рабочая копия и настройки плана. Изменения TOML потребуют нового назначения."
+            ),
+            next_read: super::view::attempt_args(run, &a.attempt_id),
+            confirmation: super::receipt::digest(&token),
+        })
+    }
+}
+
 pub(crate) enum Reply {
     Plan(Box<Plan>),
     Answer(String, AnswerResult),
     Edited(Box<Revision>),
     Report(u8, Box<Report>),
     Snapshot(Box<Summary>),
+    Retry(Box<RetryProposal>),
+    Question(Box<super::view::QuestionView>),
     Queue(Box<super::view::QueueView>),
     Available(super::sources::Available),
 }
@@ -349,6 +448,16 @@ impl<H: Host> Operator<'_, H> {
         self.host.journal(db).with_driver(self.outbox)
     }
 
+    // Embedded controls return to their own driver loop. A separate
+    // command must finish its deliveries before it can exit.
+    fn peer_journal<'a>(&self, db: &'a mut H::Database) -> Journal<'a> {
+        if self.observed.is_some() {
+            self.journal(db)
+        } else {
+            self.host.journal(db)
+        }
+    }
+
     fn open(&self, usage: Use) -> Result<(H::Database, Option<Destination>), Error> {
         let mut db = self.host.database(usage).map_err(Error::Storage)?;
         if self.observed.is_some() {
@@ -426,7 +535,7 @@ impl<H: Host> Operator<'_, H> {
         }
 
         if !transferred {
-            if usage != Use::Preview {
+            if !matches!(usage, Use::Preview | Use::RetryPreview) {
                 db.recover_creation(&entry).map_err(Error::Storage)?;
             }
             if usage == Use::Read {
@@ -467,7 +576,8 @@ impl<H: Host> Operator<'_, H> {
         if !matches!(usage, Use::Read | Use::Preview)
             && let runs::Scope::Git(target) = &a.scope
         {
-            self.host.ensure_base(&a.id, &a.workspace, target)?;
+            self.host
+                .ensure_base(&a.id, &a.workspace, target, usage != Use::RetryPreview)?;
         }
         if matches!(usage, Use::Edit | Use::Create)
             && let Some((_, revision)) = self.observed
@@ -570,6 +680,52 @@ impl<H: Host> Operator<'_, H> {
         let event = match change {
             Change::Pause => Event::Pause,
             Change::Resume => Event::Resume,
+            Change::Retry {
+                step,
+                confirmation: None,
+            } => {
+                let reader = self
+                    .saved(Use::RetryPreview, run, None)?
+                    .ok_or_else(|| Error::Request("no saved run in project".into()))?;
+                let s = reader.session;
+                s.plan.check_retry_path(&step).map_err(Error::Request)?;
+                if let Some(q) = s.state.requests().values().find(|q| q.node_id == step)
+                    && let Some(question) = s.show(&q.request_id)
+                {
+                    return Ok(Reply::Question(Box::new(question)));
+                }
+                return Ok(Reply::Retry(Box::new(s.retry_proposal(&reader.id, &step)?)));
+            }
+            Change::Retry {
+                step,
+                confirmation: Some(token),
+            } => {
+                let run =
+                    run.ok_or_else(|| Error::Request("retry --confirm требует --run ID".into()))?;
+                let reader = self.control(Some(run))?;
+                reader
+                    .session
+                    .plan
+                    .check_retry_path(&step)
+                    .map_err(Error::Request)?;
+                let conflict = || {
+                    Error::Conflict(
+                        "Версия изменилась. Заново сверьте шаг через status и retry".into(),
+                    )
+                };
+                let proposal =
+                    reader
+                        .session
+                        .retry_proposal(&reader.id, &step)
+                        .map_err(|e| match e {
+                            Error::Request(_) => conflict(),
+                            other => other,
+                        })?;
+                if proposal.confirmation != token {
+                    return Err(conflict());
+                }
+                return self.confirm_retry(reader, proposal.event(), observe);
+            }
             Change::Stop => Event::Stop,
             Change::Abandon if run.is_some() => Event::Cancel,
             Change::Abandon => {
@@ -656,13 +812,7 @@ impl<H: Host> Operator<'_, H> {
                 return self.report(session, &id, false);
             }
         } else {
-            // An independent resume can find a live driver. In that case
-            // this client must finish its own notifications before exiting.
-            let mut journal = if self.observed.is_some() {
-                self.journal(&mut db)
-            } else {
-                self.host.journal(&mut db)
-            };
+            let mut journal = self.peer_journal(&mut db);
             session.apply(
                 &mut journal,
                 &id,
@@ -689,6 +839,71 @@ impl<H: Host> Operator<'_, H> {
             live,
             self.host.output(),
         )?)))
+    }
+
+    fn confirm_retry(
+        &self,
+        reader: Reader<H::Database>,
+        event: Event,
+        mut observe: impl FnMut(&str, &Session) -> Monitor,
+    ) -> Result<Reply, Error> {
+        let Reader {
+            mut db,
+            id,
+            mut session,
+        } = reader;
+        let mut lease = db.driver(&id).map_err(Error::Storage)?;
+        let mut command = event;
+        if lease.is_none() {
+            let cursor = session.history.len();
+            session.apply(
+                &mut self.peer_journal(&mut db),
+                &id,
+                command,
+                super::now().map_err(Error::Runtime)?,
+            )?;
+            // An embedded control returns to the driver's own loop. A peer
+            // waits for the scheduler to notice the decision or the lease to
+            // fall vacant (including a driver exiting from an idle snapshot).
+            loop {
+                let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+                if self.observed.is_some()
+                    || session.closed()
+                    || session.state.paused()
+                    || live
+                        && session.history[cursor + 1..]
+                            .iter()
+                            .any(|r| matches!(r.event, Event::Wake))
+                {
+                    return Ok(Reply::Snapshot(Box::new(session.observed_summary(
+                        &id,
+                        live,
+                        self.host.output(),
+                    )?)));
+                }
+                if !live {
+                    lease = db.driver(&id).map_err(Error::Storage)?;
+                    if lease.is_some() {
+                        command = Event::Wake;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        db.sync(&id, &mut session).map_err(Error::Storage)?;
+        let mut runtime = self.host.runtime(&id)?;
+        session.execute_observed(
+            &mut runtime,
+            &mut self.journal(&mut db),
+            &id,
+            command,
+            |s| observe(&id, s),
+        )?;
+        drop(runtime);
+        drop(lease);
+        self.report(session, &id, false)
     }
 
     fn control(&mut self, run: Option<String>) -> Result<Reader<H::Database>, Error> {
@@ -1019,7 +1234,7 @@ impl<H: Host> Operator<'_, H> {
             })?;
             *self.run_id = Some(id.clone());
             if creating && let Some(git) = &target {
-                self.host.ensure_base(&id, &root, git)?;
+                self.host.ensure_base(&id, &root, git, true)?;
             }
         }
 
