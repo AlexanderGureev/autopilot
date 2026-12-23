@@ -462,7 +462,7 @@ impl Plan {
             inputs: Map::new(),
             input_artifacts: Map::new(),
             outputs: Map::new(),
-            execution: cfg.execution.clone(),
+            execution: catalog.execution.clone(),
             notifications: catalog.notifications.clone(),
             resources: cfg.resources.clone(),
             definitions: Map::new(),

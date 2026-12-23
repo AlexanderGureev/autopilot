@@ -755,6 +755,12 @@ impl Session {
                 )) => why.clone(),
                 _ if self.state.verifying(id) => "Нужна сверка последствий".into(),
                 _ if self.state.obstacle(id) => "Препятствие".into(),
+                _ if let Some(block) = attempt_id
+                    .as_deref()
+                    .and_then(|a| self.state.retry_block(a)) =>
+                {
+                    block.into()
+                }
                 _ if attempt_id.is_some() && kind == Failed => "Шаг не принят".into(),
                 _ if kind == Failed => "Ошибка входа или обязательного выхода".into(),
                 _ => "Требуется решение владельца".into(),
@@ -782,7 +788,7 @@ impl Session {
                 Progress::new(NeedsAttention, "empty queue")
             } else if !live {
                 Progress::new(Paused, "no driver, resume for reconciliation")
-            } else if self.state.finished() {
+            } else if self.state.finished() && self.state.retry_deadlines().next().is_none() {
                 Progress::new(Waiting, "resume required")
             } else {
                 return items;
@@ -797,25 +803,31 @@ impl Session {
             return Map::new();
         }
 
-        self.graph_waits()
+        self.graph_waits(self.time())
             .0
             .into_iter()
             .filter_map(|(id, reasons)| Some((id, reasons.first()?.reason.clone())))
             .collect()
     }
 
-    fn graph_waits(&self) -> (Map<Vec<WaitReason>>, Vec<&String>) {
+    fn graph_waits(&self, now: u64) -> (Map<Vec<WaitReason>>, Vec<&String>) {
         if self.closed() {
             return (Map::new(), Vec::new());
         }
         let (mut order, ancestors) = self.plan.display_order().expect("checked plan");
-        let waits = crate::core::waits(&self.plan, &self.state.statuses(), &ancestors);
+        let waits = crate::core::waits(
+            &self.plan,
+            &self.state.statuses(),
+            |id, time| self.state.delay(id, time),
+            now.max(self.time()),
+            &ancestors,
+        );
         order.retain(|id| waits.contains_key(*id));
         (waits, order)
     }
 
-    pub(super) fn waits(&self, live: bool) -> (Map<Vec<WaitReason>>, Vec<&String>) {
-        let (mut waits, order) = self.graph_waits();
+    pub(super) fn waits(&self, live: bool, now: u64) -> (Map<Vec<WaitReason>>, Vec<&String>) {
+        let (mut waits, order) = self.graph_waits(now);
         for reasons in waits.values_mut() {
             if !self.state.begun() {
                 if reasons.is_empty() {
@@ -947,7 +959,7 @@ impl Session {
                 }
             })
             .collect();
-        let (waits, order) = self.waits(live);
+        let (waits, order) = self.waits(live, now);
         let queue = self.plan.queue.as_ref();
         let progress = |job: Option<&str>| {
             use Kind::*;
@@ -1322,7 +1334,10 @@ impl Session {
             } else {
                 "Устраните причину перед запросом повтора.".into()
             }
-        } else if self.state.paused() || !live || self.state.finished() {
+        } else if self.state.paused()
+            || !live
+            || self.state.finished() && self.state.retry_deadlines().next().is_none()
+        {
             data.next_step = Some(resume.clone());
             "Для продолжения нужен resume.".into()
         } else {

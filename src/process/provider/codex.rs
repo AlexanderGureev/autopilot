@@ -115,9 +115,11 @@ impl Adapter for Codex {
         let mut complete = false;
         let mut lost = false;
         let mut active = false;
+        let mut eligible = true;
         let mut failure = "";
         events(stdout, |mut event| {
             let kind = event["type"].as_str();
+            eligible &= kind.is_some() && !super::denied(&event) && !super::denied(&event["item"]);
             if matches!(
                 kind,
                 Some(
@@ -194,7 +196,7 @@ impl Adapter for Codex {
             .as_str()
             .ok_or_else(|| "missing final Codex message".to_string())
             .and_then(protocol::object);
-        reply(&id.unwrap_or_default(), expected, result)
+        reply(&id.unwrap_or_default(), expected, result, eligible)
     }
 
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {

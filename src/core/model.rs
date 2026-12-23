@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) use super::source::Condition;
 use super::source::Execution;
+pub(crate) use super::source::{Condition, RetryCause};
 
 pub(crate) use super::source::{Map, Values};
 pub(crate) type Names = BTreeSet<String>;
@@ -20,6 +20,44 @@ pub(crate) struct Target {
     #[serde(rename = "repositoryId")]
     pub repository_id: String,
     pub branch: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(extend("oneOf" = [
+    {"properties":{"limit":{"const":0}},"not":{"anyOf":[{"required":["on"]},{"required":["delayMs"]}]}},
+    {"properties":{"limit":{"minimum":1}},"required":["on","delayMs"]}
+]))]
+pub(crate) struct RetryPolicy {
+    pub limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("type" = "integer"))]
+    pub delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(length(min = 1))]
+    pub on: BTreeSet<RetryCause>,
+}
+
+impl RetryPolicy {
+    pub fn filtered(&self, supports: impl Fn(&RetryCause) -> bool) -> Self {
+        let on = self
+            .on
+            .iter()
+            .copied()
+            .filter(supports)
+            .collect::<BTreeSet<_>>();
+        if on.is_empty() {
+            Self::default()
+        } else {
+            Self { on, ..*self }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct ServiceRetry {
+    pub phases: Vec<Phase>,
+    pub retry: RetryPolicy,
 }
 
 pub(super) const PLAN_VERSION: u8 = 2;
@@ -49,7 +87,7 @@ pub(crate) struct Plan {
     #[serde(rename = "inputArtifacts")]
     pub input_artifacts: Map<String>,
     pub outputs: Map<String>,
-    pub execution: Execution,
+    pub execution: Execution<RetryPolicy>,
     pub notifications: Notifications,
     pub resources: Map<usize>,
     pub definitions: Map<Definition>,
@@ -86,6 +124,10 @@ pub(crate) enum Resolved {
 pub(crate) struct Step {
     #[serde(rename = "internalTo", skip_serializing_if = "Option::is_none")]
     pub internal_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+    #[serde(rename = "serviceRetry", skip_serializing_if = "Option::is_none")]
+    pub service_retry: Option<ServiceRetry>,
     #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(rename = "timedPhases", default, skip_serializing_if = "Vec::is_empty")]
@@ -208,6 +250,19 @@ pub(crate) struct Assignment {
     pub outputs: Values,
 }
 
+impl Step {
+    pub fn retry_for(&self, action: &Action) -> Option<&RetryPolicy> {
+        match &action.work {
+            Some(work) if !work.producer() => self
+                .service_retry
+                .as_ref()
+                .filter(|s| s.phases.contains(&work.phase))
+                .map(|s| &s.retry),
+            _ => self.retry.as_ref(),
+        }
+    }
+}
+
 impl Assignment {
     pub fn provider(&self) -> Option<&str> {
         match &self.operation {
@@ -236,9 +291,24 @@ pub(crate) enum Launch {
     Unavailable { message: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Automatic {
+    pub cause: RetryCause,
+    pub number: usize,
+    pub limit: usize,
+    pub due_at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum RetryOrigin {
+    Automatic {
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+        #[serde(flatten)]
+        details: Automatic,
+    },
     Manual {
         #[serde(rename = "attemptId")]
         attempt_id: String,
@@ -403,9 +473,19 @@ pub(crate) enum ProgramStart {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum AgentFact {
+    Transient { status: u16 },
+    InvalidResponse,
+    Response,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Diagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_fact: Option<AgentFact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

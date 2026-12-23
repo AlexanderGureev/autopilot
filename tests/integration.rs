@@ -754,11 +754,11 @@ print $f encode_json(\@ARGV), "\n";
 close $f or die;
 my $q=decode_json(do {local $/;<STDIN>})->{request};
 exit 23 if grep { $_ eq "--unsupported" } @ARGV;
-if ($q->{nodeId} eq "failed") {
+if ($q->{nodeId} eq "failed" || $q->{nodeId} eq "failedAgain") {
     print encode_json($_),"\n" for
         {type=>"thread.started",thread_id=>"review"},
         {type=>"turn.started"},
-        {type=>"turn.failed",error=>{message=>"hidden-provider-details"}};
+        {type=>"turn.failed",error=>{message=>($q->{nodeId} eq "failed" ? "hidden-provider-details" : "429 transient invalidResponse")}};
     exit 1;
 }
 my $result = $q->{nodeId} eq "ask" ? {status=>"blocked",message=>"continue?"} :
@@ -865,12 +865,25 @@ print encode_json($_),"\n" for
     );
 
     // The process exit alone cannot distinguish a rejected turn from a CLI failure.
-    let bad = run("failed", "codex", "", 1);
-    let reason = bad["data"]["state"]["nodes"]["failed"]["reason"]
-        .as_str()
-        .unwrap();
-    assert!(reason.contains("turn.failed"), "{reason}");
-    assert!(!reason.contains("hidden-provider-details"));
+    for node in ["failed", "failedAgain"] {
+        let bad = run(
+            node,
+            "codex",
+            "retry={limit=1,delay='1s',on=['invalidResponse']}",
+            1,
+        );
+        let reason = bad["data"]["state"]["nodes"][node]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains("turn.failed")
+                && !reason.contains("429")
+                && !reason.contains("hidden-provider-details"),
+            "{reason}"
+        );
+        assert_eq!(bad["data"]["state"]["attempts"][node], 1);
+    }
+    assert_eq!(starts().len(), 5);
 }
 
 const AGY: &str = concat!(include_str!("common/provider.pl"), include_str!("agy.pl"));
@@ -1153,7 +1166,11 @@ effort="high"
 
 // These two malformed replies would succeed on a portless operation if the
 // optional external wrapper or the default empty outputs were applied first.
-const INVALID_AGENT_REPLIES: [(&str, &str); 2] = [
+const INVALID_AGENT_REPLIES: [(&str, &str); 3] = [
+    (
+        "ambiguous",
+        r#"{"response":{"status":"completed","message":"ok","outputs":{}},"status":"failed"}"#,
+    ),
     (
         "bare",
         r#"{"status":"completed","message":"ok","outputs":{}}"#,
@@ -1180,7 +1197,7 @@ fn open_code_project() -> Sandbox {
         r#"version=2
 [execution]
 maxParallel=4
-maxRetries=1
+retry={limit=1,on=['unstarted']}
 [resources]
 slot=1
 [operations."ask@1"]
@@ -1561,6 +1578,9 @@ fn open_code_events() {
         .chain(INVALID_AGENT_REPLIES.map(|(name, _)| name));
     for node in names.clone() {
         graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='plain@1'\n"));
+        if node == "ambiguous" {
+            graph.push_str("retry={limit=1,delay='1s',on=['invalidResponse']}\n");
+        }
         if node == "model" {
             graph.push_str("model='Acme/$future'\n");
         }
@@ -1628,6 +1648,11 @@ fn retry(dir: &Sandbox, id: &str, step: &str, code: i32) -> Value {
 // sent. A refused export must not advance the address used by the next probe.
 fn open_code_retry() {
     let dir = open_code_project();
+    let workflow = fs::read_to_string(dir.root.path().join("workflows/w.toml")).unwrap();
+    dir.write(
+        "workflows/w.toml",
+        &format!("{workflow}\nretry={{limit=1,delay='1s',on=['invalidResponse']}}"),
+    );
     dir.write("ask.reply", "broken JSON");
     let failed = dir.cli(&["run", "--workflow", "w"], 1);
     let id = failed["runId"].as_str().unwrap();
@@ -1635,7 +1660,7 @@ fn open_code_retry() {
     assert_eq!(info["data"]["session"], "ses_ask");
     fs::remove_file(dir.root.path().join("ask.reply")).unwrap();
     let blocked = retry(&dir, id, "ask", 3);
-    assert_eq!(provider_calls(&dir, "export").len(), 1);
+    assert_eq!(provider_calls(&dir, "export").len(), 2);
     let q = blocked["data"]["status"]["attention"][0]["requestId"]
         .as_str()
         .unwrap();
@@ -1654,11 +1679,17 @@ fn open_code_retry() {
     );
     open_code_answer(&dir, &blocked);
     dir.write("ask.reply", "malformed");
-    dir.cli(&["resume", "--run", id], 1);
+    let resumed = dir.cli(&["resume", "--run", id], 1);
+    assert_eq!(resumed["data"]["state"]["retries"]["ask"], 1);
+    let automatic = dir.cli(&["inspect", "--run", id, "--attempt", "1:ask:5"], 0);
+    assert_eq!(automatic["data"]["retry"]["kind"], "automatic");
+    assert_eq!(automatic["data"]["retry"]["attemptId"], "1:ask:4");
+    assert_eq!(automatic["data"]["retry"]["cause"], "invalidResponse");
+    assert_eq!(automatic["data"]["retry"]["number"], 1);
     for mode in ["stale", "otherNode"] {
         dir.write("mode", mode);
         retry(&dir, id, "ask", 1);
-        assert_eq!(provider_calls(&dir, "ask").len(), 3);
+        assert_eq!(provider_calls(&dir, "ask").len(), 5);
     }
     dir.write("mode", "valid");
     dir.write(
@@ -1670,7 +1701,7 @@ fn open_code_retry() {
     let good = retry(&dir, id, "ask", 0);
     retry_schema(&dir, &good);
     let calls = provider_calls(&dir, "ask");
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 7);
     for call in &calls[1..] {
         assert!(
             call["argv"]
@@ -1680,10 +1711,10 @@ fn open_code_retry() {
                 .any(|pair| pair == [json!("--session"), json!("ses_ask")])
         );
     }
-    for call in &calls[2..] {
+    for call in &calls[3..] {
         assert_eq!(call["task"]["request"]["answer"], "Use A");
     }
-    assert_eq!(provider_calls(&dir, "export").len(), 6);
+    assert_eq!(provider_calls(&dir, "export").len(), 8);
 }
 
 fn retry_schema(dir: &Sandbox, response: &Value) {
@@ -1741,8 +1772,17 @@ fn invalid_agy(dir: &Sandbox) {
         };
         graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='{op}@1'\n{input}\n"));
     }
+    for node in ["text", "denied", "broken", "ambiguous"] {
+        graph = graph.replace(
+            &format!("id='{node}'"),
+            &format!("id='{node}'\nretry={{limit=1,on=['invalidResponse'],delay='1s'}}"),
+        );
+    }
     dir.write("workflows/invalid.toml", &graph);
     let bad = dir.cli(&["run", "--workflow", "invalid"], 1);
+    for (node, n) in [("text", 2), ("denied", 1), ("broken", 1), ("ambiguous", 1)] {
+        assert_eq!(provider_calls(dir, node).len(), n);
+    }
     let state = &bad["data"]["state"];
     let id = bad["runId"].as_str().unwrap();
     for (name, node) in state["nodes"].as_object().unwrap() {
@@ -2405,6 +2445,9 @@ fn invalid_provider(dir: &Sandbox) {
     dir.write("no-tools/claude",concat!(include_str!("common/provider.pl"), r#"
 my $q=decode_json(do {local $/;<STDIN>})->{request};
 my $node=$q->{nodeId};
+open my $f,">>","$node.calls" or die;
+print $f encode_json({argv=>\@ARGV}),"\n";
+close $f or die;
 if ($node eq "oversized"){ $|=1; print "x" x (8*1024*1024+1); sleep 60; exit; }
 if ($node eq "broken"){ print "not-json";exit; }
 if ($node eq "ambiguous" || $node eq "mismatch" || $node eq "nested") {
@@ -2440,6 +2483,11 @@ if ($q->{nodeId} eq "login" || $q->{nodeId} eq "denied") {
     print encode_json({type=>"result",is_error=>JSON::PP::true,
         api_error=>"no_credential",result=>"Not logged in - never-record-901487"});
     exit($q->{nodeId} eq "login" ? 1 : 0);
+}
+if ($node eq "contradiction") {
+    print encode_json({type=>"result",is_error=>JSON::PP::true,
+        api_error=>"authentication_error",api_error_status=>429,error=>{code=>"busy"}});
+    exit 1;
 }
 if ($q->{nodeId} eq "busy") {
     print encode_json({type=>"result",is_error=>JSON::PP::true,
@@ -2552,12 +2600,19 @@ argv=["/bin/echo","ok"]
 [[nodes]]
 id="login"
 uses="provider@1"
+retry={limit=1,delay='1s',on=['transient','invalidResponse']}
 [[nodes]]
 id="denied"
 uses="provider@1"
+retry={limit=1,delay='1s',on=['transient','invalidResponse']}
+[[nodes]]
+id="contradiction"
+uses="provider@1"
+retry={limit=1,delay='1s',on=['transient']}
 [[nodes]]
 id="busy"
 uses="provider@1"
+retry={limit=1,delay='1s',on=['transient']}
 "#,
     );
     let failed = dir.cli(&["run", "--workflow", "errors"], 1);
@@ -2576,6 +2631,45 @@ uses="provider@1"
         );
     }
     assert!(nodes["busy"]["reason"].as_str().unwrap().contains("429"));
+    for (node, n) in [
+        ("login", 1),
+        ("denied", 1),
+        ("busy", 2),
+        ("contradiction", 1),
+    ] {
+        assert_eq!(provider_calls(dir, node).len(), n);
+    }
+    assert!(
+        !failed["data"]["status"]
+            .to_string()
+            .contains("never-record-901487")
+    );
+    let source = dir.cli(&["inspect", "--run", id, "--attempt", "1:busy:1"], 0);
+    assert_eq!(source["data"]["retryCause"], "transient");
+    assert_eq!(source["data"]["diagnostics"]["agentFact"]["status"], 429);
+    let again = dir.cli(&["inspect", "--run", id, "--attempt", "1:busy:2"], 0);
+    let retry = &again["data"]["retry"];
+    assert_eq!(retry["kind"], "automatic");
+    assert_eq!(retry["attemptId"], "1:busy:1");
+    let text = dir.start(&["events", "--run", id]).wait(0);
+    for part in ["automatic", "transient", "1:busy:1", "dueAt"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(
+        retry["dueAt"].as_u64().unwrap(),
+        source["data"]["recordedAt"].as_u64().unwrap() + 1000
+    );
+    assert!(again["data"]["issuedAt"].as_u64().unwrap() >= retry["dueAt"].as_u64().unwrap());
+    assert!(
+        again["data"]["retryBlock"]
+            .as_str()
+            .unwrap()
+            .contains("лимит")
+    );
+    validate(
+        &dir.cli(&["get", "inspect"], 0)["data"]["resultSchema"],
+        &again,
+    );
     assert!(
         dir.cli(&["logs", "login", "--run", id], 0)
             .to_string()
@@ -2622,8 +2716,23 @@ uses="other@1"
     for (node, _) in cases {
         graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='provider@1'\n"));
     }
+    graph = graph.replace(
+        "uses='provider@1'",
+        "uses='provider@1'\nretry={limit=1,delay='1s',on=['invalidResponse']}",
+    );
     dir.write("workflows/invalid.toml", &graph);
     let bad = dir.cli(&["run", "--workflow", "invalid"], 1);
+    for (node, _) in cases {
+        assert_eq!(
+            provider_calls(dir, node).len(),
+            if matches!(node, "extra" | "wrong") {
+                2
+            } else {
+                1
+            },
+            "{node}"
+        );
+    }
     let empty = dir.cli(
         &[
             "inspect",
@@ -2635,6 +2744,11 @@ uses="other@1"
         0,
     );
     assert_eq!(empty["data"]["session"]["status"], "unknown");
+    let id = bad["runId"].as_str().unwrap();
+    let rejected = dir.cli(&["inspect", "wrong", "--run", id], 0);
+    assert_eq!(rejected["data"]["nextRead"][0], "retry");
+    let proposal = dir.cli(&["retry", "wrong", "--run", id], 3);
+    assert_eq!(proposal["data"]["attemptId"], "1:wrong:2");
     for (node, cause) in cases {
         let reason = &bad["data"]["state"]["nodes"][node]["reason"];
         assert!(
@@ -2683,6 +2797,7 @@ my $node=decode_json(do {local $/; <STDIN>})->{request}{nodeId};
 my $bad='{"status":"completed","message":"ok","outputs":{"accepted":false,"accepted":true}}';
 my $good='{"status":"completed","message":"ok","outputs":{"accepted":true}}';
 my $msg={type=>"item.completed",item=>{type=>"agent_message",text=>$node eq "bad"?$bad:$good}};
+$msg->{item}{text}="malformed" if $node eq "malformed";
 print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$node},$msg,{type=>"turn.completed"});
 print encode_json($msg) if $node eq "late";
 print encode_json({type=>"turn.completed"}) if $node eq "double";
@@ -2694,6 +2809,7 @@ print encode_json({type=>"turn.completed"}) if $node eq "double";
     )
     .unwrap();
     let project = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
+    fs::remove_file(dir.root.path().join("workflows/errors.toml")).unwrap();
     dir.write("autopilot.toml", &project.replace("claude", "codex"));
     dir.write(
         "workflows/duplicate.toml",
@@ -2707,10 +2823,16 @@ uses="provider@1"
 [[nodes]]
 id="double"
 uses="provider@1"
+retry={limit=1,on=['invalidResponse'],delay='1s'}
+[[nodes]]
+id="malformed"
+uses="provider@1"
+retry={limit=1,on=['invalidResponse'],delay='1s'}
 "#,
     );
     let bad = dir.cli(&["run", "--workflow", "duplicate"], 1);
-    for node in ["bad", "late", "double"] {
+    assert_eq!(bad["data"]["state"]["retries"], json!({"malformed":1}));
+    for node in ["bad", "late", "double", "malformed"] {
         assert_eq!(
             bad["data"]["state"]["nodes"][node]["status"], "failed",
             "{node}"

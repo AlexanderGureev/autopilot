@@ -24,11 +24,15 @@ fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
 }
 
 fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan, String> {
+    configured(slots, limit, retries, "")
+}
+
+fn configured(slots: usize, limit: usize, retries: usize, author: &str) -> Result<Plan, String> {
     report_plan(
         &PROJECT
             .replace(
                 "maxParallel = 2",
-                &format!("maxParallel = {slots}\nmaxRetries = {retries}"),
+                &format!("maxParallel = {slots}\nretry = {{ limit = {retries}{} }}", if retries == 0 { "" } else { ", on = ['unstarted']" }),
             )
             .replace(
                 "[operations.\"project.collect@1\"]",
@@ -39,7 +43,7 @@ fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan,
             .replace("id = \"right\"", "id = \"right\"\nmodel='other'"),
         SUBMISSION.replace(
             "maxRepairs = 1",
-            &format!("maxRepairs = {limit}\ntimeout=\"1s\"\nmodel='writer'\neffort='deep'\nargs=['--writer']"),
+            &format!("{author}\nmaxRepairs = {limit}\ntimeout=\"1s\"\nmodel='writer'\neffort='deep'\nargs=['--writer']"),
         ),
     )
 }
@@ -440,7 +444,16 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     }
     review_logs()?;
     let slots = if seed & 8 == 0 { 2 } else { 1 };
-    let mut s = submission(slots, 1)?;
+    let mut s = if seed == 42 {
+        start_submission(configured(
+            slots,
+            1,
+            1,
+            "retry={limit=1,delay='1s',on=['invalidResponse']}",
+        )?)?
+    } else {
+        submission(slots, 1)?
+    };
     let order = if slots == 2 && seed & 4 != 0 {
         ["review", "facts"]
     } else {
@@ -517,12 +530,26 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
         require!(s.state.requests().is_empty() && s.state.running().count() == 1);
 
         let prior = a.clone();
-        respond(&mut s, AUTHOR, super::queue::failed())?;
-        let retry = s.retry_proposal("simulation", AUTHOR)?;
-        send(&mut s, retry.event())?;
+        if seed == 42 {
+            let mut event = finished(&prior, super::queue::failed());
+            if let Event::Finished { diagnostics, .. } = &mut event {
+                *diagnostics = Diagnostics {
+                    session: prior.session.clone(),
+                    agent_fact: Some(crate::app::AgentFact::InvalidResponse),
+                    ..super::answers::diagnostics(0, 0, String::new())
+                };
+            }
+            send(&mut s, event)?;
+            require!(s.state.retries()[AUTHOR] == 1);
+        } else {
+            respond(&mut s, AUTHOR, super::queue::failed())?;
+            let retry = s.retry_proposal("simulation", AUTHOR)?;
+            send(&mut s, retry.event())?;
+        }
         let next = action(&s, AUTHOR)?;
         require!(
-            next.turn == prior.turn
+            next.assignment == prior.assignment
+                && next.turn == prior.turn
                 && next.session == prior.session
                 && next.inputs == prior.inputs
                 && next.retry.is_some()
@@ -801,8 +828,8 @@ fn check_turn(
         })
     {
         return Err(format!(
-            "INV-021: {node} maxRetries {}, expected {issued} distinct assignments for the same turn and inputs, admissions {admitted:?}, retries {retries}, got {ids:?}, admissions {actual:?}, retries {spent}",
-            s.plan.execution.max_retries
+            "INV-021: {node} retry limit {}, expected {issued} distinct assignments for the same turn and inputs, admissions {admitted:?}, retries {retries}, got {ids:?}, admissions {actual:?}, retries {spent}",
+            s.plan.execution.retry.as_ref().unwrap().limit
         ));
     }
     Ok(())
@@ -1000,7 +1027,11 @@ fn admission() -> Result<(), String> {
 pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     launch_limits()?;
     admission()?;
-    manual_reservation(None)?;
+    reservation(None, false)?;
+    reservation(None, true)?;
+    if seed == 42 {
+        delayed_retry()?;
+    }
     changed_path()?;
     let mut s = Session::new(plan(2, 1)?);
     let mut db = super::Memory::snapshot(&s);
@@ -1143,7 +1174,7 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     check_cause(&s, AUTHOR, "доработка по замечаниям")?;
     respond(&mut s, AUTHOR, temporary())?;
     restart(&mut s)?;
-    check_cause(&s, AUTHOR, "повторная выдача")?;
+    check_cause(&s, AUTHOR, "автоматический повтор")?;
     require!(s.state.repairs()[AUTHOR] == 1);
     match seed % 3 {
         0 => {
@@ -2491,7 +2522,7 @@ pub(super) fn attempt_timeout() -> Result<Session, String> {
     let project = r#"version=2
 [execution]
 maxParallel=2
-maxRetries=2
+retry={limit=2,on=['unstarted']}
 [resources]
 slot=1
 [operations."run@1"]
@@ -2831,8 +2862,10 @@ instruction="editor"
 pub(super) fn lifecycle(seed: u64) -> Result<Session, String> {
     result_before_release(seed.is_multiple_of(2))?;
     release_before_retry(seed)?;
-    manual_reservation(Some(Event::Pause))?;
-    manual_reservation(Some(Event::Stop))?;
+    for automatic in [false, true] {
+        reservation(Some(Event::Pause), automatic)?;
+        reservation(Some(Event::Stop), automatic)?;
+    }
     stopped_repair()?;
     withdrawn_session(seed.is_multiple_of(2))?;
 
@@ -2904,37 +2937,299 @@ pub(super) fn lifecycle(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn manual_reservation(interrupt: Option<Event>) -> Result<(), String> {
+fn delayed_retry() -> Result<(), String> {
+    use super::{Memory, Simulation};
+    use crate::app::{AgentFact, ProgramStart, Status, Storage};
+    let plan = |other: &str| -> Result<Plan, String> {
+        Ok(Catalog::read("version=2\n[execution]\nretry={limit=2,on=['transient','unstarted'],delay='2s'}\n[resources]\nseat=1\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='work'\nargs=['--same']",
+            &Map::from([("work".into(),format!("version=1\n[[nodes]]\nid='a'\nuses='a@1'\nresources=['seat']\n{other}"))]))?.plan("/simulation".into(),"work",&[])?)
+    };
+    let apply = |s: &mut Session, time, event| -> Result<(), String> {
+        let mut db = Memory::snapshot(s);
+        s.apply(&mut db.journal(), "simulation", event, time)
+            .map_err(String::from)
+    };
+    let start = |other: &str| -> Result<Session, String> {
+        let mut s = Session::new(plan(other)?);
+        send(
+            &mut s,
+            Event::Begin {
+                run_id: "simulation".into(),
+            },
+        )?;
+        Ok(s)
+    };
+    for evidence in [
+        Diagnostics {
+            exit_code: Some(0),
+            ..super::stopped()
+        },
+        Diagnostics {
+            pipe_errors: vec!["pipe".into()],
+            ..super::stopped()
+        },
+        Diagnostics {
+            conflict_versions: Some(Err("changed".into())),
+            ..super::stopped()
+        },
+    ] {
+        let mut conflict = start("")?;
+        let a = action(&conflict, "a")?.clone();
+        apply(&mut conflict, 50, finished(&a, temporary()))?;
+        apply(
+            &mut conflict,
+            100,
+            Event::Reconciled {
+                attempt_id: a.attempt_id,
+                outcome: temporary(),
+                diagnostics: evidence,
+            },
+        )?;
+        apply(&mut conflict, 2200, Event::Wake)?;
+        require!(
+            conflict.state.attempts()["a"] == 1
+                && matches!(conflict.state.status("a"), Some(Status::Failed { .. }))
+        );
+    }
+    let mut invalid = start("retry={limit=1,on=['invalidResponse'],delay='2s'}")?;
+    for (time, message) in [(100, "first"), (400, "reworded")] {
+        apply(
+            &mut invalid,
+            time,
+            Event::Reconciled {
+                attempt_id: "1:a:1".into(),
+                outcome: Outcome::Completed {
+                    message: message.into(),
+                    outputs: Map::from([("extra".into(), json!(1))]),
+                },
+                diagnostics: Diagnostics {
+                    session: Some("malformed".into()),
+                    agent_fact: Some(AgentFact::Response),
+                    ..super::answers::diagnostics(0, 0, String::new())
+                },
+            },
+        )?;
+    }
+    let attempt = invalid.attempt("1:a:1")?;
+    let evidence = json!(invalid.inspect_attempt(&attempt, "simulation", true, 400));
+    require!(evidence["recordedAt"] == 100 && evidence["decision"]["status"] == "waiting");
+    apply(&mut invalid, 2100, Event::Wake)?;
+    require!(invalid.state.attempts()["a"] == 2);
+    let mut s = start("")?;
+    let first = action(&s, "a")?.clone();
+    let mut failure = finished(&first, temporary());
+    if let Event::Finished { diagnostics, .. } = &mut failure {
+        diagnostics.group_stopped = Some(false);
+    }
+    apply(&mut s, 100, failure)?;
+    require!(s.state.running().count() == 1 && s.state.retries().is_empty());
+    let release = Event::Reconciled {
+        attempt_id: first.attempt_id.clone(),
+        outcome: temporary(),
+        diagnostics: super::stopped(),
+    };
+    apply(&mut s, 500, release.clone())?;
+    apply(&mut s, 800, release)?;
+    let wait = json!([
+        "wait",
+        "--run",
+        "simulation",
+        "--for",
+        "attention,completed",
+        "--json"
+    ]);
+    for live in [true, false, true] {
+        restart(&mut s)?;
+        let before = s.history.len();
+        let status = super::public("status", s.summary("simulation", live, 2499))?;
+        let inspect = super::public("inspect", s.inspect_at("a", "simulation", live, 2499)?)?;
+        let delay = &status["waits"]["a"][0];
+        require!(
+            delay["kind"] == "retryDelay"
+                && delay["number"] == 1
+                && delay["limit"] == 2
+                && delay["cause"] == "unstarted"
+                && delay["attemptId"] == first.attempt_id
+                && delay["dueAt"] == 2500
+                && inspect["nodes"]["a"]["waits"] == status["waits"]["a"]
+        );
+        if live {
+            require!(
+                status["attention"] == json!([])
+                    && status["nextRead"] == wait
+                    && inspect["nextRead"] == wait
+                    && s.wait("simulation", true, true, 2499, None).is_none()
+            );
+        } else {
+            require!(
+                status["waits"]["a"][1]["kind"] == "noDriver" && status["nextStep"][0] == "resume"
+            );
+        }
+        require!(s.history.len() == before && s.retry_proposal("simulation", "a").is_err());
+    }
+    let mut blocked = s.clone();
+    apply(
+        &mut blocked,
+        900,
+        Event::Reconciled {
+            attempt_id: first.attempt_id.clone(),
+            outcome: temporary(),
+            diagnostics: Diagnostics {
+                irreversible_effect: true,
+                ..super::stopped()
+            },
+        },
+    )?;
+    apply(&mut blocked, 2600, Event::Wake)?;
+    require!(
+        matches!(blocked.state.status("a"), Some(Status::Failed { .. }))
+            && blocked.state.attempts()["a"] == 1
+    );
+    let mut late = s.clone();
+    apply(
+        &mut late,
+        900,
+        Event::Reconciled {
+            attempt_id: first.attempt_id.clone(),
+            outcome: Outcome::Completed {
+                message: "late".into(),
+                outputs: Map::new(),
+            },
+            diagnostics: Diagnostics {
+                program_start: Some(ProgramStart::Confirmed),
+                ..super::stopped()
+            },
+        },
+    )?;
+    require!(late.closed() && late.state.attempts()["a"] == 1);
+    for event in [Event::Pause, Event::Stop, Event::Cancel] {
+        let mut paused = s.clone();
+        apply(&mut paused, 1000, event.clone())?;
+        if event == Event::Cancel {
+            require!(paused.closed() && paused.state.retry_deadlines().next().is_none());
+            continue;
+        }
+        apply(&mut paused, 2700, Event::Wake)?;
+        require!(
+            paused.state.attempts()["a"] == 1
+                && json!(paused.summary("simulation", true, 2700))["waits"]["a"][0]["kind"]
+                    == "pause"
+        );
+        let mut db = Memory::snapshot(&paused);
+        let mut restored = db.read("simulation")?;
+        let mut driver = Simulation {
+            now: 2800,
+            ..Default::default()
+        };
+        restored.execute(&mut driver, &mut db.journal(), "simulation", Event::Resume)?;
+        require!(driver.now == 2800 && driver.submitted == ["1:a:2"]);
+    }
+
+    let mut occupied = start("[[nodes]]\nid='b'\nuses='a@1'\nresources=['seat']")?;
+    respond(&mut occupied, "a", temporary())?;
+    require!(action(&occupied, "b").is_ok());
+    apply(&mut occupied, 2000, Event::Wake)?;
+    let status = json!(occupied.summary("simulation", true, 2000));
+    require!(
+        status["waits"]["a"][0]["kind"] == "maxParallel"
+            && status["waits"]["a"][1]["kind"] == "resource"
+    );
+    finish(&mut occupied, "b", json!({}))?;
+    require!(action(&occupied, "a")?.attempt_id == "1:a:2");
+
+    apply(&mut s, 2499, Event::Wake)?;
+    require!(s.state.attempts()["a"] == 1 && s.state.retries().is_empty());
+    let mut driver = Simulation {
+        now: 2499,
+        ..Default::default()
+    };
+    let mut db = Memory::snapshot(&s);
+    s = db.read("simulation")?;
+    s.execute(&mut driver, &mut db.journal(), "simulation", Event::Resume)?;
+    require!(driver.now == 2500 && driver.submitted == ["1:a:2"] && s.state.requests().is_empty());
+    let transient = |s: &Session| -> Result<Event, String> {
+        Ok(Event::Finished {
+            attempt_id: action(s, "a")?.attempt_id.clone(),
+            outcome: super::queue::failed(),
+            diagnostics: Diagnostics {
+                agent_fact: Some(AgentFact::Transient { status: 429 }),
+                program_start: Some(ProgramStart::Confirmed),
+                session: Some("busy".into()),
+                exit_code: Some(1),
+                ..super::stopped()
+            },
+        })
+    };
+    let mut manual = s.clone();
+    respond(&mut manual, "a", super::queue::failed())?;
+    let retry = manual.retry_proposal("simulation", "a")?;
+    send(&mut manual, retry.event())?;
+    let failure = transient(&manual)?;
+    send(&mut manual, failure)?;
+    check_turn(&manual, "a", 4, &[1, 2, 3, 4], 2)?;
+    for n in 1..=2 {
+        let a = action(&s, "a")?;
+        let r = json!(a.retry);
+        require!(
+            r["kind"] == "automatic"
+                && r["number"] == n
+                && r["limit"] == 2
+                && r["dueAt"] == 500 + n * 2000
+                && r["attemptId"] == format!("1:a:{n}")
+                && a.assignment == first.assignment
+        );
+        if n == 2 {
+            require!(a.session.as_deref() == Some("busy") && r["cause"] == "transient");
+        }
+        let failure = transient(&s)?;
+        send(&mut s, failure)?;
+    }
+    check_turn(&s, "a", 3, &[1, 2, 3], 2)?;
+    require!(
+        s.retry_proposal("simulation", "a").is_ok()
+            && s.state.retry_block("1:a:3") == Some("Исчерпан лимит автоповторов")
+    );
+    s.replay()
+}
+
+fn reservation(interrupt: Option<Event>, automatic: bool) -> Result<(), String> {
     use super::{BeforeAdmission, Memory, Simulation, Storage, site};
     use crate::app::Error;
     let run = "simulation";
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: run.into() })?;
     finish(&mut s, "right", json!({"notes":"ok"}))?;
-    respond(
-        &mut s,
-        "left",
-        Outcome::Unstarted {
-            message: "refused".into(),
-            temporary: false,
-        },
-    )?;
-    let retry = s.retry_proposal(run, "left")?;
     let mut db = Memory::snapshot(&s);
+    let event = if automatic {
+        finished(action(&s, "left")?, temporary())
+    } else {
+        respond(
+            &mut s,
+            "left",
+            Outcome::Unstarted {
+                message: "refused".into(),
+                temporary: false,
+            },
+        )?;
+        db = Memory::snapshot(&s);
+        s.retry_proposal(run, "left")?.event()
+    };
+    let cursor = s.history.len();
     db.reject = true;
     require!(
         matches!(
-            s.apply(&mut db.journal(), run, retry.event(), s.time()),
+            s.apply(&mut db.journal(), run, event.clone(), s.time()),
             Err(Error::Storage(_))
-        ) && s.history.len() == retry.cursor
+        ) && s.history.len() == cursor
+            && s.state.retries().is_empty()
     );
     db.reject = false;
-    db.lose_reply = true;
+    db.lose_reply = !automatic;
     db.before_admission = Some(BeforeAdmission::Failure);
     let mut driver = Simulation::default();
-    let result = s.execute(&mut driver, &mut db.journal(), run, retry.event());
+    let result = s.execute(&mut driver, &mut db.journal(), run, event);
     require!(matches!(result, Err(Error::Storage(_))) && driver.submitted.is_empty());
-    check_turn(&s, "left", 2, &[1], 0)?;
+    check_turn(&s, "left", 2, &[1], usize::from(automatic))?;
     let second = action(&s, "left")?;
     let t2 = second.attempt_id.clone();
     let late = Event::Admit {
@@ -2953,9 +3248,9 @@ fn manual_reservation(interrupt: Option<Event>) -> Result<(), String> {
     let mut next = Simulation::default();
     restored.execute(&mut next, &mut db.journal(), run, Event::Resume)?;
     if paused {
-        check_turn(&restored, "left", 2, &[1, 2], 0)?;
+        check_turn(&restored, "left", 2, &[1, 2], usize::from(automatic))?;
     } else {
-        check_turn(&restored, "left", 3, &[1, 3], 0)?;
+        check_turn(&restored, "left", 3, &[1, 3], usize::from(automatic))?;
         no_launch(&restored, &t2)?;
         require!(
             restored
@@ -2969,7 +3264,7 @@ fn manual_reservation(interrupt: Option<Event>) -> Result<(), String> {
             .iter()
             .filter(|r| matches!(r.event, Event::Retry { .. }))
             .count()
-            == 1
+            == usize::from(!automatic)
             && restored
                 .step("left")
                 .attempts

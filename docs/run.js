@@ -72,7 +72,7 @@ function runScreen(root) {
   // `ap plan` captured from the real CLI for the same project: specs 010–014
   // added to main, workflows/implement-heavy.toml as on the page, maxParallel = 3 and
   // npm test as the verification. The directory is a sample path and hashes are abbreviated.
-  const PLAN = `План очереди  ·  refs/heads/main  ·  задач 5  ·  редакция 1  ·  maxParallel = 3  ·  maxRetries = 0
+  const PLAN = `План очереди  ·  refs/heads/main  ·  задач 5  ·  редакция 1  ·  maxParallel = 3
 Каталог  /Users/you/work/shop
 timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.
 Исходная база  d9b27846…

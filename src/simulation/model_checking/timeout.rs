@@ -196,7 +196,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     let first = original(&started, NODE)?;
     let id = &first.attempt_id;
     if started.plan.nodes.len() != 1
-        || started.plan.execution.max_retries != 0
+        || started.plan.execution.retry.is_some()
         || first.timeout_ms != Some(TICK)
         || started.history[0].actions.len() != 1
     {

@@ -189,11 +189,15 @@ fn turn(mut stdout: &File, expected: Option<&str>) -> Result<Reply, String> {
 
     // Select first, then check every part of that message, even before
     // its last start. The captured stream can be longer than memory.
+    let mut eligible = true;
     let mut selected = None;
     let mut session = None;
     let decode = |line: &str| protocol::object(line).map_err(|_| "malformed event");
     event_lines(stdout, |line| {
         let event = decode(line)?;
+        eligible &= !super::denied(&event)
+            && !super::denied(&event["part"])
+            && !super::denied(&event["part"]["state"]);
         let id = session_id(&event["sessionID"], session.as_deref().or(expected))?;
         session.get_or_insert_with(|| id.to_owned());
         let part = &event["part"];
@@ -259,15 +263,16 @@ fn turn(mut stdout: &File, expected: Option<&str>) -> Result<Reply, String> {
 
     let response = protocol::object_with_envelope(&reply, 3)
         .map_err(|_| "expected one JSON response".to_string())
-        .and_then(strict_reply);
+        .and_then(|v| strict_reply(v, &mut eligible));
     let session = session.ok_or("missing session")?;
     // A valid structured reply may itself close a text-only turn. Without
     // it, only an explicit stop proves that the provider finished.
     if !matches!(step, Step::Stopped) {
-        return response.map(|outcome| Reply::Response { session, outcome });
+        return response.map(|outcome| super::confirmed(session, Ok(outcome), false));
     }
     Ok(super::confirmed(
         session,
         response.map_err(|e| format!("opencode2: {e}")),
+        eligible,
     ))
 }

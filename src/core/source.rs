@@ -12,7 +12,7 @@ pub(crate) struct Project {
     #[schemars(range(min = 2, max = 2))]
     pub version: u8,
     #[serde(default)]
-    pub execution: Execution,
+    pub execution: Execution<RetryConfig>,
     pub notifications: Option<NotificationSettings>,
     #[serde(default)]
     pub sources: Map<Source>,
@@ -30,11 +30,12 @@ pub(crate) struct Project {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase", default)]
-pub(crate) struct Execution {
+pub(crate) struct Execution<R> {
     pub queue_workspace: QueueWorkspace,
     #[schemars(range(min = 1))]
     pub max_parallel: usize,
-    pub max_retries: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<R>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -45,12 +46,12 @@ pub(crate) enum QueueWorkspace {
     Git,
 }
 
-impl Default for Execution {
+impl<R> Default for Execution<R> {
     fn default() -> Self {
         Self {
             queue_workspace: QueueWorkspace::Local,
             max_parallel: 1,
-            max_retries: 0,
+            retry: None,
         }
     }
 }
@@ -92,6 +93,30 @@ pub(crate) enum Declaration {
     },
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RetryCause {
+    Unstarted,
+    Transient,
+    InvalidResponse,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [
+    {"properties":{"limit":{"const":0}},"not":{"anyOf":[{"required":["on"]},{"required":["delay"]}]}},
+    {"properties":{"limit":{"minimum":1}},"required":["on"],"anyOf":[{"required":["delay"]},{"properties":{"on":{"const":["unstarted"]}}}]}
+]))]
+pub(crate) struct RetryConfig {
+    pub limit: usize,
+    #[schemars(length(min = 1), extend("uniqueItems" = true, "type" = "array"))]
+    pub on: Option<Vec<RetryCause>>,
+    #[schemars(regex(pattern = "^[1-9][0-9]*[smh]$"), extend("type" = "string"))]
+    pub delay: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Workflow {
@@ -114,6 +139,8 @@ pub(crate) struct Node {
     #[schemars(regex(pattern = "^[1-9][0-9]*[smh]$"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryConfig>,
     #[serde(default)]
     pub check: bool,
     #[serde(rename = "maxRepairs")]
@@ -187,8 +214,50 @@ fn schemas<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Values, D::Error> {
 }
 
 pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, String> {
-    let raw = toml::from_str::<toml::Value>(text)
+    // Numeric overflow can occur while constructing the TOML value, before
+    // the typed project or workflow is available for field diagnostics.
+    let document = toml::de::DeTable::parse(text)
         .map_err(|e| format!("{file}: expected TOML: {}", e.message()))?;
+    let ids = document
+        .get_ref()
+        .get("nodes")
+        .and_then(|v| v.get_ref().as_array())
+        .into_iter()
+        .flat_map(|nodes| nodes.iter())
+        .map(|node| {
+            node.get_ref()
+                .get("id")
+                .and_then(|id| id.get_ref().as_str())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let node = |path: &str| {
+        path.strip_prefix("nodes[")
+            .and_then(|s| s.split_once(']'))
+            .and_then(|(s, _)| s.parse::<usize>().ok())
+            .and_then(|i| ids.get(i))
+            .map_or("", String::as_str)
+    };
+    let raw: toml::Value = serde_path_to_error::deserialize(toml::de::Deserializer::from(document))
+        .map_err(|e| {
+            let path = e.path().to_string();
+            format!(
+                "{file} {} {path}: expected TOML: {}",
+                node(&path),
+                e.inner().message()
+            )
+        })?;
+
+    if file == "autopilot.toml"
+        && let Some(old) = raw.get("execution").and_then(|e| e.get("maxRetries"))
+    {
+        let hint = match old.as_integer() {
+            Some(n) if n > 0 => format!("retry = {{ limit = {n}, on = [\"unstarted\"] }}"),
+            _ => "удалите поле".into(),
+        };
+        return Err(format!("{file} execution.maxRetries: {hint}"));
+    }
 
     check_json(&raw, file)?;
 
@@ -196,12 +265,7 @@ pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, St
 
     serde_path_to_error::deserialize(&data).map_err(|e| {
         let path = e.path().to_string();
-        let id = path
-            .strip_prefix("nodes[")
-            .and_then(|s| s.split_once(']'))
-            .and_then(|(s, _)| s.parse::<usize>().ok())
-            .and_then(|i| data["nodes"][i]["id"].as_str())
-            .unwrap_or("");
+        let id = node(&path);
 
         let hint = if path.starts_with("nodes[") && path.contains("inputs.") {
             " (expected from, value or rejections)"

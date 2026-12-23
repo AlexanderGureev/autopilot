@@ -629,6 +629,11 @@ fn finished(a: &Action, outcome: Outcome) -> Event {
         diagnostics.conflict_versions = Some(Ok([before.into(), after.into()]));
     }
     if matches!(phase, Author | Resolve | Execute) {
+        if matches!(outcome, Outcome::Completed { .. }) && a.assignment.provider().is_some() {
+            diagnostics.agent_fact = Some(crate::app::AgentFact::Response);
+            diagnostics.program_start = Some(crate::app::ProgramStart::Confirmed);
+            diagnostics.exit_code = Some(0);
+        }
         diagnostics.session = Some(
             a.session
                 .clone()
@@ -838,6 +843,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     files.insert(
         "implement-heavy".into(),
         with_approval(&recheck_snapshot())
+            .replace("id = \"architecture\"", "id = \"architecture\"\nargs=['--arch']\nretry={limit=1,delay='1s',on=['invalidResponse']}")
             .replace("maxRepairs = 1", "maxRepairs = 2")
             .replace("[[nodes]]", "[[nodes]]\ntimeout='10m'")
             .replace("timeout='10m'\nid = \"snapshot\"", "id = \"snapshot\"")
@@ -846,10 +852,15 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     );
     let c = Catalog::read(&recheck_project(), &files)?;
     let mut retry = begin(&c, heavy())?;
+    let auto_retry = seed == 42;
     let chosen = "J1/architecture";
     drive(&mut retry, seed, |s, a, p| {
         Some(if p == Execute && a.node_id == chosen {
-            failed()
+            if auto_retry {
+                out("accepted", json!("bad"))
+            } else {
+                failed()
+            }
         } else {
             automatic(s, a)
         })
@@ -866,12 +877,25 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
                 .all(|a| a.node_id != chosen),
         "accepted failed reviewer",
     )?;
-    let proposal = retry.retry_proposal("run", chosen)?;
-    send(&mut retry, proposal.event())?;
-    send(&mut retry, Event::Wake)?;
+    if auto_retry {
+        ensure(
+            retry.retry_proposal("run", chosen).is_err() && retry.state.repairs().is_empty(),
+            "automatic competed with manual or repair",
+        )?;
+        at(&mut retry, 1001, Event::Wake)?;
+        ensure(
+            retry.state.retries()[chosen] == 1,
+            "missing automatic reviewer",
+        )?;
+    } else {
+        let proposal = retry.retry_proposal("run", chosen)?;
+        send(&mut retry, proposal.event())?;
+        send(&mut retry, Event::Wake)?;
+    }
     let second = retry.state.latest(chosen).unwrap();
     ensure(
         second.retry.is_some()
+            && json!(second.assignment.operation)["args"] == json!(["--arch"])
             && second.session == Some(format!("session-{}", first.attempt_id))
             && second.work == first.work
             && second.inputs == first.inputs
@@ -888,6 +912,11 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
             && actions(&retry, Copy)
                 .iter()
                 .filter(|a| a.node_id == chosen)
+                .count()
+                == 1
+            && actions(&retry, Execute)
+                .iter()
+                .filter(|a| a.node_id == "J1/performance")
                 .count()
                 == 1
             && actions(&retry, Capture).len() == 1
@@ -3592,8 +3621,10 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
             ..super::stopped()
         },
     };
-    let project = PROJECT.replace("maxRetries = 0", "maxRetries = 1")
-        + "\n[notifications]\nchannels=['terminal','desktop']\n";
+    let project = PROJECT.replace(
+        "[execution]",
+        "[execution]\nretry = { limit = 1, on = ['unstarted'] }",
+    ) + "\n[notifications]\nchannels=['terminal','desktop']\n";
     let disabled = Catalog::read(&project, &workflows())?;
     let mut quiet = begin(&disabled, report("SECRET"))?;
     at(&mut quiet, 90, Event::Activity)?;
@@ -3705,15 +3736,27 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
         "abandoned notice",
     )?;
 
-    let retry = result(
-        &s,
-        "J1/report",
-        Outcome::Unstarted {
-            message: "SECRET".into(),
-            temporary: true,
-        },
-    );
+    let temporary = Outcome::Unstarted {
+        message: "SECRET".into(),
+        temporary: true,
+    };
+    let retry = result(&s, "J1/report", temporary.clone());
     at(&mut s, 100, retry)?;
+    ensure(
+        s.wait("run", true, true, s.time(), None).is_none()
+            && s.history.last().unwrap().notifications.is_empty(),
+        "intermediate failure signalled",
+    )?;
+    let mut exhausted = s.clone();
+    let last = result(&exhausted, "J1/report", temporary);
+    at(&mut exhausted, 101, last)?;
+    ensure(
+        exhausted
+            .wait("run", true, true, exhausted.time(), None)
+            .is_some()
+            && exhausted.history.last().unwrap().notifications.len() == 1,
+        "final failure silent",
+    )?;
     let before = s.history.len();
     at(&mut s, 104, Event::Activity)?;
     ensure(

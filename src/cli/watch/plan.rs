@@ -277,7 +277,9 @@ fn settings(p: &Plan, items: &mut Vec<Item>) {
         "Исполнители",
         format!("до {} одновременно", p.execution.max_parallel),
     ));
-    items.push(field("Автоповторы", p.execution.max_retries.to_string()));
+    if let Some(policy) = &p.execution.retry {
+        items.push(field("Автоповторы", plan::retry(policy)));
+    }
     if plan::jobs_with_args(p).next().is_some() {
         items.push(field("Внимание", plan::ARGS_WARNING));
     }

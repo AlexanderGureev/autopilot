@@ -176,6 +176,7 @@ pub(super) fn program(answers: &mut Answers, action: &Action) -> Option<(u64, Ev
         Entry::Response { response, delay_ms } => {
             let mut diagnostics = diagnostics(delay_ms, 0, String::new());
             if action.assignment.provider().is_some() {
+                diagnostics.agent_fact = Some(crate::app::AgentFact::Response);
                 diagnostics.session = Some(
                     action
                         .session

@@ -807,7 +807,7 @@ impl Browser {
             // Git reports service details that stay on the details page.
             let local = matches!(def.operation, Operation::Local);
             let message = (s.state.latest(id).is_some() && !local)
-                .then(|| s.inspect(id, frame.run(), frame.live).ok())
+                .then(|| s.inspect_at(id, frame.run(), frame.live, frame.now).ok())
                 .flatten()
                 .and_then(|data| data.nodes[id].message.clone());
             match (def.description.as_deref(), message.as_deref()) {

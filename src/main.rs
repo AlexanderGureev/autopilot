@@ -34,15 +34,19 @@ impl app::Session {
 
 impl app::Catalog {
     pub(crate) fn read(project: &str, files: &app::Map<String>) -> Result<Self, app::ProjectError> {
+        let providers = providers();
         let mut catalog = Self::compile(
             project,
             files,
+            providers
+                .iter()
+                .map(|(key, p)| (key.clone(), p.retry_causes().to_vec()))
+                .collect(),
             development::register,
             development::configure,
             development::routes,
         )?;
         catalog.check_sources()?;
-        let providers = providers();
         catalog.check_declarations(|key, settings| {
             if let Some(provider) = providers.get(key) {
                 provider.declaration(settings)?;

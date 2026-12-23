@@ -171,9 +171,13 @@ impl Adapter for Agy {
 impl Agy {
     fn turn(&self, stdout: &File, expected: Option<&str>) -> Result<Reply, String> {
         let mut session = None;
+        let mut eligible = true;
         let mut result = None;
         event_lines(stdout, |line| {
             let mut event = self.event(line)?;
+            eligible &= !super::denied(&event)
+                && !super::denied(&event["step_update"])
+                && !super::denied(&event["step_update"]["tool_info"]);
             if result.is_some() {
                 return Err("unexpected event after result".into());
             }
@@ -186,6 +190,7 @@ impl Agy {
                 }
                 Some("result") if session.is_some() => {
                     let value = &mut event["result"];
+                    eligible &= !super::denied(value);
                     session_id(&value["conversation_id"], session.as_deref())?;
                     if value["status"] != "SUCCESS" || !value["error"].is_null() {
                         return Err("CLI reported an error".into());
@@ -204,7 +209,10 @@ impl Agy {
                         };
                         result = Some(Err(format!("нет result.structured_output{detail}")));
                     } else {
-                        result = Some(strict_reply(value["structured_output"].take()));
+                        result = Some(strict_reply(
+                            value["structured_output"].take(),
+                            &mut eligible,
+                        ));
                     }
                 }
                 _ => return Err("invalid event sequence".into()),
@@ -216,6 +224,7 @@ impl Agy {
             result
                 .ok_or("missing result")?
                 .map_err(|e| format!("agy: {e}")),
+            eligible,
         ))
     }
 }

@@ -261,6 +261,30 @@ fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
     {
         write!(text, "\n{ARGS_WARNING}").unwrap();
     }
+    if let RevisionResult::Preview { plan, .. } = &revision.result {
+        for (id, step) in &plan.nodes {
+            let job = plan.job(id);
+            if changed.contains(job)
+                || after
+                    .audits
+                    .get(job)
+                    .is_some_and(|a| a.group.iter().any(|j| changed.contains(j.as_str())))
+            {
+                if let Some(policy) = &step.retry {
+                    write!(text, "\n{id} · {}", super::plan::retry(policy)).unwrap();
+                }
+                if let Some(service) = &step.service_retry {
+                    write!(
+                        text,
+                        "\n{id} · {:?} · {}",
+                        service.phases,
+                        super::plan::retry(&service.retry)
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
     for id in reused {
         let job = after.jobs.iter().find(|j| &j.job_id == id).unwrap();
         write!(text, "\nУже назначено  {id} · {}", escaped(&source(job))).unwrap();

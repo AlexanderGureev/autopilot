@@ -174,7 +174,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
 fn known_failure(run: &str) -> Result<(), String> {
     use crate::app::{Catalog, Map};
     let c = Catalog::read(
-        "version=2\n[operations.'ask@1']\nkind='agent'\nexecutor='codex'\ninstruction='ask'",
+        "version=2\n[execution]\nretry={limit=1,delay='2s',on=['invalidResponse']}\n[operations.'ask@1']\nkind='agent'\nexecutor='codex'\ninstruction='ask'",
         &Map::from([(
             "review".into(),
             "version=1\n[[nodes]]\nid='one'\nuses='ask@1'".into(),
@@ -194,6 +194,7 @@ fn known_failure(run: &str) -> Result<(), String> {
             site: site.clone(),
         },
     )?;
+    delayed(&admitted, run, site.clone())?;
     let (_, root) = probe(
         &admitted,
         run,
@@ -280,6 +281,106 @@ fn known_failure(run: &str) -> Result<(), String> {
     )?;
     if reached != [true; 3] {
         return Err(format!("INV-021: missing witness {reached:?}"));
+    }
+    Ok(())
+}
+
+fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), String> {
+    let first = "1:one:1";
+    let (_, root) = super::probe_from(
+        admitted,
+        run,
+        &Event::Finished {
+            attempt_id: first.into(),
+            outcome: crate::simulation::queue::failed(),
+            diagnostics: Diagnostics {
+                agent_fact: Some(crate::app::AgentFact::InvalidResponse),
+                session: Some("session".into()),
+                ..crate::simulation::answers::diagnostics(0, 0, String::new())
+            },
+        },
+        2000,
+    )?;
+    let mut reached = [false; 3];
+    let mut frontier = super::Frontier::new(root, 4);
+    for _ in 0..4 {
+        frontier.advance(
+            run,
+            1000,
+            |s| {
+                (
+                    7,
+                    vec![
+                        ("Wake".into(), Event::Wake),
+                        (
+                            "Retry".into(),
+                            Event::Retry {
+                                node_id: "one".into(),
+                                attempt_id: first.into(),
+                                cursor: s.history.len(),
+                                resume: s.state.paused(),
+                            },
+                        ),
+                        ("Pause".into(), Event::Pause),
+                        ("Resume".into(), Event::Resume),
+                        ("Stop".into(), Event::Stop),
+                        ("Cancel".into(), Event::Cancel),
+                        (
+                            "Admit".into(),
+                            Event::Admit {
+                                attempt_id: "1:one:2".into(),
+                                site: site.clone(),
+                            },
+                        ),
+                    ],
+                )
+            },
+            |path, _, _, effect, branch| {
+                let mut stopped = false;
+                let mut cancelled = false;
+                let mut issued = false;
+                for record in &branch.history[3..] {
+                    match &record.event {
+                        Event::Retry { .. } => {
+                            return Err("INV-021: manual retry while waiting".into());
+                        }
+                        Event::Stop | Event::Pause => stopped = true,
+                        Event::Resume => stopped = false,
+                        Event::Cancel => cancelled = true,
+                        Event::Admit { .. } if stopped || cancelled || !issued => {
+                            return Err("INV-003: forbidden admission".into());
+                        }
+                        Event::Admit { .. } => reached[2] = true,
+                        _ => {}
+                    }
+                    for a in super::starts(record) {
+                        let retry = serde_json::json!(a.retry);
+                        if stopped
+                            || cancelled
+                            || issued
+                            || record.time < 4000
+                            || retry["kind"] != "automatic"
+                            || retry["attemptId"] != first
+                            || retry["number"] != 1
+                            || retry["dueAt"] != 4000
+                        {
+                            return Err(
+                                "INV-014/021: early, duplicate or unauthorized automatic retry"
+                                    .into(),
+                            );
+                        }
+                        issued = true;
+                        reached[0] |= record.time == 4000;
+                    }
+                }
+                reached[1] |= path == ["Retry"] && effect == Effect::Rejected;
+                Ok(())
+            },
+        )?;
+    }
+    frontier.finish()?;
+    if reached != [true; 3] {
+        return Err(format!("INV-021: missing delay witness {reached:?}"));
     }
     Ok(())
 }

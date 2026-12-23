@@ -18,6 +18,7 @@ pub(crate) enum WaitKind {
     Pause,
     NoDriver,
     Dispatch,
+    RetryDelay,
 }
 
 pub(super) enum Readiness {
@@ -98,7 +99,11 @@ impl Capacity {
     }
 }
 
-pub(super) fn candidates(nodes: &Map<&Status>, plan: &Plan) -> Vec<String> {
+pub(super) fn candidates(
+    nodes: &Map<&Status>,
+    plan: &Plan,
+    delayed: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut ready = Vec::new();
     let mut capacity = Capacity::available(nodes, plan);
 
@@ -108,7 +113,7 @@ pub(super) fn candidates(nodes: &Map<&Status>, plan: &Plan) -> Vec<String> {
         ordered.sort_by_key(|(id, _)| q.jobs.iter().position(|j| j.job_id == plan.job(id)));
     }
     for (id, status) in ordered {
-        if **status != Status::Waiting {
+        if **status != Status::Waiting || delayed(id) {
             continue;
         }
 
@@ -139,6 +144,8 @@ pub(crate) struct WaitReason {
     pub attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_ids: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub retry: Option<super::model::Automatic>,
 }
 
 impl WaitReason {
@@ -151,15 +158,18 @@ impl WaitReason {
             name: None,
             attempt_id: None,
             attempt_ids: None,
+            retry: None,
         }
     }
 }
 
 // Describe committed leases only. Provisional reservations in candidates
 // disappear if an input fails validation before dispatch.
-pub(crate) fn waits(
+pub(crate) fn waits<'a>(
     plan: &Plan,
     nodes: &Map<&Status>,
+    delay: impl Fn(&str, u64) -> Option<(&'a str, super::model::Automatic)>,
+    now: u64,
     ancestors: &Map<Names>,
 ) -> Map<Vec<WaitReason>> {
     let mut waits = Map::new();
@@ -208,7 +218,15 @@ pub(crate) fn waits(
             reasons.push(wait);
         }
 
-        if matches!(status, Status::Held { .. }) && reasons.is_empty() {
+        if let Some((attempt, retry)) = delay(id, now) {
+            let seconds = (retry.due_at - now).div_ceil(1000);
+            let reason = format!("Повтор {}/{} через {seconds} с", retry.number, retry.limit);
+            reasons.push(WaitReason {
+                attempt_id: Some(attempt.into()),
+                retry: Some(retry),
+                ..WaitReason::new(WaitKind::RetryDelay, reason)
+            });
+        } else if matches!(status, Status::Held { .. }) && reasons.is_empty() {
             reasons.push(WaitReason::new(
                 WaitKind::Held,
                 format!("Шаг {id} удержан. Подробности в inspect"),

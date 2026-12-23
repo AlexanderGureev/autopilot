@@ -28,7 +28,7 @@ mod replacement;
 mod state;
 
 use super::model::*;
-use super::ports::validate_outputs;
+use super::ports::{OutputError, validate_outputs};
 use super::scheduler::{Readiness, candidates, dependencies};
 use state::*;
 
@@ -180,10 +180,14 @@ impl State {
                 "Подтверждён необратимый эффект. Проверьте последствия через inspect".into(),
             );
         }
-        if !matches!(
-            receipt.outcome,
-            Outcome::Failed { .. } | Outcome::Unstarted { .. } | Outcome::Lost { .. }
-        ) {
+        let rejected_response = matches!(receipt.outcome, Outcome::Completed { .. })
+            && last.retry_cause == Some(RetryCause::InvalidResponse);
+        if !rejected_response
+            && !matches!(
+                receipt.outcome,
+                Outcome::Failed { .. } | Outcome::Unstarted { .. } | Outcome::Lost { .. }
+            )
+        {
             return Err(
                 "Нет подтверждённого отказа агента. Сверьте исход и решение через inspect".into(),
             );
@@ -206,8 +210,76 @@ impl State {
         let batch = self.nodes[id].revision.batch;
         self.history(id)
             .iter()
-            .filter(|a| a.batch == batch && a.automatic)
+            .filter(|a| {
+                a.batch == batch && matches!(a.action.retry, Some(RetryOrigin::Automatic { .. }))
+            })
             .count()
+    }
+
+    pub fn retry_cause(&self, attempt: &str) -> Option<RetryCause> {
+        self.attempt(attempt)?.retry_cause
+    }
+
+    pub fn retry_block(&self, attempt: &str) -> Option<&'static str> {
+        self.attempt(attempt)?.retry_block
+    }
+
+    pub fn automatic(&self, id: &str) -> Option<Automatic> {
+        let revision = &self.nodes.get(id)?.revision;
+        revision
+            .automatic
+            .filter(|_| revision.status == Status::Waiting)
+    }
+
+    pub fn retry_deadlines(&self) -> impl Iterator<Item = u64> + '_ {
+        self.nodes
+            .keys()
+            .filter_map(|id| Some(self.automatic(id)?.due_at))
+    }
+
+    pub fn delay(&self, id: &str, now: u64) -> Option<(&str, Automatic)> {
+        let retry = self.automatic(id).filter(|r| now < r.due_at)?;
+        Some((&self.current_attempt(id)?.attempt_id, retry))
+    }
+
+    fn failed(&mut self, plan: &Plan, id: &str, mut reason: String, bad_ports: bool) -> Status {
+        let last = self.last(id).unwrap();
+        let Some(cause) = last.cause(bad_ports) else {
+            return Status::Failed { reason };
+        };
+        let policy = plan.nodes[id].retry_for(&last.action);
+        let d = &last.receipt.as_ref().unwrap().diagnostics;
+        let number = self.automatic_retries(id) + 1;
+        let block = if self.mode == Mode::Abandon || last.withdrawal.is_some() {
+            "Попытка отозвана"
+        } else if d.irreversible_effect
+            || !d.pipe_errors.is_empty()
+            || d.conflict_versions.as_ref().is_some_and(Result::is_err)
+        {
+            "Повтор запрещён из-за последствий или неполных данных"
+        } else if let Some(policy) = policy.filter(|p| p.on.contains(&cause)) {
+            if number > policy.limit {
+                "Исчерпан лимит автоповторов"
+            } else if let Some(due_at) = self.run.time.checked_add(policy.delay_ms.unwrap()) {
+                self.last_mut(id).retry_cause = Some(cause);
+                self.revision(id).automatic = Some(Automatic {
+                    cause,
+                    number,
+                    limit: policy.limit,
+                    due_at,
+                });
+                return Status::Waiting;
+            } else {
+                reason.push_str(" · переполнение срока автоповтора");
+                "Переполнение срока автоповтора"
+            }
+        } else {
+            "Причина не разрешена правилом повтора"
+        };
+        let last = self.last_mut(id);
+        last.retry_cause = Some(cause);
+        last.retry_block = Some(block);
+        Status::Failed { reason }
     }
 
     pub fn retries(&self) -> Map<usize> {
@@ -383,7 +455,8 @@ impl State {
                 let a = self.last(id)?;
                 let live = matches!(self.status(id), Some(Status::Running { .. }));
                 let late = a.unresolved() && !a.revoked() && a.retry != Retry::Checking;
-                (a.site.is_some() && (live || late)).then(|| a.action.attempt_id.clone())
+                (a.site.is_some() && (live || late || self.automatic(id).is_some()))
+                    .then(|| a.action.attempt_id.clone())
             })
             .collect()
     }
@@ -458,17 +531,24 @@ impl State {
             }
             Event::Reconciled {
                 attempt_id,
-                outcome: outcome @ Outcome::Unknown { .. },
+                outcome,
                 diagnostics,
             } => {
-                let Some(a) = self
-                    .attempt(attempt_id)
-                    .filter(|a| a.unresolved() && a.released() && a.retry != Retry::Checking)
-                else {
+                let Some(a) = self.attempt(attempt_id).filter(|a| a.released()) else {
                     return Ok(false);
                 };
-
-                let prior = a.receipt.as_deref().unwrap();
+                let Some(prior) = a.receipt.as_deref() else {
+                    return Ok(false);
+                };
+                let unresolved = a.unresolved()
+                    && a.retry != Retry::Checking
+                    && matches!(outcome, Outcome::Unknown { .. });
+                let waiting = self.automatic(&a.action.node_id).is_some()
+                    && prior.agrees(outcome)
+                    && !prior.new_start(diagnostics);
+                if !unresolved && !waiting {
+                    return Ok(false);
+                }
                 let mut merged = prior.clone();
                 merged
                     .merge(outcome, diagnostics)
@@ -924,7 +1004,9 @@ impl State {
                 continue;
             }
 
-            let ready = candidates(&self.statuses(), plan);
+            let ready = candidates(&self.statuses(), plan, |id| {
+                self.delay(id, self.run.time).is_some()
+            });
             if ready.is_empty() {
                 break;
             }
@@ -938,6 +1020,15 @@ impl State {
                         break;
                     }
                 };
+                if self.automatic(&id).is_some()
+                    && self.current_attempt(&id).is_none_or(|a| a.inputs != inputs)
+                {
+                    self.revision(&id).automatic = None;
+                    self.revision(&id).status = Status::Failed {
+                        reason: "Изменились входы автоповтора".into(),
+                    };
+                    break;
+                }
                 self.issue(rule, plan, id, inputs, actions);
             }
         }
@@ -986,9 +1077,19 @@ impl State {
 
         let retry = self
             .last(&id)
-            .filter(|a| a.retry == Retry::Authorized && a.batch == node.revision.batch)
-            .map(|a| RetryOrigin::Manual {
-                attempt_id: a.action.attempt_id.clone(),
+            .filter(|a| a.batch == node.revision.batch)
+            .and_then(|a| {
+                let attempt_id = a.action.attempt_id.clone();
+                match node.revision.automatic {
+                    Some(details) => Some(RetryOrigin::Automatic {
+                        attempt_id,
+                        details,
+                    }),
+                    None if a.retry == Retry::Authorized => {
+                        Some(RetryOrigin::Manual { attempt_id })
+                    }
+                    None => None,
+                }
             });
         let action = Action {
             retry,
@@ -1011,6 +1112,7 @@ impl State {
 
         let order = (self.run.version, actions.len());
         let revision = self.revision(&id);
+        revision.automatic = None;
         revision.status = Status::Running { attempt_id };
         revision.operation = action.work.clone().map(Box::new);
         let attempt = Attempt::new(action.clone(), order, revision, charge);
@@ -1047,6 +1149,7 @@ impl State {
         let Receipt {
             outcome,
             diagnostics,
+            ..
         } = last.receipt.as_deref().unwrap();
         if last.revoked() {
             let expired = last.withdrawal == Some(Withdrawal::Timeout);
@@ -1118,13 +1221,17 @@ impl State {
         }
 
         if let Outcome::Completed { outputs, .. } = outcome
-            && let Err(reason) =
+            && let Err(error) =
                 validate_outputs(&action.assignment.outputs, outputs, &diagnostics.artifacts)
         {
             self.revision(&id).status = if self.mode == Mode::Abandon {
                 Status::Cancelled
+            } else if let OutputError::Response(reason) = error {
+                self.failed(plan, &id, reason, true)
             } else {
-                Status::Failed { reason }
+                Status::Failed {
+                    reason: error.reason(),
+                }
             };
             return Ok(());
         }
@@ -1188,15 +1295,8 @@ impl State {
 
         let next = match &outcome {
             Outcome::Fact { .. } => return Err("unexpected process fact".into()),
-            Outcome::Unstarted { message, temporary } => {
-                if *temporary && self.automatic_retries(&id) < plan.execution.max_retries {
-                    self.revision(&id).automatic = true;
-                    Status::Waiting
-                } else {
-                    Status::Failed {
-                        reason: message.clone(),
-                    }
-                }
+            Outcome::Unstarted { message, .. } | Outcome::Failed { message } => {
+                self.failed(plan, &id, message.clone(), false)
             }
             Outcome::Lost { message } => {
                 let context = &mut self.nodes.get_mut(&id).unwrap().context;
@@ -1218,9 +1318,6 @@ impl State {
             Outcome::Cancelled | Outcome::Unknown { .. } | Outcome::Blocked { .. } => {
                 Status::Cancelled
             }
-            Outcome::Failed { message } => Status::Failed {
-                reason: message.clone(),
-            },
             Outcome::Completed { outputs, message } => {
                 self.nodes.get_mut(&id).unwrap().revision.message = message.clone();
                 let schemas = &plan.definitions[&plan.nodes[&id].uses].contract.outputs;
@@ -1239,7 +1336,9 @@ impl State {
                     Ok(())
                 };
                 match check {
-                    Err(reason) => Status::Failed { reason },
+                    Err(error) => Status::Failed {
+                        reason: error.reason(),
+                    },
                     Ok(()) => Status::Succeeded {
                         outputs: outputs
                             .iter()
@@ -1718,6 +1817,48 @@ impl State {
             return Ok(());
         }
 
+        // Until another dispatch the same turn can still be settled by a
+        // recovered success. Supersede the earlier failure in session evidence.
+        if self.automatic(&id).is_some()
+            && self
+                .current_attempt(&id)
+                .is_some_and(|a| a.attempt_id == attempt)
+        {
+            let saved = prior.receipt.as_ref().unwrap();
+            let effect = saved.diagnostics.irreversible_effect || diagnostics.irreversible_effect;
+            let started = saved.new_start(diagnostics);
+            let success = matches!(outcome, Outcome::Completed { .. }) && !saved.agrees(outcome);
+            if started || success {
+                let unknown = Outcome::Unknown {
+                    message: "Подтверждён старт, последствия неизвестны".into(),
+                };
+                let outcome = if started && matches!(outcome, Outcome::Unstarted { .. }) {
+                    &unknown
+                } else {
+                    outcome
+                };
+                let mut facts = diagnostics.clone();
+                facts.irreversible_effect = effect;
+                facts.group_stopped = saved.diagnostics.group_stopped;
+                if saved.diagnostics.session.is_some() && saved.diagnostics.session != facts.session
+                {
+                    return Err("conflicting provider sessions".into());
+                }
+                let node = self.nodes.get_mut(&id).unwrap();
+                node.context.evidence.retain(
+                    |e| !matches!(e, Evidence::Attempt{attempt_id,..} if attempt_id == attempt),
+                );
+                node.revision.automatic = None;
+                node.revision.status = Status::Running {
+                    attempt_id: attempt.into(),
+                };
+                let last = self.last_mut(&id);
+                last.receipt = None;
+                last.retry_cause = None;
+                return self.accept(plan, attempt, outcome, &facts, rule);
+            }
+        }
+
         // A later inspection can add start or effect evidence even when
         // the exit status was already final. Never carry consent across it.
         if !prior.unresolved()
@@ -1744,9 +1885,23 @@ impl State {
                     .iter_mut()
                     .find(|a| a.action.attempt_id == attempt)
                     .unwrap();
+                if merged.conflicting {
+                    changed.retry_cause = None;
+                }
                 changed.receipt = Some(merged);
 
-                if self.last(&id).is_some_and(|a| a.retry != Retry::None) {
+                if self.automatic(&id).is_some()
+                    && self
+                        .current_attempt(&id)
+                        .is_some_and(|a| a.attempt_id == attempt)
+                {
+                    let block = "Новые сведения о последствиях запрещают автоповтор";
+                    self.last_mut(&id).retry_block = Some(block);
+                    self.revision(&id).automatic = None;
+                    self.revision(&id).status = Status::Failed {
+                        reason: block.into(),
+                    };
+                } else if self.last(&id).is_some_and(|a| a.retry != Retry::None) {
                     self.last_mut(&id).retry = Retry::None;
                     self.revision(&id).status = Status::Failed {
                         reason: "new evidence, reconcile again".into(),
@@ -1832,6 +1987,7 @@ pub(crate) fn decide(
     let mut state = previous.clone();
     let mut actions = Vec::new();
     state.run.version += 1;
+    state.run.time = time;
 
     if matches!(event, Event::Stop | Event::Cancel) {
         for attempt in previous.running() {

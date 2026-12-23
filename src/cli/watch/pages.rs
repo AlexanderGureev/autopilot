@@ -336,7 +336,7 @@ pub(super) fn details(
     open: crate::app::activity::Open,
 ) -> Result<Vec<Item>, String> {
     let s = frame.s;
-    let data = s.inspect(id, frame.run(), frame.live)?;
+    let data = s.inspect_at(id, frame.run(), frame.live, frame.now)?;
     let info = &data.nodes[id];
     let step = &s.plan.nodes[id];
     let (tone, mark, status) = state(s, id, frame.live, frame.tick);

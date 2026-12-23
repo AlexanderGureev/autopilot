@@ -9,7 +9,6 @@ directory = "spec/actual"
 [execution]
 queueWorkspace = "git"
 maxParallel = 2
-maxRetries = 0
 
 [git]
 prepare = ["npm", "ci"]

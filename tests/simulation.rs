@@ -1368,6 +1368,122 @@ fn agent_settings() {
     }
 }
 
+fn retry_settings() {
+    let dir = Sandbox::new();
+    let project = r#"version=2
+[execution]
+retry={limit=2,delay='1m',on=['transient']}
+[operations.'nest@1']
+kind='workflow'
+workflow='inner'
+[operations.'cli@1']
+kind='command'
+argv=['tool']
+[operations.'external@1']
+kind='external'
+argv=['tool']
+[operations.'approve@1']
+kind='approval'
+"#;
+    let mut project = project.to_owned();
+    let mut inner = "version=1\n".to_owned();
+    for op in ["codex", "agy", "opencode2", "claude", "cli", "external"] {
+        if !matches!(op, "cli" | "external") {
+            project.push_str(&format!(
+                "[operations.'{op}@1']\nkind='agent'\nexecutor='{op}'\ninstruction='ask'\n"
+            ));
+        }
+        inner.push_str(&format!("[[nodes]]\nid='{op}'\nuses='{op}@1'\n"));
+    }
+    dir.write("autopilot.toml", &project);
+    dir.write("workflows/inner.toml", &inner);
+    dir.write(
+        "workflows/graph.toml",
+        "version=1\n[[nodes]]\nid='call'\nuses='nest@1'",
+    );
+    let plan = dir.cli(PLAN, 0);
+    let nodes = &plan["data"]["nodes"];
+    let rule = json!({"limit":2,"on":["transient"],"delayMs":60000});
+    assert_eq!(plan["data"]["execution"]["retry"], rule);
+    assert_eq!(nodes["call/claude"]["retry"], rule);
+    assert!(nodes["call"].get("retry").is_none());
+    for op in ["codex", "agy", "opencode2", "cli", "external"] {
+        assert_eq!(nodes[format!("call/{op}")]["retry"], json!({"limit":0}));
+    }
+    let schemas = &dir.cli(&["get", "plan"], 0)["data"]["schemas"];
+    validate(&schemas["plan"], &plan["data"]);
+    validate(
+        &schemas["project"],
+        &toml::from_str::<serde_json::Value>(&project).unwrap(),
+    );
+    for view in [PLAN, &["plan", "--workflow", "graph", "--graph"]] {
+        let text = dir.start(view).wait(0);
+        for word in ["retry отключён", "transient", "60 с", "внешние эффекты"]
+        {
+            assert!(text.contains(word), "{text}");
+        }
+    }
+    let simulated = dir.cli(&["simulate", "--workflow", "graph"], 3);
+    assert_eq!(simulated["data"]["plan"], plan["data"]);
+    for (op, config, field) in [
+        (
+            "codex",
+            "{limit=1,on=['unstarted','transient'],delay='1m'}",
+            "on[1]",
+        ),
+        ("agy", "{limit=1,on=['transient'],delay='1m'}", "on[0]"),
+        (
+            "external",
+            "{limit=1,on=['invalidResponse'],delay='1m'}",
+            "on[0]",
+        ),
+        ("cli", "{limit=1,on=['unstarted','unstarted']}", "on[1]"),
+        ("approve", "{limit=0}", "retry"),
+        ("nest", "{limit=0}", "retry"),
+        ("claude", "{limit=1,on=[0]}", "on[0]"),
+        ("claude", "{limit=1,on=['Transient']}", "on[0]"),
+        ("claude", "{limit=1,on=['transient']}", "delay"),
+        (
+            "claude",
+            "{limit=1,on=['transient'],delay='18446744073709551615h'}",
+            "delay",
+        ),
+        ("claude", "{limit=1,on=['transient'],delay='0s'}", "delay"),
+        ("claude", "{limit=1,on=[]}", "on"),
+        ("claude", "{limit=0,on=[]}", "on"),
+        ("claude", "{limit=0,delay='1s'}", "delay"),
+        ("claude", "{limit=1}", "on"),
+        ("claude", "{limit=9223372036854775808}", "limit"),
+        ("claude", "{limit=-1}", "limit"),
+        ("claude", "{limit=true}", "limit"),
+        ("claude", "{bad=1}", "bad"),
+        ("claude", "{}", "limit"),
+    ] {
+        dir.write(
+            "workflows/unused.toml",
+            &format!("version=1\n[[nodes]]\nid='badNode'\nuses='{op}@1'\nretry={config}"),
+        );
+        let error = dir.cli(PLAN, 2);
+        assert_eq!(error["error"]["code"], "invalid_project");
+        let msg = error["error"]["message"].as_str().unwrap();
+        for part in ["unused.toml", "badNode", "retry", field] {
+            assert!(msg.contains(part), "{op} {config}: {msg}");
+        }
+    }
+    for (limit, hint) in [
+        (0, "удалите"),
+        (7, r#"retry = { limit = 7, on = ["unstarted"] }"#),
+    ] {
+        dir.write(
+            "autopilot.toml",
+            &format!("version=2\n[execution]\nmaxRetries={limit}"),
+        );
+        let error = dir.cli(PLAN, 2);
+        assert_eq!(error["error"]["code"], "invalid_project");
+        assert!(error["error"]["message"].as_str().unwrap().contains(hint));
+    }
+}
+
 fn invalid_agent_settings() {
     let dir = Sandbox::new();
     let project = r#"version=2
@@ -1658,6 +1774,7 @@ fn compilation() {
     opencode_settings();
     agent_settings();
     invalid_agent_settings();
+    retry_settings();
     let dir = Sandbox::new();
     dir.write("autopilot.toml", PROJECT);
     let check = |graph: &str, port: &str| {
@@ -2463,7 +2580,7 @@ fn cancel_report(data: &serde_json::Value) {
 fn timeout_report(data: &serde_json::Value) {
     let plan = &data["plan"];
     assert_eq!(plan["workflow"], "protocol");
-    assert_eq!(plan["execution"]["maxRetries"], 0);
+    assert!(plan["execution"].get("retry").is_none());
     let history = model_history(
         data,
         1000,
@@ -3094,7 +3211,7 @@ fn review_plans() {
         (&queue["data"]["plan"], "J1/", "J1/article/write"),
     ] {
         validate(&schemas["plan"], plan);
-        assert_eq!(plan["execution"]["maxRetries"], 0);
+        assert!(plan["execution"].get("retry").is_none());
         let first = &plan["nodes"][author];
         assert_eq!(first["check"], false);
         assert_eq!(first["resources"], json!([]));
@@ -3360,6 +3477,61 @@ elsif($args!~/diff|ls-files/){die $args}
     assert_eq!(card["data"]["executor"], "opencode2");
     let add = ["add", "001", "--workflow", "implement-heavy", "--dry-run"];
     let queue = dir.cli(&["queue"], 0);
+    let retry = project.replace(
+        "[execution]",
+        "[execution]\nretry={limit=2,delay='30s',on=['transient','unstarted']}",
+    );
+    let graph = workflow
+        .replace("id = \"impl\"", "id = \"impl\"\nretry={limit=0}")
+        .replace(
+            "id = \"performance\"",
+            "id = \"performance\"\nretry={limit=3,delay='10s',on=['invalidResponse','transient']}",
+        );
+    dir.write("autopilot.toml", &retry);
+    dir.write(heavy, &graph);
+    let preview = dir.cli(&add, 0);
+    let plan = &preview["data"]["plan"];
+    let nodes = &plan["nodes"];
+    let inherited = json!({"limit":2,"delayMs":30000,"on":["unstarted"]});
+    assert_eq!(
+        plan["execution"]["retry"]["on"],
+        json!(["unstarted", "transient"])
+    );
+    assert_eq!(nodes["J1/architecture"]["retry"], inherited);
+    assert_eq!(
+        nodes["J1/performance"]["retry"],
+        json!({"limit":3,"delayMs":10000,"on":["transient","invalidResponse"]})
+    );
+    assert_eq!(nodes["J1/impl"]["retry"], json!({"limit":0}));
+    for id in ["J1/verify", "J1/candidate", "J1/performance"] {
+        assert_eq!(nodes[id]["serviceRetry"]["retry"], inherited);
+    }
+    assert!(nodes["J1/candidate"].get("retry").is_none());
+    assert!(
+        nodes["J1/candidate"]["serviceRetry"]["phases"]
+            .to_string()
+            .to_lowercase()
+            .contains("resolve")
+    );
+    let text = dir.start(&add).wait(0);
+    assert!(
+        text.contains("invalidResponse")
+            && text.contains("Resolve")
+            && text.contains("внешние эффекты"),
+        "{text}"
+    );
+    assert_eq!(dir.cli(&["queue"], 0), queue);
+    dir.write(
+        heavy,
+        &graph.replace("id = \"candidate\"", "id = \"candidate\"\nretry={limit=0}"),
+    );
+    assert!(
+        dir.cli(&add, 2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("candidate.retry")
+    );
+    dir.write("autopilot.toml", &opencode);
     dir.write(heavy, &workflow.replace("--custom", "--server=url"));
     let invalid = dir.cli(&add, 2);
     assert_eq!(invalid["error"]["code"], "invalid_project");

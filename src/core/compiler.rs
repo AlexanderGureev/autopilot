@@ -2,7 +2,9 @@ use serde_json::{Value, json};
 
 use super::model::*;
 use super::ports::{segment, validate_schema, validate_value};
-use super::source::{Binding, Declaration, NodeInput, Project, Workflow, parse};
+use super::source::{
+    Binding, Declaration, Execution, NodeInput, Project, RetryConfig, Workflow, parse,
+};
 
 #[derive(Debug)]
 pub(crate) enum ProjectError {
@@ -72,7 +74,47 @@ impl Definition {
     }
 }
 
+impl RetryConfig {
+    fn compile(
+        &self,
+        field: &str,
+        supports: impl Fn(RetryCause) -> bool,
+    ) -> Result<RetryPolicy, String> {
+        if self.limit == 0 {
+            if self.on.is_some() || self.delay.is_some() {
+                return Err(format!("{field}: on and delay forbidden with limit = 0"));
+            }
+            return Ok(RetryPolicy::default());
+        }
+        let mut on = std::collections::BTreeSet::new();
+        for (i, &cause) in self.on.iter().flatten().enumerate() {
+            if !on.insert(cause) || !supports(cause) {
+                return Err(format!(
+                    "{field}.on[{i}]: duplicate or unsupported {}",
+                    json!(cause)
+                ));
+            }
+        }
+        if on.is_empty() {
+            return Err(format!("{field}.on: expected nonempty array"));
+        }
+        let delay = match &self.delay {
+            Some(value) => duration_ms(value),
+            None if on.iter().eq([&RetryCause::Unstarted]) => Some(0),
+            None => None,
+        }
+        .ok_or_else(|| format!("{field}.delay: expected positive duration with s, m or h"))?;
+        Ok(RetryPolicy {
+            limit: self.limit,
+            delay_ms: Some(delay),
+            on,
+        })
+    }
+}
+
 pub(crate) struct Catalog {
+    pub(super) execution: Execution<RetryPolicy>,
+    capabilities: Map<Vec<RetryCause>>,
     pub(super) configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
     pub(super) routes: fn(&mut Plan),
     pub config: Project,
@@ -85,6 +127,7 @@ pub(crate) struct Catalog {
 
 pub(crate) struct Graph {
     timeouts: Map<u64>,
+    retries: Map<RetryPolicy>,
     agents: Map<AgentSettings>,
     pub source: Workflow,
     pub contract: Contract,
@@ -204,6 +247,7 @@ impl Catalog {
     pub(crate) fn compile(
         project: &str,
         files: &Map<String>,
+        capabilities: Map<Vec<RetryCause>>,
         register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
         configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
         routes: fn(&mut Plan),
@@ -224,7 +268,18 @@ impl Catalog {
         }
 
         let declarations = std::mem::take(&mut project.operations);
+        let execution = &project.execution;
         let mut catalog = Self {
+            capabilities,
+            execution: Execution {
+                queue_workspace: execution.queue_workspace,
+                max_parallel: execution.max_parallel,
+                retry: execution
+                    .retry
+                    .as_ref()
+                    .map(|r| r.compile("autopilot.toml execution.retry", |_| true))
+                    .transpose()?,
+            },
             configure,
             routes,
             notifications: notifications(project.notifications.take())
@@ -440,6 +495,7 @@ impl Catalog {
                 ))
             };
 
+        let mut retries = Map::new();
         let mut timeouts = Map::new();
         let mut agents = Map::new();
         let mut incoming = Map::new();
@@ -471,6 +527,24 @@ impl Catalog {
                 return Err(format!("{id}.effort requires an agent").into());
             } else if node.settings.args.is_some() {
                 return Err(format!("{id}.args requires an agent").into());
+            }
+
+            if def.operation.is_program() {
+                let supports = |cause| {
+                    cause == RetryCause::Unstarted
+                        || matches!(&def.operation,
+                    Operation::Agent { executor, .. } if self.capabilities.get(executor).is_some_and(|causes| causes.contains(&cause)))
+                };
+                if let Some(config) = &node.retry {
+                    retries.insert(
+                        id.clone(),
+                        config.compile(&format!("{id}.retry"), supports)?,
+                    );
+                } else if let Some(project) = &self.execution.retry {
+                    retries.insert(id.clone(), project.filtered(|c| supports(*c)));
+                }
+            } else if node.retry.is_some() {
+                return Err(format!("{id}.retry requires a declared program").into());
             }
 
             if let Some(value) = &node.timeout {
@@ -690,6 +764,7 @@ impl Catalog {
         }
 
         Ok(Graph {
+            retries,
             timeouts,
             agents,
             source,
@@ -729,7 +804,7 @@ impl Catalog {
             inputs: Map::new(),
             input_artifacts: Map::new(),
             outputs: Map::new(),
-            execution: self.config.execution.clone(),
+            execution: self.execution.clone(),
             notifications: self.notifications.clone(),
             resources: self.config.resources.clone(),
             definitions: Map::new(),
@@ -835,6 +910,8 @@ impl Catalog {
                     internal_to: None,
                     timeout_ms: graph.timeouts.get(&node.id).copied(),
                     timed_phases: Vec::new(),
+                    retry: graph.retries.get(&node.id).cloned(),
+                    service_retry: None,
                     parent: parent.map(String::from),
                     check: node.check,
                     max_repairs: node.max_repairs,

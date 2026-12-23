@@ -441,13 +441,28 @@ fn drain(
 }
 
 impl EventView {
-    pub fn actions(&self) -> impl Iterator<Item = (&'static str, &str, Option<u64>)> {
+    pub fn actions(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &'static str,
+            &str,
+            Option<u64>,
+            Option<&crate::core::RetryOrigin>,
+        ),
+    > {
         self.actions.iter().map(|intent| match intent {
-            Intent::Start(a) => ("start", a.attempt_id.as_str(), a.timeout_ms),
-            Intent::Stop { attempt_id } => ("stop", attempt_id.as_str(), None),
+            Intent::Start(a) => (
+                "start",
+                a.attempt_id.as_str(),
+                a.timeout_ms,
+                a.retry.as_ref(),
+            ),
+            Intent::Stop { attempt_id } => ("stop", attempt_id.as_str(), None, None),
         })
     }
 }
+
 impl Event {
     pub fn label(&self) -> &'static str {
         match self {

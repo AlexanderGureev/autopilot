@@ -176,10 +176,11 @@ impl<D: Registry> Reader<D> {
         }
         let mut data = self
             .session
-            .inspect(
+            .inspect_at(
                 node.ok_or_else(|| Error::Request("Укажите шаг или попытку".into()))?,
                 &self.id,
                 live,
+                now().map_err(Error::Runtime)?,
             )
             .map_err(Error::Request)?;
         for row in &mut data.artifacts {

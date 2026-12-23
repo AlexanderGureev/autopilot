@@ -690,18 +690,23 @@ impl Running {
                 Ok(provider::Reply::Lost) => Outcome::Lost {
                     message: "session lost, restoring in a fresh session".into(),
                 },
-                Ok(provider::Reply::Response { session, outcome }) => {
+                Ok(provider::Reply::Response {
+                    session,
+                    outcome,
+                    fact,
+                }) => {
                     // Decoding escapes or joining events may reconstruct a
                     // password that never appeared in one piece on the wire.
                     if let Some((_, secret)) = &self.password
-                        && (session.contains(secret)
+                        && (session.as_ref().is_some_and(|s| s.contains(secret))
                             || serde_json::to_string(&outcome)?.contains(secret))
                     {
                         Outcome::Failed {
                             message: format!("{}: server password in response", provider.program()),
                         }
                     } else {
-                        diagnostics.session = Some(session);
+                        diagnostics.session = session;
+                        diagnostics.agent_fact = fact;
                         outcome
                     }
                 }

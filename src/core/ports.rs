@@ -55,23 +55,39 @@ pub(super) fn validate_value(schema: &Value, value: &Value) -> Result<(), String
     })
 }
 
+pub(super) enum OutputError {
+    Response(String),
+    Material(String),
+}
+
+impl OutputError {
+    pub fn reason(self) -> String {
+        match self {
+            Self::Response(reason) | Self::Material(reason) => reason,
+        }
+    }
+}
+
 pub(super) fn validate_outputs(
     schemas: &Values,
     values: &Values,
     artifacts: &super::model::Map<String>,
-) -> Result<(), String> {
+) -> Result<(), OutputError> {
     if schemas.keys().ne(values.keys()) {
-        return Err(format!(
+        return Err(OutputError::Response(format!(
             "expected outputs {:?}, got {:?}",
             schemas.keys(),
             values.keys()
-        ));
+        )));
     }
 
     for (port, schema) in schemas {
-        validate_value(schema, &values[port]).map_err(|e| format!("outputs.{port}: {e}"))?;
+        validate_value(schema, &values[port])
+            .map_err(|e| OutputError::Response(format!("outputs.{port}: {e}")))?;
         if schema["format"] == "artifact" && !artifacts.contains_key(port) {
-            return Err(format!("outputs.{port}: missing artifact revision"));
+            return Err(OutputError::Material(format!(
+                "outputs.{port}: missing artifact revision"
+            )));
         }
     }
 

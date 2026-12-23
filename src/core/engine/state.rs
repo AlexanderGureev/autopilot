@@ -36,7 +36,7 @@ pub(super) struct Revision {
     pub operation: Option<Box<Work>>,
     pub gate: Gate,
     pub repair: Option<Repair>,
-    pub automatic: bool,
+    pub automatic: Option<Automatic>,
     pub batch: u64,
     pub message: String,
     // A checked copy is confirmed by a different action than its producer.
@@ -82,12 +82,13 @@ pub(super) struct Attempt {
     pub receipt: Option<Box<Receipt>>,
     pub retry: Retry,
     pub batch: u64,
-    pub automatic: bool,
+    pub retry_cause: Option<RetryCause>,
+    pub retry_block: Option<&'static str>,
     pub repair: Option<Repair>,
 }
 
 impl Attempt {
-    pub fn new(action: Action, order: (u64, usize), revision: &mut Revision, charge: bool) -> Self {
+    pub fn new(action: Action, order: (u64, usize), revision: &Revision, charge: bool) -> Self {
         Self {
             action,
             order,
@@ -97,7 +98,8 @@ impl Attempt {
             receipt: None,
             retry: Retry::None,
             batch: revision.batch,
-            automatic: std::mem::take(&mut revision.automatic),
+            retry_cause: None,
+            retry_block: None,
             repair: revision.repair.clone().filter(|_| charge),
         }
     }
@@ -107,6 +109,7 @@ impl Attempt {
 pub(super) struct Journal {
     pub id: String,
     pub version: u64,
+    pub time: u64,
     pub next_request: u64,
     pub decisions: Map<Answer>,
     pub attempts: Map<Vec<Attempt>>,
@@ -142,6 +145,7 @@ impl Journal {
 pub(super) struct Receipt {
     pub outcome: Outcome,
     pub diagnostics: Diagnostics,
+    pub conflicting: bool,
 }
 
 impl Receipt {
@@ -149,7 +153,12 @@ impl Receipt {
         matches!(self.outcome, Outcome::Unknown { .. } | Outcome::Cancelled)
     }
 
-    fn agrees(&self, other: &Outcome) -> bool {
+    pub fn new_start(&self, diagnostics: &Diagnostics) -> bool {
+        diagnostics.program_start == Some(ProgramStart::Confirmed)
+            && self.diagnostics.program_start == Some(ProgramStart::NotStarted)
+    }
+
+    pub fn agrees(&self, other: &Outcome) -> bool {
         use std::mem::discriminant;
 
         match (&self.outcome, other) {
@@ -188,6 +197,16 @@ impl Receipt {
             start = Some(ProgramStart::NotStarted);
         }
 
+        let conflicting = diagnostics
+            .agent_fact
+            .is_some_and(|v| Some(v) != before.agent_fact)
+            || diagnostics
+                .exit_code
+                .is_some_and(|v| Some(v) != before.exit_code)
+            || diagnostics
+                .session
+                .as_ref()
+                .is_some_and(|v| Some(v) != before.session.as_ref());
         let stopped = diagnostics.group_stopped.or(before.group_stopped);
         // The physical result may precede release. Missing evidence on a
         // later inspection cannot undo a result already recorded.
@@ -200,6 +219,27 @@ impl Receipt {
             && !self.agrees(outcome)
         {
             return Err("conflicting attempt results".into());
+        } else {
+            self.conflicting |= conflicting;
+        }
+
+        self.conflicting |= matches!(self.outcome, Outcome::Unstarted { .. })
+            && (diagnostics.exit_code.is_some()
+                || diagnostics.session.is_some()
+                || diagnostics.agent_fact.is_some());
+        if !diagnostics.pipe_errors.is_empty() && self.diagnostics.pipe_errors.is_empty() {
+            self.diagnostics
+                .pipe_errors
+                .clone_from(&diagnostics.pipe_errors);
+        }
+        if diagnostics
+            .conflict_versions
+            .as_ref()
+            .is_some_and(Result::is_err)
+        {
+            self.diagnostics
+                .conflict_versions
+                .clone_from(&diagnostics.conflict_versions);
         }
 
         self.diagnostics.irreversible_effect = irreversible;
@@ -213,11 +253,49 @@ impl Attempt {
     fn record(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), String> {
         let receipt = self.receipt.get_or_insert_with(|| {
             Box::new(Receipt {
+                conflicting: false,
                 outcome: outcome.clone(),
                 diagnostics: diagnostics.clone(),
             })
         });
         receipt.merge(outcome, diagnostics)
+    }
+
+    pub fn cause(&self, bad_ports: bool) -> Option<RetryCause> {
+        let receipt = self.receipt.as_ref()?;
+        if receipt.conflicting {
+            return None;
+        }
+        let d = &receipt.diagnostics;
+        match (&receipt.outcome, d.program_start) {
+            (
+                Outcome::Unstarted {
+                    temporary: true, ..
+                },
+                Some(ProgramStart::NotStarted),
+            ) if !self.action.assignment.git() && d.agent_fact.is_none() => {
+                Some(RetryCause::Unstarted)
+            }
+            (outcome, Some(ProgramStart::Confirmed))
+                if self.action.assignment.provider().is_some() =>
+            {
+                match (outcome, d.agent_fact) {
+                    (Outcome::Failed { .. }, Some(AgentFact::Transient { .. })) => {
+                        Some(RetryCause::Transient)
+                    }
+                    (Outcome::Failed { .. }, Some(AgentFact::InvalidResponse))
+                    | (Outcome::Completed { .. }, Some(AgentFact::Response))
+                        if d.exit_code == Some(0)
+                            && d.session.is_some()
+                            && (bad_ports || matches!(outcome, Outcome::Failed { .. })) =>
+                    {
+                        Some(RetryCause::InvalidResponse)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     pub fn released(&self) -> bool {

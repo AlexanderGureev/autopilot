@@ -39,6 +39,11 @@ impl Adapter for Claude {
         "claude"
     }
 
+    fn retry_causes(&self) -> &'static [crate::app::RetryCause] {
+        use crate::app::RetryCause::*;
+        &[Transient, InvalidResponse]
+    }
+
     fn isolate(&self, cmd: &mut Command) {
         super::super::command::isolate(cmd);
         // On macOS the CLI uses USER to locate the signed-in account.
@@ -123,12 +128,14 @@ impl Adapter for Claude {
         expected: Option<&str>,
         exit_code: i32,
     ) -> Result<Reply, String> {
+        let mut eligible = true;
         let mut result = Value::Null;
         let mut lost = false;
         let mut active = false;
         let mut session = expected.map(str::to_owned);
         events(stdout, |event| {
             let kind = event["type"].as_str();
+            eligible &= !super::denied(&event) && kind.is_some() && result.is_null();
             // Nested tool activity can have its own session. Its result
             // never supplies the response for this assignment.
             if !event["parent_tool_use_id"].is_null() {
@@ -171,14 +178,37 @@ impl Adapter for Claude {
             return Ok(Reply::Lost);
         }
         if exit_code != 0 || result["is_error"] == true {
-            return Err(claude_error(&result, exit_code));
+            let message = claude_error(&result, exit_code);
+            if eligible
+                && result["is_error"] == true
+                && result["structured_output"].is_null()
+                && result["subtype"] != "success"
+                && let Some(status @ (429 | 502 | 503 | 504)) = result["api_error_status"].as_u64()
+            {
+                let session = session
+                    .map(|s| super::session_id(&Value::String(s), expected).map(str::to_owned))
+                    .transpose()?;
+                return Ok(Reply::Response {
+                    outcome: crate::app::Outcome::Failed { message },
+                    session,
+                    fact: Some(super::AgentFact::Transient {
+                        status: status as u16,
+                    }),
+                });
+            }
+            return Err(message);
         }
         if result.is_null() {
             return Err("missing Claude result".into());
         }
 
         let payload = result["structured_output"].take();
-        reply(&result["session_id"], expected, Ok(payload))
+        eligible &= result.get("is_error").is_none_or(|v| v == false)
+            && result["api_error"].is_null()
+            && result["api_error_status"].is_null()
+            && result["error"].is_null()
+            && result.get("subtype").is_none_or(|s| s == "success");
+        reply(&result["session_id"], expected, Ok(payload), eligible)
     }
 
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {

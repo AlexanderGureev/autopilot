@@ -237,6 +237,7 @@ impl Session {
         let mut reason = match outcome {
             super::Outcome::Unstarted { .. } => "Отказ до старта".to_string(),
             super::Outcome::Lost { .. } => "Сессия недоступна".into(),
+            super::Outcome::Completed { .. } => "Выходы агента не прошли проверку".into(),
             _ => "Ошибка вызова агента".into(),
         };
         if let Some(tool) = &d.missing_tool {

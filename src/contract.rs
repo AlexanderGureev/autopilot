@@ -190,6 +190,12 @@ impl Role {
     }
 }
 
+impl Phase {
+    pub fn producer(self) -> bool {
+        matches!(self, Self::Execute | Self::Author)
+    }
+}
+
 impl Work {
     pub fn protected(&self) -> bool {
         matches!(self.phase, Phase::Capture | Phase::Commit | Phase::Seal)
@@ -198,7 +204,7 @@ impl Work {
         matches!(self.phase, Phase::Seal | Phase::Capture)
     }
     pub fn producer(&self) -> bool {
-        matches!(self.phase, Phase::Execute | Phase::Author)
+        self.phase.producer()
     }
     pub fn resolving(&self) -> bool {
         self.phase == Phase::Resolve

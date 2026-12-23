@@ -107,11 +107,11 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Counts, Diagnostics,
-    Document, Edit, Edition, Event, Fact, Import, InputSchema, Intent, Job, Launch, Map, Material,
-    Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart, Project, Proof, Queue,
-    QueueWorkspace, Record, Resolved, Site, Source, Sources, Status, Target, Task as AgentTask,
-    Turn, Values, Work, Workflow,
+    Action, AgentFact, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Counts,
+    Diagnostics, Document, Edit, Edition, Event, Fact, Import, InputSchema, Intent, Job, Launch,
+    Map, Material, Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart, Project, Proof,
+    Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source, Sources,
+    Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
 };
 
 pub(crate) trait Recovery {
@@ -714,6 +714,9 @@ impl Session {
             ));
         }
         let mut wake = matches!(command, Event::Resume | Event::Retry { .. });
+        // Once due, a contender waits for the usual resource or dependency
+        // changes. Do not journal another wake on each terminal refresh.
+        let mut checked_until = None;
         if !self.closed() {
             let initial = if runtime.interrupted()
                 && matches!(
@@ -776,17 +779,23 @@ impl Session {
                     .state
                     .running()
                     .all(|a| old.contains(a) || self.state.pending(a));
+            let deadline = self
+                .state
+                .retry_deadlines()
+                .filter(|due| !self.state.paused() && checked_until.is_none_or(|time| *due > time))
+                .min();
             // After detach a peer can still answer or unpause the same
             // driver. Batch clients continue to return at a decision.
-            let listening = monitor != Monitor::Batch
-                && (self.state.mode() == Mode::Paused
-                    || self.state.mode() == Mode::Normal
-                        && (!self.state.requests().is_empty()
-                            || matches!(monitor, Monitor::Terminal { .. })
-                                && self.state.nodes().any(|(id, status)| {
-                                    matches!(status, Status::Failed { .. })
-                                        && self.state.retryable(&self.plan, id).is_ok()
-                                })));
+            let listening = deadline.is_some()
+                || monitor != Monitor::Batch
+                    && (self.state.mode() == Mode::Paused
+                        || self.state.mode() == Mode::Normal
+                            && (!self.state.requests().is_empty()
+                                || matches!(monitor, Monitor::Terminal { .. })
+                                    && self.state.nodes().any(|(id, status)| {
+                                        matches!(status, Status::Failed { .. })
+                                            && self.state.retryable(&self.plan, id).is_ok()
+                                    })));
             // Service completions and deadlines between admissions, including
             // when a decision reserved many actions at once.
             let immediate = wake && !self.state.paused()
@@ -803,10 +812,14 @@ impl Session {
                 if self.dispatch_one(runtime, db, id)? {
                     continue;
                 }
+                if let Some(due) = deadline {
+                    wake |= due <= runtime.now().map_err(Error::Runtime)?.max(self.time());
+                }
                 if wake && !self.state.paused() {
                     let pending: Vec<_> = self.state.verifications().cloned().collect();
                     self.reconcile(runtime, db, id, &pending)?;
                     self.apply(db, id, Event::Wake, runtime.now().map_err(Error::Runtime)?)?;
+                    checked_until = Some(self.time());
                     wake = false;
                     continue;
                 }
@@ -846,7 +859,14 @@ impl Session {
                 }
                 Poll::Pending => {
                     let now = runtime.now().map_err(Error::Runtime)?;
-                    let reminder = self.reminder(now);
+                    let mut reminder = self.reminder(now);
+                    if let Some(due) = deadline {
+                        if due <= now {
+                            wake = true;
+                            continue;
+                        }
+                        reminder = reminder.min(Duration::from_millis(due - now));
+                    }
                     if reminder.is_zero() {
                         self.apply(db, id, Event::Activity, now)?;
                     } else {

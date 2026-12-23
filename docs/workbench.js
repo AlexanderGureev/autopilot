@@ -662,7 +662,7 @@ commit = { from = "deliver.commit" }
   function planText(plan, preset, name) {
     const queue = Boolean(preset.spec)
     const steps = queue ? jobSteps(plan, preset, name) : workflowSteps(plan, preset)
-    const header = queue ? queueHeader(plan, preset, name) : [`<i>План ${name}@2  ·  задача 1  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0</i>`, `<i>Каталог  ~/autopilot/${preset.directory}</i>`]
+    const header = queue ? queueHeader(plan, preset, name) : [`<i>План ${name}@2  ·  задача 1  ·  maxParallel = ${preset.maxParallel}</i>`, `<i>Каталог  ~/autopilot/${preset.directory}</i>`]
     header.splice(2, 0, '<i>timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.</i>')
     const tail = []
 
@@ -693,7 +693,7 @@ commit = { from = "deliver.commit" }
 
   function queueHeader(plan, preset, name) {
     const lines = [
-      `План очереди  ·  refs/heads/main  ·  задач 1  ·  редакция 1  ·  maxParallel = ${preset.maxParallel}  ·  maxRetries = 0`,
+      `План очереди  ·  refs/heads/main  ·  задач 1  ·  редакция 1  ·  maxParallel = ${preset.maxParallel}`,
       `Каталог  ~/autopilot/${preset.directory}`,
       ...Object.entries(preset.resources ?? {}).map(([resource, limit]) => `Ресурс ${resource}  ·  лимит ${limit}`),
       `Задача ${job(preset, name)}`,

@@ -465,6 +465,19 @@ pub(crate) fn routes(plan: &mut Plan) {
     }
     plan.queue.as_mut().unwrap().routes = routes;
     for (id, phases) in &plan.queue.as_ref().unwrap().routes {
+        if let Some(policy) = &plan.execution.retry {
+            let services = phases
+                .iter()
+                .copied()
+                .filter(|p| !p.producer() && !assignment(plan, id, Some(*p)).git())
+                .collect::<Vec<_>>();
+            if !services.is_empty() {
+                plan.nodes.get_mut(id).unwrap().service_retry = Some(crate::core::ServiceRetry {
+                    phases: services,
+                    retry: policy.filtered(|c| *c == crate::core::RetryCause::Unstarted),
+                });
+            }
+        }
         if plan.nodes[id].timeout_ms.is_some() {
             let timed = phases
                 .iter()

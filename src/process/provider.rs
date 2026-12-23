@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-use crate::app::{Action, AgentSettings, Map, Operation, Outcome, protocol};
+use crate::app::{Action, AgentFact, AgentSettings, Map, Operation, Outcome, protocol};
 
 use crate::app::activity::{Activity, Batch, CallId, Entry};
 
@@ -34,6 +34,10 @@ pub(crate) struct Invocation {
 
 pub(crate) trait Adapter: Sync {
     fn program(&self) -> &'static str;
+
+    fn retry_causes(&self) -> &'static [crate::app::RetryCause] {
+        &[crate::app::RetryCause::InvalidResponse]
+    }
 
     fn declaration(&self, settings: &AgentSettings) -> Result<(), String>;
 
@@ -96,7 +100,11 @@ fn reserved_short(name: &str, flags: &[char]) -> bool {
 
 pub(crate) enum Reply {
     Lost,
-    Response { session: String, outcome: Outcome },
+    Response {
+        session: Option<String>,
+        outcome: Outcome,
+        fact: Option<AgentFact>,
+    },
 }
 
 // Clap aligns standalone long options with the long alias in "-m, --model".
@@ -367,24 +375,35 @@ fn session_id<'a>(id: &'a Value, expected: Option<&str>) -> Result<&'a str, Stri
 
 // Only a fully validated provider turn may retain its session when the
 // agent's answer fails the response contract.
-fn confirmed(session: String, outcome: Result<Outcome, String>) -> Reply {
+fn confirmed(session: String, outcome: Result<Outcome, String>, eligible: bool) -> Reply {
     Reply::Response {
-        session,
+        session: Some(session),
+        fact: eligible.then_some(if outcome.is_err() {
+            AgentFact::InvalidResponse
+        } else {
+            AgentFact::Response
+        }),
         outcome: outcome.unwrap_or_else(|message| Outcome::Failed { message }),
     }
+}
+
+fn ambiguous(result: &Value) -> bool {
+    result.get("response").is_some() && result.as_object().is_some_and(|o| o.len() != 1)
 }
 
 fn reply(
     id: &Value,
     expected: Option<&str>,
     result: Result<Value, String>,
+    eligible: bool,
 ) -> Result<Reply, String> {
     let session = session_id(id, expected)?;
+    let ambiguous = result.as_ref().is_ok_and(ambiguous);
     Ok(confirmed(
         session.into(),
         result.and_then(|result| {
             let payload = match result.get("response") {
-                Some(_) if result.as_object().is_some_and(|fields| fields.len() != 1) => {
+                Some(_) if ambiguous => {
                     return Err("ambiguous provider response".into());
                 }
                 Some(response) => response,
@@ -392,10 +411,42 @@ fn reply(
             };
             protocol::parse(&payload.to_string())
         }),
+        eligible && !ambiguous,
     ))
 }
 
-fn strict_reply(mut result: Value) -> Result<Outcome, String> {
+fn denied(event: &Value) -> bool {
+    ["denied_actions", "permission_denials"].iter().any(|key| {
+        event
+            .get(key)
+            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    }) || [
+        &event["error"]["code"],
+        &event["error"]["type"],
+        &event["api_error"],
+    ]
+    .iter()
+    .any(|code| {
+        matches!(
+            code.as_str(),
+            Some(
+                "permission_denied"
+                    | "permission_error"
+                    | "authentication_error"
+                    | "authorization_error"
+                    | "no_credential"
+                    | "access_denied"
+                    | "unauthorized"
+                    | "forbidden"
+                    | "PERMISSION_DENIED"
+                    | "UNAUTHENTICATED"
+            )
+        ) || matches!(code.as_u64(), Some(401 | 403))
+    }) || matches!(event["api_error_status"].as_u64(), Some(401 | 403))
+}
+
+fn strict_reply(mut result: Value, eligible: &mut bool) -> Result<Outcome, String> {
+    *eligible &= !ambiguous(&result);
     let response = result
         .as_object_mut()
         .filter(|fields| fields.len() == 1)

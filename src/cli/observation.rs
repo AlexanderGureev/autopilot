@@ -1016,7 +1016,7 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
             }
             macro_rules! fields {($($key:literal=>$v:expr),*)=>{$(if let Some(v)=&$v{writeln!(text,"{}  {}",$key,serde_json::json!(v)).unwrap();})*};}
-            fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"retry"=>d.retry,"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
+            fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"retry"=>d.retry,"retryCause"=>d.retry_cause,"retryBlock"=>d.retry_block,"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
             if let Executor::Operation(Operation::Agent { task, .. }) = &d.executor {
                 writeln!(text, "{}", serde_json::json!(task)).unwrap();
             }
@@ -1123,10 +1123,13 @@ pub(super) fn event(entry: &Entry) -> String {
         }
         PublicEvent::Full(e) => text.push_str(e.label()),
     }
-    for (action, id, limit) in r.actions() {
+    for (action, id, limit, origin) in r.actions() {
         write!(text, "  {action} {id}").unwrap();
         if let Some(ms) = limit {
             write!(text, "  timeout={}", duration(ms)).unwrap();
+        }
+        if let Some(retry) = origin {
+            write!(text, "  retry={}", serde_json::to_string(retry).unwrap()).unwrap();
         }
     }
     for q in r.questions.iter().flatten() {

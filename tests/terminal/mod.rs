@@ -135,6 +135,10 @@ my $node=$r->{nodeId};
 open my $file,">>","$node.calls" or die;
 print $file encode_json($r),"\n";
 close $file;
+if ($node eq "delay" && $r->{attemptId} =~ /:1$/) {
+    print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$node"},{type=>"turn.completed"});
+    exit;
+}
 if ($r->{attemptId} =~ /:1$/) { print encode_json({type=>"turn.failed"}),"\n"; exit }
 my $result={status=>"completed",message=>"done",outputs=>{}};
 print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$node"},
@@ -147,6 +151,32 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
         "workflows/two.toml",
         "version=1\n[[nodes]]\nid='-left'\nuses='agent@1'\n[[nodes]]\nid='right'\nuses='agent@1'",
     );
+    dir.write("workflows/delay.toml", "version=1\n[[nodes]]\nid='delay'\nuses='agent@1'\nretry={limit=1,delay='3s',on=['invalidResponse']}");
+    let mut auto = Terminal::open(dir, &["run", "--workflow", "delay"]);
+    auto.expect("Повтор 1/1");
+    let before = dir.cli(&["status", "--workflow", "delay"], 0);
+    let run = before["runId"].as_str().unwrap();
+    assert_eq!(before["data"]["attention"], json!([]));
+    auto.input.write_all(b"f\r").unwrap();
+    auto.expect("invalidResponse");
+    auto.input.write_all(b"q").unwrap();
+    auto.expect(&format!("ap watch --run {run}"));
+    auto.finish(0);
+    let done = dir.cli(
+        &[
+            "wait",
+            "--run",
+            run,
+            "--for",
+            "attention,completed",
+            "--timeout",
+            "10s",
+        ],
+        0,
+    );
+    assert_eq!(done["data"]["counts"]["retries"]["delay"], 1);
+    assert_eq!(super::provider_calls(dir, "delay").len(), 2);
+
     let bad = dir.cli(&["run", "--workflow", "two"], 1);
     let id = bad["runId"].as_str().unwrap();
     let status = || dir.cli(&["status", "--run", id], 0)["data"].take();

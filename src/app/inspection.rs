@@ -234,6 +234,10 @@ pub(crate) struct AttemptView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<crate::core::RetryOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_cause: Option<super::RetryCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_block: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_outcome: Option<Outcome>,
@@ -284,6 +288,8 @@ pub(crate) struct DiagnosticFacts {
     pub artifacts: Map<String>,
     pub irreversible_effect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_fact: Option<super::AgentFact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub program_start: Option<ProgramStart>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_stopped: Option<bool>,
@@ -318,6 +324,7 @@ impl From<&super::Diagnostics> for DiagnosticFacts {
             session: d.session.clone(),
             artifacts: d.artifacts.clone(),
             irreversible_effect: d.irreversible_effect,
+            agent_fact: d.agent_fact,
             program_start: d.program_start,
             group_stopped: d.group_stopped,
             pipe_errors: d.pipe_errors.clone(),
@@ -347,10 +354,20 @@ impl Attempt<'_> {
 
 impl Session {
     pub fn inspect(&self, name: &str, run: &str, live: bool) -> Result<Details, String> {
+        self.inspect_at(name, run, live, self.time())
+    }
+
+    pub fn inspect_at(
+        &self,
+        name: &str,
+        run: &str,
+        live: bool,
+        now: u64,
+    ) -> Result<Details, String> {
         let (job, ids) = self.selection(name)?;
         let mut nodes = Map::new();
 
-        let (waits, _) = self.waits(live);
+        let (waits, _) = self.waits(live, now);
         let attention = self.attention(live);
         let node_id = (name != job).then(|| ids.first().unwrap().clone());
         let selected = node_id.as_deref().unwrap_or(&job);
@@ -554,6 +571,7 @@ impl Session {
             );
         }
         if let Some(id) = &node_id
+            && self.state.automatic(id).is_none()
             && self.state.retryable(&self.plan, id).is_err()
             && issue.is_none_or(|item| {
                 item.progress.request_id.is_none()
@@ -685,6 +703,8 @@ impl Session {
             response,
             reason: format!("{} · {}", issuance.cause, action.reason),
             retry: a.action.retry.clone(),
+            retry_cause: self.state.retry_cause(&action.attempt_id),
+            retry_block: self.state.retry_block(&action.attempt_id),
             previous_attempt_id: issuance.previous.map(|p| p.attempt_id.clone()),
             previous_outcome: previous.map(|r| r.outcome.clone()),
             previous_decision: previous.and_then(|r| r.record.changes.get(node)).cloned(),

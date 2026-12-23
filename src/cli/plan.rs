@@ -107,6 +107,27 @@ pub(super) fn agent_args(args: &[String]) -> String {
     text
 }
 
+pub(super) fn retry(policy: &crate::app::RetryPolicy) -> String {
+    if policy.limit == 0 {
+        return "retry отключён".into();
+    }
+    let causes = serde_json::to_string(&policy.on).unwrap();
+    let risk = if policy
+        .on
+        .iter()
+        .any(|c| *c != crate::app::RetryCause::Unstarted)
+    {
+        " · После старта возможны повторные внешние эффекты и затраты"
+    } else {
+        " · только до старта"
+    };
+    format!(
+        "retry до {} раз · {} с · {causes}{risk}",
+        policy.limit,
+        policy.delay_ms.unwrap() / 1000
+    )
+}
+
 fn header(plan: &Plan) -> String {
     let mut text = match &plan.queue {
         Some(q) if q.target.is_none() => format!(
@@ -125,12 +146,10 @@ fn header(plan: &Plan) -> String {
             plan.workflow, plan.version, plan.job_id
         ),
     };
-    writeln!(
-        text,
-        "  ·  maxParallel = {}  ·  maxRetries = {}",
-        plan.execution.max_parallel, plan.execution.max_retries
-    )
-    .unwrap();
+    writeln!(text, "  ·  maxParallel = {}", plan.execution.max_parallel).unwrap();
+    if let Some(policy) = &plan.execution.retry {
+        writeln!(text, "По умолчанию  {}", retry(policy)).unwrap();
+    }
     writeln!(text, "Каталог  {}", single_line(&plan.workspace)).unwrap();
     if jobs_with_args(plan).next().is_some() {
         writeln!(text, "{ARGS_WARNING}").unwrap();
@@ -267,6 +286,15 @@ pub(super) fn planned_action(plan: &Plan, id: &str) -> String {
 pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
     let step = &plan.nodes[id];
     let mut lines = Vec::new();
+    if let Some(policy) = &step.retry {
+        lines.push(("Автоповторы", retry(policy)));
+    }
+    if let Some(service) = &step.service_retry {
+        lines.push((
+            "Фазы Git",
+            format!("{:?} · {}", service.phases, retry(&service.retry)),
+        ));
+    }
     if let Some(limit) = step.timeout_ms {
         let mut text = format!("timeout = {}s на каждый запуск программы", limit / 1000);
         for phase in &step.timed_phases {

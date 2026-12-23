@@ -13,7 +13,7 @@ use crate::app::{
 const PROJECT: &str = r#"version=2
 [execution]
 maxParallel=2
-maxRetries=1
+retry={limit=1,on=['unstarted']}
 [sources.first]
 adapter="files"
 directory="inbox"
