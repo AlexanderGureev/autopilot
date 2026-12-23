@@ -43,7 +43,7 @@ inputs.prompt={from="input.prompt"}
 fn record(text: &str, key: &str) -> Record {
     Record {
         revision: receipt::digest(text.as_bytes()),
-        fields: Map::from([("text".into(), text.into())]),
+        fields: Map::from([("text".into(), text.into()), ("path".into(), key.into())]),
         document: Some(Document {
             path: format!("inbox/{key}"),
             size: text.len() as u64,
@@ -84,7 +84,7 @@ fn local(c: &Catalog) -> Session {
 }
 
 fn import(s: &mut Session, c: &Catalog, items: &Inventory, a: Add) -> Result<(), String> {
-    change(s, c, s.select(c, &mut items.clone(), a)?)
+    change(s, c, s.select(c, &mut items.clone(), a)?.edit)
 }
 
 fn limits(c: &Catalog) -> Result<(), String> {
@@ -166,6 +166,40 @@ fn selection(c: &Catalog) -> Result<(), String> {
         "--all did not preserve the independent valid record",
     )?;
 
+    let mut files = inventory("valid");
+    let listed = super::public("available", files.summary("first", q))?;
+    let rows = &listed["items"];
+    ensure(
+        rows[0].get("jobId").is_none()
+            && rows[0].get("problem").is_none()
+            && rows[0]["references"] == serde_json::json!([])
+            && rows[0]["changed"] == false
+            && rows[2]["jobId"] == "J1"
+            && rows[2]["generation"] == 0
+            && rows[2]["workflow"] == "read"
+            && rows[2]["path"] == "z.txt"
+            && rows[2]["document"]["path"] == "inbox/z.txt"
+            && rows[2]["changed"] == false,
+        "assigned and available files confused",
+    )?;
+    files.items.insert("z.txt".into(), record("new", "z.txt"));
+    let changed = super::public("available", files.summary("first", q))?;
+    ensure(
+        changed["items"][2]["changed"] == true,
+        "changed file hidden",
+    )?;
+    let empty = Inventory {
+        provenance: "project:other".into(),
+        ..Default::default()
+    };
+    let second = super::public("available", empty.summary("second", q))?;
+    ensure(
+        second["source"] == "second"
+            && second["provenance"] == "project:other"
+            && second["items"] == serde_json::json!([]),
+        "empty second source",
+    )?;
+
     let mut s = local(c);
     let mut items = inventory("## Зависимости\n- 123: data\r\n");
     let manual = Add {
@@ -174,7 +208,15 @@ fn selection(c: &Catalog) -> Result<(), String> {
         ..Default::default()
     };
     import(&mut s, c, &items, manual)?;
-    clients::confirm(&s, &items, all())?;
+    let mut checked = items.clone();
+    checked.items.insert(
+        "excluded".into(),
+        Record {
+            problem: Some("unavailable".into()),
+            ..record("old", "excluded")
+        },
+    );
+    clients::confirm(&s, &checked, all())?;
     for invalid in [
         Add {
             source: None,
@@ -511,7 +553,9 @@ pub(super) fn replacement(run: &str) -> Result<(Session, impl Fn(usize) -> [Even
     send(&mut s, Event::Resume)?;
     send(&mut s, Event::Stop)?;
 
-    let edit = s.select(&catalog, &mut inventory("fixed"), correction())?;
+    let edit = s
+        .select(&catalog, &mut inventory("fixed"), correction())?
+        .edit;
     let proposal = s.plan.propose(&s.state, &catalog, edit)?;
     let review = proposal.review.ok_or("expected a withdrawal subject")?;
     let old = s.plan.queue.as_ref().ok_or("expected local queue")?;
@@ -624,7 +668,7 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
     s = store.read("run")?;
     let initial = s.plan.clone();
     let cursor = s.history.len();
-    let edit = s.select(c, &mut inventory("fixed"), correction())?;
+    let edit = s.select(c, &mut inventory("fixed"), correction())?.edit;
     let next = s.plan.propose(&s.state, c, edit)?;
     if seed.is_multiple_of(2) {
         other.apply(&mut store.journal(), "run", approval(&retry), 1)?;
@@ -1084,6 +1128,34 @@ pub(super) fn run(seed: u64) -> Result<Session, String> {
         ensure(
             import(&mut s, &c, &inventory("new"), request).is_err(),
             "changed issued contract",
+        )?;
+    }
+    if seed == 42 {
+        let mut copy = s.clone();
+        let cursor = s.history.len();
+        let files = inventory("fixed");
+        let preview = clients::add(&mut copy, &files, correction(), true)?;
+        let first = clients::add(&mut copy, &files, correction(), false)?;
+        ensure(
+            copy.history.len() == cursor + 1
+                && first["requestCreated"] == true
+                && first["started"] == true
+                && first["queue"] == first["change"]["before"]
+                && first["queue"]["jobs"][0]["generation"] == 0
+                && first["change"]["reused"] == serde_json::json!([])
+                && first["request"]["replacement"] == preview["change"]["replacement"]
+                && first["request"]["requestId"] == request(&copy)?
+                && preview["plan"]["queue"]["jobs"][0]["generation"] == 1,
+            "withdrawal confused with replacement",
+        )?;
+        let again = clients::add(&mut copy, &files, correction(), false)?;
+        ensure(
+            copy.history.len() == cursor + 1
+                && again["requestCreated"] == false
+                && again["request"] == first["request"]
+                && again["change"] == first["change"]
+                && again["queue"] == first["queue"],
+            "withdrawal repeated or changed assignment",
         )?;
     }
     replace(&mut s, &c)?;

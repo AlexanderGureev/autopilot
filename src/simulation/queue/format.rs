@@ -14,6 +14,7 @@ use crate::app::{
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     let c = &Catalog::read(PROJECT, &workflows())?;
     corpus(c)?;
+    listing(c)?;
     local_dependencies()?;
     external(c, seed)?;
     graph(seed)?;
@@ -95,10 +96,115 @@ fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), String> {
         "invalid header value leaked through add or available",
     )?;
     if records.items.contains_key("010") && records.items["010"].problem.is_none() {
-        let edit = s.select(c, &mut records, add(&["010"]))?;
+        let edit = s.select(c, &mut records, add(&["010"]))?.edit;
         change(&mut s, c, edit)?;
     }
     Ok(())
+}
+
+fn listing(c: &Catalog) -> Result<(), String> {
+    let mut docs = Documents::default();
+    for (id, deps) in [
+        ("001", ""),
+        ("002", "'001'"),
+        ("003", "'007'"),
+        ("004", "'002'"),
+    ] {
+        docs.files.insert(
+            format!("spec/actual/{id}-item.md"),
+            task(deps, "", "private-body"),
+        );
+    }
+    let mut s = empty(c);
+    let list = |s: &Session, docs: &Documents| {
+        let q = s.plan.queue.as_ref().unwrap();
+        let mut records = read(docs);
+        records.diagnose(q, "specs", c, &c.config.sources["specs"].workflow)?;
+        super::super::public("available", records.summary("specs", q))
+    };
+    let before = list(&s, &docs)?;
+    let items = before["items"].as_array().unwrap();
+    ensure(
+        before["provenance"] == "git:initial"
+            && !before.to_string().contains("private-body")
+            && items
+                .iter()
+                .map(|r| r["key"].as_str().unwrap())
+                .eq(["001", "002", "003", "004"])
+            && items.iter().all(|r| {
+                r.get("source").is_none()
+                    && r.get("provenance").is_none()
+                    && r.get("jobId").is_none()
+                    && r["changed"] == false
+            })
+            && items[1]["references"] == serde_json::json!(["001"])
+            && items[3]["references"] == serde_json::json!(["002"])
+            && items[2]["problem"] == "003 → 007: missing"
+            && items[2]["revision"]
+                == crate::app::receipt::digest(docs.files["spec/actual/003-item.md"].as_bytes()),
+        "source listing lost a key, dependency, diagnosis or known revision",
+    )?;
+    let edit = s
+        .select(
+            c,
+            &mut read(&docs),
+            Add {
+                with_deps: true,
+                ..add(&["004"])
+            },
+        )?
+        .edit;
+    change(&mut s, c, edit)?;
+    let assigned = list(&s, &docs)?;
+    let rows = &assigned["items"];
+    ensure(
+        rows[0]["jobId"] == "J3"
+            && rows[1]["jobId"] == "J2"
+            && rows[3]["jobId"] == "J1"
+            && rows[2] == items[2]
+            && rows[0]["generation"] == 0
+            && rows[0]["changed"] == false,
+        "assignments disagree with dependency closure",
+    )?;
+    docs.files
+        .get_mut("spec/actual/001-item.md")
+        .unwrap()
+        .push('x');
+    let modified = list(&s, &docs)?;
+    let hash = modified["items"][0]["revision"].as_str().unwrap();
+    ensure(
+        modified["items"][1]["problem"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("002 → 001") && !reason.contains(hash)),
+        "dependent entry repeated the full revision",
+    )?;
+    docs.files.insert(
+        "spec/actual/001-item.md".into(),
+        task("'007'", "", "private"),
+    );
+    let changed = list(&s, &docs)?;
+    let row = &changed["items"][0];
+    ensure(
+        row["problem"] == "001 → 007: missing"
+            && row["changed"] == true
+            && row["revision"].as_str().is_some_and(|r| r.len() == 64),
+        "source problem hid a changed assignment",
+    )?;
+    for id in ["001", "003"] {
+        docs.files
+            .insert(format!("spec/actual/{id}-item-log.md"), "broken".into());
+    }
+    let damaged = list(&s, &docs)?;
+    let rows = &damaged["items"];
+    ensure(
+        rows[0]["jobId"] == "J3"
+            && rows[0].get("changed").is_none()
+            && rows[2]["changed"] == false
+            && [0, 2]
+                .iter()
+                .all(|&i| rows[i].get("revision").is_none() && rows[i]["problem"].is_string()),
+        "damaged pairs exposed an invented revision or assignment change",
+    )
 }
 
 fn corpus(c: &Catalog) -> Result<(), String> {
@@ -257,7 +363,7 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
 
     let mut docs = input(THIRD);
     let mut s = empty(c);
-    let edit = s.select(c, &mut read(&docs), add(&[KEY]))?;
+    let edit = s.select(c, &mut read(&docs), add(&[KEY]))?.edit;
     change(&mut s, c, edit)?;
     let origin = s.plan.queue.as_ref().unwrap().jobs[0]
         .source
@@ -411,14 +517,14 @@ inputs.path={type="string",pattern="item"}
         .insert("spec/actual/011-item.md".into(), task("'010'", "", ""));
     docs.files
         .insert("spec/actual/012-item.md".into(), task("", "", ""));
-    let edit = s.select(&c, &mut scan(&docs), add(&["010"]))?;
+    let edit = s.select(&c, &mut scan(&docs), add(&["010"]))?.edit;
     change(&mut s, &c, edit)?;
     let q = s.plan.queue.as_ref().unwrap();
     let original = docs.files.remove(source).unwrap();
 
     // A dependency can use a compatible assignment even when its source
     // disappeared. The already saved generation must still finish first.
-    let missing = s.select(&c, &mut scan(&docs), add(&["011"]))?;
+    let missing = s.select(&c, &mut scan(&docs), add(&["011"]))?.edit;
 
     for (path, why) in [
         (source, "mode"),
@@ -431,14 +537,16 @@ inputs.path={type="string",pattern="item"}
             changed.executable.insert(path.into());
         }
         let mut list = scan(&changed);
-        let edit = s.select(
-            &c,
-            &mut list,
-            Add {
-                all: true,
-                ..Default::default()
-            },
-        )?;
+        let edit = s
+            .select(
+                &c,
+                &mut list,
+                Add {
+                    all: true,
+                    ..Default::default()
+                },
+            )?
+            .edit;
         let shown = super::super::public("available", list.summary("specs", q))?;
         let next = s.plan.propose(&s.state, &c, edit)?;
         let jobs = &next.plan.queue.as_ref().unwrap().jobs;
@@ -457,7 +565,11 @@ inputs.path={type="string",pattern="item"}
         for key in ["010", "011"] {
             let attempt = s
                 .select(&c, &mut scan(&changed), add(&[key]))
-                .and_then(|edit| s.plan.propose(&s.state, &c, edit).map_err(String::from));
+                .and_then(|selected| {
+                    s.plan
+                        .propose(&s.state, &c, selected.edit)
+                        .map_err(String::from)
+                });
             ensure(
                 attempt.is_err_and(|e| e.contains(why)),
                 "missing assignment conflict",
@@ -473,14 +585,16 @@ inputs.path={type="string",pattern="item"}
         if path == source {
             changed.executable.insert(path.into());
         }
-        let edit = s.select(
-            &c,
-            &mut scan(&changed),
-            Add {
-                replace: true,
-                ..add(&["010"])
-            },
-        )?;
+        let edit = s
+            .select(
+                &c,
+                &mut scan(&changed),
+                Add {
+                    replace: true,
+                    ..add(&["010"])
+                },
+            )?
+            .edit;
         ensure(
             s.plan.propose(&s.state, &c, edit).is_err_and(|e| {
                 let error = String::from(e);
@@ -550,15 +664,17 @@ fn graph(seed: u64) -> Result<(), String> {
             listed.items["012"].problem.is_some(),
             "available ignored incompatible assignment",
         )?;
-        let all = partial.select(
-            &c,
-            &mut listed,
-            Add {
-                all: true,
-                workflow: Some(run.into()),
-                ..Default::default()
-            },
-        )?;
+        let all = partial
+            .select(
+                &c,
+                &mut listed,
+                Add {
+                    all: true,
+                    workflow: Some(run.into()),
+                    ..Default::default()
+                },
+            )?
+            .edit;
         let next = partial.plan.propose(&partial.state, &c, all)?;
         let q = next.plan.queue.as_ref().unwrap();
         ensure(
@@ -626,7 +742,7 @@ fn graph(seed: u64) -> Result<(), String> {
     pair.files
         .insert("spec/actual/010-next.md".into(), task("'r8tm30sv'", "", ""));
     let mut accepted = empty(&c);
-    let edit = accepted.select(&c, &mut read(&pair), add(&["010"]))?;
+    let edit = accepted.select(&c, &mut read(&pair), add(&["010"]))?.edit;
     change(&mut accepted, &c, edit)?;
     ensure(
         accepted.plan.queue.as_ref().unwrap().jobs[0]
@@ -655,7 +771,7 @@ fn graph(seed: u64) -> Result<(), String> {
         workflow: Some("publish".into()),
         ..add(&[key])
     };
-    let edit = s.select(&c, &mut read(&records), add_job(KEY))?;
+    let edit = s.select(&c, &mut read(&records), add_job(KEY))?.edit;
     change(&mut s, &c, edit)?;
     send(
         &mut s,
@@ -680,7 +796,7 @@ fn graph(seed: u64) -> Result<(), String> {
         s.exit_code() == 1 && actions(&s, CheckTarget).len() == 1,
         "post-acceptance failure",
     )?;
-    let edit = s.select(&c, &mut read(&pair), add_job("010"))?;
+    let edit = s.select(&c, &mut read(&pair), add_job("010"))?.edit;
     change(&mut s, &c, edit)?;
     send(&mut s, Event::Wake)?;
     ensure(
@@ -712,7 +828,7 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
     ] {
         let cfg = Catalog::read(&config, &workflows())?;
         let mut s = empty(&cfg);
-        let edit = s.select(&cfg, &mut read(&docs), add(&[KEY]))?;
+        let edit = s.select(&cfg, &mut read(&docs), add(&[KEY]))?.edit;
         let err = change(&mut s, &cfg, edit).expect_err("untracked input");
         ensure(
             err.contains("assigned spec path") && s.history.is_empty(),
@@ -755,7 +871,7 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
         let text = task("'a7bc2de3'", "", prose).replace('\n', "\r\n");
         let mut records = read(&input(&text));
         let mut s = empty(c);
-        let edit = s.select(c, &mut records, add(&[KEY]))?;
+        let edit = s.select(c, &mut records, add(&[KEY]))?.edit;
         change(&mut s, c, edit)?;
         let q = s.plan.queue.as_ref().unwrap();
         ensure(

@@ -657,7 +657,7 @@ impl Browser {
                                 };
                                 add.confirmation = change.confirmation().map(str::to_owned);
                                 self.page = Page::Preview(
-                                    super::plan::addition(&change),
+                                    super::changes::revision(&change),
                                     Box::new(add),
                                     revision,
                                 );

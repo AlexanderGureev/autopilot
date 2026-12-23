@@ -186,8 +186,9 @@ pub(crate) enum Reply {
 
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct Revision {
-    #[serde(skip)]
     pub started: bool,
+    #[serde(skip)]
+    pub paused: bool,
     pub change: Delta,
     #[serde(flatten)]
     pub result: RevisionResult,
@@ -198,15 +199,23 @@ pub(crate) struct Revision {
 pub(crate) enum RevisionResult {
     Preview {
         plan: Box<Plan>,
+        #[serde(skip)]
         confirmation: String,
     },
     Applied {
         #[serde(serialize_with = "serialize_listing")]
         #[schemars(with = "Listing")]
         queue: Box<Queue>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        request: Option<Box<Question>>,
+        #[serde(flatten)]
+        withdrawal: Option<Box<Withdrawal>>,
     },
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Withdrawal {
+    pub request: Question,
+    pub request_created: bool,
 }
 
 // Only the preview includes the full plan. A committed edit returns metadata.
@@ -247,7 +256,21 @@ pub(crate) struct Delta {
     pub excluded: Map<String>,
     pub before: Listing,
     #[serde(flatten)]
-    pub after: Listing,
+    pub selection: Subject,
+    #[serde(skip)]
+    pub executable_change: Option<bool>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Subject {
+    Add {
+        reused: Vec<String>,
+    },
+    Job {
+        #[serde(rename = "jobId")]
+        job_id: String,
+    },
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -585,8 +608,14 @@ impl<H: Host> Operator<'_, H> {
                     .queue(Task::Change(edit), |_, _| Monitor::Batch, notify)
                     .map_err(|e| match e {
                         Error::Request(_) | Error::Project(_) | Error::Io(_) if confirming => {
-                            Error::Conflict("Изменились входы, повторите предпросмотр".into())
+                            Error::Conflict(
+                                "Изменились входы. Сверьте очередь и повторите предпросмотр."
+                                    .into(),
+                            )
                         }
+                        Error::Conflict(reason) => Error::Conflict(format!(
+                            "{reason}. Заново сверьте очередь и предлагаемое изменение."
+                        )),
                         other => other,
                     });
             }
@@ -842,7 +871,7 @@ impl<H: Host> Operator<'_, H> {
         let mut excluded = Map::new();
         let mut confirmation = None;
         let mut inventory_version = None;
-        let edit = match change {
+        let (edit, mut selection) = match change {
             Change::Add { mut add, .. } => {
                 confirmation = add.confirmation.take();
                 let (listing, mut items) = if add.keys.is_empty() && !add.all {
@@ -851,7 +880,7 @@ impl<H: Host> Operator<'_, H> {
                     let (name, items) = inventory(add.source.as_deref())?;
                     (add.all.then_some(name), items)
                 };
-                let edit = session
+                let selected = session
                     .select(&catalog, &mut items, add)
                     .map_err(Error::Request)?;
                 if let Some(name) = listing {
@@ -866,10 +895,27 @@ impl<H: Host> Operator<'_, H> {
                         })
                         .collect();
                 }
-                edit
+                (
+                    selected.edit,
+                    Subject::Add {
+                        reused: selected.assigned,
+                    },
+                )
             }
-            Change::Move { key, before } => Edit::Move { key, before },
-            Change::Remove { key, abandon } => Edit::Remove { key, abandon },
+            Change::Move { key, before } => (
+                Edit::Move {
+                    key: key.clone(),
+                    before,
+                },
+                Subject::Job { job_id: key },
+            ),
+            Change::Remove { key, abandon } => (
+                Edit::Remove {
+                    key: key.clone(),
+                    abandon,
+                },
+                Subject::Job { job_id: key },
+            ),
             _ => unreachable!(),
         };
         let mut proposal = session
@@ -886,13 +932,32 @@ impl<H: Host> Operator<'_, H> {
         let plan = &proposal.plan;
         let after = plan.queue.as_ref().unwrap();
         let started = session.state.begun();
+        let paused = session.state.paused();
         let preview = usage == Use::Preview;
         let review = &proposal.review;
-        let mut delta = Delta {
+        let mut executable_change = None;
+        if let Subject::Add { reused } = &mut selection {
+            reused.retain(|id| {
+                let previous = q.jobs.iter().find(|j| &j.job_id == id).unwrap();
+                let next = after.jobs.iter().find(|j| &j.job_id == id).unwrap();
+                if previous.generation == next.generation {
+                    return true;
+                }
+                executable_change = q
+                    .editions
+                    .get(id)
+                    .zip(after.editions.get(id))
+                    .filter(|(old, new)| old.executable != new.executable)
+                    .map(|(_, new)| new.executable);
+                false
+            });
+        }
+        let delta = Delta {
             replacement: review.clone(),
             excluded,
             before: Listing::new(q),
-            after: Listing::new(after),
+            selection,
+            executable_change,
         };
         let definitions = if self.observed.is_some() {
             Some(self.host.sources()?)
@@ -907,14 +972,13 @@ impl<H: Host> Operator<'_, H> {
         if let Some(expected) = confirmation
             && expected != token()?
         {
-            return Err(Error::Conflict(
-                "Изменились входы или очередь, повторите предпросмотр".into(),
-            ));
+            return Err(Error::Conflict("Изменились входы или очередь".into()));
         }
         if preview {
             let confirmation = token()?;
             return Ok(Reply::Edited(Box::new(Revision {
                 started,
+                paused,
                 change: delta,
                 result: RevisionResult::Preview {
                     plan: Box::new(proposal.plan),
@@ -923,10 +987,11 @@ impl<H: Host> Operator<'_, H> {
             })));
         }
 
+        let cursor = session.history.len();
         let changed = after.revision != q.revision;
         if adding && started && changed && review.is_none() {
             runs::preflight(plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
-            if !session.state.paused() {
+            if !paused {
                 notify();
             }
         }
@@ -966,15 +1031,18 @@ impl<H: Host> Operator<'_, H> {
                 .find(|q| q.replacement.as_ref() == Some(r))
         });
         let applied = session.plan.queue.unwrap();
-        if request.is_some() {
-            delta.after = Listing::new(&applied);
-        }
         Ok(Reply::Edited(Box::new(Revision {
             started,
+            paused,
             change: delta,
             result: RevisionResult::Applied {
                 queue: Box::new(applied),
-                request: request.cloned().map(Box::new),
+                withdrawal: request.map(|request| {
+                    Box::new(Withdrawal {
+                        request: request.clone(),
+                        request_created: session.history.len() != cursor,
+                    })
+                }),
             },
         })))
     }

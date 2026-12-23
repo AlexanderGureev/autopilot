@@ -101,7 +101,20 @@ pub(crate) fn result(command: &str) -> Option<Value> {
                 "scenario":{"type":"string"},"seed":{"type":"integer","minimum":0}
             }
         }),
-        "add" | "move" | "remove" => json!(generator.subschema_for::<Revision>()),
+        "add" => json!({
+            "allOf":[generator.subschema_for::<Revision>()],
+            "properties":{"change":{"required":["reused"],"properties":{"jobId":false}}},
+            "oneOf":[{"required":["plan"],"properties":{"request":false}},{"required":["queue"]}],
+            "dependentRequired":{"request":["requestCreated"],"requestCreated":["request"]},
+            "unevaluatedProperties":false
+        }),
+        "move" | "remove" => json!({
+            "allOf":[generator.subschema_for::<Revision>()],
+            "required":["queue"],
+            "properties":{"change":{"required":["jobId"],"properties":{"reused":false}},
+                          "request":false,"plan":false,"requestCreated":false},
+            "unevaluatedProperties":false
+        }),
         "inspect" => json!(generator.subschema_for::<Inspection>()),
         "inbox" => json!(generator.subschema_for::<Vec<InboxItem>>()),
         "show" => json!(generator.subschema_for::<QuestionView>()),

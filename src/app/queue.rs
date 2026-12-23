@@ -16,22 +16,31 @@ pub(crate) struct Add {
     pub confirmation: Option<String>,
 }
 
+pub(crate) struct Selected {
+    pub edit: Edit,
+    pub assigned: Vec<String>,
+}
+
 impl Session {
     pub fn select(
         &self,
         catalog: &Catalog,
         items: &mut Inventory,
         add: Add,
-    ) -> Result<Edit, String> {
+    ) -> Result<Selected, String> {
         let q = self.plan.queue.as_ref().ok_or("not a queue")?;
+        let mut assigned = Vec::new();
         if add.keys.is_empty() && !add.all {
             if add.source.is_some() {
                 return Err("--source requires keys or --all".into());
             }
-            return Ok(Edit::Manual {
-                workflow: add.workflow.ok_or("Для ручной задачи укажите --workflow")?,
-                input: add.input,
-                after: add.after,
+            return Ok(Selected {
+                assigned,
+                edit: Edit::Manual {
+                    workflow: add.workflow.ok_or("Для ручной задачи укажите --workflow")?,
+                    input: add.input,
+                    after: add.after,
+                },
             });
         }
         if !add.input.is_empty() {
@@ -73,11 +82,17 @@ impl Session {
                 if !selected.insert(key.clone()) {
                     return Err(format!("{name}: duplicate key {key}"));
                 }
+                assigned.push(job.job_id.clone());
                 continue;
             }
             let id = items.find(&key)?;
             if !selected.insert(id.to_owned()) {
                 return Err(format!("{name}: duplicate key {id}"));
+            }
+            if !add.all
+                && let Some(job) = q.producer(name, id)
+            {
+                assigned.push(job.job_id.clone());
             }
             pending.push((id.to_owned(), id.to_owned()));
         }
@@ -154,10 +169,13 @@ impl Session {
             });
         }
 
-        Ok(Edit::Import {
-            records,
-            after: add.after,
-            replace: add.replace,
+        Ok(Selected {
+            assigned,
+            edit: Edit::Import {
+                records,
+                after: add.after,
+                replace: add.replace,
+            },
         })
     }
 

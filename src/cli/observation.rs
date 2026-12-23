@@ -9,10 +9,15 @@ use crate::app::{
 use std::fmt::Write;
 use unicode_width::UnicodeWidthStr;
 
-fn escaped(value: &str) -> String {
+pub(super) fn display_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(super) fn escaped(value: &str) -> String {
     let mut text = String::new();
     for c in value.chars() {
-        if c.is_control() {
+        if display_control(c) {
             text.extend(c.escape_default());
         } else {
             text.push(c);
@@ -22,7 +27,20 @@ fn escaped(value: &str) -> String {
 }
 
 // Keep long paths and decision subjects intact without widening every row.
-fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String; N]>) {
+pub(super) fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String; N]>) {
+    detailed_table(text, titles, rows.into_iter().map(|row| (row, None)), false);
+}
+
+pub(super) fn detailed_table<'a, const N: usize>(
+    text: &mut String,
+    titles: [&str; N],
+    rows: impl IntoIterator<Item = ([String; N], Option<&'a str>)>,
+    keep_key: bool,
+) {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(row, detail)| (row.map(|s| escaped(&s)), detail))
+        .collect();
     if rows.is_empty() {
         return;
     }
@@ -32,11 +50,7 @@ fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String
         .filter(|n| *n > 0)
         .unwrap_or(80);
     let mut widths = titles.map(|s| s.width());
-    let rows: Vec<_> = rows
-        .into_iter()
-        .map(|row| row.map(|s| escaped(&s)))
-        .collect();
-    for row in &rows {
+    for (row, _) in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.width());
         }
@@ -51,11 +65,17 @@ fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String
         widths[i] = titles[i].width();
     }
     text.push('\n');
-    for row in std::iter::once(&titles.map(str::to_owned)).chain(&rows) {
+    for (row, note) in std::iter::once(&(titles.map(str::to_owned), None)).chain(&rows) {
         text.push('\n');
         let mut details = String::new();
         for (i, cell) in row.iter().enumerate() {
-            let value = if cell.width() > widths[i] {
+            if widths[i] == 0 {
+                continue;
+            }
+            let value = if cell.width() > widths[i] && i == 0 && keep_key {
+                writeln!(text, "{cell}").unwrap();
+                ""
+            } else if cell.width() > widths[i] {
                 write!(details, "\n  {}  {cell}", titles[i]).unwrap();
                 "↳"
             } else {
@@ -67,6 +87,9 @@ fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String
             }
         }
         text.push_str(&details);
+        if let Some(note) = note {
+            write!(text, "\n  {}", escaped(note)).unwrap();
+        }
     }
 }
 

@@ -39,10 +39,20 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    fn change(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<String> {
+        if self.revision.is_empty() {
+            return None;
+        }
+        let reason = queue.material_change(job, &self.revision, self.edition.as_ref())?;
+        Some(if job.source.as_ref().unwrap().revision != self.revision {
+            "Ревизия отличается от назначенной".into()
+        } else {
+            reason
+        })
+    }
+
     fn assignment_problem(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<String> {
-        self.problem
-            .clone()
-            .or_else(|| queue.material_change(job, &self.revision, self.edition.as_ref()))
+        self.problem.clone().or_else(|| self.change(queue, job))
     }
 }
 
@@ -58,26 +68,34 @@ pub(crate) struct Inventory {
 // the input fields nor the body of a specification are part of this response.
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct Available {
-    source: String,
-    target: Option<Target>,
-    items: Vec<Item>,
+    pub source: String,
+    pub target: Option<Target>,
+    pub provenance: String,
+    pub items: Vec<Item>,
 }
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct Item {
-    source: String,
-    key: String,
-    revision: String,
-    provenance: String,
-    references: Names,
-    problem: Option<String>,
+pub(crate) struct Item {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    pub references: Names,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     document: Option<Document>,
-    job_id: Option<String>,
-    workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<usize>,
-    changed: bool,
-    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
 }
 
@@ -291,14 +309,12 @@ impl Inventory {
             .iter()
             .map(|(key, item)| {
                 let job = queue.producer(name, key);
-                let change = job
-                    .and_then(|j| queue.material_change(j, &item.revision, item.edition.as_ref()));
-                let changed = change.is_some();
+                let revision = (!item.revision.is_empty()).then_some(&item.revision);
+                let change = job.and_then(|j| item.change(queue, j));
+                let changed = (job.is_none() || revision.is_some()).then_some(change.is_some());
                 Item {
-                    source: name.into(),
                     key: key.clone(),
-                    revision: item.revision.clone(),
-                    provenance: self.provenance.clone(),
+                    revision: revision.cloned(),
                     references: item.references.clone(),
                     problem: if job.is_some() {
                         item.problem.clone().or(change)
@@ -325,6 +341,7 @@ impl Inventory {
             .collect();
         Available {
             source: name.into(),
+            provenance: self.provenance.clone(),
             target: queue.target.clone(),
             items,
         }

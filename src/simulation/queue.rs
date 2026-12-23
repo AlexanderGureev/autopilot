@@ -3,7 +3,8 @@ pub(super) mod format;
 use crate::app::sources::Documents;
 use serde_json::{Value, json};
 
-use super::{Memory, Storage};
+use super::{Memory, Storage, clients};
+use crate::app::control::Change;
 use crate::app::{
     Catalog, Edit, Event, Map, Names, Plan, Session, Target, queue::Add, sources::Inventory,
 };
@@ -117,7 +118,7 @@ pub(super) fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), Str
 }
 
 pub(super) fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
-    change(s, c, s.select(c, &mut inventory(), a)?)
+    change(s, c, s.select(c, &mut inventory(), a)?.edit)
 }
 
 fn composition(c: &Catalog) -> Result<Session, String> {
@@ -1119,7 +1120,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
             after: Names::from(["J5".into()]),
             ..add(&["010"])
         };
-        let edit = s.select(&c, &mut inventory(), invalid())?;
+        let edit = s.select(&c, &mut inventory(), invalid())?.edit;
         let cursor = s.history.len();
         ensure(
             s.plan.propose(&s.state, &c, edit).is_err()
@@ -1361,10 +1362,29 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
                     ..Default::default()
                 },
             );
-            let again = s.select(&c, &mut updated, add(&["010"]))?;
+            let mut copy = s.clone();
+            let again = clients::add(&mut copy, &updated, add(&["010"]), false)?;
             ensure(
-                s.plan.propose(&s.state, &c, again)?.plan == s.plan,
+                copy.plan == s.plan
+                    && copy.history == s.history
+                    && again["change"]["reused"] == json!(["J2"]),
                 "duplicate after delivery during audit",
+            )?;
+            let moved = clients::edit(
+                &mut copy,
+                &updated,
+                Change::Move {
+                    key: "J5".into(),
+                    before: None,
+                },
+            )?;
+            ensure(
+                moved["started"] == true
+                    && moved["change"]["jobId"] == "J5"
+                    && moved["queue"]["jobs"][0]["jobId"] == "J5"
+                    && moved["queue"]["order"] == moved["change"]["before"]["order"]
+                    && !copy.state.issued("J5"),
+                "move reordered integration during audit",
             )?;
             let waits = serde_json::json!(s.summary("run", true, s.time()));
             ensure(
@@ -2014,7 +2034,7 @@ pub(super) fn delivery_queue(run: &str) -> Result<Session, String> {
     let c = Catalog::read(PROJECT, &files)?;
     let mut s = empty(&c);
     for (mut items, job) in [(criteria(), heavy()), (inventory(), add(&["009a"]))] {
-        let edit = s.select(&c, &mut items, job)?;
+        let edit = s.select(&c, &mut items, job)?.edit;
         let proposal = s.plan.propose(&s.state, &c, edit)?;
         s.revise(
             &mut Memory::snapshot(&s).journal(),
@@ -2029,7 +2049,7 @@ pub(super) fn delivery_queue(run: &str) -> Result<Session, String> {
 
 pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut session = empty(c);
-    let edit = session.select(c, &mut criteria(), add(&["010"]))?;
+    let edit = session.select(c, &mut criteria(), add(&["010"]))?.edit;
     change(&mut session, c, edit)?;
     send(
         &mut session,
@@ -2355,13 +2375,113 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
+fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(), String> {
+    let mut queued = pending.clone();
+    let mut active = started.clone();
+    let manual = |s: &mut Session| clients::add(s, &inventory(), report("third"), true);
+    let before = manual(&mut queued)?;
+    let during = manual(&mut active)?;
+    send(&mut active, Event::Pause)?;
+    let paused = manual(&mut active)?;
+    ensure(
+        before["started"] == false
+            && during["started"] == true
+            && paused == during
+            && before["plan"] == during["plan"]
+            && before["change"] == during["change"]
+            && before["change"]["reused"] == json!([])
+            && before["plan"]["queue"]["jobs"][2]["source"].is_null(),
+        "preview confused started with the plan or queue revision",
+    )?;
+    let mut s = empty(c);
+    select(&mut s, c, add(&["010"]))?;
+    let items = inventory();
+    let package = Add {
+        with_deps: true,
+        ..add(&["012"])
+    };
+    let preview = clients::add(&mut s, &items, package.clone(), true)?;
+    let saved = clients::add(&mut s, &items, package, false)?;
+    ensure(
+        saved["change"]["reused"] == json!([])
+            && saved["queue"]["jobs"] == preview["plan"]["queue"]["jobs"]
+            && saved["queue"]["order"] == json!(["J1", "J3", "J2"])
+            && saved["queue"]["jobs"][2]["source"]["key"] == "009a",
+        "automatic dependency confused with explicit reuse",
+    )?;
+    let again = |s: &mut Session, keys: &[&str]| clients::add(s, &items, add(keys), false);
+    let first = again(&mut s, &["inventory"])?;
+    let second = again(&mut s, &["009"])?;
+    let both = again(&mut s, &["009", "first", "010"])?;
+    ensure(
+        first["queue"] == saved["queue"]
+            && second["queue"] == saved["queue"]
+            && first["change"]["reused"] == json!(["J1"])
+            && second["change"]["reused"] == json!(["J3"])
+            && both["change"]["reused"] == json!(["J3", "J1"])
+            && both["queue"]["jobs"][3]["jobId"] == "J4",
+        "selection order or job identity lost",
+    )?;
+    let remove = |key: &str| Change::Remove {
+        key: key.into(),
+        abandon: false,
+    };
+    ensure(
+        clients::edit(&mut s, &items, remove("J1"))
+            .is_err_and(|e| e.contains("missing predecessor"))
+            && again(&mut s, &["last", "033"]).is_err_and(|e| e.contains("999")),
+        "removed a predecessor or accepted a defective package",
+    )?;
+    let first = || Change::Move {
+        key: "J4".into(),
+        before: None,
+    };
+    let moved = clients::edit(&mut s, &items, first())?;
+    let same = clients::edit(&mut s, &items, first())?;
+    ensure(
+        moved["change"]["jobId"] == "J4"
+            && moved["queue"]["jobs"][0]["jobId"] == "J4"
+            && moved["queue"]["order"][0] == "J4"
+            && same["change"]["jobId"] == "J4"
+            && same["queue"] == moved["queue"]
+            && same["queue"] == same["change"]["before"],
+        "changed priority lost selected job or integration order",
+    )?;
+    clients::edit(&mut queued, &items, remove("J2"))?;
+    let empty = clients::edit(&mut queued, &items, remove("J1"))?;
+    ensure(
+        empty["queue"]["jobs"] == json!([])
+            && empty["change"]["jobId"] == "J1"
+            && empty["change"]["before"]["jobs"][0]["workflow"] == "report",
+        "last removal lost manual job",
+    )?;
+    let mut invalid = items;
+    invalid.items.retain(|k, _| k == "033");
+    let nothing = clients::add(
+        &mut queued,
+        &invalid,
+        Add {
+            all: true,
+            ..Default::default()
+        },
+        true,
+    )?;
+    ensure(
+        nothing["plan"]["queue"]["jobs"] == json!([])
+            && nothing["change"]["excluded"]["033"]
+                .as_str()
+                .is_some_and(|s| s.contains("999")),
+        "empty --all lost its exclusion",
+    )
+}
+
 pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut pending = empty(c);
     select(&mut pending, c, report("first"))?;
     let mut db = Memory::snapshot(&pending);
     let mut starter = db.read("run")?;
     pending = db.read("run")?;
-    let second = pending.select(c, &mut inventory(), report("second"))?;
+    let second = pending.select(c, &mut inventory(), report("second"))?.edit;
     let proposal = pending.plan.propose(&pending.state, c, second)?;
     pending.revise(&mut db.journal(), "run", proposal, 1, || Ok(()))?;
 
@@ -2388,7 +2508,10 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         "INV-025: fresh Begin did not reserve both jobs",
     )?;
 
-    super::clients::edits(&pending)?;
+    if seed == 42 {
+        edit_results(c, &pending, &fresh)?;
+    }
+    clients::edits(&pending)?;
     let mut renamed = begin(c, heavy())?;
     drive(&mut renamed, seed, |s, a, phase| {
         Some(if phase == CheckTarget {
@@ -2401,15 +2524,17 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         renamed.state.requests().is_empty(),
         "unexpected drift question",
     )?;
-    let edit = renamed.select(
-        c,
-        &mut inventory(),
-        Add {
-            workflow: Some("implement".into()),
-            replace: true,
-            ..add(&["010"])
-        },
-    )?;
+    let edit = renamed
+        .select(
+            c,
+            &mut inventory(),
+            Add {
+                workflow: Some("implement".into()),
+                replace: true,
+                ..add(&["010"])
+            },
+        )?
+        .edit;
     ensure(
         renamed.state.issued("J1")
             && matches!(change(&mut renamed, c, edit), Err(reason) if reason.contains("already issued in Git")),
@@ -2436,15 +2561,17 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     let mut fresh = inventory();
     let new = fresh.items.get_mut("010").unwrap();
     new.references.insert("009a".into());
-    let edit = changed.select(
-        c,
-        &mut fresh,
-        Add {
-            replace: true,
-            with_deps: true,
-            ..add(&["010"])
-        },
-    )?;
+    let edit = changed
+        .select(
+            c,
+            &mut fresh,
+            Add {
+                replace: true,
+                with_deps: true,
+                ..add(&["010"])
+            },
+        )?
+        .edit;
     change(&mut changed, c, edit)?;
     ensure(
         changed.plan.queue.as_ref().unwrap().order == ["J2", "J1"],
@@ -2459,9 +2586,9 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         .iter()
         .map(|a| a.action.clone())
         .collect::<Vec<_>>();
-    let edit = s.select(c, &mut inventory(), add(&["abcd0001"]))?;
+    let edit = s.select(c, &mut inventory(), add(&["abcd0001"]))?.edit;
     let next = s.plan.propose(&s.state, c, edit)?;
-    let other = stale.select(c, &mut inventory(), add(&["abcd0002"]))?;
+    let other = stale.select(c, &mut inventory(), add(&["abcd0002"]))?.edit;
     let competing = stale.plan.propose(&stale.state, c, other)?;
     s.revise(&mut db.journal(), "run", next, 0, || Ok(()))?;
     ensure(

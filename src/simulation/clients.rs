@@ -1,6 +1,7 @@
 use crate::app::WriteCheck;
 // Two independent front ends open the same in-memory journal. The real
 // operator still selects the address, checks rights and commits each change.
+use serde_json::{Value, json};
 use std::cell::RefCell;
 
 use super::{Memory, Simulation};
@@ -215,6 +216,72 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
     Ok(store.into_inner())
 }
 
+// Exercise the operator against a copy, keeping wall-clock timestamps out of the scenario.
+pub(super) fn edit(s: &mut Session, items: &Inventory, change: Change) -> Result<Value, String> {
+    let command = match change {
+        Change::Add { .. } => "add",
+        Change::Move { .. } => "move",
+        Change::Remove { .. } => "remove",
+        _ => unreachable!(),
+    };
+    let store = RefCell::new(Memory::snapshot(s));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let client = Client {
+        inventory: Some(items),
+        ..Client::new(&store, &build, &s.plan)
+    };
+    let result = client.change(None, change);
+    let saved = client.read(ID)?;
+    if result.is_err() && saved.history != s.history {
+        return Err("partial edit after rejection".into());
+    }
+    let Reply::Edited(edit) = result? else {
+        return Err("missing queue edit".into());
+    };
+    let data = super::public(command, &edit)?;
+    let compare = |listing: &Value, state: &Session| {
+        let view = state.summary(ID, false, state.time()).into_queue();
+        let jobs = listing["jobs"].as_array().unwrap();
+        listing["order"] == json!(view.order)
+            && listing["revision"] == view.revision
+            && jobs.len() == view.jobs.len()
+            && jobs.iter().zip(&view.jobs).all(|(job, row)| {
+                job["jobId"] == row.job_id
+                    && job["generation"] == row.generation.unwrap()
+                    && job["workflow"] == row.workflow
+                    && job["source"] == json!(row.source)
+            })
+    };
+    let delta = &data["change"];
+    if !compare(&delta["before"], s)
+        || delta.as_object().unwrap().len() != 4
+        || data.get("confirmation").is_some()
+        || data.get("request").is_some() != data.get("requestCreated").is_some()
+        || data.get("plan").is_some() == data.get("queue").is_some()
+        || if data.get("plan").is_some() {
+            saved.history != s.history || data.get("request").is_some()
+        } else {
+            !compare(&data["queue"], &saved)
+        }
+    {
+        return Err(format!("{command}: reply disagrees with queue"));
+    }
+    *s = saved;
+    Ok(data)
+}
+
+pub(super) fn add(
+    s: &mut Session,
+    items: &Inventory,
+    add: crate::app::queue::Add,
+    preview: bool,
+) -> Result<Value, String> {
+    edit(s, items, Change::Add { add, preview })
+}
+
 pub(super) fn edits(session: &Session) -> Result<(), String> {
     let store = RefCell::new(Memory::snapshot(session));
     let build = Build {
@@ -244,7 +311,7 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
     let Reply::Edited(next) = screen.change(Some((ID, edit.after().revision)), first("J1"))? else {
         return Err("missing second revision".into());
     };
-    if next.change.before != edit.change.after
+    if super::public("move", &next)?["change"]["before"] != super::public("move", &edit)?["queue"]
         || next.after().jobs[0].job_id != "J1"
         || cli.journal.borrow().records.len() != cursor + 1
     {
@@ -539,7 +606,14 @@ pub(super) fn confirm(
     else {
         return Err("missing preview".into());
     };
-    super::public("add", &preview)?;
+    let shown = super::public("add", &preview)?;
+    if shown.get("confirmation").is_some()
+        || shown.get("queue").is_some()
+        || shown["change"]["excluded"]["excluded"] != "unavailable"
+        || screen.journal.borrow().records.len() != version
+    {
+        return Err("preview exposed a token, lost exclusions or wrote a record".into());
+    }
     let mut add = add;
     add.confirmation = preview.confirmation().map(str::to_owned);
     let commit = || Change::Add {
@@ -547,14 +621,15 @@ pub(super) fn confirm(
         preview: false,
     };
 
-    for remove in [true, false] {
+    for key in [None, Some("J1"), Some("excluded")] {
         let mut changed = items.clone();
-        if remove {
-            changed.items.remove("J1");
-        } else {
-            let item = changed.items.get_mut("J1").unwrap();
-            item.revision = "new".into();
+        if let Some(key) = key {
+            let item = changed.items.get_mut(key).unwrap();
+            item.revision = crate::app::receipt::digest(b"new");
+            item.document.as_mut().unwrap().size = 3;
             item.fields.insert("text".into(), "new".into());
+        } else {
+            changed.items.remove("J1");
         }
         let other = Client {
             inventory: Some(&changed),
@@ -565,6 +640,18 @@ pub(super) fn confirm(
         {
             return Err("accepted a stale set of documents".into());
         }
+        if key == Some("J1") {
+            let mut fresh = add.clone();
+            fresh.confirmation = None;
+            let actual = self::add(&mut session.clone(), &changed, fresh, false)?;
+            let jobs = actual["queue"]["jobs"].as_array().unwrap();
+            if !jobs.iter().any(|j| {
+                j["source"]["key"] == "J1"
+                    && j["source"]["revision"] == changed.items["J1"].revision
+            }) {
+                return Err("independent CLI add reused a stale document".into());
+            }
+        }
     }
 
     let Reply::Edited(actual) = screen.change(observed, commit())? else {
@@ -574,7 +661,7 @@ pub(super) fn confirm(
     if saved.get("plan").is_some()
         || saved.get("confirmation").is_some()
         || saved["queue"].get("catalog").is_some()
-        || saved["queue"]["jobs"] != saved["change"]["jobs"]
+        || saved["change"].get("jobs").is_some()
     {
         return Err("expected committed queue metadata only".into());
     }

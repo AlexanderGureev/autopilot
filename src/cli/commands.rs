@@ -107,11 +107,26 @@ pub(crate) fn execute(
         Command::Saved(control) => return read(control, machine, operator),
         _ => unreachable!(),
     };
-    let reply = operator.execute(request, launch, || {
-        if machine {
-            crate::app::diagnostic(super::ACTIVE_QUEUE);
-        }
-    })?;
+    let queue_input = matches!(
+        request,
+        Request::Available(_)
+            | Request::Change {
+                change: Change::Add { .. } | Change::Move { .. } | Change::Remove { .. },
+                ..
+            }
+    );
+    let reply = operator
+        .execute(request, launch, || {
+            if machine {
+                crate::app::diagnostic(super::ACTIVE_QUEUE);
+            }
+        })
+        .map_err(|e| match e {
+            Error::Request(reason) if queue_input && !machine => {
+                Failure::request(observation::escaped(&reason))
+            }
+            other => other.into(),
+        })?;
 
     let data = match reply {
         Reply::Plan(plan) => {
@@ -145,7 +160,7 @@ pub(crate) fn execute(
                 Value::String(super::answer(&request, id, result, false))
             }
         }
-        Reply::Edited(r) if !machine => Value::String(super::plan::addition(&r)),
+        Reply::Edited(r) if !machine => Value::String(super::changes::revision(&r)),
         Reply::Edited(r) => json!(r),
         Reply::Report(code, data) => {
             if machine {
@@ -173,6 +188,7 @@ pub(crate) fn execute(
                 Value::String(summary(&data, true))
             }
         }
+        Reply::Available(data) if !machine => Value::String(super::changes::available(&data)),
         Reply::Available(data) => json!(data),
     };
     Ok((0, data))

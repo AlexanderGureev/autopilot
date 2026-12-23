@@ -3,13 +3,14 @@ pub(crate) mod commands;
 mod examples;
 pub(crate) mod help;
 pub(crate) use cleanup::confirm;
+mod changes;
 mod keys;
 mod observation;
 pub(crate) mod plan;
 mod terminal;
 pub(crate) mod watch;
 
-pub(crate) const ACTIVE_QUEUE: &str = "В начатой очереди после записи работающий ведущий процесс может сразу выдать новые задачи без отдельного run.";
+pub(crate) const ACTIVE_QUEUE: &str = "При разрешённой выдаче ведущий может сразу выдать задачи после записи.\nНа паузе и после stop для продолжения нужен resume.";
 
 use clap::{CommandFactory, Parser, Subcommand};
 use observation::{command_line, safe, single_line, size};
@@ -516,7 +517,7 @@ impl Failure {
         use clap::error::{ContextKind as Key, ErrorKind};
 
         let field = |key| e.get(key).map(|v| v.to_string()).unwrap_or_default();
-        let arg = field(Key::InvalidArg);
+        let arg = observation::escaped(&field(Key::InvalidArg));
         let mut root = Args::command();
         root.build();
 

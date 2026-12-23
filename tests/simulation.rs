@@ -2,6 +2,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde_json::json;
@@ -69,7 +70,7 @@ fn requests() {
             (&["show"], "autopilot show <REQUEST>"),
             (&["plan", "--workflow"], "autopilot plan"),
             (&["plan", "--input", "x"], "--workflow"),
-            (&["add", "--replace"], "add --replace"),
+            (&["add", "--replace"], "\nUsage: autopilot add --replace"),
             (&["add", "--replace", "a", "b"], "--replace"),
             (
                 &["add", "--workflow", "checks", "--with-deps"],
@@ -627,6 +628,99 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
         .wait(0);
     assert!(graph.contains("&lt;/pre&gt;&amp;") && !graph.contains('\u{1b}'));
     assert_eq!(dir.cli(&["history"], 0)["data"]["runs"], json!([]));
+
+    fs::create_dir_all(dir.root.path().join("inbox")).unwrap();
+    let empty = dir.start(&["available"]).wait(0);
+    assert!(empty.contains("notes") && empty.contains("список пуст"));
+    let key = "-day 'one'.txt";
+    dir.write(&format!("inbox/{key}"), "");
+    let excluded = dir.start(&["add", "--all", "--dry-run"]).wait(0);
+    assert!(
+        excluded.contains(key)
+            && excluded.contains("Исключено")
+            && excluded.contains("ap add")
+            && !excluded.contains("ap run"),
+        "{excluded}"
+    );
+    dir.write(&format!("inbox/{key}"), "first");
+    let choices = dir.start(&["available"]).wait(0);
+    let command = choices
+        .lines()
+        .find_map(|l| l.split_once("ap add "))
+        .unwrap()
+        .1;
+    let args = shlex::split(&format!("add {command}")).unwrap();
+    let preview = dir
+        .start(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        .wait(0);
+    assert!(
+        preview.contains(key)
+            && preview.contains("ap run")
+            && preview.contains("заново")
+            && preview.contains("запустят до записи")
+    );
+    let added = dir.start(&["add", "--", key]).wait(0);
+    assert!(
+        added.contains("Изменения записаны")
+            && added.contains("notes/-day")
+            && !added.contains("Интеграция")
+    );
+    let removed = dir.start(&["remove", "J1"]).wait(0);
+    assert!(
+        removed.contains("Снято  J1")
+            && removed.contains(key)
+            && removed.contains("ap add")
+            && !removed.contains("ap run"),
+        "{removed}"
+    );
+    for key in ["   ", "foo", "foo ", "a\nb", r"a\nb", "a\u{2028}b"] {
+        dir.write(&format!("inbox/{key}"), "data");
+    }
+    for args in [&["available"][..], &["add", "--all", "--dry-run"]] {
+        let output = dir.start(args).wait(0);
+        for key in [
+            r#""   ""#,
+            r#""foo ""#,
+            r#""a\nb""#,
+            r#""a\\nb""#,
+            r#""a\u{2028}b""#,
+        ] {
+            assert!(output.contains(key), "{output}");
+        }
+    }
+
+    let specs = Sandbox::new();
+    specs.write(path, source);
+    specs.write(
+        "autopilot.toml",
+        &files["autopilot.toml"]
+            .as_str()
+            .unwrap()
+            .replace("adapter = \"files\"", "adapter = \"specs\"")
+            .replace("inbox", "spec/actual")
+            .replace("sources.notes", r#"sources."te\u0000st""#),
+    );
+    let folder = specs.root.path().join("spec/actual");
+    fs::create_dir_all(&folder).unwrap();
+    specs.write(
+        "spec/actual/001-first.md",
+        "+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\ntext",
+    );
+    let selection = specs.start(&["available"]).wait(0);
+    assert!(selection.contains("ap add --dry-run -- 001") && !selection.contains("--source"));
+    specs.cli(&["add", "001"], 0);
+    let renamed = folder.join("001-second.md");
+    fs::rename(folder.join("001-first.md"), &renamed).unwrap();
+    fs::set_permissions(renamed, fs::Permissions::from_mode(0o755)).unwrap();
+    let replacement = specs
+        .start(&["add", "001", "--replace", "--dry-run"])
+        .wait(0);
+    assert!(
+        replacement.contains("001-first.md")
+            && replacement.contains("001-second.md")
+            && replacement.contains("обычный → исполняемый"),
+        "{replacement}"
+    );
 }
 
 fn examples() {
@@ -3198,7 +3292,6 @@ after=["b"]
 // Feed the CLI branch facts and catalog changes without creating a repository
 // or granting a process the right to execute the preview.
 fn queue_scope() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = Sandbox::new();
     dir.copy("examples/development");
     let project = development_project();
@@ -3361,6 +3454,17 @@ id="audit""#)
         &dir.cli(&["get", "available"], 0)["data"]["resultSchema"],
         &listing,
     );
+    let choices = dir.start(&["available"]).wait(0);
+    assert!(
+        choices.contains("Доступно 4 · назначено 0 · препятствия или изменения 1")
+            && choices.contains("refs/heads/main")
+            && choices.contains("UTF-8")
+            && choices
+                .lines()
+                .any(|l| l.starts_with("099") && l.contains("Препятствие"))
+            && !choices.contains("# 001"),
+        "{choices}"
+    );
     let items = listing["data"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5);
     assert_eq!(items[4]["key"], "099");
@@ -3419,8 +3523,22 @@ id="audit""#)
     let added = dir.cli(&["add", "--all"], 0);
     let id = added["runId"].as_str().unwrap();
     let before = dir.cli(&["queue"], 0);
+    let choices = dir.start(&["available"]).wait(0);
+    assert!(
+        choices.contains("Доступно 0 · назначено 4 · препятствия или изменения 1")
+            && choices
+                .lines()
+                .any(|l| l.starts_with("001") && l.contains("J1") && l.contains("implement")),
+        "{choices}"
+    );
     let same = dir.start(&["add", "001"]).wait(0);
-    assert!(same.contains("Без изменений") && same.contains("ap plan"));
+    assert!(
+        same.contains("Без изменений")
+            && same.contains("ap plan")
+            && same.contains("J1 · specs/001")
+            && same.contains("ap run")
+            && !same.contains("сразу выдать")
+    );
     let replacement = dir
         .start(&[
             "add",
@@ -3431,7 +3549,13 @@ id="audit""#)
             "--dry-run",
         ])
         .wait(0);
-    assert!(replacement.contains("Замена  J1") && replacement.contains("implement-heavy"));
+    assert!(
+        replacement.lines().any(|line| line.starts_with("Замена")
+            && line.contains("J1")
+            && line.contains("0 → 1"))
+            && replacement.contains("implement → implement-heavy"),
+        "{replacement}"
+    );
     assert!(replacement.contains("расширять полномочия"));
     let (_, refusal) = dir
         .start(&["add", "001", "--replace", "--after", "J1"])
@@ -3449,7 +3573,13 @@ id="audit""#)
             "--dry-run",
         ])
         .wait(0);
-    assert!(report.contains("ручная задача") && report.contains("зависимости J1"));
+    assert!(
+        report.contains("После")
+            && report
+                .lines()
+                .any(|line| line.contains("вручную") && line.ends_with("J1")),
+        "{report}"
+    );
     assert!(!report.contains("расширять полномочия"));
     assert_eq!(dir.cli(&["queue"], 0), before);
     let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);

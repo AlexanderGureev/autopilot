@@ -98,9 +98,7 @@ pub(super) fn agent_args(args: &[String]) -> String {
     let mut text = String::new();
     for c in serde_json::to_string(args).unwrap().chars() {
         // Escape markup, line separators and bidirectional controls in the displayed argv.
-        if c.is_control()
-            || matches!(c, '<' | '>' | '&' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
+        if super::observation::display_control(c) || matches!(c, '<' | '>' | '&') {
             write!(text, "\\u{:04x}", c as u32).unwrap();
         } else {
             text.push(c);
@@ -572,102 +570,6 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
         writeln!(text, "\n<pre>{}</pre>", escape(&tail)).unwrap();
     } else {
         writeln!(text, "{tail}").unwrap();
-    }
-    text
-}
-
-pub(crate) fn addition(change: &crate::app::control::Revision) -> String {
-    if let crate::app::control::RevisionResult::Applied {
-        request: Some(request),
-        ..
-    } = &change.result
-        && let Some(replacement) = &request.replacement
-    {
-        return format!(
-            "Назначение сохранено. Для отзыва сверьте последствия  →  ap show {} --run {}",
-            request.request_id, replacement.run_id
-        );
-    }
-    let before = &change.change.before;
-    let after = change.after();
-    let preview = change.confirmation().is_some();
-    let started = change.started;
-    let mut text = format!(
-        "Среда {}  ·  задач {} → {}\n",
-        after.label(),
-        before.jobs.len(),
-        after.jobs.len()
-    );
-
-    let mut changed = std::collections::BTreeSet::new();
-    for (i, job) in after.jobs.iter().enumerate() {
-        let change = match before.jobs.iter().find(|old| old.job_id == job.job_id) {
-            None => "Добавление",
-            Some(old) if old.generation != job.generation => "Замена",
-            Some(_) => continue,
-        };
-
-        changed.insert(job.job_id.as_str());
-        writeln!(text, "{change}  {}", task(after, i)).unwrap();
-    }
-    if let crate::app::control::RevisionResult::Preview { plan, .. } = &change.result
-        && jobs_with_args(plan).any(|id| {
-            changed.contains(id)
-                || after.audits.get(id).is_some_and(|audit| {
-                    audit.group.iter().any(|job| changed.contains(job.as_str()))
-                })
-        })
-    {
-        writeln!(text, "{ARGS_WARNING}").unwrap();
-    }
-    {
-        let excluded = &change.change.excluded;
-        for (key, reason) in excluded {
-            writeln!(text, "Исключено {key:?}  ·  {}", single_line(reason)).unwrap();
-        }
-    }
-    let sequence = |ids: &[String]| {
-        if ids.is_empty() {
-            "—".to_owned()
-        } else {
-            ids.join(" → ")
-        }
-    };
-    let priorities: Vec<_> = after.jobs.iter().map(|j| j.job_id.clone()).collect();
-    writeln!(text, "Приоритет       {}", sequence(&priorities)).unwrap();
-    writeln!(text, "Интеграция      {}", sequence(&after.order)).unwrap();
-    if before.order != after.order {
-        writeln!(text, "Доставка до     {}", sequence(&before.order)).unwrap();
-        writeln!(text, "Доставка после  {}", sequence(&after.order)).unwrap();
-    } else {
-        text.push_str("Порядок доставки не меняется.\n");
-    }
-
-    if before.revision == after.revision {
-        text.push_str("Без изменений. Ничего не записано.\n");
-    } else if preview {
-        text.push_str("Предпросмотр. Изменения не записаны.\n");
-    } else {
-        text.push_str("Изменения записаны.\n");
-    }
-    if change.change.replacement.is_some() {
-        text.push_str("Потребуется согласие владельца на отзыв (replace-assignment).\n");
-    } else if started
-        && before.jobs.iter().any(|j| {
-            after
-                .jobs
-                .iter()
-                .any(|a| a.job_id == j.job_id && a.generation != j.generation)
-        })
-    {
-        text.push_str("После замены остановленной задачи потребуется resume.\n");
-    } else if started {
-        writeln!(text, "{}", super::ACTIVE_QUEUE).unwrap();
-    }
-    if preview {
-        text.push_str("Полный план — повторите этот же ap add --dry-run с --json.");
-    } else {
-        text.push_str("Полный план — ap plan.");
     }
     text
 }

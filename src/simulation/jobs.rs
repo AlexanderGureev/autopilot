@@ -124,7 +124,9 @@ fn inputs() -> Result<(), String> {
     ] {
         let mut s = if queued {
             let mut s = local(&c);
-            let edit = s.select(&c, &mut Inventory::default(), manual(name, args.clone()))?;
+            let edit = s
+                .select(&c, &mut Inventory::default(), manual(name, args.clone()))?
+                .edit;
             let mut proposal = s.plan.propose(&s.state, &c, edit)?;
             ensure(
                 s.history.is_empty() && s.plan.nodes.is_empty(),
