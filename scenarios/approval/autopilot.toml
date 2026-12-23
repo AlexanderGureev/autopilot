@@ -1,0 +1,30 @@
+version = 2
+[execution]
+maxParallel = 2
+
+[operations."write@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "approval.pl"]
+outputs.text = { type = "string" }
+
+[operations."compare@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "approval.pl"]
+inputs.subject = { type = "string" }
+inputs.table = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."check@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "approval.pl"]
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."approve@1"]
+kind = "approval"
+
+[operations."publish@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "approval.pl"]
+inputs.document = { type = "string" }
+outputs.out = { type = "string" }

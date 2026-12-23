@@ -1121,6 +1121,14 @@ pub(super) fn event(entry: &Entry) -> String {
             )
             .unwrap();
         }
+        PublicEvent::Full(app::Event::Answer { request_id, answer }) => {
+            let outcome = match answer {
+                app::Answer::Approve => "Одобрено",
+                app::Answer::Reject => "Отклонено",
+                app::Answer::Text(_) => "Ответ принят",
+            };
+            write!(text, "answer {request_id} · {outcome}").unwrap();
+        }
         PublicEvent::Full(e) => text.push_str(e.label()),
     }
     for (action, id, limit, origin) in r.actions() {
@@ -1132,15 +1140,20 @@ pub(super) fn event(entry: &Entry) -> String {
             write!(text, "  retry={}", serde_json::to_string(retry).unwrap()).unwrap();
         }
     }
+    for edition in &r.editions {
+        write!(text, "  Редакция {edition}").unwrap();
+    }
     for q in r.questions.iter().flatten() {
-        write!(
-            text,
-            "  {} {} {}",
-            q.request_id,
-            q.status,
-            q.message.as_deref().unwrap_or_default()
-        )
-        .unwrap();
+        write!(text, "  {} {} {}", q.node_id, q.request_id, q.status).unwrap();
+        if let Some(version) = &q.revision {
+            write!(text, " · {version}").unwrap();
+        }
+        if let Some(message) = &q.message {
+            write!(text, " · {message}").unwrap();
+        }
+    }
+    if let Some(reason) = &r.reason {
+        write!(text, "  {reason}").unwrap();
     }
     if let Some(msg) = &r.notice {
         write!(text, "  {msg}").unwrap();

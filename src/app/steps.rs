@@ -9,7 +9,34 @@ use super::{
 };
 use crate::core::RequestKind;
 
+impl Plan {
+    pub(super) fn approval_source(&self, node: &str) -> Option<&str> {
+        let step = self.nodes.get(node)?;
+        if matches!(self.definitions[&step.uses].operation, Operation::Approval)
+            && let super::Resolved::From { from } = &step.inputs["subject"]
+        {
+            Some(self.origin(from).expect("validated approval"))
+        } else {
+            None
+        }
+    }
+}
+
 impl Question {
+    pub fn outcome(&self, session: &Session) -> &'static str {
+        match self.resolution(session) {
+            None => "Ждёт ответа",
+            Some((_, Some(Answer::Approve))) if self.retry => "Повтор одобрен",
+            Some((_, Some(Answer::Approve))) if self.invalidated.is_some() => {
+                "Одобрено, согласие утратило силу"
+            }
+            Some((_, Some(Answer::Approve))) => "Одобрено",
+            Some((_, Some(Answer::Reject))) => "Отклонено",
+            Some((_, Some(Answer::Text(_)))) => "Ответ принят",
+            Some((_, None)) => "Запрос отозван без ответа",
+        }
+    }
+
     pub fn resolution<'a>(&self, session: &'a Session) -> Option<(u64, Option<&'a Answer>)> {
         let record = &session.history[self.closed?];
         let answer = match &record.event {
@@ -99,6 +126,55 @@ impl Step<'_> {
 }
 
 impl Session {
+    pub fn question(&self, key: &str) -> Option<(&str, &Question)> {
+        self.questions.iter().find_map(|(id, questions)| {
+            let q = questions
+                .iter()
+                .find(|q| q.id == key && q.generation == generation(&self.plan, id))?;
+            Some((id.as_str(), q))
+        })
+    }
+
+    pub fn replacement_question(&self, key: &str) -> Option<&super::Request> {
+        let (node, old) = self.question(key)?;
+        old.closed?;
+        self.state.requests().values().find(|q| {
+            self.answerable()
+                && q.node_id == node
+                && q.replacement.is_none()
+                && matches!(
+                    q.kind,
+                    RequestKind::Question | RequestKind::Approval { retry: false, .. }
+                )
+        })
+    }
+
+    // Read the producer's committed materials, including editions rejected
+    // before any question could open. No second copy of their values.
+    pub fn editions(&self, node: &str) -> Vec<&super::Material> {
+        let Some(source) = self.plan.approval_source(node) else {
+            return Vec::new();
+        };
+        let (producer, port) = source.split_once('.').unwrap();
+        let mut editions = Vec::new();
+        let mut current = None;
+        for r in &self.history {
+            if let Event::Revise { plan, .. } = &r.event {
+                let next = generation(plan, node);
+                if current != next {
+                    editions.clear();
+                    current = next;
+                }
+            }
+            if let Some(Status::Succeeded { outputs }) = r.changes.get(producer)
+                && let Some(m) = outputs.get(port)
+            {
+                editions.push(m);
+            }
+        }
+        editions
+    }
+
     pub(super) fn track_questions(&mut self, next: &State, record: &Record) {
         for (id, q) in self.state.requests() {
             if self.answerable()
@@ -108,6 +184,48 @@ impl Session {
             {
                 let history = self.questions.get_mut(&q.node_id).unwrap();
                 history.last_mut().unwrap().closed = Some(self.history.len());
+            }
+        }
+
+        // Changes to an answered approval have no second closure event.
+        // Attach the loss to that same question at the actual return cursor.
+        for id in record.changes.keys() {
+            let Some(q) = self.questions.get_mut(id).and_then(|list| list.last_mut()) else {
+                continue;
+            };
+            if q.invalidated.is_some() || q.retry || q.generation != generation(&self.plan, id) {
+                continue;
+            }
+            let withdrawn = q.closed == Some(self.history.len())
+                && !matches!(&record.event, Event::Answer{request_id,..} if request_id==&q.id);
+            let lost = q.edition.is_some()
+                && matches!(self.state.status(id), Some(Status::Succeeded { .. }));
+            if !withdrawn && !lost {
+                continue;
+            }
+            let mut reasons = Vec::new();
+            for producer in record.changes.keys() {
+                if let Some(Turn::Repair { repair, .. }) = next.turn(producer)
+                    && next.turn(producer) != self.state.turn(producer)
+                {
+                    let checks = repair
+                        .iter()
+                        .map(|f| f.node_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    reasons.push(format!("{checks} вернул на доработку {producer}"));
+                }
+            }
+            // A manual snapshot returns to the owner without an author turn.
+            if reasons.is_empty()
+                && q.edition.is_some()
+                && let Event::Finished { attempt_id, .. } | Event::Reconciled { attempt_id, .. } =
+                    &record.event
+            {
+                reasons.push(format!("После {attempt_id} требуется повторная проверка"));
+            }
+            if !reasons.is_empty() {
+                q.invalidated = Some((self.history.len(), reasons.join(". ")));
             }
         }
 
@@ -129,6 +247,12 @@ impl Session {
                     message: q.message.clone(),
                     attempt: q.attempt_id.clone(),
                     approval,
+                    edition: self
+                        .plan
+                        .approval_source(&q.node_id)
+                        .and_then(|_| q.inputs.get("subject"))
+                        .map(|m| m.version),
+                    invalidated: None,
                     retry: matches!(q.kind, RequestKind::Approval { retry: true, .. }),
                     opened: record.time,
                     index: self.history.len(),

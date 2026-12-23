@@ -1987,6 +1987,47 @@ pub(super) fn invalid_graphs() -> Result<Session, String> {
 
 fn manual_snapshot(seed: u64) -> Result<(), String> {
     let mut files = workflows();
+    let manual = HEAVY
+        .replace("maxRepairs = 1", "")
+        .replace(
+            "id = \"verify\"",
+            r#"id="consent"
+uses="project.approve@1"
+inputs.subject={from="snapshot.tree"}
+inputs.question={value="Verify?"}
+after=["architecture","performance"]
+
+[[nodes]]
+id = "verify""#,
+        )
+        .replace(
+            "after = [\"architecture\", \"performance\"]",
+            "after=['consent']",
+        );
+    files.insert("implement-heavy".into(), manual);
+    let mut review = begin(&Catalog::read(PROJECT, &files)?, heavy())?;
+    drive(&mut review, seed, |s, a, _| Some(automatic(s, a)))?;
+    answer(&mut review, Answer::Approve)?;
+    drive(&mut review, seed, |s, a, p| {
+        Some(if p == Verify {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        review
+            .step("J1/consent")
+            .questions
+            .first()
+            .is_some_and(|q| {
+                q.invalidated
+                    .as_ref()
+                    .is_some_and(|(_, why)| why.contains("J1/verify"))
+            }),
+        "manual snapshot lost the reason for invalidation",
+    )?;
+
     files.insert(
         "implement-heavy".into(),
         recheck_snapshot().replace("maxRepairs = 1", ""),

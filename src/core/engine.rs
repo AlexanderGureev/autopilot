@@ -746,6 +746,60 @@ impl State {
         self.inputs(plan, id)
     }
 
+    fn request_attempt(&self, id: &str) -> Option<&Attempt> {
+        match &self.nodes[id].revision.gate {
+            Gate::Dialogue(attempt) => self.attempt(attempt),
+            _ => self.last(id),
+        }
+    }
+
+    pub fn dialogue_stop(&self, id: &str) -> Option<&str> {
+        let revision = &self.nodes.get(id)?.revision;
+        if matches!(revision.gate, Gate::Dialogue(_))
+            && let Status::Blocked { reason } = &revision.status
+            && !self.requests.values().any(|q| q.node_id == id)
+        {
+            return Some(reason);
+        }
+        None
+    }
+
+    fn dialogue(&mut self, plan: &Plan, id: &str) -> Result<Status, String> {
+        let attempt = self.request_attempt(id).unwrap();
+        let action = &attempt.action;
+        let Outcome::Blocked { message } = &attempt.receipt.as_ref().unwrap().outcome else {
+            return Err(format!("{id}: missing dialogue"));
+        };
+        for (port, binding) in &plan.nodes[id].inputs {
+            let Resolved::From { from } = binding else {
+                continue;
+            };
+            let Ok(current) = self.material(plan, from) else {
+                return Ok(Status::Waiting);
+            };
+            let previous = &action.inputs[port];
+            if previous != &current {
+                let address = |m: &Material| {
+                    format!(
+                        "{} · {} · v{}",
+                        m.source,
+                        m.attempt_id.as_deref().unwrap_or("input"),
+                        m.version
+                    )
+                };
+                return Ok(Status::Blocked {
+                    reason: format!(
+                        "{} · изменился вход {port} диалога с {} на {}. Сначала сверьте внешний результат. При необходимости остановите запуск через stop --abandon и начните новый.",
+                        action.attempt_id,
+                        address(previous),
+                        address(&current)
+                    ),
+                });
+            }
+        }
+        self.ask(plan, id, message.clone(), RequestKind::Question)
+    }
+
     fn ask(
         &mut self,
         plan: &Plan,
@@ -756,7 +810,7 @@ impl State {
         let inputs = self.decision_inputs(plan, id, &kind)?;
         self.run.next_request += 1;
         let request_id = format!("Q{}-{}", self.run.next_request, self.run.id);
-        let last = self.last(id);
+        let last = self.request_attempt(id);
         let request = Request {
             request_id: request_id.clone(),
             job_id: plan.job(id).into(),
@@ -814,7 +868,7 @@ impl State {
         }
 
         if !matches!(self.status(id), Some(Status::Blocked { .. }))
-            || request.attempt_id.as_ref() != self.latest(id).map(|a| &a.attempt_id)
+            || request.attempt_id.as_ref() != self.request_attempt(id).map(|a| &a.action.attempt_id)
             || self
                 .decision_inputs(plan, id, &request.kind)
                 .map_err(Rejection::Request)?
@@ -825,9 +879,17 @@ impl State {
 
         let version = self.run.version;
         let gate = std::mem::take(&mut self.revision(id).gate);
+        if matches!(request.kind, RequestKind::Approval { retry: true, .. })
+            && matches!(gate, Gate::Reply(_) | Gate::Reask(_))
+        {
+            self.revision(id).gate = gate.clone();
+        }
         let status = match (&request.kind, answer, gate) {
-            (RequestKind::Question, Answer::Text(text), _) if !text.trim().is_empty() => {
+            (RequestKind::Question, Answer::Text(text), Gate::Dialogue(attempt))
+                if !text.trim().is_empty() =>
+            {
                 let node = self.nodes.get_mut(id).unwrap();
+                node.revision.gate = Gate::Reply(attempt);
                 node.context.evidence.push(Evidence::Answer {
                     question: request.message.clone(),
                     answer: text.clone(),
@@ -930,14 +992,35 @@ impl State {
             _ => {}
         }
 
+        if let Gate::Reask(attempt) = &self.nodes[id].revision.gate {
+            let attempt = attempt.clone();
+            // Reconcile the admitted effect first. Only when another dispatch
+            // becomes possible do we return to the unanswered turn.
+            let original = self.attempt(&attempt).unwrap();
+            let turn = original.action.turn.clone();
+            let batch = original.batch;
+            let node = self.nodes.get_mut(id).unwrap();
+            let evidence = &mut node.context.evidence;
+            let answer = evidence
+                .iter()
+                .rposition(|e| matches!(e, Evidence::Answer { .. }))
+                .ok_or("missing reply to withdrawn question")?;
+            evidence.truncate(answer);
+            node.revision.gate = Gate::Dialogue(attempt);
+            node.revision.turn = (turn != Turn::Initial).then_some(turn);
+            node.revision.batch = batch;
+            node.revision.automatic = None;
+        }
+        if matches!(self.nodes[id].revision.gate, Gate::Dialogue(_)) {
+            return self.dialogue(plan, id).map(Some);
+        }
+
         if matches!(plan.definitions[&node.uses].operation, Operation::Approval) {
             let inputs = self.inputs(plan, id)?;
             let subject = &inputs["subject"];
-            let attempt = subject
-                .attempt_id
-                .as_ref()
+            let mut revision = subject
+                .revision()
                 .ok_or("approval requires versioned material")?;
-            let mut revision = format!("{attempt}:{}:{}", subject.source, subject.version);
             let (producer, _) = subject.source.split_once('.').unwrap();
             if let Some(role) = plan.definitions[&plan.nodes[producer].uses].role {
                 let work = self.nodes[producer].revision.operation.as_ref().unwrap();
@@ -1312,14 +1395,17 @@ impl State {
             Outcome::Unknown { message } if self.mode != Mode::Abandon => {
                 self.retry(plan, &id, message)?
             }
-            Outcome::Blocked { message } if self.mode != Mode::Abandon => {
-                self.ask(plan, &id, message.clone(), RequestKind::Question)?
+            Outcome::Blocked { .. } if self.mode != Mode::Abandon => {
+                self.revision(&id).gate = Gate::Dialogue(attempt.into());
+                self.select(plan, &id)?.unwrap_or(Status::Waiting)
             }
             Outcome::Cancelled | Outcome::Unknown { .. } | Outcome::Blocked { .. } => {
                 Status::Cancelled
             }
             Outcome::Completed { outputs, message } => {
-                self.nodes.get_mut(&id).unwrap().revision.message = message.clone();
+                let revision = &mut self.nodes.get_mut(&id).unwrap().revision;
+                revision.gate = Gate::Open;
+                revision.message = message.clone();
                 let schemas = &plan.definitions[&plan.nodes[&id].uses].contract.outputs;
                 let artifacts = action
                     .work
@@ -1369,9 +1455,59 @@ impl State {
         Ok(())
     }
 
+    fn revoke_consumers(&mut self, plan: &Plan, reset: &Names, revoked: &Names) {
+        for (id, step) in &plan.nodes {
+            if reset.contains(id) {
+                continue;
+            }
+            let lost = |reference: &str| revoked.contains(reference.split_once('.').unwrap().0);
+            let condition = plan.conditions(id).any(lost);
+            let input = step
+                .inputs
+                .values()
+                .any(|v| matches!(v, Resolved::From {from} if lost(from)));
+            if !input && !condition && step.needs.is_disjoint(revoked) {
+                continue;
+            }
+            let pending = matches!(self.status(id),Some(Status::Running{attempt_id}) if self.pending(attempt_id));
+            if pending {
+                self.last_mut(id).withdrawal = Some(Withdrawal::Stop);
+            }
+            if !input && !condition {
+                continue;
+            }
+            if let Gate::Reply(attempt) = self.nodes[id].revision.gate.clone() {
+                self.revision(id).gate = Gate::Reask(attempt);
+            }
+            if matches!(self.nodes[id].revision.gate, Gate::Dialogue(_)) {
+                self.requests.retain(|_, q| q.node_id != *id);
+                if !pending {
+                    self.reopen(plan, id);
+                }
+            } else if condition && matches!(self.status(id), Some(Status::Skipped { .. })) {
+                self.reopen(plan, id);
+            }
+        }
+    }
+
     fn repeat(&mut self, plan: &Plan, nodes: &Names) -> Result<(), String> {
         for id in nodes {
             self.can_withdraw(id)?;
+        }
+        // Admission, not reservation, binds the program to its inputs.
+        // The driver still owes the usual Unstarted record for a withdrawn lease.
+        let revoked: Names = nodes
+            .iter()
+            .filter(|id| {
+                matches!(
+                    plan.definitions[&plan.nodes[*id].uses].operation,
+                    Operation::Approval
+                )
+            })
+            .cloned()
+            .collect();
+        if !revoked.is_empty() {
+            self.revoke_consumers(plan, nodes, &revoked);
         }
         self.requests.retain(|_, q| !nodes.contains(&q.node_id));
 
@@ -1760,6 +1896,7 @@ impl State {
 
             let revision = &self.nodes[id].revision;
             let next = match (&revision.status, &revision.gate) {
+                (_, Gate::Dialogue(_)) => continue,
                 (Status::Blocked { .. }, Gate::Reconsider(work, request)) => {
                     let work = work.clone();
                     let status =

@@ -35,6 +35,8 @@ pub(crate) struct EventView {
     pub time: u64,
     pub event: PublicEvent,
     pub changes: Map<Status>,
+    #[serde(skip)]
+    pub editions: Vec<String>,
     pub actions: Vec<Intent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notifications: Option<Vec<Notice>>,
@@ -143,11 +145,24 @@ fn matches_attempt(record: &Record, key: &str, questions: &[QuestionEvent]) -> b
         })
 }
 
+#[derive(Clone, Default)]
+struct QuestionChanges {
+    events: Vec<QuestionEvent>,
+    reasons: Vec<String>,
+}
+
 impl Session {
-    fn question_events(&self) -> Vec<Vec<QuestionEvent>> {
-        let mut events = vec![Vec::new(); self.history.len()];
+    fn question_events(&self) -> Vec<QuestionChanges> {
+        let mut changes = vec![QuestionChanges::default(); self.history.len()];
         for (node, questions) in &self.questions {
             for q in questions {
+                if let Some((index, why)) = &q.invalidated {
+                    changes[*index].reasons.push(format!(
+                        "{node} · {} · {} · {why}",
+                        q.id,
+                        q.outcome(self)
+                    ));
+                }
                 let mut address = QuestionEvent {
                     node_id: node.clone(),
                     request_id: q.id.clone(),
@@ -158,7 +173,7 @@ impl Session {
                     revision: None,
                 };
                 if let Some(i) = q.closed {
-                    events[i].push(QuestionEvent {
+                    changes[i].events.push(QuestionEvent {
                         status: if q.resolution(self).is_some_and(|(_, a)| a.is_some()) {
                             "answered"
                         } else {
@@ -173,10 +188,10 @@ impl Session {
                     address.subject = Some(subject.clone());
                     address.revision = Some(revision.clone());
                 }
-                events[q.index].push(address);
+                changes[q.index].events.push(address);
             }
         }
-        events
+        changes
     }
 
     pub fn logs(&self, name: &str, limit: usize, timeline: Timeline) -> Result<Vec<Line>, String> {
@@ -275,7 +290,14 @@ impl Session {
         timeline: Option<Timeline>,
         mut emit: impl FnMut(Entry) -> bool,
     ) {
-        let questions = self.question_events();
+        let mut questions = self.question_events();
+        let subjects = |plan: &super::Plan| {
+            plan.nodes
+                .keys()
+                .filter_map(|node| plan.approval_source(node).map(str::to_owned))
+                .collect::<super::Names>()
+        };
+        let mut sources = subjects(&self.plan);
         let run = self.history.iter().find_map(|r| match &r.event {
             Event::Begin { run_id } => Some(run_id),
             _ => None,
@@ -295,8 +317,15 @@ impl Session {
             }
         }
 
-        for (index, r) in self.history.iter().enumerate().skip(since) {
-            if filter.is_some_and(|key| !matches_attempt(r, key, &questions[index])) {
+        for (index, r) in self.history.iter().enumerate() {
+            if let Event::Revise { plan, .. } = &r.event {
+                sources = subjects(plan);
+            }
+            if index < since {
+                continue;
+            }
+            let q = &mut questions[index];
+            if filter.is_some_and(|key| !matches_attempt(r, key, &q.events)) {
                 continue;
             }
             if let Some(t) = &timeline
@@ -364,8 +393,34 @@ impl Session {
                 event,
                 actions,
                 changes: r.changes.clone(),
+                editions: r
+                    .changes
+                    .iter()
+                    .flat_map(|(id, status)| {
+                        let mut versions = Vec::new();
+                        if timeline.is_some()
+                            && let Status::Succeeded { outputs } = status
+                        {
+                            for material in outputs.values() {
+                                if sources.contains(&material.source)
+                                    && material.source.split_once('.').unwrap().0 == id
+                                    && let Some(version) = material.revision()
+                                {
+                                    versions.push(version);
+                                }
+                            }
+                        }
+                        versions
+                    })
+                    .collect(),
                 notifications: (!r.notifications.is_empty()).then(|| r.notifications.clone()),
-                reason: (r.event == Event::Cancel).then(|| "run abandoned".into()),
+                reason: if r.event == Event::Cancel {
+                    Some("run abandoned".into())
+                } else if timeline.is_some() && !q.reasons.is_empty() {
+                    Some(q.reasons.join(" · "))
+                } else {
+                    None
+                },
                 stop_reason: stop.map(|_| "attempt_timeout".into()),
                 result_known,
                 next_read: stop.zip(run).map(|(id, run)| {
@@ -378,8 +433,8 @@ impl Session {
                         "--json".into(),
                     ]
                 }),
-                questions: (timeline.is_some() && !questions[index].is_empty())
-                    .then(|| questions[index].clone()),
+                questions: (timeline.is_some() && !q.events.is_empty())
+                    .then(|| std::mem::take(&mut q.events)),
                 notice: hidden.then(|| HIDDEN.into()),
             };
             if !emit(Entry::Record(Box::new(data))) {

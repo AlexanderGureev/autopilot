@@ -211,6 +211,8 @@ pub(crate) struct Question {
     pub message: String,
     pub attempt: Option<String>,
     pub approval: Option<(String, String)>,
+    pub edition: Option<u64>,
+    pub invalidated: Option<(usize, String)>,
     pub retry: bool,
     pub opened: u64,
     pub index: usize,
@@ -752,6 +754,10 @@ impl Session {
                 matches!(
                     r.event,
                     Event::Answer { .. }
+                        | Event::Reconciled {
+                            outcome: Outcome::Unstarted { .. },
+                            ..
+                        }
                         | Event::Resume
                         | Event::Retry { .. }
                         | Event::Revise { .. }

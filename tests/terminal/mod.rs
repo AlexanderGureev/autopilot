@@ -316,7 +316,121 @@ pub(super) fn outside(dir: &Sandbox, id: &str) {
     screen.finish(0);
 }
 
+// Only a PTY exercises a live replacement while an approval is being edited.
+fn approval_invalidation() {
+    let dir = Sandbox::new();
+    dir.copy("scenarios/approval");
+    dir.write(
+        "approval.pl",
+        r#"
+use JSON::PP;
+my $r=decode_json(do {local $/; <STDIN>});
+my ($id,$n)=($r->{nodeId},(split /:/,$r->{attemptId})[-1]);
+my $out;
+if ($id eq 'C' || $id eq 'D') {
+    if ($id eq 'D' && $n==1) {until(-e "return"){select undef,undef,undef,0.01}}
+    $out={accepted => ($id eq 'D' ? $n>1 : $n!=2) ? JSON::PP::true : JSON::PP::false};
+} elsif ($id eq 'E') {
+    $out={out=>"receipt"};
+} else {
+    if ($id eq 'Z' && $n==2) {until(-e "repair"){select undef,undef,undef,0.01}}
+    $out={text=>"$id edition $n"};
+}
+print encode_json({status=>"completed",message=>"done",outputs=>$out});
+"#,
+    );
+    let mut run = Terminal::open(&dir, &["run", "--workflow", "early"]);
+    run.expect("Publish article?");
+    let first = dir.cli(&["inbox"], 0);
+    let id = first["runId"].as_str().unwrap();
+    let old = first["data"][0]["requestId"].as_str().unwrap();
+    let v1 = first["data"][0]["revision"].as_str().unwrap();
+    let other = first["data"][1]["requestId"].as_str().unwrap();
+    let mut watch = Terminal::open(&dir, &["watch", "--run", id]);
+    watch.expect("WATCH");
+    watch.input.write_all(b"?").unwrap();
+    let original = watch.expect("A edition 1");
+    assert!(original.contains(v1), "{original}");
+    watch.input.write_all(b"a").unwrap();
+    watch.expect(&format!("answer {old} --approve"));
+    // Keep another observer on Q1 across both updates. Its pending Enter
+    // may be handled against the old snapshot or after a skipped frame.
+    let mut behind = Terminal::open(&dir, &["watch", "--run", id]);
+    behind.expect("WATCH");
+    behind.input.write_all(b"?a").unwrap();
+    behind.expect(&format!("answer {old} --approve"));
+    let pid = super::Pid::from_raw(behind.child.id() as i32);
+    super::kill(pid, super::Signal::SIGSTOP).unwrap();
+
+    dir.write("return", "");
+    let closed = watch.expect("Ответ сейчас не требуется");
+    assert!(
+        closed.contains("отозван без ответа")
+            && closed.contains("D вернул на доработку Z")
+            && closed.contains(old),
+        "{closed}"
+    );
+    assert_eq!(
+        dir.cli(&["show", old, "--run", id], 2)["error"]["code"],
+        "stale_request"
+    );
+    dir.write("repair", "");
+    let ready = watch.expect("для перехода");
+    let pending = dir.cli(&["inbox", "--run", id], 0);
+    assert_eq!(pending["data"][0]["requestId"], other);
+    let fresh = pending["data"][1]["requestId"].as_str().unwrap();
+    let show = dir.cli(&["show", fresh, "--run", id], 0);
+    let v2 = show["data"]["revision"].as_str().unwrap();
+    assert_ne!(v1, v2);
+    assert!(
+        ready.contains(fresh) && ready.contains(v2) && !ready.contains("A edition 2"),
+        "{ready}"
+    );
+    behind.input.write_all(b"\r").unwrap();
+    super::kill(pid, super::Signal::SIGCONT).unwrap();
+    let skipped = behind.expect("A edition 1");
+    assert!(
+        skipped.contains(v1)
+            && skipped.contains(old)
+            && skipped.contains(fresh)
+            && skipped.contains(v2),
+        "{skipped}"
+    );
+    behind.input.write_all(b"q").unwrap();
+    behind.finish(0);
+
+    watch.input.write_all(b"\r?").unwrap();
+    let opened = watch.expect("A edition 2");
+    assert!(
+        opened.contains(v2) && !opened.contains("Independent?"),
+        "{opened}"
+    );
+    assert_eq!(dir.cli(&["inbox", "--run", id], 0)["data"], pending["data"]);
+    assert_eq!(
+        dir.cli(&["answer", old, "--approve", "--run", id], 2)["error"]["code"],
+        "stale_request"
+    );
+    watch.input.write_all(b"a\r").unwrap();
+    watch.expect(&format!("Ответ {fresh} записан"));
+    let timeline = dir.start(&["events", "--run", id, "--timeline"]).wait(0);
+    for part in [
+        v1,
+        v2,
+        &format!("{old} withdrawn"),
+        &format!("{fresh} answered"),
+        "D вернул на доработку Z",
+    ] {
+        assert!(timeline.contains(part), "{timeline}");
+    }
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+    dir.cli(&["answer", other, "--approve", "--run", id], 0);
+    run.expect("✓ Completed");
+    run.finish(0);
+}
+
 pub(super) fn interactive(dir: &Sandbox) {
+    approval_invalidation();
     dir.write(
         "autopilot.toml",
         r#"

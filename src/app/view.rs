@@ -736,6 +736,7 @@ impl Session {
             // Only structured evidence belongs in the summary. Executor
             // messages and the engine's detailed refusal stay in inspect.
             let cause = match attempt_id.as_deref().and_then(|a| self.state.receipt(a)) {
+                _ if self.state.dialogue_stop(id).is_some() => "Изменились входы диалога".into(),
                 _ if self.rejected(id) => "Владелец отклонил запрос.".into(),
                 _ if let Some(budget) = &limit => {
                     let scope = match budget.scope {
@@ -1317,6 +1318,8 @@ impl Session {
         } else if !replacements.is_empty() {
             data.next_read = Some(args(["queue", "--json"]));
             String::new()
+        } else if let Some(reason) = node.and_then(|id| self.state.dialogue_stop(id)) {
+            reason.to_owned()
         } else if node.is_some_and(|id| self.rejected(id)) {
             data.next_step = Some(resume.clone());
             "Решение об отказе записано. При пересмотре проверьте новый вопрос и его версию.".into()

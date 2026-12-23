@@ -1253,6 +1253,51 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
     if changed {
         plan.dependencies(false)?;
     }
+    approval_repeats(plan)
+}
+
+// Calls forward their inputs and approvals forward the same material. A program
+// producing its own output ends this chain, even if its input was approved.
+fn approval_repeats(plan: &mut Plan) -> Result<(), String> {
+    let mut bases = Map::new();
+    for (id, step) in &plan.nodes {
+        let approval = matches!(plan.definitions[&step.uses].operation, Operation::Approval);
+        if !approval && !plan.is_call(id) {
+            continue;
+        }
+
+        let mut sources = Names::new();
+        for binding in step.inputs.values() {
+            if let Resolved::From { from } = binding {
+                sources.insert(owner(from).into());
+            }
+        }
+        sources.extend(plan.conditions(id).map(|from| owner(from).to_owned()));
+
+        if approval
+            && let Resolved::From { from } = &step.inputs["subject"]
+            && let Some(review) = plan.reviews.get(owner(plan.origin(from)?))
+        {
+            for group in &review.groups {
+                sources.extend(group.keys().filter(|c| step.needs.contains(*c)).cloned());
+            }
+        }
+        bases.insert(id.clone(), sources);
+    }
+
+    for (author, review) in &mut plan.reviews {
+        loop {
+            let size = review.repeat.len();
+            for (id, sources) in &bases {
+                if sources.contains(author) || !sources.is_disjoint(&review.repeat) {
+                    review.repeat.insert(id.clone());
+                }
+            }
+            if review.repeat.len() == size {
+                break;
+            }
+        }
+    }
     Ok(())
 }
 

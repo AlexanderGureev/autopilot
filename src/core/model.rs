@@ -263,6 +263,17 @@ impl Step {
     }
 }
 
+impl Material {
+    pub fn revision(&self) -> Option<String> {
+        Some(format!(
+            "{}:{}:{}",
+            self.attempt_id.as_deref()?,
+            self.source,
+            self.version
+        ))
+    }
+}
+
 impl Assignment {
     pub fn provider(&self) -> Option<&str> {
         match &self.operation {
@@ -751,32 +762,35 @@ impl Plan {
         )
     }
 
+    // Data inputs are already traced into consuming leaves. Only a call's
+    // condition gates all of its descendants, including independent branches.
+    pub(super) fn conditions(&self, id: &str) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(&self.nodes[id]), |n| {
+            n.parent.as_ref().map(|p| &self.nodes[p])
+        })
+        .filter_map(|step| match &step.when {
+            Some(Condition::Equal { from, .. }) => Some(from.as_str()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn affected(&self, root: &str) -> Names {
         let mut repeat = Names::from([root.to_owned()]);
-        let mut conditional = Names::new();
         loop {
-            let size = (repeat.len(), conditional.len());
+            let size = repeat.len();
             for (id, n) in &self.nodes {
                 let affected =
                     |reference: &str| repeat.contains(reference.split_once('.').unwrap().0);
-                // Expanded inputs point at the producing leaf. A call's own
-                // condition, in contrast, controls every descendant.
-                if matches!(&n.when, Some(Condition::Equal{from,..}) if affected(from))
-                    || n.parent.as_ref().is_some_and(|p| conditional.contains(p))
-                {
-                    conditional.insert(id.clone());
-                }
-
                 if n.inputs
                     .values()
                     .any(|v| matches!(v,Resolved::From{from} if affected(from)))
                     || !n.revoke_with.is_disjoint(&repeat)
-                    || conditional.contains(id)
+                    || self.conditions(id).any(affected)
                 {
                     repeat.insert(id.clone());
                 }
             }
-            if size == (repeat.len(), conditional.len()) {
+            if size == repeat.len() {
                 return repeat;
             }
         }

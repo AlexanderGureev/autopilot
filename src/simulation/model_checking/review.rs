@@ -286,6 +286,7 @@ enum Probes<'a> {
 
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     let run = &format!("{NAME}-{seed}");
+    invalidation(run).map_err(|e| format!("INV-023 early consent: {e}"))?;
     delayed_skip(run).map_err(|e| format!("INV-024 delayed skip: {e}"))?;
     selected_history(run).map_err(|e| format!("INV-024 selected history: {e}"))?;
     let (v1, one) = first(run).map_err(|e| format!("report setup V1: INV-024: {e}"))?;
@@ -953,5 +954,207 @@ fn check_repair(
             "expected exhausted repair limit for {author}, got no failure or retry question"
         ));
     }
+    Ok(())
+}
+
+// Keep an independent approval open through the entire race, including replay.
+fn invalidation(run: &str) -> Result<(), String> {
+    let mut root = begin(&Session::new(agents::early_plan()?), run)?;
+    for (id, next) in [("A", &["Z"][..]), ("I", &[]), ("Z", &["C"])] {
+        let a = admit(&mut root, run, id)?;
+        root = append(&root, run, &completed(&a, "text", "same"), next)?;
+    }
+    let c = admit(&mut root, run, "C")?;
+    root = append(&root, run, &verdict(&c, true), &["D"])?;
+    let d = admit(&mut root, run, "D")?;
+    let q = root.step("P").questions[0];
+    let other = root.step("U").questions[0].id.clone();
+    let approve = Event::Answer {
+        request_id: q.id.clone(),
+        answer: Answer::Approve,
+    };
+    let reject = Event::Answer {
+        request_id: q.id.clone(),
+        answer: Answer::Reject,
+    };
+    let refusal = verdict(&d, false);
+    let approved = append(&root, run, &approve, &[])?;
+    let reserved = append(&approved, run, &Event::Wake, &["E"])?;
+    let old = reserved.state.reservation().ok_or("missing E")?;
+    let late = Event::Admit {
+        attempt_id: old.attempt_id.clone(),
+        site: site(&root.plan, old),
+    };
+    let common = [
+        ("D-", refusal.clone()),
+        ("yes", approve.clone()),
+        ("no", reject),
+        ("pause", Event::Pause),
+        ("resume", Event::Resume),
+        ("wake", Event::Wake),
+    ];
+    let mut released = None;
+    for (start, pending) in [(&root, false), (&reserved, true)] {
+        let mut examples = if pending {
+            Examples {
+                required: vec![
+                    (&["D-", "admit"], Rejected),
+                    (&["admit", "D-"], Recorded),
+                    (&["pause", "D-", "resume"], Recorded),
+                    (&["D-", "yes"], Redundant),
+                ],
+                report: &["pause", "D-", "resume"],
+                saved: None,
+            }
+        } else {
+            Examples {
+                required: vec![
+                    (&["D-", "yes"], Stale),
+                    (&["yes", "D-", "yes"], Redundant),
+                    (&["yes", "D-", "no"], Stale),
+                    (&["no", "D-", "no"], Redundant),
+                    (&["D-", "D-"], Rejected),
+                    (&["yes", "wake", "D-"], Recorded),
+                    (&["pause", "D-", "resume"], Recorded),
+                ],
+                report: &["yes", "wake", "D-"],
+                saved: None,
+            }
+        };
+        super::explore(
+            start.clone(),
+            run,
+            3,
+            |_| {
+                let mut probes: Vec<_> = common
+                    .iter()
+                    .map(|(k, e)| (k.to_string(), e.clone()))
+                    .collect();
+                if pending {
+                    probes.push(("admit".into(), late.clone()));
+                }
+                (6 + usize::from(pending), probes)
+            },
+            |path, parent, event, effect, s| {
+                examples.observe(path, effect, s)?;
+                let returned = s.history.iter().position(|r| r.event == refusal);
+                if s.closed() || s.show(&other).is_none() {
+                    return Err("lost independent question or closed early".into());
+                }
+                if *event == late {
+                    let expected = if parent.state.paused()
+                        || parent
+                            .history
+                            .iter()
+                            .any(|r| r.event == refusal || r.event == late)
+                    {
+                        Rejected
+                    } else {
+                        Recorded
+                    };
+                    if effect != expected {
+                        return Err(format!("admission {effect:?}, expected {expected:?}"));
+                    }
+                }
+                if let Some(i) = returned {
+                    let admitted = s.history[..i].iter().any(|r| r.event == late);
+                    if s.state.material(&s.plan, "P.subject").is_ok()
+                        || s.show(&q.id).is_some()
+                        || s.history[i..]
+                            .iter()
+                            .flat_map(starts)
+                            .any(|a| a.node_id == "E")
+                        || s.state.latest("E").is_some()
+                            && s.state.withdrawn(&old.attempt_id) == admitted
+                        || s.step("P").questions.len() != 1
+                        || s.state.author_repairs("A") != 0
+                    {
+                        return Err("stale consent, reservation or repeated article".into());
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let saved = examples.finish(run)?;
+        if pending {
+            released = Some(saved);
+        }
+    }
+
+    let mut s = released.unwrap();
+    let release = Event::Reconciled {
+        attempt_id: old.attempt_id.clone(),
+        outcome: Outcome::Unstarted {
+            message: "withdrawn".into(),
+            temporary: false,
+        },
+        diagnostics: crate::app::Diagnostics {
+            program_start: Some(crate::app::ProgramStart::NotStarted),
+            ..Default::default()
+        },
+    };
+    s = append(&s, run, &release, &[])?;
+    s = append(&s, run, &Event::Wake, &["Z"])?;
+    let z = admit(&mut s, run, "Z")?;
+    s = append(&s, run, &completed(&z, "text", "same"), &["C"])?;
+    let c2 = admit(&mut s, run, "C")?;
+    s = append(&s, run, &verdict(&c2, true), &["D"])?;
+    let q2 = s.step("P").questions[1];
+    if q2.id == q.id || q2.approval != q.approval || s.show(&q2.id).is_none() {
+        return Err("expected a new question on the same edition".into());
+    }
+    let yes = Event::Answer {
+        request_id: q2.id.clone(),
+        answer: Answer::Approve,
+    };
+    let mut examples = Examples {
+        required: vec![
+            (&["yes", "wake", "wake"], Recorded),
+            (&["old"], Redundant),
+            (&["admit"], Rejected),
+            (&["yes", "yes"], Redundant),
+        ],
+        report: &["yes", "wake", "wake"],
+        saved: None,
+    };
+    let offset = s.history.len();
+    super::explore(
+        s.clone(),
+        run,
+        3,
+        |_| {
+            (
+                4,
+                vec![
+                    ("yes".into(), yes.clone()),
+                    ("old".into(), approve.clone()),
+                    ("admit".into(), late.clone()),
+                    ("wake".into(), Event::Wake),
+                ],
+            )
+        },
+        |path, _, event, effect, b| {
+            examples.observe(path, effect, b)?;
+            let mut allowed = false;
+            let mut issued = false;
+            for record in &b.history[offset..] {
+                allowed |= record.event == yes;
+                issued |= allowed && record.event == Event::Wake;
+            }
+            let work: Vec<_> = b.history[offset..].iter().flat_map(starts).collect();
+            if work.len() != usize::from(issued)
+                || work.iter().any(|a| {
+                    a.node_id != "E" || a.attempt_id == old.attempt_id || a.inputs != old.inputs
+                })
+                || b.show(&other).is_none()
+                || *event == late && effect != Rejected
+            {
+                return Err("expected one fresh publication only after Q2".into());
+            }
+            Ok(())
+        },
+    )?;
+    let mut issued = examples.finish(run)?;
+    admit(&mut issued, run, "E")?;
     Ok(())
 }

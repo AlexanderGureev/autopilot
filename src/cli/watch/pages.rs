@@ -236,16 +236,73 @@ pub(super) fn help(driver: bool, queue: bool, writable: bool) -> Vec<Item> {
     items
 }
 
+fn material_text(material: &crate::app::Material) -> String {
+    material
+        .value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| material.value.to_string())
+}
+
 pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) {
     let Some(q) = frame.s.show(key) else {
-        return (
-            "Вопрос".into(),
-            key.into(),
-            vec![Item::Text(
-                MUTED,
-                "Запрос закрыт. Нажмите ? для перехода к следующему.".into(),
-            )],
-        );
+        let Some((node, old)) = frame.s.question(key) else {
+            return (
+                "Вопрос".into(),
+                key.into(),
+                vec![Item::Text(MUTED, "Запрос закрыт".into())],
+            );
+        };
+        let mut items = vec![Item::Text(
+            GOLD,
+            format!("{key} · {node} · {}", old.outcome(frame.s)),
+        )];
+        if let Some((_, reason)) = &old.invalidated {
+            items.push(Item::Text(PLAIN, reason.clone()));
+        }
+        if let Some(next) = frame.s.replacement_question(key) {
+            let version = match &next.kind {
+                RequestKind::Approval { revision, .. } => format!(" · {revision}"),
+                RequestKind::Question => String::new(),
+            };
+            items.push(Item::Text(
+                BOLD,
+                format!(
+                    "Доступен {} · {node}{version}. Нажмите ? для перехода.",
+                    next.request_id
+                ),
+            ));
+        } else if old.invalidated.is_some() {
+            let why = frame
+                .status
+                .waits
+                .get(node)
+                .and_then(|v| v.first())
+                .map(|w| frame.wait_text(w))
+                .or_else(|| reason(frame.s, node).map(str::to_owned));
+            let mut text = String::from("Ответ сейчас не требуется.");
+            if let Some(why) = why {
+                text.push_str(&format!(" {why}"));
+            }
+            items.push(Item::Text(MUTED, text));
+        }
+        items.push(Item::Gap);
+        items.push(Item::Text(BOLD, old.message.clone()));
+        if let Some((subject, revision)) = &old.approval {
+            items.push(field("Версия", revision));
+            items.push(field("Предмет", subject));
+        }
+        if let Some(edition) = old.edition
+            && let Some(material) = frame
+                .s
+                .editions(node)
+                .into_iter()
+                .find(|m| m.version == edition)
+        {
+            items.push(Item::Head(format!("subject  ·  {}", material.source)));
+            items.push(Item::Text(PLAIN, material_text(material)));
+        }
+        return ("Закрытый вопрос".into(), key.into(), items);
     };
 
     let mut items = vec![Item::Text(BOLD, q.request.message.clone())];
@@ -282,10 +339,7 @@ pub(super) fn question(frame: &Frame, key: &str) -> (String, String, Vec<Item>) 
             if port == "question" && *value == q.message {
                 continue;
             }
-            let text = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
+            let text = material_text(material);
             items.push(Item::Head(format!("{port}  ·  {}", material.source)));
             items.push(Item::Text(PLAIN, text));
         }

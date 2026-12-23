@@ -1,0 +1,47 @@
+version = 1
+[[nodes]]
+id = "A"
+uses = "write@1"
+maxRepairs = 1
+
+[[nodes]]
+id = "Z"
+uses = "write@1"
+maxRepairs = 1
+
+[[nodes]]
+id = "I"
+uses = "write@1"
+
+[[nodes]]
+id = "C"
+uses = "compare@1"
+check = true
+inputs.subject = { from = "A.text" }
+inputs.table = { from = "Z.text" }
+
+[[nodes]]
+id = "D"
+uses = "check@1"
+check = true
+inputs.subject = { from = "Z.text" }
+after = ["C"]
+
+[[nodes]]
+id = "P"
+uses = "approve@1"
+inputs.subject = { from = "A.text" }
+inputs.question = { value = "Publish article?" }
+after = ["C"]
+
+[[nodes]]
+id = "U"
+uses = "approve@1"
+inputs.subject = { from = "I.text" }
+inputs.question = { value = "Independent?" }
+after = ["C"]
+
+[[nodes]]
+id = "E"
+uses = "publish@1"
+inputs.document = { from = "P.subject" }

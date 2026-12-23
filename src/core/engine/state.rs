@@ -18,6 +18,10 @@ pub(super) enum Gate {
     #[default]
     Open,
     Obstacle,
+    // Keep the blocked attempt across admission, recovery and technical retries.
+    Dialogue(String),
+    Reply(String),
+    Reask(String),
     Approval(Box<Work>),
     Reconsider(Box<Work>, Box<Request>),
 }

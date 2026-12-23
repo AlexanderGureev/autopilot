@@ -447,7 +447,10 @@ impl Session {
                 .find(|(author, r)| {
                     *author == id || &r.owner == id || r.groups.iter().any(|g| g.contains_key(id))
                 })
-                .or_else(|| reviews.iter().find(|(_, r)| r.repeat.contains(id)))
+                .or_else(|| match self.plan.approval_source(id) {
+                    Some(source) => reviews.get_key_value(source.split_once('.').unwrap().0),
+                    None => reviews.iter().find(|(_, r)| r.repeat.contains(id)),
+                })
             {
                 let owner = &review.owner;
                 let mut verdicts = Map::new();

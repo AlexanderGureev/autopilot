@@ -388,6 +388,15 @@ impl Screen {
         // Skip stale frames but still handle keys and plan replacements.
         self.flush_frame()?;
         self.ui.layout(s)?;
+        // Input belongs to the displayed request, even if redraw skips
+        // directly from an open card to a replacement.
+        if let Page::Question(Some(key)) = &self.ui.page
+            && self.ui.prompt.is_some()
+            && s.show(key).is_none()
+        {
+            self.ui.prompt = None;
+            self.ui.line.clear();
+        }
         if self.pending.is_empty() && (reset || self.last != Some(stamp)) {
             let mut output = Vec::new();
             if reset {
@@ -930,7 +939,9 @@ impl Browser {
                     b'?' => {
                         let mut keys = s.state.requests().keys().filter(|_| s.answerable());
                         let next = if let Page::Question(Some(last)) = &self.page {
-                            keys.clone().find(|k| *k > last)
+                            s.replacement_question(last)
+                                .map(|q| &q.request_id)
+                                .or_else(|| keys.clone().find(|k| *k > last))
                         } else {
                             None
                         };
@@ -958,6 +969,9 @@ impl Browser {
                 change.after().revision
             ))),
             Ok(_) => None,
+            Err(e) if e.code == "stale_request" && matches!(self.page, Page::Question(Some(_))) => {
+                Some(Message::Info(e.message))
+            }
             Err(e) => {
                 self.scroll = 0;
                 self.page = Page::Error(format!("{} · {}", e.code, e.message));

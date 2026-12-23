@@ -7,7 +7,7 @@ use super::paint::*;
 use super::preview as brief;
 use crate::app::activity::{Activity, CallId, Entry, Feed, Open, record_text as preview};
 use crate::app::steps::{Attempt, Completion, Source, Step};
-use crate::app::{Answer, Event, Fact, Outcome, Question, Session, Status};
+use crate::app::{Event, Fact, Outcome, Question, Session, Status};
 use crate::cli::command_line;
 
 #[derive(Default)]
@@ -446,18 +446,16 @@ fn question(s: &Session, q: &Question, start: u64) -> Vec<Item> {
     }
     let resolution = match q.resolution(s) {
         None => Item::Text(BOLD, "Ждёт ответа · ? открыть".into()),
-        Some((time, answer)) => {
-            let decision = match answer {
-                Some(Answer::Approve) if q.retry => "Повтор одобрен",
-                Some(Answer::Approve) => "Одобрено",
-                Some(Answer::Reject) => "Отклонено",
-                Some(Answer::Text(_)) => "Ответ принят",
-                None => "Запрос отозван",
-            };
-            Item::Field(stamp(start, Some(time)), BOLD, decision.into())
-        }
+        Some((time, _)) => Item::Field(stamp(start, Some(time)), BOLD, q.outcome(s).into()),
     };
     items.push(resolution);
+    if let Some((index, reason)) = &q.invalidated {
+        items.push(Item::Field(
+            stamp(start, Some(s.history[*index].time)),
+            GOLD,
+            reason.clone(),
+        ));
+    }
     items
 }
 
@@ -649,9 +647,31 @@ impl Transcript {
                 });
             tail.push(Item::Text(tone, why));
         }
-        for q in &step.questions {
-            if q.attempt.as_deref() == index.map(|i| step.attempts[i].action.attempt_id.as_str()) {
-                tail.extend(question(s, q, start));
+        let editions = s.editions(node);
+        if editions.is_empty() {
+            for q in &step.questions {
+                if q.attempt.as_deref()
+                    == index.map(|i| step.attempts[i].action.attempt_id.as_str())
+                {
+                    tail.extend(question(s, q, start));
+                }
+            }
+        } else {
+            for material in editions {
+                let mut questions = step
+                    .questions
+                    .iter()
+                    .filter(|q| q.edition == Some(material.version))
+                    .peekable();
+                if questions.peek().is_none() {
+                    tail.push(Item::Text(
+                        MUTED,
+                        format!("Редакция {} · без вопроса", material.revision().unwrap()),
+                    ));
+                }
+                for q in questions {
+                    tail.extend(question(s, q, start));
+                }
             }
         }
 

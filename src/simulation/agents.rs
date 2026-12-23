@@ -438,8 +438,499 @@ fn recheck_rounds() -> Result<(), String> {
     Ok(())
 }
 
+const EARLY_PROJECT: &str = include_str!("../../scenarios/approval/autopilot.toml");
+const EARLY: &str = include_str!("../../scenarios/approval/workflows/early.toml");
+
+pub(super) fn early_plan() -> Result<Plan, String> {
+    early_graph(EARLY_PROJECT, EARLY, Map::new())
+}
+
+fn early_graph(project: &str, entry: &str, mut workflows: Map<String>) -> Result<Plan, String> {
+    workflows.insert("early".into(), entry.into());
+    Catalog::read(project, &workflows)?
+        .plan("/simulation".into(), "early", &[])
+        .map_err(String::from)
+}
+
+fn early_start(plan: Plan, author: &str) -> Result<Session, String> {
+    let mut s = Session::new(plan);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    for id in [author, "I", "Z"] {
+        finish(&mut s, id, json!({"text":"same"}))?;
+    }
+    finish(&mut s, "C", json!({"accepted":true}))?;
+    action(&s, "D")?;
+    Ok(s)
+}
+
+fn recheck_article(s: &mut Session, change: bool) -> Result<(), String> {
+    finish(s, "Z", json!({"text":"same"}))?;
+    if change {
+        finish(s, "C", json!({"accepted":false}))?;
+        require!(s.step("P").questions.len() == 1);
+        finish(s, "A", json!({"text":"same"}))?;
+    }
+    finish(s, "C", json!({"accepted":true}))?;
+    finish(s, "D", json!({"accepted":true}))?;
+    Ok(())
+}
+
+fn early_review(answer: Option<Answer>, change: bool) -> Result<(), String> {
+    let mut s = early_start(early_plan()?, "A")?;
+    let before = s.state.material(&s.plan, "A.text")?;
+    let q1 = s.step("P").questions[0].id.clone();
+    let other = s.step("U").questions[0].id.clone();
+    if let Some(a) = &answer {
+        decide(&mut s, "P", a.clone())?;
+    }
+    let mut reader = s.clone();
+    finish(&mut s, "D", json!({"accepted":false}))?;
+    if answer.is_none() {
+        let mut db = super::Memory::snapshot(&s);
+        let stale = Event::Answer {
+            request_id: q1.clone(),
+            answer: Answer::Approve,
+        };
+        require!(
+            matches!(
+                reader.apply(&mut db.journal(), "simulation", stale, s.time()),
+                Err(crate::app::Error::Stale)
+            ) && reader.state == s.state
+                && db.records == s.history
+                && reader.show(&q1).is_none()
+        );
+    }
+    restart(&mut s)?;
+    require!(s.show(&q1).is_none() && s.state.material(&s.plan, "P.subject").is_err());
+    require!(s.state.requests().len() == 1 && s.show(&other).is_some());
+    let step = super::public("inspect", s.inspect("P", "simulation", true)?)?;
+    require!(
+        step["nodes"]["P"]["waits"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|w| w["nodeId"] == "C"))
+    );
+    recheck_article(&mut s, change)?;
+    let current = s.state.material(&s.plan, "A.text")?;
+    require!(before.value == current.value && (before == current) == !change);
+    let inbox = super::public("inbox", s.inbox())?;
+    restart(&mut s)?;
+    require!(
+        json!(s.inbox()) == inbox && s.show(&other).is_some() && s.state.latest("E").is_none()
+    );
+    let step = s.step("P");
+    let [old, new] = step.questions.as_slice() else {
+        return Err("expected two article questions".into());
+    };
+    require!(
+        old.id == q1
+            && old.id != new.id
+            && old.resolution(&s).unwrap().1 == answer.as_ref()
+            && new.closed.is_none()
+    );
+    for (q, subject) in [(old, before), (new, current.clone())] {
+        let version = format!(
+            "{}:{}:{}",
+            subject.attempt_id.unwrap(),
+            subject.source,
+            subject.version
+        );
+        require!(q.approval.as_ref().unwrap().1 == version);
+    }
+    require!(
+        s.replacement_question(&old.id)
+            .is_some_and(|q| q.request_id == new.id)
+    );
+    let mut history = Vec::new();
+    s.events(None, 0, Some(super::missing_output()), |event| {
+        if let crate::app::events::Entry::Record(r) = &event
+            && (r.questions.iter().flatten().any(|q| q.node_id == "P") || r.reason.is_some())
+        {
+            history.push(super::public("events", &event));
+        }
+        true
+    });
+    let history = history.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let outcomes: Vec<_> = history
+        .iter()
+        .flat_map(|r| r["questions"].as_array().into_iter().flatten())
+        .filter(|q| q["nodeId"] == "P")
+        .map(|q| &q["status"])
+        .collect();
+    require!(
+        outcomes
+            == [
+                "opened",
+                if answer.is_some() {
+                    "answered"
+                } else {
+                    "withdrawn"
+                },
+                "opened"
+            ]
+    );
+    if answer != Some(Answer::Reject) {
+        let (index, why) = old.invalidated.as_ref().ok_or("missing return reason")?;
+        require!(
+            why.contains("D")
+                && why.contains("Z")
+                && history.iter().any(|r| r["cursor"] == index + 1
+                    && !r["changes"]["P"].is_null()
+                    && r["reason"].as_str().is_some_and(|v| v.contains(&q1)))
+        );
+    }
+    let show = super::public("show", s.show(&new.id).ok_or("missing replacement")?)?;
+    require!(show["inputs"]["subject"] == json!(current));
+    decide(&mut s, "U", Answer::Approve)?;
+    decide(&mut s, "P", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    require!(action(&s, "E")?.inputs["document"] == current);
+    finish(&mut s, "E", json!({"out":"receipt"}))?;
+    require!(s.exit_code() == 0 && s.state.author_repairs("A") == usize::from(change));
+    Ok(())
+}
+
+fn before_question() -> Result<(), String> {
+    let graph = EARLY
+        .replace("\"A\"", "\"article\"")
+        .replace("A.text", "article.text");
+    let mut s = Session::new(early_graph(EARLY_PROJECT, &graph, Map::new())?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    for id in ["I", "article", "Z"] {
+        finish(&mut s, id, json!({"text":"same"}))?;
+    }
+    finish(&mut s, "C", json!({"accepted":false}))?;
+    require!(s.step("P").questions.is_empty());
+    finish(&mut s, "article", json!({"text":"same"}))?;
+    finish(&mut s, "C", json!({"accepted":true}))?;
+    restart(&mut s)?;
+    let view = super::public("inspect", s.inspect("P", "simulation", true)?)?;
+    require!(view["nodes"]["P"]["review"]["author"] == "article");
+    let editions = s.editions("P");
+    let questions = s.step("P").questions;
+    require!(
+        editions.len() == 2
+            && questions.len() == 1
+            && questions[0].edition == Some(editions[1].version)
+            && editions[0].version < editions[1].version
+    );
+    Ok(())
+}
+
+fn nested_review() -> Result<(), String> {
+    let extra = r#"
+[operations."article@1"]
+kind="workflow"
+workflow="author"
+[operations."sign@1"]
+kind="workflow"
+workflow="sign"
+[operations."follow@1"]
+kind="external"
+argv=["follow"]
+inputs.subject={type="string"}
+inputs.issues={type="array"}
+outputs.accepted={type="boolean"}
+"#;
+    let author = r#"version=1
+outputs.text={from="write.text"}
+[[nodes]]
+id="write"
+uses="write@1"
+maxRepairs=1
+"#;
+    let sign = r#"version=1
+inputs=["text"]
+outputs.text={from="sign.subject"}
+[[nodes]]
+id="sign"
+uses="approve@1"
+inputs.subject={from="input.text"}
+inputs.question={value="Publish article?"}
+[[nodes]]
+id="copy"
+uses="publish@1"
+inputs.document={from="input.text"}
+after=["sign"]
+"#;
+    let graph = EARLY
+        .replacen(
+            "uses = \"write@1\"\nmaxRepairs = 1",
+            "uses = \"article@1\"",
+            1,
+        )
+        .replace(
+            "id = \"P\"",
+            r#"id="follow"
+uses="follow@1"
+check=true
+inputs.subject={from="A.text"}
+inputs.issues={rejections=["C"]}
+when={nonEmpty="issues"}
+
+[[nodes]]
+id="P""#,
+        )
+        .replace("after = [\"C\"]", "after = [\"follow\"]")
+        .replace("from = \"P.subject\"", "from = \"sign.text\"")
+        + r#"
+[[nodes]]
+id="sign"
+uses="sign@1"
+inputs.text={from="P.subject"}
+"#;
+    let plan = early_graph(
+        &format!("{EARLY_PROJECT}{extra}"),
+        &graph,
+        Map::from([
+            ("author".into(), author.into()),
+            ("sign".into(), sign.into()),
+        ]),
+    )?;
+    let mut s = early_start(plan, "A/write")?;
+    for id in ["U", "P"] {
+        decide(&mut s, id, Answer::Approve)?;
+    }
+    send(&mut s, Event::Wake)?;
+    let old = s.step("sign/sign").questions[0].id.clone();
+    let independent = s.state.material(&s.plan, "U.subject")?;
+    finish(&mut s, "D", json!({"accepted":false}))?;
+    require!(s.show(&old).is_none() && s.state.requests().is_empty());
+    require!(
+        s.state.material(&s.plan, "U.subject")? == independent
+            && s.state.latest("follow").is_none()
+    );
+    recheck_article(&mut s, false)?;
+    decide(&mut s, "P", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    restart(&mut s)?;
+    require!(s.step("sign/sign").questions.len() == 2 && s.step("U").questions.len() == 1);
+    decide(&mut s, "sign/sign", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    finish(&mut s, "sign/copy", json!({"out":"copy"}))?;
+    require!(action(&s, "E")?.inputs["document"] == s.state.material(&s.plan, "A/write.text")?);
+    Ok(())
+}
+
+fn publication(late: bool) -> Result<(), String> {
+    let graph = format!(
+        "{EARLY}{}",
+        r#"
+[[nodes]]
+id="receipt"
+uses="approve@1"
+inputs.subject={from="E.out"}
+inputs.question={value="Confirm receipt?"}
+"#
+    );
+    let (plan, publish, receipt) = if late {
+        (
+            early_graph(EARLY_PROJECT, &graph, Map::new())?,
+            "E",
+            "receipt",
+        )
+    } else {
+        let (outer, inner) = graph.split_once("id = \"E\"").unwrap();
+        let outer = format!("{outer}id='X'\nuses='wrap@1'\ninputs.document={{from='P.subject'}}");
+        let inner = format!("version=1\ninputs=['document']\n[[nodes]]\nid='E'{inner}")
+            .replace("P.subject", "input.document");
+        let project =
+            format!("{EARLY_PROJECT}\n[operations.'wrap@1']\nkind='workflow'\nworkflow='wrap'");
+        (
+            early_graph(&project, &outer, Map::from([("wrap".into(), inner)]))?,
+            "X/E",
+            "X/receipt",
+        )
+    };
+    let mut s = early_start(plan, "A")?;
+    decide(&mut s, "P", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    let published = action(&s, publish)?.clone();
+    if !late {
+        finish(&mut s, publish, json!({"out":"done"}))?;
+        decide(&mut s, receipt, Answer::Approve)?;
+    }
+    finish(&mut s, "D", json!({"accepted":false}))?;
+    if late {
+        finish(&mut s, publish, json!({"out":"done"}))?;
+    }
+    recheck_article(&mut s, true)?;
+    if late {
+        decide(&mut s, receipt, Answer::Approve)?;
+    }
+    restart(&mut s)?;
+    require!(
+        s.state
+            .material(&s.plan, &format!("{receipt}.subject"))?
+            .attempt_id
+            == Some(published.attempt_id)
+    );
+    require!(s.state.material(&s.plan, "A.text")? != published.inputs["document"]);
+    for id in ["U", "P"] {
+        decide(&mut s, id, Answer::Approve)?;
+    }
+    send(&mut s, Event::Wake)?;
+    require!(s.exit_code() == 0 && s.step(publish).attempts.len() == 1);
+    Ok(())
+}
+
+fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), String> {
+    let project = EARLY_PROJECT.replace(
+        "[operations.\"publish@1\"]\nkind = \"external\"\nargv = [\"/usr/bin/perl\", \"approval.pl\"]",
+        "[operations.'publish@1']\nkind='agent'\nexecutor='codex'\ninstruction='publish'",
+    );
+    let mut s = early_start(early_graph(&project, EARLY, Map::new())?, "A")?;
+    decide(&mut s, "P", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    respond(
+        &mut s,
+        "E",
+        Outcome::Blocked {
+            message: "page?".into(),
+        },
+    )?;
+    decide(&mut s, "E", Answer::Text("stale reply".into()))?;
+    send(&mut s, Event::Wake)?;
+    require!(action(&s, "E")?.session.is_some());
+    finish(&mut s, "D", json!({"accepted":false}))?;
+    let failed = matches!(outcome, Outcome::Failed { .. });
+    respond(&mut s, "E", outcome)?;
+    if failed {
+        resume(&mut s)?;
+        decide(&mut s, "E", Answer::Approve)?;
+    }
+    recheck_article(&mut s, change)?;
+    decide(&mut s, "P", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    restart(&mut s)?;
+    require!(s.step("E").attempts.len() == 2);
+    if change {
+        require!(s.state.dialogue_stop("E").is_some());
+    } else {
+        decide(&mut s, "E", Answer::Text("new reply".into()))?;
+        send(&mut s, Event::Wake)?;
+        let a = action(&s, "E")?;
+        require!(
+            !json!(a).to_string().contains("stale reply")
+                && matches!(&a.turn,Turn::Answer{answer,..} if answer=="new reply")
+        );
+    }
+    Ok(())
+}
+
+fn dialogue(late: bool, change: bool, answered: bool) -> Result<(), String> {
+    let graph = if late && change {
+        EARLY.replace(
+            "inputs.document = { from = \"P.subject\" }",
+            "inputs.document={from='A.text'}\nwhen={from='P.subject',eq='same'}",
+        )
+    } else {
+        EARLY.to_owned()
+    };
+    let plan = early_graph(
+        &format!("{EARLY_PROJECT}\n[resources]\nwriter=1"),
+        &graph
+            .replace("id = \"Z\"", "id = \"Z\"\nresources=['writer']")
+            .replace("id = \"E\"", "id = \"E\"\nresources=['writer']"),
+        Map::new(),
+    )?;
+    let mut s = early_start(plan, "A")?;
+    for id in ["U", "P"] {
+        decide(&mut s, id, Answer::Approve)?;
+    }
+    send(&mut s, Event::Wake)?;
+    let original = action(&s, "E")?.clone();
+    let blocked = Outcome::Blocked {
+        message: "Which page?".into(),
+    };
+    if !late {
+        respond(&mut s, "E", blocked.clone())?;
+        if answered {
+            decide(&mut s, "E", Answer::Text("old".into()))?;
+            // The undelivered reply holds the only resource needed for Z's repair.
+            let mut db = super::Memory::snapshot(&s);
+            s.apply(&mut db.journal(), "simulation", Event::Wake, s.time())?;
+            require!(s.state.reservation().is_some_and(|a| a.node_id == "E"));
+        }
+    }
+    finish(&mut s, "D", json!({"accepted":false}))?;
+    if late {
+        respond(&mut s, "E", blocked.clone())?;
+    }
+    action(&s, "Z")?;
+    restart(&mut s)?;
+    require!(
+        s.state.requests().is_empty()
+            && s.state.receipt(&original.attempt_id).unwrap().0 == &blocked
+    );
+    require!(s.step("E").questions.len() == usize::from(!late));
+    recheck_article(&mut s, change)?;
+    decide(&mut s, "P", Answer::Approve)?;
+    send(&mut s, Event::Wake)?;
+    restart(&mut s)?;
+    if change {
+        resume(&mut s)?;
+        let Some(crate::app::Status::Blocked { reason }) = s.state.status("E") else {
+            return Err("expected changed dialogue block".into());
+        };
+        require!(
+            ["1:E:1", "1:A:1", "1:A:2", "сверьте"]
+                .iter()
+                .all(|v| reason.contains(v))
+        );
+        require!(s.state.requests().is_empty() && s.step("E").attempts.len() == 1);
+    } else {
+        let questions = s.step("E").questions;
+        require!(
+            questions.len() == 1 + usize::from(!late)
+                && questions.last().unwrap().attempt.as_ref() == Some(&original.attempt_id)
+        );
+        require!(s.state.requests().values().any(|q| q.node_id == "E"
+            && q.message == "Which page?"
+            && q.inputs == original.inputs));
+        decide(&mut s, "E", Answer::Text("fresh".into()))?;
+        send(&mut s, Event::Wake)?;
+        require!(matches!(&action(&s,"E")?.turn, Turn::Answer{answer,..} if answer=="fresh"));
+    }
+    Ok(())
+}
+
 pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     if seed == 42 {
+        early_review(None, true)?;
+        early_review(None, false)?;
+        early_review(Some(Answer::Approve), true)?;
+        early_review(Some(Answer::Reject), false)?;
+        before_question()?;
+        nested_review()?;
+        publication(false)?;
+        interrupted_dialogue(
+            true,
+            Outcome::Failed {
+                message: "failed".into(),
+            },
+        )?;
+        publication(true)?;
+        for change in [false, true] {
+            interrupted_dialogue(
+                change,
+                Outcome::Lost {
+                    message: "lost".into(),
+                },
+            )?;
+            dialogue(false, change, false)?;
+            dialogue(true, change, false)?;
+        }
+        dialogue(false, false, true)?;
         recheck_rounds()?;
     }
     review_logs()?;
