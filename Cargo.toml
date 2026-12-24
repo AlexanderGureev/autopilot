@@ -1,6 +1,6 @@
 [package]
 name = "autopilot"
-version = "1.4.0"
+version = "1.5.0"
 description = "Local CLI for running TOML workflows with commands, AI agents and human approvals"
 license = "MIT"
 repository = "https://github.com/AlexanderGureev/autopilot"
