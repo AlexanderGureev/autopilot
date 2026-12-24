@@ -2,155 +2,172 @@ use crate::app::view::Job;
 use unicode_width::UnicodeWidthStr;
 
 use super::Browser;
+use super::actions::counted;
 use super::frame::*;
 use super::graph::Graph;
 use super::marks::SLOT;
 use super::pages::{Item, paint};
 use super::paint::*;
-use crate::app::Status;
+use super::voice::headline;
+use crate::app::steps::Source;
+use crate::app::{Map, Session, Status, WaitKind, WaitReason};
+
+const GAP: usize = 3;
+
+// The wall time of each task from its first step, frozen once it is done.
+pub(super) fn spans(s: &Session, now: u64) -> Map<(u64, u64)> {
+    let mut spans = Map::<(u64, u64)>::new();
+    for a in s.current_attempts() {
+        let end = a.end().unwrap_or(now);
+        spans
+            .entry(s.plan.job(&a.action.node_id).into())
+            .and_modify(|(from, to)| {
+                *from = (*from).min(a.start);
+                *to = (*to).max(end);
+            })
+            .or_insert((a.start, end));
+    }
+    spans
+}
 
 impl Frame<'_> {
-    pub(super) fn queue_counts(&self, line: &mut Line, total: usize) {
-        line.put(BOLD, &format!("Очередь · {total} {}", jobs_word(total)));
+    // A pause holds back new steps only. The issued ones still run, and a task
+    // that has not started simply stays in the queue.
+    pub(super) fn task_kind(&self, graph: &Graph, index: usize) -> Kind {
+        let started = |id: &String| self.s.state.latest(id).is_some();
+        match self.job(index).progress.kind {
+            Kind::Paused if self.live && !self.active(graph).is_empty() => Kind::Running,
+            Kind::Paused if !graph.steps.iter().any(started) => Kind::Waiting,
+            kind => kind,
+        }
+    }
 
-        for (kind, tone, name) in [
-            (Kind::Completed, GREEN, "готово"),
-            (Kind::Running, ORANGE, "в работе"),
-            (Kind::NeedsAttention, GOLD, "требуют внимания"),
-            (Kind::Failed, RED, "с ошибкой"),
-            (Kind::Paused, GOLD, "на паузе"),
-            (Kind::Cancelled, MUTED, "отменено"),
-            (Kind::Waiting, MUTED, "ждут"),
+    // What the tasks still need. The scale above already counts the done ones.
+    pub(super) fn facts(&self, graphs: &[Graph]) -> Vec<(&'static str, String)> {
+        let kinds: Vec<_> = (0..graphs.len())
+            .map(|i| self.task_kind(&graphs[i], i))
+            .collect();
+        let paused = if self.live {
+            "на паузе"
+        } else {
+            "остановлено"
+        };
+        let mut facts = Vec::new();
+        for (kind, one, many) in [
+            (Kind::NeedsAttention, "ждёт решения", "ждут решения"),
+            (Kind::Failed, "с ошибкой", "с ошибкой"),
+            (Kind::Running, "в работе", "в работе"),
+            (Kind::Paused, paused, paused),
+            (Kind::Waiting, "в очереди", "в очереди"),
+            (Kind::Cancelled, "отменено", "отменено"),
         ] {
-            let count = (0..total)
-                .filter(|&i| self.job(i).progress.kind == kind)
-                .count();
-
-            if count > 0
-                || self.canvas.width >= 60
-                    && matches!(kind, Kind::Completed | Kind::Running | Kind::Waiting)
-            {
-                let name = match (kind, count) {
-                    (Kind::Waiting, 1) => "ждёт",
-                    (Kind::NeedsAttention, 1) => "требует внимания",
-                    _ => name,
-                };
-                let item = format!("{count} {name}");
-                let gap = if self.canvas.width < 76 { 2 } else { 4 };
-                if line.left < item.width() + gap {
-                    continue;
-                }
-
-                line.spaces(gap);
-                line.put(if count > 0 { tone } else { MUTED }, &item);
+            let count = kinds.iter().filter(|k| **k == kind).count();
+            if count > 0 {
+                facts.push((
+                    progress(kind).0,
+                    format!("{count} {}", out_of(count, one, many)),
+                ));
             }
         }
+        facts
     }
 
-    pub(super) fn queue_bar(&self, line: &mut Line) {
-        let steps = &self.status.counts.steps;
-        let total = steps.total;
-        if total == 0 {
-            line.put(MUTED, "Нет шагов");
-            return;
-        }
-        let done = steps.ready();
-        let count = format!("{done} из {total} {}", steps_word(total));
-        let width = line.left.saturating_sub(count.width() + 3).min(44);
-
-        if total > 0 && width >= 8 {
-            let filled = width * done / total;
-            line.put(GREEN, &"━".repeat(filled));
-            line.put(FAINT, &"─".repeat(width - filled));
-            line.spaces(3);
-        }
-
-        line.put(BOLD, &count);
-    }
-
-    pub(super) fn task_heading(&self, graph: &Graph, index: usize) -> String {
-        let mut line = self.canvas.line();
-        line.spaces(2);
-        let workflow = self.job(index).workflow.as_str();
-        let meter = if line.left >= 58 { 20 } else { 7 }.min(line.left / 3);
-
-        line.cell(line.left.saturating_sub(meter + 2), |cell| {
-            cell.put(BLUE, &graph.id);
-            cell.spaces(2);
-            cell.put(BOLD, &graph.title);
-            if workflow != graph.title {
-                cell.put(FAINT, "  ·  ");
-                cell.put(MUTED, workflow);
-            }
-            cell.spaces(2);
-        });
-        line.spaces(2);
-        self.bar(&mut line, &graph.steps, true);
-
-        line.finish()
-    }
-
-    fn task_status(&self, job: &Job) -> (&'static str, String) {
-        let p = &job.progress;
-        let kind = p.kind;
-        let (tone, mark, name) = progress(kind);
-
-        if let Some(request) = p.request_id.as_deref() {
-            return (GOLD, format!("? Нужен ответ · {request}"));
-        }
-        if let Some(node) = p.node_id.as_deref()
-            && self.s.state.verifying(node)
-        {
-            return (GOLD, format!("! {node} · Повтор одобрен, нужна сверка"));
-        }
-        if kind == Kind::Waiting {
-            let text = p
-                .node_id
-                .as_ref()
-                .and_then(|node| self.status.waits.get(node)?.first())
-                .map_or_else(
-                    || {
-                        if self.queued() {
-                            "В очереди".into()
-                        } else {
-                            p.reason.clone().unwrap_or_default()
-                        }
-                    },
-                    |wait| self.wait_text(wait),
-                );
-            return (tone, format!("○ {text}"));
-        }
-
-        let mut text = format!("{mark} {name}");
-        if let Some(reason) = p.reason.as_deref() {
-            text.push_str(&format!(" · {reason}"));
-        }
-        (tone, text)
-    }
-
-    pub(super) fn wait_text(&self, wait: &crate::app::WaitReason) -> String {
+    pub(super) fn wait_text(&self, wait: &WaitReason, job: &str) -> String {
         let plan = &self.s.plan;
-        if wait.kind == crate::app::WaitKind::Dependency
+        if wait.kind == WaitKind::Dependency
             && let Some(node) = &wait.node_id
         {
             let task = plan.job(node);
-            if plan
-                .queue
-                .as_ref()
-                .and_then(|q| q.chains.get(task))
-                .is_some_and(|chain| &chain.deliver == node)
-            {
-                return format!("Ждёт доставки {task}");
-            }
-            return format!("Ждёт {node}");
+            return if plan.queue.is_some() && task != job {
+                format!("Ждёт {}", plan.task_key(task))
+            } else {
+                format!("Ждёт {}", label(self.s, node, Some(job)))
+            };
         }
         if let Some(resource) = &wait.name {
             return format!("Ждёт ресурс {resource}");
         }
-        if wait.kind == crate::app::WaitKind::MaxParallel {
-            "Ждёт свободного исполнителя".into()
-        } else {
-            wait.reason.clone()
+        match wait.kind {
+            WaitKind::MaxParallel => "Ждёт свободного исполнителя".into(),
+            WaitKind::Queued => "В очереди".into(),
+            _ => wait.reason.clone(),
+        }
+    }
+
+    // The scheduler names the nearest unfinished step, which can belong to a
+    // neighbour. The owner needs the tasks this one was declared to follow.
+    fn waiting(&self, job: &Job) -> String {
+        let done = |id: &str| {
+            let mut tasks = self.status.jobs.iter().chain(&self.status.audits);
+            tasks.any(|j| j.job_id == id && j.progress.kind == Kind::Completed)
+        };
+        let ahead: Vec<_> = job
+            .dependencies
+            .iter()
+            .chain(&job.after)
+            .filter(|id| !done(id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|id| self.s.plan.task_key(id))
+            .collect();
+        if !self.queued() && !ahead.is_empty() {
+            return format!("Ждёт {}", ahead.join(", "));
+        }
+
+        let p = &job.progress;
+        p.node_id
+            .as_ref()
+            .and_then(|node| self.status.waits.get(node)?.first())
+            // A long queue would repeat the same words on every row.
+            .filter(|wait| wait.kind != WaitKind::MaxParallel)
+            .map_or_else(
+                || "В очереди".into(),
+                |wait| self.wait_text(wait, &job.job_id),
+            )
+    }
+
+    fn current(&self, line: &mut Line, graph: &Graph, job: &Job, kind: Kind) {
+        let p = &job.progress;
+        let (tone, _, name) = match progress(kind) {
+            // The driver is gone together with the step it was running.
+            (tone, icon, _) if kind == Kind::Paused && !self.live => (tone, icon, "Прервано"),
+            other => other,
+        };
+        let step = p
+            .node_id
+            .as_deref()
+            .map(|id| label(self.s, id, Some(&graph.id)));
+        match (kind, step) {
+            (Kind::Completed, _) => {}
+            (Kind::Running, _) => {
+                let steps = self.active(graph);
+                for (i, id) in steps.iter().enumerate() {
+                    let name = label(self.s, id, Some(&graph.id));
+                    let who = actor(self.s, id, false);
+                    if i > 0 {
+                        line.spaces(GAP);
+                    }
+                    // Parallel steps without room for their names are counted.
+                    let rest = steps.len() - i;
+                    let more = if rest > 1 { GAP + 2 } else { 0 };
+                    if steps.len() > 1 && line.left < name.width() + SLOT + more {
+                        let text = match i {
+                            0 => counted(rest, ["шаг", "шага", "шагов"]),
+                            _ => format!("+{rest}"),
+                        };
+                        line.put(tone, &text);
+                        break;
+                    }
+                    if let Some(mark) = who.mark {
+                        mark.put(line, Some(self.tick), false);
+                    }
+                    line.put(tone, &name);
+                }
+            }
+            (Kind::Waiting, _) => line.put(tone, &self.waiting(job)),
+            _ if p.request_id.is_some() => line.put(tone, "Нужен ответ"),
+            (_, Some(step)) => line.put(tone, &format!("{name}  ·  {step}")),
+            _ => line.put(tone, name),
         }
     }
 
@@ -163,134 +180,202 @@ impl Frame<'_> {
             .collect()
     }
 
-    fn current(&self, line: &mut Line, graph: &Graph, job: &Job) {
-        if job.progress.kind != Kind::Running {
-            let (tone, text) = self.task_status(job);
-            line.put(tone, &text);
-            return;
-        }
-
-        let active = self.active(graph);
-        for (i, &id) in active.iter().enumerate() {
-            let name = label(self.s, id, Some(&graph.id));
-            let who = actor(self.s, id, false);
-            let icon = who.mark.filter(|_| line.left > name.width() + 4);
-            let width = name.width() + if icon.is_some() { SLOT } else { 0 };
-            let more = active.len() - i;
-
-            if i > 0 && line.left < 3 + width + usize::from(more > 1) * 4 {
-                line.put(MUTED, &format!("  +{more}"));
-                break;
-            }
-            if i > 0 {
-                line.put(MUTED, " + ");
-            }
-            let reserve = if more > 1 { 4 } else { 0 };
-            line.cell(width.min(line.left.saturating_sub(reserve)), |cell| {
-                if let Some(icon) = icon {
-                    icon.put(cell, Some(self.tick), false);
-                }
-                cell.put(ORANGE, &name);
-            });
+    fn icon(&self, kind: Kind, asked: bool) -> (&'static str, &'static str) {
+        let (tone, mark, _) = progress(kind);
+        match kind {
+            _ if asked => (tone, "?"),
+            Kind::Running => (tone, spinner(self.tick)),
+            _ => (tone, mark),
         }
     }
 
-    fn task_panel(&self, graph: &Graph, index: usize, height: usize) -> Vec<String> {
-        let job = self.job(index);
-        let mut lines = vec![self.task_heading(graph, index)];
-        let mut context = self.canvas.line();
-        context.spaces(2);
-
-        if let Some(g) = job.generation {
-            context.put(MUTED, &format!("Поколение {g}  "));
-        }
-        for (name, text) in [
-            (
-                "После",
-                job.dependencies
+    // The rest of the route in graph order. Parallel steps share a stage.
+    fn ahead(&self, graph: &Graph) -> String {
+        let mut levels = Map::<usize>::new();
+        let mut stages: Vec<Vec<String>> = Vec::new();
+        for row in &graph.rows {
+            let level = row.incoming.iter().filter_map(|id| levels.get(id)).max();
+            let level = level.copied().unwrap_or_default();
+            let left = matches!(
+                self.s.state.status(&row.id),
+                None | Some(Status::Waiting | Status::Held { .. })
+            );
+            let shown = left
+                && !graph
+                    .rows
                     .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
-            ("Аудит", job.group.as_deref().unwrap_or_default().join(", ")),
-        ] {
-            if text.is_empty() {
-                continue;
-            }
-            context.put(MUTED, &format!("{name}  "));
-            context.put(PLAIN, &text);
-            context.spaces(4);
-        }
-        if context.left + 2 < self.canvas.width {
-            lines.push(context.finish());
-        }
+                    .any(|r| self.s.plan.nodes[&r.id].parent.as_ref() == Some(&row.id))
+                && self.s.plan.service(&row.id).is_none();
 
-        if job.progress.kind != Kind::Running {
-            let (tone, text) = self.task_status(job);
-            let mut status = self.canvas.line();
-            status.spaces(2);
-            status.put(tone, &text);
-            lines.push(status.finish());
+            levels.insert(row.id.clone(), level + usize::from(shown));
+            if shown {
+                stages.resize(stages.len().max(level + 1), Vec::new());
+                stages[level].push(label(self.s, &row.id, Some(&graph.id)));
+            }
+        }
+        stages
+            .iter()
+            .map(|names| names.join(" + "))
+            .collect::<Vec<_>>()
+            .join("  →  ")
+    }
+
+    // What the selected task is busy with, or what it asks the owner.
+    fn task_panel(&self, graph: &Graph, index: usize, height: usize) -> Vec<String> {
+        let c = self.canvas;
+        let job = self.job(index);
+        let p = &job.progress;
+        let mut lines = Vec::new();
+
+        if let Some(q) = p
+            .request_id
+            .as_ref()
+            .and_then(|id| self.s.state.requests().get(id))
+        {
+            lines.extend(clipped(&q.message, PLAIN, c, height));
+        } else if matches!(p.kind, Kind::Failed | Kind::NeedsAttention) {
+            let why = p
+                .node_id
+                .as_deref()
+                .and_then(|id| reason(self.s, id))
+                .or(p.reason.as_deref())
+                .unwrap_or_default();
+            lines.extend(clipped(why, PLAIN, c, height));
+        } else if p.kind == Kind::Completed {
+            if let Some(text) = self.report(graph) {
+                lines.extend(clipped(&text, PLAIN, c, height.saturating_sub(2)));
+            }
+            if let Some(sha) = job.accepted.as_ref().and_then(|v| v.candidate_sha.as_ref()) {
+                lines.push(String::new());
+                let mut line = c.line();
+                line.spaces(2);
+                line.put(MUTED, "Коммит  ");
+                line.put(PLAIN, &format!("{sha:.8}"));
+                lines.push(line.finish());
+            }
+            return lines;
         }
 
         let active = self.active(graph);
-        let mut following = Vec::new();
-        for (i, &id) in active.iter().enumerate() {
-            let mut line = self.canvas.line();
+        let names: Vec<_> = active
+            .iter()
+            .map(|id| label(self.s, id, Some(&graph.id)))
+            .collect();
+        let width = names.iter().map(|n| n.width()).max().unwrap_or_default();
+        let times: Vec<_> = active.iter().map(|id| self.time(id)).collect();
+        let clock = times.iter().map(|t| t.width()).max().unwrap_or_default();
+        for (&id, name) in active.iter().zip(&names).take(height.saturating_sub(2)) {
+            let mut line = c.line();
             line.spaces(2);
-            if lines.len() + 1 == height && i + 1 < active.len() {
-                line.put(
-                    MUTED,
-                    &format!("Ещё {} · Enter откроет граф", active.len() - i),
-                );
-                lines.push(line.finish());
-                break;
-            }
-
             let who = actor(self.s, id, false);
-            let (tone, mark, text) = state(self.s, id, self.live, self.tick);
-            let status = if line.left < 52 {
-                format!("  {mark} {}", self.time(id))
-            } else {
-                format!("  {mark} {text}   {}", self.time(id))
-            };
-            line.sides(&[(tone, &status)], |left| {
-                left.cell((left.left / 2).min(22), |cell| {
-                    who.put(cell, true, Some(self.tick))
-                });
-                left.spaces(2);
-                left.put(PLAIN, &label(self.s, id, Some(&graph.id)));
-            });
-            lines.push(line.finish());
-
-            if let Some(row) = graph.rows.iter().find(|r| r.id == id) {
-                for next in &row.outgoing {
-                    if !following.contains(next) {
-                        following.push(next.clone());
-                    }
-                }
+            match who.mark {
+                Some(mark) => mark.put(&mut line, Some(self.tick), false),
+                None => line.column(SLOT, ORANGE, spinner(self.tick)),
             }
+            line.column(width.min(24), PLAIN, name);
+            line.spaces(GAP);
+            line.column(clock, MUTED, &self.time(id));
+            line.spaces(GAP);
+            let words = self.voices.latest(id).or_else(|| {
+                let step = &self.s.plan.definitions[&self.s.plan.nodes[id].uses];
+                step.description.as_deref().and_then(headline)
+            });
+            line.put(PLAIN, &words.unwrap_or_default());
+            lines.push(line.finish());
         }
-
-        if !following.is_empty() {
-            let mut line = self.canvas.line();
-            line.spaces(2);
-            line.put(MUTED, "Далее  ");
-            let names = following
-                .iter()
-                .map(|id| label(self.s, id, Some(&graph.id)))
-                .collect::<Vec<_>>();
-            line.put(PLAIN, &names.join(", "));
+        for (check, text) in active.iter().flat_map(|id| notes(self.s, id)) {
+            let mut line = c.line();
+            line.spaces(2 + SLOT);
+            line.put(MUTED, "Замечания ");
+            line.put(MUTED, &label(self.s, check, Some(&graph.id)));
+            line.spaces(GAP);
+            line.put(PLAIN, &headline(text).unwrap_or_default());
             lines.push(line.finish());
         }
 
+        let ahead = self.ahead(graph);
+        if !ahead.is_empty() && (lines.is_empty() || lines.len() + 2 <= height) {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            let mut line = c.line();
+            line.spaces(2);
+            line.put(MUTED, "Дальше  ");
+            line.put(MUTED, &ahead);
+            lines.push(line.finish());
+        }
         lines.truncate(height);
         lines
     }
+
+    // The author's own summary. Checks only confirm it.
+    fn report(&self, graph: &Graph) -> Option<String> {
+        let attempts: Vec<_> = self.s.current_attempts().collect();
+        attempts.iter().rev().find_map(|a| {
+            let id = &a.action.node_id;
+            let author = matches!(a.source, Source::Agent(_))
+                && graph.steps.contains(id)
+                && !self.s.plan.nodes[id].check;
+            author.then(|| a.agent_message().and_then(headline))?
+        })
+    }
+
+    // A rule that opens the panel and names what the panel is about.
+    pub(super) fn rule(&self, right: &str, fill: impl FnOnce(&mut Line)) -> String {
+        let mut line = self.canvas.line();
+        line.spaces(2);
+        line.put(FAINT, "── ");
+        fill(&mut line);
+        line.spaces(1);
+        let tail = if right.is_empty() {
+            0
+        } else {
+            right.width() + 4
+        };
+        line.put(FAINT, &"─".repeat(line.left.saturating_sub(tail)));
+        if tail > 0 {
+            line.put(MUTED, &format!(" {right} "));
+            line.put(FAINT, &"─".repeat(line.left));
+        }
+        line.finish()
+    }
+}
+
+pub(super) fn clipped(text: &str, style: &'static str, c: Canvas, limit: usize) -> Vec<String> {
+    let mut rows = paint(&[Item::Text(style, text.trim().into())], c);
+    rows.retain(|row| !row.trim().is_empty());
+    if rows.len() > limit.max(1) {
+        rows.truncate(limit.max(1));
+        if let Some(last) = rows.last_mut() {
+            last.push('…');
+        }
+    }
+    rows
 }
 
 impl Browser {
+    // Until the owner picks a task, the list follows the work: a question or a
+    // failure first, then the running task. A task in progress keeps its place.
+    pub(super) fn locate(&mut self, frame: &crate::app::view::Summary) {
+        if !self.track || self.graphs.is_empty() {
+            return;
+        }
+        let kind = |i| job(frame, i).progress.kind;
+        let busy = |k| matches!(k, Kind::NeedsAttention | Kind::Failed | Kind::Running);
+        if !self.selected.is_empty() && busy(kind(self.task)) {
+            return;
+        }
+
+        let find = |wanted: &[Kind]| (0..self.graphs.len()).find(|&i| wanted.contains(&kind(i)));
+        let next = find(&[Kind::NeedsAttention, Kind::Failed])
+            .or_else(|| find(&[Kind::Running, Kind::Paused]))
+            .or_else(|| find(&[Kind::Waiting]))
+            .unwrap_or(self.task);
+        if next != self.task {
+            self.select_task(next);
+        }
+    }
+
     pub(super) fn queue_lines(&mut self, frame: &Frame, height: usize) -> Vec<String> {
         let c = frame.canvas;
         let Some(selected) = self.graphs.get(self.task) else {
@@ -308,124 +393,135 @@ impl Browser {
             return paint(&[Item::Text(MUTED, text)], c);
         };
 
-        let mut lines = Vec::new();
-        let id_width = self
-            .graphs
-            .iter()
-            .map(|g| g.id.width())
-            .max()
-            .unwrap()
-            .max(2)
-            + 2;
-        let available = c.width.saturating_sub(4 + id_width);
-        // Save space for the current steps first. Narrow terminals keep
-        // the numeric progress and show the workflow in the selected panel.
-        let workflow = if available >= 86 {
-            (0..self.graphs.len())
-                .map(|i| frame.job(i).workflow.as_str().width())
-                .max()
-                .unwrap()
-                .clamp(8, (available - 78).min(24))
-                + 2
+        let widest = |text: fn(&Graph) -> &str| {
+            let widths = self.graphs.iter().map(|g| text(g).width());
+            widths.max().unwrap_or_default()
+        };
+        let id = widest(|g| &g.key).clamp(2, 16);
+        let now = if frame.live {
+            frame.now
         } else {
-            0
+            frame.s.time()
         };
-        let meter = match available {
-            0..=27 => 0,
-            28..=75 => 7,
-            _ => 21,
+        let spans = spans(frame.s, now);
+        let time = |i: usize| {
+            let (from, to) = spans.get(&self.graphs[i].id)?;
+            let done = frame.job(i).progress.kind == Kind::Completed;
+            Some(elapsed(
+                if done { *to } else { now.max(*to) }.saturating_sub(*from),
+            ))
         };
-        let name = ((available - meter - workflow) * 3 / 7).min(36);
+        let times: Vec<_> = (0..self.graphs.len()).map(time).collect();
+        let longest = times.iter().flatten().map(|t| t.width()).max();
+        let longest = longest.unwrap_or_default();
+        let steps = self.graphs.iter().map(|g| meter_width(g.steps.len()));
+        let bars = steps.max().unwrap_or_default();
+        // The current step matters more than a long name or a detailed scale.
+        let room = c.width.saturating_sub(5 + id + 2);
+        let (meter, clock) = match room {
+            0..=33 => (0, 0),
+            34..=57 => (5, 0),
+            _ if room < bars + 46 => (5, longest),
+            _ => (bars, longest),
+        };
+        let taken = [meter, clock]
+            .into_iter()
+            .filter(|n| *n > 0)
+            .map(|n| n + GAP);
+        let name = widest(|g| &g.title)
+            .min(room.saturating_sub(taken.sum::<usize>() + GAP) * 3 / 5)
+            .clamp(1, 40);
 
-        if height >= 5 {
-            let mut head = c.line();
-            head.spaces(4);
-            head.column(id_width, FAINT, "ID");
-            head.column(name, FAINT, "ЗАДАЧА");
-            head.column(workflow, FAINT, "WORKFLOW");
-            head.column(meter, FAINT, "ШАГИ");
-            head.put(
-                FAINT,
-                if head.left < 17 {
-                    "СЕЙЧАС"
-                } else {
-                    "СЕЙЧАС / ОЖИДАНИЕ"
-                },
-            );
-            lines.push(head.finish());
-        }
-
-        let panel = if height >= 10 { 6 } else { 0 };
-        let room = height.saturating_sub(lines.len() + panel);
-        let spaced = room >= self.graphs.len() * 2;
-        let count = if spaced { self.graphs.len() } else { room };
+        let total = self.graphs.len();
+        let limit = match height {
+            0..=9 => 0,
+            10..=15 => 3,
+            _ => 4,
+        };
+        let panel = if limit > 0 { limit + 3 } else { 0 };
+        let room = height.saturating_sub(panel);
+        let spaced = room + 1 >= total * 2;
+        let count = if spaced { total } else { room.min(total) };
         self.queue_scroll = self
             .queue_scroll
             .min(self.task)
             .max((self.task + 1).saturating_sub(count))
-            .min(self.graphs.len().saturating_sub(count));
+            .min(total.saturating_sub(count));
 
-        for (i, graph) in self
-            .graphs
-            .iter()
-            .enumerate()
-            .skip(self.queue_scroll)
-            .take(count)
-        {
+        let mut lines = Vec::new();
+        let rows = self.graphs.iter().enumerate();
+        for (i, graph) in rows.skip(self.queue_scroll).take(count) {
             let selected = i == self.task;
             let job = frame.job(i);
-            let quiet = job.progress.kind == Kind::Completed;
-            let mut line = c.line();
-            line.put(STRONG, if selected { "  › " } else { "    " });
-            line.column(id_width, if selected { BLUE } else { MUTED }, &graph.id);
-            let style = if selected {
-                BOLD
-            } else if quiet {
-                MUTED
-            } else {
-                PLAIN
-            };
-            line.cell(name.saturating_sub(1), |cell| {
-                cell.put(style, &graph.title);
-                if let Some(source) = &job.source
-                    && cell.left > 4
-                {
-                    cell.put(FAINT, " · ");
-                    cell.put(MUTED, &source.key);
-                }
-            });
-            line.spaces(1);
+            let kind = frame.task_kind(graph, i);
+            let started = times[i].is_some();
+            let quiet = matches!(kind, Kind::Completed | Kind::Waiting | Kind::Cancelled);
+            let (tone, mark) = frame.icon(kind, job.progress.request_id.is_some());
 
-            if workflow > 0 {
-                line.column(workflow - 2, MUTED, job.workflow.as_str());
-                line.spaces(2);
-            }
-            if meter > 0 {
-                line.cell(meter - 2, |cell| frame.bar(cell, &graph.steps, true));
-                line.spaces(2);
-            }
-
-            frame.current(&mut line, graph, job);
-            lines.push(line.finish());
-            if spaced {
+            if spaced && !lines.is_empty() {
                 lines.push(String::new());
             }
+            let mut line = c.line();
+            line.put(STRONG, if selected { "› " } else { "  " });
+            line.put(tone, mark);
+            line.spaces(2);
+            line.column(id, MUTED, &graph.key);
+            line.spaces(2);
+            let style = match (selected, quiet) {
+                (true, _) => BOLD,
+                (_, true) => MUTED,
+                _ => PLAIN,
+            };
+            line.column(name, style, &graph.title);
+
+            if meter > 0 {
+                line.spaces(GAP);
+                line.cell(meter, |cell| {
+                    if meter < bars {
+                        let n = frame.s.step_counts(&graph.steps);
+                        cell.put(MUTED, &format!("{}/{}", n.ready(), n.total));
+                    } else if started && kind != Kind::Completed {
+                        frame.meter(cell, &graph.steps);
+                    }
+                });
+            }
+            if clock > 0 {
+                line.spaces(GAP);
+                line.column(clock, MUTED, times[i].as_deref().unwrap_or_default());
+            }
+            line.spaces(GAP);
+            frame.current(&mut line, graph, job, kind);
+            lines.push(line.finish());
         }
 
         if panel > 0 {
-            let mut rule = c.line();
-            rule.spaces(2);
-            if self.graphs.len() > count {
-                rule.put(
-                    MUTED,
-                    &format!("{} / {}  ", self.task + 1, self.graphs.len()),
-                );
+            let body = frame.task_panel(selected, self.task, limit);
+            if !body.is_empty() {
+                lines.push(String::new());
+                let place = if count < total {
+                    format!("{} из {total}", self.task + 1)
+                } else {
+                    String::new()
+                };
+                lines.push(frame.rule(&place, |line| {
+                    line.put(MUTED, &selected.key);
+                    line.spaces(2);
+                    line.put(BOLD, &selected.title);
+                }));
+                lines.push(String::new());
+                lines.extend(body);
             }
-            rule.put(FAINT, &"─".repeat(rule.left));
-            lines.push(rule.finish());
-            lines.extend(frame.task_panel(selected, self.task, panel - 1));
         }
 
         lines
+    }
+}
+
+// One dash per step while they fit, then a scale of a constant width.
+pub(super) fn meter_width(steps: usize) -> usize {
+    if steps <= 12 {
+        (2 * steps).saturating_sub(1)
+    } else {
+        23
     }
 }

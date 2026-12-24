@@ -2,7 +2,7 @@
 // original invocation, including the shell's quoting and environment.
 pub(super) fn tool(text: &str) -> String {
     let Some(command) = text.strip_prefix("$ ") else {
-        return excerpt(text, false);
+        return excerpt(text);
     };
     let words = shlex::split(command);
     let mut body = match words.as_deref() {
@@ -20,7 +20,7 @@ pub(super) fn tool(text: &str) -> String {
     while let Some(rest) = after_assignments(body) {
         body = rest;
     }
-    format!("$ {}", excerpt(body, false))
+    format!("$ {}", excerpt(body))
 }
 
 // Skip only a complete leading group of simple assignments followed by
@@ -54,10 +54,6 @@ fn after_assignments(script: &str) -> Option<&str> {
     (!vars.is_empty() && vars.iter().all(assignment)).then_some(rest)
 }
 
-pub(super) fn result(text: &str) -> String {
-    excerpt(text, true)
-}
-
 // Keep the first paragraph of a long report visible next to the verdict.
 // The complete Markdown stays available in the expanded transcript.
 pub(super) fn message(text: &str) -> String {
@@ -73,30 +69,17 @@ pub(super) fn message(text: &str) -> String {
     format!("{}…  [Enter — полностью]", text[..stop].trim_end())
 }
 
-fn excerpt(text: &str, tail: bool) -> String {
+fn excerpt(text: &str) -> String {
     const LIMIT: usize = 96;
     let mut lines = text.trim_end().split('\n');
-    let line = if tail {
-        lines.next_back()
-    } else {
-        lines.next()
-    }
-    .unwrap_or_default();
+    let line = lines.next().unwrap_or_default();
     let hidden = lines.count();
-    let short = if tail {
-        line.char_indices()
-            .rev()
-            .nth(LIMIT)
-            .map(|(i, c)| format!("…{}", &line[i + c.len_utf8()..]))
-    } else {
-        line.char_indices()
-            .nth(LIMIT)
-            .map(|(i, _)| format!("{}…", &line[..i]))
+    let mut short = match line.char_indices().nth(LIMIT) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_owned(),
     };
-    let short = short.unwrap_or_else(|| line.to_owned());
-    match (hidden, tail) {
-        (0, _) => short,
-        (_, true) => format!("… {hidden} стр. · {short}"),
-        (_, false) => format!("{short}  … +{hidden} стр."),
+    if hidden > 0 {
+        short.push_str(&format!("  … +{hidden} стр."));
     }
+    short
 }

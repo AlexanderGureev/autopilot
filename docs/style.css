@@ -583,8 +583,6 @@ pre strong { color: #fff3db; font-weight: 500; }
 .bell[data-on=true] { animation: landed .9s var(--out); }
 .bell.hot { background: #ff602e30; box-shadow: 0 0 0 3px #ff602e30; }
 .file::before { content: "◇"; color: var(--orange); font-size: 1.3em; }
-.branch { display: flex; align-items: center; gap: 7px; color: var(--ash); }
-.branch svg { width: 15px; height: 15px; }
 
 /* The graph the agent wrote. Tokens are tasks: several sit in one step, one task
    splits across the parallel checks and meets again before the tests. */
@@ -639,7 +637,7 @@ pre strong { color: #fff3db; font-weight: 500; }
 
 /* The queue: one row per task, with the same graph in miniature. */
 .jobs { flex: none; display: grid; gap: 2px; padding: 8px 22px 12px; border-top: 1px solid var(--edge); }
-.job { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.25fr); gap: 16px; align-items: center; min-height: 39px; transition: opacity .5s; }
+.job { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center; min-height: 39px; transition: opacity .5s; }
 .live .job[data-on=false] { opacity: 0; }
 .task { display: flex; align-items: baseline; gap: 10px; min-width: 0; font-size: 14px; letter-spacing: -.015em; color: var(--paper); border-radius: 6px; transition: background-color .3s, box-shadow .3s; }
 .task > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -649,7 +647,6 @@ pre strong { color: #fff3db; font-weight: 500; }
 .trail i, .duo i { display: block; width: 18px; height: 8px; border-radius: 2px; background: #2a2724; transition: background-color .4s, box-shadow .4s; }
 .duo { display: grid; gap: 2px; }
 .duo i { height: 3px; }
-.say { overflow: hidden; font: 12px var(--mono); color: var(--dim); white-space: nowrap; text-overflow: ellipsis; }
 
 .board-foot {
   display: flex;
@@ -833,7 +830,7 @@ pre strong { color: #fff3db; font-weight: 500; }
 :is(.tty, .tui) .c { color: #d7875f; }
 :is(.tty, .tui) .k { color: #ffd75f; }
 :is(.tty, .tui) .gl { display: inline-block; width: 1ch; text-align: center; }
-.tty .px { display: inline-block; width: 1ch; height: var(--lh); vertical-align: top; background: linear-gradient(var(--t) 50%, var(--b) 50%); }
+.tty .px { display: inline-block; width: calc(1ch + 1px); margin-right: -1px; height: var(--lh); vertical-align: top; background: linear-gradient(var(--t) 50%, var(--b) 50%); }
 :is(.tty, .tui) .bx { display: inline-block; width: 1ch; height: var(--lh); vertical-align: top; background-repeat: no-repeat; --line: linear-gradient(currentColor, currentColor); }
 :is(.tty, .tui) .bx.b-h1 { background-image: var(--line); background-size: 100% 1px; background-position: 0 50%; }
 :is(.tty, .tui) .bx.b-h2 { background-image: var(--line); background-size: 100% max(2px, .16em); background-position: 0 50%; }
@@ -856,7 +853,7 @@ pre strong { color: #fff3db; font-weight: 500; }
   top: -26px;
   right: -22px;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 12px;
   align-items: start;
   width: min(370px, 90%);
@@ -877,7 +874,7 @@ pre strong { color: #fff3db; font-weight: 500; }
 .toast img { width: 36px; height: 36px; border-radius: 9px; background: #0c0b0b; padding: 5px; }
 .toast b { display: block; font-size: 14px; font-weight: 650; letter-spacing: -.01em; }
 .toast p { display: -webkit-box; margin-top: 2px; overflow: hidden; font-size: 13px; line-height: 1.35; color: #dcdbe2; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
-.toast time { font-size: 12px; color: #a9a8b0; }
+.toast time { position: absolute; top: 14px; right: 14px; font-size: 12px; color: #a9a8b0; }
 
 /* Manifesto: while you read, the same chain is drawn as manual work; the answer automates it. */
 .glue { height: 215svh; }
@@ -1008,9 +1005,6 @@ pre strong { color: #fff3db; font-weight: 500; }
 .files button[aria-selected=true] { color: var(--paper); background: #ffffff05; }
 .files button[aria-selected=true]::after { transform: none; }
 .bench-actions { display: flex; align-items: center; gap: 14px; padding-inline: 14px; }
-.views { display: flex; padding: 3px; border-radius: 8px; background: #1a1816; }
-.views button { padding: 7px 12px; border-radius: 6px; font: 12px var(--mono); color: var(--dim); }
-.views button[aria-pressed=true] { background: #2c2825; color: var(--paper); }
 .run {
   display: flex;
   align-items: center;
@@ -1116,28 +1110,7 @@ pre strong { color: #fff3db; font-weight: 500; }
 .graph .packet { fill: var(--orange); stroke: #ffd2b0; stroke-width: 1; filter: drop-shadow(0 0 6px #ff6a2a); }
 .graph .packet.note { fill: var(--bad); stroke: #ffc0c6; filter: drop-shadow(0 0 6px #ff3d55); }
 .graph .spark { fill: #ffd8b8; stroke: none; }
-.graph .group { fill: #ffffff03; stroke: #3b3531; stroke-dasharray: 3 5; }
-.graph .group-label { font: 10px var(--mono); fill: #7b726b; stroke: none; letter-spacing: .06em; }
 
-.plan-out {
-  position: absolute;
-  inset: 0;
-  padding: 22px 26px;
-  overflow: auto;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: #cdbfb3;
-  background: #0b0a09;
-  white-space: pre;
-  scrollbar-width: thin;
-  scrollbar-color: #2e2a27 transparent;
-}
-.plan-out b { color: var(--paper); font-weight: 600; }
-.plan-out em { color: #ffcb96; font-style: normal; }
-.plan-out i { color: var(--dim); font-style: normal; }
-.plan-out .err { color: var(--bad); }
-
-.reading .legend, .reading .ask-pop { visibility: hidden; }
 .legend {
   position: absolute;
   left: 18px;
@@ -1187,6 +1160,7 @@ pre strong { color: #fff3db; font-weight: 500; }
 .log li { display: grid; grid-template-columns: 4.5em 9em 1fr; gap: 10px; white-space: nowrap; animation: logline .5s var(--out); }
 .log li b { color: var(--paper); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .log li i { font-style: normal; overflow: hidden; text-overflow: ellipsis; }
+.log li span + i { grid-column: 2 / -1; }
 .log .ok { color: var(--ok); }
 .log .bad { color: var(--bad); }
 .log .ask { color: var(--ask); }
@@ -1391,8 +1365,10 @@ pre strong { color: #fff3db; font-weight: 500; }
 .screenful kbd::before { content: "❯ "; color: var(--orange); }
 .screenful kbd b { color: #ff794b; font-weight: 520; }
 .screenful samp { font: inherit; }
-.screenful u { text-decoration: none; color: var(--paper); }
-.screenful ins { text-decoration: none; color: var(--ok); }
+.script :is(kbd, samp) { font: inherit; }
+.script samp::before { content: "\A❯ " attr(data-run); color: var(--paper); }
+:is(.screenful, .script) u { text-decoration: none; color: var(--paper); }
+:is(.screenful, .script) ins { text-decoration: none; color: var(--ok); }
 .screenful em { font-style: italic; color: #5f5852; }
 .screenful .caret { display: inline-block; width: .55em; height: 1.16em; margin-left: .15em; vertical-align: -.2em; background: var(--orange); animation: blink 1.1s steps(1) infinite; }
 .screenful .typing .caret { animation: none; }
@@ -1704,12 +1680,11 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
   .ops-pair .op b { grid-column: 2; font-size: 12px; }
   .ops-pair .op small { display: none; }
   .jobs { padding: 6px 14px 10px; }
-  .job { grid-template-columns: minmax(0, 1fr) auto minmax(0, .75fr); gap: 10px; min-height: 34px; }
+  .job { gap: 10px; min-height: 34px; }
   .task { font-size: 12.5px; gap: 7px; }
   .task small { font-size: 9.5px; }
   .trail { gap: 3px; }
   .trail i, .duo i { width: 12px; }
-  .say { font-size: 10.5px; }
   .board-foot { flex-wrap: wrap; gap: 6px 14px; padding: 12px 14px; font-size: 11px; }
   .handoff { height: 34px; font-size: 12.5px; }
   .bell { margin-right: 10px; padding: 4px 6px; font-size: 0; gap: 0; }

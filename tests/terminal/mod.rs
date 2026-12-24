@@ -157,8 +157,6 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     let before = dir.cli(&["status", "--workflow", "delay"], 0);
     let run = before["runId"].as_str().unwrap();
     assert_eq!(before["data"]["attention"], json!([]));
-    auto.input.write_all(b"f\r").unwrap();
-    auto.expect("invalidResponse");
     auto.input.write_all(b"q").unwrap();
     auto.expect(&format!("ap watch --run {run}"));
     auto.finish(0);
@@ -239,18 +237,19 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     watch.input.write_all(b"R").unwrap();
     watch.expect("Продолжить запуск и повторить шаг");
     watch.input.write_all(b"\r").unwrap();
-    watch.expect("RESUME");
+    // The footer tells that q and Ctrl+C now address the driver.
+    watch.expect("В фон");
     until(|| {
         let s = status();
         s["attention"].as_array().unwrap().len() == 1 && s["running"] == json!([])
     });
     assert_eq!(status()["attention"][0]["nodeId"], "right");
     watch.input.write_all(b"\r").unwrap();
-    watch.expect("2/2 · codex");
+    watch.expect("попытка 2 из 2");
     watch.input.write_all(b"[").unwrap();
-    watch.expect("1/2 · codex");
+    watch.expect("попытка 1 из 2");
     watch.input.write_all(b"]").unwrap();
-    watch.expect("2/2 · codex");
+    watch.expect("попытка 2 из 2");
     let p = dir.cli(&["retry", "right", "--run", id], 3);
     let token = p["data"]["confirmation"].as_str().unwrap();
     let args = ["retry", "right", "--run", id, "--confirm", token, "--json"];
@@ -286,7 +285,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
         screen.input.write_all(b"R").unwrap();
         screen.expect("Повтор агента");
         screen.input.write_all(b"\r").unwrap();
-        if !screen.expect("RESUME").contains("Готово") {
+        if !screen.expect("В фон").contains("Готово") {
             screen.expect("Готово");
         }
         if detach {
@@ -309,7 +308,7 @@ pub(super) fn outside(dir: &Sandbox, id: &str) {
         &["watch", "--run", id],
         &dir.home.path().join("observer"),
     );
-    screen.expect("Сессия");
+    screen.expect("Открыть");
     screen.input.write_all(b"Rp").unwrap();
     screen.expect("Только чтение");
     screen.input.write_all(b"q").unwrap();
@@ -347,18 +346,18 @@ print encode_json({status=>"completed",message=>"done",outputs=>$out});
     let v1 = first["data"][0]["revision"].as_str().unwrap();
     let other = first["data"][1]["requestId"].as_str().unwrap();
     let mut watch = Terminal::open(&dir, &["watch", "--run", id]);
-    watch.expect("WATCH");
+    watch.expect("Выход");
     watch.input.write_all(b"?").unwrap();
     let original = watch.expect("A edition 1");
     assert!(original.contains(v1), "{original}");
     watch.input.write_all(b"a").unwrap();
-    watch.expect(&format!("answer {old} --approve"));
+    watch.expect(&format!("Одобрить версию {v1}?"));
     // Keep another observer on Q1 across both updates. Its pending Enter
     // may be handled against the old snapshot or after a skipped frame.
     let mut behind = Terminal::open(&dir, &["watch", "--run", id]);
-    behind.expect("WATCH");
+    behind.expect("Выход");
     behind.input.write_all(b"?a").unwrap();
-    behind.expect(&format!("answer {old} --approve"));
+    behind.expect(&format!("Одобрить версию {v1}?"));
     let pid = super::Pid::from_raw(behind.child.id() as i32);
     super::kill(pid, super::Signal::SIGSTOP).unwrap();
 
@@ -485,41 +484,27 @@ print encode_json($request->{answer} eq "ready"
 
     let mut run = Terminal::open(dir, &["run", "--workflow", "feature"]);
     let screen = run.expect("Review now?");
-    assert!(screen.contains("Autopilot") && screen.contains("RUN"));
-    assert!(screen.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
+    assert!(screen.contains("Стоп") && screen.contains("В фон"));
     assert!(screen.contains("├─╮") && screen.contains("├─╯"));
-    assert!(screen.contains("/usr/bin/perl") && !screen.contains("history"));
+    assert!(screen.contains("perl") && !screen.contains("history"));
 
     let mut watch = Terminal::open(dir, &["watch", "--workflow", "feature"]);
     let view = watch.expect("Review now?");
-    assert!(view.contains("WATCH") && view.contains("review"));
-    // The first screen should fit the fork, join and pending question.
-    // A captured CLI plan cannot show live state or switch detail levels.
-    watch.input.write_all(b"f").unwrap();
-    let plan = watch.expect("Прокрутка");
+    assert!(view.contains("Выход") && !view.contains("В фон"));
     assert!(
-        plan.contains("ДЕЙСТВИЕ") && plan.contains("ПОСЛЕ"),
-        "{plan}"
+        view.contains("review") && view.contains(" из 4 шагов"),
+        "{view}"
     );
-    assert!(
-        plan.contains("check, lint") && plan.contains("Ждёт ответа"),
-        "{plan}"
-    );
-    assert!(!plan.contains("maxParallel") && !plan.contains("review@1"));
-    watch.input.write_all(b"\r").unwrap();
-    watch.expect("build@1");
-    watch.input.write_all(b"\r").unwrap();
-    watch.expect("ДЕЙСТВИЕ");
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
 
-    // The direct workflow has the graph first, then its overview. Raw
-    // arrow sequences must stay out of a typed response.
+    // Right goes down to the session of the step and left returns. Raw arrow
+    // sequences must stay out of a typed response. An empty one is not sent.
     run.input.write_all(b"\x1b[C").unwrap();
-    run.expect("Требует внимания");
+    run.expect("Прокрутка");
     run.input.write_all(b"\x1b[D").unwrap();
-    run.expect("ШАГ");
-    run.input.write_all(b"?tre\x1b[Cady\r").unwrap();
+    run.expect("Открыть");
+    run.input.write_all(b"?\r\rre\x1b[Cady\r").unwrap();
     run.expect("✓ Completed");
     run.finish(0);
     assert_eq!(dir.cli(&["status"], 0)["data"]["counts"]["attempts"], 5);
@@ -561,7 +546,7 @@ inputs.question={value="Final approval?"}
     let question = pending["data"][0]["requestId"].as_str().unwrap();
     let mut resumed = Terminal::open(dir, &["resume", "--run", id]);
     let screen = resumed.expect("Review now?");
-    assert!(screen.contains("RESUME"), "{screen}");
+    assert!(screen.contains("В фон"), "{screen}");
     resumed.input.write_all(b"q").unwrap();
     resumed.expect(&format!("ap watch --run {id}"));
     resumed.finish(0);
@@ -618,8 +603,6 @@ inputs.question={value="Final approval?"}
 // Only a real terminal distinguishes an isolated Esc from an arrow sequence.
 pub(super) fn missing_tool(dir: &Sandbox) {
     let mut watch = Terminal::open(dir, &["watch"]);
-    watch.expect("WATCH");
-    watch.input.write_all(b"f").unwrap();
     watch.expect("./missing-review-tool");
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
@@ -628,60 +611,45 @@ pub(super) fn missing_tool(dir: &Sandbox) {
 // On a closed run no new event can mask a missed redraw after Esc.
 pub(super) fn completed_queue(dir: &Sandbox) {
     let mut watch = Terminal::open(dir, &["watch"]);
-    let screen = watch.expect("Граф задачи");
+    let screen = watch.expect("Открыть");
     let status = dir.cli(&["status"], 0);
     let steps = &status["data"]["counts"]["steps"];
     let ready = steps["succeeded"].as_u64().unwrap() + steps["skipped"].as_u64().unwrap();
     let count = format!("{ready} из {}", steps["total"]);
-    assert!(screen.contains(&count), "{screen}");
     assert!(dir.start(&["status"]).wait(0).contains(&count));
-    assert!(screen.contains("3 задачи") && screen.contains("030  three"));
-    assert!(!screen.contains("architecture"));
+    // The queue is measured in tasks and shows each of them by its spec.
+    assert!(
+        screen.contains("3") && screen.contains(" из 3 задач"),
+        "{screen}"
+    );
+    assert!(screen.contains("030") && screen.contains("three"));
+    assert!(!screen.contains("architecture") && !screen.contains("J3"));
 
     // The logo can finish drawing after the first frame of the queue.
     if !screen.contains("▄███") {
         watch.expect("▄███");
     }
 
+    // Down, then right: the arrows alone lead into a task and its step.
     watch.input.write_all(b"\x1b[B\x1b[C").unwrap();
     let graph = watch.expect("architecture");
-    assert!(graph.contains("020  two"), "{graph}");
-
-    // The question tab remains reachable without pending questions.
+    assert!(graph.contains("020") && graph.contains("two"), "{graph}");
     watch.input.write_all(b"\x1b[C").unwrap();
-    let plan = watch.expect("Прокрутка");
-    assert!(
-        plan.contains("Полный план") && plan.contains("010  one"),
-        "{plan}"
-    );
-    assert!(
-        plan.contains("Приёмка") && plan.contains("J1 → J2 → J3"),
-        "{plan}"
-    );
-    assert!(!plan.contains("SHA-256") && !plan.contains("longRunningAfter"));
-    watch.input.write_all(b"\x1b[C").unwrap();
-    watch.expect("Операция");
-    watch.input.write_all(b"\x1b[C").unwrap();
-    watch.expect("Нет открытых запросов");
-    watch.input.write_all(b"\x1b[C").unwrap();
-    watch.expect("Граф задачи");
+    watch.expect("Прокрутка");
     watch.input.write_all(b"\x1b[D").unwrap();
-    watch.expect("Нет открытых запросов");
-    watch.input.write_all(b"\x1b[C\x1b[C").unwrap();
     watch.expect("architecture");
-
-    watch.input.write_all(b"\r").unwrap();
-    watch.expect("Слежение");
-    watch.input.write_all(b"d").unwrap();
-    watch.expect("Операция");
+    watch.input.write_all(b"?").unwrap();
+    watch.expect("Открытых вопросов нет");
     watch.input.write_all(b"\x1b").unwrap();
     watch.expect("architecture");
     watch.input.write_all(b"\x1b").unwrap();
-    watch.expect("Граф задачи");
+    // Only changed rows are repainted. The header is the same on both pages.
+    watch.expect("three");
 
     // Returning to the queue keeps the cursor on the second task.
     watch.input.write_all(b"\r").unwrap();
-    watch.expect("architecture");
+    let graph = watch.expect("architecture");
+    assert!(graph.contains("020"), "{graph}");
     watch.input.write_all(b"q").unwrap();
 
     // Drain the PTY until the alternate screen is restored. Otherwise the
@@ -695,7 +663,7 @@ pub(super) fn completed_queue(dir: &Sandbox) {
 pub(super) fn agents(dir: &Sandbox) {
     until(|| dir.root.path().join("partial-ready").exists());
     let mut watch = Terminal::open(dir, &["watch", "--workflow", "two"]);
-    watch.expect("Сессия");
+    watch.expect("Открыть");
     watch.input.write_all(b"k\r").unwrap();
     let codex = watch.expect("cargo check --offline");
     assert!(!codex.contains("piece") && !codex.contains("src/second.rs"));
@@ -713,9 +681,9 @@ pub(super) fn agents(dir: &Sandbox) {
     watch.expect("cargo check --offline");
 
     assert!(!codex.contains("progress 100"));
-    watch.input.write_all(&[b'k'; 30]).unwrap();
+    watch.input.write_all(&[b'k'; 60]).unwrap();
     let beginning = watch.expect("progress 100");
-    assert!(beginning.contains("первая выдача") && !beginning.contains("never-record-901487"));
+    assert!(!beginning.contains("never-record-901487"));
 
     let status = dir.cli(&["status", "--workflow", "two"], 0);
     let id = status["runId"].as_str().unwrap();
@@ -777,7 +745,7 @@ pub(super) fn agents(dir: &Sandbox) {
         "unknown"
     );
     watch.input.write_all(b"\x1b").unwrap();
-    watch.expect("ИСПОЛНИТЕЛЬ");
+    watch.expect("Открыть");
 
     // Both Enter keys can arrive in one PTY read, before the first session frame.
     watch.input.write_all(b"j\r\r").unwrap();
@@ -791,8 +759,6 @@ pub(super) fn agents(dir: &Sandbox) {
     let summary = watch.expect("Сейчас  Чтение файла src/second.rs");
     assert!(summary.contains("2 чтения"), "{summary}");
 
-    watch.input.write_all(b"d").unwrap();
-    watch.expect("Операция");
     watch.input.write_all(b"q").unwrap();
     watch.expect("\x1b[?1049l");
     watch.finish(0);
@@ -1034,14 +1000,12 @@ if(!exists $req->{answer}){
     let old = run.expect("stdout  start-old");
     assert!(old.contains("two words") && !old.contains("??:??"));
 
-    run.expect("Активность 00:01 назад");
     let mut watch = Terminal::open(dir, &["watch", "--workflow", "streams"]);
     watch.expect("Выполняется");
     watch.input.write_all(b"\r").unwrap();
     let late = watch.expect("stdout  start-old");
-    assert!(late.contains("Активность 00:") && !late.contains("Активность 00:00 назад"));
     watch.input.write_all(b"\x1b").unwrap();
-    let graph = watch.expect("ИСПОЛНИТЕЛЬ");
+    let graph = watch.expect("Открыть");
 
     // A terminal can reveal the cursor after entering the alternate screen.
     // The session repaint must not leave it on the last updated line.
@@ -1049,7 +1013,7 @@ if(!exists $req->{answer}){
     let after = updates.split_once("stdout  start-old").unwrap().1;
     assert!(
         after
-            .split_once("ИСПОЛНИТЕЛЬ")
+            .split_once("Открыть")
             .unwrap()
             .0
             .contains("\x1b[?25l\x1b[H"),
@@ -1058,7 +1022,7 @@ if(!exists $req->{answer}){
 
     watch.input.write_all(b"j\r").unwrap();
     let waiting = watch.expect("Ждёт script");
-    assert!(!waiting.contains("1/1"));
+    assert!(!waiting.contains("попытка"));
     watch.input.write_all(b"g\r").unwrap();
     watch.expect("stdout  start-old");
     dir.write("next", "");
@@ -1104,10 +1068,9 @@ if(!exists $req->{answer}){
     }
 
     dir.write("lose-index", "");
-    let age = watch.expect("Активность 00:01 назад");
-    assert!(!age.contains("сокращён") && !age.contains("заменён"));
     dir.write("done", "");
     let done = watch.expect("last-no-newline");
+    assert!(!done.contains("сокращён") && !done.contains("заменён"));
     if !done.contains("exit 0") {
         watch.expect("exit 0");
     }
@@ -1130,16 +1093,16 @@ if(!exists $req->{answer}){
     assert!(!external.contains("blocked") && !external.contains("Continue?"));
     dir.write("answer", "");
     watch.expect("Continue?");
-    watch.input.write_all(b"[?t[]Gjk\r").unwrap();
+    watch.input.write_all(b"[?\r[]Gjk\r").unwrap();
     watch.expect("записан.");
     watch.input.write_all(b"g\r").unwrap();
     let retry = watch.expect("external-retry");
     let seen = first_turn.wait(0);
     assert!(seen.contains("external-live") && !seen.contains("external-retry"));
-    assert!(retry.contains("2/2") && !retry.contains("hidden-json-value"));
+    assert!(retry.contains("попытка 2 из 2") && !retry.contains("hidden-json-value"));
     watch.input.write_all(b"[k").unwrap();
     let previous = watch.expect("external-live");
-    assert!(previous.contains("История  1/2") && !previous.contains("external-retry"));
+    assert!(previous.contains("попытка 1 из 2") && !previous.contains("external-retry"));
     watch.input.write_all(b"]").unwrap();
     watch.expect("external-retry");
     watch.input.write_all(b"[").unwrap();
@@ -1202,7 +1165,7 @@ if(!exists $req->{answer}){
     );
 
     let mut saved = Terminal::open(dir, &["watch", "--workflow", "streams"]);
-    saved.expect("Сессия");
+    saved.expect("Открыть");
     saved.input.write_all(b"k\r").unwrap();
     let unmarked = saved.expect("last-no-newline");
     assert!(unmarked.contains("??:??") && unmarked.contains("exit 0"));
@@ -1229,7 +1192,7 @@ if(!exists $req->{answer}){
     );
     for unexpected_entry in ["missing", "link"] {
         saved.input.write_all(b"\x1b").unwrap();
-        saved.expect("ИСПОЛНИТЕЛЬ");
+        saved.expect("Открыть");
         let stdout = path.join("stdout");
         match unexpected_entry {
             "missing" => fs::remove_file(&stdout).unwrap(),
@@ -1259,7 +1222,7 @@ if(!exists $req->{answer}){
     dir.write("later", "");
     script.finish(1);
     let mut failed = Terminal::open(dir, &["watch", "--workflow", "failed"]);
-    failed.expect("Сессия");
+    failed.expect("Открыть");
     failed.input.write_all(b"\r").unwrap();
     let view = failed.expect("warning-without-newline");
     assert!(view.contains("exit 7") && view.contains("отказ"));
@@ -1268,20 +1231,16 @@ if(!exists $req->{answer}){
     failed.finish(0);
 }
 
-// Only a PTY exercises the actual details page, including wrapped notices.
+// The failure is explained on the graph and in the session. Private stderr
+// stays hidden in both.
 pub(super) fn silent_agent(dir: &Sandbox, run: &str) {
     let mut view = Terminal::open(dir, &["watch", "--run", run]);
-    view.expect("Сессия");
-    view.input.write_all(b"d").unwrap();
-    let text = view.expect("exit 19");
-    assert!(!text.contains("hidden-agent-stderr"));
-    view.input.write_all(&[b'j'; 20]).unwrap();
-    let rest = if text.contains("ap events --run") {
-        text
-    } else {
-        view.expect("ap events --run")
-    };
-    assert!(!rest.contains("hidden-agent-stderr"));
+    let graph = view.expect("Открыть");
+    assert!(graph.contains("Ошибка"), "{graph}");
+    view.input.write_all(b"\r").unwrap();
+    let session = view.expect("exit 19");
+    assert!(!graph.contains("hidden-agent-stderr"));
+    assert!(!session.contains("hidden-agent-stderr"));
     view.input.write_all(b"q").unwrap();
     view.expect("\x1b[?1049l");
     view.finish(0);
@@ -1297,11 +1256,9 @@ pub(super) fn answer(
 ) -> Terminal {
     dir.write("response", text);
     let mut watch = Terminal::open(dir, &["watch", "--run", run]);
-    watch.expect("Сессия");
-    watch.input.write_all(b"o").unwrap();
-    watch.expect("Выдано действий 2, включая служебные фазы");
+    watch.expect("Открыть");
     watch.input.write_all(b"?").unwrap();
-    watch.expect(&format!(":answer {request}"));
+    watch.expect("Ответить");
     write!(watch.input, ":answer {request} --file response\r").unwrap();
 
     let next = if partial {
@@ -1314,7 +1271,7 @@ pub(super) fn answer(
         seen.contains(&format!("Ответ {request} записан.")),
         "{seen}"
     );
-    assert_eq!(seen.contains("ap resume"), !partial);
+    assert_eq!(seen.contains("ap resume --run"), !partial);
     if !partial {
         watch.input.write_all(b"q").unwrap();
         watch.finish(0);
@@ -1330,7 +1287,7 @@ pub(super) fn after_peer(mut watch: Terminal, run: &str) {
 
 pub(super) fn verdict(dir: &Sandbox, run: &str, missing: bool) {
     let mut watch = Terminal::open(dir, &["watch", "--run", run]);
-    watch.expect("Сессия");
+    watch.expect("Открыть");
     watch.input.write_all(b"\r").unwrap();
     watch.expect("new-edition");
     watch.input.write_all(b"[").unwrap();
@@ -1340,13 +1297,10 @@ pub(super) fn verdict(dir: &Sandbox, run: &str, missing: bool) {
         "● fix-this"
     };
     let mut seen = watch.expect(ready);
-    assert!(
-        seen.contains("История  1/2") && seen.contains("первая выдача"),
-        "{seen}"
-    );
+    assert!(seen.contains("попытка 1 из 2"), "{seen}");
 
-    if !seen.split_once(ready).unwrap().1.contains("accepted=false") {
-        seen.push_str(&watch.expect("accepted=false"));
+    if !seen.split_once(ready).unwrap().1.contains("Отклонено") {
+        seen.push_str(&watch.expect("Отклонено"));
     }
     let loaded = &seen[seen.find(ready).unwrap()..];
     assert_eq!(loaded.matches("fix-this").count(), 1, "{loaded}");
@@ -1358,7 +1312,7 @@ pub(super) fn verdict(dir: &Sandbox, run: &str, missing: bool) {
 // switching to the error page, and that a revision is pinned at ':'.
 pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
     let mut screen = Terminal::open(dir, &["watch"]);
-    screen.expect("Сессия");
+    screen.expect("Открыть");
     let marker = "private-017";
     for (definition, code) in [
         (project.to_owned(), "invalid_request"),
@@ -1391,7 +1345,7 @@ pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
         screen.input.write_all(b"q").unwrap();
         screen.finish(0);
         screen = Terminal::open(dir, &["watch"]);
-        screen.expect("Сессия");
+        screen.expect("Открыть");
     }
 
     dir.write("autopilot.toml", project);
@@ -1412,7 +1366,7 @@ pub(super) fn queue_errors(dir: &Sandbox, project: &str) {
 // Expanding it must reach the same UTF-8 record boundary as logs.
 pub(super) fn long_message(dir: &Sandbox, id: &str) {
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
-    watch.expect("Сессия");
+    watch.expect("Открыть");
     watch.input.write_all(b"\r").unwrap();
     let compact = watch.expect("полностью]");
     assert!(!compact.contains("inside-record"));
@@ -1425,7 +1379,7 @@ pub(super) fn long_message(dir: &Sandbox, id: &str) {
 
 pub(super) fn agent(dir: &Sandbox, id: &str) {
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
-    watch.expect("Сессия");
+    watch.expect("Открыть");
     watch.input.write_all(b"\r").unwrap();
     // Interleaved calls and results are one group. The standalone error
     // has no matching start, but still counts as a failure.

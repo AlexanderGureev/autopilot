@@ -4,10 +4,15 @@ use unicode_width::UnicodeWidthStr;
 
 use super::marks::{Mark, SLOT, mark};
 use super::paint::*;
-use crate::app::{Map, Operation, Phase, Session, Status};
+use super::voice::Voices;
+use crate::app::{Map, Operation, Session, Status, Turn};
 use crate::cli::command_line;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub(super) fn spinner(tick: usize) -> &'static str {
+    SPINNER[tick % SPINNER.len()]
+}
 
 pub(super) fn elapsed(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -20,10 +25,7 @@ pub(super) fn elapsed(ms: u64) -> String {
 }
 
 pub(super) fn stamp(start: u64, time: Option<u64>) -> String {
-    let Some(ms) = time.map(|t| t.saturating_sub(start)) else {
-        return "??:??".into();
-    };
-    format!("+{}.{:03}", elapsed(ms), ms % 1000)
+    time.map_or("??:??".into(), |t| elapsed(t.saturating_sub(start)))
 }
 
 pub(super) fn step_time(ms: Option<&u64>, running: bool) -> String {
@@ -34,20 +36,12 @@ pub(super) fn step_time(ms: Option<&u64>, running: bool) -> String {
     }
 }
 
-pub(super) fn steps_word(n: usize) -> &'static str {
+// The noun after «N из».
+pub(super) fn out_of(n: usize, one: &'static str, many: &'static str) -> &'static str {
     if n % 10 == 1 && n % 100 != 11 {
-        "шага"
+        one
     } else {
-        "шагов"
-    }
-}
-
-pub(super) fn jobs_word(n: usize) -> &'static str {
-    match (n % 10, n % 100) {
-        (1, 11) | (2..=4, 12..=14) => "задач",
-        (1, _) => "задача",
-        (2..=4, _) => "задачи",
-        _ => "задач",
+        many
     }
 }
 
@@ -78,41 +72,23 @@ pub(super) fn state(
         Status::Failed { .. } => (RED, "×", "Ошибка"),
         Status::Blocked { .. } if s.state.verifying(id) => (GOLD, "!", "Нужна сверка"),
         Status::Blocked { .. } => (GOLD, "!", "Блокировка"),
-        Status::Held { .. } => (GOLD, "◌", "Задержан"),
+        Status::Held { .. } => (MUTED, "○", "Задержан"),
         Status::Cancelled => (MUTED, "×", "Отменён"),
         Status::Running { .. } if !live => (GOLD, "!", "Нужна сверка"),
-        Status::Running { .. } => (ORANGE, SPINNER[tick % SPINNER.len()], "Выполняется"),
+        Status::Running { .. } => (ORANGE, spinner(tick), "Выполняется"),
         Status::Active => (BLUE, "◆", "Открыт"),
         Status::Waiting => (MUTED, "○", "Ожидает"),
     }
 }
 
-// Git checkout and cleanup are steps of the queue, named by their route.
-pub(super) fn local(s: &Session, id: &str) -> Option<&'static str> {
-    let step = &s.plan.nodes[id];
-    if !matches!(s.plan.definitions[&step.uses].operation, Operation::Local) {
-        return None;
-    }
-    match s.plan.queue.as_ref()?.routes.get(id)?.first()? {
-        Phase::Checkout => Some("Подготовка"),
-        Phase::Cleanup => Some("Очистка"),
-        _ => None,
-    }
-}
-
 // The full name outside the job shown in the header.
 pub(super) fn label(s: &Session, id: &str, heading: Option<&str>) -> String {
-    if let Some(title) = local(s, id) {
-        return match heading {
-            Some(job) if job == s.plan.job(id) => title.into(),
-            _ => format!("{}/{title}", s.plan.job(id)),
-        };
+    let job = s.plan.job(id);
+    match s.plan.service(id) {
+        _ if heading == Some(job) => s.plan.step_name(id).into(),
+        Some(title) => format!("{job}/{title}"),
+        None => id.into(),
     }
-    heading
-        .and_then(|job| id.strip_prefix(job))
-        .and_then(|rest| rest.strip_prefix('/'))
-        .unwrap_or(id)
-        .into()
 }
 
 // The name inside its group and the depth of that group in the tree.
@@ -124,7 +100,7 @@ pub(super) fn short(s: &Session, id: &str, heading: Option<&str>) -> (usize, Str
         parent = s.plan.nodes[p].parent.as_deref();
     }
 
-    if local(s, id).is_some() {
+    if s.plan.service(id).is_some() {
         return (depth, label(s, id, heading));
     }
     let name = s.plan.nodes[id]
@@ -191,7 +167,7 @@ pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
         if full {
             command_line(argv)
         } else {
-            argv[0].clone()
+            argv[0].rsplit('/').next().unwrap_or(&argv[0]).to_owned()
         }
     };
     let plain = |style, name| Actor {
@@ -210,6 +186,17 @@ pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
         Operation::Approval => plain(GOLD, "Владелец".into()),
         Operation::Workflow { .. } => plain(MUTED, "Процесс".into()),
         Operation::Local => plain(BLUE, "Git".into()),
+    }
+}
+
+// What the checks asked to fix, while the author works on it.
+pub(super) fn notes<'a>(s: &'a Session, id: &str) -> Vec<(&'a str, &'a str)> {
+    match s.state.latest(id).map(|a| &a.turn) {
+        Some(Turn::Repair { repair, .. }) => repair
+            .iter()
+            .map(|f| (f.node_id.as_str(), f.message.as_str()))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -237,6 +224,7 @@ pub(super) struct Frame<'a> {
     pub(super) elapsed: String,
     pub(super) durations: Map<u64>,
     pub(super) heading: Option<&'a str>,
+    pub(super) voices: &'a Voices,
 }
 
 impl Frame<'_> {
@@ -253,9 +241,13 @@ impl Frame<'_> {
         self.status.run_id.as_deref().unwrap_or_default()
     }
 
+    // Service steps end within a second. Their time only adds noise.
     pub(super) fn time(&self, id: &str) -> String {
         let running = matches!(self.s.state.status(id), Some(Status::Running { .. }));
-        step_time(self.durations.get(id), running)
+        self.durations
+            .get(id)
+            .filter(|ms| running || **ms >= 1000)
+            .map_or(String::new(), |ms| elapsed(*ms))
     }
 }
 

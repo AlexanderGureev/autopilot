@@ -89,13 +89,7 @@ impl<'a> Actions<'a> {
             if n == 0 {
                 continue;
             }
-            let word = match (n % 10, n % 100) {
-                (_, 11..=14) => forms[2],
-                (1, _) => forms[0],
-                (2..=4, _) => forms[1],
-                _ => forms[2],
-            };
-            parts.push(format!("{n} {word}"));
+            parts.push(counted(n, forms));
         }
         if parts.is_empty() {
             return "Результаты предыдущих действий".into();
@@ -122,4 +116,14 @@ impl<'a> Actions<'a> {
         }
         None
     }
+}
+
+pub(super) fn counted(n: usize, forms: [&str; 3]) -> String {
+    let word = match (n % 10, n % 100) {
+        (_, 11..=14) => forms[2],
+        (1, _) => forms[0],
+        (2..=4, _) => forms[1],
+        _ => forms[2],
+    };
+    format!("{n} {word}")
 }

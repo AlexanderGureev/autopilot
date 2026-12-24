@@ -100,13 +100,13 @@ def compare_screen(rid, q):
                         assert ready, (words, data[-3000:])
                         data += os.read(master, 16384)
                     return data
-                read_until(["WATCH"])
+                read_until(["Выход"])
                 os.write(master, b"?")
                 seen = read_until(expected)
                 assert b"diff --git" not in seen and b"<<<<<<<" not in seen
                 resize(12, 29)
                 os.write(master, b"jj")
-                read_until(["WATCH"])
+                read_until(["Выход"])
                 os.write(master, b"q")
                 assert child.wait(timeout=10) == 0
             finally:

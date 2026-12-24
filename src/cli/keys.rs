@@ -3,77 +3,63 @@
 #[derive(Clone, Copy)]
 pub(super) struct Key(pub &'static str, pub &'static str, pub &'static str);
 
-impl Key {
-    pub fn hint(self) -> (&'static str, &'static str) {
-        (self.0, self.1)
-    }
-}
-pub(super) const SELECT: Key = Key(
-    "↑↓",
-    "Выбор",
-    "↑ ↓ или j k выбирают задачу или шаг, на странице прокручивают текст",
+pub(super) const SELECT: Key = Key("↑↓", "Выбор", "Выбрать задачу или шаг, прокрутить текст");
+pub(super) const OPEN: Key = Key(
+    "Enter",
+    "Открыть",
+    "Открыть граф задачи, затем сессию шага. На группе — свернуть или раскрыть. Также →",
 );
-pub(super) const TABS: Key = Key("←→", "Вкладки", "Перейти на соседнюю вкладку по кругу");
-pub(super) const OPEN: Key = Key("Enter", "Граф задачи", "Открыть граф выбранной задачи");
-pub(super) const SESSION: Key = Key("Enter", "Сессия", "Открыть сессию шага для чтения");
+pub(super) const BACK: Key = Key(
+    "Esc",
+    "Назад",
+    "Вернуться на уровень выше, отменить ввод. Также ←",
+);
+pub(super) const LOCATE: Key = Key("g", "Сейчас", "Перейти к активному шагу и следить за ним");
+pub(super) const QUESTION: Key = Key("?", "Ответить", "Открыть вопрос, повторно — следующий");
 pub(super) const TOOLS: Key = Key(
     "Enter",
-    "Развернуть",
-    "В сессии агента переключить сводку и подробный журнал",
+    "Подробно",
+    "В сессии агента показать или скрыть отдельные вызовы",
 );
-pub(super) const GROUP: Key = Key("Enter", "Группа", "Свернуть или раскрыть группу");
-pub(super) const PLAN_DETAILS: Key = Key(
-    "Enter",
-    "Подробнее",
-    "В плане показать или скрыть параметры, входы и связи шагов",
-);
-pub(super) const PREVIOUS: Key = Key(
-    "[ ]",
-    "Попытка",
-    "Выбрать предыдущую или следующую попытку. Прокрутка вверх приостанавливает слежение",
-);
+pub(super) const PREVIOUS: Key = Key("[ ]", "Попытка", "В сессии выбрать соседнюю попытку");
 pub(super) const FOLLOW: Key = Key(
     "G",
-    "Слежение",
-    "К концу ленты последнего процесса или операции",
+    "В конец",
+    "В сессии вернуться к концу последней попытки",
 );
-pub(super) const GRAPH: Key = Key("g", "Граф", "Открыть граф и следить за активным шагом");
-pub(super) const DETAILS: Key = Key("d", "Детали", "Открыть детали шага");
+pub(super) const HELP: Key = Key("h", "Помощь", "Открыть справку");
+pub(super) const REPLY: Key = Key(
+    "Enter",
+    "Ответить",
+    "На вопросе ввести ответ и отправить его",
+);
+pub(super) const APPROVE: Key = Key(
+    "a",
+    "Одобрить",
+    "Одобрить показанную версию. Enter подтверждает",
+);
+pub(super) const REJECT: Key = Key(
+    "r",
+    "Отклонить",
+    "Отклонить показанную версию. Enter подтверждает",
+);
+pub(super) const PAUSE: Key = Key(
+    "p",
+    "Пауза",
+    "Приостановить или продолжить выдачу новых шагов",
+);
 pub(super) const RETRY: Key = Key(
     "R",
     "Повторить",
-    "На графе открыть вопрос шага или повтор агента. Enter подтверждает, Esc отменяет",
+    "На графе повторить упавшего агента. Enter подтверждает",
 );
-pub(super) const QUESTION: Key = Key("?", "Следующий", "Открыть следующий вопрос");
-pub(super) const BACK: Key = Key("Esc", "Назад", "Вернуться или отменить ввод");
-pub(super) const HELP: Key = Key("h", "Помощь", "Открыть справку");
+pub(super) const COMMAND: Key = Key(":", "Команда", "Ввести команду очереди или ответ из файла");
 pub(super) const CONFIRM: Key = Key(
     "y",
     "Подтвердить",
     "Записать добавление после предпросмотра",
 );
-pub(super) const SUBMIT: Key = Key("Enter", "Отправить", "Передать введённую команду или ответ");
-pub(super) const COMMAND: Key = Key(
-    ":",
-    "Команда",
-    "Ввести команду. Enter отправляет, Esc отменяет",
-);
-pub(super) const APPROVE: Key = Key(
-    "a",
-    "Одобрить",
-    "Подготовить одобрение. Сверьте версию до Enter",
-);
-pub(super) const REJECT: Key = Key(
-    "r",
-    "Отклонить",
-    "Подготовить отказ. Сверьте версию до Enter",
-);
-pub(super) const REPLY: Key = Key(
-    "t",
-    "Ответить",
-    "Ввести ответ. Для файла используйте :answer ID --file ПУТЬ",
-);
-pub(super) const PAUSE: Key = Key("p", "Пауза", "Пауза или продолжение выдачи новых шагов");
+pub(super) const SUBMIT: Key = Key("Enter", "Отправить", "");
 pub(super) const STOP: Key = Key("Ctrl+C", "Стоп", "Остановить с возможностью resume");
 pub(super) const DETACH: Key = Key(
     "q",
@@ -87,37 +73,27 @@ pub(super) const CLOSE: Key = Key(
 );
 
 pub(super) const VIEW: &[Key] = &[
-    SELECT,
-    TABS,
-    Key("o", "Сводка", "Очередь задач или сводка прямого запуска"),
-    OPEN,
-    GROUP,
-    SESSION,
-    TOOLS,
-    PREVIOUS,
-    FOLLOW,
-    GRAPH,
-    Key("f", "План", "Полный план"),
-    PLAN_DETAILS,
-    DETAILS,
-    QUESTION,
-    BACK,
-    HELP,
+    SELECT, OPEN, BACK, LOCATE, QUESTION, TOOLS, PREVIOUS, FOLLOW, HELP,
 ];
-pub(super) const CONTROL: &[Key] = &[RETRY, COMMAND, SUBMIT, APPROVE, REJECT, REPLY, PAUSE];
+pub(super) const CONTROL: &[Key] = &[REPLY, APPROVE, REJECT, PAUSE, RETRY, COMMAND];
 pub(super) const QUEUE: &[Key] = &[
-    CONFIRM,
     Key(
         ":add 010",
         "Добавить",
-        "Предпросмотр добавления. y записывает, возможна немедленная выдача",
+        "Предпросмотр добавления, возможна немедленная выдача",
     ),
+    CONFIRM,
     Key(
         ":move J2 --first",
         "Поднять",
         "Повысить приоритет подготовки",
     ),
     Key(":remove J2", "Снять", "Снять задачу без потребителей"),
+    Key(
+        ":answer ID --file ПУТЬ",
+        "Ответить",
+        "Ответить на открытый вопрос из файла",
+    ),
 ];
 pub(super) const DRIVER: &[Key] = &[STOP, DETACH];
 pub(super) const WATCH: &[Key] = &[CLOSE];
@@ -127,7 +103,7 @@ pub(super) fn table() -> String {
     for (mode, bindings) in [
         ("Просмотр", VIEW),
         ("Управление из проекта", CONTROL),
-        ("Очередь", QUEUE),
+        ("Команды", QUEUE),
         ("Ведущий", DRIVER),
         ("Наблюдатель", WATCH),
     ] {

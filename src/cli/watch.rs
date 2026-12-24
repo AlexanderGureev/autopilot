@@ -4,11 +4,11 @@ mod graph;
 mod marks;
 mod pages;
 mod paint;
-mod plan;
 mod preview;
 mod queue;
 mod session;
 mod view;
+mod voice;
 
 use super::terminal::{interactive, report, terminal};
 use std::fs::File;
@@ -91,6 +91,7 @@ pub(super) fn launch<'a>(
                         if let Some(step) = selected.take() {
                             view.ui.selected = step;
                             view.ui.follow = false;
+                            view.ui.track = false;
                         }
                         screen = Some(view);
                     }
@@ -288,6 +289,7 @@ impl Screen {
                 writable: driver,
                 role,
                 follow: true,
+                track: true,
                 ..Browser::default()
             },
             previous: Vec::new(),
@@ -502,11 +504,6 @@ enum Page {
     #[default]
     Graph,
     Queue,
-    Overview,
-    Plan {
-        expanded: bool,
-    },
-    Details,
     Session(Box<session::Transcript>),
     Help,
     Question(Option<String>),
@@ -518,6 +515,12 @@ enum Page {
 enum Prompt {
     Command(usize),
     Text(String),
+    // The decision stays tied to the version on the screen.
+    Decision {
+        request: String,
+        revision: String,
+        approve: bool,
+    },
 }
 
 #[derive(Default, PartialEq)]
@@ -539,8 +542,9 @@ struct Browser {
     role: Mode,
     takeover: Option<Vec<String>>,
     follow: bool,
+    track: bool,
     graphs: Vec<Graph>,
-    plan: std::cell::OnceCell<plan::Layout>,
+    voices: voice::Voices,
     revision: Option<usize>,
     task: usize,
     queue_scroll: usize,
@@ -556,56 +560,6 @@ struct Browser {
 }
 
 impl Browser {
-    // Draw and navigate the same set of tabs, including the different
-    // starting pages for a queue and a direct workflow.
-    fn tabs(&self) -> Vec<(u8, &'static str, bool)> {
-        let graph = (b'g', "Граф", matches!(self.page, Page::Graph));
-        let mut tabs = if self.revision.is_some() {
-            vec![(b'o', "Очередь", matches!(self.page, Page::Queue)), graph]
-        } else {
-            vec![graph, (b'o', "Сводка", matches!(self.page, Page::Overview))]
-        };
-        if matches!(self.page, Page::Session(_)) {
-            let index = tabs.iter().position(|t| t.0 == b'g').unwrap();
-            tabs.insert(index + 1, (b'\r', "Сессия", true));
-        }
-        tabs.extend([
-            (b'f', "План", matches!(self.page, Page::Plan { .. })),
-            (b'd', "Детали", matches!(self.page, Page::Details)),
-            (b'?', "Вопросы", matches!(self.page, Page::Question(_))),
-        ]);
-
-        tabs.retain(|&(key, _, _)| self.available(key));
-        match self.page {
-            Page::Help => tabs.push((b'h', "Помощь", true)),
-            Page::Retry(_) => tabs.push((b'R', "Повтор", true)),
-            Page::Preview(..) => tabs.push((b'+', "Предпросмотр", true)),
-            Page::Error(_) => tabs.push((b'!', "Ошибка", true)),
-            _ => {}
-        }
-
-        tabs
-    }
-
-    fn available(&self, key: u8) -> bool {
-        match key {
-            b'g' => !self.graphs.is_empty(),
-            b'd' => self
-                .graphs
-                .get(self.task)
-                .is_some_and(|g| !g.rows.is_empty()),
-            _ => true,
-        }
-    }
-
-    fn adjacent_tab(&self, next: bool) -> u8 {
-        let tabs = self.tabs();
-        let at = tabs.iter().position(|(_, _, active)| *active).unwrap();
-        let offset = if next { 1 } else { tabs.len() - 1 };
-
-        tabs[(at + offset) % tabs.len()].0
-    }
-
     fn layout(&mut self, s: &Session) -> Result<(), Failure> {
         let revision = s.plan.queue.as_ref().map(|q| q.revision);
         let first = self.graphs.is_empty() && self.revision.is_none();
@@ -645,7 +599,6 @@ impl Browser {
 
         self.revision = revision;
         self.graphs = graphs;
-        self.plan.take();
         Ok(())
     }
 
@@ -663,6 +616,7 @@ impl Browser {
             self.task.saturating_sub(1)
         };
 
+        self.track = false;
         if index != self.task && index < self.graphs.len() {
             self.select_task(index);
             self.message = None;
@@ -675,7 +629,7 @@ impl Browser {
         } else {
             self.page = match self.page {
                 Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
-                Page::Details | Page::Session(_) => Page::Graph,
+                Page::Session(_) => Page::Graph,
                 _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
                 _ => Page::Graph,
             };
@@ -704,7 +658,6 @@ impl Browser {
             return true;
         }
 
-        let mut switching_tabs = false;
         match self.escape {
             Escape::Start if matches!(key, b'[' | b'O') => {
                 self.escape = Escape::Sequence;
@@ -722,9 +675,15 @@ impl Browser {
                 key = match key {
                     b'A' if self.prompt.is_none() => b'k',
                     b'B' if self.prompt.is_none() => b'j',
-                    b'C' | b'D' if self.prompt.is_none() => {
-                        switching_tabs = true;
-                        self.adjacent_tab(key == b'C')
+                    // Right goes down to the step, left goes back up.
+                    b'C' if matches!(self.page, Page::Queue | Page::Graph)
+                        && self.prompt.is_none() =>
+                    {
+                        b'\r'
+                    }
+                    b'D' if self.prompt.is_none() => {
+                        self.back();
+                        return true;
                     }
                     _ => return true,
                 };
@@ -732,12 +691,16 @@ impl Browser {
             Escape::None => {}
         }
 
-        if !self.writable && matches!(key, b'R' | b'p' | b':' | b'a' | b'r' | b't') {
+        let answering = matches!(key, b'\r' | b'\n') && matches!(self.page, Page::Question(_));
+        if !self.writable && (answering || matches!(key, b'R' | b'p' | b':' | b'a' | b'r')) {
             self.message = Some(Message::Info("Только чтение вне каталога проекта".into()));
             return true;
         }
         if self.prompt.is_some() {
+            let decision = matches!(self.prompt, Some(Prompt::Decision { .. }));
+            let empty = matches!(self.prompt, Some(Prompt::Text(_))) && self.line.is_empty();
             match key {
+                b'\r' | b'\n' if empty => {}
                 8 | 127 => {
                     self.line.pop();
                     while std::str::from_utf8(&self.line).is_err() {
@@ -781,13 +744,13 @@ impl Browser {
                         Err(e) => self.result(Err(e)),
                     }
                 }
-                32.. => self.line.push(key),
+                32.. if !decision => self.line.push(key),
                 _ => {}
             }
             return true;
         }
 
-        if matches!(self.page, Page::Queue | Page::Graph | Page::Details) {
+        if matches!(self.page, Page::Queue | Page::Graph) {
             self.return_to_queue = matches!(self.page, Page::Queue);
         }
 
@@ -839,8 +802,16 @@ impl Browser {
             b'\r' | b'\n' if matches!(self.page, Page::Queue) && !self.graphs.is_empty() => {
                 self.page = Page::Graph;
                 self.follow = true;
+                self.track = false;
                 self.scroll = 0;
                 self.message = None;
+            }
+            b'\r' | b'\n' if let Page::Question(Some(request)) = &self.page => {
+                if s.show(request)
+                    .is_some_and(|q| matches!(q.request.kind, crate::app::RequestKind::Question))
+                {
+                    self.prompt = Some(Prompt::Text(request.clone()));
+                }
             }
             b'j' | b'k' if matches!(self.page, Page::Graph) => {
                 let rows = &self.graphs[self.task].rows;
@@ -852,6 +823,7 @@ impl Browser {
                 }) {
                     self.selected = node.id.clone();
                     self.follow = false;
+                    self.track = false;
                     self.message = None;
                 }
             }
@@ -868,12 +840,9 @@ impl Browser {
             b'[' | b']' | b'G' | b'\r' | b'\n' if let Page::Session(view) = &mut self.page => {
                 view.navigate(key, &s.step(&self.selected));
             }
-            b'\r' | b'\n' if let Page::Plan { expanded } = &mut self.page => {
-                *expanded = !*expanded;
-                self.scroll = 0;
-            }
             b'\r' | b'\n' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
                 self.follow = false;
+                self.track = false;
                 if s.plan.is_call(&self.selected) {
                     if !self.folded.remove(&self.selected) {
                         self.folded.insert(self.selected.clone());
@@ -900,41 +869,26 @@ impl Browser {
                     s.plan.queue.as_ref().map_or(0, |q| q.revision),
                 ))
             }
-            b't' | b'a' | b'r' => {
+            b'a' | b'r' => {
                 if let Page::Question(Some(request)) = &self.page
                     && let Some(question) = s.show(request)
+                    && let crate::app::RequestKind::Approval { revision, .. } =
+                        question.request.kind
                 {
-                    if key == b't'
-                        && matches!(question.request.kind, crate::app::RequestKind::Question)
-                    {
-                        self.prompt = Some(Prompt::Text(request.clone()));
-                    } else if key != b't'
-                        && matches!(
-                            question.request.kind,
-                            crate::app::RequestKind::Approval { .. }
-                        )
-                    {
-                        let decision = if key == b'a' { "--approve" } else { "--reject" };
-                        self.line = format!("answer {request} {decision}").into_bytes();
-                        self.prompt = Some(Prompt::Command(0));
-                    }
+                    self.prompt = Some(Prompt::Decision {
+                        request: request.clone(),
+                        revision,
+                        approve: key == b'a',
+                    });
                 }
             }
             _ => {
                 self.page = match key {
-                    b'g' if self.available(key) => {
-                        if !switching_tabs {
-                            self.follow = true;
-                        }
+                    b'g' if !self.graphs.is_empty() => {
+                        self.follow = true;
+                        self.track = true;
                         Page::Graph
                     }
-                    b'f' => Page::Plan { expanded: false },
-                    b'd' if self.available(key) => {
-                        self.follow = false;
-                        Page::Details
-                    }
-                    b'o' if self.revision.is_some() => Page::Queue,
-                    b'o' => Page::Overview,
                     b'h' => Page::Help,
                     b'?' => {
                         let mut keys = s.state.requests().keys().filter(|_| s.answerable());
@@ -975,7 +929,7 @@ impl Browser {
             Err(e) => {
                 self.scroll = 0;
                 self.page = Page::Error(format!("{} · {}", e.code, e.message));
-                Some(Message::Info("Ошибка · Esc назад".into()))
+                None
             }
         };
     }
@@ -987,20 +941,37 @@ impl Browser {
         s: &Session,
         id: &str,
     ) -> Result<(Change, usize), Failure> {
-        let revision = match prompt {
-            Prompt::Text(request) => {
-                let answer = crate::app::Answer::Text(line.into());
-                return Ok((
-                    Change::Answer {
-                        request,
-                        read: Box::new(move || Ok(answer)),
-                    },
-                    0,
-                ));
-            }
-            Prompt::Command(revision) => revision,
+        use crate::app::Answer;
+        let (request, answer) = match prompt {
+            Prompt::Text(request) => (request, Answer::Text(line.into())),
+            Prompt::Decision {
+                request, approve, ..
+            } => (
+                request,
+                if approve {
+                    Answer::Approve
+                } else {
+                    Answer::Reject
+                },
+            ),
+            Prompt::Command(revision) => return self.command(revision, line, s, id),
         };
+        Ok((
+            Change::Answer {
+                request,
+                read: Box::new(move || Ok(answer)),
+            },
+            0,
+        ))
+    }
 
+    fn command(
+        &self,
+        revision: usize,
+        line: &str,
+        s: &Session,
+        id: &str,
+    ) -> Result<(Change, usize), Failure> {
         let args = shlex::split(line).ok_or_else(|| Failure::request("Незакрытая кавычка"))?;
         let mut argv: Vec<_> = std::iter::once("autopilot".into())
             .chain(args.into_iter().map(std::ffi::OsString::from))
@@ -1027,7 +998,9 @@ impl Browser {
                     && decision.text.is_none()
                     && decision.file.as_deref().is_none_or(|path| path == "-")
                 {
-                    return Err(Failure::request("Используйте t или --file ПУТЬ"));
+                    return Err(Failure::request(
+                        "Нажмите Enter для ответа или укажите --file ПУТЬ",
+                    ));
                 }
                 *run = Some(id.into());
             }

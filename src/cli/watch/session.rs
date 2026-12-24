@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
 
 use super::actions::Actions;
-use super::frame::{Frame, elapsed, reason, stamp, state};
+use super::frame::{Frame, elapsed, label, reason, stamp, state};
+use super::graph::Graph;
 use super::pages::{Item, paint};
 use super::paint::*;
 use super::preview as brief;
 use crate::app::activity::{Activity, CallId, Entry, Feed, Open, record_text as preview};
 use crate::app::steps::{Attempt, Completion, Source, Step};
-use crate::app::{Event, Fact, Outcome, Question, Session, Status};
+use crate::app::{Event, Fact, Outcome, Question, Session, Status, Turn};
 use crate::cli::command_line;
 
 #[derive(Default)]
@@ -25,6 +26,9 @@ pub(super) struct Transcript {
     total: usize,
     end: usize,
 }
+
+// A shorter pause is normal for a thinking agent.
+const SILENCE: u64 = 60_000;
 
 struct Block {
     first: usize,
@@ -64,6 +68,11 @@ impl Transcript {
 
     pub(super) fn tools_expanded(&self) -> Option<bool> {
         self.agent.then_some(self.expanded)
+    }
+
+    // The view stays on a chosen attempt or place until the owner returns.
+    pub(super) fn held(&self) -> bool {
+        self.pinned.is_some() || self.position.is_some()
     }
 
     pub(super) fn navigate(&mut self, key: u8, step: &Step) {
@@ -142,7 +151,11 @@ impl Transcript {
                 let group = entries.range(at - first..=last - first);
                 action_rows(group, attempt.start, live && last + 1 == end, c)
             } else {
-                paint(&[activity(entry, attempt.start, self.expanded)], c)
+                let mut rows = paint(&[activity(entry, attempt.start, self.expanded)], c);
+                if !self.expanded && matches!(entry.activity, Activity::Message(_)) {
+                    rows.push(String::new());
+                }
+                rows
             };
             self.cache.push_back(Block {
                 first: at,
@@ -184,12 +197,13 @@ fn action_rows<'a>(
         }
     }
     let tone = if actions.errors() == 0 { MUTED } else { GOLD };
-    let mut items = vec![
-        Item::Gap,
-        Item::Field(stamp(start, time), tone, format!("▸ {}", actions.summary())),
-    ];
+    let mut items = vec![Item::Moment(
+        stamp(start, time),
+        tone,
+        format!("▸ {}", actions.summary()),
+    )];
     if let Some(text) = actions.detail(live) {
-        items.push(Item::Field(
+        items.push(Item::Moment(
             String::new(),
             if actions.errors() == 0 { BLUE } else { GOLD },
             text,
@@ -235,7 +249,7 @@ fn activity(entry: &Entry, start: u64, expanded: bool) -> Item {
             (color, format!("{label}  {}{body}", step(id)))
         }
     };
-    Item::Field(stamp(start, entry.time), tone, text)
+    Item::Moment(stamp(start, entry.time), tone, text)
 }
 
 fn actor(attempt: &Attempt) -> String {
@@ -243,54 +257,22 @@ fn actor(attempt: &Attempt) -> String {
         Source::Git => "Git",
         Source::Command(_) => "Команда",
         Source::External(_) => "External",
-        Source::Agent(name) => name,
+        Source::Agent(name) => return name.into(),
     };
     match &attempt.action.work {
-        Some(w) => format!("{who} · {:?}", w.phase),
+        Some(w) => format!("{who}  ·  {:?}", w.phase),
         None => who.into(),
     }
 }
 
-fn introduction(s: &Session, attempt: &Attempt) -> Vec<Item> {
-    let a = attempt.action;
-    let cause = s.issuance(attempt).cause;
-    let mut items = vec![Item::Field(
-        "+00:00.000".into(),
-        MUTED,
-        format!("Выдано {} · {cause}", a.attempt_id),
-    )];
+fn introduction(attempt: &Attempt) -> Vec<Item> {
     match attempt.source {
-        Source::Command(argv) | Source::External(argv) => {
-            items.push(Item::Text(BOLD, format!("$ {}", command_line(argv))))
-        }
-        Source::Git => {
-            if let Some(q) = &s.plan.queue {
-                items.push(Item::Text(PLAIN, format!("Ветка  {}", q.label())));
-            }
-            if let Some(work) = &a.work {
-                for (title, text) in [
-                    ("Дерево", &work.slot),
-                    ("База", &work.base),
-                    ("Снимок", &work.tree),
-                    ("Источник", &work.source),
-                    ("Цель", &work.target),
-                    ("Кандидат", &work.candidate),
-                ] {
-                    if !text.is_empty() {
-                        items.push(Item::Text(PLAIN, format!("{title}  {text}")));
-                    }
-                }
-            }
-            if let Some(path) = attempt
-                .result
-                .and_then(|r| r.diagnostics.workspace.as_ref())
-            {
-                items.push(Item::Text(PLAIN, format!("Worktree  {path}")));
-            }
-        }
-        Source::Agent(_) => {}
+        Source::Command(argv) | Source::External(argv) => vec![
+            Item::Text(BOLD, format!("$ {}", command_line(argv))),
+            Item::Gap,
+        ],
+        Source::Git | Source::Agent(_) => Vec::new(),
     }
-    items
 }
 
 fn verdict<'a>(
@@ -370,31 +352,37 @@ fn conclusion(
     } else {
         "Итог"
     };
-    let mut items = vec![Item::Gap];
+    let mut items = Vec::new();
+    if !compact {
+        items.push(Item::Gap);
+    }
     match result.outcome {
         Outcome::Completed { message, .. } if compact => {
-            if Some(message.as_str()) != shown && attempt.rejection().is_none() {
-                items.push(Item::Field(
+            if Some(message.as_str()) != shown {
+                items.push(Item::Moment(
                     t.clone(),
                     PLAIN,
                     format!("● {}", brief::message(message)),
                 ));
+                items.push(Item::Gap);
             }
         }
         Outcome::Failed { message } if compact => {
-            items.push(Item::Field(
+            items.push(Item::Moment(
                 t.clone(),
                 RED,
                 format!("× {}", brief::message(message)),
             ));
+            items.push(Item::Gap);
         }
-        _ => items.push(Item::Field(
+        _ => items.push(Item::Moment(
             t.clone(),
             tone,
             format!("{label}  {code}{text}"),
         )),
     }
-    if matches!(result.outcome, Outcome::Completed { .. })
+    if !compact
+        && matches!(result.outcome, Outcome::Completed { .. })
         && let Some(problem) = attempt.problem(shown)
     {
         items.push(Item::Text(RED, preview(&problem.line).into_owned()));
@@ -420,13 +408,17 @@ fn conclusion(
             .map_or_else(String::new, |reason| format!(" · {}", preview(reason))),
     };
     if !compact {
-        items.push(Item::Field(t, tone, format!("Движок  {decision}{detail}")));
+        items.push(Item::Moment(t, tone, format!("Движок  {decision}{detail}")));
+    } else if attempt.rejection().is_some() {
+        items.push(Item::Moment(t, RED, "× Отклонено".into()));
+    } else if matches!(
+        result.record.changes.get(&attempt.action.node_id),
+        Some(Status::Succeeded { .. } | Status::Running { .. })
+    ) {
+        // The next service phase of an accepted answer is not news.
+        items.push(Item::Moment(t, GREEN, "✓ Принято".into()));
     } else if !matches!(result.outcome, Outcome::Failed { .. }) || !detail.is_empty() {
-        items.push(Item::Field(
-            "Решение".into(),
-            tone,
-            format!("{decision}{detail}"),
-        ));
+        items.push(Item::Moment(t, tone, format!("{decision}{detail}")));
     }
     items
 }
@@ -434,7 +426,7 @@ fn conclusion(
 fn question(s: &Session, q: &Question, start: u64) -> Vec<Item> {
     let mut items = vec![
         Item::Gap,
-        Item::Field(
+        Item::Moment(
             stamp(start, Some(q.opened)),
             GOLD,
             format!("Вопрос {}\n{}", q.id, preview(&q.message)),
@@ -446,11 +438,11 @@ fn question(s: &Session, q: &Question, start: u64) -> Vec<Item> {
     }
     let resolution = match q.resolution(s) {
         None => Item::Text(BOLD, "Ждёт ответа · ? открыть".into()),
-        Some((time, _)) => Item::Field(stamp(start, Some(time)), BOLD, q.outcome(s).into()),
+        Some((time, _)) => Item::Moment(stamp(start, Some(time)), BOLD, q.outcome(s).into()),
     };
     items.push(resolution);
     if let Some((index, reason)) = &q.invalidated {
-        items.push(Item::Field(
+        items.push(Item::Moment(
             stamp(start, Some(s.history[*index].time)),
             GOLD,
             reason.clone(),
@@ -464,8 +456,8 @@ impl Transcript {
         &mut self,
         frame: &Frame,
         height: usize,
-        run: &str,
         open: Open,
+        graph: Option<&Graph>,
         node: &str,
         scroll: &mut usize,
     ) -> Vec<String> {
@@ -473,37 +465,30 @@ impl Transcript {
         let step = s.step(node);
         let c = frame.canvas;
         let (tone, icon, status) = state(s, node, frame.live, frame.tick);
-        let mut current = format!("{node}   {icon} {status}");
-        if let Some(active) = step
-            .attempts
-            .last()
-            .filter(|a| a.active && (self.expanded || !matches!(a.source, Source::Agent(_))))
-        {
-            current.push_str(&format!(" · {}", actor(active)));
-        }
-        if let Some(q) = step.questions.iter().find(|q| q.closed.is_none()) {
-            current.push_str(&format!(" · ? {}", q.id));
-        }
-        let mut head = paint(&[Item::Text(tone, current)], c);
+        let status = format!("{icon} {status}");
+        let clock = match frame.time(node) {
+            time if time.is_empty() => time,
+            time => format!("   {time}"),
+        };
+        let name = label(s, node, frame.heading);
+        let mut head = vec![frame.trail(graph, Some(&name), &[(tone, &status), (PLAIN, &clock)])];
 
         let index = self.pinned.or_else(|| step.preferred());
         let mut intro = Vec::new();
         let mut tail = Vec::new();
         let mut start = step.questions.first().map_or(s.time(), |q| q.opened);
         if let Some(index) = index {
-            self.select(&step, index, run, open);
+            self.select(&step, index, frame.run(), open);
             let a = &step.attempts[index];
-            let compact = self.agent && !self.expanded;
+            // Git has no feed of its own, only a result.
+            let compact = match a.source {
+                Source::Agent(_) => !self.expanded,
+                Source::Git => true,
+                Source::Command(_) | Source::External(_) => false,
+            };
             self.output(c, a, frame.live);
             start = a.start;
             let count = step.attempts.len();
-            let mode = if index + 1 < count {
-                "История"
-            } else if self.pinned.is_some() {
-                "Выбрано"
-            } else {
-                "Слежение"
-            };
             let (style, state) = if a.unknown || a.active && !frame.live {
                 (GOLD, "нужна сверка")
             } else if let Some(r) = a.result.filter(|_| !a.active) {
@@ -526,56 +511,47 @@ impl Transcript {
             } else {
                 (ORANGE, "выдано")
             };
-            let duration = match a.duration(frame.live, frame.now) {
-                Some(ms) if ms < 1000 && !a.active => format!("{ms} мс"),
-                Some(ms) => elapsed(ms),
-                None => "длительность неизвестна".into(),
-            };
-            let latest = self.feed.last_output;
-            let age = match latest {
-                Some(time) => format!("{} назад", elapsed(frame.now.saturating_sub(time))),
-                None if self.feed.entries.is_empty()
-                    && self.feed.partial.is_empty()
-                    && self.feed.gap.is_none()
-                    && self.feed.error.is_none() =>
-                {
-                    "нет вывода".into()
-                }
-                None => "время неизвестно".into(),
-            };
-            let duration_label = if c.width < 50 {
-                "Время"
-            } else {
-                "Длительность"
-            };
-            let selected = format!("{mode}  {}/{} · {}", index + 1, count, actor(a));
+            // One quiet line: who works and what sets this attempt apart.
+            // Service phases of Git surround the attempts of the executor.
+            let own = |a: &&Attempt| !matches!(a.source, Source::Git);
+            let turns = step.attempts.iter().filter(own).count();
+            let turn = step.attempts[..=index].iter().filter(own).count();
+            let repeated = turns > 1 && own(&a);
+            let mut facts = vec![actor(a)];
+            if repeated {
+                facts.push(format!("попытка {turn} из {turns}"));
+            }
+            let mut tone = MUTED;
+            if index + 1 < count || a.unknown {
+                facts.push(state.into());
+                tone = style;
+            }
+            if let Some(ms) = a.duration(frame.live, frame.now).filter(|_| repeated) {
+                facts.push(elapsed(ms));
+            }
+            let silent = self
+                .feed
+                .last_output
+                .map(|time| frame.now.saturating_sub(time))
+                .filter(|ms| a.active && frame.live && *ms >= SILENCE);
+            if let Some(ms) = silent {
+                facts.push(format!("молчит {}", elapsed(ms)));
+            }
+            if c.height >= 20 {
+                head.push(String::new());
+            }
+            head.extend(paint(&[Item::Text(tone, facts.join("  ·  "))], c));
             if compact {
-                let state = if index + 1 < count {
-                    format!(" · {state}")
-                } else {
-                    String::new()
-                };
-                head.extend(paint(
-                    &[Item::Text(
-                        MUTED,
-                        format!("{selected}{state} · {duration} · Активность {age}"),
-                    )],
-                    c,
-                ));
-                intro.push(Item::Text(FAINT, s.issuance(a).cause.into()));
-                intro.push(Item::Gap);
+                if let Turn::Repair { repair, .. } = &a.action.turn {
+                    for f in repair {
+                        let check = label(s, &f.node_id, frame.heading);
+                        intro.push(Item::Text(GOLD, format!("Замечания {check}")));
+                        intro.push(Item::Text(PLAIN, brief::message(&f.message)));
+                        intro.push(Item::Gap);
+                    }
+                }
             } else {
-                head.extend(paint(
-                    &[
-                        Item::Text(style, format!("{selected} · {state}")),
-                        Item::Text(
-                            MUTED,
-                            format!("{duration_label} {duration} · Активность {age}"),
-                        ),
-                    ],
-                    c,
-                ));
-                intro = introduction(s, a);
+                intro = introduction(a);
                 if let Source::Agent(_) = a.source
                     && let Some(session) = a.session(self.feed.session.as_deref())
                 {
@@ -620,7 +596,11 @@ impl Transcript {
                     .copied()
                     .find(|q| q.attempt.as_deref() == Some(result.id));
                 let message = question.and_then(|_| a.agent_message()).or(shown);
-                tail.extend(conclusion(a, result, message, question, compact));
+                let mut result = conclusion(a, result, message, question, compact);
+                if self.feed.entries.is_empty() && matches!(result.first(), Some(Item::Gap)) {
+                    result.remove(0);
+                }
+                tail.extend(result);
             }
         } else if step.questions.is_empty() {
             let why = reason(s, node)
@@ -631,7 +611,7 @@ impl Transcript {
                         .waits
                         .get(node)
                         .and_then(|v| v.first())
-                        .map(|reason| frame.wait_text(reason))
+                        .map(|reason| frame.wait_text(reason, s.plan.job(node)))
                 })
                 .unwrap_or_else(|| {
                     if s.closed() {
@@ -752,6 +732,7 @@ impl Transcript {
         if !notes.is_empty() {
             head.extend(paint(&[Item::Text(GOLD, notes.join(" · "))], c));
         }
+        head.push(String::new());
         let count = height.saturating_sub(head.len());
         let end = lines.len().saturating_sub(count);
         self.end = end;

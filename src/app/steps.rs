@@ -4,7 +4,7 @@ use crate::core::Evidence;
 use std::collections::BTreeMap;
 
 use super::{
-    Action, Answer, Diagnostics, Event, Intent, Map, Operation, Outcome, Plan, Question, Record,
+    Action, Answer, Diagnostics, Event, Intent, Operation, Outcome, Phase, Plan, Question, Record,
     Session, State, Status, Turn,
 };
 use crate::core::RequestKind;
@@ -19,6 +19,69 @@ impl Plan {
         } else {
             None
         }
+    }
+}
+
+// The words people know the work by, shared by the screen and notifications.
+// IDs stay the address in the CLI.
+impl Plan {
+    pub(crate) fn project(&self) -> &str {
+        std::path::Path::new(&self.workspace)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&self.workspace)
+    }
+
+    pub(crate) fn task_key<'a>(&'a self, job: &'a str) -> &'a str {
+        self.queue
+            .as_ref()
+            .and_then(|q| q.editions.get(job))
+            .map_or(job, |spec| &spec.id)
+    }
+
+    // A committed notice can name work which a later plan no longer has.
+    pub(crate) fn task_title<'a>(&'a self, id: &'a str) -> &'a str {
+        let Some(queue) = &self.queue else {
+            return &self.workflow;
+        };
+        let described = |workflow| {
+            self.nodes
+                .get(id)
+                .and_then(|step| self.definitions[&step.uses].description.as_deref())
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(workflow)
+        };
+        let Some(job) = queue.jobs.iter().find(|job| job.job_id == id) else {
+            let audit = queue.audits.get(id);
+            return audit.map_or(id, |audit| described(&audit.workflow));
+        };
+        match (queue.editions.get(id), &job.source) {
+            (Some(spec), _) => spec.title().unwrap_or(&job.workflow),
+            (None, Some(source)) => &source.key,
+            (None, None) => described(&job.workflow),
+        }
+    }
+
+    // Git checkout and cleanup are steps of the queue, named by their route.
+    pub(crate) fn service(&self, id: &str) -> Option<&'static str> {
+        let step = self.nodes.get(id)?;
+        if !matches!(self.definitions[&step.uses].operation, Operation::Local) {
+            return None;
+        }
+        match self.queue.as_ref()?.routes.get(id)?.first()? {
+            Phase::Checkout => Some("Подготовка"),
+            Phase::Cleanup => Some("Очистка"),
+            _ => None,
+        }
+    }
+
+    // The name of a step inside its own task.
+    pub(crate) fn step_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.service(id).unwrap_or_else(|| {
+            id.strip_prefix(self.job(id))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(id)
+        })
     }
 }
 
@@ -321,7 +384,7 @@ impl Session {
         }
     }
 
-    pub(super) fn current_attempts(&self) -> impl Iterator<Item = Attempt<'_>> {
+    pub fn current_attempts(&self) -> impl Iterator<Item = Attempt<'_>> {
         self.attempts().into_iter().filter(|a| {
             let id = &a.action.node_id;
             self.plan.nodes.contains_key(id) && generation(a.plan, id) == generation(&self.plan, id)
@@ -409,49 +472,6 @@ impl Session {
             .into_iter()
             .find(|a| a.action.attempt_id == key)
             .ok_or_else(|| format!("unknown attempt {key}"))
-    }
-
-    pub fn ports(&self, node: &str) -> (Map<String>, Map<String>) {
-        let step = &self.plan.nodes[node];
-        let contract = &self.plan.definitions[&step.uses].contract;
-        let describe = |m: &super::Material| format!("{} · v{}", m.source, m.version);
-        let inputs = contract
-            .inputs
-            .keys()
-            .map(|name| {
-                let source = match step.inputs.get(name) {
-                    Some(super::Resolved::Rejections { rejections }) => {
-                        format!("rejections {rejections:?}")
-                    }
-                    Some(super::Resolved::Literal { source, .. }) => format!("{source} · v0"),
-                    Some(super::Resolved::From { from }) => self
-                        .state
-                        .material(&self.plan, from)
-                        .as_ref()
-                        .map(describe)
-                        .unwrap_or_else(|_| from.clone()),
-                    None => "—".into(),
-                };
-                (name.clone(), source)
-            })
-            .collect();
-        let outputs = contract
-            .outputs
-            .keys()
-            .map(|name| {
-                let source = match self.state.status(node) {
-                    Some(Status::Succeeded { outputs }) => outputs.get(name).map(describe),
-                    _ => None,
-                };
-                (
-                    name.clone(),
-                    source
-                        .or_else(|| step.exports.get(name).cloned())
-                        .unwrap_or_else(|| "—".into()),
-                )
-            })
-            .collect();
-        (inputs, outputs)
     }
 }
 

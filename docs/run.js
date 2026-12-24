@@ -1,9 +1,13 @@
-// `ap run` in the browser. The screen follows the layout, colours and words of
-// the terminal UI in src/cli/watch for the queue from the conversation above:
-// five specs, the implement-heavy graph with two parallel checks, three executors and
-// one question from an agent. Nothing is executed and time runs faster. Keys
-// and clicks open the same pages as in a terminal.
+// `ap run` in the browser. The screen repeats the terminal UI in src/cli/watch
+// for the queue from the conversation above: five specs, a graph with two
+// parallel checks, three executors and one question from an agent. Nothing is
+// executed and time runs faster. Keys and clicks open the same pages as in a
+// terminal.
 function runScreen(root) {
+  const {
+    PLAIN, BOLD, MUTED, FAINT, ORANGE, STRONG, GOLD, GREEN, RED, BLUE, GAP, SLOT, MARKS,
+    width, clamp, elapsed, spinner, outOf
+  } = termui
   const quiet = matchMedia('(prefers-reduced-motion: reduce)')
   const find = (selector, base = root) => base.querySelector(selector)
   const findAll = (selector, base = root) => [...base.querySelectorAll(selector)]
@@ -21,25 +25,29 @@ function runScreen(root) {
 
   // ---------------------------------------------------------------- the run
 
-  const RUN = '1797612450118274000-4127'
   const PROJECT = 'shop'
   const BRANCH = 'main'
-  const FLOW = 'implement-heavy'
   const SPEED = 20
   const SLOTS = 3
   const FRAME = 80
-  const INTRO = 14
+  const INTRO = 13
   const ANSWER = 'Только CSV. Excel сделаем отдельной задачей.'
+  const CHANGES = { files: 20, added: 486, removed: 112 }
 
   const TASKS = [
-    { id: 'J1', spec: '010', name: 'Экспорт в CSV', file: 'export-csv', code: ['src/orders/export-csv.ts', 'src/orders/table.tsx'], hash: '4f2a9c1' },
-    { id: 'J2', spec: '011', name: 'Фильтр по дате', file: 'date-filter', code: ['src/orders/date-filter.tsx', 'src/orders/query.ts'], hash: 'b71e03d' },
-    { id: 'J3', spec: '012', name: 'Импорт клиентов', file: 'import-clients', code: ['src/clients/import.ts', 'src/clients/csv.ts'], hash: '9c5d2e8' },
-    { id: 'J4', spec: '013', name: 'Тёмная тема', file: 'dark-theme', code: ['src/theme/dark.css', 'src/theme/switch.tsx'], hash: 'e03a7f4' },
-    { id: 'J5', spec: '014', name: 'Поиск по заказам', file: 'order-search', code: ['src/orders/search.ts', 'src/orders/table.tsx'], hash: '16b8d5a' }
+    { key: '010', title: 'Экспорт в CSV', file: 'export-csv', code: ['src/orders/export-csv.ts', 'src/orders/table.tsx'], hash: '4f2a9c1e',
+      plan: 'Добавляю кнопку «Скачать CSV» в таблицу заказов.', result: 'Экспорт работает и на пустой таблице. Тесты добавлены.' },
+    { key: '011', title: 'Фильтр по дате', file: 'date-filter', code: ['src/orders/date-filter.tsx', 'src/orders/query.ts'], hash: 'b71e03d8',
+      plan: 'Добавляю выбор периода и передаю его в запрос.', result: 'Фильтр по дате готов, тесты проходят.' },
+    { key: '012', title: 'Импорт клиентов', file: 'import-clients', code: ['src/clients/import.ts', 'src/clients/csv.ts'], hash: '9c5d2e80',
+      plan: 'Смотрю, как сейчас устроен список клиентов.', result: 'Импорт из CSV готов. Excel оставлен для отдельной задачи.' },
+    { key: '013', title: 'Тёмная тема', file: 'dark-theme', code: ['src/theme/dark.css', 'src/theme/switch.tsx'], hash: 'e03a7f4b',
+      plan: 'Выношу цвета в переменные, затем добавлю переключатель.', result: 'Тема переключается и запоминается.' },
+    { key: '014', title: 'Поиск по заказам', file: 'order-search', code: ['src/orders/search.ts', 'src/orders/table.tsx'], hash: '16b8d5a2',
+      plan: 'Добавляю строку поиска по номеру и имени клиента.', result: 'Поиск находит заказы по номеру и имени.' }
   ]
 
-  // Real seconds of work. J2 goes back once with remarks, J3 asks a question.
+  // Real seconds of work. 011 goes back once with remarks, 012 asks a question.
   const WORK = [
     { impl: 6.2, architecture: 3.6, review: 4.4 },
     { impl: 7.4, architecture: 3.2, review: 3.8, repair: 3.4 },
@@ -52,337 +60,24 @@ function runScreen(root) {
   const COST = { prepare: .6, candidate: 2.4, deliver: 1.3, cleanup: .4 }
 
   const STEPS = [
-    { id: 'prepare', label: 'Подготовка', who: 'git', after: '│' },
-    { id: 'impl', who: 'codex', uses: 'spec.author@1', after: '│', about: 'Автор в дереве задания' },
-    { id: 'snapshot', who: 'git', uses: 'git.snapshot@1', after: '├─╮', about: 'Снимок подготовленного рабочего дерева задания' },
-    { id: 'architecture', who: 'codex', uses: 'project.architecture@1', check: true, rails: '  │', after: '│ │', about: 'Проверить архитектуру изменения' },
-    { id: 'review', who: 'claude', uses: 'project.review@1', check: true, lane: 1, rails: '│  ', after: '│ │', about: 'Проверить код и тесты' },
-    { id: 'verify', who: 'git', command: 'npm test', uses: 'git.verify@1', before: '├─╯', after: '│', about: 'Проверка снимка и создание коммита автора' },
-    { id: 'candidate', who: 'git', uses: 'git.candidate@1', after: '│', about: 'Интеграция с предыдущим результатом и повтор verify на SHA кандидата' },
-    { id: 'deliver', who: 'git', uses: 'git.deliver@1', after: '│', about: 'Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.' },
-    { id: 'cleanup', label: 'Очистка', who: 'git', about: 'Освободить собственные чистые деревья после приёмки' }
+    { id: 'prepare', label: 'Подготовка', who: 'Git', after: '│' },
+    { id: 'impl', who: 'codex', after: '│', about: 'Выполнить задачу в отдельном дереве' },
+    { id: 'snapshot', who: 'Git', after: '├─╮', about: 'Снимок рабочего дерева' },
+    { id: 'architecture', who: 'codex', rails: '  │', after: '│ │', about: 'Проверить архитектуру изменения' },
+    { id: 'review', who: 'claude', lane: 1, rails: '│  ', after: '│ │', about: 'Проверить код и тесты' },
+    { id: 'verify', who: 'Git', command: 'npm test', before: '├─╯', after: '│', about: 'Проверка снимка и создание коммита' },
+    { id: 'candidate', who: 'Git', after: '│', about: 'Интеграция с предыдущим результатом и повтор verify' },
+    { id: 'deliver', who: 'Git', after: '│', about: 'Приёмка в журнал запуска. Ветка пользователя остаётся прежней.' },
+    { id: 'cleanup', label: 'Очистка', who: 'Git', about: 'Освободить деревья после приёмки' }
   ]
   const STEP = Object.fromEntries(STEPS.map(step => [step.id, step]))
   const NEEDS = {
     prepare: [], impl: ['prepare'], snapshot: ['impl'], architecture: ['snapshot'], review: ['snapshot'],
     verify: ['architecture', 'review'], candidate: ['verify'], deliver: ['candidate'], cleanup: ['deliver']
   }
-  const NEXT = Object.fromEntries(STEPS.map(step => [step.id, STEPS.filter(other => NEEDS[other.id].includes(step.id)).map(other => other.id)]))
-
-  // `ap plan` captured from the real CLI for the same project: specs 010–014
-  // added to main, workflows/implement-heavy.toml as on the page, maxParallel = 3 and
-  // npm test as the verification. The directory is a sample path and hashes are abbreviated.
-  const PLAN = `План очереди  ·  refs/heads/main  ·  задач 5  ·  редакция 1  ·  maxParallel = 3
-Каталог  /Users/you/work/shop
-timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.
-Исходная база  d9b27846…
-Задача J1  ·  specs / "010"  export-csv  ·  git:d9b27846…  ·  SHA-256 13635e0e…  ·  implement-heavy  ·  приоритет 1  ·  зависимости нет
-    specs  ·  обязательная проверка J1/snapshot.tree до J1/verify
-Задача J2  ·  specs / "011"  date-filter  ·  git:d9b27846…  ·  SHA-256 8048e187…  ·  implement-heavy  ·  приоритет 2  ·  зависимости нет
-    specs  ·  обязательная проверка J2/snapshot.tree до J2/verify
-Задача J3  ·  specs / "012"  import-clients  ·  git:d9b27846…  ·  SHA-256 c34babbf…  ·  implement-heavy  ·  приоритет 3  ·  зависимости нет
-    specs  ·  обязательная проверка J3/snapshot.tree до J3/verify
-Задача J4  ·  specs / "013"  dark-theme  ·  git:d9b27846…  ·  SHA-256 e15ba38c…  ·  implement-heavy  ·  приоритет 4  ·  зависимости нет
-    specs  ·  обязательная проверка J4/snapshot.tree до J4/verify
-Задача J5  ·  specs / "014"  order-search  ·  git:d9b27846…  ·  SHA-256 d510fa9a…  ·  implement-heavy  ·  приоритет 5  ·  зависимости нет
-    specs  ·  обязательная проверка J5/snapshot.tree до J5/verify
-Приёмка в результат запуска  ·  J1 → J2 → J3 → J4 → J5
-Проверка  npm test  ·  предел доработок проекта 1
-Вход J1/spec = «spec/actual/010-export-csv.md»
-Вход J2/spec = «spec/actual/011-date-filter.md»
-Вход J3/spec = «spec/actual/012-import-clients.md»
-Вход J4/spec = «spec/actual/013-dark-theme.md»
-Вход J5/spec = «spec/actual/014-order-search.md»
-∥ Независимые ветки могут идти параллельно в пределах лимитов и ресурсов.
-  J1/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево  ·  ∥ J2/@base, J3/@base, J4/@base, J5/@base
-  J2/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
-  J3/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
-  J4/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
-  J5/@base  локально  [@base]  ·  Зафиксировать принятую базу, создать отдельное рабочее дерево
-  J1  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска  ·  ∥ J2, J3, J4, J5
-    input.J1/spec → J1.spec
-    J1 ждёт J1/@base
-    J1/deliver.commit → J1.commit
-  J1/impl  codex  [spec.author@1]  ·  Автор в дереве задания  ·  ∥ J2/impl, J3/impl, J4/impl, J5/impl
-    Вызов J1 · @workflow/implement-heavy
-    input.J1/spec → J1/impl.spec
-    Предел возвратов  maxRepairs = 1
-  J1/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания  ·  ∥ J2/snapshot, J3/snapshot, J4/snapshot, J5/snapshot
-    Вызов J1 · @workflow/implement-heavy
-    J1/impl → J1/snapshot (after)
-    J1/snapshot ждёт J1/@base
-    Проверки одной редакции  J1/architecture ∥ J1/review
-    Замечания и предыдущий результат ↩ J1/impl  ·  maxRepairs = 1
-    После доработки заново  J1/architecture, J1/review
-  J1/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка  ·  ∥ J1/review, J2/architecture, J2/review, J3/architecture, J3/review, J4/architecture, J4/review, J5/architecture, J5/review
-    Вызов J1 · @workflow/implement-heavy
-    J1/snapshot.tree → J1/architecture.subject
-  J1/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
-    Вызов J1 · @workflow/implement-heavy
-    J1/snapshot.tree → J1/review.subject
-  J1/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  ∥ J2/verify, J3/verify, J4/verify, J5/verify  ·  объединение
-    Вызов J1 · @workflow/implement-heavy
-    J1/snapshot.tree → J1/verify.subject
-    J1/architecture → J1/verify (after)
-    J1/review → J1/verify (after)
-  J1/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата
-    Вызов J1 · @workflow/implement-heavy
-    J1/verify.commit → J1/candidate.source
-    J1/candidate ждёт J1/architecture
-    J1/candidate ждёт J1/review
-    Повтор verify на коммите кандидата и сверка файлов
-  J1/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
-    Вызов J1 · @workflow/implement-heavy
-    J1/candidate.commit → J1/deliver.candidate
-    J1/deliver ждёт J1/architecture
-    J1/deliver ждёт J1/review
-    Сверка объекта и приёмка пары SHA в журнал запуска
-  J2  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
-    input.J2/spec → J2.spec
-    J2 ждёт J2/@base
-    J2/deliver.commit → J2.commit
-  J2/impl  codex  [spec.author@1]  ·  Автор в дереве задания
-    Вызов J2 · @workflow/implement-heavy
-    input.J2/spec → J2/impl.spec
-    Предел возвратов  maxRepairs = 1
-  J2/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
-    Вызов J2 · @workflow/implement-heavy
-    J2/impl → J2/snapshot (after)
-    J2/snapshot ждёт J2/@base
-    Проверки одной редакции  J2/architecture ∥ J2/review
-    Замечания и предыдущий результат ↩ J2/impl  ·  maxRepairs = 1
-    После доработки заново  J2/architecture, J2/review
-  J2/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
-    Вызов J2 · @workflow/implement-heavy
-    J2/snapshot.tree → J2/architecture.subject
-  J2/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
-    Вызов J2 · @workflow/implement-heavy
-    J2/snapshot.tree → J2/review.subject
-  J2/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
-    Вызов J2 · @workflow/implement-heavy
-    J2/snapshot.tree → J2/verify.subject
-    J2/architecture → J2/verify (after)
-    J2/review → J2/verify (after)
-  J2/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J1  ·  объединение
-    Вызов J2 · @workflow/implement-heavy
-    J2/verify.commit → J2/candidate.source
-    J2/candidate ждёт J1/architecture
-    J2/candidate ждёт J1/deliver
-    J2/candidate ждёт J1/review
-    J2/candidate ждёт J2/architecture
-    J2/candidate ждёт J2/review
-    Повтор verify на коммите кандидата и сверка файлов
-  J2/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
-    Вызов J2 · @workflow/implement-heavy
-    J2/candidate.commit → J2/deliver.candidate
-    J2/deliver ждёт J1/architecture
-    J2/deliver ждёт J1/review
-    J2/deliver ждёт J2/architecture
-    J2/deliver ждёт J2/review
-    Сверка объекта и приёмка пары SHA в журнал запуска
-  J3  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
-    input.J3/spec → J3.spec
-    J3 ждёт J3/@base
-    J3/deliver.commit → J3.commit
-  J3/impl  codex  [spec.author@1]  ·  Автор в дереве задания
-    Вызов J3 · @workflow/implement-heavy
-    input.J3/spec → J3/impl.spec
-    Предел возвратов  maxRepairs = 1
-  J3/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
-    Вызов J3 · @workflow/implement-heavy
-    J3/impl → J3/snapshot (after)
-    J3/snapshot ждёт J3/@base
-    Проверки одной редакции  J3/architecture ∥ J3/review
-    Замечания и предыдущий результат ↩ J3/impl  ·  maxRepairs = 1
-    После доработки заново  J3/architecture, J3/review
-  J3/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
-    Вызов J3 · @workflow/implement-heavy
-    J3/snapshot.tree → J3/architecture.subject
-  J3/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
-    Вызов J3 · @workflow/implement-heavy
-    J3/snapshot.tree → J3/review.subject
-  J3/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
-    Вызов J3 · @workflow/implement-heavy
-    J3/snapshot.tree → J3/verify.subject
-    J3/architecture → J3/verify (after)
-    J3/review → J3/verify (after)
-  J3/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J2  ·  объединение
-    Вызов J3 · @workflow/implement-heavy
-    J3/verify.commit → J3/candidate.source
-    J3/candidate ждёт J1/architecture
-    J3/candidate ждёт J1/review
-    J3/candidate ждёт J2/architecture
-    J3/candidate ждёт J2/deliver
-    J3/candidate ждёт J2/review
-    J3/candidate ждёт J3/architecture
-    J3/candidate ждёт J3/review
-    Повтор verify на коммите кандидата и сверка файлов
-  J3/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
-    Вызов J3 · @workflow/implement-heavy
-    J3/candidate.commit → J3/deliver.candidate
-    J3/deliver ждёт J1/architecture
-    J3/deliver ждёт J1/review
-    J3/deliver ждёт J2/architecture
-    J3/deliver ждёт J2/review
-    J3/deliver ждёт J3/architecture
-    J3/deliver ждёт J3/review
-    Сверка объекта и приёмка пары SHA в журнал запуска
-  J4  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
-    input.J4/spec → J4.spec
-    J4 ждёт J4/@base
-    J4/deliver.commit → J4.commit
-  J4/impl  codex  [spec.author@1]  ·  Автор в дереве задания
-    Вызов J4 · @workflow/implement-heavy
-    input.J4/spec → J4/impl.spec
-    Предел возвратов  maxRepairs = 1
-  J4/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
-    Вызов J4 · @workflow/implement-heavy
-    J4/impl → J4/snapshot (after)
-    J4/snapshot ждёт J4/@base
-    Проверки одной редакции  J4/architecture ∥ J4/review
-    Замечания и предыдущий результат ↩ J4/impl  ·  maxRepairs = 1
-    После доработки заново  J4/architecture, J4/review
-  J4/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
-    Вызов J4 · @workflow/implement-heavy
-    J4/snapshot.tree → J4/architecture.subject
-  J4/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
-    Вызов J4 · @workflow/implement-heavy
-    J4/snapshot.tree → J4/review.subject
-  J4/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
-    Вызов J4 · @workflow/implement-heavy
-    J4/snapshot.tree → J4/verify.subject
-    J4/architecture → J4/verify (after)
-    J4/review → J4/verify (after)
-  J4/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J3  ·  объединение
-    Вызов J4 · @workflow/implement-heavy
-    J4/verify.commit → J4/candidate.source
-    J4/candidate ждёт J1/architecture
-    J4/candidate ждёт J1/review
-    J4/candidate ждёт J2/architecture
-    J4/candidate ждёт J2/review
-    J4/candidate ждёт J3/architecture
-    J4/candidate ждёт J3/deliver
-    J4/candidate ждёт J3/review
-    J4/candidate ждёт J4/architecture
-    J4/candidate ждёт J4/review
-    Повтор verify на коммите кандидата и сверка файлов
-  J4/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
-    Вызов J4 · @workflow/implement-heavy
-    J4/candidate.commit → J4/deliver.candidate
-    J4/deliver ждёт J1/architecture
-    J4/deliver ждёт J1/review
-    J4/deliver ждёт J2/architecture
-    J4/deliver ждёт J2/review
-    J4/deliver ждёт J3/architecture
-    J4/deliver ждёт J3/review
-    J4/deliver ждёт J4/architecture
-    J4/deliver ждёт J4/review
-    Сверка объекта и приёмка пары SHA в журнал запуска
-  J5  процесс implement-heavy  [@workflow/implement-heavy]  ·  Код, два параллельных ревью, тесты и коммит запуска
-    input.J5/spec → J5.spec
-    J5 ждёт J5/@base
-    J5/deliver.commit → J5.commit
-  J5/impl  codex  [spec.author@1]  ·  Автор в дереве задания
-    Вызов J5 · @workflow/implement-heavy
-    input.J5/spec → J5/impl.spec
-    Предел возвратов  maxRepairs = 1
-  J5/snapshot  локально  [git.snapshot@1]  ·  Снимок подготовленного рабочего дерева задания
-    Вызов J5 · @workflow/implement-heavy
-    J5/impl → J5/snapshot (after)
-    J5/snapshot ждёт J5/@base
-    Проверки одной редакции  J5/architecture ∥ J5/review
-    Замечания и предыдущий результат ↩ J5/impl  ·  maxRepairs = 1
-    После доработки заново  J5/architecture, J5/review
-  J5/architecture  codex  [project.architecture@1]  ·  Проверить архитектуру изменения  ·  обязательная проверка
-    Вызов J5 · @workflow/implement-heavy
-    J5/snapshot.tree → J5/architecture.subject
-  J5/review  claude  [project.review@1]  ·  Проверить код и тесты  ·  обязательная проверка
-    Вызов J5 · @workflow/implement-heavy
-    J5/snapshot.tree → J5/review.subject
-  J5/verify  локально  [git.verify@1]  ·  Проверка снимка и создание коммита автора  ·  объединение
-    Вызов J5 · @workflow/implement-heavy
-    J5/snapshot.tree → J5/verify.subject
-    J5/architecture → J5/verify (after)
-    J5/review → J5/verify (after)
-  J5/candidate  локально  [git.candidate@1]  ·  Интеграция с предыдущим результатом и повтор verify на SHA кандидата  ·  ∥ @cleanup/J4  ·  объединение
-    Вызов J5 · @workflow/implement-heavy
-    J5/verify.commit → J5/candidate.source
-    J5/candidate ждёт J1/architecture
-    J5/candidate ждёт J1/review
-    J5/candidate ждёт J2/architecture
-    J5/candidate ждёт J2/review
-    J5/candidate ждёт J3/architecture
-    J5/candidate ждёт J3/review
-    J5/candidate ждёт J4/architecture
-    J5/candidate ждёт J4/deliver
-    J5/candidate ждёт J4/review
-    J5/candidate ждёт J5/architecture
-    J5/candidate ждёт J5/review
-    Повтор verify на коммите кандидата и сверка файлов
-  J5/deliver  локально  [git.deliver@1]  ·  Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.
-    Вызов J5 · @workflow/implement-heavy
-    J5/candidate.commit → J5/deliver.candidate
-    J5/deliver ждёт J1/architecture
-    J5/deliver ждёт J1/review
-    J5/deliver ждёт J2/architecture
-    J5/deliver ждёт J2/review
-    J5/deliver ждёт J3/architecture
-    J5/deliver ждёт J3/review
-    J5/deliver ждёт J4/architecture
-    J5/deliver ждёт J4/review
-    J5/deliver ждёт J5/architecture
-    J5/deliver ждёт J5/review
-    Сверка объекта и приёмка пары SHA в журнал запуска
-  @cleanup/J1  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
-    @cleanup/J1 ждёт J1
-    @cleanup/J1 ждёт J1/architecture
-    @cleanup/J1 ждёт J1/review
-    Уборка собственных деревьев с сохранением ссылок
-  @cleanup/J2  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
-    @cleanup/J2 ждёт J1/architecture
-    @cleanup/J2 ждёт J1/review
-    @cleanup/J2 ждёт J2
-    @cleanup/J2 ждёт J2/architecture
-    @cleanup/J2 ждёт J2/review
-    Уборка собственных деревьев с сохранением ссылок
-  @cleanup/J3  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
-    @cleanup/J3 ждёт J1/architecture
-    @cleanup/J3 ждёт J1/review
-    @cleanup/J3 ждёт J2/architecture
-    @cleanup/J3 ждёт J2/review
-    @cleanup/J3 ждёт J3
-    @cleanup/J3 ждёт J3/architecture
-    @cleanup/J3 ждёт J3/review
-    Уборка собственных деревьев с сохранением ссылок
-  @cleanup/J4  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
-    @cleanup/J4 ждёт J1/architecture
-    @cleanup/J4 ждёт J1/review
-    @cleanup/J4 ждёт J2/architecture
-    @cleanup/J4 ждёт J2/review
-    @cleanup/J4 ждёт J3/architecture
-    @cleanup/J4 ждёт J3/review
-    @cleanup/J4 ждёт J4
-    @cleanup/J4 ждёт J4/architecture
-    @cleanup/J4 ждёт J4/review
-    Уборка собственных деревьев с сохранением ссылок
-  @cleanup/J5  локально  [@cleanup]  ·  Освободить собственные чистые деревья после приёмки
-    @cleanup/J5 ждёт J1/architecture
-    @cleanup/J5 ждёт J1/review
-    @cleanup/J5 ждёт J2/architecture
-    @cleanup/J5 ждёт J2/review
-    @cleanup/J5 ждёт J3/architecture
-    @cleanup/J5 ждёт J3/review
-    @cleanup/J5 ждёт J4/architecture
-    @cleanup/J5 ждёт J4/review
-    @cleanup/J5 ждёт J5
-    @cleanup/J5 ждёт J5/architecture
-    @cleanup/J5 ждёт J5/review
-    Уборка собственных деревьев с сохранением ссылок
-Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan --json`
 
   const QUESTION = {
     task: 2,
-    id: `Q1-${RUN}`,
     message: 'Импортировать клиентов только из CSV или ещё из Excel?'
   }
 
@@ -392,14 +87,14 @@ timeout ограничивает запуск программы. wait --timeout
     return {
       t: 0,
       paused: false,
-      attempts: 0,
       question: null,
       answered: null,
       closed: false,
       tasks: TASKS.map((task, index) => ({
         ...task,
         index,
-        title: `${task.spec}  ${task.name}`,
+        started: null,
+        ended: null,
         rejected: false,
         steps: Object.fromEntries(STEPS.map(step => [step.id, {
           status: 'waiting',
@@ -420,15 +115,16 @@ timeout ограничивает запуск программы. wait --timeout
   const running = () => sim.tasks.reduce((sum, task) => sum + STEPS.filter(step => task.steps[step.id].status === 'running').length, 0)
   const doneSteps = task => STEPS.filter(step => task.steps[step.id].status === 'done').length
 
+  // What a waiting step waits for: a step of its task, the delivery of the
+  // previous task, or nothing but a free executor.
   function blockedBy(task, id) {
-    const st = task.steps[id]
-    if (st.status !== 'waiting') return 'state'
+    if (task.steps[id].status !== 'waiting') return 'state'
 
     const missing = NEEDS[id].find(need => task.steps[need].status !== 'done')
-    if (missing) return `dependency ${task.id}/${missing}`
+    if (missing) return label(missing)
 
     const previous = sim.tasks[task.index - 1]
-    if (id === 'candidate' && previous && previous.steps.deliver.status !== 'done') return `dependency ${previous.id}/deliver`
+    if (id === 'candidate' && previous && previous.steps.deliver.status !== 'done') return previous.key
     return null
   }
 
@@ -441,71 +137,49 @@ timeout ограничивает запуск программы. wait --timeout
     return 'waiting'
   }
 
-  function runKind() {
-    if (sim.tasks.every(task => kindOf(task) === 'completed')) return 'completed'
-    if (sim.question) return 'needsAttention'
-    if (sim.paused) return 'paused'
-    return 'running'
-  }
-
   // What the agent shows in its session while it works, at shares of the attempt.
   function script(task, id, turn) {
     const [main, other] = task.code
-    const spec = `spec/actual/${task.spec}-${task.file}.md`
 
     if (id === 'impl' && turn === 'repair') return [
-      [0, 'message', `Читаю замечания ревью для спеки ${task.spec}.`],
-      [.25, 'tool', '$', `rg -n "localeCompare" ${main}`],
-      [.4, 'result', `${main}:18:  rows.filter(r => r.date.localeCompare(from) >= 0)`],
-      [.6, 'tool', 'update', main],
-      [.78, 'tool', '$', 'npm test -- orders'],
-      [.94, 'result', 'Tests: 21 passed, 21 total'],
-      [1, 'message', 'Даты сравниваются через Date. Тест на границу месяца добавлен.']
+      [0, 'message', 'Замечание верное. Перевожу сравнение на даты.'],
+      [.3, 'tool', 'update', main],
+      [.6, 'tool', '$', 'npm test'],
+      [1, 'message', 'Даты сравниваются как даты. Тест на границу месяца добавлен.']
     ]
     if (id === 'impl' && turn === 'answer') return [
-      [0, 'message', `Получил ответ владельца. Продолжаю работу по спеке ${task.spec}.`],
-      [.3, 'tool', 'add', main],
+      [0, 'message', 'Понял, делаю только CSV.'],
+      [.25, 'tool', 'add', main],
       [.5, 'tool', 'add', other],
-      [.72, 'tool', '$', 'npm test -- clients'],
-      [.92, 'result', 'Tests: 9 passed, 9 total'],
-      [1, 'message', 'Импорт из CSV готов. Excel оставлен для отдельной задачи.']
+      [.75, 'tool', '$', 'npm test'],
+      [1, 'message', task.result]
     ]
-    if (id === 'impl') {
-      if (task.index === QUESTION.task) return [
-        [0, 'message', `Читаю ${spec}`],
-        [.35, 'tool', '$', 'rg -n "import" src/clients'],
-        [.55, 'result', 'src/clients/list.tsx:4:import { Client } from "./types"'],
-        [1, 'message', QUESTION.message]
-      ]
-      return [
-        [0, 'message', `Читаю ${spec}`],
-        [.14, 'tool', '$', `rg -n "${task.file.split('-')[0]}" src`],
-        [.24, 'result', `${other}:12:export function ${task.index === 3 ? 'ThemeSwitch' : 'OrdersTable'}() {`],
-        [.42, 'tool', 'add', main],
-        [.58, 'tool', 'update', other],
-        [.76, 'tool', '$', 'npm test'],
-        [.92, 'result', 'Tests: 18 passed, 18 total'],
-        [1, 'message', `Спека ${task.spec} выполнена, лог записан, проверки проходят.`]
-      ]
-    }
+    if (id === 'impl' && task.index === QUESTION.task) return [
+      [0, 'message', task.plan],
+      [.4, 'tool', '$', 'rg -n "import" src/clients'],
+      [1, 'message', QUESTION.message]
+    ]
+    if (id === 'impl') return [
+      [0, 'message', 'Читаю спеку и код рядом.'],
+      [.12, 'tool', 'Read', main],
+      [.3, 'message', task.plan],
+      [.42, 'tool', 'add', main],
+      [.58, 'tool', 'update', other],
+      [.76, 'tool', '$', 'npm test'],
+      [1, 'message', task.result]
+    ]
     if (id === 'architecture') return [
-      [0, 'message', `Сверяю границы модулей для спеки ${task.spec}.`],
-      [.3, 'tool', '$', 'git diff --stat HEAD~1'],
-      [.45, 'result', `${main} | 64 ++++, ${other} | 12 +-`],
-      [1, 'message', 'Архитектура одобрена.']
+      [0, 'message', 'Проверяю границы модулей.'],
+      [.4, 'tool', '$', 'git diff --stat'],
+      [1, 'message', 'Замечаний нет.']
     ]
-    if (id === 'review') {
-      const rejects = task.index === 1 && !task.rejected
-      return [
-        [0, 'message', `Проверяю код и тесты спеки ${task.spec}.`],
-        [.25, 'tool', 'Read', main],
-        [.5, 'tool', 'Grep', 'toISOString'],
-        [1, 'message', rejects ? 'Фильтр сравнивает даты строками. Нужно сравнение через Date и тест на границу месяца.' : 'Замечаний нет.']
-      ]
-    }
+    if (id === 'review') return [
+      [0, 'message', 'Проверяю код и тесты.'],
+      [.3, 'tool', 'Read', main],
+      [1, 'message', task.index === 1 && !task.rejected ? 'Даты сравниваются как строки. Нужны даты и тест на границу месяца.' : 'Замечаний нет.']
+    ]
     if (id === 'verify') return [
       [0, 'stdout', '> shop@1.0.0 test'],
-      [.4, 'stdout', 'PASS  src/orders/table.test.tsx'],
       [.8, 'stdout', 'Tests: 52 passed, 52 total']
     ]
     return []
@@ -520,6 +194,7 @@ timeout ограничивает запуск программы. wait --timeout
     if (id === 'impl' && st.turn === 'repair') length = work.repair
     if (id === 'impl' && st.turn === 'answer') length = work.answer
 
+    task.started ??= sim.t
     st.status = 'running'
     st.accepted = null
     st.attempt++
@@ -527,7 +202,6 @@ timeout ограничивает запуск программы. wait --timeout
     st.until = sim.t + length * SPEED
     st.cost = COST[id] ?? length * SPEED
     st.log = script(task, id, st.turn)
-    sim.attempts++
   }
 
   function finish(task, id) {
@@ -540,8 +214,8 @@ timeout ограничивает запуск программы. wait --timeout
       st.status = 'asking'
       st.message = QUESTION.message
       for (const held of ['architecture', 'review', 'verify']) task.steps[held].status = 'held'
-      sim.question = { ...QUESTION, opened: sim.t }
-      cue('ask')
+      sim.question = QUESTION
+      cue()
       return
     }
 
@@ -561,7 +235,8 @@ timeout ограничивает запуск программы. wait --timeout
       }
     }
 
-    if (id === 'deliver') cue('deliver')
+    if (doneSteps(task) === STEPS.length) task.ended = sim.t
+    if (id === 'deliver') sound('tick')
   }
 
   function settle() {
@@ -591,207 +266,85 @@ timeout ограничивает запуск программы. wait --timeout
     settle()
   }
 
-  // ------------------------------------------------------- terminal layout
-
-  const PLAIN = ''
-  const BOLD = 'b'
-  const MUTED = 'm'
-  const FAINT = 'f'
-  const ORANGE = 'o'
-  const STRONG = 's'
-  const GOLD = 'y'
-  const GREEN = 'g'
-  const RED = 'r'
-  const BLUE = 'u'
-  const VIOLET = 'v'
-  const CLAUDE = 'c'
-  const SPARK = 'k'
-  const GAP = 4
-  const SLOT = 3
-  const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
-  const MARKS = {
-    claude: { frames: ['✻', '✽', '✻', '✶', '✢', '✶'], pace: 2, color: CLAUDE },
-    codex: { frames: ['>_', '> '], pace: 6, color: null }
-  }
-
-  const width = text => [...text].length
-
-  class Line {
-    constructor(cols) {
-      this.parts = []
-      this.left = cols
-    }
-
-    push(part) {
-      const last = this.parts.at(-1)
-      if (last && !part.px && !last.px && last.s === part.s && last.a === part.a) last.t += part.t
-      else this.parts.push(part)
-    }
-
-    spaces(count) {
-      const n = Math.max(0, Math.min(count, this.left))
-      if (!n) return
-      this.push({ s: PLAIN, t: ' '.repeat(n) })
-      this.left -= n
-    }
-
-    put(style, text, act) {
-      if (this.left <= 0 || !text) return
-
-      let chars = [...text.replace(/[\n\t]/g, ' ')]
-      const cut = chars.length > this.left
-      if (cut) chars = chars.slice(0, this.left - 1)
-
-      this.push({ s: style, t: chars.join('') + (cut ? '…' : ''), a: act })
-      this.left -= chars.length + (cut ? 1 : 0)
-    }
-
-    pixel(top, bottom) {
-      if (this.left <= 0) return
-      this.push({ px: true, top, bottom })
-      this.left--
-    }
-
-    cell(size, fill) {
-      const extra = Math.max(0, this.left - size)
-      this.left -= extra
-      fill(this)
-      this.spaces(this.left)
-      this.left = extra
-    }
-
-    column(size, style, text) {
-      this.cell(size, line => line.put(style, text))
-    }
-
-    right(style, text) {
-      this.spaces(this.left - width(text))
-      this.put(style, text)
-    }
-
-    sides(right, fill) {
-      const used = right.reduce((sum, [, text]) => sum + width(text), 0)
-      if (used + 12 > this.left) return fill(this)
-
-      this.cell(this.left - used, fill)
-      for (const [style, text, act] of right) this.put(style, text, act)
-    }
-  }
-
-  function wrap(text, size) {
-    const lines = []
-    for (const raw of text.split('\n')) {
-      let rest = [...raw]
-      while (rest.length > size) {
-        const head = rest.slice(0, size).join('')
-        const space = head.lastIndexOf(' ')
-        const split = space > size / 2 ? space : size
-        lines.push(rest.slice(0, split).join(''))
-        rest = rest.slice(split)
-        while (rest[0] === ' ') rest.shift()
-      }
-      lines.push(rest.join(''))
-    }
-    return lines
-  }
-
-  function elapsed(seconds) {
-    const s = Math.max(0, Math.floor(seconds))
-    const clock = String(Math.floor(s / 60) % 60).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
-    return s >= 3600 ? `${Math.floor(s / 3600)}:${clock}` : clock
-  }
-
-  function stamp(seconds) {
-    const ms = Math.round(seconds * 1000)
-    return `+${elapsed(ms / 1000)}.${String(ms % 1000).padStart(3, '0')}`
-  }
+  // ----------------------------------------------------------------- states
 
   const PROGRESS = {
     running: [ORANGE, '●', 'В работе'],
     paused: [GOLD, 'Ⅱ', 'Пауза'],
-    needsAttention: [GOLD, '◆', 'Нужно решение'],
+    needsAttention: [GOLD, '?', 'Нужен ответ'],
     completed: [GREEN, '✓', 'Завершено'],
-    waiting: [MUTED, '○', 'Ожидание']
+    waiting: [MUTED, '○', 'В очереди']
   }
 
-  function state(task, id, tick) {
-    const st = task.steps[id]
-    switch (st.status) {
-      case 'asking': return [GOLD, '?', 'Ждёт ответа']
-      case 'done': return [GREEN, '✓', 'Готово']
-      case 'held': return [GOLD, '◌', 'Задержан']
-      case 'running': return [ORANGE, SPINNER[tick % SPINNER.length], 'Выполняется']
-      default: return [MUTED, '○', 'Ожидает']
-    }
-  }
+  const label = id => STEP[id].label ?? id
+  const active = task => STEPS.filter(step => task.steps[step.id].status === 'running').map(step => step.id)
+  const finished = () => sim.tasks.every(task => kindOf(task) === 'completed')
+  const headline = () => PROGRESS[finished() ? 'completed' : sim.paused ? 'paused' : sim.question ? 'needsAttention' : 'running']
 
   // Time of the current attempt on the screen's clock.
   const attemptTime = st => st.status === 'running' ? (sim.t - st.since) / (st.until - st.since) * st.cost : st.cost
 
+  // Service steps end within a second. Their time only adds noise.
   function stepTime(task, id) {
     const st = task.steps[id]
     if (st.status === 'running') return elapsed(st.spent + attemptTime(st))
-    if (!st.attempt) return '—'
-    return st.spent < 1 ? '< 1 с' : elapsed(st.spent)
+    return st.spent < 1 ? '' : elapsed(st.spent)
   }
 
-  const label = id => STEP[id].label ?? id
-
-  // Agents carry the mark of their own CLI; Git is blue, a command stays plain.
-  function actor(task, id, full) {
-    const step = STEP[id]
-    if (step.who === 'git' && step.command && task.steps[id].status === 'running') return { style: PLAIN, name: full ? step.command : step.command.split(' ')[0] }
-    if (step.who === 'git') return { style: BLUE, name: 'Git' }
-    return { style: VIOLET, name: step.who, mark: MARKS[step.who] }
+  function look(task, id, tick) {
+    const st = task.steps[id]
+    const [tone, mark, status] = {
+      asking: [GOLD, '?', 'Ждёт ответа'],
+      done: [GREEN, '✓', 'Готово'],
+      held: [MUTED, '○', 'Задержан'],
+      running: [ORANGE, spinner(tick), 'Выполняется'],
+      waiting: [MUTED, '○', 'Ожидает']
+    }[st.status]
+    return { tone, mark, status, time: stepTime(task, id), note: id === 'impl' && task.rejected ? 'доработка 1' : '' }
   }
 
-  const actorWidth = who => width(who.name) + (who.mark ? SLOT : 0)
+  // The tests of the verify step are the only program Git starts here.
+  const actor = (task, id) => id === 'verify' && task.steps[id].status === 'running' ? 'npm' : STEP[id].who
 
-  function putMark(line, mark, working, muted) {
-    const frame = working === null ? 0 : Math.floor(working / mark.pace) % mark.frames.length
-    const style = mark.color ?? (muted ? MUTED : BOLD)
-    line.cell(SLOT, cell => cell.put(style, mark.frames[frame]))
+  // The latest words of a step tell what it is doing now.
+  function words(task, id) {
+    const st = task.steps[id]
+    const said = st.log.filter(([share, kind]) => share * st.cost <= attemptTime(st) && (kind === 'message' || kind === 'stdout'))
+    return said.at(-1)?.[2] ?? STEP[id].about ?? ''
   }
 
-  function putActor(line, who, focus, working) {
-    const style = !focus ? MUTED : who.mark ? (who.mark.color ?? BOLD) : who.style
-    if (who.mark) putMark(line, who.mark, working, !focus)
-    line.put(style, who.name)
+  function waiting(task) {
+    const step = STEPS.find(item => task.steps[item.id].status === 'waiting')
+    const reason = step && blockedBy(task, step.id)
+    return reason ? `Ждёт ${reason}` : 'В очереди'
   }
 
-  function waitText(reason) {
-    if (reason?.startsWith('dependency ')) {
-      const node = reason.slice(11)
-      return node.endsWith('/deliver') ? `Ждёт доставки ${node.split('/')[0]}` : `Ждёт ${node}`
-    }
-    return 'Ждёт свободного исполнителя'
-  }
-
-  function taskWait(task) {
+  // The rest of the route. Parallel steps share a stage.
+  function ahead(task) {
+    const levels = {}
+    const stages = []
     for (const step of STEPS) {
-      const reason = blockedBy(task, step.id)
-      if (reason === 'state') continue
-      if (reason?.includes('/deliver')) return waitText(reason)
-      if (!reason) return waitText('maxParallel')
+      const level = Math.max(0, ...NEEDS[step.id].map(need => levels[need]))
+      const left = !step.label && ['waiting', 'held'].includes(task.steps[step.id].status)
+      levels[step.id] = level + (left ? 1 : 0)
+      if (left) (stages[level] ??= []).push(step.id)
     }
-    return 'Ожидает'
+    return stages.map(names => names.join(' + ')).join('  →  ')
   }
 
-  // ---------------------------------------------------------------- frames
+  // ------------------------------------------------------------------- logo
 
   const LOGO = [
-    '..###33###..',
-    '.####44####.',
-    '####5566####',
-    '###44##77###',
-    '##33####888#',
-    '012#####9ooa',
-    '012#####9ooa',
-    '##33####888#',
-    '###44##77###',
-    '####5566####',
-    '.##########.',
-    '..########..'
+    '..###3###..',
+    '.####4####.',
+    '####556####',
+    '##34###788#',
+    '012####9ooa',
+    '012####9ooa',
+    '##34###788#',
+    '####556####',
+    '.#########.',
+    '..#######..'
   ]
   const CYCLE = 26
   const TRAIL = [229, 221, 214, 208, 166]
@@ -833,851 +386,345 @@ timeout ограничивает запуск программы. wait --timeout
   }
 
   function motionOf(tick) {
-    if (quiet.matches) return { kind: 'still', color: { completed: 36, needsAttention: 214 }[runKind()] ?? 202 }
+    const color = finished() ? 36 : 202
+    if (quiet.matches) return { kind: 'still', color }
     if (tick < INTRO) return { kind: 'intro', frame: tick }
 
     const frame = tick - INTRO
-    const kind = runKind()
     if (running() > 0) return { kind: 'flow', frame }
-    if (kind === 'needsAttention') return { kind: 'pulse', frame }
-    return { kind: 'still', color: kind === 'completed' ? 36 : 202 }
+    return sim.question ? { kind: 'pulse', frame } : { kind: 'still', color }
   }
 
-  function logo(line, row, motion) {
-    for (let x = 0; x < 12; x++) line.pixel(pixel(x, 2 * row, motion), pixel(x, 2 * row + 1, motion))
-  }
-
-  function bar(line, task, compact, tick) {
-    const done = doneSteps(task)
-    const total = STEPS.length
-    const count = compact ? `/${total}` : ` из ${total} шагов`
-    const gap = compact ? 1 : 3
-    const size = Math.min(44, line.left - (String(done).length + width(count) + gap))
-    const ink = id => task.steps[id].status === 'waiting' ? FAINT : state(task, id, 0)[0]
-
-    if (size >= 8) {
-      const seg = Math.floor((size + 1) / total)
-      if (seg >= 3 || compact && seg >= 2) {
-        STEPS.forEach((step, i) => {
-          if (i > 0) line.spaces(1)
-          const tone = ink(step.id)
-          if (tone === ORANGE && !quiet.matches) {
-            const at = Math.floor(tick / 2) % (seg + 3)
-            for (let x = 0; x < seg - 1; x++) line.put(x === at ? SPARK : ORANGE, '━')
-          } else {
-            line.put(tone, '━'.repeat(seg - 1))
-          }
-        })
-      } else {
-        let x = 0
-        while (x < size) {
-          const tone = ink(STEPS[Math.floor(x * total / size)].id)
-          const from = x
-          while (x < size && ink(STEPS[Math.floor(x * total / size)].id) === tone) x++
-          line.put(tone, '━'.repeat(x - from))
-        }
-      }
-      line.spaces(gap)
-    }
-    line.put(BOLD, String(done))
-    line.put(MUTED, count)
-  }
-
-  function queueCounts(line, cols) {
-    const total = sim.tasks.length
-    line.put(BOLD, `Очередь · ${total} ${total === 1 ? 'задача' : total < 5 ? 'задачи' : 'задач'}`)
-
-    for (const [kind, tone, name] of [
-      ['completed', GREEN, 'готово'],
-      ['running', ORANGE, 'в работе'],
-      ['needsAttention', GOLD, 'требуют внимания'],
-      ['paused', GOLD, 'на паузе'],
-      ['waiting', MUTED, 'ждут']
-    ]) {
-      const count = sim.tasks.filter(task => kindOf(task) === kind).length
-      if (count === 0 && !(cols >= 60 && ['completed', 'running', 'waiting'].includes(kind))) continue
-
-      const word = kind === 'waiting' && count === 1 ? 'ждёт' : kind === 'needsAttention' && count === 1 ? 'требует внимания' : name
-      const item = `${count} ${word}`
-      const gap = cols < 76 ? 2 : 4
-      if (line.left < width(item) + gap) continue
-      line.spaces(gap)
-      line.put(count > 0 ? tone : MUTED, item)
+  function logo(tick) {
+    const motion = motionOf(tick)
+    return (line, row) => {
+      for (let x = 0; x < LOGO[0].length; x++) line.pixel(pixel(x, 2 * row, motion), pixel(x, 2 * row + 1, motion))
     }
   }
 
-  function queueBar(line) {
-    const total = sim.tasks.length * STEPS.length
-    const done = sim.tasks.reduce((sum, task) => sum + doneSteps(task), 0)
-    const count = `${done} из ${total} ${total % 10 === 1 && total % 100 !== 11 ? 'шага' : 'шагов'}`
-    const size = Math.min(44, line.left - width(count) - 3)
+  // ------------------------------------------------------------------ pages
 
-    if (size >= 8) {
-      const filled = Math.floor(size * done / total)
-      line.put(GREEN, '━'.repeat(filled))
-      line.put(FAINT, '─'.repeat(size - filled))
-      line.spaces(3)
-    }
-    line.put(BOLD, count)
+  // A finished queue leaves its size in Git, a running one its open tasks.
+  function facts() {
+    if (sim.closed) return [[MUTED, `Файлов ${CHANGES.files}`], [GREEN, `+${CHANGES.added}`], [RED, `−${CHANGES.removed}`]]
+
+    const kinds = sim.tasks.map(kindOf)
+    return [
+      ['needsAttention', 'ждёт решения'],
+      ['running', 'в работе'],
+      ['paused', 'на паузе'],
+      ['waiting', 'в очереди']
+    ].map(([kind, name]) => [PROGRESS[kind][0], kinds.filter(item => item === kind).length, name])
+      .filter(([, count]) => count)
+      .map(([tone, count, name]) => [tone, `${count} ${name}`])
   }
 
   function header(f) {
-    const [tone, icon, text] = PROGRESS[runKind()]
-    const clock = `   ${elapsed(sim.t)}`
-    const crew = sim.closed ? [] : [[MUTED, '   Исполнители  '], [PLAIN, `${running()} из ${SLOTS}`]]
-    const status = [[tone, `${icon} ${text}`], [BOLD, clock]]
-
-    const title = line => {
-      line.put(BOLD, 'Autopilot')
-      line.put(STRONG, ui.driver ? '   RUN' : '   WATCH')
-    }
-    const place = line => {
-      line.put(PLAIN, PROJECT)
-      line.put(FAINT, '  /  ')
-      line.put(BLUE, BRANCH)
-    }
-
-    if (f.size === 'large') {
-      const rows = [f.line()]
-      const motion = motionOf(f.tick)
-      for (let y = 0; y < 6; y++) {
-        const line = f.line()
-        line.spaces(2)
-        logo(line, y, motion)
-        line.spaces(4)
-        if (y === 0) line.sides(status, title)
-        if (y === 1) line.sides(crew, place)
-        if (y === 3) queueCounts(line, f.cols)
-        if (y === 4) queueBar(line)
-        rows.push(line)
-      }
-      rows.push(f.line())
-      return rows
-    }
-
-    const first = f.line()
-    first.spaces(2)
-    first.sides(status, line => {
-      title(line)
-      line.spaces(4)
-      place(line)
+    const root = ui.page === 'queue' || ui.page === 'graph'
+    const kinds = sim.tasks.map(kindOf)
+    return termui.header(f, {
+      project: PROJECT,
+      place: BRANCH,
+      state: headline(),
+      clock: elapsed(sim.t),
+      inks: root && kinds.map(kind => kind === 'waiting' ? FAINT : PROGRESS[kind][0]),
+      done: kinds.filter(kind => kind === 'completed').length,
+      one: 'задачи',
+      many: 'задач',
+      facts: facts(),
+      logo: root && logo(f.tick)
     })
-    const counts = f.line()
-    counts.spaces(2)
-    queueCounts(counts, f.cols)
-    const third = f.line()
-    third.spaces(2)
-    third.sides(crew, queueBar)
-
-    const rows = [first, counts, third]
-    if (f.rows >= 16) rows.push(f.line())
-    return rows
-  }
-
-  function tabList() {
-    const tabs = [['o', 'Очередь', ui.page === 'queue'], ['g', 'Граф', ui.page === 'graph']]
-    if (ui.page === 'session') tabs.push(['\r', 'Сессия', true])
-    tabs.push(['f', 'План', ui.page === 'plan'], ['d', 'Детали', ui.page === 'details'], ['?', 'Вопросы', ui.page === 'question'])
-    if (ui.page === 'help') tabs.push(['h', 'Помощь', true])
-    return tabs
-  }
-
-  function tabs(f) {
-    const names = f.line()
-    const under = f.line()
-    names.spaces(2)
-    under.spaces(2)
-
-    const badge = key => key === '?' && sim.question ? ' 1' : ''
-    const size = (key, name) => 2 + width(name) + width(badge(key))
-    const list = tabList()
-
-    // The active tab stays visible on a narrow strip.
-    let visible = list
-    let used = 0
-    for (const [key, name, current] of list) {
-      used += size(key, name) + 4
-      if (current) {
-        while (used > names.left && !visible[0][2]) {
-          used -= size(visible[0][0], visible[0][1]) + 4
-          visible = visible.slice(1)
-        }
-        break
-      }
-    }
-
-    for (const [key, name, current] of visible) {
-      const span = size(key, name)
-      if (names.left < span && !current) break
-      const act = `key:${key === '\r' ? 'Enter' : key}`
-      names.put(current ? STRONG : FAINT, key === '\r' ? '↵' : key, act)
-      names.put(PLAIN, ' ', act)
-      names.put(current ? BOLD : MUTED, name, act)
-      names.put(GOLD, badge(key), act)
-      names.spaces(4)
-      under.put(current ? ORANGE : FAINT, (current ? '━' : '─').repeat(span))
-      under.put(FAINT, '────')
-    }
-    under.put(FAINT, '─'.repeat(under.left))
-    return [names, under, f.line()]
-  }
-
-  function taskHeading(f, task) {
-    const line = f.line()
-    line.spaces(2)
-    const meter = Math.min(line.left >= 58 ? 20 : 7, Math.floor(line.left / 3))
-    line.cell(line.left - meter - 2, cell => {
-      cell.put(BLUE, task.id)
-      cell.spaces(2)
-      cell.put(BOLD, task.title)
-      cell.put(FAINT, '  ·  ')
-      cell.put(MUTED, FLOW)
-      cell.spaces(2)
-    })
-    line.spaces(2)
-    bar(line, task, true, f.tick)
-    return line
-  }
-
-  const active = task => STEPS.filter(step => task.steps[step.id].status === 'running').map(step => step.id)
-
-  function taskStatus(task) {
-    const kind = kindOf(task)
-    if (kind === 'needsAttention') return [GOLD, `? Нужен ответ · ${QUESTION.message}`]
-    if (kind === 'waiting') return [MUTED, `○ ${taskWait(task)}`]
-    const [tone, mark, name] = PROGRESS[kind]
-    return [tone, `${mark} ${name}`]
   }
 
   function current(line, task, tick) {
-    if (kindOf(task) !== 'running') {
-      const [tone, text] = taskStatus(task)
-      line.put(tone, text)
-      return
-    }
+    const kind = kindOf(task)
+    if (kind === 'completed') return
+    if (kind !== 'running') return line.put(PROGRESS[kind][0], kind === 'waiting' ? waiting(task) : PROGRESS[kind][2])
 
+    // Parallel steps without room for their names are counted.
     const ids = active(task)
     for (const [i, id] of ids.entries()) {
-      const name = label(id)
-      const who = actor(task, id, false)
-      const icon = who.mark && line.left > width(name) + 4 ? who.mark : null
-      const size = width(name) + (icon ? SLOT : 0)
-      const more = ids.length - i
-
-      if (i > 0 && line.left < 3 + size + (more > 1 ? 4 : 0)) {
-        line.put(MUTED, `  +${more}`)
-        break
+      if (i) line.spaces(GAP)
+      const rest = ids.length - i
+      if (ids.length > 1 && line.left < width(label(id)) + SLOT + (rest > 1 ? GAP + 2 : 0)) {
+        return line.put(ORANGE, i ? `+${rest}` : `${rest} шага`)
       }
-      if (i > 0) line.put(MUTED, ' + ')
-      line.cell(Math.min(size, line.left - (more > 1 ? 4 : 0)), cell => {
-        if (icon) putMark(cell, icon, tick, false)
-        cell.put(ORANGE, name)
-      })
+      if (MARKS[actor(task, id)]) termui.putMark(line, actor(task, id), tick, false)
+      line.put(ORANGE, label(id))
     }
   }
 
+  // What the selected task is busy with, or what it asks the owner.
   function taskPanel(f, task, height) {
-    const lines = [taskHeading(f, task)]
-
-    if (kindOf(task) !== 'running') {
-      const [tone, text] = taskStatus(task)
-      const line = f.line()
-      line.spaces(2)
-      line.put(tone, text)
-      lines.push(line)
+    const kind = kindOf(task)
+    if (kind === 'completed') {
+      const commit = f.line()
+      commit.spaces(2)
+      commit.put(MUTED, 'Коммит  ')
+      commit.put(PLAIN, task.hash)
+      return [...termui.clipped(f, PLAIN, task.steps.impl.message, 1), f.line(), commit]
     }
 
-    const following = []
+    const lines = kind === 'needsAttention' ? termui.clipped(f, PLAIN, QUESTION.message, height) : []
     const ids = active(task)
-    for (const [i, id] of ids.entries()) {
+    const name = Math.max(0, ...ids.map(id => width(label(id))))
+    const clock = Math.max(0, ...ids.map(id => width(stepTime(task, id))))
+    for (const id of ids) {
       const line = f.line()
-      line.spaces(2)
-      if (lines.length + 1 === height && i + 1 < ids.length) {
-        line.put(MUTED, `Ещё ${ids.length - i} · Enter откроет граф`)
-        lines.push(line)
-        break
-      }
-
-      const who = actor(task, id, false)
-      const [tone, mark, text] = state(task, id, f.tick)
-      const status = line.left < 52 ? `  ${mark} ${stepTime(task, id)}` : `  ${mark} ${text}   ${stepTime(task, id)}`
-      line.sides([[tone, status]], left => {
-        left.cell(Math.min(Math.floor(left.left / 2), 22), cell => putActor(cell, who, true, f.tick))
-        left.spaces(2)
-        left.put(PLAIN, label(id))
-      })
       line.act = `step:${id}`
+      line.spaces(2)
+      if (MARKS[actor(task, id)]) termui.putMark(line, actor(task, id), f.tick, false)
+      else line.column(SLOT, ORANGE, spinner(f.tick))
+      line.column(name, PLAIN, label(id))
+      line.spaces(GAP)
+      line.column(clock, MUTED, stepTime(task, id))
+      line.spaces(GAP)
+      line.put(PLAIN, words(task, id))
       lines.push(line)
-      for (const next of NEXT[id]) if (!following.includes(next)) following.push(next)
+    }
+    if (ids.includes('impl') && task.steps.impl.turn === 'repair') {
+      const line = f.line()
+      line.spaces(2 + SLOT)
+      line.put(MUTED, 'Замечания review')
+      line.spaces(GAP)
+      line.put(PLAIN, task.steps.review.message)
+      lines.push(line)
     }
 
-    if (following.length) {
+    const route = ahead(task)
+    if (route && (!lines.length || lines.length + 2 <= height)) {
+      if (lines.length) lines.push(f.line())
       const line = f.line()
       line.spaces(2)
-      line.put(MUTED, 'Далее  ')
-      line.put(PLAIN, following.map(label).join(', '))
+      line.put(MUTED, `Дальше  ${route}`)
       lines.push(line)
     }
     return lines.slice(0, height)
   }
 
   function queueLines(f, height) {
+    const total = sim.tasks.length
+    const bars = 2 * STEPS.length - 1
+    const room = f.cols - 10
+    const times = sim.tasks.map(task => task.started === null ? '' : elapsed((task.ended ?? sim.t) - task.started))
+    const longest = Math.max(...times.map(width))
+    const [meter, clock] = room <= 33 ? [0, 0] : room <= 57 ? [5, 0] : room < bars + 46 ? [5, longest] : [bars, longest]
+    const taken = [meter, clock].filter(Boolean).reduce((sum, n) => sum + n + GAP, 0)
+    const name = Math.max(1, Math.min(...[40, Math.max(...sim.tasks.map(task => width(task.title))), Math.floor((room - taken - GAP) * 3 / 5)]))
+
+    const limit = height <= 9 ? 0 : height <= 15 ? 3 : 4
+    const space = height - (limit ? limit + 3 : 0)
+    const spaced = space + 1 >= total * 2
+    const count = spaced ? total : Math.min(space, total)
+    ui.queueScroll = clamp(clamp(ui.queueScroll, ui.task + 1 - count, ui.task), 0, total - count)
+
     const lines = []
-    const idWidth = 4
-    const available = f.cols - 4 - idWidth
-    const flow = available >= 86 ? Math.min(Math.max(width(FLOW), 8), Math.min(available - 78, 24)) + 2 : 0
-    const meter = available <= 27 ? 0 : available <= 75 ? 7 : 21
-    const name = Math.min(Math.floor((available - meter - flow) * 3 / 7), 36)
-
-    if (height >= 5) {
-      const head = f.line()
-      head.spaces(4)
-      head.column(idWidth, FAINT, 'ID')
-      head.column(name, FAINT, 'ЗАДАЧА')
-      head.column(flow, FAINT, 'WORKFLOW')
-      head.column(meter, FAINT, 'ШАГИ')
-      head.put(FAINT, head.left < 17 ? 'СЕЙЧАС' : 'СЕЙЧАС / ОЖИДАНИЕ')
-      lines.push(head)
-    }
-
-    const panel = height >= 10 ? 6 : 0
-    const room = Math.max(0, height - lines.length - panel)
-    const spaced = room >= sim.tasks.length * 2
-    const count = spaced ? sim.tasks.length : room
-    ui.queueScroll = Math.min(Math.max(Math.min(ui.queueScroll, ui.task), ui.task + 1 - count), Math.max(0, sim.tasks.length - count))
-
     for (const task of sim.tasks.slice(ui.queueScroll, ui.queueScroll + count)) {
       const selected = task.index === ui.task
-      const muted = kindOf(task) === 'completed'
+      const kind = kindOf(task)
       const line = f.line()
       line.act = `task:${task.index}`
-      line.put(STRONG, selected ? '  › ' : '    ')
-      line.column(idWidth, selected ? BLUE : MUTED, task.id)
-      line.cell(name - 1, cell => cell.put(selected ? BOLD : muted ? MUTED : PLAIN, task.title))
-      line.spaces(1)
-      if (flow > 0) {
-        line.column(flow - 2, MUTED, FLOW)
-        line.spaces(2)
+      line.put(STRONG, selected ? '› ' : '  ')
+      line.put(PROGRESS[kind][0], kind === 'running' ? spinner(f.tick) : PROGRESS[kind][1])
+      line.spaces(2)
+      line.put(MUTED, task.key)
+      line.spaces(2)
+      line.column(name, selected ? BOLD : kind === 'completed' || kind === 'waiting' ? MUTED : PLAIN, task.title)
+      if (meter) {
+        line.spaces(GAP)
+        line.cell(meter, cell => {
+          if (meter < bars) cell.put(MUTED, `${doneSteps(task)}/${STEPS.length}`)
+          else if (task.started !== null && kind !== 'completed') {
+            termui.segments(f, cell, STEPS.map(step => ['waiting', 'held'].includes(task.steps[step.id].status) ? FAINT : look(task, step.id, 0).tone), meter)
+          }
+        })
       }
-      if (meter > 0) {
-        line.cell(meter - 2, cell => bar(cell, task, true, f.tick))
-        line.spaces(2)
+      if (clock) {
+        line.spaces(GAP)
+        line.column(clock, MUTED, times[task.index])
       }
+      line.spaces(GAP)
       current(line, task, f.tick)
+      if (spaced && lines.length) lines.push(f.line())
       lines.push(line)
-      if (spaced) lines.push(f.line())
     }
 
-    if (panel > 0) {
-      const rule = f.line()
-      rule.spaces(2)
-      if (sim.tasks.length > count) rule.put(MUTED, `${ui.task + 1} / ${sim.tasks.length}  `)
-      rule.put(FAINT, '─'.repeat(rule.left))
-      lines.push(rule)
-      lines.push(...taskPanel(f, sim.tasks[ui.task], panel - 1))
+    if (limit) {
+      const task = sim.tasks[ui.task]
+      const place = count < total ? `${ui.task + 1} из ${total}` : ''
+      lines.push(f.line(), termui.rule(f, [[MUTED, task.key], [PLAIN, '  '], [BOLD, task.title]], place), f.line(), ...taskPanel(f, task, limit))
     }
     return lines
   }
 
-  // The graph keeps one row per step; the two checks branch and join.
   function graphLines(f, height) {
     const task = sim.tasks[ui.task]
-    const rails = Math.min(3, Math.max(1, Math.floor(f.cols / 5)))
-    const columns = { name: 18, actor: 16, status: 12, time: 7 }
-    const total = () => 4 + rails + 2 + columns.name + ['actor', 'status', 'time'].reduce((sum, key) => sum + (columns[key] > 0 ? columns[key] + GAP : 0), 0)
-    while (total() > f.cols) {
-      if (columns.actor > 12) columns.actor--
-      else if (columns.name > 12) columns.name--
-      else if (columns.time > 0) columns.time = 0
-      else if (columns.status > 0) columns.status = 0
-      else if (columns.actor > 0) columns.actor = 0
-      else if (columns.name > 1) columns.name--
-      else break
-    }
-    const panel = height >= 16 ? 5 : height >= 10 ? 3 : 0
-
-    const lines = []
-    if (height >= 8) {
-      const titles = f.line()
-      titles.spaces(4 + rails + 2)
-      titles.column(columns.name, FAINT, 'ШАГ')
-      if (columns.actor) {
-        titles.spaces(GAP)
-        titles.column(columns.actor, FAINT, 'ИСПОЛНИТЕЛЬ')
-      }
-      if (columns.status) {
-        titles.spaces(GAP)
-        titles.column(columns.status, FAINT, 'СОСТОЯНИЕ')
-      }
-      if (columns.time) {
-        titles.spaces(GAP)
-        titles.right(FAINT, 'ВРЕМЯ')
-      }
-      lines.push(titles)
-    }
-
-    const count = Math.max(0, height - lines.length - panel)
-    const compact = count < STEPS.length * 2 - 1
-    const connector = text => {
-      const line = f.line()
-      line.spaces(4)
-      line.column(rails, FAINT, text)
-      return line
-    }
-    const rows = []
-    let focus = 0
-
-    STEPS.forEach((step, i) => {
-      if (step.before) {
-        if (!compact && rows.length && /^[ │]*$/.test(STEPS[i - 1].after)) rows.pop()
-        rows.push(connector(step.before))
-      }
-      if (step.id === ui.step) focus = rows.length
-      rows.push(node(f, task, step, rails, columns))
-      if (i + 1 < STEPS.length && (!compact || NEXT[step.id].length > 1)) rows.push(connector(step.after))
+    const done = doneSteps(task)
+    const view = termui.graph(f, height, {
+      head: termui.trail(f, task, '', [[MUTED, `${done} из ${STEPS.length} ${outOf(STEPS.length, 'шага', 'шагов')}`]]),
+      steps: STEPS.map(step => ({ ...step, who: actor(task, step.id) })),
+      look: step => look(task, step.id, f.tick),
+      selected: ui.step,
+      scroll: ui.scroll,
+      panel: (step, limit) => stepPanel(f, task, step.id, limit)
     })
+    ui.scroll = view.scroll
+    return view.lines
+  }
 
-    ui.scroll = Math.min(Math.max(Math.min(ui.scroll, focus), focus + 1 - count), Math.max(0, rows.length - count))
-    lines.push(...rows.slice(ui.scroll, ui.scroll + count))
-    const gap = Math.min(lines.length + 2, height - panel)
-    while (lines.length < gap) lines.push(f.line())
-
-    if (panel > 0) {
-      const rule = f.line()
-      rule.spaces(2)
-      if (compact) rule.put(FAINT, `${STEPS.findIndex(step => step.id === ui.step) + 1} / ${STEPS.length}  `)
-      rule.put(FAINT, '─'.repeat(rule.left))
-      lines.push(rule)
-      if (panel === 5) lines.push(f.line())
-      lines.push(...stepPanel(f, task, ui.step, panel === 5))
+  // What the step is for, then its latest news or what it waits for.
+  function stepPanel(f, task, id, limit) {
+    const st = task.steps[id]
+    const lines = termui.clipped(f, MUTED, STEP[id].about, 1)
+    const reason = blockedBy(task, id)
+    const [tone, news] = st.status === 'asking' ? [PLAIN, QUESTION.message]
+      : reason !== 'state' ? [MUTED, reason ? `Ждёт ${reason}` : 'Ждёт свободного исполнителя']
+      : st.status === 'running' && st.log.length ? [PLAIN, words(task, id)]
+      : [PLAIN, STEP[id].who === 'Git' ? '' : st.message]
+    if (news) {
+      if (limit > 2) lines.push(f.line())
+      lines.push(...termui.clipped(f, tone, news, limit - lines.length))
+    }
+    if (st.status === 'running' && st.turn === 'repair' && lines.length < limit) {
+      lines.push(...termui.clipped(f, MUTED, `Замечания review   ${task.steps.review.message}`, 1))
     }
     return lines
   }
 
-  function node(f, task, step, rails, columns) {
-    const id = step.id
-    const selected = id === ui.step
-    const [tone, mark, status] = state(task, id, f.tick)
-    const muted = tone === MUTED
-    const busy = [ORANGE, GOLD, RED].includes(tone)
-
-    const line = f.line()
-    line.act = `step:${id}`
-    line.spaces(2)
-    line.put(STRONG, selected ? '›' : ' ')
-    line.spaces(1)
-    const start = (step.lane ?? 0) * 2
-    const track = step.rails ?? '   '
-    line.put(FAINT, [...track].slice(0, start).join(''))
-    line.put(tone, mark)
-    line.column(rails - start - 1, FAINT, [...track].slice(start + 1).join(''))
-    line.spaces(2)
-
-    line.cell(columns.name, cell => {
-      cell.put(selected ? BOLD : muted ? MUTED : PLAIN, label(id))
-      if (step.check) cell.put(BLUE, ' ◇')
-    })
-    if (columns.actor) {
-      line.spaces(GAP)
-      line.cell(columns.actor, cell => putActor(cell, actor(task, id, false), busy || selected && !muted, tone === ORANGE ? f.tick : null))
-    }
-    if (columns.status) {
-      line.spaces(GAP)
-      line.column(columns.status, tone, status)
-    }
-    if (columns.time) {
-      line.spaces(GAP)
-      line.right(tone === ORANGE ? PLAIN : selected && !muted ? BOLD : MUTED, stepTime(task, id))
-    }
-    return line
+  const ACTIONS = {
+    $: ['', 'команда', 'команды', 'команд'],
+    Read: ['Чтение файла', 'чтение файла', 'чтения файлов', 'чтений файлов'],
+    Grep: ['Поиск', 'поиск', 'поиска', 'поисков'],
+    update: ['Изменение файла', 'правка', 'правки', 'правок'],
+    add: ['Добавление файла', 'правка', 'правки', 'правок']
   }
 
-  function stepPanel(f, task, id, full) {
-    const step = STEP[id]
-    const st = task.steps[id]
-    const [tone, mark, status] = state(task, id, f.tick)
-    const clock = stepTime(task, id)
-
-    const title = f.line()
-    title.spaces(2)
-    const right = [[tone, `${mark} ${status}`]]
-    if (clock !== '—') right.push([FAINT, '   '], [PLAIN, clock])
-    title.sides(right, line => {
-      line.put(BOLD, label(id))
-      if (step.check) line.put(BLUE, '   ◇ проверка')
-    })
-
-    const note = f.line()
-    note.spaces(2)
-    const reason = blockedBy(task, id)
-    if (st.status === 'asking') note.put(GOLD, `?  ${QUESTION.message}`)
-    else if (st.status === 'waiting' && reason !== 'state') note.put(MUTED, waitText(reason ?? 'maxParallel'))
-    else if (step.about && st.message && step.who !== 'git') {
-      note.put(PLAIN, step.about)
-      note.put(FAINT, '   →   ')
-      note.put(MUTED, st.message)
-    } else note.put(PLAIN, step.about ?? step.uses ?? '')
-
-    const links = f.line()
-    links.spaces(2)
-    links.put(MUTED, 'Исполнитель  ')
-    putActor(links, actor(task, id, true), true, tone === ORANGE ? f.tick : null)
-    const incoming = NEEDS[id]
-    if (incoming.length) {
-      links.put(MUTED, '      После  ')
-      links.put(PLAIN, incoming.map(label).join(', '))
-    }
-    if (NEXT[id].length) {
-      links.put(MUTED, '      Далее  ')
-      links.put(PLAIN, NEXT[id].map(label).join(', '))
-    }
-
-    return full ? [title, note, links] : [title, note]
-  }
-
-  // A step's session: who works on it now and what that program reports.
+  // A step's session: the words of the agent, its calls folded between them.
   function sessionLines(f, height) {
     const task = sim.tasks[ui.task]
-    const id = ui.step
-    const step = STEP[id]
-    const st = task.steps[id]
-    const [tone, icon, status] = state(task, id, f.tick)
-    const node = `${task.id}/${id}`
-    const phase = id === 'impl' ? ' · Author' : ''
+    const step = STEP[ui.step]
+    const st = task.steps[step.id]
+    const view = look(task, step.id, f.tick)
+    const right = [[view.tone, `${view.mark} ${view.status}`]]
+    if (view.time) right.push([PLAIN, `   ${view.time}`])
+
     const items = []
-
-    let head = `${node}   ${icon} ${status}`
-    if (st.status === 'running') head += ` · ${step.who === 'git' ? (step.command ? 'Команда' : 'Git') : step.who}${phase}`
-    if (st.status === 'asking') head += ` · ? ${QUESTION.id}`
-    items.push(['text', tone, head])
-
+    const facts = [step.id === 'verify' ? 'Команда' : step.who]
     if (!st.attempt) {
-      items.push(['text', MUTED, 'Попыток ещё не было'])
-      return paintItems(f, items).slice(0, height)
-    }
-
-    const who = step.who === 'git' ? (step.command ? 'Команда' : 'Git') : step.who
-    const rejected = st.accepted === false
-    const state_ = st.status === 'running' ? [ORANGE, 'выдано'] : st.status === 'asking' ? [GOLD, 'блокировка'] : rejected ? [RED, 'отклонено'] : [GREEN, 'принято']
-    const spent = attemptTime(st)
-    const shares = st.log.filter(([share]) => share * st.cost <= spent)
-    const last = shares.at(-1)?.[0] ?? 0
-    items.push(['text', state_[0], `Слежение  ${st.attempt}/${st.attempt} · ${who}${phase} · ${state_[1]}`])
-    items.push(['text', MUTED, `${f.cols < 50 ? 'Время' : 'Длительность'} ${elapsed(spent)} · Активность ${elapsed(Math.max(0, spent - last * st.cost))} назад`])
-
-    const turn = st.turn === 'repair' ? ' · доработка' : st.turn === 'answer' ? ` · ответ на ${QUESTION.id}` : ''
-    items.push(['text', MUTED, `+00:00  Выдано ${task.id}:${node}:${st.attempt}${turn}`])
-    if (step.who === 'git') {
-      items.push(['text', PLAIN, `Ветка  ${BRANCH}`])
-      if (step.command) items.push(['text', BOLD, `$ ${step.command}`])
+      const reason = blockedBy(task, step.id)
+      items.push(['text', MUTED, reason && reason !== 'state' ? `Ждёт ${reason}` : 'Ждёт свободного исполнителя'])
     } else {
-      items.push(['text', PLAIN, `Сеанс  ${session(task, id)}`])
+      if (st.attempt > 1 && step.who !== 'Git') facts.push(`попытка ${st.attempt} из ${st.attempt}`)
+      if (st.turn === 'repair') items.push(['text', GOLD, 'Замечания review'], ['text', PLAIN, task.steps.review.message], ['gap'])
+      if (step.id === 'verify') items.push(['text', BOLD, `$ ${step.command}`], ['gap'])
+      items.push(...feed(st))
     }
 
-    const length = st.cost
-    for (const [share, kind, a, b] of shares) {
-      const at = stamp(share * length + (kind === 'message' && share === 1 ? 0 : .028))
-      if (kind === 'message') items.push(['text', PLAIN, `${at}  Сообщение  ${a}`])
-      if (kind === 'tool') items.push(['text', BLUE, `${at}  Инструмент  ${a} ${b}`])
-      if (kind === 'result') items.push(['text', MUTED, `${at}  ${step.who === 'claude' ? 'Результат' : '✓ Результат'}  ${a}`])
-      if (kind === 'stdout') items.push(['text', PLAIN, `${at}  stdout  ${a}`])
-    }
-
-    if (st.status !== 'running') {
-      const at = stamp(length + .041)
-      const outcome = st.status === 'asking' ? 'blocked' : 'completed'
-      const message = st.status === 'asking' ? QUESTION.message : rejected ? '' : st.message
-      items.push(['text', PLAIN, `${at}  Итог  exit 0 · ${outcome}${message ? ' · ' + message : ''}`])
-      if (st.status === 'asking') {
-        items.push(['text', GOLD, `${at}  Движок  блокировка`])
-        items.push(['text', GOLD, `${at}  Вопрос ${QUESTION.id} · ${QUESTION.message}`])
-        items.push(['text', GOLD, 'Ждёт ответа · ? открыть'])
-      } else if (rejected) {
-        items.push(['text', RED, 'Проверка вернула accepted=false'])
-        items.push(['text', RED, `${at}  Движок  отрицательный вердикт`])
-      } else {
-        items.push(['text', GREEN, `${at}  Движок  принято`])
-      }
-    }
-
-    const rows = paintItems(f, items)
-    return rows.slice(Math.max(0, rows.length - height))
+    const head = [termui.trail(f, task, label(step.id), right)]
+    if (st.attempt) head.push(f.line(), ...termui.text(f, [['text', MUTED, facts.join('  ·  ')]]))
+    head.push(f.line())
+    const rows = termui.text(f, items)
+    const room = Math.max(0, height - head.length)
+    return [...head, ...rows.slice(Math.max(0, rows.length - room))]
   }
 
-  function session(task, id) {
-    const seed = (task.index + 1) * 7919 + id.length * 104729
-    const hex = n => (seed * n % 0xffff).toString(16).padStart(4, '0')
-    return `019b${hex(3)}-${hex(5)}-7${hex(7).slice(1)}-a${hex(11).slice(1)}-${hex(13)}${hex(17)}${hex(19)}`
-  }
+  function feed(st) {
+    const spent = attemptTime(st)
+    const seen = st.log.filter(([share]) => share * st.cost <= spent)
+    const items = []
+    let calls = []
 
-  function paintItems(f, items) {
-    const size = Math.max(8, f.cols - 2)
-    const rows = []
-    const push = parts => {
-      const line = f.line()
-      line.spaces(2)
-      for (const [style, text] of parts) line.put(style, text)
-      rows.push(line)
+    const fold = live => {
+      if (!calls.length) return
+      const counts = new Map()
+      for (const [, , name] of calls) {
+        const forms = ACTIONS[name]
+        counts.set(forms[1], [(counts.get(forms[1])?.[0] ?? 0) + 1, forms])
+      }
+      const summary = [...counts.values()].map(([n, forms]) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? forms[1] : n < 5 ? forms[2] : forms[3]}`)
+      const [share, , name, target] = calls.at(-1)
+      const title = name === '$' ? `$ ${target}` : `${ACTIONS[name][0]} ${target}`
+      items.push(['moment', elapsed(share * st.cost), MUTED, `▸ ${summary.join(' · ')}`])
+      if (live) items.push(['moment', '', BLUE, `Сейчас  ${title}`])
+      else if (calls.length === 1) items.push(['moment', '', BLUE, title])
+      items.push(['gap'])
+      calls = []
     }
 
-    for (const [kind, a, b, c] of items) {
-      if (kind === 'head') {
-        if (rows.length && rows.at(-1).parts.length) rows.push(f.line())
-        push([[BOLD, a]])
+    seen.forEach((entry, i) => {
+      const [share, kind, text] = entry
+      const time = elapsed(share * st.cost)
+      if (kind === 'tool') calls.push(entry)
+      if (kind === 'stdout') items.push(['moment', time, PLAIN, `stdout  ${text}`])
+      if (kind === 'message') {
+        fold(false)
+        items.push(['moment', time, PLAIN, `● ${text}`], ['gap'])
       }
-      if (kind === 'field') {
-        const indent = Math.min(size - 1, Math.max(width(a) + 1, Math.min(16, Math.floor(size / 3))))
-        wrap(c, size - indent).forEach((text, i) => {
-          const head = i === 0 ? a : ''
-          push([[MUTED, head], [PLAIN, ' '.repeat(Math.max(0, indent - width(head)))], [b, text]])
-        })
-      }
-      if (kind === 'key') {
-        const indent = Math.min(size - 1, Math.max(width(a) + 1, Math.min(20, Math.floor(size / 2))))
-        wrap(b, size - indent).forEach((text, i) => {
-          const key = i === 0 ? a : ''
-          push([[BOLD, key], [PLAIN, ' '.repeat(Math.max(0, indent - width(key)))], [PLAIN, text]])
-        })
-      }
-      if (kind === 'text') for (const text of wrap(b, size)) push([[a, text]])
-      if (kind === 'gap') rows.push(f.line())
-    }
-    return rows
-  }
-
-  function overview() {
-    const [tone, icon, text] = PROGRESS[runKind()]
-    const items = [
-      ['field', 'Состояние', tone, `${icon} ${text}  ·  ${elapsed(sim.t)}`],
-      ['field', 'Запуск', PLAIN, RUN],
-      ['field', 'Каталог', PLAIN, `/Users/you/work/${PROJECT}`],
-      ['field', 'Ветка', PLAIN, BRANCH],
-      ['field', 'Версия очереди', PLAIN, '1'],
-      ['field', 'Исполнители', PLAIN, `${running()} из ${SLOTS}`],
-      ['field', 'Шагов на экране', PLAIN, String(sim.tasks.length * STEPS.length)],
-      ['field', 'Действия в демо', PLAIN, `${sim.attempts} · фазы объединены. CLI считает каждую выдачу, включая служебные фазы.`]
-    ]
-    if (sim.question) {
-      items.push(['field', 'Решение', PLAIN, 'Требуется ответ владельца.'])
-      items.push(['field', 'Дальше', BLUE, `autopilot show ${QUESTION.id} --run ${RUN}`])
-    } else if (runKind() !== 'completed') {
-      if (!sim.paused) items.push(['field', 'Решение', PLAIN, 'Участие владельца не требуется.'])
-      items.push(['field', 'Дальше', BLUE, `autopilot wait --run ${RUN} --for 'attention,completed'`])
-    }
-
-    const now = sim.tasks.flatMap(task => active(task).map(id => [task, id]))
-    if (now.length) {
-      items.push(['head', 'Сейчас выполняются'])
-      for (const [task, id] of now) {
-        items.push(['field', `${task.id}/${label(id)}`, ORANGE, `${elapsed(attemptTime(task.steps[id]))}  ·  ${actor(task, id, false).name}  ·  ${task.id}:${task.id}/${id}:${task.steps[id].attempt}`])
-      }
-    }
-    return items
-  }
-
-  // The plan page shows the run overview and then `ap plan` of this queue,
-  // styled the way src/cli/watch/pages.rs styles it: the title bold, step lines
-  // plain, links and settings muted.
-  function planItems() {
-    const items = overview()
-    items.push(['head', 'Связи всех задач'])
-    PLAN.split('\n').forEach((line, i) => {
-      const step = line.startsWith('  ') && !line.startsWith('   ') && !line.includes(' → ') && !line.includes(' ждёт ')
-      items.push(['text', i === 0 ? BOLD : step ? PLAIN : MUTED, line])
+      if (i === seen.length - 1) fold(st.status === 'running' && kind === 'tool')
     })
+
+    if (st.status === 'done' && !st.log.some(([, kind]) => kind === 'stdout')) {
+      const time = elapsed(st.cost)
+      items.push(st.accepted === false ? ['moment', time, RED, '× Отклонено'] : ['moment', time, GREEN, '✓ Принято'])
+    }
+    if (st.status === 'asking') items.push(['text', BOLD, 'Ждёт ответа · ? открыть'])
     return items
   }
 
-  function detailItems(task, id) {
-    const step = STEP[id]
-    const st = task.steps[id]
-    const [tone, mark, status] = state(task, id, 0)
-    const items = [
-      ['field', 'Состояние', tone, `${mark} ${status}  ·  ${stepTime(task, id)}`],
-      ['field', 'Исполнитель', actor(task, id, true).style, actor(task, id, true).name]
-    ]
-    if (step.uses) items.push(['field', 'Операция', PLAIN, step.uses])
-    if (step.check) items.push(['field', 'Проверка', BLUE, '◇ обязательная'])
-    if (step.about) items.push(['field', 'Описание', PLAIN, step.about])
-    if (st.message && st.status !== 'running') items.push(['field', 'Сообщение', tone, st.message])
-    if (st.attempt) items.push(['field', 'Попытка', PLAIN, `${task.id}:${task.id}/${id}:${st.attempt}`])
-    if (st.status === 'asking') items.push(['field', 'Вопрос', GOLD, `${QUESTION.id}  ·  ? открыть`])
-    if (NEEDS[id].length) items.push(['field', 'Зависимости', PLAIN, NEEDS[id].map(need => `${task.id}/${label(need)}`).join(', ')])
+  function questionLines(f) {
+    if (!sim.question) return [termui.trail(f, null, 'Вопросы'), f.line(), ...termui.text(f, [['text', MUTED, 'Открытых вопросов нет']])]
 
-    const ports = {
-      impl: [['spec ← input.' + task.id + '/spec'], []],
-      snapshot: [[], ['tree ← ' + (task.steps.snapshot.status === 'done' ? `${task.id}/snapshot.tree · v${task.steps.impl.attempt + 2}` : '—')]],
-      architecture: [[`subject ← ${task.id}/snapshot.tree`], [`accepted ← ${st.accepted === null ? '—' : st.accepted}`]],
-      review: [[`subject ← ${task.id}/snapshot.tree`], [`accepted ← ${st.accepted === null ? '—' : st.accepted}`]],
-      verify: [[`subject ← ${task.id}/snapshot.tree`], ['commit ← ' + (st.status === 'done' ? task.hash : '—')]],
-      candidate: [[`source ← ${task.id}/verify.commit`], ['commit ← ' + (st.status === 'done' ? task.hash : '—')]],
-      deliver: [[`candidate ← ${task.id}/candidate.commit`], ['commit ← ' + (st.status === 'done' ? task.hash : '—')]]
-    }[id]
-    if (ports) {
-      items.push(['head', 'Входы'], ...ports[0].map(text => ['text', PLAIN, text]))
-      items.push(['head', 'Выходы'], ...ports[1].map(text => ['text', PLAIN, text]))
-    }
-
-    if (id === 'impl' || step.check) {
-      items.push(['head', `Проверки  ·  ${task.id}/impl`])
-      items.push(['field', 'Доработки', PLAIN, `осталось ${task.rejected && task.index === 1 ? 0 : 1} из 1`])
-      for (const check of ['architecture', 'review']) {
-        const accepted = task.steps[check].status === 'done' ? task.steps[check].accepted : null
-        const verdict = accepted === true ? [GREEN, '✓ принято'] : accepted === false ? [RED, '× отклонено'] : [MUTED, '○ ожидается']
-        items.push(['field', `${task.id}/${check}`, verdict[0], `${verdict[1]}  ·  tree`])
-      }
-    }
-    return items
-  }
-
-  function questionItems() {
     const task = sim.tasks[QUESTION.task]
-    if (!sim.question) return ['Вопросы', '', [['text', MUTED, 'Нет открытых запросов']]]
-
-    const items = [
+    return [termui.trail(f, task, 'impl'), f.line(), ...termui.text(f, [
       ['text', BOLD, QUESTION.message],
       ['gap'],
-      ['head', `base  ·  ${task.id}/@base.base`],
-      ['text', PLAIN, 'c3a1f09e5d7b2846e0f19a3c7d52b8e41f6a0c93'],
-      ['head', `spec  ·  input.${task.id}/spec`],
-      ['text', PLAIN, `spec/actual/${task.spec}-${task.file}.md`],
-      ['head', 'Подробности'],
-      ['field', 'Запрос', PLAIN, QUESTION.id],
-      ['field', 'Операция', PLAIN, 'spec.author@1'],
-      ['field', 'Попытка', PLAIN, `${task.id}:${task.id}/impl:1`],
-      ['field', 'Каталог', PLAIN, `/Users/you/.local/state/autopilot/${RUN}/work/${task.id}-0/author`],
-      ['field', 'Сеанс', PLAIN, session(task, 'impl')],
-      ['gap'],
-      ['text', MUTED, `t  ответить текстом  ·  :answer ${QUESTION.id} --file ПУТЬ  для ответа из файла`]
+      ['field', 'spec', PLAIN, `spec/actual/${task.key}-${task.file}.md`]
+    ])]
+  }
+
+  function helpLines(f) {
+    const keys = [
+      ['↑↓', 'Выбрать задачу или шаг, прокрутить текст'],
+      ['Enter', 'Открыть граф задачи, затем сессию шага. Также →'],
+      ['Esc', 'Вернуться на уровень выше, отменить ввод. Также ←'],
+      ['g', 'Перейти к активному шагу и следить за ним'],
+      ['?', 'Открыть вопрос, повторно — следующий'],
+      ['p', 'Приостановить или продолжить выдачу новых шагов'],
+      ...(ui.driver ? [['Ctrl+C', 'Остановить с возможностью resume'], ['q', 'Продолжить в фоне и освободить терминал']] : [['q', 'Закрыть просмотр']])
     ]
-    return ['Вопрос', `${task.id}/impl`, items]
-  }
-
-  function helpItems() {
-    return [
-      ['head', 'Просмотр'],
-      ['key', 'o', 'Открыть очередь задач'],
-      ['key', '↑ ↓   Enter', 'Выбрать задачу и открыть её граф'],
-      ['key', '← →', 'Соседняя вкладка по кругу'],
-      ['key', '↑ ↓   j k', 'Выбрать строку или прокрутить текст'],
-      ['key', 'Enter', 'Сессия шага или свернуть и раскрыть группу'],
-      ['key', '[  ]', 'Предыдущая и следующая попытка'],
-      ['key', 'G', 'К концу ленты последнего процесса или операции'],
-      ['text', MUTED, 'Выбор попытки или прокрутка вверх останавливают слежение. Сессия доступна только для чтения.'],
-      ['key', 'g', 'Граф и слежение за активным шагом'],
-      ['key', 'f  d', 'Полный план, детали шага'],
-      ['key', 'Esc', 'Назад на один уровень или отмена ввода'],
-      ['head', 'Управление'],
-      ['key', 'p', 'Пауза или продолжение выдачи новых шагов'],
-      ['key', '?', 'Открыть следующий вопрос'],
-      ['key', 't', 'Ввести текст ответа'],
-      ['key', 'a  r', 'Подготовить одобрение или отказ'],
-      ['key', ':', 'Ввести команду, Esc для отмены'],
-      ...(ui.driver ? [['key', 'q', 'Скрыть экран до завершения'], ['key', 'Ctrl+C', 'Остановить с возможностью resume']] : [['key', 'q  Ctrl+C', 'Закрыть просмотр']]),
-      ['head', 'Команды очереди'],
-      ['key', ':add 010', 'Добавить задачу'],
-      ['key', ':move J2 --first', 'Поднять задачу в очереди'],
-      ['key', ':remove J2', 'Снять задачу'],
-      ['head', 'Ответ на вопрос'],
-      ['key', ':answer ID --approve', ''],
-      ['key', ':answer ID --reject', ''],
-      ['key', ':answer ID --file ПУТЬ', '']
-    ]
-  }
-
-  function textPage(f, height) {
-    const task = sim.tasks[ui.task]
-    const [title, note, items] = ui.page === 'question' ? questionItems()
-      : ui.page === 'plan' ? ['Полный план', '@queue', planItems()]
-      : ui.page === 'help' ? ['Клавиши', '', helpItems()]
-      : [label(ui.step), '', detailItems(task, ui.step)]
-    const rows = paintItems(f, items)
-    const count = Math.max(0, height - 2)
-    ui.scroll = Math.max(0, Math.min(ui.scroll, rows.length - count))
-
-    const head = f.line()
-    head.spaces(2)
-    const range = rows.length > count ? `${ui.scroll + 1}–${ui.scroll + count} из ${rows.length}` : ''
-    head.sides([[FAINT, range]], line => {
-      line.put(BOLD, title)
-      if (note) {
-        line.put(FAINT, '  ·  ')
-        line.put(MUTED, note)
-      }
-    })
-    return [head, f.line(), ...rows.slice(ui.scroll, ui.scroll + count)]
-  }
-
-  function notice() {
-    if (ui.message && performance.now() < ui.messageUntil) return [GOLD, ui.message]
-    if (sim.question && ui.page !== 'question') return [GOLD, 'Нужен ответ  ·  нажмите ?']
-    if (sim.paused) return [GOLD, 'Пауза  ·  p продолжить']
-    return null
+    return [termui.trail(f, null, 'Клавиши'), f.line(), ...termui.text(f, keys.map(([key, text]) => ['key', key, text]))]
   }
 
   function footer(f) {
-    const line = f.line()
-    line.spaces(2)
+    if (ui.prompt !== null) return termui.footer(f, { prompt: { label: 'Ответ  ', text: ui.prompt, submit: 'отправить' } })
 
-    if (ui.prompt !== null) {
-      const keys = [[BOLD, 'Enter', 'key:Enter'], [MUTED, ' отправить   ', 'key:Enter'], [BOLD, 'Esc', 'key:Escape'], [MUTED, ' отмена', 'key:Escape']]
-      line.sides(keys, left => {
-        left.put(STRONG, 'Ответ  ')
-        let tail = [...ui.prompt]
-        while (tail.length + 2 > left.left && tail.length) tail.shift()
-        left.put(PLAIN, tail.join(''))
-        left.put(ORANGE, '▏')
-      })
+    const back = [BOLD, 'Esc', 'Назад', 'Escape']
+    const keys = sim.question && ui.page !== 'question' ? [[GOLD, '?', 'Ответить', '?']] : []
+    if (ui.page === 'queue' || ui.page === 'graph') {
+      keys.push([BOLD, '↑↓', 'Выбор', 'ArrowDown'], [BOLD, 'Enter', 'Открыть', 'Enter'])
+      if (ui.page === 'graph') keys.push(back)
+      if (!sim.closed) keys.push([BOLD, 'p', sim.paused ? 'Продолжить' : 'Пауза', 'p'])
+      keys.push([BOLD, 'h', 'Помощь', 'h'])
     } else {
-      const keys = {
-        queue: [['↑↓', 'Выбор', 'ArrowDown'], ['Enter', f.cols < 52 ? 'Граф' : 'Граф задачи', 'Enter']],
-        graph: [['↑↓', 'Выбор', 'ArrowDown'], ['Enter', 'Сессия', 'Enter'], ['d', 'Детали', 'd'], ['Esc', 'Очередь', 'Escape']],
-        session: [['[ ]', 'Попытка', '['], ['G', 'Слежение', 'G'], ['↑↓', 'Прокрутка', 'ArrowDown'], ['Esc', 'Граф', 'Escape'], ['d', 'Детали', 'd']],
-        question: sim.question ? [['t', 'Ответить', 't'], ['?', 'Следующий', '?'], ['g', 'Граф', 'g']] : [['?', 'Следующий', '?'], ['g', 'Граф', 'g']]
-      }[ui.page] ?? [['↑↓', 'Прокрутка', 'ArrowDown'], ['Esc', 'Назад', 'Escape']]
-      keys.push(['←→', 'Вкладки', 'ArrowRight'])
-      if (!sim.closed) keys.push(['p', sim.paused ? 'Продолжить' : 'Пауза', 'p'])
-      keys.push(['h', 'Помощь', 'h'], [':', 'Команда', ':'])
-      if (ui.driver) keys.push(['^C', 'Стоп', 'stop'])
-
-      const quit = ui.driver ? 'Свернуть' : 'Выход'
-      const note = notice()
-      const reserve = note ? width(note[1]) + 4 : 0
-      if (reserve > line.left) return paintItems(f, [['text', ...note]])
-      let room = Math.max(0, line.left - reserve - width(quit) - 2)
-      line.sides([note ?? [PLAIN, '']], left => {
-        for (const [key, text, code] of keys) {
-          const size = width(key) + width(text) + 4
-          if (size > room) continue
-          room -= size
-          left.put(BOLD, key, `key:${code}`)
-          left.put(MUTED, ` ${text}`, `key:${code}`)
-          left.spaces(3)
-        }
-        left.put(BOLD, 'q', 'key:q')
-        left.put(MUTED, ` ${quit}`, 'key:q')
-      })
+      if (ui.page === 'question' && sim.question) keys.push([BOLD, 'Enter', 'Ответить', 'Enter'])
+      keys.push(back)
     }
-    return f.rows >= 16 ? [f.line(), line] : [line]
+    const last = ui.driver ? [[BOLD, 'Ctrl+C', 'Стоп', 'stop'], [BOLD, 'q', 'В фон', 'q']] : [[BOLD, 'q', 'Выход', 'q']]
+    // A phone has no Ctrl+C and no room for it.
+    if (f.cols < 52 && ui.driver) last.shift()
+    const notice = ui.message && performance.now() < ui.messageUntil ? [GOLD, ui.message] : null
+    return termui.footer(f, { keys, last, notice })
   }
 
   function frame(cols, rows, tick) {
-    const size = cols >= 70 && rows >= 30 ? 'large' : rows >= 20 ? 'medium' : 'small'
-    const f = { cols, rows, tick, size: ui.page === 'session' && size === 'large' ? 'medium' : size, line: () => new Line(cols) }
-
+    const f = termui.canvas(cols, rows, tick)
     const lines = header(f)
-    if (f.size !== 'small') lines.push(...tabs(f))
     const bottom = footer(f)
-    if (['graph', 'details'].includes(ui.page)) lines.push(taskHeading(f, sim.tasks[ui.task]))
-
     const space = Math.max(0, rows - lines.length - bottom.length)
-    const body = ui.page === 'queue' ? queueLines(f, space)
-      : ui.page === 'graph' ? graphLines(f, space)
-      : ui.page === 'session' ? sessionLines(f, space)
-      : textPage(f, space)
+    const pages = { queue: queueLines, graph: graphLines, session: sessionLines, question: questionLines, help: helpLines }
+    const body = pages[ui.page](f, space).slice(0, space)
     while (body.length < space) body.push(f.line())
-
-    return [...lines, ...body.slice(0, space), ...bottom].slice(0, rows)
+    return [...lines, ...body, ...bottom].slice(0, rows)
   }
 
   // ------------------------------------------------------------ the shell
@@ -1698,18 +745,18 @@ timeout ограничивает запуск программы. wait --timeout
 
     const start = Math.max(0, lines.length - rows)
     const visible = lines.slice(start)
-    while (visible.length < rows) visible.push(new Line(cols))
+    while (visible.length < rows) visible.push(new termui.Line(cols))
     return visible
   }
 
   function wrapParts(parts, cols) {
     const out = []
-    let line = new Line(cols)
+    let line = new termui.Line(cols)
     for (const [style, text] of parts) {
       for (const ch of text) {
         if (line.left === 0) {
           out.push(line)
-          line = new Line(cols)
+          line = new termui.Line(cols)
         }
         line.push({ s: style, t: ch })
         line.left--
@@ -1717,59 +764,6 @@ timeout ограничивает запуск программы. wait --timeout
     }
     out.push(line)
     return out
-  }
-
-  // ------------------------------------------------------------- painting
-
-  const SAFE = /[ -~ -ÿЁ-џ–—…›↑↓]/
-  const BOX = { '━': 'b-h2', '─': 'b-h1', '│': 'b-v', '├': 'b-vr', '╮': 'b-ld', '╯': 'b-lu', '▏': 'b-bar' }
-  const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-
-  function glyphs(text) {
-    let html = ''
-    let plain = ''
-    const flush = () => {
-      html += escape(plain)
-      plain = ''
-    }
-
-    const chars = [...text]
-    for (let i = 0; i < chars.length; i++) {
-      const ch = chars[i]
-      if (BOX[ch]) {
-        flush()
-        let run = 1
-        while ((ch === '━' || ch === '─') && chars[i + run] === ch) run++
-        html += `<i class="bx ${BOX[ch]}"${run > 1 ? ` style="width:${run}ch"` : ''}></i>`
-        i += run - 1
-      } else if (SAFE.test(ch)) {
-        plain += ch
-      } else {
-        flush()
-        html += `<i class="gl">${escape(ch)}</i>`
-      }
-    }
-    flush()
-    return html
-  }
-
-  function paint(lines) {
-    return lines.map(line => {
-      let html = ''
-      for (const part of line.parts) {
-        if (part.px) {
-          const top = part.top ?? 'transparent'
-          const bottom = part.bottom ?? 'transparent'
-          html += `<i class="px" style="--t:${top};--b:${bottom}"></i>`
-          continue
-        }
-        const attrs = (part.s ? ` class="${part.s}"` : '') + (part.a ? ` data-act="${part.a}"` : '')
-        html += attrs ? `<span${attrs}>${glyphs(part.t)}</span>` : glyphs(part.t)
-      }
-      const act = line.act ? ` data-act="${line.act}"` : ''
-      const hot = line.act && line.act === ui.hover ? ' hot' : ''
-      return `<span class="ln${line.act ? ' row' : ''}${hot}"${act}>${html || ' '}</span>`
-    }).join('')
   }
 
   // ------------------------------------------------------------ interface
@@ -1781,6 +775,7 @@ timeout ограничивает запуск программы. wait --timeout
     task: 0,
     step: 'impl',
     follow: true,
+    track: true,
     scroll: 0,
     queueScroll: 0,
     prompt: null,
@@ -1789,16 +784,27 @@ timeout ограничивает запуск программы. wait --timeout
     hover: ''
   }
   const shell = { history: [], typed: '', ready: true, typing: null }
-  const view = { cols: 124, rows: 30, tick: 0, ticked: 0, last: 0, visible: false, launched: false, running: false, logged: false, exitAt: 0, html: '' }
+  const view = { cols: 124, rows: 30, tick: 0, ticked: 0, last: 0, visible: false, launched: false, running: false, exitAt: 0, html: '' }
   const done = new Set()
+
+  // Until the reader picks a task, the cursor follows the work: a question
+  // first, then a running task. A task in progress keeps its place.
+  function locate(first) {
+    if (!ui.track) return
+    const kinds = sim.tasks.map(kindOf)
+    if (!first && ['needsAttention', 'running'].includes(kinds[ui.task])) return
+    const next = ['needsAttention', 'running', 'paused', 'waiting'].map(kind => kinds.indexOf(kind)).find(index => index >= 0)
+    ui.task = next ?? ui.task
+  }
 
   // While following, the selected step is the task's first active one.
   function follow() {
+    locate(false)
     if (!ui.follow) return
     const task = sim.tasks[ui.task]
     const busy = STEPS.find(step => ['running', 'asking'].includes(task.steps[step.id].status))
-    const waiting = STEPS.find(step => task.steps[step.id].status !== 'done')
-    ui.step = (busy ?? waiting ?? STEPS.at(-1)).id
+    const next = STEPS.find(step => task.steps[step.id].status !== 'done')
+    ui.step = (busy ?? next ?? STEP.review).id
   }
 
   function say(text) {
@@ -1822,83 +828,61 @@ timeout ограничивает запуск программы. wait --timeout
       return
     }
 
-    const lists = { queue: sim.tasks.length, graph: STEPS.length }
     sound('click')
     switch (key) {
       case 'ArrowDown': case 'j': case 'ArrowUp': case 'k': {
-        const down = key === 'ArrowDown' || key === 'j'
+        const move = key === 'ArrowDown' || key === 'j' ? 1 : -1
+        ui.track = false
         if (ui.page === 'queue') {
-          ui.task = Math.min(lists.queue - 1, Math.max(0, ui.task + (down ? 1 : -1)))
+          ui.task = clamp(ui.task + move, 0, sim.tasks.length - 1)
           ui.follow = true
-          follow()
         } else if (ui.page === 'graph') {
           const at = STEPS.findIndex(step => step.id === ui.step)
-          ui.step = STEPS[Math.min(lists.graph - 1, Math.max(0, at + (down ? 1 : -1)))].id
+          ui.step = STEPS[clamp(at + move, 0, STEPS.length - 1)].id
           ui.follow = false
-        } else {
-          ui.scroll = Math.max(0, ui.scroll + (down ? 1 : -1))
         }
+        follow()
         break
       }
-      case 'Enter':
+      case 'Enter': case 'ArrowRight':
         if (ui.page === 'queue') {
+          ui.track = false
           ui.follow = true
           follow()
           setPage('graph')
-        } else if (ui.page === 'graph') setPage('session')
+        } else if (ui.page === 'graph') {
+          ui.track = false
+          ui.follow = false
+          setPage('session')
+        } else if (ui.page === 'question' && key === 'Enter' && sim.question) openPrompt()
         break
-      case 'Escape':
+      case 'Escape': case 'ArrowLeft':
         if (ui.page === 'session') setPage('graph')
         else if (ui.page === 'graph') setPage('queue')
         else if (ui.page !== 'queue') setPage(ui.back ?? 'queue')
         break
-      case 'o': setPage('queue'); break
       case 'g':
+        ui.track = true
         ui.follow = true
         follow()
         setPage('graph')
         break
-      case 'f': ui.back = ui.page; setPage('plan'); break
-      case 'd': ui.back = ui.page; setPage('details'); break
-      case 'h': ui.back = ui.page; setPage('help'); break
-      case '?':
-        if (sim.question) {
-          ui.task = QUESTION.task
-          ui.step = 'impl'
-          mark('open')
-        }
-        ui.back = ui.page === 'question' ? ui.back : ui.page
-        setPage('question')
-        break
-      case 't':
-        if (ui.page === 'question' && sim.question) openPrompt()
+      case 'h': case '?':
+        if (!['question', 'help'].includes(ui.page)) ui.back = ui.page
+        setPage(key === 'h' ? 'help' : 'question')
         break
       case 'p':
-        if (!sim.closed) {
-          sim.paused = !sim.paused
-          if (!sim.paused) settle()
-        }
-        break
-      case 'ArrowRight': case 'ArrowLeft': case 'Tab': {
-        const keys = tabList()
-        const at = keys.findIndex(tab => tab[2])
-        const next = keys[(at + (key === 'ArrowLeft' ? keys.length - 1 : 1)) % keys.length][0]
-        press(next === '\r' ? 'Enter' : next)
-        return
-      }
-      case '[': case ']': case 'G':
-        ui.follow = key === 'G'
-        break
-      case ':':
-        say('Команды доступны в настоящем терминале')
+        if (sim.closed) break
+        sim.paused = !sim.paused
+        if (!sim.paused) settle()
         break
       case 'stop':
-        say('Ctrl+C остановит запуск до resume. Здесь показан пример')
+        say('В терминале Ctrl+C остановит запуск')
         break
       case 'q':
-        if (ui.driver && !sim.closed) hide()
-        else if (ui.driver) exit()
-        else leave()
+        if (!ui.driver) leave()
+        else if (sim.closed) exit()
+        else hide()
         return
     }
     draw()
@@ -1924,9 +908,10 @@ timeout ограничивает запуск программы. wait --timeout
 
     closePrompt()
     answer(text)
-    say('Ответ ' + QUESTION.id + ' записан.')
+    say('Ответ записан.')
     setPage('queue')
     ui.task = QUESTION.task
+    ui.track = false
     ui.follow = true
     follow()
     mark('answer')
@@ -1936,7 +921,6 @@ timeout ограничивает запуск программы. wait --timeout
   // ---------------------------------------------------------------- tour
 
   function mark(step) {
-    if (step === 'open') return
     if (done.has(step)) return
     done.add(step)
     tourState()
@@ -1950,7 +934,8 @@ timeout ограничивает запуск программы. wait --timeout
     }
     // A hidden run makes reopening it the next thing to do.
     const hidden = ui.mode === 'shell' && view.running && !sim.closed
-    const next = hidden ? 'hide' : ['graph', 'answer', 'hide'].find(step => !done.has(step) && !(step === 'answer' && waiting))
+    const asked = ui.page === 'question' && sim?.question
+    const next = hidden ? 'hide' : asked ? 'answer' : ['graph', 'answer', 'hide'].find(step => !done.has(step) && !(step === 'answer' && waiting))
     for (const [step, item] of tour) item.classList.toggle('now', step === next && view.running && !sim.closed)
     tour.get('hide').classList.toggle('done', done.has('hide') && !hidden)
 
@@ -1965,7 +950,7 @@ timeout ограничивает запуск программы. wait --timeout
         : ui.prompt === null ? 'Ответить'
         : ui.prompt.trim() ? 'Отправить'
         : 'Вставить ответ',
-      hide: hidden ? 'Открыть ap watch' : over && !done.has('hide') ? 'Заново' : sim?.closed ? 'Готово' : done.has('hide') ? 'Свернуть снова' : 'Свернуть'
+      hide: hidden ? 'Открыть ap watch' : over && !done.has('hide') ? 'Заново' : sim?.closed ? 'Готово' : done.has('hide') ? 'Убрать снова' : 'Убрать'
     }
     for (const [step, item] of tour) {
       const label = find('.tour-act', item)
@@ -1982,16 +967,14 @@ timeout ограничивает запуск программы. wait --timeout
     if (ui.mode !== 'tui') {
       tty.focus({ preventScroll: true })
       if (!view.launched) launch(true)
-      else if (view.running && !sim.closed) reopen()
+      else if (view.running) reopen()
       return
     }
-    if (step === 'graph') {
-      press(ui.page === 'graph' ? 'Enter' : ui.page === 'queue' ? 'Enter' : 'g')
-    }
+    if (step === 'graph') press(ui.page === 'queue' || ui.page === 'graph' ? 'Enter' : 'g')
     if (step === 'answer') {
       if (!sim.question) return
       if (ui.page !== 'question') press('?')
-      else if (ui.prompt === null) press('t')
+      else if (ui.prompt === null) press('Enter')
       else if (!ui.prompt.trim()) typeAnswer()
       else press('Enter')
     }
@@ -2026,14 +1009,10 @@ timeout ограничивает запуск программы. wait --timeout
     showToast.timer = setTimeout(() => toast.classList.remove('in'), 6500)
   }
 
-  function cue(kind) {
-    if (kind === 'ask') {
-      sound('ask')
-      const active = Math.round(WORK[QUESTION.task].impl * SPEED * 1000)
-      showToast('Autopilot', `Owner decision · ${TASKS[QUESTION.task].id} · ${active} ms active · last activity ${1797612450118 + Math.round(sim.t * 1000)} ms UTC · autopilot show ${QUESTION.id} --run ${RUN}`)
-      tourState()
-    }
-    if (kind === 'deliver') sound('tick')
+  function cue() {
+    sound('ask')
+    showToast('Autopilot', `Нужен ответ · ${sim.tasks[QUESTION.task].key} ${sim.tasks[QUESTION.task].title} · ${PROJECT}`)
+    tourState()
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -2041,11 +1020,11 @@ timeout ограничивает запуск программы. wait --timeout
   function shellKey(key) {
     if (key !== 'Enter') return
     if (!view.launched) launch(true)
-    else if (shell.ready && !sim.closed) reopen()
+    else if (shell.ready && view.running) reopen()
   }
 
   function reopen() {
-    typeCommand(`ap watch --run ${RUN}`, watch)
+    typeCommand('ap watch', watch)
   }
 
   function typeCommand(command, then) {
@@ -2076,8 +1055,9 @@ timeout ограничивает запуск программы. wait --timeout
       sim = fresh()
       view.running = true
       view.tick = 0
-      Object.assign(ui, { mode: 'tui', driver: true, page: 'queue', task: 0, follow: true, scroll: 0, queueScroll: 0, prompt: null })
+      Object.assign(ui, { mode: 'tui', driver: true, page: 'queue', task: 0, follow: true, track: true, scroll: 0, queueScroll: 0, prompt: null })
       settle()
+      locate(true)
       follow()
       title('ap run')
       sound('boot')
@@ -2085,35 +1065,35 @@ timeout ограничивает запуск программы. wait --timeout
     })
   }
 
-  // q in ap run hides the screen; the run goes on in the same terminal.
+  // q in ap run frees the terminal, the run goes on in the background.
   function hide() {
     ui.mode = 'shell'
     ui.prompt = null
-    shell.history.push([[PLAIN, `Выполнение продолжается. Для просмотра откройте ap watch --run ${RUN}`]])
-    shell.ready = false
+    shell.history.push([[PLAIN, 'Запуск в фоне. Для просмотра откройте ap watch']])
+    shell.ready = true
+    title('zsh')
     mark('hide')
     draw()
   }
 
-  // Another terminal opens the same run; watch answers questions too.
+  // The viewer opens the same run and answers questions too.
   function watch() {
-    shell.history = [[...PROMPT, [BOLD, `ap watch --run ${RUN}`]]]
+    shell.history.push([...PROMPT, [BOLD, 'ap watch']])
     shell.typed = ''
     shell.ready = false
-    Object.assign(ui, { mode: 'tui', driver: false, page: sim.question ? 'question' : 'queue', follow: true, scroll: 0, prompt: null })
-    if (sim.question) ui.task = QUESTION.task
+    Object.assign(ui, { mode: 'tui', driver: false, page: 'queue', follow: true, track: true, scroll: 0, prompt: null })
+    locate(true)
     follow()
     title('ap watch')
     draw()
   }
 
-  // q in watch closes the viewer only.
+  // q in ap watch closes the viewer only.
   function leave() {
     ui.mode = 'shell'
     ui.prompt = null
     shell.ready = true
     title('zsh')
-    if (sim.closed) history()
     draw()
   }
 
@@ -2121,41 +1101,27 @@ timeout ограничивает запуск программы. wait --timeout
   function close(now) {
     sim.closed = true
     sound('done')
-    showToast('Autopilot', `Completed · run · ${Math.round(sim.t * 1000)} ms active · last activity ${1797612450118 + Math.round(sim.t * 1000)} ms UTC · autopilot status --run ${RUN}`)
-    if (ui.mode === 'tui' && ui.driver) view.exitAt = now + (quiet.matches ? 0 : 1600)
-    else if (ui.mode === 'shell') {
-      shell.ready = true
-      title('zsh')
-      history()
-    }
+    restartButton.hidden = false
+    showToast('Autopilot', `Завершено · ${PROJECT}`)
+    if (ui.mode === 'tui' && ui.driver) view.exitAt = now + (quiet.matches ? 0 : 3200)
   }
 
+  // The first lines of the report that ap run prints at the end.
   function exit() {
-    ui.mode = 'shell'
-    ui.prompt = null
-    shell.ready = true
-    title('zsh')
-    history()
-  }
-
-  function history() {
-    if (view.logged) return
-    view.logged = true
-    const log = [...sim.tasks].reverse().map(task => [[GOLD, task.hash], [PLAIN, ` Autopilot ${RUN}/${task.id}-0 ${task.id}:${task.id}/${task.index ? 'candidate' : 'verify'}:3`]])
-    const logCommand = `git log --first-parent --oneline -6 ${sim.tasks.at(-1).hash}`
-    typeCommand(logCommand, () => {
-      shell.history.push([...PROMPT, [BOLD, logCommand]], ...log, [[GOLD, 'a83b7e0'], [PLAIN, ' Конвейер implement-heavy и спеки 010–014']])
-      shell.typed = ''
-      restartButton.hidden = false
-      draw()
-    })
+    const steps = sim.tasks.length * STEPS.length
+    shell.history.push(
+      [[PLAIN, 'Запуск …  ·  очередь Git  ·  '], [GREEN, '✓ Completed']],
+      [[PLAIN, `Готово ${steps} из ${steps}`]],
+      [[PLAIN, `Файлов ${CHANGES.files} · `], [GREEN, `+${CHANGES.added}`], [PLAIN, ' '], [RED, `−${CHANGES.removed}`]]
+    )
+    leave()
   }
 
   function restart() {
     clearInterval(shell.typing)
     clearInterval(ui.typing)
     Object.assign(shell, { history: [], typed: '', ready: true })
-    Object.assign(view, { launched: false, running: false, logged: false, exitAt: 0 })
+    Object.assign(view, { launched: false, running: false, exitAt: 0 })
     Object.assign(ui, { mode: 'shell', prompt: null, message: '' })
     done.clear()
     sim = fresh()
@@ -2173,7 +1139,7 @@ timeout ограничивает запуск программы. wait --timeout
 
   function draw() {
     const lines = ui.mode === 'tui' ? frame(view.cols, view.rows, view.tick) : shellFrame(view.cols, view.rows, view.tick)
-    const html = paint(lines)
+    const html = termui.paint(lines, ui.hover)
     if (html !== view.html) {
       view.html = html
       tty.innerHTML = html
@@ -2192,7 +1158,7 @@ timeout ограничивает запуск программы. wait --timeout
     if (view.running && !sim.closed && (!paused || quiet.matches)) {
       sim.t += dt * SPEED
       settle()
-      if (runKind() === 'completed') close(now)
+      if (finished()) close(now)
     }
     if (!paused && now - view.ticked >= FRAME) {
       view.tick++
@@ -2214,21 +1180,15 @@ timeout ограничивает запуск программы. wait --timeout
     const box = tty.parentElement
     const style = getComputedStyle(box)
     const room = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
-    const probe = document.createElement('span')
-    probe.textContent = '0'.repeat(100)
-    probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:100px var(--mono)'
-    document.body.append(probe)
-    const ratio = probe.getBoundingClientRect().width / 100 / 100
-    probe.remove()
+    const ratio = termui.ratio()
 
-    // About 124 columns at the largest size the width allows, while the
+    // About 108 columns at the largest size the width allows, while the
     // window with its bars still fits the viewport. Extra width adds columns.
     // A phone gets a narrow terminal with readable type and airy rows instead
     // of many tiny columns: the screen already adapts to 40 columns.
-    const clamp = (value, low, high) => Math.min(high, Math.max(low, value))
     const narrow = room < 640
     const fitHeight = (innerHeight - 220) / (30 * 1.28)
-    const font = narrow ? clamp(room / (44 * ratio), 11.5, 13.5) : clamp(Math.min(room / (124 * ratio), fitHeight), 12, 17)
+    const font = narrow ? clamp(room / (48 * ratio), 11.5, 13.5) : clamp(Math.min(room / (108 * ratio), fitHeight), 12, 19)
     const cols = clamp(Math.floor(room / (font * ratio)), 40, 140)
     const rows = cols >= 70 ? 30 : 24
     const lead = narrow ? 1.55 : 1.28
@@ -2246,7 +1206,7 @@ timeout ограничивает запуск программы. wait --timeout
 
   // -------------------------------------------------------------- events
 
-  const KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Enter', 'Escape', ...'ogfdh?tpqjk[]G:'])
+  const KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Enter', 'Escape', ...'gh?pqjk'])
 
   tty.addEventListener('keydown', event => {
     if (event.metaKey || event.ctrlKey || event.altKey) return
@@ -2295,6 +1255,7 @@ timeout ограничивает запуск программы. wait --timeout
       if (index === ui.task) press('Enter')
       else {
         ui.task = index
+        ui.track = false
         ui.follow = true
         follow()
         sound('click')
@@ -2302,6 +1263,7 @@ timeout ограничивает запуск программы. wait --timeout
       }
     }
     if (kind === 'step') {
+      ui.track = false
       if (ui.page === 'queue') {
         ui.step = value
         ui.follow = false

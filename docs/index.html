@@ -46,6 +46,7 @@
     </style>
   </noscript>
   <script defer src="factory.js"></script>
+  <script defer src="tty.js"></script>
   <script defer src="site.js"></script>
   <script defer src="workbench.js"></script>
   <script defer src="chat.js"></script>
@@ -66,7 +67,6 @@
     <symbol id="kind-external" viewBox="0 0 24 24"><path d="M9 3v4m6-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></symbol>
     <symbol id="kind-agent" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="4"/><path d="M12 7V3.5M9 12v2m6-2v2"/></symbol>
     <symbol id="kind-approval" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
-    <symbol id="kind-workflow" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1.5"/></symbol>
   </svg>
 
   <main>
@@ -138,15 +138,15 @@
                 <p class="said">Настрой процесс. <b class="word" data-to="code">Codex пишет код</b>, <b class="word" data-to="pair">Codex и&nbsp;Claude Code параллельно его проверяют</b>, потом <b class="word" data-to="tests">тесты</b> и&nbsp;<b class="word" data-to="commit">коммит</b>. Поставь в&nbsp;очередь <b class="word" data-to="tasks">спеки 010–014</b>, <b class="word" data-to="slots">до&nbsp;трёх шагов одновременно</b>. <b class="word" data-to="notify">Уведоми меня, если нужен ответ</b>.</p>
               </li>
               <li class="msg tools">
-                <button type="button" class="tools-head" aria-expanded="true"><i class="tick"></i><span class="tools-title">4 шага: справка, граф, план, очередь</span><svg><use href="#arrow"/></svg></button>
+                <button type="button" class="tools-head" aria-expanded="true"><i class="tick"></i><span class="tools-title">Граф собран, план проверен</span><svg><use href="#arrow"/></svg></button>
                 <ol class="steps">
-                  <li><i class="tick"></i><code>autopilot get</code><span>прочитал руководство</span></li>
-                  <li><i class="tick"></i><code>✎ autopilot.toml, workflows/implement-heavy.toml</code><span>граф, лимит и&nbsp;уведомления</span></li>
-                  <li><i class="tick"></i><code>autopilot add 010 011 012 013 014 <span>--dry-run</span></code><span>план проверен, задач 0&nbsp;→&nbsp;5, ничего не&nbsp;записано</span></li>
-                  <li><i class="tick"></i><code>autopilot add 010 011 012 013 014</code><span>5 задач в&nbsp;очереди</span></li>
+                  <li><i class="tick"></i><code>ap get</code><span>прочитал руководство</span></li>
+                  <li><i class="tick"></i><code>implement-heavy.toml</code><span>собрал граф</span></li>
+                  <li><i class="tick"></i><code>ap plan</code><span>проверил план</span></li>
+                  <li><i class="tick"></i><code>ap add 010 011 012 013 014</code><span>поставил задачи в&nbsp;очередь</span></li>
                 </ol>
               </li>
-              <li class="msg agent done"><p><small>autopilot queue · ○ Waiting · → autopilot run</small>План проверен. В&nbsp;очереди пять задач. Для старта выполните <a class="cmd" href="#run" data-launch>ap run</a>. Если понадобится решение, придёт уведомление.</p></li>
+              <li class="msg agent done"><p>Готово, в&nbsp;очереди пять задач. Запустите <a class="cmd" href="#run" data-launch>ap run</a>. Если понадобится решение, придёт уведомление.</p></li>
             </ol>
 
             <div class="composer" aria-hidden="true">
@@ -158,39 +158,38 @@
           <div class="board">
             <p class="sr-only">Codex пишет код. Codex и Claude Code параллельно проверяют снимок. После тестов проверяется коммит кандидата. Пять задач стоят в очереди, одновременно работают до трёх агентов. Если понадобится решение, придёт уведомление на рабочий стол.</p>
             <div class="board-top" aria-hidden="true">
-              <span class="file">workflows/implement-heavy.toml</span>
-              <span class="bell" data-key="notify"><svg><use href="#bell"/></svg>desktop</span>
-              <span class="branch"><svg><use href="#branch"/></svg>main</span>
+              <span class="file">implement-heavy.toml</span>
+              <span class="bell" data-key="notify"><svg><use href="#bell"/></svg>уведомления</span>
             </div>
 
             <div class="flow" aria-hidden="true">
               <svg class="wires"></svg>
-              <div class="op" data-key="code"><svg><use href="#kind-agent"/></svg><b>Код</b><small>impl&nbsp;· codex</small></div>
+              <div class="op" data-key="code"><svg><use href="#kind-agent"/></svg><b>Код</b><small>codex</small></div>
               <div class="ops-pair">
                 <span class="pair-label">параллельно</span>
-                <div class="op" data-key="arch"><svg><use href="#kind-agent"/></svg><b>Архитектура</b><small>architecture&nbsp;· codex</small></div>
-                <div class="op" data-key="review"><svg><use href="#kind-agent"/></svg><b>Ревью</b><small>review&nbsp;· claude</small></div>
+                <div class="op" data-key="arch"><svg><use href="#kind-agent"/></svg><b>Архитектура</b><small>codex</small></div>
+                <div class="op" data-key="review"><svg><use href="#kind-agent"/></svg><b>Ревью</b><small>claude</small></div>
               </div>
-              <div class="op" data-key="tests"><svg><use href="#kind-command"/></svg><b>Тесты</b><small>verify&nbsp;· npm&nbsp;test</small></div>
-              <div class="op" data-key="commit"><svg><use href="#branch"/></svg><b>Коммит</b><small>deliver&nbsp;· git</small></div>
+              <div class="op" data-key="tests"><svg><use href="#kind-command"/></svg><b>Тесты</b><small>npm test</small></div>
+              <div class="op" data-key="commit"><svg><use href="#branch"/></svg><b>Коммит</b><small>git</small></div>
             </div>
 
             <ol class="jobs" aria-hidden="true">
-              <li class="job"><span class="task"><small>J1 · 010</small><span>Экспорт в CSV</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
-              <li class="job"><span class="task"><small>J2 · 011</small><span>Фильтр по дате</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
-              <li class="job"><span class="task"><small>J3 · 012</small><span>Импорт клиентов</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
-              <li class="job"><span class="task"><small>J4 · 013</small><span>Тёмная тема</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
-              <li class="job"><span class="task"><small>J5 · 014</small><span>Поиск по заказам</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span><span class="say">○ ждёт ap run</span></li>
+              <li class="job"><span class="task"><small>010</small><span>Экспорт в CSV</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span></li>
+              <li class="job"><span class="task"><small>011</small><span>Фильтр по дате</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span></li>
+              <li class="job"><span class="task"><small>012</small><span>Импорт клиентов</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span></li>
+              <li class="job"><span class="task"><small>013</small><span>Тёмная тема</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span></li>
+              <li class="job"><span class="task"><small>014</small><span>Поиск по заказам</span></span><span class="trail"><i></i><span class="duo"><i></i><i></i></span><i></i><i></i></span></li>
             </ol>
 
             <div class="board-foot">
-              <span class="board-state" aria-hidden="true">○ Waiting</span>
+              <span class="board-state" aria-hidden="true">5 задач в очереди</span>
               <span class="board-load" aria-hidden="true"><span class="slots"><i></i><i></i><i></i></span><span class="load-text">до 3 одновременно</span></span>
               <a class="handoff" href="#run" data-launch><span>❯</span>ap run<svg><use href="#arrow"/></svg></a>
             </div>
           </div>
         </div>
-        <p class="footnote">Демонстрация на&nbsp;примере магазина. Уведомления на&nbsp;рабочем столе доступны в&nbsp;macOS.</p>
+        <p class="footnote">Пример на&nbsp;магазине. Уведомления на&nbsp;рабочем столе работают в&nbsp;macOS.</p>
       </section>
 
       <section id="run" class="watch frame" aria-labelledby="run-title">
@@ -199,7 +198,7 @@
             <p class="eyebrow">Шаг 2 · каждый день</p>
             <h2 id="run-title">Один экран.<br>Вся очередь<i>.</i></h2>
           </div>
-          <p class="lead"><code>ap run</code> показывает очередь, активные шаги и&nbsp;причины ожидания. Нажмите Enter для графа задачи или «?», чтобы открыть вопрос.</p>
+          <p class="lead"><code>ap run</code> показывает, что сделано, кто сейчас работает и&nbsp;где нужны вы. Экран живой, нажимайте клавиши или строки.</p>
         </div>
 
         <div class="desk">
@@ -211,14 +210,14 @@
               <button type="button" class="window-again" hidden><svg><use href="#reset"/></svg>Заново</button>
             </div>
             <div class="window-body">
-              <pre class="tty" tabindex="0" aria-roledescription="терминал" aria-label="Экран ap run. Стрелки выбирают строку, Enter открывает граф и сессию шага, вопросительный знак открывает вопрос, t начинает ответ, q сворачивает экран."><span class="ln">  Autopilot   RUN    shop  /  main                       ◆ Нужно решение   04:12</span><span class="ln">  Очередь · 5 задач    0 готово    2 в работе    1 требует внимания    2 ждут</span><span class="ln">  ━━━━━━────────────────────────   8 из 45 шагов               Исполнители  3 из 3</span><span class="ln"> </span><span class="ln">    ID  ЗАДАЧА                    ШАГИ   СЕЙЧАС / ОЖИДАНИЕ</span><span class="ln">    J1  010  Экспорт в CSV        3/9    architecture + review</span><span class="ln">    J2  011  Фильтр по дате       4/9    review</span><span class="ln">    J3  012  Импорт клиентов      1/9    ? Нужен ответ · Импортировать клиентов только из CSV или ещё из Excel?</span><span class="ln">    J4  013  Тёмная тема          0/9    ○ Ждёт свободного исполнителя</span><span class="ln">    J5  014  Поиск по заказам     0/9    ○ Ждёт свободного исполнителя</span></pre>
+              <pre class="tty" tabindex="0" aria-roledescription="терминал" aria-label="Экран ap run. Стрелки выбирают строку, Enter открывает граф задачи и сессию шага, вопросительный знак открывает вопрос, Enter начинает ответ, q убирает экран в фон."><span class="ln">  shop  /  main                                     ? Нужен ответ   04:12</span><span class="ln">  1 из 5 задач   1 ждёт решения   2 в работе   1 в очереди</span><span class="ln"> </span><span class="ln">  ✓  010  Экспорт в CSV</span><span class="ln">  ●  011  Фильтр по дате      architecture   review</span><span class="ln">  ?  012  Импорт клиентов     Нужен ответ</span><span class="ln">  ●  013  Тёмная тема         impl</span><span class="ln">  ○  014  Поиск по заказам    В очереди</span><span class="ln"> </span><span class="ln">  Импортировать клиентов только из CSV или ещё из Excel?</span></pre>
               <input class="tty-input" aria-hidden="true" tabindex="-1" autocomplete="off" autocapitalize="off" spellcheck="false">
             </div>
             <ol class="tour" aria-label="Попробуйте в терминале">
               <li data-step="graph">
                 <button type="button" class="tour-do">
                   <kbd>Enter</kbd>
-                  <span class="tour-text"><b>Откройте граф задачи</b><small>Кто работает и&nbsp;что идёт параллельно</small></span>
+                  <span class="tour-text"><b>Откройте задачу</b><small>Кто работает и&nbsp;что идёт параллельно</small></span>
                   <em class="tour-act">Открыть</em>
                 </button>
               </li>
@@ -232,8 +231,8 @@
               <li data-step="hide">
                 <button type="button" class="tour-do">
                   <kbd>q</kbd>
-                  <span class="tour-text"><b>Сверните экран</b><small>Уведомление позовёт, когда нужно решение</small></span>
-                  <em class="tour-act">Свернуть</em>
+                  <span class="tour-text"><b>Уберите в&nbsp;фон</b><small>Уведомление позовёт, когда нужны вы</small></span>
+                  <em class="tour-act">Убрать</em>
                 </button>
               </li>
             </ol>
@@ -244,7 +243,7 @@
             <time>сейчас</time>
           </div>
         </div>
-        <p class="footnote">Иллюстрация экрана <code>ap run</code>, время ускорено. Подготовка дерева и&nbsp;очистка показаны отдельно от&nbsp;проверок графа.</p>
+        <p class="footnote">Иллюстрация экрана <code>ap run</code>, время ускорено.</p>
       </section>
 
       <section id="process" class="process" aria-label="Как работает Autopilot на примере разработки">
@@ -260,41 +259,33 @@
             <div class="slides" aria-live="polite">
               <article>
                 <h2>Агент пишет код<i>.</i></h2>
-                <p>В&nbsp;задаче про фильтр по&nbsp;дате Codex добавит тест на&nbsp;последний день месяца и&nbsp;исправит код. Для работы он получит отдельное дерево Git.</p>
-                <div class="source">workflows/implement-heavy.toml</div>
+                <p>В&nbsp;задаче про фильтр по&nbsp;дате Codex добавит тест на&nbsp;последний день месяца и&nbsp;исправит код. Он работает в&nbsp;отдельной копии проекта.</p>
+                <div class="source">implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"impl"</em>
-<mark>uses = <em>"spec.author@1"</em></mark>
-inputs.spec = { from = <em>"input.spec"</em> }
-maxRepairs = <strong>1</strong>
-<b>[[nodes]]</b>
-id = <em>"snapshot"</em>
-uses = <em>"git.snapshot@1"</em>
-after = [<em>"impl"</em>]</code></pre>
+<mark>uses = <em>"spec.author@1"</em></mark></code></pre>
               </article>
               <article hidden>
                 <h2>Два ревью сразу<i>.</i></h2>
-                <p>Codex проверяет архитектуру, Claude Code&nbsp;— код и&nbsp;тесты. Автор получает замечания вместе. Здесь разрешена одна автоматическая доработка.</p>
-                <div class="source">workflows/implement-heavy.toml</div>
+                <p>Codex проверяет архитектуру, Claude Code&nbsp;— код и&nbsp;тесты. Замечания сразу возвращаются автору.</p>
+                <div class="source">implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"review"</em>
 uses = <em>"project.review@1"</em>
-inputs.subject = { from = <em>"snapshot.tree"</em> }
 <mark>check = <strong>true</strong></mark></code></pre>
               </article>
               <article hidden>
                 <h2>Тесты после ревью<i>.</i></h2>
-                <p>Когда оба рецензента одобрят правки, Autopilot запустит тесты на&nbsp;той&nbsp;же версии кода. После доработки ревью повторится.</p>
-                <div class="source">workflows/implement-heavy.toml</div>
+                <p>Когда оба рецензента одобрят правки, Autopilot запустит тесты на&nbsp;той&nbsp;же версии кода.</p>
+                <div class="source">implement-heavy.toml</div>
                 <pre><code><b>[[nodes]]</b>
 id = <em>"verify"</em>
 uses = <em>"git.verify@1"</em>
-inputs.subject = { from = <em>"snapshot.tree"</em> }
 <mark>after = [<em>"architecture"</em>, <em>"review"</em>]</mark></code></pre>
               </article>
               <article hidden>
                 <h2>Проверенный коммит<i>.</i></h2>
-                <p>Autopilot снова запустит тесты на&nbsp;готовом коммите. Ваша ветка останется прежней. Сохраните результат отдельной веткой до&nbsp;<code>clean</code>.</p>
+                <p>Тесты пройдут ещё раз на&nbsp;готовом коммите. Ваша ветка останется прежней, результат в&nbsp;неё переносите вы.</p>
                 <div class="source">autopilot.toml</div>
                 <pre><code><b>[git]</b>
 <mark>verify = [<em>"npm"</em>, <em>"test"</em>]</mark></code></pre>
@@ -319,14 +310,14 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
           <p class="glue-after">Граф связывает шаги, передаёт результаты и&nbsp;возвращает замечания автору. Вы выбираете, для каких действий нужно согласие.</p>
         </div>
         <ol class="glue-flow" aria-hidden="true">
-          <li class="stop"><svg><use href="#kind-command"/></svg><b>скрипт</b><small>command</small></li>
-          <li class="link"><i></i><span class="you">вы копируете вывод</span><span class="auto">from — передаёт результат</span></li>
-          <li class="stop"><svg><use href="#kind-agent"/></svg><b>агент</b><small>agent · codex</small></li>
-          <li class="link"><i></i><span class="you">вы носите правки туда и&nbsp;обратно</span><span class="auto">check — правки снова агенту</span></li>
-          <li class="stop"><svg><use href="#kind-agent"/></svg><b>рецензент</b><small>agent · claude</small></li>
+          <li class="stop"><svg><use href="#kind-command"/></svg><b>скрипт</b><small>команда</small></li>
+          <li class="link"><i></i><span class="you">вы копируете вывод</span><span class="auto">результат передаётся сам</span></li>
+          <li class="stop"><svg><use href="#kind-agent"/></svg><b>агент</b><small>codex</small></li>
+          <li class="link"><i></i><span class="you">вы носите правки туда и&nbsp;обратно</span><span class="auto">замечания сразу у&nbsp;автора</span></li>
+          <li class="stop"><svg><use href="#kind-agent"/></svg><b>рецензент</b><small>claude</small></li>
           <li class="link"><i></i><span class="you">каждое решение ждёт вас</span><span class="auto">только блокирующие вопросы</span></li>
-          <li class="stop"><svg><use href="#kind-approval"/></svg><b>вы</b><small>владелец</small></li>
-          <li class="flow-state"><span class="you">○ Waiting · на вас</span><span class="auto">▶ Running · само</span></li>
+          <li class="stop"><svg><use href="#kind-approval"/></svg><b>вы</b><small>решаете</small></li>
+          <li class="flow-state"><span class="you">○ всё ждёт вас</span><span class="auto">● идёт само</span></li>
         </ol>
       </div>
     </section>
@@ -337,7 +328,7 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
           <p class="eyebrow">Песочница</p>
           <h2 id="bench-title">Попробуйте<br>без установки<i>.</i></h2>
         </div>
-        <p class="lead">Измените TOML и&nbsp;посмотрите, как меняется граф. Нажмите «Запустить», чтобы пройти шаги на&nbsp;примере.</p>
+        <p class="lead">Описание процесса и&nbsp;его граф. Меняйте текст и&nbsp;запускайте.</p>
       </div>
 
       <div class="bench">
@@ -345,14 +336,9 @@ inputs.subject = { from = <em>"snapshot.tree"</em> }
           <div class="files" role="tablist" aria-label="Примеры">
             <button type="button" role="tab" data-preset="checks">checks.toml</button>
             <button type="button" role="tab" data-preset="article">article.toml</button>
-            <button type="button" role="tab" data-preset="report">report.toml</button>
             <button type="button" role="tab" data-preset="implement">implement-heavy.toml</button>
           </div>
           <div class="bench-actions">
-            <div class="views" role="group" aria-label="Представление">
-              <button type="button" data-view="graph" aria-pressed="true">Граф</button>
-              <button type="button" data-view="plan" aria-pressed="false">plan</button>
-            </div>
             <button type="button" class="run"><svg><use href="#play"/></svg><span>Запустить</span></button>
           </div>
         </div>
@@ -398,29 +384,28 @@ inputs.document = { from = "approve.subject" }</code></pre>
           </div>
           <div class="viewer">
             <svg class="graph" role="img" aria-label="Граф шагов"></svg>
-            <pre class="plan-out" hidden></pre>
             <div class="legend" aria-hidden="true">
-              <span class="l-from">from — передаёт результат</span>
-              <span class="l-after">after — только порядок</span>
-              <span class="l-check">check — обязательная проверка</span>
+              <span class="l-from">передаёт результат</span>
+              <span class="l-after">только порядок</span>
+              <span class="l-check">обязательная проверка</span>
             </div>
           </div>
         </div>
 
         <div class="bench-status">
-          <p class="state"><b>○ Ready</b><span></span></p>
+          <p class="state"><b>○ Готов к запуску</b><span></span></p>
           <ol class="log"></ol>
           <p class="sr-only" role="status"></p>
         </div>
       </div>
-      <p class="footnote">В&nbsp;браузере работает демонстрация. В&nbsp;проекте проверьте граф через <code>ap plan</code>, а&nbsp;первый шаг без запуска программ&nbsp;— через <code>ap simulate</code>.</p>
+      <p class="footnote">Это демонстрация в&nbsp;браузере. В&nbsp;проекте граф проверяет <code>ap plan</code>.</p>
     </section>
 
     <section id="resume" class="resume frame" aria-labelledby="resume-title">
       <div class="resume-copy">
         <p class="eyebrow">Надёжность</p>
         <h2 id="resume-title">После сбоя<i>.</i></h2>
-        <p class="lead">Autopilot сохраняет решение до&nbsp;выполнения действия. После сбоя <code>resume</code> сверит результаты. Если исход неизвестен, вы решите, можно ли повторить шаг.</p>
+        <p class="lead">Погас свет или закрылся терминал? <code>ap resume</code> продолжит с&nbsp;того&nbsp;же места. Готовое не&nbsp;переделывается, прерванный шаг повторится с&nbsp;вашего согласия.</p>
       </div>
 
       <div class="console" data-power="on">
@@ -433,22 +418,22 @@ inputs.document = { from = "approve.subject" }</code></pre>
             <span class="switch-text">Питание</span>
           </button>
           <p class="resume-hint" aria-live="polite">Выключите питание посреди работы</p>
-          <button type="button" class="resume-run" hidden><span>❯</span> autopilot resume</button>
+          <button type="button" class="resume-run" hidden><span>❯</span> ap resume</button>
         </div>
       </div>
     </section>
 
     <section id="start" class="start frame" aria-labelledby="quick-start">
       <div class="lesson">
-        <p class="eyebrow">Быстрый старт · stable</p>
+        <p class="eyebrow">Быстрый старт</p>
         <h2 id="quick-start">Первый запуск<i>.</i></h2>
-        <p class="lead">Скопируйте блок в&nbsp;Bash или Zsh. Он установит последнюю стабильную версию и&nbsp;запустит пример из&nbsp;той&nbsp;же сборки. Нужны <code>curl</code> и&nbsp;<code>tar</code>. Перед обновлением проверьте формат хранилища в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
+        <p class="lead">Скопируйте скрипт в&nbsp;терминал. Он установит последнюю стабильную версию и&nbsp;запустит готовый пример.</p>
         <div class="training">
           <div class="chapters">
             <ol>
-              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS или Linux на&nbsp;ARM64 и&nbsp;x86-64. Для Linux рекомендуем glibc 2.39+, для Windows&nbsp;— WSL&nbsp;2. Скрипт проверит SHA-256 и&nbsp;установит CLI в&nbsp;<code>~/.local/bin</code>.</p></li>
-              <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p>Скачайте пример. <code>plan</code> покажет шаги и&nbsp;связи, ничего не&nbsp;запуская. <code>test</code> ждёт <code>format</code>.</p></li>
-              <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p>Оба шага просто печатают свои имена. <code>✓ Completed</code> означает, что оба прошли. Полный отчёт сохранится в&nbsp;<code>run.json</code>.</p></li>
+              <li><button type="button" data-chapter="0"><span>01</span>Установите CLI<i></i></button><p>macOS и&nbsp;Linux, в&nbsp;Windows через WSL&nbsp;2. Один файл, без сервера и&nbsp;регистрации.</p></li>
+              <li><button type="button" data-chapter="1"><span>02</span>Посмотрите план<i></i></button><p>Видно, что и&nbsp;в&nbsp;каком порядке запустится. Пока ничего не&nbsp;выполняется.</p></li>
+              <li><button type="button" data-chapter="2"><span>03</span>Запустите<i></i></button><p>Оба шага просто печатают свои имена. Дальше на&nbsp;их месте будут ваши скрипты и&nbsp;агенты.</p></li>
             </ol>
             <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases/latest"><svg><use href="#download"/></svg>Стабильный релиз <small>GitHub</small></a>
           </div>
@@ -458,7 +443,7 @@ inputs.document = { from = "approve.subject" }</code></pre>
               <span id="directory">~</span>
               <span role="status" id="copied"></span>
               <button id="replay" type="button" aria-label="Проиграть заново" title="Проиграть заново"><svg><use href="#reset"/></svg></button>
-              <button id="clipboard" type="button" aria-label="Скопировать команды" title="Скопировать команды"><svg><use href="#copy"/></svg></button>
+              <button id="clipboard" type="button" aria-label="Скопировать скрипт" title="Скопировать скрипт"><svg><use href="#copy"/></svg></button>
             </div>
             <div class="session" aria-live="off">
               <pre class="script" hidden><kbd id="quickstart">(
@@ -486,45 +471,32 @@ inputs.document = { from = "approve.subject" }</code></pre>
   autopilot run --workflow checks --json > "$work/run.json"
   autopilot status --workflow checks
 )</kbd>
-<samp>Каталог примера — /…/tmp.autopilot
+<samp data-run="sh install.sh">
 autopilot 1.4.0
-Установлено в /Users/you/.local/bin/autopilot
-Создана ссылка /Users/you/.local/bin/ap → autopilot
-Чтобы команда autopilot запускала эту версию, выполните
-  echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; ~/.zshrc
-  export PATH="$HOME/.local/bin:$PATH"</samp>
-<samp data-cwd="…/examples/checks">План checks@2  ·  задача 1  ·  maxParallel = 1
-Каталог  /…/examples/checks
-timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.
-  <u>format</u>  /bin/echo format  [project.format@1]  ·  Print the format step
-  <u>test</u>  /bin/echo test  [project.test@1]  ·  Print the test step
-    format → test (after)
-Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan --workflow=checks --json</samp>
-<samp>Полный отчёт — /…/tmp.autopilot/run.json
-<em>… тот же план в stderr перед выполнением</em>
-Запуск 1797459601835728000-17993 · checks · <ins>✓ Completed</ins>
-Режим normal · ведущего нет · вопросов 0
-Готово 2 из 2 · выполнено 2 · пропущено 0 · активных выдач 0 · ждут 0
+Установлено в ~/.local/bin/autopilot</samp>
+<samp data-run="autopilot plan --workflow checks" data-cwd="…/examples/checks">
+  <u>format</u>  /bin/echo format
+  <u>test</u>    /bin/echo test
+    format → test (after)</samp>
+<samp data-run="autopilot run --workflow checks">
+  <ins>✓</ins>  format    echo
+  <ins>✓</ins>  test      echo
 
-Запуск закрыт. Продолжение не требуется.
-
-Каталог /…/examples/checks
-Сборка v… · время 88 мс · узлов плана 2 · успешных 2
-Выдано действий 2, включая служебные фазы
-История → autopilot events --run 1797459601835728000-17993 --timeline</samp></pre>
+Запуск …  ·  checks  ·  <ins>✓ Completed</ins></samp></pre>
               <pre class="screenful"><code></code></pre>
             </div>
           </div>
-          <p class="footnote">Если после примера команда <code>autopilot</code> не&nbsp;найдена, выполните подсказку установщика для своей оболочки. В&nbsp;текущем терминале поможет команда<code class="whole">export PATH="$HOME/.local/bin:$PATH"</code></p>
+          <p class="footnote">Кнопка копирует полный скрипт с&nbsp;проверкой SHA-256. Если команда <code>autopilot</code> потом не&nbsp;найдена, выполните<code class="whole">export PATH="$HOME/.local/bin:$PATH"</code>Обновляетесь со&nbsp;старой версии? Сначала сверьте формат хранилища в&nbsp;<a href="guide.md" download="Autopilot.md">руководстве</a>.</p>
         </div>
 
         <div class="handover">
           <div class="handover-copy">
             <h3><span>04</span>Выберите свой процесс</h3>
-            <p>Откройте пример через <code>ap get examples</code>. Запускайте только доверенные программы. Они работают с&nbsp;вашими правами и&nbsp;могут передать данные модели.</p>
-            <p><code>ap get examples generate</code><br>Запустите скрипт в&nbsp;Git. Сравните вклад задачи в&nbsp;<code>ap inspect J1</code> и&nbsp;всю серию в&nbsp;<code>ap status</code>. Сохраните коммит до&nbsp;<code>clean</code>. Ветку обновляете вы.</p>
-            <p><code>ap get examples research</code><br>Два шага считают слова и&nbsp;строки в&nbsp;документе. Проверьте отчёт перед экспортом.</p>
-            <p><code>ap get examples drawings</code><br>Получите отчёты по&nbsp;SVG и&nbsp;PDF и&nbsp;замените повреждённый файл. Оба примера с&nbsp;документами работают без Git и&nbsp;моделей.</p>
+            <p>Отправьте агенту это сообщение или начните с&nbsp;готового примера.</p>
+            <p><code>ap get examples generate</code><br>Скрипт меняет файлы, результат становится коммитом.</p>
+            <p><code>ap get examples research</code><br>Отчёт по&nbsp;документу с&nbsp;проверкой перед экспортом.</p>
+            <p><code>ap get examples drawings</code><br>Отчёты по&nbsp;чертежам в&nbsp;SVG и&nbsp;PDF, без Git и&nbsp;моделей.</p>
+            <p>Запускайте только доверенные программы: они работают с&nbsp;вашими правами.</p>
           </div>
           <figure class="brief">
             <blockquote id="brief">Прочитай <code>autopilot get</code>. Настрой граф для этого репозитория. Codex пишет код, Claude Code проверяет, затем идут тесты и&nbsp;приёмка коммита. Проверь план и&nbsp;поставь в&nbsp;очередь согласованные задачи из&nbsp;<code>spec/actual</code>.</blockquote>
@@ -537,7 +509,7 @@ timeout ограничивает запуск программы. wait --timeout
     <footer class="finale frame">
       <div class="dock" aria-hidden="true">
         <canvas width="1200" height="300"></canvas>
-        <p class="dock-note"><b>✓ Completed</b><span>коммит в&nbsp;результате запуска</span></p>
+        <p class="dock-note"><b>✓ Завершено</b><span>проверенный коммит</span></p>
       </div>
       <div class="finale-top">
         <div class="finale-brand">
@@ -612,7 +584,7 @@ timeout ограничивает запуск программы. wait --timeout
       <li><a href="#start"><i></i><span>Старт</span></a></li>
     </ol>
     <div class="island">
-      <span class="island-state">○ Ready</span>
+      <span class="island-state">○ Готов</span>
       <span class="island-step"></span>
       <span class="island-count"></span>
       <span class="island-clock">00:00</span>

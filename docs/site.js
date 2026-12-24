@@ -139,10 +139,10 @@ const pin = find('.process-pin')
 const slides = findAll('.slides article')
 const dial = findAll('.dial li')
 const rooms = [
-  { x: 208, y: 396, span: 291, label: 'impl', uses: 'spec.author@1' },
-  { x: 663, y: 405, span: 283, label: 'architecture ∥ review', uses: 'check = true' },
-  { x: 328, y: 658, span: 271, label: 'verify', uses: 'git.verify@1' },
-  { x: 660, y: 741, span: 299, label: 'deliver', uses: 'git.deliver@1' }
+  { x: 208, y: 396, span: 291, label: 'Codex' },
+  { x: 663, y: 405, span: 283, label: 'Codex и Claude Code' },
+  { x: 328, y: 658, span: 271, label: 'npm test' },
+  { x: 660, y: 741, span: 299, label: 'Git' }
 ]
 const roomMap = find('.rooms')
 const roomLinks = findAll('.rooms a')
@@ -180,7 +180,7 @@ function setPage(index) {
   find('.next').disabled = page >= rooms.length - 1
 
   const room = rooms[Math.max(0, page)]
-  focusLabel.innerHTML = `<b>0${Math.max(0, page) + 1}</b><span>${room.label}</span><span>${room.uses}</span>`
+  focusLabel.innerHTML = `<b>0${Math.max(0, page) + 1}</b><span>${room.label}</span>`
 }
 
 // Scrolling, not a timer, decides which room is in view.
@@ -593,8 +593,8 @@ function report() {
   hud.style.setProperty('--hud', active >= 0 || scrollY > innerHeight * .5 ? 1 : 0)
 
   const state = run.override ?? (done
-    ? { state: '✓ Completed', step: 'все шаги пройдены', tone: 'ok' }
-    : { state: '▶ Running', step: titles[Math.max(0, active)], tone: '' })
+    ? { state: '✓ Завершено', step: 'все шаги пройдены', tone: 'ok' }
+    : { state: '● В работе', step: titles[Math.max(0, active)], tone: '' })
   islandState.textContent = state.state
   islandStep.textContent = state.step
   islandCount.textContent = `${done ? railItems.length : Math.max(0, active) + 1}/${railItems.length}`
@@ -623,76 +623,45 @@ function escapeText(text) {
 }
 
 // Recovery: `ap run` of the article example on a monitor and a power switch that
-// cuts the whole page. Then `resume` drives the run without a screen, and the
-// monitor shows `ap watch`. Layout, colours, states and words repeat the terminal
-// UI of the same run captured in a PTY. Time runs faster, nothing is executed.
+// cuts the whole page in the middle of a check. `ap resume` opens the same
+// screen, keeps the finished steps and asks before it repeats the broken one.
+// Time runs faster, nothing is executed.
 {
+  const { PLAIN, BOLD, MUTED, FAINT, ORANGE, GOLD, GREEN, elapsed, spinner } = termui
   const consoleBox = find('.console')
   const tui = find('.tui')
   const powerSwitch = find('.switch')
   const hint = find('.resume-hint')
   const resumeButton = find('.resume-run')
-  const runId = '1797459601835728000-17993'
-
-  const PLAIN = ''
-  const BOLD = 'b'
-  const MUTED = 'm'
-  const FAINT = 'f'
-  const ORANGE = 'o'
-  const STRONG = 's'
-  const GOLD = 'y'
-  const GREEN = 'g'
-  const BLUE = 'u'
-  const CLAUDE = 'c'
-  const SPARK = 'k'
   const ROWS = 22
-  const GAP = 4
-  const SLOT = 3
-  const SPINNER = [...'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏']
 
   const STEPS = [
-    { id: 'write', uses: 'project.write@1', who: 'codex', after: '├─╮' },
-    { id: 'facts', uses: 'project.facts@1', who: 'codex', check: true, rails: '  │', after: '│ │' },
-    { id: 'review', uses: 'project.review@1', who: 'claude', check: true, lane: 1, rails: '│  ', after: '│ │' },
-    { id: 'approve', uses: 'project.approve@1', who: 'Владелец', before: '├─╯', after: '│' },
-    { id: 'export', uses: 'project.export@1', who: 'export-report' }
+    { id: 'write', who: 'codex', after: '├─╮' },
+    { id: 'facts', who: 'codex', rails: '  │', after: '│ │' },
+    { id: 'review', who: 'claude', about: 'Проверяет статью и сообщает вердикт и замечания', lane: 1, rails: '│  ', after: '│ │' },
+    { id: 'approve', who: 'Владелец', before: '├─╯', after: '│' },
+    { id: 'export', who: 'export-report' }
   ]
-  const MARKS = {
-    codex: { frames: ['>_', '> '], pace: 6 },
-    claude: { frames: ['✻', '✽', '✻', '✶', '✢', '✶'], pace: 2, color: CLAUDE }
-  }
   const STATES = {
     done: [GREEN, '✓', 'Готово'],
     stale: [GOLD, '!', 'Нужна сверка'],
     asking: [GOLD, '?', 'Ждёт ответа'],
-    blocked: [GOLD, '!', 'Блокировка'],
-    held: [GOLD, '◌', 'Задержан'],
     waiting: [MUTED, '○', 'Ожидает']
   }
-  const REQUESTS = { facts: 'Q1', review: 'Q2', approve: 'Q3' }
+  const QUESTIONS = {
+    review: 'Разрешить один повтор review? Возможен повтор внешнего эффекта.',
+    approve: 'Разрешить экспорт этой редакции?'
+  }
 
   const demo = { steps: {}, last: 0 }
   const view = { cols: 80 }
-  const width = text => [...text].length
   const later = (ms, next) => setTimeout(next, quiet.matches ? 0 : ms)
 
-  // ------------------------------------------------------------ the run
-
   function freshRun() {
-    Object.assign(demo, {
-      phase: 'run',
-      driver: true,
-      clock: 8,
-      page: 'graph',
-      focus: 'facts',
-      asking: null,
-      prompt: null,
-      accepted: false,
-      recovered: false
-    })
+    Object.assign(demo, { phase: 'run', clock: 8, focus: 'review', recovered: false })
     demo.steps = {
       write: { status: 'done', length: 4 },
-      facts: { status: 'running', since: 4, length: 13 },
+      facts: { status: 'done', length: 3 },
       review: { status: 'running', since: 4, length: 19 },
       approve: { status: 'waiting' },
       export: { status: 'waiting' }
@@ -702,76 +671,27 @@ function escapeText(text) {
     powerSwitch.setAttribute('aria-pressed', 'true')
     powerSwitch.disabled = false
     resumeButton.hidden = true
-    hint.innerHTML = 'Выключите питание, пока идут <b>проверки</b>'
-  }
-
-  const request = id => `${REQUESTS[id]}-${runId}`
-
-  function question(id) {
-    if (id === 'approve') return 'Разрешить экспорт этой редакции?'
-    const step = STEPS.find(item => item.id === id)
-    return `1:${id}:1: no confirmed result after interruption, effects unknown\nРазрешить один повтор ${id} ${step.uses}? Возможен повтор внешнего эффекта.`
-  }
-
-  const count = status => STEPS.filter(step => demo.steps[step.id].status === status).length
-
-  function look(id, tick) {
-    const st = demo.steps[id]
-    return st.status === 'running' ? [ORANGE, SPINNER[tick % SPINNER.length], 'Выполняется'] : STATES[st.status]
-  }
-
-  function elapsed(seconds) {
-    const s = Math.max(0, Math.floor(seconds))
-    return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
-  }
-
-  function stepTime(id) {
-    const st = demo.steps[id]
-    if (st.status === 'running') return elapsed(demo.clock - st.since)
-    return st.status === 'done' ? elapsed(st.length) : '—'
-  }
-
-  // The screen follows the step that works or waits for an answer.
-  function follow() {
-    const active = STEPS.find(step => ['asking', 'running'].includes(demo.steps[step.id].status))
-    if (active) demo.focus = active.id
+    hint.innerHTML = 'Выключите питание, пока идёт <b>проверка</b>'
   }
 
   function advance(seconds) {
-    if (demo.phase === 'off') return
+    if (demo.phase !== 'run') return
+
     demo.clock += seconds
-    if (!['run', 'resumed'].includes(demo.phase)) return
+    const review = demo.steps.review
+    if (demo.clock - review.since < review.length) return
 
-    for (const step of STEPS) {
-      const st = demo.steps[step.id]
-      if (st.status === 'running' && demo.clock - st.since >= st.length) {
-        st.status = 'done'
-        st.length = demo.clock - st.since
-        sfx('tick')
-      }
-    }
-    follow()
-
-    if (count('running') === 0) checked()
-  }
-
-  // Both checks passed: the run asks the owner about the export, as it would anyway.
-  function checked() {
+    // The check passed: the run asks the owner about the export, as it would anyway.
+    Object.assign(review, { status: 'done', length: demo.clock - review.since })
     demo.steps.approve.status = 'asking'
-    demo.steps.export.status = 'held'
+    demo.focus = 'approve'
     demo.phase = 'done'
-    follow()
-
-    run.override = { state: '? Needs attention', step: `approve  ${REQUESTS.approve}`, tone: 'ask' }
+    run.override = { state: '? Нужен ответ', step: 'approve', tone: 'ask' }
     report()
     sfx('ask')
-    finish(demo.recovered
-      ? '<b>Ничего не потеряно.</b> write не перезапускался, повторились только прерванные проверки.'
-      : 'Не успели? Запустите сценарий заново и выключите питание раньше.')
-  }
-
-  function finish(text) {
-    hint.innerHTML = text
+    hint.innerHTML = demo.recovered
+      ? '<b>Ничего не потеряно.</b> Повторилась только прерванная проверка'
+      : 'Не успели? Попробуйте ещё раз'
     powerSwitch.disabled = true
     offer('↺ Ещё раз', freshRun, true)
   }
@@ -797,23 +717,19 @@ function escapeText(text) {
 
     sfx('cut')
     demo.phase = 'off'
-    demo.driver = false
-    for (const step of STEPS) {
-      if (demo.steps[step.id].status === 'running') demo.steps[step.id].status = 'stale'
-    }
-
+    demo.steps.review = { status: 'stale', length: demo.clock - demo.steps.review.since }
     powerSwitch.setAttribute('aria-pressed', 'false')
     powerSwitch.disabled = true
     consoleBox.dataset.power = 'off'
     setPower('off')
-    run.override = { state: '✗ Interrupted', step: 'питание отключено', tone: 'bad' }
+    run.override = { state: '× Прервано', step: 'питание отключено', tone: 'bad' }
     report()
-    hint.innerHTML = '<b>Ведущий процесс отключён</b> посреди проверок'
-    offer('<span>❯</span>autopilot resume', resume)
+    hint.innerHTML = '<b>Работа прервана</b> посреди проверки'
+    offer('<span>❯</span>ap resume', resume)
   })
 
-  // Resume walks the finished steps first. A step whose outcome is unknown is
-  // not repeated: the owner gets a question about each of them.
+  // Resume keeps the finished steps. A step whose outcome is unknown is not
+  // repeated on its own: the owner decides.
   function resume() {
     sfx('boot')
     demo.phase = 'stale'
@@ -821,520 +737,85 @@ function escapeText(text) {
     consoleBox.dataset.power = 'boot'
     setPower('boot')
     later(1200, () => setPower('on'))
-    hint.innerHTML = 'Сверка: write закончился до сбоя, исход facts и review неизвестен'
+    hint.innerHTML = 'Сверяю, что успело завершиться'
 
     const finished = railItems.filter(item => item.classList.contains('done') || item.classList.contains('now'))
-    finished.forEach((item, i) => later(300 + i * 220, () => {
+    finished.forEach((item, i) => later(300 + i * 160, () => {
       flash(item, 'flash', 260)
       sfx('tick')
-      run.override = { state: '↻ resume', step: `сверка ${i + 1}/${finished.length}`, tone: '' }
-      report()
     }))
-    later(900 + finished.length * 220, ask)
-  }
-
-  function ask() {
-    for (const step of STEPS) {
-      const st = demo.steps[step.id]
-      if (st.status === 'stale') st.status = 'asking'
-      else if (st.status === 'waiting') st.status = 'held'
-    }
-    demo.phase = 'ask'
-    sfx('ask')
-    hint.innerHTML = '<b>Повтор только с вашего согласия.</b> Шаг мог успеть изменить что-то снаружи'
-    openQuestion()
-  }
-
-  function openQuestion() {
-    const next = STEPS.find(step => demo.steps[step.id].status === 'asking')
-    demo.accepted = false
-    demo.page = 'question'
-    demo.asking = next.id
-    demo.focus = next.id
-    run.override = { state: '? Needs attention', step: `${next.id}  ${REQUESTS[next.id]}`, tone: 'ask' }
-    report()
-    offer(`<span>a</span>Одобрить повтор ${next.id}`, () => approve(next.id))
-  }
-
-  // `a` puts the answer on the command line; Enter sends it.
-  function approve(id) {
-    demo.prompt = `answer ${request(id)} --approve`
-    later(700, () => {
-      demo.prompt = null
-      demo.page = 'graph'
-      demo.asking = null
-      demo.accepted = request(id)
-      demo.steps[id].status = 'blocked'
-      for (const step of STEPS) {
-        if (demo.steps[step.id].status === 'held') demo.steps[step.id].status = 'waiting'
-      }
-      follow()
-      sfx('tick')
-
-      if (count('asking')) return later(900, openQuestion)
-      demo.phase = 'accepted'
-      demo.focus = 'facts'
-      run.override = { state: 'Ⅱ Paused', step: 'нужен resume', tone: 'ask' }
+    later(900 + finished.length * 160, () => {
+      demo.phase = 'ask'
+      demo.steps.review.status = 'asking'
+      sfx('ask')
+      run.override = { state: '? Нужен ответ', step: 'review', tone: 'ask' }
       report()
-      hint.innerHTML = 'Повтор разрешён. Продолжит его <code>resume</code>'
-      offer('<span>❯</span>autopilot resume', carryOn)
+      hint.innerHTML = 'Готовое на месте. <b>Повтор только с&nbsp;вашего согласия</b>'
+      offer('Разрешить повтор', approve)
     })
   }
 
-  function carryOn() {
-    for (const step of STEPS) {
-      const st = demo.steps[step.id]
-      if (st.status !== 'blocked') continue
-      st.status = 'running'
-      st.since = demo.clock
-      st.length = step.id === 'facts' ? 4 : 6
-    }
-    demo.phase = 'resumed'
-    demo.accepted = false
+  function approve() {
+    demo.steps.review = { status: 'running', since: demo.clock, length: 6 }
+    demo.phase = 'run'
     demo.recovered = true
-    follow()
-
+    powerSwitch.disabled = true
     run.override = null
     report()
-    hint.innerHTML = 'Повторяются только прерванные проверки'
+    hint.innerHTML = 'Повторяется только прерванная проверка'
   }
 
   // ------------------------------------------------------------ the screen
 
-  class Line {
-    constructor(size) {
-      this.parts = []
-      this.left = size
-    }
-
-    push(style, text) {
-      const last = this.parts.at(-1)
-      if (last && last.s === style) last.t += text
-      else this.parts.push({ s: style, t: text })
-    }
-
-    spaces(n) {
-      const size = Math.max(0, Math.min(n, this.left))
-      if (size) this.push(PLAIN, ' '.repeat(size))
-      this.left -= size
-    }
-
-    put(style, text) {
-      if (this.left <= 0 || !text) return
-
-      let chars = [...text.replace(/\n/g, ' ')]
-      if (chars.length > this.left) chars = [...chars.slice(0, this.left - 1), '…']
-      this.push(style, chars.join(''))
-      this.left -= chars.length
-    }
-
-    cell(size, fill) {
-      const extra = Math.max(0, this.left - size)
-      this.left -= extra
-      fill(this)
-      this.spaces(this.left)
-      this.left = extra
-    }
-
-    column(size, style, text) {
-      this.cell(size, line => line.put(style, text))
-    }
-
-    right(style, text) {
-      this.spaces(this.left - width(text))
-      this.put(style, text)
-    }
-
-    sides(right, fill) {
-      const used = right.reduce((sum, [, text]) => sum + width(text), 0)
-      if (used + 12 > this.left) return fill(this)
-
-      this.cell(this.left - used, fill)
-      for (const [style, text] of right) this.put(style, text)
-    }
-  }
-
-  function wrap(text, size) {
-    const lines = []
-    for (const raw of text.split('\n')) {
-      let rest = [...raw]
-      while (rest.length > size) {
-        const head = rest.slice(0, size).join('')
-        const space = head.lastIndexOf(' ')
-        const split = space > size / 2 ? space : size
-        lines.push(rest.slice(0, split).join(''))
-        rest = rest.slice(split)
-        while (rest[0] === ' ') rest.shift()
-      }
-      lines.push(rest.join(''))
-    }
-    return lines
-  }
-
-  function progress() {
-    if (count('asking') || demo.accepted) return [GOLD, '◆', 'Нужно решение']
-    if (demo.phase === 'stale') return [GOLD, 'Ⅱ', 'Пауза']
-    return [ORANGE, '●', 'В работе']
-  }
-
-  function header(f) {
-    const [tone, icon, text] = progress()
-
-    const first = f.line()
-    first.spaces(2)
-    first.sides([[tone, `${icon} ${text}`], [BOLD, `   ${elapsed(demo.clock)}`]], line => {
-      line.put(BOLD, 'Autopilot')
-      line.put(STRONG, demo.driver ? '   RUN' : '   WATCH')
-      line.spaces(4)
-      line.put(PLAIN, 'article')
-    })
-
-    const second = f.line()
-    second.spaces(2)
-    const busy = count('running') + count('stale')
-    second.sides([[MUTED, '   Исполнители  '], [PLAIN, `${busy} из 2`]], line => line.put(PLAIN, 'blog'))
-
-    const third = f.line()
-    third.spaces(2)
-    bar(third, f.tick)
-
-    return [first, second, third, f.line()]
-  }
-
-  // One segment per step in graph order, coloured by its state.
-  function bar(line, tick) {
-    const done = String(count('done'))
-    const total = ` из ${STEPS.length} шагов`
-    const size = Math.min(44, line.left - (width(done) + width(total) + 3))
-    const seg = Math.floor((size + 1) / STEPS.length)
-
-    STEPS.forEach((step, i) => {
-      if (i) line.spaces(1)
-      const tone = demo.steps[step.id].status === 'waiting' ? FAINT : look(step.id, tick)[0]
-      if (tone === ORANGE && !quiet.matches) {
-        const at = Math.floor(tick / 2) % (seg + 3)
-        for (let x = 0; x < seg - 1; x++) line.put(x === at ? SPARK : ORANGE, '━')
-      } else {
-        line.put(tone, '━'.repeat(seg - 1))
-      }
-    })
-    line.spaces(3)
-    line.put(BOLD, done)
-    line.put(MUTED, total)
-  }
-
-  function tabs(f) {
-    const names = f.line()
-    const under = f.line()
-    names.spaces(2)
-    under.spaces(2)
-
-    const asking = count('asking')
-    const list = [['g', 'Граф', demo.page === 'graph'], ['o', 'Сводка', false], ['f', 'План', false], ['d', 'Детали', false], ['?', 'Вопросы', demo.page === 'question']]
-    const badge = key => key === '?' && asking ? ` ${asking}` : ''
-    const size = (key, name) => 2 + width(name) + width(badge(key))
-
-    // The active tab stays visible on a narrow strip.
-    let visible = list
-    let used = 0
-    for (const [key, name, current] of list) {
-      used += size(key, name) + 4
-      if (current) {
-        while (used > names.left && !visible[0][2]) {
-          used -= size(visible[0][0], visible[0][1]) + 4
-          visible = visible.slice(1)
-        }
-        break
-      }
-    }
-
-    for (const [key, name, current] of visible) {
-      const span = size(key, name)
-      if (names.left < span && !current) break
-      names.put(current ? STRONG : FAINT, key)
-      names.put(PLAIN, ' ')
-      names.put(current ? BOLD : MUTED, name)
-      names.put(GOLD, badge(key))
-      names.spaces(4)
-      under.put(current ? ORANGE : FAINT, (current ? '━' : '─').repeat(span))
-      under.put(FAINT, '────')
-    }
-    under.put(FAINT, '─'.repeat(under.left))
-
-    return [names, under, f.line()]
-  }
-
-  function graph(f, height) {
-    const rails = 3
-    const columns = { name: 18, actor: 16, status: 12, time: 7 }
-    const total = () => 4 + rails + 2 + columns.name + ['actor', 'status', 'time'].reduce((sum, key) => sum + (columns[key] ? columns[key] + GAP : 0), 0)
-    while (total() > f.size) {
-      if (columns.actor > 12) columns.actor--
-      else if (columns.name > 12) columns.name--
-      else if (columns.time) columns.time = 0
-      else if (columns.status) columns.status = 0
-      else break
-    }
-
-    const titles = f.line()
-    titles.spaces(4 + rails + 2)
-    titles.column(columns.name, FAINT, 'ШАГ')
-    for (const [key, text] of [['actor', 'ИСПОЛНИТЕЛЬ'], ['status', 'СОСТОЯНИЕ']]) {
-      if (!columns[key]) continue
-      titles.spaces(GAP)
-      titles.column(columns[key], FAINT, text)
-    }
-    if (columns.time) {
-      titles.spaces(GAP)
-      titles.right(FAINT, 'ВРЕМЯ')
-    }
-
-    const connector = text => {
-      const line = f.line()
-      line.spaces(4)
-      line.column(rails, FAINT, text)
-      return line
-    }
-    const rows = []
-    STEPS.forEach((step, i) => {
-      if (step.before) {
-        if (/^[ │]*$/.test(STEPS[i - 1].after)) rows.pop()
-        rows.push(connector(step.before))
-      }
-      rows.push(node(f, step, rails, columns))
-      if (i + 1 < STEPS.length) rows.push(connector(step.after))
-    })
-
-    const lines = [titles, ...rows]
-    while (lines.length < height - 3) lines.push(f.line())
-
-    const rule = f.line()
-    rule.spaces(2)
-    rule.put(FAINT, '─'.repeat(rule.left))
-    return [...lines, rule, ...panel(f)]
-  }
-
-  function node(f, step, rails, columns) {
-    const id = step.id
-    const selected = id === demo.focus
-    const [tone, mark, status] = look(id, f.tick)
-    const muted = tone === MUTED
-    const busy = [ORANGE, GOLD].includes(tone)
-
-    const line = f.line()
-    line.spaces(2)
-    line.put(STRONG, selected ? '›' : ' ')
-    line.spaces(1)
-    const start = (step.lane ?? 0) * 2
-    const track = [...(step.rails ?? '   ')]
-    line.put(FAINT, track.slice(0, start).join(''))
-    line.put(tone, mark)
-    line.column(rails - start - 1, FAINT, track.slice(start + 1).join(''))
-    line.spaces(2)
-
-    line.cell(columns.name, cell => {
-      cell.put(selected ? BOLD : muted ? MUTED : PLAIN, id)
-      if (step.check) cell.put(BLUE, ' ◇')
-    })
-    if (columns.actor) {
-      line.spaces(GAP)
-      line.cell(columns.actor, cell => actor(cell, step, busy || selected && !muted, tone === ORANGE ? f.tick : null))
-    }
-    if (columns.status) {
-      line.spaces(GAP)
-      line.column(columns.status, tone, status)
-    }
-    if (columns.time) {
-      line.spaces(GAP)
-      line.right(tone === ORANGE ? PLAIN : selected && !muted ? BOLD : MUTED, stepTime(id))
-    }
-    return line
-  }
-
-  // Agents carry the mark of their own CLI.
-  function actor(line, step, focus, working) {
-    const mark = MARKS[step.who]
-    if (mark) {
-      const frame = working === null ? 0 : Math.floor(working / mark.pace) % mark.frames.length
-      line.cell(SLOT, cell => cell.put(mark.color ?? (focus ? BOLD : MUTED), mark.frames[frame]))
-    }
-    line.put(!focus ? MUTED : mark ? (mark.color ?? BOLD) : PLAIN, step.who)
-  }
-
-  function panel(f) {
-    const step = STEPS.find(item => item.id === demo.focus)
+  function look(step, tick) {
     const st = demo.steps[step.id]
-    const [tone, mark, status] = look(step.id, f.tick)
-    const clock = stepTime(step.id)
-
-    const title = f.line()
-    title.spaces(2)
-    const right = [[tone, `${mark} ${status}`]]
-    if (clock !== '—') right.push([FAINT, '   '], [PLAIN, clock])
-    title.sides(right, line => {
-      line.put(BOLD, step.id)
-      if (step.check) line.put(BLUE, '   ◇ проверка')
-    })
-
-    const note = f.line()
-    note.spaces(2)
-    if (st.status === 'asking') note.put(GOLD, `?  ${question(step.id)}`)
-    else if (st.status === 'blocked') note.put(MUTED, 'repeat approved, reconciliation required')
-    else note.put(PLAIN, step.uses)
-
-    return [title, note]
+    const [tone, mark, status] = st.status === 'running' ? [ORANGE, spinner(tick), 'Выполняется'] : STATES[st.status]
+    const time = st.status === 'running' ? elapsed(demo.clock - st.since) : st.length ? elapsed(st.length) : ''
+    return { tone, mark, status, time, note: '' }
   }
 
-  function questionPage(f, height) {
-    const id = demo.asking
-    const step = STEPS.find(item => item.id === id)
-    const size = f.size - 2
-    const rows = []
-    const push = parts => {
-      const line = f.line()
-      line.spaces(2)
-      for (const [style, text] of parts) line.put(style, text)
-      rows.push(line)
-    }
-    const head = text => {
-      if (rows.length && rows.at(-1).parts.length) rows.push(f.line())
-      push([[BOLD, text]])
-    }
-    const field = (name, value) => {
-      const indent = Math.min(16, Math.floor(size / 3))
-      push([[MUTED, name], [PLAIN, ' '.repeat(indent - width(name))], [PLAIN, value]])
-    }
-
-    for (const text of wrap(question(id), size)) push([[BOLD, text]])
-    rows.push(f.line())
-    push([[PLAIN, 'Одобрение разрешит повтор действия.']])
-    field('Версия', `1:${id}:1:3`)
-    head('subject  ·  write.draft')
-    push([[PLAIN, 'draft.md']])
-    head('Подробности')
-    field('Предмет', `${id} ${step.uses}`)
-    field('Запрос', request(id))
-
-    const room = height - 2
-    const top = f.line()
-    top.spaces(2)
-    top.sides([[FAINT, rows.length > room ? `1–${room} из ${rows.length}` : '']], line => {
-      line.put(BOLD, 'Вопрос')
-      line.put(FAINT, '  ·  ')
-      line.put(MUTED, id)
-    })
-    return [top, f.line(), ...rows.slice(0, room)]
+  function panel(f, step, limit) {
+    const st = demo.steps[step.id]
+    const news = st.status === 'asking' ? QUESTIONS[step.id] : st.status === 'running' ? 'Читаю черновик глазами редактора.' : ''
+    const about = step.about ? [...termui.clipped(f, MUTED, step.about, 1), f.line()] : []
+    return [...about, ...termui.clipped(f, PLAIN, news, limit - about.length)]
   }
 
-  function notice() {
-    if (demo.phase === 'stale') return [GOLD, 'Исполнитель отключён  ·  ap resume']
-    if (count('asking') && demo.page !== 'question') return [GOLD, 'Нужен ответ  ·  нажмите ?']
-    return null
-  }
-
-  function footer(f) {
-    const line = f.line()
-    line.spaces(2)
-
-    if (demo.prompt !== null) {
-      line.sides([[BOLD, 'Enter'], [MUTED, ' отправить   '], [BOLD, 'Esc'], [MUTED, ' отмена']], left => {
-        left.put(STRONG, ': ')
-        const tail = [...demo.prompt]
-        while (tail.length + 2 > left.left && tail.length) tail.shift()
-        left.put(PLAIN, tail.join(''))
-        left.put(ORANGE, '▏')
-      })
-      return [f.line(), line]
-    }
-
-    if (demo.accepted) {
-      line.put(GOLD, `Ответ ${demo.accepted} записан.`)
-      const next = f.line()
-      next.spaces(2)
-      const remaining = count('asking')
-      next.put(GOLD, remaining
-        ? `Осталось вопросов: ${remaining}. Следующий вопрос → ?`
-        : `ap resume --run ${runId}`)
-      return [line, next]
-    }
-
-    const keys = demo.page === 'question'
-      ? [['a', 'Одобрить'], ['r', 'Отклонить'], ['?', 'Следующий'], ['g', 'Граф'], ['←→', 'Вкладки']]
-      : [['↑↓', 'Выбор'], ['Enter', 'Сессия'], ['d', 'Детали'], ['←→', 'Вкладки'], ['p', 'Пауза'], ['h', 'Помощь'], [':', 'Команда']]
-    if (demo.driver) keys.push(['^C', 'Стоп'])
-    const quit = demo.driver ? 'Свернуть' : 'Выход'
-    const note = notice()
-    let room = Math.max(0, line.left - (note ? width(note[1]) + 4 : 0) - width(quit) - 2)
-
-    line.sides([note ?? [PLAIN, '']], left => {
-      for (const [key, text] of keys) {
-        const size = width(key) + width(text) + 4
-        if (size > room) continue
-        room -= size
-        left.put(BOLD, key)
-        left.put(MUTED, ` ${text}`)
-        left.spaces(3)
-      }
-      left.put(BOLD, 'q')
-      left.put(MUTED, ` ${quit}`)
-    })
-    return [f.line(), line]
-  }
-
-  // The terminal keeps a two-column margin on the right, as the real one does.
   function frame(cols, tick) {
-    const f = { cols, size: cols - 2, tick, line: () => new Line(cols - 2) }
-    const top = [...header(f), ...tabs(f)]
-    const bottom = footer(f)
+    const f = termui.canvas(cols - 2, ROWS, tick)
+    const asking = STEPS.some(step => demo.steps[step.id].status === 'asking')
+    const stopped = demo.phase === 'off' || demo.phase === 'stale'
+    const top = termui.header(f, {
+      project: 'blog',
+      place: 'article',
+      state: stopped ? [GOLD, 'Ⅱ', 'Остановлен'] : asking ? [GOLD, '?', 'Нужен ответ'] : [ORANGE, '●', 'В работе'],
+      clock: elapsed(demo.clock),
+      inks: STEPS.map(step => demo.steps[step.id].status === 'waiting' ? FAINT : look(step, 0).tone),
+      done: STEPS.filter(step => demo.steps[step.id].status === 'done').length,
+      one: 'шага',
+      many: 'шагов',
+      facts: []
+    })
+    const bottom = termui.footer(f, {
+      keys: [...(asking ? [[GOLD, '?', 'Ответить']] : []), [BOLD, '↑↓', 'Выбор'], [BOLD, 'Enter', 'Открыть'], [BOLD, 'p', 'Пауза']],
+      last: [[BOLD, 'Ctrl+C', 'Стоп'], [BOLD, 'q', 'В фон']]
+    })
     const space = ROWS - top.length - bottom.length
-
-    const body = demo.page === 'question' ? questionPage(f, space) : graph(f, space)
-    while (body.length < space) body.push(f.line())
-    return [...top, ...body.slice(0, space), ...bottom]
-  }
-
-  // Box lines are drawn in CSS and other symbols sit in one cell, because the
-  // web font has neither. The same rule paints the ap run screen.
-  const SAFE = /[ -~ -ÿЁ-џ–—…›↑↓]/
-  const BOX = { '━': 'b-h2', '─': 'b-h1', '│': 'b-v', '├': 'b-vr', '╮': 'b-ld', '╯': 'b-lu', '▏': 'b-bar' }
-
-  function glyphs(text) {
-    let html = ''
-    let plain = ''
-    const flush = () => {
-      html += escapeText(plain)
-      plain = ''
-    }
-
-    const chars = [...text]
-    for (let i = 0; i < chars.length; i++) {
-      const ch = chars[i]
-      if (BOX[ch]) {
-        flush()
-        let run = 1
-        while ((ch === '━' || ch === '─') && chars[i + run] === ch) run++
-        html += `<i class="bx ${BOX[ch]}"${run > 1 ? ` style="width:${run}ch"` : ''}></i>`
-        i += run - 1
-      } else if (SAFE.test(ch)) {
-        plain += ch
-      } else {
-        flush()
-        html += `<i class="gl">${escapeText(ch)}</i>`
-      }
-    }
-    flush()
-    return html
+    const { lines } = termui.graph(f, space, {
+      steps: STEPS,
+      look: step => look(step, tick),
+      selected: demo.focus,
+      panel: (step, limit) => panel(f, step, limit)
+    })
+    while (lines.length < space) lines.push(f.line())
+    return [...top, ...lines.slice(0, space), ...bottom]
   }
 
   // The screen changes a few times a second; the page only re-renders those frames.
   let painted = ''
 
   function paint(lines) {
-    const html = lines.map(line => {
-      const row = line.parts.map(part => part.s ? `<span class="${part.s}">${glyphs(part.t)}</span>` : glyphs(part.t)).join('')
-      return `<span class="ln">${row || ' '}</span>`
-    }).join('')
-
+    const html = termui.paint(lines)
     if (html === painted) return
     painted = html
     tui.innerHTML = html
@@ -1342,13 +823,7 @@ function escapeText(text) {
 
   // Eighty columns while the type stays readable, the narrow layout otherwise.
   function fit() {
-    const probe = document.createElement('span')
-    probe.textContent = '0'.repeat(100)
-    probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:100px var(--mono)'
-    document.body.append(probe)
-    const ratio = probe.getBoundingClientRect().width / 100 / 100
-    probe.remove()
-
+    const ratio = termui.ratio()
     const room = tui.clientWidth
     const line = tui.clientHeight / ROWS
     view.cols = room / (80 * ratio) >= 9.5 ? 80 : 56
@@ -1372,7 +847,8 @@ function escapeText(text) {
   })
 }
 
-// The terminal replays one checked-in session. It never invokes a shell.
+// The terminal replays a checked-in session: one command per step and the lines
+// that matter. The copy button gives the whole script. Nothing is executed.
 const terminal = find('.terminal')
 const session = find('.session')
 const screen = find('.screenful code')
@@ -1381,13 +857,11 @@ const directory = find('#directory')
 const copied = find('#copied')
 const clipboardButton = find('#clipboard')
 const commands = find('#quickstart').textContent
-const output = findAll('.script samp')
 
-// Only the replay interleaves output with the three paragraphs of the shell block.
-const script = commands.split('\n\n').flatMap((text, chapter) => [
+const script = findAll('.script samp').flatMap((output, chapter) => [
   { chapter },
-  { kind: 'kbd', text, html: escapeText(text).replace(/^(\s*)(curl|cd|export|sh|tar|autopilot|set|printf) /gm, '$1<b>$2</b> ') },
-  { kind: 'samp', html: output[chapter].innerHTML, cwd: output[chapter].dataset.cwd }
+  { kind: 'kbd', text: output.dataset.run, html: escapeText(output.dataset.run).replace(/^(\S+)/, '<b>$1</b>') },
+  { kind: 'samp', html: output.innerHTML.replace(/^\n|\s+$/g, ''), cwd: output.dataset.cwd }
 ])
 let player = 0
 

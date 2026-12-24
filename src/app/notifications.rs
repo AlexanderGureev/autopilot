@@ -211,7 +211,7 @@ impl Session {
     fn send_notices(&mut self, journal: &mut Journal, run: &str, seq: usize) {
         let record = &self.history[seq - 1];
         for (index, notice) in record.notifications.iter().enumerate() {
-            let message = notice.message(run);
+            let message = self.plan.signal(notice);
             for name in &self.plan.notifications.channels {
                 let key = delivery_key(seq, index, name);
                 let asynchronous = matches!(journal.channels.get(name), Some(Channel::Async(_)));
@@ -349,25 +349,43 @@ fn delivery_key(cursor: usize, index: usize, channel: &str) -> String {
     format!("{cursor}:{index}:{channel}")
 }
 
-impl Notice {
-    fn message(&self, run: &str) -> String {
-        let what = match self.kind {
-            NoticeKind::LongRunning { .. } => "Long running",
-            NoticeKind::Decision { .. } => "Owner decision",
-            NoticeKind::Failed => "Failed",
-            NoticeKind::Obstacle => "Needs attention",
-            NoticeKind::Completed => "Completed",
-            NoticeKind::Cancelled => "Cancelled",
+impl super::Plan {
+    // People read a notification away from the run, often on a locked screen.
+    // Name the event, the task and the project. Questions, answers and results
+    // may be private and stay out, exact facts are in the journal.
+    pub(crate) fn signal(&self, notice: &Notice) -> String {
+        let step = notice.node_id.as_deref().map(|id| self.step_name(id));
+        let step = step.unwrap_or_default();
+        let what = match notice.kind {
+            NoticeKind::Decision { .. } => "Нужен ответ".into(),
+            NoticeKind::Obstacle => format!("Шаг {step} заблокирован"),
+            NoticeKind::LongRunning { threshold_ms } => {
+                format!("Шаг {step} работает дольше {}", threshold(threshold_ms))
+            }
+            NoticeKind::Failed if step.is_empty() => "Ошибка".into(),
+            NoticeKind::Failed => format!("Ошибка в шаге {step}"),
+            NoticeKind::Completed => "Завершено".into(),
+            NoticeKind::Cancelled => "Отменено".into(),
         };
-        let job = self.job_id.as_deref().unwrap_or("run");
-        let read = match &self.kind {
-            NoticeKind::Decision { request_id } => format!("show {request_id}"),
-            _ => "status".into(),
-        };
-        format!(
-            "{what} · {job} · {} ms active · last activity {} ms UTC · autopilot {read} --run {run}",
-            self.duration_ms, self.last_activity
-        )
+
+        let mut parts = vec![what];
+        parts.extend(notice.job_id.as_deref().map(|job| {
+            match (self.task_key(job), self.task_title(job)) {
+                (key, title) if self.queue.is_some() && key != title => format!("{key} {title}"),
+                (_, title) => title.into(),
+            }
+        }));
+        parts.push(self.project().into());
+        parts.join(" · ").replace(char::is_control, " ")
+    }
+}
+
+// The setting is a whole number of seconds, minutes or hours.
+fn threshold(ms: u64) -> String {
+    match ms / 1000 {
+        s if s % 3600 == 0 => format!("{} ч", s / 3600),
+        s if s % 60 == 0 => format!("{} мин", s / 60),
+        s => format!("{s} с"),
     }
 }
 

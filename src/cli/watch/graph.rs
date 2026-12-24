@@ -2,6 +2,7 @@ use crate::app::{Map, Names, Plan};
 
 pub(super) struct Graph {
     pub id: String,
+    pub key: String,
     pub title: String,
     pub generation: Option<usize>,
     pub rows: Vec<Row>,
@@ -31,47 +32,24 @@ impl Graph {
             }
         }
 
-        let mut build = |id: &str, title: String| {
+        let mut build = |id: &str| {
             let nodes = tasks.remove(id).unwrap_or_default();
-            Self::build(plan, id, title, nodes, &ancestors, folded)
+            Self::build(plan, id, nodes, &ancestors, folded)
         };
 
         let Some(queue) = &plan.queue else {
-            return Ok(vec![build(&plan.job_id, plan.workflow.clone())]);
+            return Ok(vec![build(&plan.job_id)]);
         };
-
-        let name = |id: &str, workflow: &str| {
-            plan.definitions[&plan.nodes[id].uses]
-                .description
-                .as_deref()
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or(workflow)
-                .to_owned()
-        };
-        let mut graphs = Vec::new();
-
-        for job in &queue.jobs {
-            let title = match queue.editions.get(&job.job_id) {
-                Some(spec) => format!("{}  {}", spec.id, spec.title().unwrap_or(&job.workflow)),
-                None => job.source.as_ref().map_or_else(
-                    || name(&job.job_id, &job.workflow),
-                    |s| format!("{} / {:?}", s.name, s.key),
-                ),
-            };
-            graphs.push(build(&job.job_id, title));
-        }
-
-        for (id, audit) in &queue.audits {
-            graphs.push(build(id, name(id, &audit.workflow)));
-        }
-
-        Ok(graphs)
+        let jobs = queue.jobs.iter().map(|job| &job.job_id);
+        Ok(jobs
+            .chain(queue.audits.keys())
+            .map(|id| build(id))
+            .collect())
     }
 
     fn build(
         plan: &Plan,
         task: &str,
-        title: String,
         mut order: Vec<&String>,
         ancestors: &Map<Names>,
         folded: &Names,
@@ -137,8 +115,9 @@ impl Graph {
 
         Self {
             id: task.into(),
+            key: plan.task_key(task).into(),
             generation: crate::app::steps::generation(plan, task),
-            title,
+            title: plan.task_title(task).into(),
             width: lanes.len().saturating_mul(2).saturating_sub(1),
             steps,
             rows,

@@ -428,13 +428,8 @@ struct Memory {
 impl Memory {
     fn channels() -> Map<crate::app::Channel> {
         fn check(text: &str) -> Result<(), String> {
-            if text.contains("SECRET")
-                || !text.contains("autopilot ")
-                || !text.contains("--run ")
-                || !text.contains("last activity")
-                || !text.contains("ms active")
-            {
-                return Err("unsafe or incomplete notification".into());
+            if text.contains("SECRET") {
+                return Err("unsafe notification".into());
             }
             Ok(())
         }

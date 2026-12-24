@@ -3662,6 +3662,12 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
             ..super::stopped()
         },
     };
+    // What a person reads: the event, the task and the project.
+    let signals = |s: &Session, expected: &[&str]| {
+        let notices = s.history.iter().flat_map(|r| &r.notifications);
+        let texts: Vec<_> = notices.map(|n| s.plan.signal(n)).collect();
+        ensure(texts == expected, &format!("notification text {texts:?}"))
+    };
     let project = PROJECT.replace(
         "[execution]",
         "[execution]\nretry = { limit = 1, on = ['unstarted'] }",
@@ -3698,6 +3704,10 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
         notices["notifications"].as_array().unwrap().len() == 2
             && notices["notifications"][0]["notice"]["kind"] == "obstacle",
         "duplicate replacement obstacle",
+    )?;
+    signals(
+        &changed,
+        &["Шаг snapshot заблокирован · 010 inventory · virtual"],
     )?;
 
     let mut s = empty(&c);
@@ -3775,6 +3785,15 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
     ensure(
         cancelled.0 == 4 && cancelled.1["notifications"][6]["notice"]["kind"] == "cancelled",
         "abandoned notice",
+    )?;
+    signals(
+        &failure,
+        &[
+            "Нужен ответ · J1 report · virtual",
+            "Ошибка в шаге report · J1 report · virtual",
+            "Нужен ответ · J1 report · virtual",
+            "Отменено · virtual",
+        ],
     )?;
 
     let temporary = Outcome::Unstarted {
@@ -3867,6 +3886,15 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
             && notices[6]["notice"]["kind"] == "completed"
             && !json!(notices).to_string().contains("SECRET"),
         "completion or duplicate",
+    )?;
+    signals(
+        &s,
+        &[
+            "Нужен ответ · J1 report · virtual",
+            "Шаг report работает дольше 45 мин · J2 report · virtual",
+            "Шаг report работает дольше 45 мин · J1 report · virtual",
+            "Завершено · virtual",
+        ],
     )?;
 
     for (i, node) in [(2, "J2/report"), (4, "J1/report")] {

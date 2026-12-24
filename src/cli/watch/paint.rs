@@ -11,6 +11,7 @@ pub(super) const FAINT: &str = "38;5;240";
 pub(super) const ORANGE: &str = "38;5;202";
 pub(super) const STRONG: &str = "1;38;5;202";
 pub(super) const GOLD: &str = "38;5;214";
+pub(super) const SPARK: &str = "38;5;221";
 pub(super) const GREEN: &str = "38;5;36";
 pub(super) const RED: &str = "38;5;203";
 pub(super) const BLUE: &str = "38;5;75";
@@ -126,13 +127,9 @@ impl Line {
         self.cell(width, |line| line.put(style, text));
     }
 
-    pub fn right(&mut self, style: &str, text: &str) {
-        self.spaces(self.left.saturating_sub(text.width()));
-        self.put(style, text);
-    }
-
     // Keeps a right-aligned block intact and gives the rest of the line to
-    // `fill`. A block that leaves no room for the left side is dropped.
+    // `fill`, two cells apart. A block that leaves no room for the left side
+    // is dropped.
     pub fn sides(&mut self, right: &[(&str, &str)], fill: impl FnOnce(&mut Line)) {
         let width: usize = right.iter().map(|(_, text)| text.width()).sum();
         if width + 12 > self.left {
@@ -140,7 +137,10 @@ impl Line {
             return;
         }
 
-        self.cell(self.left - width, fill);
+        self.cell(self.left - width, |line| {
+            let gap = if width > 0 { 2 } else { 0 };
+            line.cell(line.left - gap, fill);
+        });
         for (style, text) in right {
             self.put(style, text);
         }
@@ -151,31 +151,30 @@ impl Line {
     }
 }
 
-// The mark from docs/assets/logo.svg in square pixels, two per character cell.
+// The mark from docs/assets/logo.svg, two pixels per character cell. A cell is
+// a little taller than two columns, so a round mark takes fewer rows of pixels.
 // `#` is the body, `o` the signal dot. Digits and `a` trace the cut-out graph:
 // the frame at which a passing signal reaches that pixel.
-const MARK: [&str; 12] = [
-    "..###33###..",
-    ".####44####.",
-    "####5566####",
-    "###44##77###",
-    "##33####888#",
-    "012#####9ooa",
-    "012#####9ooa",
-    "##33####888#",
-    "###44##77###",
-    "####5566####",
-    ".##########.",
-    "..########..",
+const MARK: [&str; 10] = [
+    "..###3###..",
+    ".####4####.",
+    "####556####",
+    "##34###788#",
+    "012####9ooa",
+    "012####9ooa",
+    "##34###788#",
+    "####556####",
+    ".#########.",
+    "..#######..",
 ];
 
-pub(super) const LOGO_WIDTH: usize = 12;
+pub(super) const LOGO_WIDTH: usize = 11;
 pub(super) const LOGO_ROWS: usize = MARK.len() / 2;
 
 // Frames of 80 ms. The intro paints the mark along its diagonal, then the
 // signal enters on the left, forks around the graph and joins at the dot.
 pub(super) const FRAME_MS: u128 = 80;
-pub(super) const INTRO: usize = 14;
+pub(super) const INTRO: usize = 13;
 const CYCLE: usize = 26;
 const TRAIL: [u8; 5] = [229, 221, 214, 208, 166];
 const FLARE: [u8; 5] = [229, 221, 214, 208, 202];

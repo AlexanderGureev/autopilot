@@ -8,40 +8,34 @@ function workbench(root) {
   const gutter = find('.gutter')
   const graph = find('.graph')
   const viewer = find('.viewer')
-  const planOut = find('.plan-out')
   const runButton = find('.run')
   const stateLine = find('.state')
   const announcer = find('.sr-only')
   const log = find('.log')
   const tabs = [...root.querySelectorAll('.files button')]
-  const views = [...root.querySelectorAll('.views button')]
 
   const builtins = {
-    'spec.author@1': { kind: 'agent', executor: 'codex', description: 'Автор в дереве задания', inputs: { spec: 'string' }, outputs: {} },
-    'git.snapshot@1': { kind: 'local', description: 'Снимок подготовленного рабочего дерева задания', inputs: {}, outputs: { tree: 'string' } },
-    'git.verify@1': { kind: 'local', description: 'Проверка снимка и создание коммита автора', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
-    'git.candidate@1': { kind: 'local', description: 'Интеграция с предыдущим результатом и повтор verify на SHA кандидата', inputs: { source: 'string' }, outputs: { commit: 'string' } },
-    'git.deliver@1': { kind: 'local', description: 'Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.', inputs: { candidate: 'string' }, outputs: { commit: 'string', base: 'string' } }
+    'spec.author@1': { kind: 'agent', executor: 'codex', inputs: { spec: 'string' }, outputs: {} },
+    'git.snapshot@1': { kind: 'local', inputs: {}, outputs: { tree: 'string' } },
+    'git.verify@1': { kind: 'local', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
+    'git.candidate@1': { kind: 'local', inputs: { source: 'string' }, outputs: { commit: 'string' } },
+    'git.deliver@1': { kind: 'local', inputs: { candidate: 'string' }, outputs: { commit: 'string', base: 'string' } }
   }
 
   const article = {
     'project.write@1': { kind: 'agent', executor: 'codex', outputs: { draft: 'artifact' } },
-    'project.review@1': { kind: 'agent', executor: 'claude', description: 'Проверяет статью и сообщает вердикт и замечания', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
+    'project.review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
     'project.facts@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
     'project.approve@1': { kind: 'approval', inputs: { question: 'string', subject: 'artifact' }, outputs: { subject: 'artifact' } },
-    'project.export@1': { kind: 'external', argv: ['export-report'], inputs: { document: 'artifact' } },
-    'project.collect@1': { kind: 'agent', executor: 'codex', inputs: { topic: 'string' }, outputs: { notes: 'string' } },
-    'project.compose@1': { kind: 'agent', executor: 'codex', inputs: { left: 'string', right: 'string' }, outputs: { draft: 'artifact' } },
-    'project.submission@1': { kind: 'workflow', workflow: 'submission', inner: 'write', innerUses: 'project.compose@1', repairs: 1, inputs: { left: 'string', right: 'string' }, outputs: { draft: 'artifact' } }
+    'project.export@1': { kind: 'external', inputs: { document: 'artifact' } }
   }
 
   const presets = {
     checks: {
-      directory: 'examples/checks',
       maxParallel: 1,
       operations: {
-        'project.format@1': { kind: 'command', description: 'Print the format step', argv: ['/bin/echo', 'format'] },
-        'project.test@1': { kind: 'command', description: 'Print the test step', argv: ['/bin/echo', 'test'] }
+        'project.format@1': { kind: 'command' },
+        'project.test@1': { kind: 'command' }
       },
       source: `version = 1
 description = "Run format, then test"
@@ -57,7 +51,6 @@ after = ["format"]
 `
     },
     article: {
-      directory: 'examples/article',
       maxParallel: 2,
       operations: article,
       critic: 'facts',
@@ -96,64 +89,10 @@ uses = "project.export@1"
 inputs.document = { from = "approve.subject" }
 `
     },
-    report: {
-      directory: 'examples/article',
-      maxParallel: 2,
-      operations: article,
-      critic: 'review',
-      note: 'Во втором разделе нет вывода, допишите итог.',
-      source: `version = 1
-description = "Два исследования, вложенный автор, две рецензии, согласование и экспорт"
-inputs = []
-outputs = {}
-
-[[nodes]]
-id = "left"
-uses = "project.collect@1"
-inputs.topic = { value = "История" }
-
-[[nodes]]
-id = "right"
-uses = "project.collect@1"
-inputs.topic = { value = "Применение" }
-
-[[nodes]]
-id = "article"
-uses = "project.submission@1"
-inputs.left = { from = "left.notes" }
-inputs.right = { from = "right.notes" }
-
-[[nodes]]
-id = "review"
-uses = "project.review@1"
-inputs.subject = { from = "article.draft" }
-check = true
-
-[[nodes]]
-id = "facts"
-uses = "project.facts@1"
-inputs.subject = { from = "article.draft" }
-check = true
-
-[[nodes]]
-id = "approve"
-uses = "project.approve@1"
-inputs.subject = { from = "article.draft" }
-inputs.question = { value = "Разрешить экспорт этой редакции?" }
-after = ["review", "facts"]
-
-[[nodes]]
-id = "export"
-uses = "project.export@1"
-inputs.document = { from = "approve.subject" }
-`
-    },
     implement: {
-      directory: 'examples/development',
       maxParallel: 2,
       resources: { gpu: 1 },
       spec: '010',
-      title: 'inventory',
       operations: {
         'project.arch-review@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
         'project.perf-review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
@@ -583,7 +522,7 @@ commit = { from = "deliver.commit" }
     }
     for (const node of nodes) {
       if (node.maxRepairs !== undefined && !['agent', 'external'].includes(node.op.kind)) fail(`${node.id}: maxRepairs belongs to the producer`, at(node.index, 'maxRepairs'))
-      node.budget = node.op.kind === 'workflow' ? node.op.repairs ?? 0 : node.maxRepairs ?? 0
+      node.budget = node.maxRepairs ?? 0
     }
 
     for (const snapshot of nodes.filter(node => node.uses === 'git.snapshot@1')) {
@@ -651,247 +590,7 @@ commit = { from = "deliver.commit" }
       }
     }
 
-    return { nodes, byId, edges, order, checksOf, outputs: doc.outputs ?? {}, description: doc.description }
-  }
-
-  // ------------------------------------------------------------- ap plan
-
-  // The text of `ap plan` (src/cli/plan.rs) for the checked graph. A direct
-  // workflow is planned as is. The development example is planned as the queue
-  // after `ap add`: one job J1 with the Git steps around its graph.
-  function planText(plan, preset, name) {
-    const queue = Boolean(preset.spec)
-    const steps = queue ? jobSteps(plan, preset, name) : workflowSteps(plan, preset)
-    const header = queue ? queueHeader(plan, preset, name) : [`<i>План ${name}@2  ·  задача 1  ·  maxParallel = ${preset.maxParallel}</i>`, `<i>Каталог  ~/autopilot/${preset.directory}</i>`]
-    header.splice(2, 0, '<i>timeout ограничивает запуск программы. wait --timeout завершает ожидание наблюдателя. longRunningAfter только уведомляет.</i>')
-    const tail = []
-
-    if (!queue) {
-      for (const [port, ref] of Object.entries(plan.outputs).sort()) tail.push(`${escape(resolve(plan, ref.from))} → outputs.${port}`)
-    }
-    tail.push(`<i>Программы могут изменять файлы проекта и использовать ресурсы системы. Подробности — ap plan${queue ? '' : ' --workflow=' + name} --json</i>`)
-
-    const out = queue ? [...addition(preset, name), '', '<b>ap plan</b>'] : [`<b>ap plan --workflow ${name}</b>`]
-    return [...out, ...header, ...planLines(steps), ...tail].join('\n')
-  }
-
-  function addition(preset, name) {
-    return [
-      `<b>ap add ${preset.spec} --workflow ${name}</b>`,
-      'Среда refs/heads/main  ·  задач 0 → 1',
-      `Добавление  ${job(preset, name)}`,
-      'Приоритет       J1',
-      'Интеграция      J1',
-      'Доставка до     —',
-      'Доставка после  J1',
-      'Изменения записаны.',
-      'Полный план — ap plan.'
-    ]
-  }
-
-  const job = (preset, name) => `J1  ·  specs / "${preset.spec}"  ${preset.title}  ·  ${name}  ·  приоритет 1  ·  зависимости нет`
-
-  function queueHeader(plan, preset, name) {
-    const lines = [
-      `План очереди  ·  refs/heads/main  ·  задач 1  ·  редакция 1  ·  maxParallel = ${preset.maxParallel}`,
-      `Каталог  ~/autopilot/${preset.directory}`,
-      ...Object.entries(preset.resources ?? {}).map(([resource, limit]) => `Ресурс ${resource}  ·  лимит ${limit}`),
-      `Задача ${job(preset, name)}`,
-      'Приёмка в результат запуска  ·  J1',
-      'Подготовка  npm ci'
-    ]
-    if (plan.nodes.some(node => node.uses === 'spec.author@1')) lines.push('Проверка  vp run verify  ·  предел доработок проекта 2')
-    lines.push('Разрешение конфликтов  project.resolve@1  ·  codex', `Вход J1/spec = «spec/actual/${preset.spec}-${preset.title}.md»`)
-    return lines.map(line => `<i>${escape(line)}</i>`)
-  }
-
-  function action(op) {
-    if (op.kind === 'workflow') return 'процесс ' + op.workflow
-    if (op.kind === 'approval') return 'согласование версии владельцем'
-    if (op.argv) return (op.kind === 'external' ? 'external  ' : '') + op.argv.join(' ')
-    return op.executor ?? 'локально'
-  }
-
-  function brief(text) {
-    const chars = [...text]
-    return chars.length > 96 ? chars.slice(0, 96).join('') + '…' : text
-  }
-
-  function literal(value) {
-    if (Array.isArray(value)) return `список из ${value.length} элементов`
-    if (value && typeof value === 'object') return `объект из ${Object.keys(value).length} полей`
-    return typeof value === 'string' ? `«${brief(value)}»` : JSON.stringify(value)
-  }
-
-  // A reference to a nested workflow reads from the step inside it.
-  function resolve(plan, ref, prefix = '') {
-    const dot = ref.indexOf('.')
-    const node = plan.byId.get(ref.slice(0, dot))
-    const local = node?.op.kind === 'workflow' ? `${node.id}/${node.op.inner}${ref.slice(dot)}` : ref
-    return prefix + local
-  }
-
-  // Inputs are [port, text, reference]: a reference names the step it reads from.
-  function planStep(plan, node, prefix, input) {
-    const source = from => from.startsWith('input.') && input ? input(from) : resolve(plan, from, prefix)
-    return {
-      id: prefix + node.id,
-      uses: node.uses,
-      op: node.op,
-      check: node.check,
-      resources: node.resources,
-      inputs: Object.entries(node.inputs).sort().map(([port, binding]) => 'from' in binding ? [port, source(binding.from), true] : [port, literal(binding.value), false]),
-      after: [...node.after].sort().map(id => prefix + id),
-      when: node.when && { from: source(node.when.from), eq: literal(node.when.eq) },
-      needs: new Set([...node.waits].map(id => prefix + id)),
-      exports: []
-    }
-  }
-
-  function review(plan, node, author, prefix) {
-    const checks = plan.checksOf.get(node.id)
-    return checks && { checks: checks.map(id => prefix + id).sort(), author: node.author ? prefix + node.author : author, max: node.budget }
-  }
-
-  function workflowSteps(plan, preset, prefix = '', input) {
-    const steps = []
-    for (const node of plan.nodes) {
-      const own = planStep(plan, node, prefix, input)
-      if (node.op.kind !== 'workflow') {
-        own.review = review(plan, node, own.id, prefix)
-        steps.push(own)
-        continue
-      }
-
-      // The call exports what its inner step produces; the inner step gets the call's inputs.
-      const inner = own.id + '/' + node.op.inner
-      own.exports = Object.keys(node.op.outputs).sort().map(port => [port, `${inner}.${port}`])
-      own.children = [inner]
-      steps.push(own, {
-        id: inner,
-        uses: node.op.innerUses,
-        op: preset.operations[node.op.innerUses],
-        inputs: own.inputs,
-        after: [],
-        needs: new Set(own.needs),
-        exports: [],
-        parent: own.id,
-        review: review(plan, node, inner, prefix)
-      })
-    }
-    return steps
-  }
-
-  // `ap add` puts the graph inside J1: a base step before it, cleanup after it.
-  function jobSteps(plan, preset, name) {
-    const input = from => from.replace('input.', 'input.J1/')
-    const inside = workflowSteps(plan, preset, 'J1/', input)
-    for (const item of inside) {
-      item.parent ??= 'J1'
-      if (item.inputs.some(([, from, ref]) => ref && from.startsWith('J1/@base.'))) item.needs.add('J1/@base')
-      item.prepare = !['git.deliver@1', 'git.snapshot@1','spec.author@1'].includes(item.uses)
-    }
-
-    const base = { id: 'J1/@base', prepare: true, uses: '@base', op: { kind: 'local', description: 'Зафиксировать принятую базу, создать отдельное рабочее дерево' }, inputs: [], after: [], needs: new Set(), exports: [] }
-    const call = {
-      id: 'J1',
-      uses: '@workflow/' + name,
-      op: { kind: 'workflow', workflow: name, description: plan.description },
-      inputs: [['spec', 'input.J1/spec', true]],
-      after: [],
-      needs: new Set(['J1/@base']),
-      exports: Object.entries(plan.outputs).sort().map(([port, ref]) => [port, resolve(plan, ref.from, 'J1/')]),
-      children: inside.map(item => item.id)
-    }
-    const checks = inside.filter(item => item.check).map(item => item.id)
-    const cleanup = { id: '@cleanup/J1', uses: '@cleanup', op: { kind: 'local', description: 'Освободить собственные чистые деревья после приёмки' }, inputs: [], after: [], needs: new Set(['J1', ...checks]), exports: [] }
-    return [base, call, ...inside, cleanup]
-  }
-
-  function planLines(steps) {
-    const byId = new Map(steps.map(item => [item.id, item]))
-    const ancestors = new Map()
-    const depth = item => item.parent ? 1 + depth(byId.get(item.parent)) : 0
-
-    // Waiting for a call waits for everything inside it; a nested step also
-    // follows its enclosing call.
-    const reach = item => {
-      if (ancestors.has(item.id)) return ancestors.get(item.id)
-      const set = new Set()
-      ancestors.set(item.id, set)
-      const add = (id, inside) => {
-        set.add(id)
-        for (const far of reach(byId.get(id))) set.add(far)
-        if (inside) for (const child of byId.get(id).children ?? []) add(child, true)
-      }
-      for (const id of item.needs) add(id, true)
-      for (let parent = item.parent; parent; parent = byId.get(parent).parent) add(parent, false)
-      return set
-    }
-    steps.forEach(reach)
-
-    // The deepest ready group first, then fewer predecessors, then by name.
-    const order = []
-    const pending = steps.map(item => item.id).sort()
-    while (pending.length) {
-      const ready = pending.filter(id => [...ancestors.get(id)].every(a => order.includes(a)))
-      const next = ready.reduce((best, id) => {
-        const a = [-depth(byId.get(id)), ancestors.get(id).size]
-        const b = [-depth(byId.get(best)), ancestors.get(best).size]
-        return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]) ? id : best
-      })
-      pending.splice(pending.indexOf(next), 1)
-      order.push(next)
-    }
-
-    const levels = new Map()
-    const branches = []
-    for (const id of order) {
-      const level = Math.max(-1, ...[...ancestors.get(id)].map(a => levels.get(a))) + 1
-      levels.set(id, level)
-      ;(branches[level] ??= []).push(id)
-    }
-
-    const lines = []
-    if (branches.some(group => group.length > 1)) lines.push('∥ Независимые ветки могут идти параллельно в пределах лимитов и ресурсов.')
-
-    order.forEach((id, index) => {
-      const item = byId.get(id)
-      let head = `<b>${escape(id)}</b>  ${escape(action(item.op))}  [${escape(item.uses)}]`
-      if (item.op.description) head += `  ·  ${escape(brief(item.op.description))}`
-      if (item.check) head += '  ·  обязательная проверка'
-      if (item.resources?.length) head += `  ·  ресурсы ${item.resources.join(', ')}`
-      const peers = branches[levels.get(id)]
-      if (peers.length > 1 && peers[0] === id) head += `  ·  ∥ ${peers.slice(1).join(', ')}`
-
-      const before = order.slice(0, index)
-      const nearest = before.filter(prev => ancestors.get(id).has(prev) && !before.some(other => other !== prev && ancestors.get(id).has(other) && ancestors.get(other).has(prev)))
-      if (nearest.length > 1) head += '  ·  объединение'
-      lines.push('  ' + head)
-
-      const implicit = new Set(item.needs)
-      for (const [port, text, ref] of item.inputs) {
-        if (ref) implicit.delete(text.slice(0, text.indexOf('.')))
-        lines.push(`    ${ref ? escape(text) : `<em>${escape(text)}</em>`} → ${escape(id)}.${port}`)
-      }
-      for (const after of item.after) {
-        implicit.delete(after)
-        lines.push(`    ${escape(after)} → ${escape(id)} (after)`)
-      }
-      if (item.when) {
-        implicit.delete(item.when.from.slice(0, item.when.from.indexOf('.')))
-        lines.push(`    ${escape(item.when.from)} → ${escape(id)} (when == ${escape(item.when.eq)})`)
-      }
-      for (const need of [...implicit].sort()) lines.push(`    ${escape(id)} ждёт ${escape(need)}`)
-      for (const [port, source] of item.exports) lines.push(`    ${escape(source)} → ${escape(id)}.${port}`)
-      if (item.prepare) lines.push('    С подготовкой рабочего дерева')
-      if (item.review) {
-        lines.push(`    Проверки одной редакции  ${item.review.checks.join(' ∥ ')}`)
-        lines.push(`    Замечания и предыдущий результат ↩ ${escape(item.review.author)}  ·  maxRepairs = ${item.review.max}`)
-        lines.push(`    После доработки заново  ${item.review.checks.join(', ')}`)
-      }
-    })
-    return lines
+    return { nodes, byId, edges, order, checksOf, outputs: doc.outputs ?? {} }
   }
 
   function count(n, one, few, many) {
@@ -975,7 +674,6 @@ commit = { from = "deliver.commit" }
   let plan = null
   let error = null
   let focus = null
-  let view = 'graph'
   let layoutCache = null
   const elements = new Map()
   const sim = { phase: 'idle', time: 0, nodes: new Map(), packets: [], repairs: new Map(), asking: null }
@@ -989,7 +687,7 @@ commit = { from = "deliver.commit" }
   }
 
   function assignment() {
-    return `autopilot add ${preset.spec} --workflow ${workflowName()}`
+    return `ap add ${preset.spec} --workflow ${workflowName()}`
   }
 
   function refresh() {
@@ -1010,12 +708,11 @@ commit = { from = "deliver.commit" }
     if (!error) render()
     if (sim.phase === 'idle') {
       log.innerHTML = error
-        ? '<li><span>—</span><b>plan</b><i class="bad">exit 2 · запуск невозможен</i></li>'
-        : '<li><span>—</span><b>plan</b><i class="ok">exit 0 · план проверен, ничего не запущено</i></li>'
+        ? '<li><span>—</span><b>граф</b><i class="bad">есть ошибка</i></li>'
+        : '<li><span>—</span><b>граф</b><i class="ok">✓ проверен</i></li>'
     }
     graph.classList.toggle('stale', !!error)
     runButton.disabled = !!error
-    planOut.innerHTML = error ? `<span class="err">${escape(error.message)}</span>` : planText(plan, preset, workflowName())
     status()
   }
 
@@ -1068,12 +765,11 @@ commit = { from = "deliver.commit" }
   // ---------------------------------------------------------------- graph
 
   const kindLabel = op => ({
-    agent: `agent · ${op.executor}`,
-    workflow: `workflow · ${op.workflow}`,
-    approval: 'approval · вы',
-    command: 'command',
-    external: 'external',
-    local: 'встроенный'
+    agent: op.executor,
+    approval: 'вы',
+    command: 'команда',
+    external: 'программа',
+    local: 'git'
   })[op.kind]
 
   // Layers come from the longest path; inside a layer, parents' order decides.
@@ -1106,14 +802,14 @@ commit = { from = "deliver.commit" }
     })
 
     let y = 0
-    const heights = rows.map(row => Math.max(...row.map(id => plan.byId.get(id).op.kind === 'workflow' ? 70 : 54)))
+    const heights = rows.map(() => 54)
     const tops = heights.map(h => {
       const top = y
       y += h + 44
       return top
     })
     for (const [id, spot] of place) {
-      spot.h = plan.byId.get(id).op.kind === 'workflow' ? 70 : 54
+      spot.h = 54
       spot.y = tops[spot.row] + heights[spot.row] / 2
       spot.w = width
     }
@@ -1240,17 +936,11 @@ commit = { from = "deliver.commit" }
     element('rect', { class: 'box', x: left, y: top, width: w, height: h, rx: 11 }, el)
     element('rect', { class: 'ring', x: left, y: top, width: w, height: h, rx: 11, pathLength: 226 }, el)
 
-    const glyph = element('svg', { class: 'glyph', x: left + 13, y: node.op.kind === 'workflow' ? top + 13 : -11, width: 22, height: 22, viewBox: '0 0 24 24' }, el)
+    const glyph = element('svg', { class: 'glyph', x: left + 13, y: -11, width: 22, height: 22, viewBox: '0 0 24 24' }, el)
     element('use', { href: '#kind-' + (node.op.kind === 'local' ? 'command' : node.op.kind) }, glyph)
 
-    const textTop = node.op.kind === 'workflow' ? top + 22 : -1
-    element('text', { class: 'name', x: left + 46, y: textTop }, el).textContent = node.id
-    element('text', { class: 'kind', x: left + 46, y: textTop + 15 }, el).textContent = kindLabel(node.op)
-
-    if (node.op.kind === 'workflow') {
-      element('rect', { class: 'group', x: left + 46, y: top + 44, width: w - 60, height: 18, rx: 5 }, el)
-      element('text', { class: 'group-label inner', x: left + 54, y: top + 56.5 }, el).textContent = `↳ ${node.op.inner}`
-    }
+    element('text', { class: 'name', x: left + 46, y: -1 }, el).textContent = node.id
+    element('text', { class: 'kind', x: left + 46, y: 14 }, el).textContent = kindLabel(node.op)
 
     // Badges sit on the top edge like tags on a drawing.
     const badges = []
@@ -1267,12 +957,12 @@ commit = { from = "deliver.commit" }
       x -= 5
     }
 
-    element('text', { class: 'mark', x: -left - 18, y: node.op.kind === 'workflow' ? top + 31 : 5, 'text-anchor': 'middle' }, el)
+    element('text', { class: 'mark', x: -left - 18, y: 5, 'text-anchor': 'middle' }, el)
   }
 
   // ---------------------------------------------------------------- run
 
-  const length = op => ({ agent: 2.3, command: .7, external: .9, local: 1.1, workflow: 2.7 })[op.kind] ?? 1
+  const length = op => ({ agent: 2.3, command: .7, external: .9, local: 1.1 })[op.kind] ?? 1
 
   function reset() {
     packetLayer?.replaceChildren()
@@ -1292,10 +982,10 @@ commit = { from = "deliver.commit" }
     reset()
     sim.phase = 'running'
     if (preset.spec) {
-      note('—', assignment(), '', 'go')
-      note('—', 'autopilot run', '', 'go')
+      note('', assignment(), '', 'go')
+      note('', 'ap run', '', 'go')
     } else {
-      note('—', 'autopilot run --workflow ' + workflowName(), '', 'go')
+      note('', 'ap run --workflow ' + workflowName(), '', 'go')
     }
     loop()
     status()
@@ -1321,7 +1011,7 @@ commit = { from = "deliver.commit" }
 
   function note(id, text, detail = '', tone = '') {
     const item = document.createElement('li')
-    item.innerHTML = `<span>${clock()}</span><b>${escape(id)}</b><i class="${tone}">${escape(text)}${detail ? ' · ' + escape(detail) : ''}</i>`
+    item.innerHTML = `<span>${clock()}</span>${id && `<b>${escape(id)}</b>`}<i class="${tone}">${escape(text)}${detail ? ' · ' + escape(detail) : ''}</i>`
     log.append(item)
     while (log.children.length > 4) log.firstElementChild.remove()
   }
@@ -1373,8 +1063,8 @@ commit = { from = "deliver.commit" }
       state.started = sim.time
       state.length = length(node.op) * (state.round ? .75 : 1) * (.85 + ((id.length * 37 + state.attempt * 11) % 30) / 100)
       running.push(node)
-      const who = node.op.executor ?? node.op.workflow ?? node.op.kind
-      note(node.id, state.attempt > 1 ? `▶ попытка ${state.attempt}` : '▶ start', who, 'go')
+      const who = kindLabel(node.op)
+      note(node.id, state.attempt > 1 ? `● попытка ${state.attempt}` : '● работает', who, 'go')
     }
   }
 
@@ -1389,10 +1079,10 @@ commit = { from = "deliver.commit" }
       const firstRound = (sim.repairs.get(producer.id) ?? 0) === 0 && !state.passed
       state.state = firstRound && node.id === critic ? 'rejected' : 'done'
       if (state.state === 'rejected') {
-        note(node.id, '✗ замечание', preset.note ?? 'нужна доработка', 'bad')
+        note(node.id, '× замечание', preset.note ?? 'нужна доработка', 'bad')
         sound('low')
       }
-      else note(node.id, '✓ accepted', '', 'ok')
+      else note(node.id, '✓ принято', '', 'ok')
 
       const group = checks.map(id => sim.nodes.get(id))
       if (group.some(s => s.state === 'running' || s.state === 'waiting')) return
@@ -1405,8 +1095,8 @@ commit = { from = "deliver.commit" }
       const used = sim.repairs.get(producer.id) ?? 0
       if (used >= producer.budget) {
         sim.phase = 'blocked'
-        sim.reason = `${checks.filter(id => sim.nodes.get(id).state === 'rejected').join(', ')} rejected, maxRepairs = ${producer.budget} исчерпан. Решение за владельцем.`
-        note(producer.id, '? доработки закончились', '', 'ask')
+        sim.reason = `${checks.filter(id => sim.nodes.get(id).state === 'rejected').join(', ')} снова с замечаниями, доработки закончились. Решать вам.`
+        note(producer.id, '? нужно ваше решение', '', 'ask')
         return
       }
 
@@ -1425,13 +1115,13 @@ commit = { from = "deliver.commit" }
         check.state = 'waiting'
         check.round++
       }
-      note(producer.id, `↺ доработка ${used + 1}/${producer.budget}`, 'все замечания одним списком', 'ask')
+      note(producer.id, `↺ доработка ${used + 1}`, 'автор получил замечания', 'ask')
       setTimeout(() => edgeLayer.querySelectorAll('.repair').forEach(path => path.remove()), 1400)
       return
     }
 
     state.state = 'done'
-    note(node.id, '✓ succeeded', '', 'ok')
+    note(node.id, '✓ готово', '', 'ok')
     for (const edge of plan.edges.filter(e => e.from === node.id)) {
       send(edge.from, edge.to, edge.kind === 'after' ? 'signal' : 'cargo', edge.path)
     }
@@ -1487,7 +1177,7 @@ commit = { from = "deliver.commit" }
 
     if (plan.nodes.every(node => sim.nodes.get(node.id).state === 'done') && !sim.packets.length) {
       sim.phase = 'done'
-      note('—', '✓ Completed', '', 'ok')
+      note('', '✓ завершено', '', 'ok')
       sound('done')
     }
   }
@@ -1520,48 +1210,44 @@ commit = { from = "deliver.commit" }
       el.classList.toggle('rejected', state === 'rejected')
       el.classList.toggle('asking', state === 'asking')
       const mark = el.querySelector('.mark')
-      mark.textContent = { done: '✓', rejected: '✗', asking: '?', blocked: '?' }[state] ?? ''
+      mark.textContent = { done: '✓', rejected: '×', asking: '?', blocked: '?' }[state] ?? ''
       mark.setAttribute('fill', { done: '#9edaab', rejected: '#ff5d6c', asking: '#ffd27a' }[state] ?? '#fff')
       const attempt = sim.nodes.get(node.id)?.attempt ?? 0
       const kind = el.querySelector('.kind')
-      kind.textContent = attempt > 1 ? `${node.op.executor ?? node.op.kind} · попытка ${attempt}` : kindLabel(node.op)
-      const inner = el.querySelector('.inner')
-      if (inner) inner.textContent = state === 'running' ? `▶ ${node.op.inner}` : `↳ ${node.op.inner}`
+      kind.textContent = attempt > 1 ? `попытка ${attempt}` : kindLabel(node.op)
     }
   }
 
   function status() {
     const tone = { idle: '', running: 'busy', asking: 'ask', blocked: 'ask', done: 'ok', rejected: 'ask' }
-    let title = '○ Ready'
-    let detail = 'Нажмите «Запустить» или ⌘↵ в редакторе.'
+    let title = '○ Готов к запуску'
+    let detail = 'Нажмите «Запустить».'
 
     if (error) {
       announcer.dataset.phase = 'error'
-      announcer.textContent = 'План не собран: ' + error.message
+      announcer.textContent = 'Ошибка в графе: ' + error.message
       stateLine.className = 'state bad'
-      stateLine.innerHTML = `<b>✗ План не собран</b><span>${escape(error.message)}</span>`
+      stateLine.innerHTML = `<b>× Ошибка в графе</b><span>${escape(error.message)}</span>`
       runButton.querySelector('span').textContent = 'Запустить'
       return
     }
 
     if (sim.phase === 'running') {
       const active = plan.nodes.filter(n => sim.nodes.get(n.id).state === 'running').map(n => n.id)
-      const waiting = plan.nodes.filter(n => sim.nodes.get(n.id).state === 'waiting' && sim.nodes.get(n.id).reason === 'maxParallel').map(n => n.id)
-      title = '▶ Running  ' + clock()
-      detail = (active.join(', ') || 'передача результатов') + (waiting.length ? `\n○ ${waiting.join(', ')}: maxParallel = ${preset.maxParallel}` : '')
+      title = '● В работе  ' + clock()
+      detail = active.join(', ') || 'передача результатов'
     } else if (sim.phase === 'asking') {
-      title = '? Needs attention'
-      detail = `${sim.asking}: ${plan.byId.get(sim.asking).inputs.question?.value ?? 'нужно ваше решение'}`
+      title = '? Нужен ответ'
+      detail = plan.byId.get(sim.asking).inputs.question?.value ?? 'Нужно ваше решение'
     } else if (sim.phase === 'blocked' || sim.phase === 'rejected') {
-      title = '? Needs attention'
+      title = '? Нужен ответ'
       detail = sim.reason
     } else if (sim.phase === 'done') {
-      const attempts = [...sim.nodes.values()].reduce((sum, s) => sum + s.attempt, 0)
       const repairs = [...sim.repairs.values()].reduce((a, b) => a + b, 0)
-      title = '✓ Completed  ' + clock()
-      detail = `${count(plan.nodes.length, 'шаг', 'шага', 'шагов')}, ${count(attempts, 'попытка', 'попытки', 'попыток')}` + (repairs ? `, ${count(repairs, 'доработка', 'доработки', 'доработок')}` : '')
+      title = '✓ Завершено  ' + clock()
+      detail = count(plan.nodes.length, 'шаг', 'шага', 'шагов') + (repairs ? `, ${count(repairs, 'доработка', 'доработки', 'доработок')}` : '')
     } else {
-      detail = `План собран: ${count(plan.nodes.length, 'шаг', 'шага', 'шагов')}, ${count(plan.edges.length, 'связь', 'связи', 'связей')}.` + '\nНажмите «Запустить» или ⌘↵ в редакторе.'
+      detail = count(plan.nodes.length, 'шаг', 'шага', 'шагов') + '. Нажмите «Запустить».'
     }
 
     if (announcer.dataset.phase !== sim.phase) {
@@ -1590,7 +1276,7 @@ commit = { from = "deliver.commit" }
     const subject = node.inputs.subject?.from ?? ''
     ask = document.createElement('div')
     ask.className = 'ask-pop'
-    ask.innerHTML = `<small>? ${escape(node.id)} · approval</small><p>${escape(node.inputs.question?.value ?? 'Одобрить?')}</p><small style="color:#8c8986;margin-top:8px">версия ${escape(subject)}</small><div><button type="button" class="yes">Одобрить</button><button type="button" class="no">Отклонить</button></div>`
+    ask.innerHTML = `<small>? ${escape(node.id)}</small><p>${escape(node.inputs.question?.value ?? 'Одобрить?')}</p><small style="color:#8c8986;margin-top:8px">версия ${escape(subject)}</small><div><button type="button" class="yes">Одобрить</button><button type="button" class="no">Отклонить</button></div>`
     const right = rect.right - box.left + 14
     const fits = right + 268 < box.width
     ask.style.left = (fits ? right : Math.max(12, rect.left - box.left + rect.width / 2 - 134)) + 'px'
@@ -1619,8 +1305,8 @@ commit = { from = "deliver.commit" }
     } else {
       state.state = 'rejected'
       sim.phase = 'rejected'
-      sim.reason = `${node.id} rejected, resume for reconsideration`
-      note(node.id, '✗ отклонено', 'экспорт не выполнен', 'bad')
+      sim.reason = 'Вы отклонили эту версию, следующий шаг не начнётся.'
+      note(node.id, '× отклонено', '', 'bad')
     }
     loop()
   }
@@ -1648,12 +1334,6 @@ commit = { from = "deliver.commit" }
   }
 
   tabs.forEach(tab => tab.addEventListener('click', () => choose(tab.dataset.preset)))
-  views.forEach(button => button.addEventListener('click', () => {
-    view = button.dataset.view
-    views.forEach(b => b.setAttribute('aria-pressed', b === button))
-    planOut.hidden = view !== 'plan'
-    root.classList.toggle('reading', view === 'plan')
-  }))
 
   new ResizeObserver(() => plan && !error && render()).observe(viewer)
 

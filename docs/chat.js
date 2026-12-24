@@ -113,7 +113,7 @@ function conversation(root) {
     }
 
     const queued = t >= at.jobs.at(-1)
-    boardState.textContent = queued ? `○ Waiting · ${jobs.length} задач` : '○ очередь пуста'
+    boardState.textContent = queued ? `${jobs.length} задач в очереди` : 'Очередь пуста'
     set(boardState, 'data-tone', queued ? 'idle' : '')
     set(handoff, 'data-on', String(t >= at.done))
 

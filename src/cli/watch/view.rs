@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use unicode_width::UnicodeWidthStr;
 
 use super::frame::*;
@@ -28,92 +26,38 @@ impl Frame<'_> {
     pub(super) fn headline(&self) -> (&'static str, &'static str, &'static str) {
         if self.queued() {
             (MUTED, "○", "В очереди")
-        } else if self.status.mode == Mode::Stopped
-            && self.status.counts.requests == 0
-            && !self.s.closed()
-        {
+        } else if !self.s.closed() && (!self.live || self.status.mode == Mode::Stopped) {
+            // Nothing moves without a driver, whatever else the run waits for.
             (GOLD, "Ⅱ", "Остановлен")
+        } else if self.s.answerable() && self.s.state.paused() {
+            (GOLD, "Ⅱ", "Пауза")
+        } else if self.status.counts.requests > 0 {
+            (GOLD, "?", "Нужен ответ")
         } else {
             progress(self.kind())
         }
     }
 
-    fn header(&self, role: ScreenMode, graphs: &[Graph], size: Size) -> Vec<String> {
+    // Where the run works, how far it is and what it still needs. IDs, commits
+    // and limits stay in the CLI.
+    fn header(&self, graphs: &[Graph], size: Size, root: bool) -> Vec<String> {
         let c = self.canvas;
         let plan = &self.s.plan;
         let (tone, icon, text) = self.headline();
         let status = format!("{icon} {text}");
         let clock = format!("   {}", self.elapsed);
-        let workers = format!(
-            "{} из {}",
-            self.status.counts.active, plan.execution.max_parallel
-        );
-        let project = Path::new(&plan.workspace)
-            .file_name()
-            .and_then(|p| p.to_str())
-            .unwrap_or(&plan.workspace);
-
-        let title = |line: &mut Line| {
-            line.put(BOLD, "Autopilot");
-            if c.width >= 76 {
-                line.put(FAINT, concat!("  v", env!("CARGO_PKG_VERSION")));
-            }
-            line.put(
-                STRONG,
-                match role {
-                    ScreenMode::Run => "   RUN",
-                    ScreenMode::Resume => "   RESUME",
-                    ScreenMode::Watch => "   WATCH",
-                },
-            );
-        };
-        let place = |line: &mut Line| {
-            line.put(PLAIN, project);
-            if let Some(q) = &plan.queue {
-                line.put(FAINT, "  /  ");
-                line.put(BLUE, q.label().trim_start_matches("refs/heads/"));
-                if let Some(r) = &self.status.git_result {
-                    let c = &r.comparison;
-                    line.put(
-                        PLAIN,
-                        &format!(
-                            "  {:.8} → {:.8}",
-                            c.base_sha,
-                            r.result_sha.as_deref().unwrap_or("—")
-                        ),
-                    );
-                    if r.result_sha.is_some() {
-                        if r.partial {
-                            line.put(GOLD, " · частичный");
-                        }
-                        line.put(FAINT, &format!(" · {}", crate::cli::observation::stats(c)));
-                    }
-                }
-            }
-        };
-        let job = |line: &mut Line| {
-            if plan.queue.is_some() {
-                self.queue_counts(line, graphs.len());
-            } else {
-                line.put(BOLD, &plan.workflow);
-            }
-        };
-        let bar = |line: &mut Line| {
-            if plan.queue.is_some() {
-                self.queue_bar(line);
-            } else {
-                self.bar(line, &graphs[0].steps, false);
-            }
-        };
         let state = [(tone, status.as_str()), (BOLD, clock.as_str())];
-        // Free slots matter only while the run can still issue work.
-        let crew: &[(&str, &str)] = if self.s.closed() {
-            &[]
-        } else {
-            &[(MUTED, "   Исполнители  "), (PLAIN, workers.as_str())]
+        let place = |line: &mut Line| {
+            line.put(BOLD, plan.project());
+            line.put(FAINT, "  /  ");
+            let name = plan.queue.as_ref().map_or(plan.workflow.as_str(), |q| {
+                q.label().trim_start_matches("refs/heads/")
+            });
+            line.put(MUTED, name);
         };
+        let facts = self.outcome(graphs);
 
-        if size == Size::Large {
+        if size == Size::Large && root {
             let mut rows = vec![String::new()];
             for y in 0..LOGO_ROWS {
                 let mut line = c.line();
@@ -121,174 +65,193 @@ impl Frame<'_> {
                 logo(&mut line, y, self.motion());
                 line.spaces(4);
                 match y {
-                    0 => line.sides(&state, title),
-                    1 => line.sides(crew, place),
-                    3 => job(&mut line),
-                    4 => bar(&mut line),
+                    0 => line.sides(&state, place),
+                    2 => self.scale(&mut line, graphs, 0),
+                    4 => list(&mut line, &facts),
                     _ => {}
                 }
                 rows.push(line.finish());
             }
-            rows.push(String::new());
+            rows.extend([String::new(), String::new()]);
             return rows;
         }
 
-        let mut first = c.line();
-        first.spaces(2);
-        first.sides(&state, |line| {
-            title(line);
-            line.spaces(4);
-            if plan.queue.is_some() {
-                place(line);
-            } else {
-                job(line);
-            }
-        });
-
-        let mut rows = vec![first.finish()];
-        if plan.queue.is_some() {
-            let mut counts = c.line();
-            counts.spaces(2);
-            job(&mut counts);
-            rows.push(counts.finish());
-        } else if size == Size::Medium {
-            let mut second = c.line();
-            second.spaces(2);
-            second.sides(crew, place);
-            rows.push(second.finish());
-        }
-
-        let mut third = c.line();
-        third.spaces(2);
-        if plan.queue.is_some() {
-            third.sides(crew, bar);
-        } else {
-            bar(&mut third);
-        }
-        rows.push(third.finish());
-
-        if c.height >= 16 {
+        let mut rows = Vec::new();
+        if size != Size::Small {
             rows.push(String::new());
         }
+        let mut first = c.line();
+        first.spaces(2);
+        first.sides(&state, place);
+        rows.push(first.finish());
+        if root {
+            let mut second = c.line();
+            second.spaces(2);
+            let wanted = facts.iter().map(|(_, text)| text.width() + 3).sum();
+            self.scale(&mut second, graphs, wanted);
+            second.spaces(3);
+            list(&mut second, &facts);
+            rows.push(second.finish());
+        }
+        rows.push(String::new());
         rows
     }
 
-    // One segment per step in graph order, so a glance shows where the run
-    // stands and where it stopped. Long runs fall back to a continuous scale.
-    pub(super) fn bar(&self, line: &mut Line, steps: &[String], compact: bool) {
-        let counts = self.s.step_counts(steps);
-        let total = counts.total;
+    // A closed queue leaves its size in Git, an open one its unfinished tasks.
+    fn outcome(&self, graphs: &[Graph]) -> Vec<(&'static str, String)> {
+        let result = self.status.git_result.as_ref();
+        if let Some(r) = result.filter(|r| self.s.closed() && r.result_sha.is_some()) {
+            let v = &r.comparison;
+            let mut facts = Vec::new();
+            if let (Some(files), Some(added), Some(removed)) =
+                (v.files_changed, v.additions, v.deletions)
+            {
+                facts.push((MUTED, format!("Файлов {files}")));
+                facts.push((GREEN, format!("+{added}")));
+                facts.push((RED, format!("−{removed}")));
+            }
+            if r.partial {
+                facts.push((GOLD, "Частичный результат".into()));
+            }
+            return facts;
+        }
+        if graphs.len() > 1 {
+            self.facts(graphs)
+        } else {
+            Vec::new()
+        }
+    }
+
+    // A queue is measured in tasks, a single workflow in steps. The numbers
+    // always stay, the scale takes the room that is left.
+    fn scale(&self, line: &mut Line, graphs: &[Graph], reserve: usize) {
+        let (inks, done, one, many) = match graphs {
+            [] => return,
+            [graph] => {
+                let done = self.s.step_counts(&graph.steps).ready();
+                (self.inks(&graph.steps), done, "шага", "шагов")
+            }
+            _ => {
+                let kinds = (0..graphs.len()).map(|i| self.task_kind(&graphs[i], i));
+                let done = kinds.clone().filter(|k| *k == Kind::Completed).count();
+                let ink = |kind| match kind {
+                    Kind::Waiting => FAINT,
+                    kind => progress(kind).0,
+                };
+                (kinds.map(ink).collect(), done, "задачи", "задач")
+            }
+        };
+        let total = inks.len();
         if total == 0 {
             line.put(MUTED, "Нет шагов");
             return;
         }
-        let done = counts.ready();
-        let count = if compact {
-            format!("/{total}")
-        } else {
-            format!(" из {total} {}", steps_word(total))
-        };
-        let gap = if compact { 1 } else { 3 };
-        let width = line
-            .left
-            .saturating_sub(done.to_string().width() + count.width() + gap)
-            .min(44);
 
-        let ink = |id: &str| match self.s.state.status(id) {
-            None | Some(Status::Waiting) => FAINT,
-            _ => state(self.s, id, self.live, 0).0,
-        };
-        if width >= 8 && total > 0 {
-            let seg = (width + 1) / total;
-            if seg >= 3 || compact && seg >= 2 {
-                for (i, id) in steps.iter().enumerate() {
-                    if i > 0 {
-                        line.spaces(1);
-                    }
-                    let tone = ink(id);
-                    if tone == ORANGE && self.live {
-                        // A light spark runs through the segments in progress.
-                        let at = self.tick / 2 % (seg + 3);
-                        for x in 0..seg - 1 {
-                            line.put(if x == at { "38;5;221" } else { ORANGE }, "━");
-                        }
-                    } else {
-                        line.put(tone, &"━".repeat(seg - 1));
-                    }
-                }
-            } else {
-                let mut x = 0;
-                while x < width {
-                    let tone = ink(&steps[x * total / width]);
-                    let start = x;
-                    while x < width && ink(&steps[x * total / width]) == tone {
-                        x += 1;
-                    }
-                    line.put(tone, &"━".repeat(x - start));
-                }
-            }
-            line.spaces(gap);
-        } else if width >= 8 {
-            line.put(FAINT, &"━".repeat(width));
-            line.spaces(gap);
+        let count = format!(" из {total} {}", out_of(total, one, many));
+        let digits = done.to_string();
+        let room = line
+            .left
+            .saturating_sub(digits.width() + count.width() + 3 + reserve);
+        let width = room.min((2 * total - 1).max(44));
+        if width >= 12 {
+            self.segments(line, &inks, width);
+            line.spaces(3);
         }
-        line.put(BOLD, &done.to_string());
+        line.put(BOLD, &digits);
         line.put(MUTED, &count);
     }
 
-    fn tabs(&self, ui: &Browser) -> Vec<String> {
-        let c = self.canvas;
-        let mut names = c.line();
-        let mut under = c.line();
-        names.spaces(2);
-        under.spaces(2);
-
-        let requests = self.status.counts.requests;
-        let count = if requests > 0 {
-            format!(" {requests}")
-        } else {
-            String::new()
+    fn inks(&self, steps: &[String]) -> Vec<&'static str> {
+        let ink = |id: &String| match self.s.state.status(id) {
+            None | Some(Status::Waiting | Status::Held { .. }) => FAINT,
+            _ => state(self.s, id, self.live, 0).0,
         };
-        let badge = |key| if key == b'?' { count.as_str() } else { "" };
-        let width = |key, name: &str| 2 + name.width() + badge(key).width();
+        steps.iter().map(ink).collect()
+    }
 
-        // Keep the active tab visible even when the strip is wider than the terminal.
-        let tabs = ui.tabs();
-        let mut visible = tabs.as_slice();
-        let mut used = 0;
-        for &(key, name, current) in &tabs {
-            used += width(key, name) + 4;
-            if current {
-                while used > names.left && !visible[0].2 {
-                    used -= width(visible[0].0, visible[0].1) + 4;
-                    visible = &visible[1..];
+    pub(super) fn meter(&self, line: &mut Line, steps: &[String]) {
+        let width = super::queue::meter_width(steps.len()).min(line.left);
+        self.segments(line, &self.inks(steps), width);
+    }
+
+    // One segment per item in display order, so a glance shows where the run
+    // stands and where it stopped. Long runs fall back to a continuous scale.
+    // A thin line is what lies ahead, even without colour.
+    fn segments(&self, line: &mut Line, inks: &[&'static str], width: usize) {
+        let color = self.canvas.color;
+        let dash = |line: &mut Line, tone: &str, count: usize| {
+            let glyph = match tone {
+                FAINT => "─",
+                ORANGE | GOLD | RED if !color => "╍",
+                _ => "━",
+            };
+            line.put(tone, &glyph.repeat(count));
+        };
+
+        let total = inks.len();
+        let seg = (width + 1).checked_div(total).unwrap_or_default();
+        if seg >= 2 {
+            for (i, &tone) in inks.iter().enumerate() {
+                if i > 0 {
+                    line.spaces(1);
                 }
-                break;
+                // A light spark runs through the segments in progress.
+                let spark = (tone == ORANGE && self.live && color)
+                    .then(|| self.tick / 2 % (seg + 3))
+                    .filter(|at| *at < seg - 1);
+                match spark {
+                    Some(at) => {
+                        dash(line, tone, at);
+                        dash(line, SPARK, 1);
+                        dash(line, tone, seg - 2 - at);
+                    }
+                    None => dash(line, tone, seg - 1),
+                }
             }
+            return;
         }
 
-        for &(key, name, current) in visible {
-            let width = width(key, name);
-            if names.left < width && !current {
-                break;
+        let mut x = 0;
+        while x < width && total > 0 {
+            let tone = inks[x * total / width];
+            let start = x;
+            while x < width && inks[x * total / width] == tone {
+                x += 1;
             }
-            let badge = badge(key);
-            let key = if key == b'\r' { '↵' } else { char::from(key) }.to_string();
-            names.put(if current { STRONG } else { FAINT }, &key);
-            names.spaces(1);
-            names.put(if current { BOLD } else { MUTED }, name);
-            names.put(GOLD, badge);
-            names.spaces(4);
-            if current {
-                under.put(ORANGE, &"━".repeat(width));
-            } else {
-                under.put(FAINT, &"─".repeat(width));
-            }
-            under.put(FAINT, "────");
+            dash(line, tone, x - start);
         }
-        under.put(FAINT, &"─".repeat(under.left));
+    }
 
-        vec![names.finish(), under.finish(), String::new()]
+    // The way down from the queue to this page, with its state on the right.
+    pub(super) fn trail(
+        &self,
+        graph: Option<&Graph>,
+        step: Option<&str>,
+        right: &[(&str, &str)],
+    ) -> String {
+        let mut line = self.canvas.line();
+        line.spaces(2);
+        line.sides(right, |line| {
+            if let Some(graph) = graph.filter(|_| self.s.plan.queue.is_some()) {
+                line.put(MUTED, &graph.key);
+                line.spaces(2);
+                line.put(if step.is_none() { BOLD } else { PLAIN }, &graph.title);
+                if step.is_some() {
+                    line.put(FAINT, "  ›  ");
+                }
+            }
+            line.put(BOLD, step.unwrap_or_default());
+        });
+        line.finish()
+    }
+}
+
+fn list(line: &mut Line, facts: &[(&'static str, String)]) {
+    for (i, (tone, text)) in facts.iter().enumerate() {
+        if i > 0 {
+            line.spaces(3);
+        }
+        line.put(tone, text);
     }
 }
 
@@ -311,13 +274,12 @@ impl Size {
     }
 }
 
-const GAP: usize = 4;
+const GAP: usize = 3;
 
 struct Columns {
     rails: usize,
     name: usize,
     actor: usize,
-    status: usize,
     time: usize,
 }
 
@@ -328,35 +290,31 @@ impl Columns {
         let width = frame.canvas.width;
         let mut name = 0;
         let mut actors = 0;
+        let mut time = 0;
         for row in &graph.rows {
             let (depth, text) = short(s, &row.id, frame.heading);
             let mut used = 2 * depth + text.width();
-            if s.plan.nodes[&row.id].check {
-                used += 2;
-            }
             if let Some(flow) = workflow(s, &row.id) {
-                used += 2 + 5 + flow.width();
+                used += 2 + 2 + flow.width();
             }
             name = name.max(used);
             actors = actors.max(actor(s, &row.id, false).width());
+            time = time.max(frame.time(&row.id).width());
         }
 
         let mut columns = Self {
             rails: graph.width.clamp(1, (width / 5).max(1)),
-            name: name.clamp(18, 40),
-            actor: actors.clamp(16, 28),
-            status: 12,
-            time: 7,
+            name: name.clamp(8, 40),
+            actor: actors.clamp(3, 24),
+            time,
         };
         while columns.total() > width {
-            if columns.actor > 12 {
-                columns.actor -= 1;
-            } else if columns.name > 12 {
+            if columns.name > 16 {
                 columns.name -= 1;
+            } else if columns.actor > 8 {
+                columns.actor -= 1;
             } else if columns.time > 0 {
                 columns.time = 0;
-            } else if columns.status > 0 {
-                columns.status = 0;
             } else if columns.actor > 0 {
                 columns.actor = 0;
             } else if columns.name > 1 {
@@ -370,31 +328,12 @@ impl Columns {
 
     fn total(&self) -> usize {
         let gap = |n: usize| if n > 0 { n + GAP } else { 0 };
-        4 + self.rails + 2 + self.name + gap(self.actor) + gap(self.status) + gap(self.time)
-    }
-
-    fn titles(&self, c: Canvas) -> String {
-        let mut line = c.line();
-        line.spaces(4 + self.rails + 2);
-        line.column(self.name, FAINT, "ШАГ");
-        if self.actor > 0 {
-            line.spaces(GAP);
-            line.column(self.actor, FAINT, "ИСПОЛНИТЕЛЬ");
-        }
-        if self.status > 0 {
-            line.spaces(GAP);
-            line.column(self.status, FAINT, "СОСТОЯНИЕ");
-        }
-        if self.time > 0 {
-            line.spaces(GAP);
-            line.right(FAINT, "ВРЕМЯ");
-        }
-        line.finish()
+        2 + self.rails + 2 + self.name + gap(self.actor) + gap(self.time)
     }
 
     fn connector(&self, c: Canvas, text: &str) -> String {
         let mut line = c.line();
-        line.spaces(4);
+        line.spaces(2);
         line.column(self.rails, FAINT, text);
         line.finish()
     }
@@ -404,13 +343,10 @@ impl Columns {
         let id = row.id.as_str();
         let selected = id == ui.selected;
         let (tone, mark, status) = state(s, id, frame.live, frame.tick);
-        let quiet = tone == MUTED;
         let busy = matches!(tone, ORANGE | GOLD | RED);
 
         let mut line = frame.canvas.line();
-        line.spaces(2);
-        line.put(STRONG, if selected { "›" } else { " " });
-        line.spaces(1);
+        line.put(STRONG, if selected { "› " } else { "  " });
 
         let start = row.lane * 2;
         if start < self.rails {
@@ -425,57 +361,45 @@ impl Columns {
         line.spaces(2);
 
         let (depth, name) = short(s, id, frame.heading);
-        let style = if selected {
-            BOLD
-        } else if quiet {
-            MUTED
-        } else {
-            PLAIN
+        let style = match (selected, busy) {
+            (true, _) => BOLD,
+            (_, true) => PLAIN,
+            _ => MUTED,
         };
         line.cell(self.name, |cell| {
             cell.spaces(2 * depth);
             if s.plan.is_call(id) {
-                cell.put(
-                    MUTED,
-                    if ui.folded.contains(id) {
-                        "▸ "
-                    } else {
-                        "▾ "
-                    },
-                );
+                let folded = ui.folded.contains(id);
+                cell.put(MUTED, if folded { "▸ " } else { "▾ " });
             }
             cell.put(style, &name);
-            if s.plan.nodes[id].check {
-                cell.put(BLUE, " ◇");
-            }
             if let Some(flow) = workflow(s, id) {
-                cell.put(FAINT, "  ·  ");
-                cell.put(MUTED, flow);
+                cell.spaces(2);
+                cell.put(FAINT, flow);
             }
         });
 
         if self.actor > 0 {
-            let who = actor(s, id, false);
-            let focus = busy || selected && !quiet;
             line.spaces(GAP);
-            let working = (tone == ORANGE).then_some(frame.tick);
-            line.cell(self.actor, |cell| who.put(cell, focus, working));
-        }
-        if self.status > 0 {
-            line.spaces(GAP);
-            line.column(self.status, tone, status);
+            line.cell(self.actor, |cell| {
+                if !s.plan.is_call(id) {
+                    let working = (tone == ORANGE).then_some(frame.tick);
+                    actor(s, id, false).put(cell, busy, working);
+                }
+            });
         }
         if self.time > 0 {
-            let clock = frame.time(id);
-            let style = if tone == ORANGE {
-                PLAIN
-            } else if selected && !quiet {
-                BOLD
-            } else {
-                MUTED
-            };
             line.spaces(GAP);
-            line.right(style, &clock);
+            line.column(self.time, if busy { PLAIN } else { MUTED }, &frame.time(id));
+        }
+
+        // The icons tell the routine states. Words are for what needs a person.
+        let repairs = frame.status.counts.repairs.get(id).copied();
+        line.spaces(GAP);
+        if matches!(tone, GOLD | RED) {
+            line.put(tone, status);
+        } else if let Some(n) = repairs.filter(|n| *n > 0) {
+            line.put(MUTED, &format!("доработка {n}"));
         }
         line.finish()
     }
@@ -535,9 +459,9 @@ impl Browser {
             line.put(color, mark);
             line.spaces(2);
             line.column(names, PLAIN, &label(s, id, heading));
-            line.spaces(GAP);
+            line.spaces(4);
             line.cell(actors, |cell| actor(s, id, false).put(cell, false, None));
-            line.spaces(GAP);
+            line.spaces(4);
             line.put(MUTED, &step_time(durations.get(*id), false));
             lines.push(line.finish().trim_end().to_owned());
         }
@@ -548,6 +472,7 @@ impl Browser {
     }
 
     pub(super) fn focus(&mut self, s: &Session, status: &crate::app::view::Summary) {
+        self.locate(status);
         if let Some(graph) = self.graphs.get(self.task) {
             let contains = |id: &str| graph.rows.iter().any(|r| r.id == id);
             if self.follow || !contains(&self.selected) {
@@ -567,8 +492,11 @@ impl Browser {
                         graph
                             .rows
                             .iter()
-                            .rev()
-                            .find(|r| s.state.latest(&r.id).is_some())
+                            .filter(|r| s.state.latest(&r.id).is_some())
+                            .max_by_key(|r| {
+                                let step = &s.plan.definitions[&s.plan.nodes[&r.id].uses];
+                                !matches!(step.operation, Operation::Local)
+                            })
                             .map(|r| r.id.as_str())
                     })
                     .or_else(|| graph.rows.first().map(|r| r.id.as_str()));
@@ -593,105 +521,91 @@ impl Browser {
         let now = crate::app::now().map_err(crate::app::Error::Runtime)?;
         let time = s.observed_time(live, now);
         let status = s.summary(id, live, now);
-        let heading = self
-            .graphs
-            .get(self.task)
-            .filter(|_| self.revision.is_some() && matches!(self.page, Page::Graph | Page::Details))
-            .map(|g| g.id.clone());
+        self.focus(s, &status);
+
+        let root = matches!(self.page, Page::Queue | Page::Graph);
+        let task = self.graphs.get(self.task).map(|g| g.id.clone());
+        let heading = task
+            .clone()
+            .filter(|_| self.revision.is_some() && !matches!(self.page, Page::Queue));
+        let mut voices = std::mem::take(&mut self.voices);
+        voices.poll(
+            s,
+            id,
+            live && root,
+            task.as_deref().unwrap_or_default(),
+            open,
+        );
+
         let frame = Frame {
             s,
             canvas: c,
             live,
             tick,
             now,
-            elapsed: elapsed(status.duration_ms.get().copied().unwrap_or_default()),
+            // The clock stands still while no driver works.
+            elapsed: elapsed(status.started_at.get().map_or(0, |start| {
+                let end = if live { now } else { s.time() };
+                end.saturating_sub(*start)
+            })),
             writable: self.writable,
             status,
             durations: s.durations(time),
             heading: heading.as_deref(),
+            voices: &voices,
         };
 
-        self.focus(s, &frame.status);
-
-        let size = match (Size::of(c), &self.page) {
-            (Size::Large, Page::Session(_)) => Size::Medium,
-            (size, _) => size,
-        };
-        // Small screens keep the graph and drop the tabs: the page title and
-        // the keys below still tell where the user is.
-        let mut lines = frame.header(self.role, &self.graphs, size);
-        if size != Size::Small {
-            lines.extend(frame.tabs(self));
-        }
+        let mut lines = frame.header(&self.graphs, Size::of(c), root);
         let footer = self.footer(&frame, c.height >= 16);
-
-        if heading.is_some() {
-            lines.push(frame.task_heading(&self.graphs[self.task], self.task));
-        }
         let space = c.height.saturating_sub(lines.len() + footer.len());
-        let mut body = if matches!(self.page, Page::Queue) {
-            self.queue_lines(&frame, space)
-        } else if matches!(self.page, Page::Graph) {
-            self.graph_lines(&frame, space)
-        } else if let Page::Session(view) = &mut self.page {
-            view.render(&frame, space, id, open, &self.selected, &mut self.scroll)
-        } else {
-            let (title, note, rows) = self.page_rows(&frame, open);
-            let count = space.saturating_sub(2);
-            self.scroll = self.scroll.min(rows.len().saturating_sub(count));
-
-            let mut head = c.line();
-            head.spaces(2);
-            let range = if rows.len() > count {
-                format!(
-                    "{}–{} из {}",
-                    self.scroll + 1,
-                    self.scroll + count,
-                    rows.len()
-                )
-            } else {
-                String::new()
-            };
-            let tone = if matches!(self.page, Page::Error(_)) {
-                RED
-            } else {
-                BOLD
-            };
-            head.sides(&[(FAINT, &range)], |line| {
-                line.put(tone, &title);
-                if !note.is_empty() {
-                    line.put(FAINT, "  ·  ");
-                    line.put(MUTED, &note);
-                }
-            });
-
-            let mut body = vec![head.finish(), String::new()];
-            body.extend(rows.into_iter().skip(self.scroll).take(count));
-            body
+        let mut body = match &mut self.page {
+            Page::Queue => self.queue_lines(&frame, space),
+            Page::Graph => self.graph_lines(&frame, space),
+            Page::Session(view) => {
+                let graph = self.graphs.get(self.task);
+                view.render(&frame, space, open, graph, &self.selected, &mut self.scroll)
+            }
+            _ => self.text_lines(&frame, space),
         };
         body.resize(space, String::new());
         lines.extend(body);
         lines.extend(footer);
         lines.truncate(c.height);
+        self.voices = voices;
         Ok(lines)
+    }
+
+    fn text_lines(&mut self, frame: &Frame, height: usize) -> Vec<String> {
+        let (head, rows) = self.page_rows(frame);
+        let count = height.saturating_sub(2);
+        self.scroll = self.scroll.min(rows.len().saturating_sub(count));
+
+        let mut body = vec![head, String::new()];
+        body.extend(rows.into_iter().skip(self.scroll).take(count));
+        body
     }
 
     fn graph_lines(&mut self, frame: &Frame, height: usize) -> Vec<String> {
         let c = frame.canvas;
         let graph = &self.graphs[self.task];
         let columns = Columns::layout(frame, graph);
-        let panel = if height >= 16 {
-            5
-        } else if height >= 10 {
-            3
-        } else {
-            0
-        };
-
         let mut lines = Vec::new();
-        if height >= 8 {
-            lines.push(columns.titles(c));
+        if frame.s.plan.queue.is_some() {
+            let counts = frame.s.step_counts(&graph.steps);
+            let word = out_of(counts.total, "шага", "шагов");
+            let count = format!("{} из {} {word}", counts.ready(), counts.total);
+            lines.push(frame.trail(Some(graph), None, &[(MUTED, &count)]));
+            if height >= 10 {
+                lines.push(String::new());
+            }
         }
+
+        let limit = match height {
+            0..=9 => 0,
+            10..=15 => 2,
+            _ => 4,
+        };
+        let panel = if limit > 0 { limit + 3 } else { 0 };
         let count = height.saturating_sub(lines.len() + panel);
         let compact = count < (graph.rows.len() * 2).saturating_sub(1);
         let mut rows = Vec::new();
@@ -722,9 +636,10 @@ impl Browser {
 
         let Some((selected, index)) = focus else {
             let mut line = c.line();
-            line.spaces(4);
+            line.spaces(2);
             line.put(MUTED, "В графе пока нет шагов");
-            return vec![String::new(), line.finish()];
+            lines.push(line.finish());
+            return lines;
         };
 
         self.scroll = self
@@ -732,144 +647,96 @@ impl Browser {
             .min(index)
             .max((index + 1).saturating_sub(count))
             .min(rows.len().saturating_sub(count));
+        let hidden = rows.len() > count;
         lines.extend(rows.into_iter().skip(self.scroll).take(count));
-        // The selected step stays close to the graph on tall screens.
-        let gap = (lines.len() + 2).min(height - panel);
-        lines.resize(gap, String::new());
 
         if panel > 0 {
-            let position = graph
-                .rows
-                .iter()
-                .position(|r| r.id == self.selected)
-                .unwrap();
-            let mut rule = c.line();
-            rule.spaces(2);
-            if compact {
-                rule.put(FAINT, &format!("{} / {}  ", position + 1, graph.rows.len()));
-            }
-            rule.put(FAINT, &"─".repeat(rule.left));
-            lines.push(rule.finish());
-            if panel == 5 {
-                lines.push(String::new());
-            }
-            lines.extend(self.panel(frame, selected, panel == 5));
+            let id = selected.id.as_str();
+            let (tone, _, status) = state(frame.s, id, frame.live, frame.tick);
+            let at = graph.rows.iter().position(|r| r.id == id).unwrap() + 1;
+            let place = if hidden {
+                format!("{at} из {}", graph.rows.len())
+            } else {
+                String::new()
+            };
+            lines.push(String::new());
+            lines.push(frame.rule(&place, |line| {
+                line.put(BOLD, &label(frame.s, id, frame.heading));
+                line.spaces(3);
+                line.put(tone, status);
+            }));
+            lines.push(String::new());
+            lines.extend(self.panel(frame, selected, limit));
         }
         lines
     }
 
-    // The selected step: what it is, who does it, why it waits and what
-    // comes next. Full logs stay on the details page.
-    fn panel(&self, frame: &Frame, row: &Row, full: bool) -> Vec<String> {
+    // What the selected step is for, then its latest news or what it waits
+    // for. Its place in the graph is already on the screen.
+    fn panel(&self, frame: &Frame, row: &Row, height: usize) -> Vec<String> {
         let s = frame.s;
         let c = frame.canvas;
         let id = row.id.as_str();
-        let step = &s.plan.nodes[id];
-        let def = &s.plan.definitions[&step.uses];
-        let (tone, mark, status) = state(s, id, frame.live, frame.tick);
-        let group = s.plan.is_call(id);
+        let definition = &s.plan.definitions[&s.plan.nodes[id].uses];
+        let (tone, ..) = state(s, id, frame.live, frame.tick);
+        let clip = |text: &str, style, limit| super::queue::clipped(text, style, c, limit);
 
-        let mut title = c.line();
-        title.spaces(2);
-        let state = format!("{mark} {status}");
-        let clock = frame.time(id);
-        let mut right = vec![(tone, state.as_str())];
-        if !group && clock != "—" {
-            right.extend([(FAINT, "   "), (PLAIN, clock.as_str())]);
-        }
-        title.sides(&right, |line| {
-            line.put(BOLD, &label(s, id, frame.heading));
-            if let Some(flow) = workflow(s, id) {
-                line.put(FAINT, "  ·  ");
-                line.put(MUTED, flow);
-            }
-            if step.check {
-                line.put(BLUE, "   ◇ проверка");
-            }
-        });
-
-        let mut note = c.line();
-        note.spaces(2);
-        if let Some(q) = s
-            .state
-            .requests()
-            .values()
-            .find(|q| q.node_id == id && s.answerable())
-        {
-            note.put(GOLD, &format!("?  {}", q.message));
-        } else if let Some(wait) = frame.status.waits.get(id).and_then(|w| w.first()) {
-            note.put(MUTED, &frame.wait_text(wait));
-        } else if let Some(reason) = reason(s, id) {
-            note.put(tone, reason);
-        } else {
-            // The executor's last word follows what the step is for. Only an
-            // issued attempt can have one.
-            // Git reports service details that stay on the details page.
-            let local = matches!(def.operation, Operation::Local);
-            let message = (s.state.latest(id).is_some() && !local)
-                .then(|| s.inspect_at(id, frame.run(), frame.live, frame.now).ok())
-                .flatten()
-                .and_then(|data| data.nodes[id].message.clone());
-            match (def.description.as_deref(), message.as_deref()) {
-                (Some(text), Some(message)) => {
-                    note.put(PLAIN, text);
-                    note.put(FAINT, "   →   ");
-                    note.put(MUTED, message);
-                }
-                (Some(text), None) | (None, Some(text)) => note.put(PLAIN, text),
-                (None, None) => note.put(MUTED, &step.uses),
-            }
-        }
-
-        let mut links = c.line();
-        links.spaces(2);
-        let names = |ids: &[String]| {
-            ids.iter()
-                .map(|id| label(s, id, frame.heading))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if group {
+        if s.plan.is_call(id) {
             let inner = s
                 .plan
                 .nodes
                 .values()
-                .filter(|n| n.parent.as_deref() == Some(id))
-                .count();
-            links.put(MUTED, "Шагов внутри  ");
-            links.put(PLAIN, &inner.to_string());
-            links.put(FAINT, "   ·   ");
-            links.put(MUTED, crate::cli::keys::GROUP.0);
-            links.spaces(1);
-            links.put(
-                MUTED,
-                if self.folded.contains(id) {
-                    "раскрыть"
-                } else {
-                    "свернуть"
-                },
-            );
-        } else {
-            let who = actor(s, id, true);
-            links.put(MUTED, "Исполнитель  ");
-            who.put(&mut links, true, (tone == ORANGE).then_some(frame.tick));
-        }
-        if !row.incoming.is_empty() {
-            links.put(MUTED, "      После  ");
-            links.put(PLAIN, &names(&row.incoming));
-        }
-        if !row.outgoing.is_empty() {
-            links.put(MUTED, "      Далее  ");
-            links.put(PLAIN, &names(&row.outgoing));
+                .filter(|n| n.parent.as_deref() == Some(id));
+            return clip(&format!("Шагов внутри: {}", inner.count()), MUTED, 1);
         }
 
-        if full {
-            vec![title.finish(), note.finish(), links.finish()]
+        let mut lines = match definition.description.as_deref() {
+            Some(text) if !text.trim().is_empty() => clip(text, MUTED, 1),
+            _ => clip(&actor(s, id, true).name, MUTED, 1),
+        };
+        let question = s
+            .state
+            .requests()
+            .values()
+            .find(|q| q.node_id == id && s.answerable());
+        // Git reports commits and trees. They stay in ap inspect.
+        let local = matches!(definition.operation, Operation::Local);
+        let (style, news) = if let Some(q) = question {
+            (PLAIN, Some(q.message.clone()))
+        } else if let Some(reason) = reason(s, id) {
+            (
+                if tone == MUTED { MUTED } else { PLAIN },
+                Some(reason.to_owned()),
+            )
+        } else if let Some(wait) = frame.status.waits.get(id).and_then(|w| w.first()) {
+            (MUTED, Some(frame.wait_text(wait, s.plan.job(id))))
+        } else if let Some(words) = frame.voices.latest(id) {
+            (PLAIN, Some(words))
+        } else if !local && s.state.latest(id).is_some() {
+            let data = s.inspect_at(id, frame.run(), frame.live, frame.now);
+            let message = data.ok().and_then(|d| d.nodes[id].message.clone());
+            (PLAIN, message.as_deref().and_then(super::voice::headline))
         } else {
-            vec![title.finish(), note.finish()]
+            (PLAIN, None)
+        };
+        if let Some(text) = news.filter(|text| !text.trim().is_empty()) {
+            if height > 2 {
+                lines.push(String::new());
+            }
+            lines.extend(clip(&text, style, height - lines.len()));
         }
+        if tone == ORANGE && lines.len() < height {
+            for (check, text) in notes(s, id) {
+                let check = label(s, check, frame.heading);
+                let text = super::voice::headline(text).unwrap_or_default();
+                lines.extend(clip(&format!("Замечания {check}   {text}"), MUTED, 1));
+            }
+            lines.truncate(height);
+        }
+        lines
     }
 
+    // News that the pages do not show themselves.
     fn notice(&self, frame: &Frame) -> Option<(&'static str, String)> {
         let s = frame.s;
         if self.role != ScreenMode::Watch && !s.state.begun() {
@@ -887,61 +754,65 @@ impl Browser {
             };
             return Some((GOLD, text));
         }
-        if frame.status.progress.request_id.is_some() && !matches!(self.page, Page::Question(_)) {
-            return Some((GOLD, "Нужен ответ  ·  нажмите ?".into()));
-        }
         if !frame.writable {
             return Some((MUTED, "Только чтение вне каталога проекта".into()));
         }
-        if !frame.live
-            && frame
-                .status
-                .progress
-                .node_id
-                .as_ref()
-                .is_some_and(|id| s.state.verifying(id))
+        if frame.live || s.closed() {
+            return None;
+        }
+        let verifying = |id: &String| s.state.verifying(id);
+        if frame
+            .status
+            .progress
+            .node_id
+            .as_ref()
+            .is_some_and(verifying)
             && let Some(args) = &frame.status.advice.next_step
         {
             return Some((GOLD, format!("После сверки → ap {}", args.join(" "))));
         }
-        if frame.kind() == Kind::Paused {
-            let text = if frame.live {
-                "Пауза  ·  p продолжить"
-            } else {
-                "Исполнитель отключён  ·  ap resume"
-            };
-            return Some((GOLD, text.into()));
-        }
-        if !frame.live && frame.queued() {
-            return Some((GOLD, "В очереди  ·  ap run для запуска".into()));
-        }
-        None
+        let text = if frame.queued() {
+            "Запустить → ap run"
+        } else if frame.status.counts.requests > 0 {
+            "После ответа → ap resume"
+        } else {
+            "Продолжить → ap resume"
+        };
+        Some((GOLD, text.into()))
     }
 
     fn footer(&self, frame: &Frame, gap: bool) -> Vec<String> {
+        use crate::cli::keys::*;
         let c = frame.canvas;
-        let s = frame.s;
         let mut line = c.line();
         line.spaces(2);
-        let mut lines = Vec::new();
 
-        use crate::cli::keys::*;
         if let Some(prompt) = &self.prompt {
+            let submit = if matches!(prompt, Prompt::Decision { .. }) {
+                " подтвердить   "
+            } else {
+                " отправить   "
+            };
             let keys = [
                 (BOLD, SUBMIT.0),
-                (MUTED, " отправить   "),
+                (MUTED, submit),
                 (BOLD, BACK.0),
                 (MUTED, " отмена"),
             ];
-            line.sides(&keys, |line| {
-                line.put(
-                    STRONG,
-                    if matches!(prompt, Prompt::Text(_)) {
-                        "Ответ  "
-                    } else {
-                        ": "
-                    },
-                );
+            // A narrow screen leaves more room to the answer itself.
+            let shown = if c.width < 60 { 2 } else { keys.len() };
+            line.sides(&keys[..shown], |line| {
+                match prompt {
+                    Prompt::Text(_) => line.put(STRONG, "Ответ  "),
+                    Prompt::Command(_) => line.put(STRONG, ":"),
+                    Prompt::Decision {
+                        approve, revision, ..
+                    } => {
+                        let verb = if *approve { APPROVE.1 } else { REJECT.1 };
+                        line.put(STRONG, &format!("{verb} версию {revision}?"));
+                        return;
+                    }
+                }
                 let text = String::from_utf8_lossy(&self.line);
                 let mut tail = text.as_ref();
                 while tail.width() + 2 > line.left && !tail.is_empty() {
@@ -950,212 +821,216 @@ impl Browser {
                 line.put(PLAIN, tail);
                 line.put(ORANGE, "▏");
             });
-        } else {
-            let mut keys = match &self.page {
-                Page::Queue if self.graphs.is_empty() => Vec::new(),
-                Page::Queue => vec![SELECT.hint(), OPEN.hint()],
-                Page::Plan { expanded } => vec![
-                    if *expanded {
-                        (PLAN_DETAILS.0, "Кратко")
-                    } else {
-                        PLAN_DETAILS.hint()
-                    },
-                    (SELECT.0, "Прокрутка"),
-                    BACK.hint(),
-                ],
-                Page::Graph => {
-                    let group = !self.selected.is_empty() && s.plan.is_call(&self.selected);
-                    let mut keys = vec![
-                        SELECT.hint(),
-                        if group { GROUP.hint() } else { SESSION.hint() },
-                        DETAILS.hint(),
-                    ];
-                    if frame.writable && !group {
-                        if s.state
-                            .requests()
-                            .values()
-                            .any(|q| q.node_id == self.selected)
-                        {
-                            keys.insert(0, (RETRY.0, "К вопросу"));
-                        } else if s.state.retryable(&s.plan, &self.selected).is_ok() {
-                            keys.insert(0, RETRY.hint());
-                        }
-                    }
-                    if s.plan.queue.is_some() {
-                        keys.push((BACK.0, "Очередь"));
-                    }
-                    keys
-                }
-                Page::Session(_) if s.state.latest(&self.selected).is_none() => {
-                    vec![(BACK.0, GRAPH.1), (SELECT.0, "Прокрутка"), DETAILS.hint()]
-                }
-                Page::Session(view) => {
-                    let mut keys = Vec::new();
-                    if let Some(expanded) = view.tools_expanded() {
-                        keys.push(if expanded {
-                            (TOOLS.0, "Свернуть")
-                        } else {
-                            TOOLS.hint()
-                        });
-                    }
-                    keys.extend([
-                        PREVIOUS.hint(),
-                        FOLLOW.hint(),
-                        (SELECT.0, "Прокрутка"),
-                        (BACK.0, GRAPH.1),
-                        DETAILS.hint(),
-                    ]);
-                    keys
-                }
-                Page::Question(Some(key)) => {
-                    let mut keys = match s.show(key) {
-                        Some(_) if !frame.writable => Vec::new(),
-                        Some(q)
-                            if matches!(
-                                q.request.kind,
-                                crate::app::RequestKind::Approval { .. }
-                            ) =>
-                        {
-                            vec![APPROVE.hint(), REJECT.hint()]
-                        }
-                        Some(_) => vec![REPLY.hint()],
-                        None => Vec::new(),
-                    };
-                    keys.extend([QUESTION.hint(), GRAPH.hint()]);
-                    keys
-                }
-                _ => vec![(SELECT.0, "Прокрутка"), BACK.hint()],
-            };
-            keys.push(TABS.hint());
-            if frame.writable && frame.live && s.answerable() {
-                keys.push(if s.state.paused() {
-                    (PAUSE.0, "Продолжить")
-                } else {
-                    PAUSE.hint()
-                });
-            }
-            keys.push(HELP.hint());
-            if frame.writable {
-                keys.push(COMMAND.hint());
-            }
-            if self.role != ScreenMode::Watch {
-                keys.push(STOP.hint());
-            }
-
-            let (leave, quit) = if self.role != ScreenMode::Watch {
-                DETACH.hint()
-            } else {
-                CLOSE.hint()
-            };
-            let mut notice = self.notice(frame);
-            if let Some((tone, text)) = &notice
-                && (text.contains('\n')
-                    || text.width() + 4 > line.left
-                    || gap && text.width() > line.left / 2)
+            let mut lines = vec![String::new()];
+            let add = String::from_utf8_lossy(&self.line);
+            if matches!(prompt, Prompt::Command(_))
+                && frame.s.state.begun()
+                && frame.s.plan.queue.is_some()
+                && add.split_whitespace().next() == Some("add")
             {
-                lines = pages::paint(&[Item::Text(tone, text.clone())], c);
-                if !gap {
-                    return lines;
-                }
-                notice = None;
+                let mut warning = c.line();
+                warning.put(GOLD, "  :add может сразу выдать работу без run");
+                lines = vec![warning.finish()];
             }
-
-            let reserve = notice.as_ref().map_or(0, |(_, text)| text.width() + 4);
-            let mut room = line.left.saturating_sub(reserve + quit.width() + 2);
-            let notice = notice.unwrap_or((PLAIN, String::new()));
-            line.sides(&[(notice.0, &notice.1)], |line| {
-                for (key, text) in keys {
-                    let width = key.width() + text.width() + 4;
-                    if width > room {
-                        continue;
-                    }
-                    room -= width;
-                    line.put(BOLD, key);
-                    line.put(MUTED, &format!(" {text}"));
-                    line.spaces(3);
-                }
-                line.put(BOLD, leave);
-                line.put(MUTED, &format!(" {quit}"));
-            });
+            lines.push(line.finish());
+            return lines;
         }
 
-        if matches!(self.prompt, Some(Prompt::Command(_)))
-            && s.state.begun()
-            && s.plan.queue.is_some()
-            && String::from_utf8_lossy(&self.line)
-                .split_whitespace()
-                .next()
-                == Some("add")
+        let mut lines = Vec::new();
+        let mut last = Vec::new();
+        if self.role == ScreenMode::Watch {
+            last.push(CLOSE);
+        } else {
+            last.extend([STOP, DETACH]);
+        }
+        let mut room = line.left;
+        for key in &last {
+            room = room.saturating_sub(key.0.width() + key.1.width() + 4);
+        }
+
+        let mut notice = self.notice(frame);
+        if let Some((tone, text)) = &notice
+            && (text.contains('\n')
+                || text.width() + 4 > room
+                || gap && text.width() > line.left / 2)
         {
-            let mut warning = c.line();
-            warning.put(GOLD, "  :add может сразу выдать работу без run");
-            lines.push(warning.finish());
-        } else if gap && lines.is_empty() {
+            lines = pages::paint(&[Item::Text(tone, text.clone())], c);
+            if !gap {
+                return lines;
+            }
+            notice = None;
+        }
+        if let Some((_, text)) = &notice {
+            room = room.saturating_sub(text.width() + 2);
+        }
+
+        let (tone, text) = notice.unwrap_or((PLAIN, String::new()));
+        line.sides(&[(tone, &text)], |line| {
+            for (style, key, text) in self.keys(frame) {
+                let width = key.width() + text.width() + 4;
+                if width > room {
+                    continue;
+                }
+                room -= width;
+                line.put(style, key);
+                line.put(MUTED, &format!(" {text}"));
+                line.spaces(3);
+            }
+            for (i, key) in last.iter().enumerate() {
+                if i > 0 {
+                    line.spaces(3);
+                }
+                line.put(BOLD, key.0);
+                line.put(MUTED, &format!(" {}", key.1));
+            }
+        });
+        if gap {
             lines.push(String::new());
         }
         lines.push(line.finish());
         lines
     }
 
-    fn page_rows(&self, frame: &Frame, open: Open) -> (String, String, Vec<String>) {
+    // The keys that matter on this page, the most useful first. A narrow
+    // screen drops them from the end.
+    fn keys(&self, frame: &Frame) -> Vec<(&'static str, &'static str, &'static str)> {
+        use crate::app::RequestKind;
+        use crate::cli::keys::*;
         let s = frame.s;
-        let node = &self.selected;
-        let (title, note, items) = match &self.page {
+        let hint = |key: Key| (BOLD, key.0, key.1);
+        let scroll = (BOLD, SELECT.0, "Прокрутка");
+        let asked = frame.status.counts.requests > 0;
+        let mut keys = Vec::new();
+        if asked && !matches!(self.page, Page::Question(_)) {
+            keys.push((GOLD, QUESTION.0, QUESTION.1));
+        }
+
+        match &self.page {
+            Page::Queue if self.graphs.is_empty() => {}
+            Page::Queue => keys.extend([hint(SELECT), hint(OPEN)]),
+            Page::Graph => {
+                let step = &self.selected;
+                let group = !step.is_empty() && s.plan.is_call(step);
+                if frame.writable && !group && s.state.retryable(&s.plan, step).is_ok() {
+                    keys.push(hint(RETRY));
+                }
+                keys.extend([
+                    hint(SELECT),
+                    match group {
+                        true if self.folded.contains(step) => (BOLD, OPEN.0, "Раскрыть"),
+                        true => (BOLD, OPEN.0, "Свернуть"),
+                        false => hint(OPEN),
+                    },
+                ]);
+                if self.revision.is_some() {
+                    keys.push(hint(BACK));
+                }
+            }
+            Page::Session(view) => {
+                keys.push(hint(BACK));
+                match view.tools_expanded() {
+                    Some(true) => keys.push((BOLD, TOOLS.0, "Кратко")),
+                    Some(false) => keys.push(hint(TOOLS)),
+                    None => {}
+                }
+                keys.push(scroll);
+                if view.held() {
+                    keys.push(hint(FOLLOW));
+                }
+                if s.step(&self.selected).attempts.len() > 1 {
+                    keys.push(hint(PREVIOUS));
+                }
+            }
+            Page::Question(key) => {
+                let open = key.as_ref().and_then(|key| s.show(key));
+                match open.map(|q| q.request.kind) {
+                    Some(_) if !frame.writable => {}
+                    Some(RequestKind::Approval { .. }) => {
+                        keys.extend([hint(APPROVE), hint(REJECT)]);
+                    }
+                    Some(RequestKind::Question) => keys.push(hint(REPLY)),
+                    None => {}
+                }
+                if frame.status.counts.requests > 1 || asked && key.is_none() {
+                    keys.push((BOLD, QUESTION.0, "Следующий"));
+                }
+                keys.extend([hint(BACK), scroll]);
+            }
+            _ => keys.extend([hint(BACK), scroll]),
+        }
+        if matches!(self.page, Page::Queue | Page::Graph) {
+            if frame.writable && frame.live && s.answerable() {
+                keys.push(match s.state.paused() {
+                    true => (BOLD, PAUSE.0, "Продолжить"),
+                    false => hint(PAUSE),
+                });
+            }
+            keys.push(hint(HELP));
+        }
+        keys
+    }
+
+    fn page_rows(&self, frame: &Frame) -> (String, Vec<String>) {
+        use crate::cli::keys::{BACK, CONFIRM, SUBMIT};
+        let lines = |text: &str| -> Vec<Item> {
+            text.lines()
+                .map(|line| Item::Text(PLAIN, line.to_owned()))
+                .collect()
+        };
+        let confirm = |key: &str| format!("{key} подтвердить   {} отмена", BACK.0);
+        let (title, right, items) = match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
-            Page::Overview => ("Сводка".into(), String::new(), pages::overview(frame)),
             Page::Retry(p) => (
-                "Повтор агента".into(),
-                "Enter  подтвердить    Esc  отмена".into(),
-                crate::cli::observation::proposal(p, frame.status.run_id.as_deref().unwrap())
-                    .lines()
-                    .map(|line| Item::Text(PLAIN, line.to_owned()))
-                    .collect(),
+                "Повтор агента".to_owned(),
+                confirm(SUBMIT.0),
+                lines(&crate::cli::observation::proposal(
+                    p,
+                    frame.status.run_id.as_deref().unwrap(),
+                )),
             ),
-            Page::Preview(text, ..) => (
-                "Предпросмотр".into(),
-                format!(
-                    "{}  подтвердить    {}  отмена",
-                    crate::cli::keys::CONFIRM.0,
-                    crate::cli::keys::BACK.0
-                ),
-                text.lines()
-                    .map(|line| Item::Text(PLAIN, line.to_owned()))
-                    .collect(),
-            ),
+            Page::Preview(text, ..) => ("Предпросмотр".into(), confirm(CONFIRM.0), lines(text)),
             Page::Error(e) => (
                 "Ошибка".into(),
                 String::new(),
-                vec![
-                    Item::Text(PLAIN, e.clone()),
-                    Item::Gap,
-                    Item::Text(MUTED, format!("{}  назад", crate::cli::keys::BACK.0)),
-                ],
-            ),
-            Page::Plan { expanded } => {
-                let layout = self.plan.get_or_init(|| super::plan::Layout::new(s));
-                return super::plan::page(frame, layout, &self.graphs, node, *expanded);
-            }
-            Page::Details => (
-                label(s, node, frame.heading),
-                String::new(),
-                pages::details(frame, node, open).unwrap_or_else(|e| vec![Item::Text(RED, e)]),
+                vec![Item::Text(RED, e.clone())],
             ),
             Page::Help => (
                 "Клавиши".into(),
-                String::new(),
+                // A pinned run opens the screen of its own build.
+                concat!("Autopilot ", env!("CARGO_PKG_VERSION")).into(),
                 pages::help(
                     self.role != ScreenMode::Watch,
-                    s.plan.queue.is_some(),
+                    frame.s.plan.queue.is_some(),
                     frame.writable,
                 ),
             ),
-            Page::Question(Some(key)) => pages::question(frame, key),
             Page::Question(None) => (
                 "Вопросы".into(),
                 String::new(),
-                vec![Item::Text(MUTED, "Нет открытых запросов".into())],
+                vec![Item::Text(MUTED, "Открытых вопросов нет".into())],
             ),
+            Page::Question(Some(key)) => {
+                let (node, items) = pages::question(frame, key);
+                let graph = node.and_then(|node| {
+                    let job = frame.s.plan.job(node);
+                    self.graphs.iter().find(|g| g.id == job)
+                });
+                let step = node.map(|id| label(frame.s, id, graph.map(|g| g.id.as_str())));
+                let count = frame.status.counts.requests;
+                let right = if count > 1 {
+                    format!("Открытых вопросов {count}")
+                } else {
+                    String::new()
+                };
+                let head = frame.trail(
+                    graph,
+                    Some(step.as_deref().unwrap_or("Вопрос")),
+                    &[(MUTED, &right)],
+                );
+                return (head, pages::paint(&items, frame.canvas));
+            }
         };
-        (title, note, pages::paint(&items, frame.canvas))
+        let head = frame.trail(None, Some(&title), &[(MUTED, &right)]);
+        (head, pages::paint(&items, frame.canvas))
     }
 }

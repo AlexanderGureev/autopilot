@@ -135,7 +135,7 @@ def free(run_id):
     return unlocked(site.state / f"{run_id}.access")
 
 
-def watch(path, run_id, expected, columns=110):
+def watch(path, run_id, expected, columns=110, keys=b""):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
     process = subprocess.Popen([site.ap, "watch", "--run", run_id], cwd=path,
@@ -146,6 +146,8 @@ def watch(path, run_id, expected, columns=110):
     while expected.encode() not in seen:
         assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], seen
         seen += os.read(master, 16384)
+        os.write(master, keys)
+        keys = b""
     return process, master
 
 
@@ -712,7 +714,9 @@ def commit_receipt():
             db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?",
                        (changed, hashlib.sha256(changed.encode()).digest(), rid))
         failed, signals = check(child, 1)
-        assert failed["error"]["code"] == "storage" and b"Completed" not in signals
+        signals = signals.decode()
+        assert failed["error"]["code"] == "storage" and "Завершено" not in signals
+        assert "Шаг one работает дольше 1 с · hold · receipt-at-commit" in signals
         with sqlite3.connect(site.database) as db:
             assert db.execute("SELECT closed FROM runs WHERE id=?", (rid,)).fetchone() == (0,)
             db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?", (receipt, digest, rid))
@@ -809,7 +813,7 @@ inputs.question={value="SECRET?"}
 cd "$(dirname "$0")"
 echo "$*" >> approval-calls
 case "$*" in
-    *Completed*) while ! test -e allow-receiver; do /bin/sleep .02; done ;;
+    *Завершено*) while ! test -e allow-receiver; do /bin/sleep .02; done ;;
     *) if test -f hold-question; then exec /bin/sleep 30; fi ;;
 esac
 """)
@@ -818,7 +822,7 @@ esac
         (site.home / "hold-question").touch()
     driver = start(path, "run", "--workflow", "approve")
     try:
-        wait(lambda: calls.exists() and "Owner decision" in calls.read_text())
+        wait(lambda: calls.exists() and "Нужен ответ" in calls.read_text())
         if not live:
             check(driver, 3)
         saved = run(path, "status", "--workflow", "approve")
@@ -830,10 +834,10 @@ esac
         args = ("answer", q["requestId"], "--run", rid, "--approve")
         started = time.monotonic()
         result, lines = check(start(path, *args))
-        assert result["data"]["accepted"] and lines.count(b"Completed") == 1
+        assert result["data"]["accepted"] and lines.decode().count(f"Завершено · approve · {path.name}") == 1
         elapsed = time.monotonic() - started
         assert elapsed < 1.5, "answer waited for desktop"
-        wait(lambda: "Completed" in calls.read_text())
+        wait(lambda: "Завершено" in calls.read_text())
         def desktop():
             status = run(path, "status", "--run", rid)["data"]
             return next(n["delivery"]["status"] for n in status["notifications"]
@@ -844,7 +848,7 @@ esac
         wait(lambda: desktop() == "delivered")
         if live:
             check(driver)
-        assert calls.read_text().count("Completed") == 1 and "SECRET" not in calls.read_text()
+        assert calls.read_text().count("Завершено") == 1 and "SECRET" not in calls.read_text()
         print(f"Answer acknowledged with live={live} in {elapsed*1000:.1f} ms before receiver release")
     finally:
         release.touch()
@@ -887,7 +891,7 @@ def recovered_notification():
     assert (path / "actions").read_text() == "start\n"
     assert {n["channel"]: n["delivery"]["status"] for n in final["status"]["notifications"]} == {
         "desktop": "delivered", "terminal": "delivered"}
-    assert (site.home / "receiver.recovered").read_text().count("Completed") == 1
+    assert (site.home / "receiver.recovered").read_text().count("Завершено") == 1
 
 
 def receivers():
@@ -912,7 +916,7 @@ exec /bin/sleep 60
     receiver.chmod(0o755)
     calls = site.home / "receiver.calls"
     driver = start(path, "run", "--workflow", "block")
-    wait(lambda: calls.exists() and "Long running" in calls.read_text())
+    wait(lambda: calls.exists() and "работает дольше" in calls.read_text())
     pid = int(calls.read_text().split()[0])
     with sqlite3.connect(site.database, timeout=.2) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -930,7 +934,7 @@ exec /bin/sleep 60
     calls.unlink()
     (path / "ask").write_text((path / "ask").read_text().replace('continue?', 'SECRET?'))
     driver = start(path, "run", "--workflow", "ask")
-    wait(lambda: calls.exists() and "Owner decision" in calls.read_text())
+    wait(lambda: calls.exists() and "Нужен ответ" in calls.read_text())
     rid = run(path,"status","--workflow","ask")["runId"]
     question, = run(path, "inbox", "--run", rid)["data"]
     run(path, "answer", question["requestId"], "--run", rid, "--file", "-", data=b"continue")
@@ -938,10 +942,10 @@ exec /bin/sleep 60
     assert final["data"]["state"]["attempts"]["one"] == 2
     assert b"SECRET" not in stderr and "SECRET" not in calls.read_text()
     assert statuses(final["data"]["status"]) == {("desktop","unknown"),("terminal","delivered")}
-    before = calls.read_bytes()
-    assert before.count(b"Owner decision") == before.count(b"Completed") == 1
+    before = calls.read_text()
+    assert before.count("Нужен ответ") == before.count("Завершено") == 1
     run(path, "status", "--run", rid)
-    assert calls.read_bytes() == before
+    assert calls.read_text() == before
 
 
 def first_commit():
@@ -1068,14 +1072,14 @@ def direct():
     driver = start(path, "run", "--workflow", "block")
     wait(ready.exists)
     owner = run(path, "status")["runId"]
-    a, ma = watch(path, owner, old)
+    a, ma = watch(path, owner, old, keys=b"h")
     assert not free(owner)
     switch(new)
     assert run(path, "get")["data"].startswith("Autopilot " + new + "\n")
     build = run(path, "status", "--run", owner)["data"]["build"]
     assert build["version"] == old
     assert build["sha256"] == hashlib.sha256(old_path.read_bytes()).hexdigest()
-    b, mb = watch(path, owner, old)
+    b, mb = watch(path, owner, old, keys=b"h")
     assert run(path, "run", "--workflow", "block", code=3)["runId"] == owner
     assert run(path, "stop", "--abandon", code=2)["error"]["code"] == "invalid_request"
     os.write(ma,b"p")
@@ -1103,7 +1107,7 @@ def direct():
     assert first["state"] == "succeeded"
     other = site.state / current["runId"]
     folder = site.state / owner
-    observer, terminal = watch(path, owner, old)
+    observer, terminal = watch(path, owner, old, keys=b"h")
     folder.rename(root / "backup")
     other.rename(folder)
     assert observer.wait(timeout=10) == 1 and free(owner)
@@ -1676,7 +1680,7 @@ def history():
         assert cancelled["data"]["runs"] == cancelled["data"]["builds"] == []
         assert pending in text and before == snapshot()
 
-    a, ma = watch(path, one, old)
+    a, ma = watch(path, one, old, keys=b"h")
     assert not free(one)
     run(path, "clean", "--run", one, code=2)
     assert one in [r["runId"] for r in run(path, "clean", "--dry-run")["data"]["skipped"]]
@@ -1696,7 +1700,7 @@ def history():
     def changes():
         assert free(pending) and free(one) and free(queue)
         fresh.append(run(path, *direct)["runId"])
-        fresh.extend(watch(path, queue, new))
+        fresh.extend(watch(path, queue, new, keys=b"h"))
 
     result, text = prompt(path, b"yes\n", changes)
     fresh_id, watcher, terminal = fresh

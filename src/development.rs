@@ -90,7 +90,8 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
                 "Выполни request.inputs.prompt в request.workspace. Не меняй индекс и HEAD. При доработке учти request.repair.",
             ),
         ] {
-            let mut def = Definition::local(&[port], &[], "Автор в дереве задания", None);
+            let mut def =
+                Definition::local(&[port], &[], "Выполнить задачу в отдельном дереве", None);
             def.operation = Operation::Agent {
                 executor: implementation.executor.clone(),
                 settings: implementation.settings.clone(),
