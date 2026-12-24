@@ -1,28 +1,28 @@
 <!doctype html>
-<html lang="ru">
+<html lang="%{language}">
 <head>
   <meta charset="utf-8">
-  <title>Autopilot — баннер README</title>
+  <title>Autopilot — README banner</title>
   <style>
     @font-face {
       font-family: Onest;
-      src: url("../docs/assets/fonts/onest-latin-wght-normal.woff2") format("woff2");
+      src: url("%{root}assets/fonts/onest-latin-wght-normal.woff2") format("woff2");
       font-weight: 100 900;
     }
     @font-face {
       font-family: Onest;
-      src: url("../docs/assets/fonts/onest-cyrillic-wght-normal.woff2") format("woff2");
+      src: url("%{root}assets/fonts/onest-cyrillic-wght-normal.woff2") format("woff2");
       font-weight: 100 900;
       unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
     }
     @font-face {
       font-family: JetBrains;
-      src: url("../docs/assets/fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+      src: url("%{root}assets/fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
       font-weight: 100 800;
     }
     @font-face {
       font-family: JetBrains;
-      src: url("../docs/assets/fonts/jetbrains-mono-cyrillic-wght-normal.woff2") format("woff2");
+      src: url("%{root}assets/fonts/jetbrains-mono-cyrillic-wght-normal.woff2") format("woff2");
       font-weight: 100 800;
       unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
     }
@@ -129,17 +129,17 @@
       background: linear-gradient(90deg, var(--orange), #ff9a66) 0 100% / 100% 1.5px no-repeat;
     }
   </style>
-  <script src="../docs/factory.js"></script>
+  <script src="%{root}factory.js"></script>
 </head>
 <body>
   <div class="banner">
     <div class="scene"><canvas></canvas></div>
 
     <div class="copy">
-      <div class="brand"><img src="../docs/assets/logo.svg" alt="">Autopilot</div>
-      <p class="eyebrow">Локальный CLI · Публичная альфа</p>
-      <h1>Один граф.<br>Весь процесс<i>.</i></h1>
-      <p class="deck">Свяжите скрипты и&nbsp;ИИ‑агентов в&nbsp;TOML. Например, один агент исправит ошибку, другой <b class="word">проверит код</b>, а&nbsp;затем Autopilot запустит тесты.</p>
+      <div class="brand"><img src="%{root}assets/logo.svg" alt="">Autopilot</div>
+      <p class="eyebrow">{{Local CLI · Public alpha}}</p>
+      <h1>{{One graph.}}<br>{{Every step}}<i>.</i></h1>
+      <p class="deck">{{Connect scripts and AI&nbsp;agents in&nbsp;TOML. For example, one agent fixes a&nbsp;bug, another <b class="word">reviews the&nbsp;code</b>, and then Autopilot runs the&nbsp;tests.}}</p>
     </div>
   </div>
 

@@ -159,10 +159,10 @@ if (mkdir "leader") {
     let join = read(dir, id, "inspect", &["join"]);
     for phrase in [
         "join   WAITING",
-        "Выдано действий 0",
+        "Actions dispatched 0",
         "1:left:1",
         "1:right:1",
-        "автоматически",
+        "automatically",
         "/bin/echo joined",
     ] {
         assert!(join.contains(phrase), "{join}");
@@ -231,7 +231,7 @@ if (mkdir "leader") {
     assert_eq!(row["lastActivity"]["time"]["status"], "unknown");
     let summary = read(dir, id, "status", &[]);
     assert!(
-        summary.contains("stdout · неизвестно") && !summary.contains("partial"),
+        summary.contains("stdout · unknown") && !summary.contains("partial"),
         "{summary}"
     );
     assert_eq!(unmarked["cursor"], live["cursor"]);
@@ -252,8 +252,8 @@ if (mkdir "leader") {
     let paused = detail();
     assert_eq!(paused["mode"], "paused");
     let paused_text = read(dir, id, "status", &[]);
-    assert_eq!(paused_text.matches("Режим paused").count(), 1);
-    assert!(!paused_text.contains("Выдача остановлена"));
+    assert_eq!(paused_text.matches("Mode paused").count(), 1);
+    assert!(!paused_text.contains("Dispatch is stopped"));
     let waits = paused["nodes"]["join"]["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 2);
     assert_eq!(waits[0]["attemptId"], key);
@@ -265,7 +265,7 @@ if (mkdir "leader") {
             .len(),
         2
     );
-    assert!(!read(dir, id, "inspect", &["join"]).contains("автоматически"));
+    assert!(!read(dir, id, "inspect", &["join"]).contains("automatically"));
     dir.write("end", "");
     first.read_to_string(&mut line).unwrap();
     assert!(observer.wait().unwrap().success());
@@ -279,8 +279,8 @@ if (mkdir "leader") {
     let idle = read(dir, id, "status", &[]);
     assert!(
         idle.contains("join")
-            && idle.contains("ожидает выдачи")
-            && idle.matches("ведущего нет").count() == 1,
+            && idle.contains("waits for dispatch")
+            && idle.matches("no driver").count() == 1,
         "{idle}"
     );
     let mut appeared = String::new();
@@ -351,7 +351,7 @@ pub(super) fn flags(dir: &Sandbox) {
         assert!(
             dir.start(&text)
                 .wait(0)
-                .starts_with(&format!("Шаг {name}   FAILED"))
+                .starts_with(&format!("Step {name}   FAILED"))
         );
     }
     for args in [
@@ -545,7 +545,7 @@ pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) {
         if hidden_stderr { "notice" } else { "tool" }
     );
     dir.write("send-result", "");
-    while !text.contains("Длинная запись пропущена") {
+    while !text.contains("A long record was skipped") {
         assert_ne!(reader.read_line(&mut text).unwrap(), 0, "{text}");
     }
     let logs = |n| dir.cli(&["logs", "--attempt", key, "--run", id, "--tail", n], 0)["data"].take();
@@ -574,7 +574,7 @@ pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) {
         let recorded = serde_json::to_string(&batch).unwrap();
         assert_eq!(recorded.matches("ready in full").count(), 1, "{recorded}");
         assert!(!recorded.contains("hidden-"), "{recorded}");
-        assert!(recorded.contains("Длинная запись пропущена"));
+        assert!(recorded.contains("A long record was skipped"));
     }
     let entries = history.as_array().unwrap();
     assert!(

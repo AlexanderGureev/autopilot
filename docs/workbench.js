@@ -54,7 +54,7 @@ after = ["format"]
       maxParallel: 2,
       operations: article,
       critic: 'facts',
-      note: 'Год первого запуска указан неверно, проверьте источник.',
+      note: tr('The year of the first launch is wrong, check the source.'),
       source: `version = 1
 inputs = []
 outputs = {}
@@ -80,7 +80,7 @@ check = true
 id = "approve"
 uses = "project.approve@1"
 inputs.subject = { from = "write.draft" }
-inputs.question = { value = "Разрешить экспорт этой редакции?" }
+inputs.question = { value = "${tr('Allow this version to be exported?')}" }
 after = ["review", "facts"]
 
 [[nodes]]
@@ -100,9 +100,9 @@ inputs.document = { from = "approve.subject" }
         'project.report@1': { kind: 'agent', executor: 'codex', inputs: { topic: 'string' } }
       },
       critic: 'performance',
-      note: 'Цикл выделяет память на каждой итерации.',
+      note: tr('The loop allocates memory on every iteration.'),
       source: `version = 1
-description = "Две рецензии дерева до проверки, аудит кандидата до доставки"
+description = "Two reviews of the tree before the check, an audit of the candidate before delivery"
 inputs = ["spec"]
 
 [[nodes]]
@@ -527,7 +527,7 @@ commit = { from = "deliver.commit" }
 
     for (const snapshot of nodes.filter(node => node.uses === 'git.snapshot@1')) {
       const authors = (snapshot.after ?? []).filter(id => byId.get(id)?.maxRepairs !== undefined)
-      if (authors.length > 1) fail('Неоднозначный автор снимка', at(snapshot.index, 'after'))
+      if (authors.length > 1) fail(`${snapshot.id}: ambiguous repair authors ${authors[0]}, ${authors[1]}`, at(snapshot.index, 'after'))
       snapshot.author = authors[0]
       snapshot.budget = byId.get(snapshot.author)?.budget ?? 0
     }
@@ -593,12 +593,7 @@ commit = { from = "deliver.commit" }
     return { nodes, byId, edges, order, checksOf, outputs: doc.outputs ?? {} }
   }
 
-  function count(n, one, few, many) {
-    const tens = n % 100
-    const units = n % 10
-    const word = tens > 10 && tens < 20 ? many : units === 1 ? one : units > 1 && units < 5 ? few : many
-    return `${n} ${word}`
-  }
+  const steps = () => tr(['{n} step', '{n} steps'], { n: plan.nodes.length })
 
   function escape(text) {
     return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -708,8 +703,8 @@ commit = { from = "deliver.commit" }
     if (!error) render()
     if (sim.phase === 'idle') {
       log.innerHTML = error
-        ? '<li><span>—</span><b>граф</b><i class="bad">есть ошибка</i></li>'
-        : '<li><span>—</span><b>граф</b><i class="ok">✓ проверен</i></li>'
+        ? `<li><span>—</span><b>${tr('graph')}</b><i class="bad">${tr('has an error')}</i></li>`
+        : `<li><span>—</span><b>${tr('graph')}</b><i class="ok">✓ ${tr('checked')}</i></li>`
     }
     graph.classList.toggle('stale', !!error)
     runButton.disabled = !!error
@@ -766,9 +761,9 @@ commit = { from = "deliver.commit" }
 
   const kindLabel = op => ({
     agent: op.executor,
-    approval: 'вы',
-    command: 'команда',
-    external: 'программа',
+    approval: tr('you'),
+    command: tr('command'),
+    external: tr('program'),
     local: 'git'
   })[op.kind]
 
@@ -1042,7 +1037,7 @@ commit = { from = "deliver.commit" }
         state.state = 'asking'
         sim.phase = 'asking'
         sim.asking = node.id
-        note(node.id, '? ждёт вашего ответа', '', 'ask')
+        note(node.id, `? ${tr('waits for your answer')}`, '', 'ask')
         openAsk(node)
         sound('ask')
         continue
@@ -1064,7 +1059,7 @@ commit = { from = "deliver.commit" }
       state.length = length(node.op) * (state.round ? .75 : 1) * (.85 + ((id.length * 37 + state.attempt * 11) % 30) / 100)
       running.push(node)
       const who = kindLabel(node.op)
-      note(node.id, state.attempt > 1 ? `● попытка ${state.attempt}` : '● работает', who, 'go')
+      note(node.id, `● ${state.attempt > 1 ? tr('attempt {n}', { n: state.attempt }) : tr('working')}`, who, 'go')
     }
   }
 
@@ -1079,10 +1074,10 @@ commit = { from = "deliver.commit" }
       const firstRound = (sim.repairs.get(producer.id) ?? 0) === 0 && !state.passed
       state.state = firstRound && node.id === critic ? 'rejected' : 'done'
       if (state.state === 'rejected') {
-        note(node.id, '× замечание', preset.note ?? 'нужна доработка', 'bad')
+        note(node.id, `× ${tr('issue')}`, preset.note ?? tr('a repair is needed'), 'bad')
         sound('low')
       }
-      else note(node.id, '✓ принято', '', 'ok')
+      else note(node.id, `✓ ${tr('accepted')}`, '', 'ok')
 
       const group = checks.map(id => sim.nodes.get(id))
       if (group.some(s => s.state === 'running' || s.state === 'waiting')) return
@@ -1095,8 +1090,8 @@ commit = { from = "deliver.commit" }
       const used = sim.repairs.get(producer.id) ?? 0
       if (used >= producer.budget) {
         sim.phase = 'blocked'
-        sim.reason = `${checks.filter(id => sim.nodes.get(id).state === 'rejected').join(', ')} снова с замечаниями, доработки закончились. Решать вам.`
-        note(producer.id, '? нужно ваше решение', '', 'ask')
+        sim.reason = tr('{checks} found issues again and no repairs are left. The decision is yours.', { checks: checks.filter(id => sim.nodes.get(id).state === 'rejected').join(', ') })
+        note(producer.id, `? ${tr('your decision is needed')}`, '', 'ask')
         return
       }
 
@@ -1115,13 +1110,13 @@ commit = { from = "deliver.commit" }
         check.state = 'waiting'
         check.round++
       }
-      note(producer.id, `↺ доработка ${used + 1}`, 'автор получил замечания', 'ask')
+      note(producer.id, `↺ ${tr('repair {n}', { n: used + 1 })}`, tr('the author got the issues'), 'ask')
       setTimeout(() => edgeLayer.querySelectorAll('.repair').forEach(path => path.remove()), 1400)
       return
     }
 
     state.state = 'done'
-    note(node.id, '✓ готово', '', 'ok')
+    note(node.id, `✓ ${tr('done')}`, '', 'ok')
     for (const edge of plan.edges.filter(e => e.from === node.id)) {
       send(edge.from, edge.to, edge.kind === 'after' ? 'signal' : 'cargo', edge.path)
     }
@@ -1177,7 +1172,7 @@ commit = { from = "deliver.commit" }
 
     if (plan.nodes.every(node => sim.nodes.get(node.id).state === 'done') && !sim.packets.length) {
       sim.phase = 'done'
-      note('', '✓ завершено', '', 'ok')
+      note('', `✓ ${tr('run finished')}`, '', 'ok')
       sound('done')
     }
   }
@@ -1214,40 +1209,40 @@ commit = { from = "deliver.commit" }
       mark.setAttribute('fill', { done: '#9edaab', rejected: '#ff5d6c', asking: '#ffd27a' }[state] ?? '#fff')
       const attempt = sim.nodes.get(node.id)?.attempt ?? 0
       const kind = el.querySelector('.kind')
-      kind.textContent = attempt > 1 ? `попытка ${attempt}` : kindLabel(node.op)
+      kind.textContent = attempt > 1 ? tr('attempt {n}', { n: attempt }) : kindLabel(node.op)
     }
   }
 
   function status() {
     const tone = { idle: '', running: 'busy', asking: 'ask', blocked: 'ask', done: 'ok', rejected: 'ask' }
-    let title = '○ Готов к запуску'
-    let detail = 'Нажмите «Запустить».'
+    let title = tr('○ Ready to run')
+    let detail = tr('Press Run.')
 
     if (error) {
       announcer.dataset.phase = 'error'
-      announcer.textContent = 'Ошибка в графе: ' + error.message
+      announcer.textContent = `${tr('An error in the graph')}: ${error.message}`
       stateLine.className = 'state bad'
-      stateLine.innerHTML = `<b>× Ошибка в графе</b><span>${escape(error.message)}</span>`
-      runButton.querySelector('span').textContent = 'Запустить'
+      stateLine.innerHTML = `<b>× ${tr('An error in the graph')}</b><span>${escape(error.message)}</span>`
+      runButton.querySelector('span').textContent = tr('Run')
       return
     }
 
     if (sim.phase === 'running') {
       const active = plan.nodes.filter(n => sim.nodes.get(n.id).state === 'running').map(n => n.id)
-      title = '● В работе  ' + clock()
-      detail = active.join(', ') || 'передача результатов'
+      title = `● ${tr('In progress')}  ${clock()}`
+      detail = active.join(', ') || tr('passing the results on')
     } else if (sim.phase === 'asking') {
-      title = '? Нужен ответ'
-      detail = plan.byId.get(sim.asking).inputs.question?.value ?? 'Нужно ваше решение'
+      title = `? ${tr('An answer is needed')}`
+      detail = plan.byId.get(sim.asking).inputs.question?.value ?? tr('Your decision is needed')
     } else if (sim.phase === 'blocked' || sim.phase === 'rejected') {
-      title = '? Нужен ответ'
+      title = `? ${tr('An answer is needed')}`
       detail = sim.reason
     } else if (sim.phase === 'done') {
       const repairs = [...sim.repairs.values()].reduce((a, b) => a + b, 0)
-      title = '✓ Завершено  ' + clock()
-      detail = count(plan.nodes.length, 'шаг', 'шага', 'шагов') + (repairs ? `, ${count(repairs, 'доработка', 'доработки', 'доработок')}` : '')
+      title = `✓ ${tr('Completed')}  ${clock()}`
+      detail = steps() + (repairs ? `, ${tr(['{n} repair', '{n} repairs'], { n: repairs })}` : '')
     } else {
-      detail = count(plan.nodes.length, 'шаг', 'шага', 'шагов') + '. Нажмите «Запустить».'
+      detail = `${steps()}. ${tr('Press Run.')}`
     }
 
     if (announcer.dataset.phase !== sim.phase) {
@@ -1261,7 +1256,7 @@ commit = { from = "deliver.commit" }
     const busy = sim.phase === 'running' || sim.phase === 'asking'
     runButton.classList.toggle('busy', busy)
     runButton.querySelector('use').setAttribute('href', busy ? '#reset' : '#play')
-    runButton.querySelector('span').textContent = busy ? 'Стоп' : sim.phase === 'idle' ? 'Запустить' : 'Ещё раз'
+    runButton.querySelector('span').textContent = busy ? tr('Stop') : sim.phase === 'idle' ? tr('Run') : tr('Once more')
   }
 
   // ---------------------------------------------------------------- approval
@@ -1276,7 +1271,7 @@ commit = { from = "deliver.commit" }
     const subject = node.inputs.subject?.from ?? ''
     ask = document.createElement('div')
     ask.className = 'ask-pop'
-    ask.innerHTML = `<small>? ${escape(node.id)}</small><p>${escape(node.inputs.question?.value ?? 'Одобрить?')}</p><small style="color:#8c8986;margin-top:8px">версия ${escape(subject)}</small><div><button type="button" class="yes">Одобрить</button><button type="button" class="no">Отклонить</button></div>`
+    ask.innerHTML = `<small>? ${escape(node.id)}</small><p>${escape(node.inputs.question?.value ?? tr('Approve?'))}</p><small style="color:#8c8986;margin-top:8px">${tr('version {name}', { name: escape(subject) })}</small><div><button type="button" class="yes">${tr('Approve')}</button><button type="button" class="no">${tr('Reject')}</button></div>`
     const right = rect.right - box.left + 14
     const fits = right + 268 < box.width
     ask.style.left = (fits ? right : Math.max(12, rect.left - box.left + rect.width / 2 - 134)) + 'px'
@@ -1299,14 +1294,14 @@ commit = { from = "deliver.commit" }
       sim.phase = 'running'
       sim.asking = null
       state.attempt = 1
-      note(node.id, '✓ одобрено владельцем', '', 'ok')
+      note(node.id, `✓ ${tr('approved by the owner')}`, '', 'ok')
       state.state = 'done'
       for (const edge of plan.edges.filter(e => e.from === node.id)) send(edge.from, edge.to, edge.kind === 'after' ? 'signal' : 'cargo', edge.path)
     } else {
       state.state = 'rejected'
       sim.phase = 'rejected'
-      sim.reason = 'Вы отклонили эту версию, следующий шаг не начнётся.'
-      note(node.id, '× отклонено', '', 'bad')
+      sim.reason = tr('You rejected this version, so the next step does not start.')
+      note(node.id, `× ${tr('rejected')}`, '', 'bad')
     }
     loop()
   }

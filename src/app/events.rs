@@ -6,6 +6,7 @@ use super::{
     inspection::DiagnosticView,
 };
 use crate::core::Notice;
+use crate::message::Message;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -41,7 +42,7 @@ pub(crate) struct EventView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notifications: Option<Vec<Notice>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,7 +52,7 @@ pub(crate) struct EventView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<QuestionEvent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub notice: Option<String>,
+    pub notice: Option<Message>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
@@ -63,7 +64,7 @@ pub(crate) struct QuestionEvent {
     pub attempt_id: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    pub message: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,7 +72,7 @@ pub(crate) struct QuestionEvent {
 }
 
 use super::activity::{Open, Output, Range, Shown, Tail};
-use super::steps::{Attempt, HIDDEN, Source, visible};
+use super::steps::{Attempt, Source, visible};
 use super::{Event, Intent, Record, Session};
 
 pub(crate) struct Timeline<'a> {
@@ -148,7 +149,7 @@ fn matches_attempt(record: &Record, key: &str, questions: &[QuestionEvent]) -> b
 #[derive(Clone, Default)]
 struct QuestionChanges {
     events: Vec<QuestionEvent>,
-    reasons: Vec<String>,
+    reasons: Vec<Message>,
 }
 
 impl Session {
@@ -157,10 +158,14 @@ impl Session {
         for (node, questions) in &self.questions {
             for q in questions {
                 if let Some((index, why)) = &q.invalidated {
-                    changes[*index].reasons.push(format!(
-                        "{node} · {} · {} · {why}",
-                        q.id,
-                        q.outcome(self)
+                    changes[*index].reasons.push(Message::joined(
+                        " · ",
+                        [
+                            node.as_str().into(),
+                            q.id.as_str().into(),
+                            q.outcome(self),
+                            why.clone(),
+                        ],
                     ));
                 }
                 let mut address = QuestionEvent {
@@ -194,7 +199,7 @@ impl Session {
         changes
     }
 
-    pub fn logs(&self, name: &str, limit: usize, timeline: Timeline) -> Result<Vec<Line>, String> {
+    pub fn logs(&self, name: &str, limit: usize, timeline: Timeline) -> Result<Vec<Line>, Message> {
         let attempts = self.attempts();
         let (job, ids) = match self.selection(name) {
             Ok(selection) => selection,
@@ -417,7 +422,7 @@ impl Session {
                 reason: if r.event == Event::Cancel {
                     Some("run abandoned".into())
                 } else if timeline.is_some() && !q.reasons.is_empty() {
-                    Some(q.reasons.join(" · "))
+                    Some(Message::joined(" · ", q.reasons.clone()))
                 } else {
                     None
                 },
@@ -435,7 +440,7 @@ impl Session {
                 }),
                 questions: (timeline.is_some() && !q.events.is_empty())
                     .then(|| std::mem::take(&mut q.events)),
-                notice: hidden.then(|| HIDDEN.into()),
+                notice: hidden.then(super::steps::hidden),
             };
             if !emit(Entry::Record(Box::new(data))) {
                 return;

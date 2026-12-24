@@ -16,23 +16,24 @@ maxRepairs = 2
 
 [operations."project.implement@1"]
 kind = "agent"
-description = "Реализация одной спеки с логом для внешней приёмки"
+description = "Implement one spec with a log for external acceptance"
 executor = "codex"
 model = "gpt-6.3-astra"
 effort = "xhigh"
 inputs.spec = { type = "string", minLength = 1 }
 instruction = """
-В request.workspace выполни $impl для request.inputs.spec по AGENTS.md и .agents/skills/impl/SKILL.md.
-Проведи самопроверку без запуска других агентов. Не меняй индекс и HEAD.
-Это внешняя сдача. Приёмка конкретной версии и сбор согласий владельца переданы внешней системе.
-Если нужно решение, верни blocked с вопросом в message. При продолжении сверь recovery и разбери все замечания request.repair.
-Проверь результат через ./tools/check. Для сдачи перенеси в spec/archive только назначенную спеку без изменений
-и её лог с доказательствами и state = "completed". После переноса продолжай на той же паре в архиве.
+In request.workspace run $impl for request.inputs.spec, following AGENTS.md and .agents/skills/impl/SKILL.md.
+Review your own work without starting other agents. Do not change the index or HEAD.
+This is an external handover. An outside system accepts the exact version and collects the owner's approvals.
+If you need a decision, return blocked with the question in message. When you continue, check recovery and resolve every issue in request.repair.
+Check the result with ./tools/check. To hand over, move only the assigned spec to spec/archive unchanged,
+together with its log that holds the evidence and state = "completed". After the move keep working on the same pair in the archive.
+Write the log, questions and other text for people in the language of the spec.
 """
 
 [operations."project.codex-review@1"]
 kind = "agent"
-description = "Проверка критериев готовности и поиск ошибок"
+description = "Check the acceptance criteria and look for defects"
 executor = "codex"
 model = "gpt-6.3-astra"
 effort = "xhigh"
@@ -40,18 +41,19 @@ inputs.subject = { type = "string" }
 inputs.spec = { type = "string" }
 outputs.accepted = { type = "boolean" }
 instruction = """
-Проведи независимое $review по AGENTS.md и .agents/skills/review/SKILL.md без правок.
-Проверь весь diff от HEAD до дерева request.inputs.subject. Исходная спека находится в HEAD по пути
-request.inputs.spec, сданная пара в spec/archive. Это внешняя сдача.
-Сверь каждый критерий готовности с кодом, тестами и доказательствами в логе.
-Ищи ошибки поведения, пропущенные граничные случаи и регрессии. Для дефекта укажи, как его воспроизвести.
-При подтверждённых замечаниях верни completed с outputs.accepted = false и всеми замечаниями в message.
-При успешной проверке верни completed с outputs.accepted = true.
+Do an independent $review following AGENTS.md and .agents/skills/review/SKILL.md without editing anything.
+Review the whole diff from HEAD to the tree request.inputs.subject. The original spec is in HEAD at
+request.inputs.spec, the delivered pair is in spec/archive. This is an external handover.
+Check every acceptance criterion against the code, the tests and the evidence in the log.
+Look for wrong behaviour, missed edge cases and regressions. For each defect say how to reproduce it.
+If issues are confirmed, return completed with outputs.accepted = false and all of them in message.
+If the review passes, return completed with outputs.accepted = true.
+Write message in the language of the spec.
 """
 
 [operations."project.agy-review@1"]
 kind = "agent"
-description = "Ревью архитектуры и сложности"
+description = "Review architecture and complexity"
 executor = "agy"
 model = "gemini-4-neon"
 effort = "xhigh"
@@ -59,11 +61,12 @@ inputs.subject = { type = "string" }
 inputs.spec = { type = "string" }
 outputs.accepted = { type = "boolean" }
 instruction = """
-Проведи независимое ревью по AGENTS.md и .agents/skills/review/SKILL.md без правок.
-Проверь весь diff от HEAD до дерева request.inputs.subject. Исходная спека находится в HEAD по пути
-request.inputs.spec, сданная пара в spec/archive. Это внешняя сдача.
-Проверь границы модулей и направление зависимостей, владение состоянием и ресурсами, детерминизм и сложность.
-Ищи дублирование правил, обход обязательных проверок и абстракции без потребителя.
-При подтверждённых замечаниях верни completed с outputs.accepted = false и всеми замечаниями в message.
-При успешной проверке верни completed с outputs.accepted = true.
+Do an independent review following AGENTS.md and .agents/skills/review/SKILL.md without editing anything.
+Review the whole diff from HEAD to the tree request.inputs.subject. The original spec is in HEAD at
+request.inputs.spec, the delivered pair is in spec/archive. This is an external handover.
+Check module boundaries and the direction of dependencies, ownership of state and resources, determinism and complexity.
+Look for duplicated rules, ways around required checks and abstractions without a consumer.
+If issues are confirmed, return completed with outputs.accepted = false and all of them in message.
+If the review passes, return completed with outputs.accepted = true.
+Write message in the language of the spec.
 """

@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{command_line, observation::single_line};
 use crate::app::{AgentTask, Condition, Map, Names, Operation, Phase, Plan, Queue, Resolved};
+use crate::locale::{Locale, tr};
 
 // Skip predecessors already reached through another visible predecessor.
 pub(super) fn nearest(id: &str, before: &[&String], ancestors: &Map<Names>) -> Vec<String> {
@@ -36,16 +37,24 @@ pub(super) fn brief(text: &str) -> String {
     single_line(&result)
 }
 
-pub(super) fn literal(value: &Value) -> String {
+pub(super) fn literal(locale: &Locale, value: &Value) -> String {
     match value {
-        Value::Array(items) => format!("список из {} элементов", items.len()),
-        Value::Object(fields) => format!("объект из {} полей", fields.len()),
-        Value::String(text) => format!("«{}»", brief(text)),
+        Value::Array(items) => tr!(
+            locale,
+            "a list of {n} item" | "a list of {n} items",
+            n = items.len()
+        ),
+        Value::Object(fields) => tr!(
+            locale,
+            "an object of {n} field" | "an object of {n} fields",
+            n = fields.len()
+        ),
+        Value::String(text) => tr!(locale, "“{text}”", text = brief(text)),
         _ => value.to_string(),
     }
 }
 
-fn task(queue: &Queue, index: usize) -> String {
+fn task(locale: &Locale, queue: &Queue, index: usize) -> String {
     let job = &queue.jobs[index];
     let origin = match &job.source {
         Some(source) => {
@@ -64,24 +73,30 @@ fn task(queue: &Queue, index: usize) -> String {
                 source.revision
             )
         }
-        None => "ручная задача".into(),
+        None => tr!(locale, "manual job"),
     };
     let deps = queue.dependencies(job).expect("compiled dependencies");
     let after = if deps.is_empty() {
-        "нет".into()
+        tr!(locale, "none")
     } else {
         names(&deps)
     };
 
     format!(
-        "{}  ·  {origin}  ·  {}  ·  приоритет {}  ·  зависимости {after}",
+        "{}  ·  {origin}  ·  {}  ·  {}  ·  {}",
         job.job_id,
         job.workflow,
-        index + 1
+        tr!(locale, "priority {n}", n = index + 1),
+        tr!(locale, "dependencies {after}", after)
     )
 }
 
-pub(super) const ARGS_WARNING: &str = "Параметры args могут расширять полномочия агента.";
+pub(super) fn args_warning(locale: &Locale) -> String {
+    tr!(
+        locale,
+        "The args parameters may widen the agent's permissions."
+    )
+}
 
 pub(super) fn jobs_with_args(plan: &Plan) -> impl Iterator<Item = &str> {
     plan.nodes.iter().filter_map(|(id, step)| {
@@ -107,9 +122,9 @@ pub(super) fn agent_args(args: &[String]) -> String {
     text
 }
 
-pub(super) fn retry(policy: &crate::app::RetryPolicy) -> String {
+pub(super) fn retry(locale: &Locale, policy: &crate::app::RetryPolicy) -> String {
     if policy.limit == 0 {
-        return "retry отключён".into();
+        return tr!(locale, "retry is off");
     }
     let causes = serde_json::to_string(&policy.on).unwrap();
     let risk = if policy
@@ -117,149 +132,160 @@ pub(super) fn retry(policy: &crate::app::RetryPolicy) -> String {
         .iter()
         .any(|c| *c != crate::app::RetryCause::Unstarted)
     {
-        " · После старта возможны повторные внешние эффекты и затраты"
+        tr!(
+            locale,
+            "After the start external effects and costs may repeat"
+        )
     } else {
-        " · только до старта"
+        tr!(locale, "only before the start")
     };
-    format!(
-        "retry до {} раз · {} с · {causes}{risk}",
-        policy.limit,
-        policy.delay_ms.unwrap() / 1000
-    )
+    let limit = tr!(
+        locale,
+        "retry up to {n} time" | "retry up to {n} times",
+        n = policy.limit
+    );
+    let delay = tr!(locale, "{n} s", n = policy.delay_ms.unwrap() / 1000);
+    format!("{limit} · {delay} · {causes} · {risk}")
 }
 
-fn header(plan: &Plan) -> String {
+fn header(locale: &Locale, plan: &Plan) -> String {
     let mut text = match &plan.queue {
-        Some(q) if q.target.is_none() => format!(
-            "План очереди  ·  local  ·  задач {}  ·  редакция {}",
-            q.jobs.len(),
-            q.revision
+        Some(q) => tr!(
+            locale,
+            "Queue plan  ·  {place}  ·  jobs {jobs}  ·  version {version}",
+            place = q.label(),
+            jobs = q.jobs.len(),
+            version = q.revision
         ),
-        Some(q) => format!(
-            "План очереди  ·  {}  ·  задач {}  ·  редакция {}",
-            q.label(),
-            q.jobs.len(),
-            q.revision,
-        ),
-        None => format!(
-            "План {}@{}  ·  задача {}",
-            plan.workflow, plan.version, plan.job_id
+        None => tr!(
+            locale,
+            "Plan {workflow}  ·  job {job}",
+            workflow = format!("{}@{}", plan.workflow, plan.version),
+            job = &plan.job_id
         ),
     };
     writeln!(text, "  ·  maxParallel = {}", plan.execution.max_parallel).unwrap();
     if let Some(policy) = &plan.execution.retry {
-        writeln!(text, "По умолчанию  {}", retry(policy)).unwrap();
+        let rule = retry(locale, policy);
+        writeln!(text, "{}", tr!(locale, "By default  {rule}", rule)).unwrap();
     }
-    writeln!(text, "Каталог  {}", single_line(&plan.workspace)).unwrap();
+    let dir = single_line(&plan.workspace);
+    writeln!(text, "{}", tr!(locale, "Directory  {dir}", dir)).unwrap();
     if jobs_with_args(plan).next().is_some() {
-        writeln!(text, "{ARGS_WARNING}").unwrap();
+        writeln!(text, "{}", args_warning(locale)).unwrap();
     }
     if plan.nodes.values().any(|node| node.timeout_ms.is_some()) {
         writeln!(
             text,
-            "timeout ограничивает программу, wait --timeout — ожидание наблюдателя."
+            "{}",
+            tr!(
+                locale,
+                "timeout limits a program, wait --timeout limits an observer."
+            )
         )
         .unwrap();
     }
     if let Some(ms) = plan.notifications.long_running_ms {
-        writeln!(
-            text,
-            "longRunningAfter = {}s  ·  только уведомление",
-            ms / 1000
-        )
-        .unwrap();
+        let effect = tr!(locale, "only a notification");
+        writeln!(text, "longRunningAfter = {}s  ·  {effect}", ms / 1000).unwrap();
     }
     for (resource, capacity) in &plan.resources {
-        writeln!(text, "Ресурс {resource}  ·  лимит {capacity}").unwrap();
+        let line = tr!(
+            locale,
+            "Resource {resource}  ·  limit {capacity}",
+            resource,
+            capacity
+        );
+        writeln!(text, "{line}").unwrap();
     }
     if let Some(q) = &plan.queue {
         if let Some(target) = &q.target {
-            writeln!(text, "Исходная база  {}", target.base).unwrap();
+            let base = tr!(locale, "Source base  {base}", base = &target.base);
+            writeln!(text, "{base}").unwrap();
         }
         for i in 0..q.jobs.len() {
-            writeln!(text, "Задача {}", task(q, i)).unwrap();
+            let job = tr!(locale, "Job {job}", job = task(locale, q, i));
+            writeln!(text, "{job}").unwrap();
             if let Some(chain) = q.chains.get(&q.jobs[i].job_id)
                 && chain.check_documents
             {
-                writeln!(
-                    text,
-                    "    specs  ·  обязательная проверка {} до {}",
-                    chain.output, chain.verify
-                )
-                .unwrap();
+                let check = tr!(
+                    locale,
+                    "required check of {output} before {gate}",
+                    output = &chain.output,
+                    gate = &chain.verify
+                );
+                writeln!(text, "    specs  ·  {check}").unwrap();
             }
         }
         if !q.order.is_empty() {
-            writeln!(
-                text,
-                "Приёмка в результат запуска  ·  {}",
-                q.order.join(" → ")
-            )
-            .unwrap();
+            let accepted = tr!(locale, "Acceptance into the run result");
+            writeln!(text, "{accepted}  ·  {}", q.order.join(" → ")).unwrap();
         }
         for (id, audit) in &q.audits {
-            writeln!(
-                text,
-                "Барьер аудита {id}  ·  {} после {}",
-                audit.workflow,
-                audit.group.join(", ")
-            )
-            .unwrap();
+            let barrier = tr!(
+                locale,
+                "Audit barrier {id}  ·  {workflow} after {group}",
+                id,
+                workflow = &audit.workflow,
+                group = audit.group.join(", ")
+            );
+            writeln!(text, "{barrier}").unwrap();
         }
         if let Some(config) = q.settings.as_ref().map(|s| &s.git) {
             if let Some(argv) = &config.prepare {
-                writeln!(text, "Подготовка  {}", command_line(argv)).unwrap();
+                writeln!(text, "{}  {}", tr!(locale, "Prepare"), command_line(argv)).unwrap();
             }
             if !q.chains.is_empty() {
-                writeln!(
-                    text,
-                    "Проверка  {}  ·  предел доработок проекта {}",
-                    command_line(&config.verify),
-                    config.max_repairs
-                )
-                .unwrap();
+                let verify = tr!(
+                    locale,
+                    "Verify  {command}  ·  project repair limit {n}",
+                    command = command_line(&config.verify),
+                    n = config.max_repairs
+                );
+                writeln!(text, "{verify}").unwrap();
             }
         }
         if let Some(key) = q.resolver()
             && let Some(def) = plan.definitions.get(key)
         {
-            writeln!(
-                text,
-                "Разрешение конфликтов  {key}  ·  {}",
-                action(&def.operation)
-            )
-            .unwrap();
+            let resolver = tr!(locale, "Conflict resolution  {operation}", operation = key);
+            writeln!(text, "{resolver}  ·  {}", action(locale, &def.operation)).unwrap();
         }
     }
     for (key, value) in &plan.inputs {
-        writeln!(text, "Вход {key} = {}", literal(value)).unwrap();
+        let input = tr!(locale, "Input {name}", name = key);
+        writeln!(text, "{input} = {}", literal(locale, value)).unwrap();
     }
 
     text
 }
 
-pub(super) fn action(operation: &Operation) -> String {
+pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
     match operation {
         Operation::Command { argv } => command_line(argv),
         Operation::External { argv } => format!("external  {}", command_line(argv)),
-        Operation::Approval => "согласование версии владельцем".into(),
-        Operation::Workflow { workflow } => format!("процесс {workflow}"),
-        Operation::Local => "локально".into(),
+        Operation::Approval => tr!(locale, "the owner approves a version"),
+        Operation::Workflow { workflow } => tr!(locale, "workflow {name}", name = workflow),
+        Operation::Local => tr!(locale, "local"),
         Operation::Agent { executor, task, .. } => match task {
-            AgentTask::Skill(skill) => format!("{executor}  ·  навык {}", brief(skill)),
+            AgentTask::Skill(skill) => {
+                let skill = tr!(locale, "skill {name}", name = brief(skill));
+                format!("{executor}  ·  {skill}")
+            }
             AgentTask::Instruction(_) => executor.clone(),
         },
     }
 }
 
-pub(super) fn planned_action(plan: &Plan, id: &str) -> String {
+pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
     let resolve = plan
         .queue
         .as_ref()
         .and_then(|q| q.routes.get(id))
         .is_some_and(|route| route.contains(&Phase::Resolve));
     let assignment = plan.assignment(id, resolve.then_some(Phase::Resolve));
-    let mut text = action(&assignment.operation);
+    let mut text = action(locale, &assignment.operation);
     if let Operation::Agent { settings, .. } = &assignment.operation {
         if let Some(model) = &settings.model {
             write!(text, "  ·  model = {model}").unwrap();
@@ -273,7 +299,9 @@ pub(super) fn planned_action(plan: &Plan, id: &str) -> String {
     }
     if resolve {
         format!(
-            "локально  ·  возможное исправление интеграции (Resolve)  ·  {}  ·  {text}",
+            "{}  ·  {}  ·  {}  ·  {text}",
+            tr!(locale, "local"),
+            tr!(locale, "a possible integration fix (Resolve)"),
             assignment.uses
         )
     } else {
@@ -283,30 +311,40 @@ pub(super) fn planned_action(plan: &Plan, id: &str) -> String {
 
 // Keep the facts and their order common to the terminal, text and Markdown plans.
 // The terminal can group and wrap them without parsing the printed CLI output.
-pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
+pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, String)> {
     let step = &plan.nodes[id];
     let mut lines = Vec::new();
     if let Some(policy) = &step.retry {
-        lines.push(("Автоповторы", retry(policy)));
+        lines.push((tr!(locale, "Automatic retries"), retry(locale, policy)));
     }
     if let Some(service) = &step.service_retry {
         lines.push((
-            "Фазы Git",
-            format!("{:?} · {}", service.phases, retry(&service.retry)),
+            tr!(locale, "Git phases"),
+            format!("{:?} · {}", service.phases, retry(locale, &service.retry)),
         ));
     }
     if let Some(limit) = step.timeout_ms {
-        let mut text = format!("timeout = {}s на каждый запуск программы", limit / 1000);
+        let scope = tr!(locale, "for each start of a program");
+        let mut text = format!("timeout = {}s {scope}", limit / 1000);
         for phase in &step.timed_phases {
             let assignment = plan.assignment(id, Some(*phase));
-            write!(text, " · {phase:?} ({})", action(&assignment.operation)).unwrap();
+            write!(
+                text,
+                " · {phase:?} ({})",
+                action(locale, &assignment.operation)
+            )
+            .unwrap();
         }
-        lines.push(("Лимит", text));
+        lines.push((tr!(locale, "Limit"), text));
     }
     if let Some(parent) = &step.parent {
         lines.push((
-            "Процесс",
-            format!("Вызов {parent} · {}", plan.nodes[parent].uses),
+            tr!(locale, "Workflow"),
+            format!(
+                "{} · {}",
+                tr!(locale, "Call {id}", id = parent),
+                plan.nodes[parent].uses
+            ),
         ));
     }
     let mut implicit = step.needs.clone();
@@ -322,13 +360,13 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
                 implicit.retain(|id| !rejections.contains(id));
                 format!("rejections [{}]", names(rejections))
             }
-            Resolved::Literal { value, .. } => literal(value),
+            Resolved::Literal { value, .. } => literal(locale, value),
         };
-        lines.push(("Вход", format!("{value} → {id}.{port}")));
+        lines.push((tr!(locale, "Input"), format!("{value} → {id}.{port}")));
     }
     for after in &step.after {
         implicit.remove(after);
-        lines.push(("Порядок", format!("{after} → {id} (after)")));
+        lines.push((tr!(locale, "Order"), format!("{after} → {id} (after)")));
     }
     match &step.when {
         Some(Condition::Equal { from, eq }) => {
@@ -336,46 +374,63 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
                 implicit.remove(node);
             }
             lines.push((
-                "Условие",
-                format!("{from} → {id} (when == {})", literal(eq)),
+                tr!(locale, "Condition"),
+                format!("{from} → {id} (when == {})", literal(locale, eq)),
             ));
         }
         Some(Condition::NonEmpty { non_empty }) => lines.push((
-            "Условие",
-            format!("{id} (when.nonEmpty = {non_empty})  ·  пустой список → пропуск без выходов"),
+            tr!(locale, "Condition"),
+            format!(
+                "{id} (when.nonEmpty = {non_empty})  ·  {}",
+                tr!(locale, "an empty list → a skip without outputs")
+            ),
         )),
         None => {}
     }
     if !implicit.is_empty() {
-        lines.push(("Зависимость", format!("{id} ждёт {}", names(&implicit))));
+        lines.push((
+            tr!(locale, "Dependency"),
+            tr!(
+                locale,
+                "{id} waits for {others}",
+                id,
+                others = names(&implicit)
+            ),
+        ));
     }
     for (port, source) in &step.exports {
-        lines.push(("Выход", format!("{source} → {id}.{port}")));
+        lines.push((tr!(locale, "Output"), format!("{source} → {id}.{port}")));
     }
 
     if let Some(route) = plan.queue.as_ref().and_then(|q| q.routes.get(id)) {
         if route.contains(&Phase::Recheck) {
             lines.push((
-                "Проверка",
-                "Повтор verify на коммите кандидата и сверка файлов".into(),
+                tr!(locale, "Verification"),
+                tr!(
+                    locale,
+                    "Verify again on the candidate commit and compare the files"
+                ),
             ));
         }
         if route.contains(&Phase::CheckTarget) {
             lines.push((
-                "Приёмка",
-                "Сверка объекта и приёмка пары SHA в журнал запуска".into(),
+                tr!(locale, "Acceptance"),
+                tr!(
+                    locale,
+                    "Check the object and accept the pair of SHAs into the run journal"
+                ),
             ));
         }
         if route.contains(&Phase::Cleanup) {
             lines.push((
-                "Очистка",
-                "Уборка собственных деревьев с сохранением ссылок".into(),
+                tr!(locale, "Clean up"),
+                tr!(locale, "Remove own worktrees and keep the refs"),
             ));
         }
         if route.contains(&Phase::CheckCriteria) {
             lines.push((
-                "Согласование",
-                "Согласование критериев владельцем до доставки".into(),
+                tr!(locale, "Approval"),
+                tr!(locale, "The owner approves the criteria before delivery"),
             ));
         }
         if route.iter().any(|p| {
@@ -384,7 +439,10 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
                 Phase::Prepare | Phase::PrepareBase | Phase::PrepareResolve
             )
         }) {
-            lines.push(("Подготовка", "С подготовкой рабочего дерева".into()));
+            lines.push((
+                tr!(locale, "Prepare"),
+                tr!(locale, "With preparation of the worktree"),
+            ));
         }
     }
     if let Some(r) = plan.reviews.get(id) {
@@ -394,47 +452,61 @@ pub(super) fn details(plan: &Plan, id: &str) -> Vec<(&'static str, String)> {
             .map(|g| g.keys().cloned().collect::<Vec<_>>().join(" ∥ "))
             .collect::<Vec<_>>()
             .join(" → ");
-        lines.push(("Проверки", format!("Проверки одной редакции  {checks}")));
+        lines.push((
+            tr!(locale, "Checks"),
+            tr!(locale, "Checks of one version  {checks}", checks),
+        ));
         let q = plan.queue.as_ref();
         if let Some(chain) = q.and_then(|q| q.chains.get(plan.job(id)))
             && chain.candidate == id
         {
             if let Some(resolver) = q.unwrap().resolver() {
                 lines.push((
-                    "Доработка",
-                    format!(
-                        "Исправление интеграции ↩ {resolver}  ·  общий maxRepairs = {}",
-                        r.max_repairs
+                    tr!(locale, "Repair"),
+                    tr!(
+                        locale,
+                        "Integration fix ↩ {resolver}  ·  shared maxRepairs = {n}",
+                        resolver,
+                        n = r.max_repairs
                     ),
                 ));
             } else {
-                lines.push(("Доработка", "Ручное исправление интеграции".into()));
+                lines.push((
+                    tr!(locale, "Repair"),
+                    tr!(locale, "A manual integration fix"),
+                ));
             }
         } else if q
             .and_then(|q| q.chains.get(plan.job(id)))
             .is_some_and(|c| c.snapshot == id && c.author.is_none())
         {
             lines.push((
-                "Доработка",
-                "Повторный снимок после ручного исправления".into(),
+                tr!(locale, "Repair"),
+                tr!(locale, "A new snapshot after a manual fix"),
             ));
         } else {
             lines.push((
-                "Доработка",
-                format!(
-                    "Замечания и предыдущий результат ↩ {}  ·  maxRepairs = {}",
-                    r.owner, r.max_repairs
+                tr!(locale, "Repair"),
+                tr!(
+                    locale,
+                    "Feedback and the previous result ↩ {author}  ·  maxRepairs = {n}",
+                    author = &r.owner,
+                    n = r.max_repairs
                 ),
             ));
         }
         lines.push((
-            "Повтор",
-            format!("После доработки заново  {}", names(&r.repeat)),
+            tr!(locale, "Repeat"),
+            tr!(
+                locale,
+                "Again after a repair  {steps}",
+                steps = names(&r.repeat)
+            ),
         ));
     } else if let Some(max) = step.max_repairs {
         lines.push((
-            "Доработки",
-            format!("Предел возвратов  maxRepairs = {}", max),
+            tr!(locale, "Repairs"),
+            tr!(locale, "Return limit  maxRepairs = {n}", n = max),
         ));
     }
 
@@ -447,7 +519,7 @@ fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) fn render(plan: &Plan, graph: bool) -> String {
+pub(crate) fn render(locale: &Locale, plan: &Plan, graph: bool) -> String {
     let (mut ordered, ancestors) = plan.display_order().expect("checked plan");
     let mut internals = Map::<Vec<&String>>::new();
     if graph {
@@ -460,7 +532,7 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
             }
         });
     }
-    let mut text = header(plan);
+    let mut text = header(locale, plan);
     let mut levels = Map::<usize>::new();
     let mut branches = Vec::<Vec<&str>>::new();
     for &id in &ordered {
@@ -478,7 +550,15 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     if branches.iter().any(|group| group.len() > 1) {
         writeln!(
             text,
-            "∥ Ветви могут идти параллельно в пределах лимитов и ресурсов.\nПорядок соседних ветвей не задаёт зависимость."
+            "∥ {}\n{}",
+            tr!(
+                locale,
+                "Branches may run in parallel within the limits and resources."
+            ),
+            tr!(
+                locale,
+                "The order of neighbouring branches does not mean a dependency."
+            )
         )
         .unwrap();
     }
@@ -495,19 +575,20 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
         if !incoming.is_empty() {
             write!(line, "{} → ", incoming.join(" ∥ ")).unwrap();
         }
-        write!(line, "{id}  {}", planned_action(plan, id)).unwrap();
+        write!(line, "{id}  {}", planned_action(locale, plan, id)).unwrap();
         if matches!(def.operation, Operation::Approval) {
             line.push_str("  ◇");
         }
         if step.check {
-            line.push_str(if step.when.is_some() {
-                "  ·  условная проверка"
+            let check = if step.when.is_some() {
+                tr!(locale, "conditional check")
             } else {
-                "  ·  обязательная проверка"
-            });
+                tr!(locale, "required check")
+            };
+            write!(line, "  ·  {check}").unwrap();
         }
         if incoming.len() > 1 {
-            line.push_str("  ·  объединение");
+            write!(line, "  ·  {}", tr!(locale, "join")).unwrap();
         }
 
         let peers = &branches[levels[id]];
@@ -517,7 +598,7 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
 
         let mut operation = format!("[{}]", step.uses);
         if let Some(desc) = &def.description {
-            write!(operation, "  ·  {}", brief(desc)).unwrap();
+            write!(operation, "  ·  {}", brief(locale.phrase(desc))).unwrap();
         }
         let indent = "  ".repeat(if graph {
             1
@@ -531,14 +612,17 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
             writeln!(edges, "{indent}  {operation}").unwrap();
         }
         if !step.resources.is_empty() {
-            writeln!(edges, "{indent}  ресурсы {}", names(&step.resources)).unwrap();
+            let resources = names(&step.resources);
+            let line = tr!(locale, "resources {names}", names = resources);
+            writeln!(edges, "{indent}  {line}").unwrap();
         }
-        for (_, edge) in details(plan, id) {
+        for (_, edge) in details(locale, plan, id) {
             writeln!(edges, "{indent}  {edge}").unwrap();
         }
         for internal in internals.get(id).into_iter().flatten() {
-            writeln!(edges, "{indent}  Служебное действие {internal}").unwrap();
-            for (_, edge) in details(plan, internal) {
+            let service = tr!(locale, "Service action {id}", id = internal);
+            writeln!(edges, "{indent}  {service}").unwrap();
+            for (_, edge) in details(locale, plan, internal) {
                 writeln!(edges, "{indent}  {edge}").unwrap();
             }
         }
@@ -573,27 +657,33 @@ pub(crate) fn render(plan: &Plan, graph: bool) -> String {
     for (port, source) in &plan.outputs {
         writeln!(tail, "{source} → outputs.{port}").unwrap();
     }
-    tail.push_str("Программы могут изменять файлы проекта и использовать ресурсы системы.\nПодробности — ap plan");
+    let note = tr!(
+        locale,
+        "Programs may change project files and use system resources."
+    );
+    writeln!(tail, "{note}").unwrap();
+    let mut command = String::from("ap plan");
     if plan.queue.is_none() {
-        write!(tail, " --workflow={}", plan.workflow).unwrap();
+        write!(command, " --workflow={}", plan.workflow).unwrap();
         for (name, value) in &plan.inputs {
             let value = match value {
                 Value::String(s) => s.clone(),
                 _ => value.to_string(),
             };
             write!(
-                tail,
+                command,
                 " --input={name}={}",
                 if value.len() <= 96 && !value.contains(char::is_control) {
                     shlex::try_quote(&value).unwrap().to_string()
                 } else {
-                    "ЗНАЧЕНИЕ".into()
+                    "VALUE".into()
                 }
             )
             .unwrap();
         }
     }
-    tail.push_str(" --json");
+    command.push_str(" --json");
+    tail.push_str(&tr!(locale, "Details — {command}", command));
     if graph {
         writeln!(text, "\n<pre>{}</pre>", escape(&tail)).unwrap();
     } else {

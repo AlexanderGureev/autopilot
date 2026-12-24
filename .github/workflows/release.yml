@@ -32,7 +32,6 @@ jobs:
       matrix:
         include:
           - {runner: macos-26, platform: macos-arm64}
-          - {runner: macos-26-intel, platform: macos-x86_64}
           - {runner: ubuntu-24.04, platform: linux-x86_64}
           - {runner: ubuntu-24.04-arm, platform: linux-arm64}
     runs-on: ${{ matrix.runner }}

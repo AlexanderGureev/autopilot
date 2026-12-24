@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
 use super::steps::Attempt;
+use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,7 +12,7 @@ use serde_json::Value;
 pub(crate) const RECORD: usize = 32 * 1024;
 
 pub(crate) fn record_text(text: &str) -> std::borrow::Cow<'_, str> {
-    const SUFFIX: &str = "… [усечено]";
+    const SUFFIX: &str = "… [truncated]";
     if text.len() <= RECORD {
         return text.into();
     }
@@ -46,7 +47,7 @@ pub(crate) enum Activity {
         output: String,
         id: Option<CallId>,
     },
-    Damage(String),
+    Damage(Message),
 }
 
 pub(crate) struct Entry {
@@ -60,8 +61,8 @@ pub(crate) struct Batch {
     pub message_from_result: bool,
     pub partial: Vec<(usize, Entry)>,
     pub session: Option<String>,
-    pub gap: Option<String>,
-    pub error: Option<String>,
+    pub gap: Option<Message>,
+    pub error: Option<Message>,
     pub reset: bool,
     pub more: bool,
     pub last_output: Option<u64>,
@@ -71,7 +72,7 @@ pub(crate) struct Batch {
 }
 
 pub(crate) type Read = Box<dyn FnMut(bool) -> Batch + Send>;
-pub(crate) type Open = fn(&str, &Attempt, Range) -> Result<Read, String>;
+pub(crate) type Open = fn(&str, &Attempt, Range) -> Result<Read, Message>;
 
 struct Reader {
     request: SyncSender<bool>,
@@ -85,8 +86,8 @@ pub(crate) struct Feed {
     pub entries: VecDeque<Entry>,
     pub partial: Vec<(usize, Entry)>,
     pub session: Option<String>,
-    pub error: Option<String>,
-    pub gap: Option<String>,
+    pub error: Option<Message>,
+    pub gap: Option<Message>,
     pub missing: [bool; 2],
     pub last_output: Option<u64>,
     sizes: [u64; 2],
@@ -100,7 +101,7 @@ pub(crate) enum Missing {
     Pending,
     Empty,
     NotApplicable,
-    Unknown { reason: String },
+    Unknown { reason: Message },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -118,10 +119,8 @@ impl<T> Observed<T> {
         }
     }
 }
-pub(super) fn unknown<T>(reason: &str) -> Observed<T> {
-    Observed::Missing(Missing::Unknown {
-        reason: reason.into(),
-    })
+pub(super) fn unknown<T>(reason: Message) -> Observed<T> {
+    Observed::Missing(Missing::Unknown { reason })
 }
 use Observed::Known;
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
@@ -129,7 +128,7 @@ use Observed::Known;
 pub(crate) struct Line {
     pub attempt_id: String,
     pub kind: String,
-    pub line: String,
+    pub line: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Observed<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,7 +136,7 @@ pub(crate) struct Line {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,9 +159,9 @@ pub(crate) struct Observation<T = Line> {
     pub last_activity: Observed<T>,
     pub current: Observed<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gap: Option<String>,
+    pub gap: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub notice: Option<String>,
+    pub notice: Option<Message>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -186,7 +185,9 @@ impl Entry {
         };
         Marker {
             kind: kind.into(),
-            time: self.time.map_or_else(|| unknown("Нет метки приёма"), Known),
+            time: self
+                .time
+                .map_or_else(|| unknown(msg!("No receipt mark")), Known),
             success: match self.activity {
                 Activity::Result { success, .. } => success,
                 _ => None,
@@ -196,7 +197,7 @@ impl Entry {
 }
 
 impl Line {
-    fn new(attempt: &str, kind: &str, line: impl Into<String>) -> Self {
+    fn new(attempt: &str, kind: &str, line: impl Into<Message>) -> Self {
         Self {
             attempt_id: attempt.into(),
             kind: kind.into(),
@@ -211,7 +212,7 @@ impl Entry {
         let m = self.marker();
         let (line, call_id, reason) = match &self.activity {
             Activity::Stdout(s) | Activity::Stderr(s) | Activity::Message(s) => {
-                (s.clone(), None, None)
+                (s.as_str().into(), None, None)
             }
             Activity::Damage(s) => (s.clone(), None, Some(s.clone())),
             Activity::Tool { name, target, id } => {
@@ -220,9 +221,9 @@ impl Entry {
                 } else {
                     format!("{name} {target}")
                 };
-                (line, id.as_ref(), None)
+                (line.into(), id.as_ref(), None)
             }
-            Activity::Result { output, id, .. } => (output.clone(), id.as_ref(), None),
+            Activity::Result { output, id, .. } => (output.as_str().into(), id.as_ref(), None),
         };
         Line {
             attempt_id: attempt.into(),
@@ -244,15 +245,15 @@ impl Entry {
             Activity::Result { output, .. }
             | Activity::Message(output)
             | Activity::Stdout(output)
-            | Activity::Stderr(output)
-            | Activity::Damage(output) => output.len(),
+            | Activity::Stderr(output) => output.len(),
+            Activity::Damage(reason) => reason.english().len(),
         }
     }
 }
 
 impl Feed {
     pub fn open(run: &str, attempt: &Attempt, open: Open) -> Self {
-        let start = || -> Result<Reader, String> {
+        let start = || -> Result<Reader, Message> {
             let mut read = open(run, attempt, Range::Window)?;
             let (request, requests) = mpsc::sync_channel(1);
             let (reply, replies) = mpsc::sync_channel(1);
@@ -291,7 +292,7 @@ impl Feed {
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                self.error = Some("Чтение прервано".into());
+                self.error = Some(msg!("Reading was interrupted"));
                 self.reader = None;
                 return;
             }
@@ -336,7 +337,7 @@ impl Feed {
     }
 }
 
-use super::steps::{HIDDEN, Source};
+use super::steps::{Source, hidden};
 use super::{Outcome, Status};
 
 impl Attempt<'_> {
@@ -347,7 +348,7 @@ impl Attempt<'_> {
             Missing::Empty
         } else if !live {
             Missing::Unknown {
-                reason: "Нет ведущего процесса, нужна сверка".into(),
+                reason: msg!("There is no driver, reconciliation is needed"),
             }
         } else {
             Missing::Pending
@@ -379,7 +380,7 @@ impl Attempt<'_> {
         let d = result.diagnostics;
         let mut add = |kind: &str, text: &str| {
             let row = |line: &str| Line {
-                time: Some(unknown("Из диагностики, без времени приёма")),
+                time: Some(unknown(msg!("From diagnostics, without a receipt time"))),
                 source: Some("diagnostics".into()),
                 ..Line::new(result.id, kind, line)
             };
@@ -438,7 +439,7 @@ impl Attempt<'_> {
             },
         };
         if batch.hidden || self.hidden() {
-            data.notice = Some(HIDDEN.into());
+            data.notice = Some(hidden());
         }
         if let Some(current) = session
             && current.get().is_none()
@@ -448,12 +449,13 @@ impl Attempt<'_> {
         }
         if let Some(gap) = batch.error.as_ref().or(batch.gap.as_ref()) {
             data.gap = Some(gap.clone());
-            data.last_activity = unknown(gap);
+            data.last_activity = unknown(gap.clone());
         }
         if batch.sizes != [0, 0] || batch.error.is_some() {
-            data.last_output_at = batch
-                .last_output
-                .map_or_else(|| unknown("Не удалось подтвердить время приёма"), Known);
+            data.last_output_at = batch.last_output.map_or_else(
+                || unknown(msg!("The receipt time could not be confirmed")),
+                Known,
+            );
         }
 
         let mut calls = std::collections::BTreeMap::new();
@@ -490,7 +492,7 @@ impl Attempt<'_> {
             data.current = if live && calls.len() == 1 && batch.error.is_none() {
                 Known(project(calls.values().next().unwrap()))
             } else {
-                unknown("Нет подтверждения текущей операции агента")
+                unknown(msg!("The current agent operation is not confirmed"))
             };
         }
         data
@@ -498,7 +500,7 @@ impl Attempt<'_> {
 
     fn message_line(&self) -> Option<Line> {
         let r = self.result?;
-        let mut row = Line::new(r.id, "message", record_text(self.agent_message()?));
+        let mut row = Line::new(r.id, "message", &*record_text(self.agent_message()?));
         row.time = Some(Known(r.record.time));
         row.source = Some("outcome".into());
         Some(row)
@@ -511,7 +513,7 @@ pub(crate) struct Output {
     log: bool,
     read: Option<Read>,
     pub more: bool,
-    gap: Option<String>,
+    gap: Option<Message>,
     hidden: bool,
     received: [bool; 2],
     seen: bool,
@@ -570,13 +572,13 @@ impl Output {
         let mut lines = VecDeque::new();
         let id = &a.action.attempt_id;
         let done = a.output_done(live);
-        let notice = |line: &str, status: &str| Line {
+        let notice = |line: Message, status: &str| Line {
             status: Some(status.into()),
             ..Line::new(id, "notice", line)
         };
         let Some(read) = &mut self.read else {
             self.more = false;
-            let mut row = notice("У Git нет потока вывода", "notApplicable");
+            let mut row = notice(msg!("Git has no output stream"), "notApplicable");
             row.source = Some("git".into());
             lines.push_back(row);
             return lines;
@@ -585,7 +587,7 @@ impl Output {
         let batch = read(done);
         self.more = batch.more;
         if !self.hidden && (batch.hidden || a.hidden()) {
-            lines.push_back(notice(HIDDEN, "notApplicable"));
+            lines.push_back(notice(hidden(), "notApplicable"));
             self.hidden = true;
         }
         if let Some(message) = batch.error.or(batch.gap)
@@ -593,8 +595,8 @@ impl Output {
         {
             lines.push_back(Line {
                 reason: Some(message.clone()),
-                time: Some(unknown("Общий порядок неизвестен")),
-                ..Line::new(id, "gap", &message)
+                time: Some(unknown(msg!("The overall order is unknown"))),
+                ..Line::new(id, "gap", message.clone())
             });
             self.gap = Some(message);
         }
@@ -633,7 +635,7 @@ impl Output {
             }
             if !live && a.active {
                 lines.push_back(notice(
-                    "Ведущий процесс отсутствует, нужна сверка",
+                    msg!("The driver is gone, reconciliation is needed"),
                     "unknown",
                 ));
             } else if !self.seen && (!self.waiting || done) {
@@ -641,14 +643,16 @@ impl Output {
                 {
                     (
                         "empty",
-                        "Нет видимых событий агента. Процесс мог завершиться до первого сообщения.",
+                        msg!(
+                            "No visible agent events. The process may have ended before its first message."
+                        ),
                     )
                 } else if self.gap.is_some() {
-                    ("unknown", "Часть вывода недоступна")
+                    ("unknown", msg!("Part of the output is unavailable"))
                 } else if done {
-                    ("empty", "Доступных записей вывода нет")
+                    ("empty", msg!("There are no output records"))
                 } else {
-                    ("pending", "Ожидание вывода")
+                    ("pending", msg!("Waiting for output"))
                 };
                 lines.push_back(notice(message, status));
                 self.waiting = true;
@@ -696,7 +700,7 @@ impl Shown {
             *self = if row.source.as_deref() == Some("outcome") {
                 Self::Outcome
             } else {
-                Self::Stream(row.line.clone())
+                Self::Stream(row.line.english())
             };
         } else if row.kind == "notice" && row.status.as_deref() == Some("rejected") {
             match self {
@@ -712,7 +716,8 @@ fn include_feedback(row: &mut Line, rejection: Option<&str>, shown: Option<&str>
     if let Some(message) = rejection
         && Some(message) != shown
     {
-        row.line.push_str(&format!(" · {message}"));
+        let line = std::mem::take(&mut row.line);
+        row.line = Message::joined(" · ", [line, message.into()]);
     }
 }
 
@@ -761,50 +766,52 @@ impl<'a> Attempt<'a> {
         let id = &self.action.attempt_id;
         let node = &self.action.node_id;
         let decision = r.record.changes.get(node);
+        let told = |message: &String| Some(Message::from(message.as_str()));
         let (status, label, reason) = match r.outcome {
-            Outcome::Unknown { message } => {
-                ("unknown", "Исход неизвестен, нужна сверка", Some(message))
-            }
+            Outcome::Unknown { message } => (
+                "unknown",
+                msg!("The outcome is unknown, reconciliation is needed"),
+                told(message),
+            ),
             Outcome::Unstarted { message, .. } => {
-                ("unstarted", "Не удалось запустить", Some(message))
+                ("unstarted", msg!("Could not start"), told(message))
             }
-            Outcome::Lost { message } => ("lost", "Сессия потеряна", Some(message)),
-            Outcome::Failed { message } => ("failed", "Ошибка исполнителя", Some(message)),
+            Outcome::Lost { message } => ("lost", msg!("The session is lost"), told(message)),
+            Outcome::Failed { message } => ("failed", msg!("Executor error"), told(message)),
             Outcome::Fact {
                 fact: super::Fact::Defect(message),
-            } => ("rejected", "Дефект сдачи", Some(message)),
+            } => ("rejected", msg!("Submission defect"), told(message)),
             Outcome::Completed { .. } if self.rejection().is_some() => {
-                ("rejected", "Проверка вернула accepted=false", None)
+                ("rejected", msg!("The check returned accepted=false"), None)
             }
             _ => match decision {
-                Some(Status::Failed { reason }) => {
-                    ("rejected", "Движок отклонил результат", Some(reason))
-                }
+                Some(Status::Failed { reason }) => (
+                    "rejected",
+                    msg!("The engine rejected the result"),
+                    Some(reason.clone()),
+                ),
                 _ => return None,
             },
         };
-        let code = r
-            .diagnostics
-            .exit_code
-            .map_or(String::new(), |n| format!(" · exit {n}"));
-        let version = self
-            .action
-            .inputs
-            .get("subject")
-            .map_or(String::new(), |m| format!(" · {} v{}", m.source, m.version));
-        let mut line = format!("{label}{code}{version}");
-        if let Some(reason) = reason {
-            line.push_str(&format!(" · {reason}"));
-        }
-
+        let mut line = vec![label];
+        line.extend(r.diagnostics.exit_code.map(|n| format!("exit {n}").into()));
+        line.extend(
+            self.action
+                .inputs
+                .get("subject")
+                .map(|m| format!("{} v{}", m.source, m.version).into()),
+        );
         if let Some(Status::Failed { reason: why }) = decision
-            && Some(why) != reason
+            && reason.as_ref() != Some(why)
         {
-            line.push_str(&format!(" · {why}"));
+            line.extend(reason);
+            line.push(why.clone());
+        } else {
+            line.extend(reason);
         }
         Some(Line {
             status: Some(status.into()),
-            ..Line::new(id, "notice", &line)
+            ..Line::new(id, "notice", Message::joined(" · ", line))
         })
     }
 }
@@ -831,7 +838,11 @@ impl Tail {
     }
 
     pub fn push(&mut self, row: Line) {
-        if row.kind == "gap" && !self.gaps.insert((row.attempt_id.clone(), row.line.clone())) {
+        if row.kind == "gap"
+            && !self
+                .gaps
+                .insert((row.attempt_id.clone(), row.line.english()))
+        {
             return;
         }
 

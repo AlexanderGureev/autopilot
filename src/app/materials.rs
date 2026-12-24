@@ -9,6 +9,7 @@ use super::{
     Error, Map, Plan, Resolved,
     receipt::{Convert, FLAGS, convert_outcome, convert_turn, hex, pack, regular, unpack},
 };
+use crate::message::{Message, msg};
 
 pub(crate) fn copy(mut source: impl Read, mut dest: impl Write) -> io::Result<String> {
     let mut hash = Sha256::new();
@@ -153,7 +154,9 @@ impl Staged {
             source(Path::new(workspace), path)
                 .and_then(|(_, after)| unchanged(before, &after))
                 .map_err(|e| {
-                    super::WriteError::Conflict(format!("{path}: changed before commit: {e}"))
+                    super::WriteError::Conflict(
+                        format!("{path}: changed before commit: {e}").into(),
+                    )
                 })?;
         }
         Ok(())
@@ -379,7 +382,9 @@ impl Plan {
                         self.inputs[key].as_str().unwrap(),
                         io::sink(),
                     )
-                    .map_err(|e| Error::Request(format!("{from}: expected artifact file, {e}")))?;
+                    .map_err(|e| {
+                        Error::Request(format!("{from}: expected artifact file, {e}").into())
+                    })?;
                     self.input_artifacts.insert(key.into(), hash);
                 }
             }
@@ -423,10 +428,9 @@ impl Plan {
                         .map_err(|e| format!("{}: {e}", doc.path))?
                 };
                 if hash != origin.revision || size != doc.size {
-                    return Err(super::WriteError::Conflict(format!(
-                        "{}: changed before commit",
-                        doc.path
-                    )));
+                    return Err(super::WriteError::Conflict(
+                        format!("{}: changed before commit", doc.path).into(),
+                    ));
                 }
                 staged.files.insert(hash, file);
             }
@@ -450,9 +454,9 @@ impl Plan {
                 )
                 .map_err(|e| format!("input.{key}: {e}"))?;
             if saved != *hash {
-                return Err(super::WriteError::Conflict(format!(
-                    "input.{key}: artifact changed before commit"
-                )));
+                return Err(super::WriteError::Conflict(
+                    format!("input.{key}: artifact changed before commit").into(),
+                ));
             }
             staged.files.insert(hash.clone(), file);
         }
@@ -532,7 +536,7 @@ fn owner(path: &Path, run: &str, job: &str) -> io::Result<String> {
     let saved: Option<(String, String, String)> =
         super::receipt::read(&path.join(".autopilot-owner"))?;
     if saved != Some((run.into(), job.into(), identity.clone())) {
-        return Err(io::Error::other("Подмена каталога задания"));
+        return Err(msg!("The job directory was replaced").into());
     }
     Ok(identity)
 }
@@ -569,16 +573,18 @@ pub(super) fn local(
     }
 
     let identity = owner(&path, run, &name).map_err(|e| {
-        io::Error::other(format!(
-            "Восстановите каталог задания {}: {e}",
-            path.display()
-        ))
+        msg!(
+            "Restore the job directory {path}: {error}",
+            path = path.display(),
+            error = Message::from(e)
+        )
     })?;
     if previous.is_some_and(|expected| identity != expected) {
-        return Err(io::Error::other(format!(
-            "Подмена каталога задания {}",
-            path.display()
-        )));
+        return Err(msg!(
+            "The job directory {path} was replaced",
+            path = path.display()
+        )
+        .into());
     }
     Ok((path.display().to_string(), identity))
 }

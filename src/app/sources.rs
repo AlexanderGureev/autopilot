@@ -1,6 +1,7 @@
 use super::{
     Binding, Catalog, Document, Edition, Error, Map, Names, Proof, Source, Target, Values,
 };
+use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -39,20 +40,21 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    fn change(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<String> {
+    fn change(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<Message> {
         if self.revision.is_empty() {
             return None;
         }
         let reason = queue.material_change(job, &self.revision, self.edition.as_ref())?;
         Some(if job.source.as_ref().unwrap().revision != self.revision {
-            "Ревизия отличается от назначенной".into()
+            msg!("The revision differs from the assigned one")
         } else {
-            reason
+            reason.into()
         })
     }
 
-    fn assignment_problem(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<String> {
-        self.problem.clone().or_else(|| self.change(queue, job))
+    fn assignment_problem(&self, queue: &super::Queue, job: &crate::core::Job) -> Option<Message> {
+        let problem = self.problem.as_deref().map(Message::from);
+        problem.or_else(|| self.change(queue, job))
     }
 }
 
@@ -82,7 +84,7 @@ pub(crate) struct Item {
     revision: Option<String>,
     pub references: Names,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
+    pub problem: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     document: Option<Document>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,13 +202,13 @@ impl Inventory {
         name: &str,
         catalog: &Catalog,
         workflow: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let source = &catalog.config.sources[name];
         self.validate(source, queue.target.as_ref())?;
         if workflow != source.workflow {
             catalog
                 .check_bindings(source, workflow)
-                .map_err(|e| format!("{} → {workflow}: {e}", source.workflow))?;
+                .map_err(|e| e.within(format!("{} → {workflow}", source.workflow)))?;
         }
 
         let fields = source.fields();
@@ -250,7 +252,7 @@ impl Inventory {
                     let problem = if let Some(job) = queue.producer(name, dep) {
                         queue
                             .incompatibility(job, workflow, &fields, item.edition.is_some())
-                            .or_else(|| record.and_then(|r| r.assignment_problem(queue, job)))
+                            .or_else(|| Some(record?.assignment_problem(queue, job)?.english()))
                             .map(|why| {
                                 format!(
                                     "{why}, requires {workflow}, {} assigned {}",
@@ -290,17 +292,18 @@ impl Inventory {
         Ok(())
     }
 
-    pub fn excluded(&self, queue: &super::Queue, name: &str, key: &str) -> Option<String> {
+    pub fn excluded(&self, queue: &super::Queue, name: &str, key: &str) -> Option<Message> {
         if let Some(job) = queue.producer(name, key) {
+            let assigned = Message::from(format!("assigned {}", job.job_id));
             return Some(match self.items[key].assignment_problem(queue, job) {
-                Some(why) => format!("assigned {}: {why}", job.job_id),
-                None => format!("assigned {}", job.job_id),
+                Some(why) => why.within(assigned),
+                None => assigned,
             });
         }
         if queue.retired.get(name).is_some_and(|set| set.contains(key)) {
             return Some("already issued and removed".into());
         }
-        self.items[key].problem.clone()
+        self.items[key].problem.as_deref().map(Message::from)
     }
 
     pub fn summary(&self, name: &str, queue: &super::Queue) -> Available {
@@ -317,7 +320,7 @@ impl Inventory {
                     revision: revision.cloned(),
                     references: item.references.clone(),
                     problem: if job.is_some() {
-                        item.problem.clone().or(change)
+                        item.problem.as_deref().map(Message::from).or(change)
                     } else {
                         self.excluded(queue, name, key)
                     },
@@ -378,7 +381,7 @@ impl Catalog {
                 }
             }
             self.check_bindings(source, &source.workflow)
-                .map_err(context)?;
+                .map_err(|e| context(e.english()))?;
         }
         Ok(())
     }
@@ -402,7 +405,7 @@ impl Catalog {
         })
     }
 
-    pub fn check_bindings(&self, source: &Source, workflow: &str) -> Result<(), String> {
+    pub fn check_bindings(&self, source: &Source, workflow: &str) -> Result<(), Message> {
         let graph = self.workflow(workflow)?;
         let adapter = Adapter::get(&source.adapter)?;
         let expected = &graph.contract.inputs;
@@ -411,7 +414,8 @@ impl Catalog {
                 "{workflow} expects {:?}, source binds {:?}",
                 expected.keys(),
                 source.inputs.keys()
-            ));
+            )
+            .into());
         }
         for (name, binding) in &source.inputs {
             let schema = &expected[name];

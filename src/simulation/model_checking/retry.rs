@@ -4,6 +4,7 @@ use super::protocol::{
 };
 use super::{Effect, Examples, begin, explore, probe, retry_question};
 use crate::app::{Answer, Diagnostics, Event, Intent, Outcome, Session, Status, Values};
+use crate::message::Message;
 use crate::simulation::{Simulation, site};
 
 pub(in crate::simulation) const NAME: &str = "model-check-retry";
@@ -14,10 +15,11 @@ const ISSUE: [&str; 3] = [YES, UNKNOWN, "Wake"];
 const RECONSIDER: [&str; 5] = [NO, "Resume", "Approve(Q2)", UNKNOWN, "Wake"];
 const LATE: [&str; DEPTH] = [YES, UNKNOWN, "Wake", ADMIT_2, UNKNOWN_2, SUCCESS];
 
-pub(in crate::simulation) fn mismatch(reason: String) -> String {
+pub(in crate::simulation) fn mismatch(reason: Message) -> Message {
     format!(
-        "protocol, one external step, confirmed start and stop, 4 requests + 2 per question + 3 for T2, depth {DEPTH} after Begin → Admit(T1) → Unknown(T1): {reason}"
-    )
+        "protocol, one external step, confirmed start and stop, 4 requests + 2 per question + 3 for T2, depth {DEPTH} after Begin → Admit(T1) → Unknown(T1): {}",
+        reason.english()
+    ).into()
 }
 
 fn requests(
@@ -65,7 +67,7 @@ fn requests(
 fn prepare(
     sim: &mut Simulation,
     initial: Session,
-) -> Result<(Session, [(Outcome, Diagnostics); 2]), String> {
+) -> Result<(Session, [(Outcome, Diagnostics); 2]), Message> {
     let started = begin(&initial, &sim.run_id)?;
     let Some(Intent::Start(first)) = started.history[0].actions.first() else {
         return Err("expected one assignment at Begin, got different actions".into());
@@ -76,7 +78,7 @@ fn prepare(
         || started.state.assigned(id) != Some(first)
         || !started.state.requests().is_empty()
     {
-        return Err(format!("expected a reservation for one, got invalid {id}"));
+        return Err(format!("expected a reservation for one, got invalid {id}").into());
     }
 
     check(
@@ -101,7 +103,8 @@ fn prepare(
     {
         return Err(format!(
             "expected only admission of {id} at 1 ms, got {effect:?} or unexpected state"
-        ));
+        )
+        .into());
     }
 
     let missing = unknown(id, true);
@@ -113,13 +116,17 @@ fn prepare(
     {
         return Err(format!(
             "expected one retry question for {id} at 2 ms, got {effect:?} or unexpected state"
-        ));
+        )
+        .into());
     }
 
     Ok((root, successes))
 }
 
-pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+pub(in crate::simulation) fn run(
+    mut sim: Simulation,
+    initial: Session,
+) -> Result<Session, Message> {
     known_failure(&sim.run_id)?;
     let (root, successes) = prepare(&mut sim, initial)?;
     let run = &sim.run_id;
@@ -171,7 +178,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
 
 // Both clients submit the identical decision. Keep the original event
 // addressable after every write, including a successful first confirmation.
-fn known_failure(run: &str) -> Result<(), String> {
+fn known_failure(run: &str) -> Result<(), Message> {
     use crate::app::{Catalog, Map};
     let c = Catalog::read(
         "version=2\n[execution]\nretry={limit=1,delay='2s',on=['invalidResponse']}\n[operations.'ask@1']\nkind='agent'\nexecutor='codex'\ninstruction='ask'",
@@ -280,12 +287,12 @@ fn known_failure(run: &str) -> Result<(), String> {
         },
     )?;
     if reached != [true; 3] {
-        return Err(format!("INV-021: missing witness {reached:?}"));
+        return Err(format!("INV-021: missing witness {reached:?}").into());
     }
     Ok(())
 }
 
-fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), String> {
+fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), Message> {
     let first = "1:one:1";
     let (_, root) = super::probe_from(
         admitted,
@@ -380,7 +387,7 @@ fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), 
     }
     frontier.finish()?;
     if reached != [true; 3] {
-        return Err(format!("INV-021: missing delay witness {reached:?}"));
+        return Err(format!("INV-021: missing delay witness {reached:?}").into());
     }
     Ok(())
 }
@@ -389,7 +396,7 @@ fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), 
 pub(in crate::simulation) fn after_approval(
     mut sim: Simulation,
     initial: Session,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let (mut s, successes) = prepare(&mut sim, initial)?;
     for label in [
         YES,
@@ -416,9 +423,9 @@ pub(in crate::simulation) fn after_approval(
             Effect::Recorded
         };
         if effect != expected {
-            return Err(format!(
-                "INV-016: expected {expected:?} for {label}, got {effect:?}"
-            ));
+            return Err(
+                format!("INV-016: expected {expected:?} for {label}, got {effect:?}").into(),
+            );
         }
         if label == SUCCESS && !next.state.verifying(NODE) {
             return Err("INV-016: lost approval for T2 after late T1 success".into());
@@ -432,7 +439,7 @@ pub(in crate::simulation) fn after_approval(
     Ok(())
 }
 
-fn example(path: &[String], session: &Session) -> Result<(), String> {
+fn example(path: &[String], session: &Session) -> Result<(), Message> {
     let step = session.step(NODE);
     let attempts = &step.attempts;
     if (path == ISSUE || path == RECONSIDER)
@@ -461,7 +468,7 @@ fn example(path: &[String], session: &Session) -> Result<(), String> {
         {
             return Err(format!(
                 "required example: expected a new open retry question for {id}, got different questions"
-            ));
+            ).into());
         }
     }
     if path == REPORT {
@@ -479,7 +486,8 @@ fn example(path: &[String], session: &Session) -> Result<(), String> {
         {
             return Err(format!(
                 "expected closed success with material of {attempt_id}, got different result"
-            ));
+            )
+            .into());
         }
     }
     Ok(())
@@ -498,7 +506,7 @@ fn success_of<'a>(event: &'a Event, id: &str) -> Option<&'a Values> {
 
 // Read the actual Start decisions and the question lifetimes reconstructed by
 // Session. The engine's current retry permission is not evidence of consent.
-fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> Result<(), String> {
+fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> Result<(), Message> {
     // Session::step joins every recorded reconciliation to its receipt.
     for record in &branch.history {
         if let Event::Reconciled { attempt_id, .. } = &record.event
@@ -506,7 +514,8 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
         {
             return Err(format!(
                 "expected recorded reconciliation for {attempt_id}, got no receipt"
-            ));
+            )
+            .into());
         }
     }
 
@@ -524,11 +533,11 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
             .iter()
             .map(|q| q.id.as_str())
             .collect::<Vec<_>>();
-        format!(
+        Message::from(format!(
             "{reason} (attempts [{}], questions [{}])",
             attempts.join(", "),
             questions.join(", ")
-        )
+        ))
     };
 
     // In this fixture T1 can only repeat the same Unknown or supply a late

@@ -21,7 +21,7 @@ inputs.lines = { from = "lines.count" }
 id = "approve"
 uses = "accept@1"
 inputs.subject = { from = "combine.report" }
-inputs.question = { value = "Экспортировать эту редакцию отчёта?" }
+inputs.question = { value = "Export this version of the report?" }
 
 [[nodes]]
 id = "export"

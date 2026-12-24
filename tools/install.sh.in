@@ -6,7 +6,7 @@ download_autopilot() {
         --connect-timeout 10 --max-time 120 --output "$2" --write-out '%{url_effective}' "$1")
     case "$effective" in
         "$1"|https://release-assets.githubusercontent.com/*|https://objects.githubusercontent.com/*) ;;
-        *) echo 'Недопустимый адрес загрузки Autopilot' >&2; exit 1 ;;
+        *) echo 'Autopilot download came from an unexpected address' >&2; exit 1 ;;
     esac
 }
 
@@ -18,7 +18,7 @@ prepare_autopilot() {
         Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
         Linux-x86_64) platform=linux-x86_64 ;;
         *)
-            echo "Нет сборки Autopilot для $host. В Windows запустите установку внутри WSL 2." >&2
+            echo "There is no Autopilot build for $host. On Windows run the installer inside WSL 2." >&2
             exit 1
             ;;
     esac
@@ -31,14 +31,19 @@ prepare_autopilot() {
 @SHA256SUMS@
 SUMS
     )
+    if [ -z "$expected" ]; then
+        echo "Autopilot @TAG@ has no build for $host" >&2
+        exit 1
+    fi
+
     if command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum < "$tmp/$archive")
     else
         actual=$(shasum -a 256 < "$tmp/$archive")
     fi
 
-    if [ -z "$expected" ] || [ "${actual%% *}" != "$expected" ]; then
-        echo "Ошибка проверки SHA-256 для $archive" >&2
+    if [ "${actual%% *}" != "$expected" ]; then
+        echo "SHA-256 check failed for $archive" >&2
         exit 1
     fi
 
@@ -47,14 +52,14 @@ SUMS
     tag=@TAG@
     (cd "$tmp" && env -i PATH="$PATH" ./autopilot --version > version)
     if ! printf 'autopilot %s\n' "${tag#v}" | cmp -s - "$tmp/version"; then
-        echo "Версия CLI не совпадает с тегом $tag" >&2
+        echo "CLI version does not match the tag $tag" >&2
         exit 1
     fi
 }
 
 install_autopilot() {
     if [ "${AUTOPILOT_ROLE+x}" = x ]; then
-        echo 'Исполнитель AUTOPILOT_ROLE не может устанавливать Autopilot' >&2
+        echo 'The executor AUTOPILOT_ROLE cannot install Autopilot' >&2
         exit 1
     fi
     dir="${HOME:?}/.local/bin"
@@ -63,9 +68,9 @@ install_autopilot() {
     # A pre-format-6 installation may have just one copy of the old CLI.
     # Do not execute it or open the database to guess its format.
     if [ -f "$dest" ] && [ ! -L "$dest" ] && [ -e "$HOME/.local/state/autopilot/runs.sqlite3" ]; then
-        echo 'Сохранены прежний файл autopilot и база запусков. Проверьте формат через autopilot get status --json.' >&2
-        echo 'Перед переходом на формат 6 сохраните прежнюю установку, сборки и каталог состояния по инструкции в руководстве.' >&2
-        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#переход-на-формат-6' >&2
+        echo 'The previous autopilot file and the run database were kept. Check the format with autopilot get status --json.' >&2
+        echo 'Before moving to format 6, save the previous installation, builds and state directory as the guide describes.' >&2
+        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#moving-to-format-6' >&2
         exit 1
     fi
 
@@ -76,18 +81,18 @@ install_autopilot() {
     prepare_autopilot
     (cd "$tmp" && env -i HOME="$HOME" PATH="$PATH" ./autopilot internal-install "$tag")
     (cd / && env -i PATH="$PATH" "$dest" --version)
-    printf 'Установлено в %s\n' "$dest"
+    printf 'Installed at %s\n' "$dest"
 
     short="$dir/ap"
     if current=$(command -v ap) || [ -e "$short" ] || [ -L "$short" ]; then
         current=${current:-$short}
         if [ ! "$current" -ef "$dest" ]; then
-            printf 'Имя ap уже занято (%s). Используйте autopilot.\n' "$current" >&2
+            printf 'The name ap is already taken (%s). Use autopilot.\n' "$current" >&2
         fi
     elif ln -s autopilot "$short"; then
-        printf 'Создана ссылка %s → autopilot\n' "$short"
+        printf 'Created the link %s → autopilot\n' "$short"
     else
-        echo 'Не удалось создать ссылку ap. Используйте autopilot.' >&2
+        echo 'Could not create the link ap. Use autopilot.' >&2
     fi
 
     if current=$(command -v autopilot) && [ "$current" = "$dest" ]; then
@@ -104,17 +109,17 @@ install_autopilot() {
             esac
             ;;
         */fish)
-            echo 'Чтобы команда autopilot запускала эту версию, выполните'
+            echo 'To make the autopilot command start this version, run'
             echo '  fish_add_path ~/.local/bin'
             return
             ;;
         *)
-            printf 'Чтобы команда autopilot запускала эту версию, добавьте %s в начало PATH\n' "$dir"
+            printf 'To make the autopilot command start this version, put %s first in PATH\n' "$dir"
             return
             ;;
     esac
 
-    echo 'Чтобы команда autopilot запускала эту версию, выполните'
+    echo 'To make the autopilot command start this version, run'
     line="export PATH=\"\$HOME/.local/bin:\$PATH\""
     printf "  echo '%s' >> ~/%s\n  %s\n" "$line" "$rc" "$line"
 }

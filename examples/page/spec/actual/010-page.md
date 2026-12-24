@@ -4,10 +4,10 @@ depends = []
 ownerCriteria = []
 +++
 
-# 010. Страница проекта
+# 010. Project page
 
-Создать автономную русскую страницу index.html с заголовком «Порядок работы».
-Для общей проверки выполнить /bin/test -s index.html.
+Create a self-contained English page index.html with the heading "How we work".
+For the overall check run /bin/test -s index.html.
 
-## Критерии готовности
-1. В index.html есть заголовок и отдельная строка <html lang="ru">.
+## Acceptance criteria
+1. index.html has the heading and a separate line <html lang="en">.

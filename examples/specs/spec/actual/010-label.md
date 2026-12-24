@@ -4,9 +4,9 @@ depends = []
 ownerCriteria = [2]
 +++
 
-# 010. Название продукта
+# 010. Product name
 
-Подготовить label.txt для внешней приёмки.
+Prepare label.txt for external acceptance.
 
-1. В label.txt записана строка Autopilot.
-2. Владелец подтверждает написание названия.
+1. label.txt holds the line Autopilot.
+2. The owner confirms the spelling of the name.

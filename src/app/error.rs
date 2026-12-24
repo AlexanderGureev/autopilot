@@ -1,46 +1,40 @@
 use crate::core::{ProjectError, ReferenceError, ReferenceKind, Rejection};
+use crate::message::{Message, msg};
 
-impl std::fmt::Display for ReferenceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl ReferenceError {
+    pub fn message(&self) -> Message {
         let reason = match self.kind {
-            ReferenceKind::Operation => "Неизвестная операция или версия",
-            ReferenceKind::Node => "Неизвестный шаг",
-            ReferenceKind::Output => "Неизвестный выход",
-            ReferenceKind::Input => "Неизвестный вход графа",
+            ReferenceKind::Operation => msg!("Unknown operation or version"),
+            ReferenceKind::Node => msg!("Unknown step"),
+            ReferenceKind::Output => msg!("Unknown output"),
+            ReferenceKind::Input => msg!("Unknown graph input"),
         };
-        write!(
-            f,
-            "{} {}.{} — {reason} {:?}. ",
-            self.file, self.node, self.field, self.received
-        )?;
-        if self.available.is_empty() {
-            write!(f, "Вариантов нет.")?;
-            if matches!(self.kind, ReferenceKind::Operation) {
-                write!(
-                    f,
-                    " Сверьте [operations] в autopilot.toml или сохранённый список встроенных операций."
-                )?;
-            }
+        let mut parts = vec![
+            format!("{} {}.{} —", self.file, self.node, self.field).into(),
+            reason,
+            format!("{:?}.", self.received).into(),
+        ];
+
+        if !self.available.is_empty() {
+            let names: Vec<_> = self.available.iter().map(String::as_str).collect();
+            parts.push(msg!("Choices — {names}", names = names.join(", ")));
         } else {
-            write!(
-                f,
-                "Варианты — {}",
-                self.available
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )?;
+            parts.push(msg!("There are no choices."));
+            if matches!(self.kind, ReferenceKind::Operation) {
+                parts.push(msg!(
+                    "Check [operations] in autopilot.toml or the saved list of built-in operations."
+                ));
+            }
         }
-        Ok(())
+        Message::sentences(parts)
     }
 }
 
-impl From<ProjectError> for String {
+impl From<ProjectError> for Message {
     fn from(error: ProjectError) -> Self {
         match error {
             ProjectError::Message(message) => message,
-            ProjectError::Reference(reference) => reference.to_string(),
+            ProjectError::Reference(reference) => reference.message(),
         }
     }
 }
@@ -48,30 +42,30 @@ impl From<ProjectError> for String {
 #[derive(Debug)]
 pub(crate) enum Error {
     Interrupted,
-    Request(String),
+    Request(Message),
     Project(ProjectError),
     Stale,
-    Conflict(String),
-    MissingTool(String),
+    Conflict(Message),
+    MissingTool(Message),
     WaitTimeout(String),
-    Git(String),
-    Io(String),
-    Storage(String),
-    Runtime(String),
-    Build(String),
+    Git(Message),
+    Io(Message),
+    Storage(Message),
+    Runtime(Message),
+    Build(Message),
 }
 
 impl Error {
-    pub fn project(message: String) -> Self {
+    pub fn project(message: Message) -> Self {
         Self::Project(message.into())
     }
 
     pub fn io(error: std::io::Error) -> Self {
-        Self::Io(error.to_string())
+        Self::Io(error.into())
     }
 
     pub fn build(error: std::io::Error) -> Self {
-        Self::Build(error.to_string())
+        Self::Build(error.into())
     }
 }
 
@@ -81,7 +75,7 @@ impl From<Rejection> for Error {
             Rejection::Request(message) => Self::Request(message),
             Rejection::Project(message) => Self::project(message),
             Rejection::Stale => Self::Stale,
-            Rejection::Conflict => Self::Conflict("Изменилась версия запуска".into()),
+            Rejection::Conflict => Self::Conflict(error.into()),
         }
     }
 }
@@ -89,13 +83,19 @@ impl From<Rejection> for Error {
 // Only the storage adapter can report a failed compare-and-swap.
 pub(crate) enum WriteError {
     Interrupted,
-    Conflict(String),
-    Storage(String),
+    Conflict(Message),
+    Storage(Message),
+}
+
+impl From<Message> for WriteError {
+    fn from(message: Message) -> Self {
+        Self::Storage(message)
+    }
 }
 
 impl From<String> for WriteError {
     fn from(message: String) -> Self {
-        Self::Storage(message)
+        Self::Storage(message.into())
     }
 }
 
@@ -109,13 +109,13 @@ impl From<WriteError> for Error {
     }
 }
 
-impl From<Error> for String {
+impl From<Error> for Message {
     fn from(error: Error) -> Self {
         match error {
-            Error::Interrupted => "Операция прервана до записи".into(),
+            Error::Interrupted => msg!("The operation was interrupted before the write"),
             Error::Project(error) => error.into(),
-            Error::WaitTimeout(message)
-            | Error::Request(message)
+            Error::WaitTimeout(id) => id.into(),
+            Error::Request(message)
             | Error::Conflict(message)
             | Error::Storage(message)
             | Error::Io(message)
@@ -123,7 +123,7 @@ impl From<Error> for String {
             | Error::MissingTool(message)
             | Error::Build(message)
             | Error::Runtime(message) => message,
-            Error::Stale => "Устаревший запрос".into(),
+            Error::Stale => Rejection::Stale.into(),
         }
     }
 }

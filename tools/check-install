@@ -13,13 +13,13 @@ trap 'rm -rf "$package"' EXIT
 tested=$archive
 tar -xzf "$dist/$archive" -C "$package"
 test -x "$package/autopilot"
-for path in LICENSE Cargo.lock README.md skills/autopilot/SKILL.md \
-    docs/guide.md docs/architecture.md docs/invariants.md docs/release.md \
+for path in LICENSE Cargo.lock README.md README.ru.md skills/autopilot/SKILL.md \
+    docs/guide.md docs/guide.ru.md docs/architecture.md docs/invariants.md docs/release.md \
     docs/measurements/README.md docs/measurements/*.jsonl
 do
     cmp "$path" "$package/$path"
 done
-cmp docs/assets/banner.webp "$package/docs/assets/banner.webp"
+for path in docs/assets/banner.webp docs/assets/banner.ru.webp; do cmp "$path" "$package/$path"; done
 test -x "$package/examples/article/bin/export-report"
 
 mkdir "$package/bin" "$package/home"
@@ -100,7 +100,7 @@ for file in "$package/bad" "$package/wrong.tar.gz" "$package/blank.tar.gz"; do
     sed "s/^[0-9a-f]*  $archive$/${digest%% *}  $archive/" "$dist/install.sh" > "$package/install.sh"
     reject_update "$file" "" "$package/install.sh"
     if [ "$file" != "$package/bad" ]; then
-        grep -Fq "Версия CLI" "$package/error"
+        grep -Fq "CLI version" "$package/error"
     fi
 done
 check_install "$dist/$archive"
@@ -118,8 +118,8 @@ if [ "$version" != "autopilot ${RELEASE_TAG#v}" ]; then
 fi
 
 "$cli" get | grep -Fx "Autopilot ${RELEASE_TAG#v}"
-"$cli" get | grep -F 'Публичная альфа'
-"$cli" --help | grep -F 'Публичная альфа'
+"$cli" get | grep -F 'Public alpha'
+"$cli" --help | grep -F 'Public alpha'
 ap plan --workflow checks
 "$cli" run --workflow checks --json > "$package/run.json"
 status=$("$cli" status --workflow checks)

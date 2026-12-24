@@ -1,5 +1,5 @@
 version = 1
-description = "Две рецензии дерева до проверки, аудит кандидата до доставки"
+description = "Two reviews of the tree before the check, an audit of the candidate before delivery"
 inputs = ["spec"]
 
 [[nodes]]

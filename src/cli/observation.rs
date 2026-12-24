@@ -6,6 +6,8 @@ use crate::app::{
     inspection::{Executor, Inspection},
     view::{Advice, Kind, QuestionView, Summary},
 };
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 use std::fmt::Write;
 use unicode_width::UnicodeWidthStr;
 
@@ -27,14 +29,18 @@ pub(super) fn escaped(value: &str) -> String {
 }
 
 // Keep long paths and decision subjects intact without widening every row.
-pub(super) fn table<const N: usize>(text: &mut String, titles: [&str; N], rows: Vec<[String; N]>) {
+pub(super) fn table<const N: usize>(
+    text: &mut String,
+    titles: [String; N],
+    rows: Vec<[String; N]>,
+) {
     detailed_table(text, titles, rows.into_iter().map(|row| (row, None)), false);
 }
 
-pub(super) fn detailed_table<'a, const N: usize>(
+pub(super) fn detailed_table<const N: usize>(
     text: &mut String,
-    titles: [&str; N],
-    rows: impl IntoIterator<Item = ([String; N], Option<&'a str>)>,
+    titles: [String; N],
+    rows: impl IntoIterator<Item = ([String; N], Option<String>)>,
     keep_key: bool,
 ) {
     let rows: Vec<_> = rows
@@ -49,7 +55,7 @@ pub(super) fn detailed_table<'a, const N: usize>(
         .ok()
         .filter(|n| *n > 0)
         .unwrap_or(80);
-    let mut widths = titles.map(|s| s.width());
+    let mut widths = titles.each_ref().map(|s| s.width());
     for (row, _) in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.width());
@@ -65,7 +71,7 @@ pub(super) fn detailed_table<'a, const N: usize>(
         widths[i] = titles[i].width();
     }
     text.push('\n');
-    for (row, note) in std::iter::once(&(titles.map(str::to_owned), None)).chain(&rows) {
+    for (row, note) in std::iter::once(&(titles.clone(), None)).chain(&rows) {
         text.push('\n');
         let mut details = String::new();
         for (i, cell) in row.iter().enumerate() {
@@ -105,8 +111,8 @@ fn headline(state: app::view::RunState) -> &'static str {
     }
 }
 
-pub(super) fn wait_line(wait: &WaitReason) -> String {
-    let mut line = wait.reason.clone();
+pub(super) fn wait_line(locale: &Locale, wait: &WaitReason) -> String {
+    let mut line = locale.text(&wait.reason);
     if let Some(state) = &wait.state {
         write!(line, "  {}", state.to_uppercase()).unwrap();
     }
@@ -149,35 +155,36 @@ pub(super) fn safe(text: &str) -> String {
         .filter(|c| *c == '\n' || !c.is_control())
         .collect()
 }
-pub(super) fn size(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| "размер неизвестен".into(), |n| format!("{n} Б"))
+pub(super) fn size(locale: &Locale, bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| tr!(locale, "size unknown"), |n| tr!(locale, "{n} B", n))
 }
 
-fn duration(ms: u64) -> String {
+fn duration(locale: &Locale, ms: u64) -> String {
     if ms < 1000 {
-        format!("{ms} мс")
+        tr!(locale, "{n} ms", n = ms)
     } else if ms.is_multiple_of(1000) {
-        format!("{} с", ms / 1000)
+        tr!(locale, "{n} s", n = ms / 1000)
     } else {
-        format!("{}.{:03} с", ms / 1000, ms % 1000)
+        let seconds = format!("{}.{:03}", ms / 1000, ms % 1000);
+        tr!(locale, "{n} s", n = seconds)
     }
 }
-fn missing(value: &Missing) -> String {
+fn missing(locale: &Locale, value: &Missing) -> String {
     match value {
-        Missing::Pending => "ожидается".into(),
-        Missing::Empty => "нет".into(),
-        Missing::NotApplicable => "неприменимо".into(),
-        Missing::Unknown { reason } => format!("неизвестно · {reason}"),
+        Missing::Pending => tr!(locale, "expected"),
+        Missing::Empty => tr!(locale, "none"),
+        Missing::NotApplicable => tr!(locale, "not applicable"),
+        Missing::Unknown { reason } => tr!(locale, "unknown · {reason}", reason),
     }
 }
-fn observed<T: serde::Serialize>(v: &Observed<T>) -> String {
+fn observed<T: serde::Serialize>(locale: &Locale, v: &Observed<T>) -> String {
     match v {
-        Observed::Missing(m) => missing(m),
+        Observed::Missing(m) => missing(locale, m),
         Observed::Known(value) => serde_json::json!(value).to_string(),
     }
 }
 
-fn executor(v: &Executor) -> String {
+fn executor(locale: &Locale, v: &Executor) -> String {
     match v {
         Executor::Git { .. } | Executor::Operation(Operation::Local) => "git".into(),
         Executor::Operation(Operation::Command { argv } | Operation::External { argv }) => {
@@ -185,14 +192,20 @@ fn executor(v: &Executor) -> String {
         }
         Executor::Operation(Operation::Agent { executor, .. }) => executor.clone(),
         Executor::Operation(Operation::Workflow { workflow }) => workflow.clone(),
-        Executor::Operation(Operation::Approval) => "Владелец".into(),
+        Executor::Operation(Operation::Approval) => tr!(locale, "Owner"),
     }
 }
-fn observation(text: &mut String, a: &Observation, now: Option<u64>) {
+fn observation(locale: &Locale, text: &mut String, a: &Observation, now: Option<u64>) {
     let age = |time: &Observed<u64>| {
         now.zip(time.get()).map_or_else(
-            || observed(time),
-            |(now, t)| format!("{} назад", duration(now.saturating_sub(*t))),
+            || observed(locale, time),
+            |(now, t)| {
+                tr!(
+                    locale,
+                    "{time} ago",
+                    time = duration(locale, now.saturating_sub(*t))
+                )
+            },
         )
     };
     match &a.last_activity {
@@ -201,162 +214,231 @@ fn observation(text: &mut String, a: &Observation, now: Option<u64>) {
             "\n    {}  {}  {}",
             last.kind,
             last.time.as_ref().map(&age).unwrap_or_default(),
-            last.line
+            locale.text(&last.line)
         )
         .unwrap(),
-        Observed::Missing(m) => write!(text, "\n    Сообщения  {}", missing(m)).unwrap(),
+        Observed::Missing(m) => {
+            let state = missing(locale, m);
+            write!(text, "\n    {}", tr!(locale, "Messages  {state}", state)).unwrap();
+        }
     }
     if a.last_activity.get().and_then(|l| l.time.as_ref()) != Some(&a.last_output_at) {
-        write!(text, "\n    Последний вывод  {}", age(&a.last_output_at)).unwrap();
+        let time = age(&a.last_output_at);
+        write!(text, "\n    {}", tr!(locale, "Last output  {time}", time)).unwrap();
     }
-    match &a.current {
-        Observed::Known(l) => write!(text, "\n    Текущая операция  {}", l.line).unwrap(),
-        Observed::Missing(Missing::NotApplicable) => {}
-        Observed::Missing(m) => write!(text, "\n    Текущая операция  {}", missing(m)).unwrap(),
+    let current = match &a.current {
+        Observed::Known(l) => Some(locale.text(&l.line)),
+        Observed::Missing(Missing::NotApplicable) => None,
+        Observed::Missing(m) => Some(missing(locale, m)),
+    };
+    if let Some(operation) = current {
+        let line = tr!(locale, "Current operation  {operation}", operation);
+        write!(text, "\n    {line}").unwrap();
     }
     for s in [&a.notice, &a.gap].into_iter().flatten() {
-        write!(text, "\n    {s}").unwrap();
+        write!(text, "\n    {}", locale.text(s)).unwrap();
     }
 }
 
-fn guidance(text: &mut String, data: &Advice, reads: &[Vec<String>]) {
+fn guidance(locale: &Locale, text: &mut String, data: &Advice, reads: &[Vec<String>]) {
     if !reads.is_empty() {
-        text.push_str("\n\nСначала проверить");
+        write!(text, "\n\n{}", tr!(locale, "Check first")).unwrap();
         for args in reads {
             write!(text, "\n→ {}", hint(args)).unwrap();
         }
     }
-    write!(text, "\n\n{}", data.resolution).unwrap();
+    write!(text, "\n\n{}", locale.text(&data.resolution)).unwrap();
     if let Some(args) = &data.next_step {
+        let dir = escaped(&data.workspace);
         write!(
             text,
-            "\nПо поручению владельца · каталог {}",
-            escaped(&data.workspace)
+            "\n{}",
+            tr!(locale, "When the owner asks · directory {dir}", dir)
         )
         .unwrap();
         if let Some(t) = &data.target {
-            write!(text, " · исходная ветка {}", t.branch).unwrap();
+            let branch = tr!(locale, "source branch {branch}", branch = &t.branch);
+            write!(text, " · {branch}").unwrap();
         }
         write!(text, "\n→ {}", hint(args)).unwrap();
     }
 }
 
-pub(super) fn issued(count: impl std::fmt::Display) -> String {
-    format!("Выдано действий {count}, включая служебные фазы")
+pub(super) fn issued(locale: &Locale, count: usize) -> String {
+    tr!(
+        locale,
+        "Actions dispatched {count}, service phases included",
+        count
+    )
 }
 
-pub(super) fn stats(c: &Comparison) -> String {
+pub(super) fn stats(locale: &Locale, c: &Comparison) -> String {
     match (c.files_changed, c.additions, c.deletions, c.binary_files) {
-        (Some(n), Some(a), Some(d), Some(b)) => format!("Файлов {n} · +{a} −{d} · двоичных {b}"),
+        (Some(files), Some(added), Some(removed), Some(binary)) => tr!(
+            locale,
+            "Files {files} · +{added} −{removed} · binary {binary}",
+            files,
+            added,
+            removed,
+            binary
+        ),
         _ => c.unavailable.as_ref().map_or_else(
-            || "Статистика ожидается".into(),
-            |r| format!("Статистика недоступна · {}", single_line(r)),
+            || tr!(locale, "Statistics are pending"),
+            |r| {
+                tr!(
+                    locale,
+                    "Statistics are unavailable · {reason}",
+                    reason = single_line(r)
+                )
+            },
         ),
     }
 }
 
-fn comparison(c: &Comparison, sha: &str) -> String {
-    let command = c
-        .diff
-        .as_deref()
-        .unwrap_or("Внешнее сравнение требует Git с поддержкой --attr-source.");
+fn comparison(locale: &Locale, c: &Comparison, sha: &str) -> String {
+    let command = c.diff.clone().unwrap_or_else(|| {
+        tr!(
+            locale,
+            "An external diff needs Git with --attr-source support."
+        )
+    });
     format!(
-        "{} → {sha}\nВ каталоге {}\n{command}\nЛокальные атрибуты и настройки инструментов могут влиять на внешнее сравнение.",
+        "{} → {sha}\n{}\n{command}\n{}",
         c.base_sha,
-        escaped(&c.repository)
+        tr!(locale, "In directory {dir}", dir = escaped(&c.repository)),
+        tr!(
+            locale,
+            "Local attributes and tool settings can affect an external diff."
+        ),
     )
 }
 
-pub(super) fn candidate(v: &Candidate, limit: usize, details: bool) -> String {
+pub(super) fn candidate(locale: &Locale, v: &Candidate, limit: usize, details: bool) -> String {
     let state = match v.stage {
-        Stage::Preparing => "Подготовка",
-        Stage::Prepared => "Кандидат подготовлен",
-        Stage::Waiting => "Ожидает решения",
-        Stage::Rejected => "Отказ",
-        Stage::Included => "Включён в результат запуска",
-        Stage::Historical => "Историческая версия",
+        Stage::Preparing => tr!(locale, "In preparation"),
+        Stage::Prepared => tr!(locale, "Candidate is ready"),
+        Stage::Waiting => tr!(locale, "Waiting for a decision"),
+        Stage::Rejected => tr!(locale, "Refused"),
+        Stage::Included => tr!(locale, "Included in the run result"),
+        Stage::Historical => tr!(locale, "Historical version"),
     };
     let c = &v.comparison;
+    let base = format!("{:.8}", c.base_sha);
     let mut text = format!(
-        "{state} · {}\nПринятая база {:.8}",
-        c.source_branch, c.base_sha
+        "{state} · {}\n{}",
+        c.source_branch,
+        tr!(locale, "Accepted base {base}", base)
     );
     if let Some(sha) = &v.candidate_sha {
-        write!(text, " → кандидат {sha:.8}\n{}", stats(c)).unwrap();
+        let sha = format!("{sha:.8}");
+        write!(
+            text,
+            " → {}\n{}",
+            tr!(locale, "candidate {sha}", sha),
+            stats(locale, c)
+        )
+        .unwrap();
     }
     for (name, state) in &v.checks {
         write!(text, "\n{name} · {state}").unwrap();
     }
     if v.resolution != Resolution::None {
         let how = match v.resolution {
-            Resolution::None => "",
-            Resolution::Pending => "ожидает проверки",
-            Resolution::Manual => "разрешён вручную",
-            Resolution::Agent => "разрешён агентом",
+            Resolution::None => unreachable!(),
+            Resolution::Pending => tr!(locale, "Merge conflict waits for a check"),
+            Resolution::Manual => tr!(locale, "Merge conflict resolved by hand"),
+            Resolution::Agent => tr!(locale, "Merge conflict resolved by an agent"),
         };
-        write!(
-            text,
-            "\nКонфликт слияния {how} · файлов {}",
-            v.conflicted_files
-        )
-        .unwrap();
+        let files = tr!(locale, "files {n}", n = v.conflicted_files);
+        write!(text, "\n{how} · {files}").unwrap();
         for path in v.conflict_paths.iter().take(limit) {
             write!(text, "\n{}", escaped(path)).unwrap();
         }
         if v.conflicted_files > limit {
-            write!(text, "\n… ещё {}", v.conflicted_files - limit).unwrap();
+            let more = tr!(locale, "… {n} more", n = v.conflicted_files - limit);
+            write!(text, "\n{more}").unwrap();
         }
     }
     if details && let Some(sha) = &v.candidate_sha {
-        write!(text, "\n{}", comparison(c, sha)).unwrap();
+        write!(text, "\n{}", comparison(locale, c, sha)).unwrap();
     }
     text
 }
-pub(super) fn series(data: &Summary) -> String {
+pub(super) fn series(locale: &Locale, data: &Summary) -> String {
     let Some(result) = &data.git_result else {
         return String::new();
     };
     let c = &result.comparison;
     let Some(sha) = &result.result_sha else {
-        return format!(
-            "{} · база {} · принятых коммитов пока нет",
-            c.source_branch, c.base_sha
+        return tr!(
+            locale,
+            "{branch} · base {base} · no accepted commits yet",
+            branch = &c.source_branch,
+            base = &c.base_sha
         );
     };
     let kind = if result.complete {
-        "завершена"
+        tr!(locale, "Series · complete")
     } else if result.partial {
-        "частичный результат"
+        tr!(locale, "Series · partial result")
     } else {
-        "промежуточный результат"
+        tr!(locale, "Series · intermediate result")
     };
     let mut text = format!(
-        "Серия · {kind} · {} · {:.8} → {sha:.8}\n{}\n{}",
+        "{kind} · {} · {:.8} → {sha:.8}\n{}\n{}",
         c.source_branch,
         c.base_sha,
-        stats(c),
-        comparison(c, sha)
+        stats(locale, c),
+        comparison(locale, c, sha)
     );
     if let Some(warning) = &result.branch_warning {
-        write!(text, "\n{warning}").unwrap();
+        write!(text, "\n{}", locale.text(warning)).unwrap();
     }
     if let (Some(save), Some(apply)) = (&result.save, &result.apply) {
-        write!(text,"\nСохраните до clean, иначе результат можно потерять · {save}\nСверьте заново · git branch --show-current · git rev-parse HEAD · git status --short\nНа выбранной чистой ветке · {apply}\nПри расхождении сохраните ветку результата и отдельно проверьте совмещение с новой базой.").unwrap();
+        for line in [
+            tr!(
+                locale,
+                "Save it before clean, or the result may be lost · {command}",
+                command = save
+            ),
+            tr!(
+                locale,
+                "Check again · {command}",
+                command = "git branch --show-current · git rev-parse HEAD · git status --short"
+            ),
+            tr!(
+                locale,
+                "On the chosen clean branch · {command}",
+                command = apply
+            ),
+            tr!(
+                locale,
+                "If they have diverged, save the result branch and check the merge with the new base separately."
+            ),
+        ] {
+            write!(text, "\n{line}").unwrap();
+        }
     }
     text
 }
-fn scope(advice: &Advice, workflow: &str) -> String {
+fn scope(locale: &Locale, advice: &Advice, workflow: &str) -> String {
     match advice.queue_workspace {
-        Some(app::QueueWorkspace::Local) => "очередь local".into(),
-        Some(app::QueueWorkspace::Git) => "очередь Git".into(),
+        Some(app::QueueWorkspace::Local) => tr!(locale, "local queue"),
+        Some(app::QueueWorkspace::Git) => tr!(locale, "Git queue"),
         None => escaped(workflow),
     }
 }
 
-fn activity(text: &mut String, data: &Summary) {
+fn activity(locale: &Locale, text: &mut String, data: &Summary) {
     table(
         text,
-        ["Шаг", "Выдача", "Исполнитель", "Фаза", "Состояние"],
+        [
+            tr!(locale, "Step"),
+            tr!(locale, "Dispatch"),
+            tr!(locale, "Executor"),
+            tr!(locale, "Phase"),
+            tr!(locale, "State"),
+        ],
         data.executors
             .iter()
             .map(|a| {
@@ -375,12 +457,18 @@ fn activity(text: &mut String, data: &Summary) {
     for a in &data.executors {
         if let Some(obs) = &a.activity {
             let mark = match &obs.last_activity {
-                Observed::Known(m) => format!("{} · {}", m.kind, observed(&m.time)),
-                Observed::Missing(m) => missing(m),
+                Observed::Known(m) => format!("{} · {}", m.kind, observed(locale, &m.time)),
+                Observed::Missing(m) => missing(locale, m),
             };
-            write!(text, "\n  {} · активность {mark}", a.address.node_id).unwrap();
+            let line = tr!(
+                locale,
+                "{step} · activity {mark}",
+                step = &a.address.node_id,
+                mark
+            );
+            write!(text, "\n  {line}").unwrap();
             if let Some(gap) = &obs.gap {
-                write!(text, " · {}", escaped(gap)).unwrap();
+                write!(text, " · {}", escaped(&locale.text(gap))).unwrap();
             }
         }
     }
@@ -391,14 +479,21 @@ fn activity(text: &mut String, data: &Summary) {
             .iter()
             .filter_map(|w| match w.kind {
                 app::WaitKind::Pause | app::WaitKind::NoDriver => None,
-                app::WaitKind::Barrier => Some(format!("барьер {}", wait_line(w))),
-                app::WaitKind::Dependency => w.node_id.as_ref().map(|id| format!("ждёт {id}")),
-                _ => Some(wait_line(w)),
+                app::WaitKind::Barrier => Some(tr!(
+                    locale,
+                    "barrier {reason}",
+                    reason = wait_line(locale, w)
+                )),
+                app::WaitKind::Dependency => w
+                    .node_id
+                    .as_ref()
+                    .map(|id| tr!(locale, "waits for {id}", id)),
+                _ => Some(wait_line(locale, w)),
             })
             .collect::<Vec<_>>()
             .join(", ");
         if reasons.is_empty() {
-            reasons.push_str("ожидает выдачи");
+            reasons = tr!(locale, "waits for dispatch");
         }
         if let Some([paths, last]) = waits.last_mut()
             && *last == reasons
@@ -408,46 +503,41 @@ fn activity(text: &mut String, data: &Summary) {
             waits.push([id.clone(), reasons]);
         }
     }
-    table(text, ["Ожидание", "Причина"], waits);
+    table(text, [tr!(locale, "Waiting"), tr!(locale, "Reason")], waits);
 }
 
-pub(super) fn queue(data: &app::view::QueueView) -> String {
+pub(super) fn queue(locale: &Locale, data: &app::view::QueueView) -> String {
     let mut text = format!(
-        "{} · версия {} · {}",
-        scope(&data.advice, ""),
-        data.revision,
+        "{} · {} · {}",
+        scope(locale, &data.advice, ""),
+        tr!(locale, "version {n}", n = data.revision),
         data.state.label()
     );
     if let Some(run) = &data.run_id {
-        write!(
-            text,
-            "\nЗапуск {run} · {}",
-            if data.state == app::view::RunState::Queued {
-                "ещё не начат"
-            } else if data.active {
-                "начат"
-            } else {
-                "закрыт"
-            }
-        )
-        .unwrap();
+        let line = if data.state == app::view::RunState::Queued {
+            tr!(locale, "Run {run} · not started yet", run)
+        } else if data.active {
+            tr!(locale, "Run {run} · started", run)
+        } else {
+            tr!(locale, "Run {run} · closed", run)
+        };
+        write!(text, "\n{line}").unwrap();
     }
     if data.jobs.is_empty() && data.state == app::view::RunState::Cancelled {
-        text.push_str("\nОчередь пуста");
+        write!(text, "\n{}", tr!(locale, "The queue is empty")).unwrap();
     }
     let state = |job: &app::view::Job| {
         let p = &job.progress;
         let mut value = match p.kind {
-            Kind::NeedsAttention if p.request_id.is_some() => "Вопрос",
-            Kind::NeedsAttention => "Внимание",
-            Kind::Waiting => "Ждёт",
-            Kind::Failed => "Ошибка",
-            Kind::Running => "В работе",
-            Kind::Completed => "Готово",
-            Kind::Paused => "Пауза",
-            Kind::Cancelled => "Отменено",
-        }
-        .to_string();
+            Kind::NeedsAttention if p.request_id.is_some() => tr!(locale, "Question"),
+            Kind::NeedsAttention => tr!(locale, "Attention"),
+            Kind::Waiting => tr!(locale, "Waits"),
+            Kind::Failed => tr!(locale, "Error"),
+            Kind::Running => tr!(locale, "In progress"),
+            Kind::Completed => tr!(locale, "Done"),
+            Kind::Paused => tr!(locale, "Pause"),
+            Kind::Cancelled => tr!(locale, "Cancelled"),
+        };
         if let Some(id) = &p.node_id {
             write!(value, " · {id}").unwrap();
         }
@@ -456,22 +546,23 @@ pub(super) fn queue(data: &app::view::QueueView) -> String {
     table(
         &mut text,
         [
-            "ID",
-            "Источник / ключ",
-            "Процесс",
-            "Приоритет",
-            "Пок.",
-            "После",
-            "Состояние",
+            "ID".into(),
+            tr!(locale, "Source / key"),
+            tr!(locale, "Workflow"),
+            tr!(locale, "Priority"),
+            tr!(locale, "Gen."),
+            tr!(locale, "After"),
+            tr!(locale, "State"),
         ],
         data.jobs
             .iter()
             .map(|job| {
                 [
                     job.job_id.clone(),
-                    job.source
-                        .as_ref()
-                        .map_or_else(|| "вручную".into(), |s| format!("{}/{}", s.name, s.key)),
+                    job.source.as_ref().map_or_else(
+                        || tr!(locale, "manual"),
+                        |s| format!("{}/{}", s.name, s.key),
+                    ),
                     job.workflow.clone(),
                     job.priority.unwrap().to_string(),
                     job.generation.unwrap().to_string(),
@@ -491,7 +582,12 @@ pub(super) fn queue(data: &app::view::QueueView) -> String {
     );
     table(
         &mut text,
-        ["Аудит", "Процесс", "Группа", "Состояние"],
+        [
+            tr!(locale, "Audit"),
+            tr!(locale, "Workflow"),
+            tr!(locale, "Group"),
+            tr!(locale, "State"),
+        ],
         data.audits
             .iter()
             .map(|a| {
@@ -505,61 +601,75 @@ pub(super) fn queue(data: &app::view::QueueView) -> String {
             .collect(),
     );
     if !data.order.is_empty() {
-        write!(text, "\n\nПорядок интеграции  {}", data.order.join(" → ")).unwrap();
+        let order = data.order.join(" → ");
+        write!(
+            text,
+            "\n\n{}",
+            tr!(locale, "Integration order  {order}", order)
+        )
+        .unwrap();
     }
-    guidance(&mut text, &data.advice, data.advice.next_read.as_slice());
+    guidance(
+        locale,
+        &mut text,
+        &data.advice,
+        data.advice.next_read.as_slice(),
+    );
     safe(&text)
 }
 
-pub(super) fn summary(data: &Summary, full: bool) -> String {
+pub(super) fn summary(locale: &Locale, data: &Summary, full: bool) -> String {
     let c = &data.counts;
     let run = data.run_id.as_deref().unwrap_or("—");
     let mut text = format!(
-        "Запуск {run} · {} · {}",
-        scope(&data.advice, &data.workflow),
+        "{} · {} · {}",
+        tr!(locale, "Run {run}", run),
+        scope(locale, &data.advice, &data.workflow),
         headline(data.state)
     );
-    let live = if data.live {
-        "ведущий активен"
-    } else {
-        "ведущего нет"
-    };
     write!(
         text,
-        "\nРежим {} · {live} · вопросов {}",
-        data.mode.label(),
-        c.requests
+        "\n{} · {} · {}",
+        tr!(locale, "Mode {mode}", mode = data.mode.label()),
+        if data.live {
+            tr!(locale, "driver active")
+        } else {
+            tr!(locale, "no driver")
+        },
+        tr!(locale, "questions {n}", n = c.requests)
     )
     .unwrap();
     let steps = &c.steps;
     if steps.total == 0 {
-        text.push_str("\nНет шагов");
-    } else if !full && steps.skipped == 0 {
-        write!(
-            text,
-            "\nГотово {} из {} · пропущено 0",
-            steps.ready(),
-            steps.total
-        )
-        .unwrap();
+        write!(text, "\n{}", tr!(locale, "No steps")).unwrap();
     } else {
-        write!(
-            text,
-            "\nГотово {} из {} · выполнено {} · пропущено {}",
-            steps.ready(),
-            steps.total,
-            steps.succeeded,
-            steps.skipped
-        )
-        .unwrap();
+        let ready = tr!(
+            locale,
+            "Done {ready} of {total}",
+            ready = steps.ready(),
+            total = steps.total
+        );
+        write!(text, "\n{ready}").unwrap();
+        if full || steps.skipped != 0 {
+            let succeeded = tr!(locale, "succeeded {n}", n = steps.succeeded);
+            write!(text, " · {succeeded}").unwrap();
+        }
+        let skipped = tr!(locale, "skipped {n}", n = steps.skipped);
+        write!(text, " · {skipped}").unwrap();
     }
     if c.active > 0 || full {
-        write!(text, " · активных выдач {} · ждут {}", c.active, c.waiting).unwrap();
+        write!(
+            text,
+            " · {} · {}",
+            tr!(locale, "active dispatches {n}", n = c.active),
+            tr!(locale, "waiting {n}", n = c.waiting)
+        )
+        .unwrap();
     }
     if data.state == app::view::RunState::Cancelled
         && let Some(reason) = &data.progress.reason
     {
-        write!(text, "\n{reason}").unwrap();
+        write!(text, "\n{}", locale.text(reason)).unwrap();
     }
 
     let mut reads = Vec::new();
@@ -573,14 +683,17 @@ pub(super) fn summary(data: &Summary, full: bool) -> String {
             continue;
         };
         let mut why = if p.request_id.is_some() {
-            "Решение владельца".into()
+            tr!(locale, "Owner decision")
         } else {
-            p.reason.clone().unwrap_or_default()
+            p.reason
+                .as_ref()
+                .map(|r| locale.text(r))
+                .unwrap_or_default()
         };
         if let Some(id) = data.unknown.get(path)
             && Some(id) == p.attempt_id.as_ref()
         {
-            why.push_str(" · эффект неизвестен");
+            write!(why, " · {}", tr!(locale, "effect unknown")).unwrap();
         }
         if p.kind == Kind::Failed {
             why.insert_str(0, "✗ Failed · ");
@@ -590,7 +703,8 @@ pub(super) fn summary(data: &Summary, full: bool) -> String {
             .as_ref()
             .and_then(|l| l.rejected_attempt_id.as_deref())
         {
-            write!(why, " · отклонена редакция {a}").unwrap();
+            let rejected = tr!(locale, "rejected version {attempt}", attempt = a);
+            write!(why, " · {rejected}").unwrap();
         }
         issues.push([
             path.clone(),
@@ -612,20 +726,20 @@ pub(super) fn summary(data: &Summary, full: bool) -> String {
     table(
         &mut text,
         [
-            "Адрес",
-            "Требует внимания",
-            "Вопрос",
-            "Попытка",
-            "Исход",
-            "Код",
+            tr!(locale, "Address"),
+            tr!(locale, "Needs attention"),
+            tr!(locale, "Question"),
+            tr!(locale, "Attempt"),
+            tr!(locale, "Outcome"),
+            tr!(locale, "Code"),
         ],
         issues,
     );
     if full || c.active > 0 {
-        activity(&mut text, data);
+        activity(locale, &mut text, data);
     }
     if full || data.state != app::view::RunState::Succeeded {
-        guidance(&mut text, &data.advice, &reads);
+        guidance(locale, &mut text, &data.advice, &reads);
     }
     for (path, id) in &data.unknown {
         if !data
@@ -633,16 +747,24 @@ pub(super) fn summary(data: &Summary, full: bool) -> String {
             .iter()
             .any(|p| p.progress.attempt_id.as_ref() == Some(id))
         {
-            write!(text, "\nНеизвестный эффект · {path} · {id}").unwrap();
+            let line = tr!(
+                locale,
+                "Unknown effect · {path} · {attempt}",
+                path,
+                attempt = id
+            );
+            write!(text, "\n{line}").unwrap();
         }
     }
     for (q, r) in data.approved_replacements.iter().flatten() {
-        write!(
-            text,
-            "\nОдобрен отзыв {q} · {} · поколение {}",
-            r.job_id, r.generation
-        )
-        .unwrap();
+        let line = tr!(
+            locale,
+            "Withdrawal {request} approved · {job} · generation {generation}",
+            request = q,
+            job = &r.job_id,
+            generation = r.generation
+        );
+        write!(text, "\n{line}").unwrap();
     }
     for item in &data.notifications {
         if !matches!(item.delivery, app::Delivery::Delivered) {
@@ -668,27 +790,35 @@ pub(super) fn summary(data: &Summary, full: bool) -> String {
         }
     }
     if data.git_result.is_some() {
-        write!(text, "\n\n{}", series(data)).unwrap();
+        write!(text, "\n\n{}", series(locale, data)).unwrap();
     }
     if full {
         if data.advice.next_step.is_none() {
-            write!(text, "\n\nКаталог {}", escaped(&data.advice.workspace)).unwrap();
+            let dir = escaped(&data.advice.workspace);
+            write!(text, "\n\n{}", tr!(locale, "Directory {dir}", dir)).unwrap();
             if let Some(t) = &data.advice.target {
-                write!(text, "\nВетка {} · {}", t.branch, t.base).unwrap();
+                let branch = tr!(locale, "Branch {branch}", branch = &t.branch);
+                write!(text, "\n{branch} · {}", t.base).unwrap();
             }
         }
         if let Some(build) = &data.build {
-            write!(text, "\nСборка v{}", build.version).unwrap();
+            let build = tr!(locale, "Build v{version}", version = &build.version);
+            write!(text, "\n{build}").unwrap();
         }
+        let time = match &data.duration_ms {
+            Observed::Known(t) => duration(locale, *t),
+            Observed::Missing(m) => missing(locale, m),
+        };
         write!(
             text,
-            " · время {} · узлов плана {} · успешных {}",
-            match &data.duration_ms {
-                Observed::Known(t) => duration(*t),
-                Observed::Missing(m) => missing(m),
-            },
-            c.nodes,
-            c.succeeded
+            " · {}",
+            tr!(
+                locale,
+                "time {time} · plan nodes {nodes} · succeeded {succeeded}",
+                time,
+                nodes = c.nodes,
+                succeeded = c.succeeded
+            )
         )
         .unwrap();
     }
@@ -702,44 +832,57 @@ pub(super) fn summary(data: &Summary, full: bool) -> String {
     } else {
         "\n"
     };
-    write!(text, "{separator}{}", issued(c.attempts)).unwrap();
+    write!(text, "{separator}{}", issued(locale, c.attempts)).unwrap();
     if full && data.run_id.is_some() {
-        write!(text, "\nИстория → autopilot events --run {run} --timeline").unwrap();
+        let history = tr!(
+            locale,
+            "History → {command}",
+            command = format!("autopilot events --run {run} --timeline")
+        );
+        write!(text, "\n{history}").unwrap();
     }
     multiline(&text)
 }
 
-pub(super) fn inbox(items: &[app::view::InboxItem], run: &str) -> String {
+pub(super) fn inbox(locale: &Locale, items: &[app::view::InboxItem], run: &str) -> String {
     if items.is_empty() {
-        return format!("Запуск {run} · открытых запросов нет");
+        return tr!(locale, "Run {run} · no open requests", run);
     }
-    let mut text = format!("Запуск {run} · открытых запросов {}", items.len());
+    let mut text = tr!(
+        locale,
+        "Run {run} · open requests {n}",
+        run,
+        n = items.len()
+    );
     for q in items {
         write!(text, "\n\n{}  {}  {}  ", q.request_id, q.job_id, q.node_id).unwrap();
         match &q.kind {
-            RequestKind::Question => text.push_str("Вопрос"),
+            RequestKind::Question => text.push_str(&tr!(locale, "Question")),
             RequestKind::Approval {
                 subject,
                 revision,
                 retry,
             } => {
-                let kind = if *retry {
-                    "Повтор"
+                text.push_str(&if *retry {
+                    tr!(locale, "Retry approval")
                 } else {
-                    "Согласование"
-                };
-                write!(
-                    text,
-                    "{kind}\n  Предмет  {}\n  Версия   {}",
-                    escaped(subject),
-                    escaped(revision)
-                )
-                .unwrap();
+                    tr!(locale, "Approval")
+                });
+                for line in matter(locale, subject, revision) {
+                    write!(text, "\n  {line}").unwrap();
+                }
             }
         }
         write!(text, "\n→ ap show {} --run {run}", q.request_id).unwrap();
     }
     safe(&text)
+}
+
+fn matter(locale: &Locale, subject: &str, revision: &str) -> [String; 2] {
+    [
+        tr!(locale, "Subject  {subject}", subject = escaped(subject)),
+        tr!(locale, "Version  {version}", version = escaped(revision)),
+    ]
 }
 
 pub(super) fn confirm_args(p: &app::control::RetryProposal, id: &str) -> Vec<String> {
@@ -757,31 +900,39 @@ pub(super) fn confirm_args(p: &app::control::RetryProposal, id: &str) -> Vec<Str
     args
 }
 
-pub(super) fn proposal(p: &app::control::RetryProposal, id: &str) -> String {
-    let mut text = format!(
-        "Запуск {id} · {} · версия {}\nШаг {} · {} · попытка {}\n{}",
-        p.mode.label(),
-        p.cursor,
-        p.node_id,
-        p.executor,
-        p.attempt_id,
-        p.reason
+pub(super) fn proposal(locale: &Locale, p: &app::control::RetryProposal, id: &str) -> String {
+    let mut text = tr!(
+        locale,
+        "Run {run} · {mode} · version {version}",
+        run = id,
+        mode = p.mode.label(),
+        version = p.cursor
     );
+    let step = tr!(
+        locale,
+        "Step {step} · {executor} · attempt {attempt}",
+        step = &p.node_id,
+        executor = &p.executor,
+        attempt = &p.attempt_id
+    );
+    write!(text, "\n{step}\n{}", locale.text(&p.reason)).unwrap();
     for (name, version) in &p.versions {
-        write!(text, "\nВход {name} · версия {version}").unwrap();
+        let input = tr!(locale, "Input {name} · version {version}", name, version);
+        write!(text, "\n{input}").unwrap();
     }
-    write!(text, "\n{}\nСверить → {}", p.resolution, hint(&p.next_read)).unwrap();
+    let check = tr!(locale, "Check → {command}", command = hint(&p.next_read));
+    write!(text, "\n{}\n{check}", locale.text(&p.resolution)).unwrap();
     safe(&text)
 }
 
-pub(super) fn question(view: &QuestionView) -> String {
+pub(super) fn question(locale: &Locale, view: &QuestionView) -> String {
     let q = &view.request;
     let mut text = format!(
-        "Запрос {} · {} · {}\n\n{}",
-        q.request_id,
+        "{} · {} · {}\n\n{}",
+        tr!(locale, "Request {id}", id = &q.request_id),
         q.job_id,
         q.node_id,
-        multiline(&q.message)
+        multiline(&locale.text(&q.message))
     );
     if let RequestKind::Approval {
         subject,
@@ -789,27 +940,33 @@ pub(super) fn question(view: &QuestionView) -> String {
         retry,
     } = &q.kind
     {
-        write!(
-            text,
-            "\n\nПредмет  {}\nВерсия   {}",
-            escaped(subject),
-            escaped(revision)
-        )
-        .unwrap();
+        text.push('\n');
+        for line in matter(locale, subject, revision) {
+            write!(text, "\n{line}").unwrap();
+        }
         let consequence = if *retry {
-            "До решения проверьте внешние последствия. Согласие разрешит один повтор действия."
+            tr!(
+                locale,
+                "Check the external effects before deciding. Approval allows one retry of the action."
+            )
         } else if q.replacement.is_some() {
-            "Согласие разрешит отзыв назначения. Повторите add --replace до resume."
+            tr!(
+                locale,
+                "Approval allows the assignment to be withdrawn. Repeat add --replace before resume."
+            )
         } else {
-            "Согласие разрешит продолжить работу с этой версией. Отказ удержит зависимые шаги."
+            tr!(
+                locale,
+                "Approval lets the work go on with this version. A rejection holds the dependent steps."
+            )
         };
         write!(text, "\n{consequence}").unwrap();
     }
     if let Some(a) = &q.attempt_id {
-        write!(text, "\nПопытка  {a}").unwrap();
+        write!(text, "\n{}", tr!(locale, "Attempt  {id}", id = a)).unwrap();
     }
     if let Some(d) = &view.delivery {
-        write!(text, "\n\n{}", candidate(d, usize::MAX, true)).unwrap();
+        write!(text, "\n\n{}", candidate(locale, d, usize::MAX, true)).unwrap();
     }
     for (port, m) in &q.inputs {
         write!(text, "\n\n{port} · {} v{}", m.source, m.version).unwrap();
@@ -819,8 +976,8 @@ pub(super) fn question(view: &QuestionView) -> String {
         if let Some(hash) = &m.artifact {
             write!(text, " · SHA-256 {hash}").unwrap();
         }
-        if port == "question" && m.value == q.message {
-            text.push_str(" · текст выше");
+        if port == "question" && m.value == q.message.english() {
+            write!(text, " · {}", tr!(locale, "text above")).unwrap();
         } else if let Some(value) = m.value.as_str() {
             write!(text, "\n{}", multiline(value)).unwrap();
         } else {
@@ -829,9 +986,9 @@ pub(super) fn question(view: &QuestionView) -> String {
     }
     write!(
         text,
-        "\n\nКаталог {} · ещё вопросов {}",
-        escaped(&q.workspace),
-        view.remaining_requests
+        "\n\n{} · {}",
+        tr!(locale, "Directory {dir}", dir = escaped(&q.workspace)),
+        tr!(locale, "other questions {n}", n = view.remaining_requests)
     )
     .unwrap();
     safe(&text)
@@ -845,7 +1002,7 @@ fn multiline(value: &str) -> String {
         .join("\n")
 }
 
-fn reason<M>(status: &app::Status<M>) -> Option<&str> {
+fn reason<M>(status: &app::Status<M>) -> Option<&Message> {
     match status {
         app::Status::Failed { reason }
         | app::Status::Blocked { reason }
@@ -855,29 +1012,25 @@ fn reason<M>(status: &app::Status<M>) -> Option<&str> {
     }
 }
 
-pub(super) fn inspect(data: &Inspection, run: &str) -> String {
+pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
     let mut text = String::new();
     let advice = match data {
         Inspection::Nodes(d) => {
             let address = d.node_id.as_ref().unwrap_or(&d.job_id);
             let title = if d.node_id.is_some() {
-                "Шаг"
+                tr!(locale, "Step {id}", id = address)
             } else if d.advice.queue_workspace.is_none() {
-                "Запуск"
+                tr!(locale, "Run {run}", run = address)
             } else {
-                "Задание"
+                tr!(locale, "Job {id}", id = address)
             };
-            write!(
-                text,
-                "{title} {address}   {}",
-                d.result.label().to_uppercase()
-            )
-            .unwrap();
+            write!(text, "{title}   {}", d.result.label().to_uppercase()).unwrap();
             if let Some(reason) = reason(&d.result) {
-                write!(text, "\n{reason}").unwrap();
+                write!(text, "\n{}", locale.text(reason)).unwrap();
             }
-            if let Some(g) = d.generation {
-                write!(text, "\n{} · поколение {g}", d.job_id).unwrap();
+            if let Some(n) = d.generation {
+                let generation = tr!(locale, "generation {n}", n);
+                write!(text, "\n{} · {generation}", d.job_id).unwrap();
             }
             if let app::Status::Succeeded { outputs } = &d.result {
                 for (port, m) in outputs {
@@ -885,15 +1038,16 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 }
             }
             if let Some(v) = &d.delivery {
-                write!(text, "\n{}", candidate(v, usize::MAX, true)).unwrap();
+                write!(text, "\n{}", candidate(locale, v, usize::MAX, true)).unwrap();
             }
             for file in &d.artifacts {
                 write!(
                     text,
-                    "\nДо clean · {}  {}  {}  SHA-256 {}",
+                    "\n{} · {}  {}  {}  SHA-256 {}",
+                    tr!(locale, "Until clean"),
                     file.name,
                     escaped(file.path.as_deref().unwrap_or("—")),
-                    size(file.size_bytes),
+                    size(locale, file.size_bytes),
                     file.sha256
                 )
                 .unwrap();
@@ -901,7 +1055,12 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
             if d.node_id.is_none() {
                 table(
                     &mut text,
-                    ["Шаг", "Состояние", "Операция", "Попытки"],
+                    [
+                        tr!(locale, "Step"),
+                        tr!(locale, "State"),
+                        tr!(locale, "Operation"),
+                        tr!(locale, "Attempts"),
+                    ],
                     d.nodes
                         .iter()
                         .map(|(id, n)| {
@@ -921,9 +1080,15 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                     continue;
                 }
                 if collision {
-                    write!(text, "\n\nШаг {id}   {}", n.state.label().to_uppercase()).unwrap();
+                    write!(
+                        text,
+                        "\n\n{}   {}",
+                        tr!(locale, "Step {id}", id),
+                        n.state.label().to_uppercase()
+                    )
+                    .unwrap();
                     if let Some(reason) = reason(&n.state) {
-                        write!(text, "\n{reason}").unwrap();
+                        write!(text, "\n{}", locale.text(reason)).unwrap();
                     }
                     if let app::Status::Succeeded { outputs } = &n.state {
                         for (port, m) in outputs {
@@ -939,18 +1104,21 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                     }
                 }
                 if let Some(review) = &n.review {
-                    write!(
-                        text,
-                        "\nПроверки {} · доработок {} из {}",
-                        review.author, review.used, review.max_repairs
-                    )
-                    .unwrap();
+                    let line = tr!(
+                        locale,
+                        "Checks of {author} · repairs {used} of {limit}",
+                        author = &review.author,
+                        used = review.used,
+                        limit = review.max_repairs
+                    );
+                    write!(text, "\n{line}").unwrap();
                     for (check, v) in &review.verdicts {
                         write!(text, "\n  {check} · {}", v.output).unwrap();
                         if let Some(version) = v.version {
                             write!(text, " v{version}").unwrap();
                         }
-                        write!(text, " · вердикт {}", serde_json::json!(v.accepted)).unwrap();
+                        let verdict = serde_json::json!(v.accepted);
+                        write!(text, " · {}", tr!(locale, "verdict {verdict}", verdict)).unwrap();
                     }
                     if let Some(app::Turn::Repair { repair, .. }) = &review.repair {
                         for f in repair {
@@ -960,30 +1128,50 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                     }
                 }
                 for wait in &n.waits {
-                    write!(text, "\nОжидание  {}", wait_line(wait)).unwrap();
+                    let reason = wait_line(locale, wait);
+                    write!(text, "\n{}", tr!(locale, "Waiting  {reason}", reason)).unwrap();
                 }
-                write!(text, "\n{} · {}", n.operation, issued(n.attempt_ids.len())).unwrap();
+                write!(
+                    text,
+                    "\n{} · {}",
+                    n.operation,
+                    issued(locale, n.attempt_ids.len())
+                )
+                .unwrap();
                 if let Some(last) = n.attempt_ids.last() {
+                    let attempts = n.attempt_ids.join(", ");
                     write!(
                         text,
-                        "\nПопытки  {}\nИсполнитель последней выдачи {last}    {}",
-                        n.attempt_ids.join(", "),
-                        executor(&n.executor)
+                        "\n{}\n{}",
+                        tr!(locale, "Attempts  {attempts}", attempts),
+                        tr!(
+                            locale,
+                            "Executor of the last dispatch {attempt}    {executor}",
+                            attempt = last,
+                            executor = executor(locale, &n.executor)
+                        )
                     )
                     .unwrap();
                     let args = app::view::attempt_args(run, last);
                     if d.advice.next_read.as_ref() != Some(&args) {
-                        write!(text, "\nИстория последней выдачи → {}", hint(&args)).unwrap();
+                        let history = tr!(
+                            locale,
+                            "History of the last dispatch → {command}",
+                            command = hint(&args)
+                        );
+                        write!(text, "\n{history}").unwrap();
                     }
                 } else {
-                    write!(text, "\nПо плану    {}", executor(&n.executor)).unwrap();
+                    let executor = executor(locale, &n.executor);
+                    write!(text, "\n{}", tr!(locale, "Planned    {executor}", executor)).unwrap();
                 }
                 if let Some(site) = &n.site {
-                    write!(text, "\nКаталог попытки  {}", escaped(&site.workspace)).unwrap();
+                    let dir = escaped(&site.workspace);
+                    write!(text, "\n{}", tr!(locale, "Attempt directory  {dir}", dir)).unwrap();
                 }
                 if let Some(p) = &n.problem {
                     if reason(&n.state).is_none() {
-                        write!(text, "\n  {}  {}", p.attempt_id, p.line).unwrap();
+                        write!(text, "\n  {}  {}", p.attempt_id, locale.text(&p.line)).unwrap();
                     }
                 } else if let Some(m) = &n.message
                     && reason(&n.state).is_none()
@@ -1002,18 +1190,18 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 a.node_id,
                 a.attempt_id,
                 a.state.to_uppercase(),
-                executor(&d.executor)
+                executor(locale, &d.executor)
             )
             .unwrap();
             for (key, v) in [
-                ("exitCode", observed(&d.exit_code)),
-                ("outcome", observed(&d.outcome)),
-                ("decision", observed(&d.decision)),
+                ("exitCode", observed(locale, &d.exit_code)),
+                ("outcome", observed(locale, &d.outcome)),
+                ("decision", observed(locale, &d.decision)),
             ] {
                 writeln!(text, "{key}  {v}").unwrap();
             }
             if let Some(v) = &d.delivery {
-                writeln!(text, "{}", candidate(v, usize::MAX, true)).unwrap();
+                writeln!(text, "{}", candidate(locale, v, usize::MAX, true)).unwrap();
             }
             macro_rules! fields {($($key:literal=>$v:expr),*)=>{$(if let Some(v)=&$v{writeln!(text,"{}  {}",$key,serde_json::json!(v)).unwrap();})*};}
             fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"retry"=>d.retry,"retryCause"=>d.retry_cause,"retryBlock"=>d.retry_block,"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
@@ -1021,23 +1209,24 @@ pub(super) fn inspect(data: &Inspection, run: &str) -> String {
                 writeln!(text, "{}", serde_json::json!(task)).unwrap();
             }
             for (key, v) in [
-                ("session", observed(&d.session)),
-                ("finishedAt", observed(&a.finished_at)),
-                ("durationMs", observed(&d.duration_ms)),
-                ("when", observed(&d.when)),
+                ("session", observed(locale, &d.session)),
+                ("finishedAt", observed(locale, &a.finished_at)),
+                ("durationMs", observed(locale, &d.duration_ms)),
+                ("when", observed(locale, &d.when)),
             ] {
                 writeln!(text, "{key}  {v}").unwrap();
             }
             if let Some(act) = &d.activity {
-                observation(&mut text, act, a.observed_at);
+                observation(locale, &mut text, act, a.observed_at);
             }
             &d.advice
         }
     };
     if matches!(data, Inspection::Attempt(_)) {
-        write!(text, "\nТекущие рекомендации для запуска {run}").unwrap();
+        let advice = tr!(locale, "Current advice for run {run}", run);
+        write!(text, "\n{advice}").unwrap();
     }
-    guidance(&mut text, advice, advice.next_read.as_slice());
+    guidance(locale, &mut text, advice, advice.next_read.as_slice());
     multiline(&text)
 }
 
@@ -1051,15 +1240,26 @@ pub(super) fn log(run: &str, row: &mut Line) {
         return;
     }
     let id = &row.attempt_id;
-    row.line.push_str(&format!("\nПричина в JSON — ap inspect --run {run} --attempt {id} --json\nПолные события могут содержать чувствительные данные и соседние действия.\nap events --run {run} --attempt {id} --json"));
+    let inspect = format!("ap inspect --run {run} --attempt {id} --json");
+    let events = format!("ap events --run {run} --attempt {id} --json");
+    row.line = Message::joined(
+        "\n",
+        [
+            std::mem::take(&mut row.line),
+            msg!("The reason in JSON — {command}", command = inspect),
+            msg!("Full events may contain sensitive data and neighbouring actions."),
+            events.into(),
+        ],
+    );
 }
-pub(super) fn line(v: &Line) -> String {
+pub(super) fn line(locale: &Locale, v: &Line) -> String {
     let mut text = String::new();
     if v.historical == Some(true) {
-        text.push_str("История попытки  ");
+        text.push_str(&tr!(locale, "Attempt history"));
+        text.push_str("  ");
     }
     if let Some(t) = &v.time {
-        write!(text, "{}  ", observed(t)).unwrap();
+        write!(text, "{}  ", observed(locale, t)).unwrap();
     }
     write!(text, "{}  {}", v.attempt_id, v.kind).unwrap();
     if let Some(call) = &v.call_id {
@@ -1069,24 +1269,24 @@ pub(super) fn line(v: &Line) -> String {
         write!(text, "  success={ok}").unwrap();
     }
     if v.clock_skew == Some(true) {
-        text.push_str("  расхождение часов");
+        write!(text, "  {}", tr!(locale, "clock skew")).unwrap();
     }
     if v.order.as_deref() == Some("unknown") {
-        text.push_str("  общий порядок неизвестен");
+        write!(text, "  {}", tr!(locale, "overall order unknown")).unwrap();
     }
     if v.source.as_deref() == Some("diagnostics") {
-        text.push_str("  из диагностики");
+        write!(text, "  {}", tr!(locale, "from diagnostics")).unwrap();
     }
-    write!(text, "  {}", v.line).unwrap();
+    write!(text, "  {}", locale.text(&v.line)).unwrap();
     if let Some(ids) = &v.attempt_ids {
         write!(text, "  ·  {}", ids[1..].join(", ")).unwrap();
     }
     safe(&text)
 }
 
-pub(super) fn event(entry: &Entry) -> String {
+pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
     let r = match entry {
-        Entry::Activity(l) => return line(l),
+        Entry::Activity(l) => return line(locale, l),
         Entry::Record(r) => r,
     };
     let mut text = format!("#{}  {}  ", r.cursor, r.time);
@@ -1123,9 +1323,9 @@ pub(super) fn event(entry: &Entry) -> String {
         }
         PublicEvent::Full(app::Event::Answer { request_id, answer }) => {
             let outcome = match answer {
-                app::Answer::Approve => "Одобрено",
-                app::Answer::Reject => "Отклонено",
-                app::Answer::Text(_) => "Ответ принят",
+                app::Answer::Approve => tr!(locale, "Approved"),
+                app::Answer::Reject => tr!(locale, "Rejected"),
+                app::Answer::Text(_) => tr!(locale, "Answer accepted"),
             };
             write!(text, "answer {request_id} · {outcome}").unwrap();
         }
@@ -1134,14 +1334,14 @@ pub(super) fn event(entry: &Entry) -> String {
     for (action, id, limit, origin) in r.actions() {
         write!(text, "  {action} {id}").unwrap();
         if let Some(ms) = limit {
-            write!(text, "  timeout={}", duration(ms)).unwrap();
+            write!(text, "  timeout={}", duration(locale, ms)).unwrap();
         }
         if let Some(retry) = origin {
             write!(text, "  retry={}", serde_json::to_string(retry).unwrap()).unwrap();
         }
     }
     for edition in &r.editions {
-        write!(text, "  Редакция {edition}").unwrap();
+        write!(text, "  {}", tr!(locale, "Version {edition}", edition)).unwrap();
     }
     for q in r.questions.iter().flatten() {
         write!(text, "  {} {} {}", q.node_id, q.request_id, q.status).unwrap();
@@ -1149,14 +1349,14 @@ pub(super) fn event(entry: &Entry) -> String {
             write!(text, " · {version}").unwrap();
         }
         if let Some(message) = &q.message {
-            write!(text, " · {message}").unwrap();
+            write!(text, " · {}", locale.text(message)).unwrap();
         }
     }
     if let Some(reason) = &r.reason {
-        write!(text, "  {reason}").unwrap();
+        write!(text, "  {}", locale.text(reason)).unwrap();
     }
-    if let Some(msg) = &r.notice {
-        write!(text, "  {msg}").unwrap();
+    if let Some(notice) = &r.notice {
+        write!(text, "  {}", locale.text(notice)).unwrap();
     }
     safe(&text)
 }

@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 use crate::app::{Action, AgentFact, AgentSettings, Map, Operation, Outcome, protocol};
+use crate::message::msg;
 
 use crate::app::activity::{Activity, Batch, CallId, Entry};
 
@@ -293,7 +294,7 @@ impl dyn Adapter {
         else {
             batch.entries.push(Entry {
                 time,
-                activity: Activity::Damage("Повреждён пакет JSON".into()),
+                activity: Activity::Damage(msg!("A JSON packet is damaged")),
             });
             return;
         };

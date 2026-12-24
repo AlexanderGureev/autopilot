@@ -6,10 +6,10 @@ ownerCriteria = []
 
 # 010. inventory
 
-## Цель
+## Goal
 
-Добавь в начало списка modules.txt название inventory. Сохрани ранее добавленные названия при интеграции.
+Add the name inventory to the top of the list in modules.txt. Keep the names added earlier when integrating.
 
-## Критерии готовности
+## Acceptance criteria
 
-1. В modules.txt есть отдельная строка inventory.
+1. modules.txt has a separate line inventory.

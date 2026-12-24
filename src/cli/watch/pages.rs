@@ -4,6 +4,7 @@ use super::frame::*;
 use super::paint::*;
 use crate::app::RequestKind;
 use crate::cli::observation;
+use crate::locale::{Locale, tr};
 
 // Text pages are lists of items, so labels, values and sections share one
 // rhythm and wrap with a hanging indent.
@@ -11,13 +12,13 @@ pub(super) enum Item {
     Head(String),
     Field(String, &'static str, String),
     Moment(String, &'static str, String),
-    Key(&'static str, &'static str),
+    Key(&'static str, String),
     Text(&'static str, String),
     Gap,
 }
 
-pub(super) fn field(label: &str, value: impl Into<String>) -> Item {
-    Item::Field(label.into(), PLAIN, value.into())
+pub(super) fn field(label: String, value: impl Into<String>) -> Item {
+    Item::Field(label, PLAIN, value.into())
 }
 
 pub(super) fn paint(items: &[Item], c: Canvas) -> Vec<String> {
@@ -80,17 +81,21 @@ pub(super) fn paint(items: &[Item], c: Canvas) -> Vec<String> {
     rows
 }
 
-pub(super) fn help(driver: bool, queue: bool, writable: bool) -> Vec<Item> {
+pub(super) fn help(locale: &Locale, driver: bool, queue: bool, writable: bool) -> Vec<Item> {
     use crate::cli::keys::*;
-    let mut items = vec![Item::Head("Просмотр".into())];
-    let keys = |list: &[Key]| list.iter().map(|k| Item::Key(k.0, k.2)).collect::<Vec<_>>();
+    let mut items = vec![Item::Head(tr!(locale, "View"))];
+    let keys = |list: &[Key]| {
+        list.iter()
+            .map(|k| Item::Key(k.0, k.purpose(locale)))
+            .collect::<Vec<_>>()
+    };
     items.extend(keys(VIEW));
     items.extend(keys(if driver { DRIVER } else { WATCH }));
     if writable {
-        items.push(Item::Head("Управление".into()));
+        items.push(Item::Head(tr!(locale, "Control")));
         items.extend(keys(CONTROL));
         if queue {
-            items.push(Item::Head("Команды".into()));
+            items.push(Item::Head(tr!(locale, "Commands")));
             items.extend(keys(QUEUE));
         }
     }
@@ -108,20 +113,29 @@ fn material_text(material: &crate::app::Material) -> String {
 // The question, the exact version it is about and the material to judge it.
 // Addresses, sessions and logs stay in ap show.
 pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec<Item>) {
+    let locale = frame.locale;
     let Some(q) = frame.s.show(key) else {
         let Some((node, old)) = frame.s.question(key) else {
-            return (None, vec![Item::Text(MUTED, "Запрос закрыт".into())]);
+            return (
+                None,
+                vec![Item::Text(MUTED, tr!(locale, "The request is closed"))],
+            );
         };
         return (Some(node), closed(frame, key, node, old));
     };
 
-    let mut items = vec![Item::Text(BOLD, q.request.message.clone())];
+    let mut items = vec![Item::Text(BOLD, locale.text(&q.request.message))];
     if let Some(v) = &q.delivery {
         items.push(Item::Gap);
         items.extend(
-            observation::candidate(v, frame.canvas.height.saturating_sub(12).max(1), true)
-                .lines()
-                .map(|l| Item::Text(PLAIN, l.into())),
+            observation::candidate(
+                locale,
+                v,
+                frame.canvas.height.saturating_sub(12).max(1),
+                true,
+            )
+            .lines()
+            .map(|l| Item::Text(PLAIN, l.into())),
         );
     }
     let q = &q.request;
@@ -135,13 +149,18 @@ pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec
             items.push(Item::Gap);
             items.push(Item::Text(
                 GOLD,
-                "Одобрение разрешит повтор действия.".into(),
+                tr!(locale, "Approval allows the action to be retried."),
             ));
         }
         items.push(Item::Gap);
         items.push(Item::Text(
             MUTED,
-            format!("Версия {revision}  ·  {subject}"),
+            tr!(
+                locale,
+                "Version {revision}  ·  {subject}",
+                revision,
+                subject
+            ),
         ));
     }
 
@@ -149,7 +168,7 @@ pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec
         .inputs
         .iter()
         .map(|(port, material)| (port, material, material_text(material)))
-        .filter(|(port, _, text)| *port != "question" || *text != q.message)
+        .filter(|(port, _, text)| *port != "question" || *text != q.message.english())
         .partition(|(_, _, text)| text.width() <= 60 && !text.contains('\n'));
     if !short.is_empty() {
         items.push(Item::Gap);
@@ -166,12 +185,13 @@ pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec
 }
 
 fn closed(frame: &Frame, key: &str, node: &str, old: &crate::app::Question) -> Vec<Item> {
+    let locale = frame.locale;
     let mut items = vec![Item::Text(
         GOLD,
-        format!("{key} · {}", old.outcome(frame.s)),
+        format!("{key} · {}", locale.text(&old.outcome(frame.s))),
     )];
     if let Some((_, reason)) = &old.invalidated {
-        items.push(Item::Text(PLAIN, reason.clone()));
+        items.push(Item::Text(PLAIN, locale.text(reason)));
     }
     if let Some(next) = frame.s.replacement_question(key) {
         let version = match &next.kind {
@@ -180,9 +200,10 @@ fn closed(frame: &Frame, key: &str, node: &str, old: &crate::app::Question) -> V
         };
         items.push(Item::Text(
             BOLD,
-            format!(
-                "Доступен {} · {node}{version}. Нажмите ? для перехода.",
-                next.request_id
+            tr!(
+                locale,
+                "{request} is available. Press ? to go to it.",
+                request = format!("{} · {node}{version}", next.request_id)
             ),
         ));
     } else if old.invalidated.is_some() {
@@ -192,18 +213,18 @@ fn closed(frame: &Frame, key: &str, node: &str, old: &crate::app::Question) -> V
             .get(node)
             .and_then(|v| v.first())
             .map(|w| frame.wait_text(w, frame.s.plan.job(node)))
-            .or_else(|| reason(frame.s, node).map(str::to_owned));
-        let mut text = String::from("Ответ сейчас не требуется.");
+            .or_else(|| reason(locale, frame.s, node));
+        let mut text = tr!(locale, "No answer is needed now.");
         if let Some(why) = why {
             text.push_str(&format!(" {why}"));
         }
         items.push(Item::Text(MUTED, text));
     }
     items.push(Item::Gap);
-    items.push(Item::Text(BOLD, old.message.clone()));
+    items.push(Item::Text(BOLD, locale.text(&old.message)));
     if let Some((subject, revision)) = &old.approval {
-        items.push(field("Версия", revision));
-        items.push(field("Предмет", subject));
+        items.push(field(tr!(locale, "Subject version"), revision));
+        items.push(field(tr!(locale, "Subject"), subject));
     }
     if let Some(edition) = old.edition
         && let Some(material) = frame

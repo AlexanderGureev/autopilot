@@ -5,15 +5,22 @@ use super::ports::{segment, validate_schema, validate_value};
 use super::source::{
     Binding, Declaration, Execution, NodeInput, Project, RetryConfig, Workflow, parse,
 };
+use crate::message::{Message, msg};
 
 #[derive(Debug)]
 pub(crate) enum ProjectError {
-    Message(String),
+    Message(Message),
     Reference(Box<ReferenceError>),
 }
 
 impl From<String> for ProjectError {
     fn from(message: String) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<Message> for ProjectError {
+    fn from(message: Message) -> Self {
         Self::Message(message)
     }
 }
@@ -42,11 +49,16 @@ pub(crate) enum ReferenceKind {
 }
 
 impl Definition {
-    pub fn local(inputs: &[&str], outputs: &[&str], description: &str, role: Option<Role>) -> Self {
+    pub fn local(
+        inputs: &[&str],
+        outputs: &[&str],
+        description: Message,
+        role: Option<Role>,
+    ) -> Self {
         let schema = json!({"type":"string","minLength":1});
         Self {
             role,
-            description: Some(description.into()),
+            description: Some(description.english()),
             operation: Operation::Local,
             contract: Contract {
                 inputs: inputs
@@ -209,9 +221,12 @@ impl Graph {
                     None
                 };
                 if let Some(limit) = limit {
-                    return Err(Rejection::Request(format!(
-                        "{job} input.{name}: limit {limit} bytes, use an explicit artifact port"
-                    )));
+                    return Err(Rejection::Request(
+                        format!(
+                            "{job} input.{name}: limit {limit} bytes, use an explicit artifact port"
+                        )
+                        .into(),
+                    ));
                 }
             }
 
@@ -364,7 +379,7 @@ impl Catalog {
                 .check(&file, pending.remove(&name).unwrap())
                 .map_err(|error| match error {
                     ProjectError::Message(message) => {
-                        ProjectError::Message(format!("{file} {message}"))
+                        ProjectError::Message(Message::joined(" ", [file.as_str().into(), message]))
                     }
                     other => other,
                 })?;
@@ -448,7 +463,7 @@ impl Catalog {
                 let invalid = || {
                     let location =
                         node.map_or_else(|| field.to_owned(), |id| format!("{id}.{field}"));
-                    ProjectError::Message(format!(
+                    ProjectError::from(format!(
                         "{location}: expected local node.output, got {reference:?}"
                     ))
                 };
@@ -782,9 +797,12 @@ impl Catalog {
         })
     }
 
-    pub fn workflow(&self, name: &str) -> Result<&Graph, String> {
+    pub fn workflow(&self, name: &str) -> Result<&Graph, Message> {
         self.graphs.get(name).ok_or_else(|| {
-            format!("Неизвестный процесс {name:?}. Откройте autopilot get workflows")
+            msg!(
+                "Unknown workflow {name}. See autopilot get workflows",
+                name = format!("{name:?}")
+            )
         })
     }
 
@@ -793,7 +811,7 @@ impl Catalog {
         let file = format!("workflows/{name}.toml");
         let values = graph
             .bind("1", input)
-            .map_err(|e| Rejection::Request(format!("{file}: {e}")))?;
+            .map_err(|e| Rejection::Request(format!("{file}: {e}").into()))?;
 
         let mut plan = Plan {
             version: PLAN_VERSION,
@@ -814,12 +832,12 @@ impl Catalog {
 
         let bindings = graph.assign(&mut plan, "1", values, &mut 0)?;
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
-        approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
-        reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}")))?;
+        approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
+        reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
         if self.requires_assignment(name) {
-            return Err(Rejection::Project(format!(
-                "{name}: requires Git queue, use add --workflow {name}"
-            )));
+            return Err(Rejection::Project(
+                format!("{name}: requires Git queue, use add --workflow {name}").into(),
+            ));
         }
         Ok(plan)
     }

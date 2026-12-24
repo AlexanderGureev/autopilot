@@ -6,7 +6,7 @@
 function runScreen(root) {
   const {
     PLAIN, BOLD, MUTED, FAINT, ORANGE, STRONG, GOLD, GREEN, RED, BLUE, GAP, SLOT, MARKS,
-    width, clamp, elapsed, spinner, outOf
+    width, clamp, elapsed, spinner
   } = termui
   const quiet = matchMedia('(prefers-reduced-motion: reduce)')
   const find = (selector, base = root) => base.querySelector(selector)
@@ -31,20 +31,20 @@ function runScreen(root) {
   const SLOTS = 3
   const FRAME = 80
   const INTRO = 13
-  const ANSWER = 'Только CSV. Excel сделаем отдельной задачей.'
+  const ANSWER = tr('CSV only. Excel will be a separate task.')
   const CHANGES = { files: 20, added: 486, removed: 112 }
 
   const TASKS = [
-    { key: '010', title: 'Экспорт в CSV', file: 'export-csv', code: ['src/orders/export-csv.ts', 'src/orders/table.tsx'], hash: '4f2a9c1e',
-      plan: 'Добавляю кнопку «Скачать CSV» в таблицу заказов.', result: 'Экспорт работает и на пустой таблице. Тесты добавлены.' },
-    { key: '011', title: 'Фильтр по дате', file: 'date-filter', code: ['src/orders/date-filter.tsx', 'src/orders/query.ts'], hash: 'b71e03d8',
-      plan: 'Добавляю выбор периода и передаю его в запрос.', result: 'Фильтр по дате готов, тесты проходят.' },
-    { key: '012', title: 'Импорт клиентов', file: 'import-clients', code: ['src/clients/import.ts', 'src/clients/csv.ts'], hash: '9c5d2e80',
-      plan: 'Смотрю, как сейчас устроен список клиентов.', result: 'Импорт из CSV готов. Excel оставлен для отдельной задачи.' },
-    { key: '013', title: 'Тёмная тема', file: 'dark-theme', code: ['src/theme/dark.css', 'src/theme/switch.tsx'], hash: 'e03a7f4b',
-      plan: 'Выношу цвета в переменные, затем добавлю переключатель.', result: 'Тема переключается и запоминается.' },
-    { key: '014', title: 'Поиск по заказам', file: 'order-search', code: ['src/orders/search.ts', 'src/orders/table.tsx'], hash: '16b8d5a2',
-      plan: 'Добавляю строку поиска по номеру и имени клиента.', result: 'Поиск находит заказы по номеру и имени.' }
+    { key: '010', title: tr('CSV export'), file: 'export-csv', code: ['src/orders/export-csv.ts', 'src/orders/table.tsx'], hash: '4f2a9c1e',
+      plan: tr('Adding a "Download CSV" button to the order table.'), result: tr('The export works on an empty table too. Tests are added.') },
+    { key: '011', title: tr('Date filter'), file: 'date-filter', code: ['src/orders/date-filter.tsx', 'src/orders/query.ts'], hash: 'b71e03d8',
+      plan: tr('Adding a date range and passing it to the query.'), result: tr('The date filter is ready, the tests pass.') },
+    { key: '012', title: tr('Customer import'), file: 'import-clients', code: ['src/clients/import.ts', 'src/clients/csv.ts'], hash: '9c5d2e80',
+      plan: tr('Looking at how the customer list works now.'), result: tr('The CSV import is ready. Excel is left for a separate task.') },
+    { key: '013', title: tr('Dark theme'), file: 'dark-theme', code: ['src/theme/dark.css', 'src/theme/switch.tsx'], hash: 'e03a7f4b',
+      plan: tr('Moving the colours to variables, then adding a switch.'), result: tr('The theme switches and is remembered.') },
+    { key: '014', title: tr('Order search'), file: 'order-search', code: ['src/orders/search.ts', 'src/orders/table.tsx'], hash: '16b8d5a2',
+      plan: tr('Adding a search by order number and customer name.'), result: tr('The search finds orders by number and name.') }
   ]
 
   // Real seconds of work. 011 goes back once with remarks, 012 asks a question.
@@ -60,15 +60,15 @@ function runScreen(root) {
   const COST = { prepare: .6, candidate: 2.4, deliver: 1.3, cleanup: .4 }
 
   const STEPS = [
-    { id: 'prepare', label: 'Подготовка', who: 'Git', after: '│' },
-    { id: 'impl', who: 'codex', after: '│', about: 'Выполнить задачу в отдельном дереве' },
-    { id: 'snapshot', who: 'Git', after: '├─╮', about: 'Снимок рабочего дерева' },
-    { id: 'architecture', who: 'codex', rails: '  │', after: '│ │', about: 'Проверить архитектуру изменения' },
-    { id: 'review', who: 'claude', lane: 1, rails: '│  ', after: '│ │', about: 'Проверить код и тесты' },
-    { id: 'verify', who: 'Git', command: 'npm test', before: '├─╯', after: '│', about: 'Проверка снимка и создание коммита' },
-    { id: 'candidate', who: 'Git', after: '│', about: 'Интеграция с предыдущим результатом и повтор verify' },
-    { id: 'deliver', who: 'Git', after: '│', about: 'Приёмка в журнал запуска. Ветка пользователя остаётся прежней.' },
-    { id: 'cleanup', label: 'Очистка', who: 'Git', about: 'Освободить деревья после приёмки' }
+    { id: 'prepare', label: tr('Prepare'), who: 'Git', after: '│' },
+    { id: 'impl', who: 'codex', after: '│', about: tr('Do the task in a separate worktree') },
+    { id: 'snapshot', who: 'Git', after: '├─╮', about: tr('Take a snapshot of the worktree') },
+    { id: 'architecture', who: 'codex', rails: '  │', after: '│ │', about: tr('Review the architecture of the change') },
+    { id: 'review', who: 'claude', lane: 1, rails: '│  ', after: '│ │', about: tr('Review the code and the tests') },
+    { id: 'verify', who: 'Git', command: 'npm test', before: '├─╯', after: '│', about: tr('Verify the snapshot and create the author commit') },
+    { id: 'candidate', who: 'Git', after: '│', about: tr('Integrate with the previous result and repeat verify') },
+    { id: 'deliver', who: 'Git', after: '│', about: tr('Accept into the run journal. The user branch stays as it was.') },
+    { id: 'cleanup', label: tr('Clean up'), who: 'Git', about: tr('Release the worktrees after acceptance') }
   ]
   const STEP = Object.fromEntries(STEPS.map(step => [step.id, step]))
   const NEEDS = {
@@ -78,7 +78,7 @@ function runScreen(root) {
 
   const QUESTION = {
     task: 2,
-    message: 'Импортировать клиентов только из CSV или ещё из Excel?'
+    message: tr('Import customers from CSV only, or from Excel too?')
   }
 
   let sim
@@ -142,13 +142,13 @@ function runScreen(root) {
     const [main, other] = task.code
 
     if (id === 'impl' && turn === 'repair') return [
-      [0, 'message', 'Замечание верное. Перевожу сравнение на даты.'],
+      [0, 'message', tr('The issue is right. Switching the comparison to dates.')],
       [.3, 'tool', 'update', main],
       [.6, 'tool', '$', 'npm test'],
-      [1, 'message', 'Даты сравниваются как даты. Тест на границу месяца добавлен.']
+      [1, 'message', tr('Dates are compared as dates. Added a test for the end of a month.')]
     ]
     if (id === 'impl' && turn === 'answer') return [
-      [0, 'message', 'Понял, делаю только CSV.'],
+      [0, 'message', tr('Got it, CSV only.')],
       [.25, 'tool', 'add', main],
       [.5, 'tool', 'add', other],
       [.75, 'tool', '$', 'npm test'],
@@ -160,7 +160,7 @@ function runScreen(root) {
       [1, 'message', QUESTION.message]
     ]
     if (id === 'impl') return [
-      [0, 'message', 'Читаю спеку и код рядом.'],
+      [0, 'message', tr('Reading the spec and the code around it.')],
       [.12, 'tool', 'Read', main],
       [.3, 'message', task.plan],
       [.42, 'tool', 'add', main],
@@ -169,14 +169,14 @@ function runScreen(root) {
       [1, 'message', task.result]
     ]
     if (id === 'architecture') return [
-      [0, 'message', 'Проверяю границы модулей.'],
+      [0, 'message', tr('Checking the module boundaries.')],
       [.4, 'tool', '$', 'git diff --stat'],
-      [1, 'message', 'Замечаний нет.']
+      [1, 'message', tr('No issues.')]
     ]
     if (id === 'review') return [
-      [0, 'message', 'Проверяю код и тесты.'],
+      [0, 'message', tr('Reviewing the code and the tests.')],
       [.3, 'tool', 'Read', main],
-      [1, 'message', task.index === 1 && !task.rejected ? 'Даты сравниваются как строки. Нужны даты и тест на границу месяца.' : 'Замечаний нет.']
+      [1, 'message', task.index === 1 && !task.rejected ? tr('Dates are compared as strings. Use dates and add a test for the end of a month.') : tr('No issues.')]
     ]
     if (id === 'verify') return [
       [0, 'stdout', '> shop@1.0.0 test'],
@@ -269,11 +269,11 @@ function runScreen(root) {
   // ----------------------------------------------------------------- states
 
   const PROGRESS = {
-    running: [ORANGE, '●', 'В работе'],
-    paused: [GOLD, 'Ⅱ', 'Пауза'],
-    needsAttention: [GOLD, '?', 'Нужен ответ'],
-    completed: [GREEN, '✓', 'Завершено'],
-    waiting: [MUTED, '○', 'В очереди']
+    running: [ORANGE, '●', tr('In progress')],
+    paused: [GOLD, 'Ⅱ', tr('Pause')],
+    needsAttention: [GOLD, '?', tr('An answer is needed')],
+    completed: [GREEN, '✓', tr('Completed')],
+    waiting: [MUTED, '○', tr('Queued')]
   }
 
   const label = id => STEP[id].label ?? id
@@ -294,13 +294,13 @@ function runScreen(root) {
   function look(task, id, tick) {
     const st = task.steps[id]
     const [tone, mark, status] = {
-      asking: [GOLD, '?', 'Ждёт ответа'],
-      done: [GREEN, '✓', 'Готово'],
-      held: [MUTED, '○', 'Задержан'],
-      running: [ORANGE, spinner(tick), 'Выполняется'],
-      waiting: [MUTED, '○', 'Ожидает']
+      asking: [GOLD, '?', tr('Waiting for an answer')],
+      done: [GREEN, '✓', tr('Done')],
+      held: [MUTED, '○', tr('Held')],
+      running: [ORANGE, spinner(tick), tr('Running')],
+      waiting: [MUTED, '○', tr('Not started')]
     }[st.status]
-    return { tone, mark, status, time: stepTime(task, id), note: id === 'impl' && task.rejected ? 'доработка 1' : '' }
+    return { tone, mark, status, time: stepTime(task, id), note: id === 'impl' && task.rejected ? tr('repair {n}', { n: 1 }) : '' }
   }
 
   // The tests of the verify step are the only program Git starts here.
@@ -316,7 +316,7 @@ function runScreen(root) {
   function waiting(task) {
     const step = STEPS.find(item => task.steps[item.id].status === 'waiting')
     const reason = step && blockedBy(task, step.id)
-    return reason ? `Ждёт ${reason}` : 'В очереди'
+    return reason ? tr('Waits for {name}', { name: reason }) : tr('Queued')
   }
 
   // The rest of the route. Parallel steps share a stage.
@@ -406,17 +406,17 @@ function runScreen(root) {
 
   // A finished queue leaves its size in Git, a running one its open tasks.
   function facts() {
-    if (sim.closed) return [[MUTED, `Файлов ${CHANGES.files}`], [GREEN, `+${CHANGES.added}`], [RED, `−${CHANGES.removed}`]]
+    if (sim.closed) return [[MUTED, tr('Files {files}', CHANGES)], [GREEN, `+${CHANGES.added}`], [RED, `−${CHANGES.removed}`]]
 
     const kinds = sim.tasks.map(kindOf)
     return [
-      ['needsAttention', 'ждёт решения'],
-      ['running', 'в работе'],
-      ['paused', 'на паузе'],
-      ['waiting', 'в очереди']
-    ].map(([kind, name]) => [PROGRESS[kind][0], kinds.filter(item => item === kind).length, name])
+      ['needsAttention', n => tr(['{n} waits for a decision', '{n} wait for a decision'], { n })],
+      ['running', n => tr('{n} in progress', { n })],
+      ['paused', n => tr('{n} paused', { n })],
+      ['waiting', n => tr('{n} queued', { n })]
+    ].map(([kind, words]) => [PROGRESS[kind][0], kinds.filter(item => item === kind).length, words])
       .filter(([, count]) => count)
-      .map(([tone, count, name]) => [tone, `${count} ${name}`])
+      .map(([tone, count, words]) => [tone, words(count)])
   }
 
   function header(f) {
@@ -429,8 +429,7 @@ function runScreen(root) {
       clock: elapsed(sim.t),
       inks: root && kinds.map(kind => kind === 'waiting' ? FAINT : PROGRESS[kind][0]),
       done: kinds.filter(kind => kind === 'completed').length,
-      one: 'задачи',
-      many: 'задач',
+      total: total => tr(['of {total} job', 'of {total} jobs'], { total }),
       facts: facts(),
       logo: root && logo(f.tick)
     })
@@ -447,7 +446,7 @@ function runScreen(root) {
       if (i) line.spaces(GAP)
       const rest = ids.length - i
       if (ids.length > 1 && line.left < width(label(id)) + SLOT + (rest > 1 ? GAP + 2 : 0)) {
-        return line.put(ORANGE, i ? `+${rest}` : `${rest} шага`)
+        return line.put(ORANGE, i ? `+${rest}` : tr(['{n} step', '{n} steps'], { n: rest }))
       }
       if (MARKS[actor(task, id)]) termui.putMark(line, actor(task, id), tick, false)
       line.put(ORANGE, label(id))
@@ -460,7 +459,7 @@ function runScreen(root) {
     if (kind === 'completed') {
       const commit = f.line()
       commit.spaces(2)
-      commit.put(MUTED, 'Коммит  ')
+      commit.put(MUTED, `${tr('Commit')}  `)
       commit.put(PLAIN, task.hash)
       return [...termui.clipped(f, PLAIN, task.steps.impl.message, 1), f.line(), commit]
     }
@@ -485,7 +484,7 @@ function runScreen(root) {
     if (ids.includes('impl') && task.steps.impl.turn === 'repair') {
       const line = f.line()
       line.spaces(2 + SLOT)
-      line.put(MUTED, 'Замечания review')
+      line.put(MUTED, tr('Feedback of {check}', { check: 'review' }))
       line.spaces(GAP)
       line.put(PLAIN, task.steps.review.message)
       lines.push(line)
@@ -496,7 +495,7 @@ function runScreen(root) {
       if (lines.length) lines.push(f.line())
       const line = f.line()
       line.spaces(2)
-      line.put(MUTED, `Дальше  ${route}`)
+      line.put(MUTED, `${tr('Next')}  ${route}`)
       lines.push(line)
     }
     return lines.slice(0, height)
@@ -551,7 +550,7 @@ function runScreen(root) {
 
     if (limit) {
       const task = sim.tasks[ui.task]
-      const place = count < total ? `${ui.task + 1} из ${total}` : ''
+      const place = count < total ? tr('{n} of {total}', { n: ui.task + 1, total }) : ''
       lines.push(f.line(), termui.rule(f, [[MUTED, task.key], [PLAIN, '  '], [BOLD, task.title]], place), f.line(), ...taskPanel(f, task, limit))
     }
     return lines
@@ -561,7 +560,7 @@ function runScreen(root) {
     const task = sim.tasks[ui.task]
     const done = doneSteps(task)
     const view = termui.graph(f, height, {
-      head: termui.trail(f, task, '', [[MUTED, `${done} из ${STEPS.length} ${outOf(STEPS.length, 'шага', 'шагов')}`]]),
+      head: termui.trail(f, task, '', [[MUTED, `${done} ${tr(['of {total} step', 'of {total} steps'], { total: STEPS.length })}`]]),
       steps: STEPS.map(step => ({ ...step, who: actor(task, step.id) })),
       look: step => look(task, step.id, f.tick),
       selected: ui.step,
@@ -578,7 +577,7 @@ function runScreen(root) {
     const lines = termui.clipped(f, MUTED, STEP[id].about, 1)
     const reason = blockedBy(task, id)
     const [tone, news] = st.status === 'asking' ? [PLAIN, QUESTION.message]
-      : reason !== 'state' ? [MUTED, reason ? `Ждёт ${reason}` : 'Ждёт свободного исполнителя']
+      : reason !== 'state' ? [MUTED, reason ? tr('Waits for {name}', { name: reason }) : tr('Waits for a free executor')]
       : st.status === 'running' && st.log.length ? [PLAIN, words(task, id)]
       : [PLAIN, STEP[id].who === 'Git' ? '' : st.message]
     if (news) {
@@ -586,17 +585,24 @@ function runScreen(root) {
       lines.push(...termui.clipped(f, tone, news, limit - lines.length))
     }
     if (st.status === 'running' && st.turn === 'repair' && lines.length < limit) {
-      lines.push(...termui.clipped(f, MUTED, `Замечания review   ${task.steps.review.message}`, 1))
+      lines.push(...termui.clipped(f, MUTED, `${tr('Feedback of {check}', { check: 'review' })}   ${task.steps.review.message}`, 1))
     }
     return lines
   }
 
   const ACTIONS = {
-    $: ['', 'команда', 'команды', 'команд'],
-    Read: ['Чтение файла', 'чтение файла', 'чтения файлов', 'чтений файлов'],
-    Grep: ['Поиск', 'поиск', 'поиска', 'поисков'],
-    update: ['Изменение файла', 'правка', 'правки', 'правок'],
-    add: ['Добавление файла', 'правка', 'правки', 'правок']
+    $: ['command', '$'],
+    Read: ['read', tr('Read file')],
+    Grep: ['search', tr('Search')],
+    update: ['edit', tr('Edit file')],
+    add: ['edit', tr('Add file')]
+  }
+
+  const COUNTS = {
+    command: n => tr(['{n} command', '{n} commands'], { n }),
+    read: n => tr(['{n} file read', '{n} file reads'], { n }),
+    search: n => tr(['{n} search', '{n} searches'], { n }),
+    edit: n => tr(['{n} edit', '{n} edits'], { n })
   }
 
   // A step's session: the words of the agent, its calls folded between them.
@@ -609,13 +615,13 @@ function runScreen(root) {
     if (view.time) right.push([PLAIN, `   ${view.time}`])
 
     const items = []
-    const facts = [step.id === 'verify' ? 'Команда' : step.who]
+    const facts = [step.id === 'verify' ? tr('Command') : step.who]
     if (!st.attempt) {
       const reason = blockedBy(task, step.id)
-      items.push(['text', MUTED, reason && reason !== 'state' ? `Ждёт ${reason}` : 'Ждёт свободного исполнителя'])
+      items.push(['text', MUTED, reason && reason !== 'state' ? tr('Waits for {name}', { name: reason }) : tr('Waits for a free executor')])
     } else {
-      if (st.attempt > 1 && step.who !== 'Git') facts.push(`попытка ${st.attempt} из ${st.attempt}`)
-      if (st.turn === 'repair') items.push(['text', GOLD, 'Замечания review'], ['text', PLAIN, task.steps.review.message], ['gap'])
+      if (st.attempt > 1 && step.who !== 'Git') facts.push(tr('attempt {turn} of {turns}', { turn: st.attempt, turns: st.attempt }))
+      if (st.turn === 'repair') items.push(['text', GOLD, tr('Feedback of {check}', { check: 'review' })], ['text', PLAIN, task.steps.review.message], ['gap'])
       if (step.id === 'verify') items.push(['text', BOLD, `$ ${step.command}`], ['gap'])
       items.push(...feed(st))
     }
@@ -638,14 +644,14 @@ function runScreen(root) {
       if (!calls.length) return
       const counts = new Map()
       for (const [, , name] of calls) {
-        const forms = ACTIONS[name]
-        counts.set(forms[1], [(counts.get(forms[1])?.[0] ?? 0) + 1, forms])
+        const [kind] = ACTIONS[name]
+        counts.set(kind, (counts.get(kind) ?? 0) + 1)
       }
-      const summary = [...counts.values()].map(([n, forms]) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? forms[1] : n < 5 ? forms[2] : forms[3]}`)
+      const summary = [...counts].map(([kind, n]) => COUNTS[kind](n))
       const [share, , name, target] = calls.at(-1)
-      const title = name === '$' ? `$ ${target}` : `${ACTIONS[name][0]} ${target}`
+      const title = `${ACTIONS[name][1]} ${target}`
       items.push(['moment', elapsed(share * st.cost), MUTED, `▸ ${summary.join(' · ')}`])
-      if (live) items.push(['moment', '', BLUE, `Сейчас  ${title}`])
+      if (live) items.push(['moment', '', BLUE, tr('Now  {tool}', { tool: title })])
       else if (calls.length === 1) items.push(['moment', '', BLUE, title])
       items.push(['gap'])
       calls = []
@@ -665,14 +671,14 @@ function runScreen(root) {
 
     if (st.status === 'done' && !st.log.some(([, kind]) => kind === 'stdout')) {
       const time = elapsed(st.cost)
-      items.push(st.accepted === false ? ['moment', time, RED, '× Отклонено'] : ['moment', time, GREEN, '✓ Принято'])
+      items.push(st.accepted === false ? ['moment', time, RED, `× ${tr('Rejected')}`] : ['moment', time, GREEN, `✓ ${tr('Accepted')}`])
     }
-    if (st.status === 'asking') items.push(['text', BOLD, 'Ждёт ответа · ? открыть'])
+    if (st.status === 'asking') items.push(['text', BOLD, tr('Waiting for an answer · ? opens it')])
     return items
   }
 
   function questionLines(f) {
-    if (!sim.question) return [termui.trail(f, null, 'Вопросы'), f.line(), ...termui.text(f, [['text', MUTED, 'Открытых вопросов нет']])]
+    if (!sim.question) return [termui.trail(f, null, tr('Questions')), f.line(), ...termui.text(f, [['text', MUTED, tr('There are no open questions')]])]
 
     const task = sim.tasks[QUESTION.task]
     return [termui.trail(f, task, 'impl'), f.line(), ...termui.text(f, [
@@ -684,32 +690,32 @@ function runScreen(root) {
 
   function helpLines(f) {
     const keys = [
-      ['↑↓', 'Выбрать задачу или шаг, прокрутить текст'],
-      ['Enter', 'Открыть граф задачи, затем сессию шага. Также →'],
-      ['Esc', 'Вернуться на уровень выше, отменить ввод. Также ←'],
-      ['g', 'Перейти к активному шагу и следить за ним'],
-      ['?', 'Открыть вопрос, повторно — следующий'],
-      ['p', 'Приостановить или продолжить выдачу новых шагов'],
-      ...(ui.driver ? [['Ctrl+C', 'Остановить с возможностью resume'], ['q', 'Продолжить в фоне и освободить терминал']] : [['q', 'Закрыть просмотр']])
+      ['↑↓', tr('Select a job or a step, scroll the text')],
+      ['Enter', tr('Open the graph of a job, then the session of a step. On a group, collapse or expand it. Also →')],
+      ['Esc', tr('Go one level up, cancel the input. Also ←')],
+      ['g', tr('Go to the active step and follow it')],
+      ['?', tr('Open the question, again for the next one')],
+      ['p', tr('Suspend or continue the dispatch of new steps')],
+      ...(ui.driver ? [['Ctrl+C', tr('Stop with a chance to resume')], ['q', tr('Continue in the background and free the terminal. Return to the view with ap watch')]] : [['q', tr('Close the view. For an observer Ctrl+C also leaves the work active')]])
     ]
-    return [termui.trail(f, null, 'Клавиши'), f.line(), ...termui.text(f, keys.map(([key, text]) => ['key', key, text]))]
+    return [termui.trail(f, null, tr('Keys')), f.line(), ...termui.text(f, keys.map(([key, text]) => ['key', key, text]))]
   }
 
   function footer(f) {
-    if (ui.prompt !== null) return termui.footer(f, { prompt: { label: 'Ответ  ', text: ui.prompt, submit: 'отправить' } })
+    if (ui.prompt !== null) return termui.footer(f, { prompt: { label: `${tr('Answer')}  `, text: ui.prompt, submit: tr('send') } })
 
-    const back = [BOLD, 'Esc', 'Назад', 'Escape']
-    const keys = sim.question && ui.page !== 'question' ? [[GOLD, '?', 'Ответить', '?']] : []
+    const back = [BOLD, 'Esc', tr('Back'), 'Escape']
+    const keys = sim.question && ui.page !== 'question' ? [[GOLD, '?', tr('Reply'), '?']] : []
     if (ui.page === 'queue' || ui.page === 'graph') {
-      keys.push([BOLD, '↑↓', 'Выбор', 'ArrowDown'], [BOLD, 'Enter', 'Открыть', 'Enter'])
+      keys.push([BOLD, '↑↓', tr('Select'), 'ArrowDown'], [BOLD, 'Enter', tr('Open'), 'Enter'])
       if (ui.page === 'graph') keys.push(back)
-      if (!sim.closed) keys.push([BOLD, 'p', sim.paused ? 'Продолжить' : 'Пауза', 'p'])
-      keys.push([BOLD, 'h', 'Помощь', 'h'])
+      if (!sim.closed) keys.push([BOLD, 'p', sim.paused ? tr('Continue') : tr('Pause'), 'p'])
+      keys.push([BOLD, 'h', tr('Help'), 'h'])
     } else {
-      if (ui.page === 'question' && sim.question) keys.push([BOLD, 'Enter', 'Ответить', 'Enter'])
+      if (ui.page === 'question' && sim.question) keys.push([BOLD, 'Enter', tr('Reply'), 'Enter'])
       keys.push(back)
     }
-    const last = ui.driver ? [[BOLD, 'Ctrl+C', 'Стоп', 'stop'], [BOLD, 'q', 'В фон', 'q']] : [[BOLD, 'q', 'Выход', 'q']]
+    const last = ui.driver ? [[BOLD, 'Ctrl+C', tr('Stop'), 'stop'], [BOLD, 'q', tr('Detach'), 'q']] : [[BOLD, 'q', tr('Quit'), 'q']]
     // A phone has no Ctrl+C and no room for it.
     if (f.cols < 52 && ui.driver) last.shift()
     const notice = ui.message && performance.now() < ui.messageUntil ? [GOLD, ui.message] : null
@@ -877,7 +883,7 @@ function runScreen(root) {
         if (!sim.paused) settle()
         break
       case 'stop':
-        say('В терминале Ctrl+C остановит запуск')
+        say(tr('In a terminal Ctrl+C stops the run'))
         break
       case 'q':
         if (!ui.driver) leave()
@@ -908,7 +914,7 @@ function runScreen(root) {
 
     closePrompt()
     answer(text)
-    say('Ответ записан.')
+    say(tr('The answer is recorded.'))
     setPage('queue')
     ui.task = QUESTION.task
     ui.track = false
@@ -942,15 +948,15 @@ function runScreen(root) {
     // After the run a step never tried restarts the scene.
     const over = sim?.closed && ui.mode !== 'tui'
     const text = {
-      graph: over && !done.has('graph') ? 'Заново' : ui.page === 'graph' ? 'Сессия шага' : ui.page === 'session' || done.has('graph') ? 'Открыто' : 'Открыть',
-      answer: done.has('answer') ? 'Ответ принят'
-        : !sim?.question ? 'Ждёт вопроса'
-        : ui.mode !== 'tui' ? 'Открыть ap watch'
-        : ui.page !== 'question' ? 'Открыть вопрос'
-        : ui.prompt === null ? 'Ответить'
-        : ui.prompt.trim() ? 'Отправить'
-        : 'Вставить ответ',
-      hide: hidden ? 'Открыть ap watch' : over && !done.has('hide') ? 'Заново' : sim?.closed ? 'Готово' : done.has('hide') ? 'Убрать снова' : 'Убрать'
+      graph: over && !done.has('graph') ? tr('Again') : ui.page === 'graph' ? tr('Step session') : ui.page === 'session' || done.has('graph') ? tr('Opened') : tr('Open'),
+      answer: done.has('answer') ? tr('Answer accepted')
+        : !sim?.question ? tr('No question yet')
+        : ui.mode !== 'tui' ? tr('Open ap watch')
+        : ui.page !== 'question' ? tr('Open the question')
+        : ui.prompt === null ? tr('Reply')
+        : ui.prompt.trim() ? tr('Send')
+        : tr('Insert an answer'),
+      hide: hidden ? tr('Open ap watch') : over && !done.has('hide') ? tr('Again') : sim?.closed ? tr('Done') : done.has('hide') ? tr('Detach again') : tr('Detach')
     }
     for (const [step, item] of tour) {
       const label = find('.tour-act', item)
@@ -1011,7 +1017,7 @@ function runScreen(root) {
 
   function cue() {
     sound('ask')
-    showToast('Autopilot', `Нужен ответ · ${sim.tasks[QUESTION.task].key} ${sim.tasks[QUESTION.task].title} · ${PROJECT}`)
+    showToast('Autopilot', `${tr('An answer is needed')} · ${sim.tasks[QUESTION.task].key} ${sim.tasks[QUESTION.task].title} · ${PROJECT}`)
     tourState()
   }
 
@@ -1069,7 +1075,7 @@ function runScreen(root) {
   function hide() {
     ui.mode = 'shell'
     ui.prompt = null
-    shell.history.push([[PLAIN, 'Запуск в фоне. Для просмотра откройте ap watch']])
+    shell.history.push([[PLAIN, tr('The run is in the background. To look at it open ap watch')]])
     shell.ready = true
     title('zsh')
     mark('hide')
@@ -1102,7 +1108,7 @@ function runScreen(root) {
     sim.closed = true
     sound('done')
     restartButton.hidden = false
-    showToast('Autopilot', `Завершено · ${PROJECT}`)
+    showToast('Autopilot', `${tr('Completed')} · ${PROJECT}`)
     if (ui.mode === 'tui' && ui.driver) view.exitAt = now + (quiet.matches ? 0 : 3200)
   }
 
@@ -1110,9 +1116,9 @@ function runScreen(root) {
   function exit() {
     const steps = sim.tasks.length * STEPS.length
     shell.history.push(
-      [[PLAIN, 'Запуск …  ·  очередь Git  ·  '], [GREEN, '✓ Completed']],
-      [[PLAIN, `Готово ${steps} из ${steps}`]],
-      [[PLAIN, `Файлов ${CHANGES.files} · `], [GREEN, `+${CHANGES.added}`], [PLAIN, ' '], [RED, `−${CHANGES.removed}`]]
+      [[PLAIN, `${tr('Run {run}', { run: '…' })}  ·  ${tr('Git queue')}  ·  `], [GREEN, '✓ Completed']],
+      [[PLAIN, tr('Done {ready} of {total}', { ready: steps, total: steps })]],
+      [[PLAIN, `${tr('Files {files}', CHANGES)} · `], [GREEN, `+${CHANGES.added}`], [PLAIN, ' '], [RED, `−${CHANGES.removed}`]]
     )
     leave()
   }

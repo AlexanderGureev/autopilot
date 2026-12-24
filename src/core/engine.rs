@@ -1,6 +1,8 @@
 use serde::Serialize;
 use serde_json::json;
 
+use crate::message::{Message, msg};
+
 #[derive(
     Default, Debug, PartialEq, Clone, Copy, Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -47,9 +49,11 @@ impl Plan {
         self.queue.as_ref().is_some_and(|q| q.jobs.is_empty())
     }
 
-    pub fn check_retry_path(&self, id: &str) -> Result<(), String> {
+    pub fn check_retry_path(&self, id: &str) -> Result<(), Message> {
         if !self.nodes.contains_key(id) || self.is_call(id) {
-            return Err("Укажите полный путь исполняемого шага из ap status".into());
+            return Err(msg!(
+                "Give the full path of an executable step from ap status"
+            ));
         }
         Ok(())
     }
@@ -137,48 +141,55 @@ impl State {
         (last.batch == self.nodes[id].revision.batch).then_some(&last.action)
     }
 
-    pub fn retryable(&self, plan: &Plan, id: &str) -> Result<&Action, String> {
+    pub fn retryable(&self, plan: &Plan, id: &str) -> Result<&Action, Message> {
         plan.check_retry_path(id)?;
         if !self.begun() || self.closed() || self.mode == Mode::Abandon {
-            return Err("Нужен начатый незакрытый запуск. Сверьте ap status".into());
+            return Err(msg!("A started open run is required. Check ap status"));
         }
         if !self.withdrawals.is_empty() || self.requests.values().any(|q| q.replacement.is_some()) {
-            return Err("Идёт отзыв назначения. Ответьте через inbox и answer, завершите замену через add --replace или отмените отзыв через общий resume".into());
+            return Err(msg!(
+                "An assignment is being withdrawn. Reply through inbox and answer, finish the replacement with add --replace, or drop the withdrawal with a plain resume"
+            ));
         }
         if !matches!(self.status(id), Some(Status::Failed { .. })) {
-            return Err(format!(
-                "У шага {id} нет собственного сбоя. Сверьте ap status и вопросы в inbox"
+            return Err(msg!(
+                "Step {id} has no failure of its own. Check ap status and the questions in inbox",
+                id
             ));
         }
         let Some(action) = self.current_attempt(id) else {
-            return Err(format!(
-                "Нет попытки текущего хода. Проверьте входы, выходы и предел доработок в inspect {id}"
+            return Err(msg!(
+                "The current turn has no attempt. Check inputs, outputs and the repair limit in inspect {id}",
+                id
             ));
         };
         let last = self.last(id).unwrap();
         if action.assignment.provider().is_none()
             || !action.work.as_ref().is_none_or(Work::producer)
         {
-            return Err(
-                "Адресный повтор доступен для вызова агента. Сверьте inspect перед общим resume"
-                    .into(),
-            );
+            return Err(msg!(
+                "Only an agent call can be retried on its own. Check inspect before a plain resume"
+            ));
         }
         if last.withdrawal.is_some() {
-            return Err("Попытка отозвана или истёк таймаут. Сверьте последствия через inspect перед общим resume".into());
+            return Err(msg!(
+                "The attempt was withdrawn or timed out. Check its effects with inspect before a plain resume"
+            ));
         }
         if last.retry != Retry::None {
-            return Err("Повтор уже согласован. Сверьте выдачу через ap status".into());
+            return Err(msg!(
+                "The retry is already approved. Check its dispatch with ap status"
+            ));
         }
         let Some(receipt) = last.receipt.as_ref().filter(|_| last.released()) else {
-            return Err(
-                "Дождитесь сверки исхода и освобождения ресурса. Проверьте ap status".into(),
-            );
+            return Err(msg!(
+                "Wait until the outcome is reconciled and the resource is released. Check ap status"
+            ));
         };
         if receipt.diagnostics.irreversible_effect {
-            return Err(
-                "Подтверждён необратимый эффект. Проверьте последствия через inspect".into(),
-            );
+            return Err(msg!(
+                "An irreversible effect is confirmed. Check it with inspect"
+            ));
         }
         let rejected_response = matches!(receipt.outcome, Outcome::Completed { .. })
             && last.retry_cause == Some(RetryCause::InvalidResponse);
@@ -188,12 +199,14 @@ impl State {
                 Outcome::Failed { .. } | Outcome::Unstarted { .. } | Outcome::Lost { .. }
             )
         {
-            return Err(
-                "Нет подтверждённого отказа агента. Сверьте исход и решение через inspect".into(),
-            );
+            return Err(msg!(
+                "The agent has no confirmed failure. Check the outcome and the decision with inspect"
+            ));
         }
         if action.inputs != self.inputs(plan, id)? {
-            return Err("Изменились материалы. Заново сверьте входы в inspect".into());
+            return Err(msg!(
+                "The materials have changed. Check the inputs in inspect again"
+            ));
         }
         Ok(action)
     }
@@ -220,8 +233,8 @@ impl State {
         self.attempt(attempt)?.retry_cause
     }
 
-    pub fn retry_block(&self, attempt: &str) -> Option<&'static str> {
-        self.attempt(attempt)?.retry_block
+    pub fn retry_block(&self, attempt: &str) -> Option<&Message> {
+        self.attempt(attempt)?.retry_block.as_ref()
     }
 
     pub fn automatic(&self, id: &str) -> Option<Automatic> {
@@ -242,7 +255,7 @@ impl State {
         Some((&self.current_attempt(id)?.attempt_id, retry))
     }
 
-    fn failed(&mut self, plan: &Plan, id: &str, mut reason: String, bad_ports: bool) -> Status {
+    fn failed(&mut self, plan: &Plan, id: &str, mut reason: Message, bad_ports: bool) -> Status {
         let last = self.last(id).unwrap();
         let Some(cause) = last.cause(bad_ports) else {
             return Status::Failed { reason };
@@ -251,15 +264,15 @@ impl State {
         let d = &last.receipt.as_ref().unwrap().diagnostics;
         let number = self.automatic_retries(id) + 1;
         let block = if self.mode == Mode::Abandon || last.withdrawal.is_some() {
-            "Попытка отозвана"
+            msg!("The attempt was withdrawn")
         } else if d.irreversible_effect
             || !d.pipe_errors.is_empty()
             || d.conflict_versions.as_ref().is_some_and(Result::is_err)
         {
-            "Повтор запрещён из-за последствий или неполных данных"
+            msg!("Retry is forbidden because of effects or incomplete data")
         } else if let Some(policy) = policy.filter(|p| p.on.contains(&cause)) {
             if number > policy.limit {
-                "Исчерпан лимит автоповторов"
+                msg!("The automatic retry limit is used up")
             } else if let Some(due_at) = self.run.time.checked_add(policy.delay_ms.unwrap()) {
                 self.last_mut(id).retry_cause = Some(cause);
                 self.revision(id).automatic = Some(Automatic {
@@ -270,11 +283,12 @@ impl State {
                 });
                 return Status::Waiting;
             } else {
-                reason.push_str(" · переполнение срока автоповтора");
-                "Переполнение срока автоповтора"
+                let block = msg!("The automatic retry time overflowed");
+                reason = Message::joined(" · ", [reason, block.clone()]);
+                block
             }
         } else {
-            "Причина не разрешена правилом повтора"
+            msg!("The retry policy does not allow this cause")
         };
         let last = self.last_mut(id);
         last.retry_cause = Some(cause);
@@ -357,14 +371,14 @@ impl State {
 
     pub(super) fn check_edit(&self) -> Result<(), Rejection> {
         if self.mode == Mode::Abandon {
-            return Err(Rejection::Request(
-                "После окончательной отмены менять очередь нельзя".into(),
-            ));
+            return Err(Rejection::Request(msg!(
+                "The queue cannot change after a final cancellation"
+            )));
         }
         Ok(())
     }
 
-    fn revise(&mut self, old: &Plan, plan: &Plan) -> Result<(), String> {
+    fn revise(&mut self, old: &Plan, plan: &Plan) -> Result<(), Message> {
         let q = plan.queue.as_ref().ok_or("expected queue")?;
         let prior = old.queue.as_ref().ok_or("expected queue")?;
         if self.replacement(old, plan)?.is_some() {
@@ -378,7 +392,7 @@ impl State {
                 && previous.generation != job.generation
             {
                 if job.generation != previous.generation + 1 {
-                    return Err(format!("{}: invalid replacement", job.job_id));
+                    return Err(format!("{}: invalid replacement", job.job_id).into());
                 }
                 reset.insert(job.job_id.clone());
             }
@@ -415,13 +429,13 @@ impl State {
             .any(|id| self.latest(id).is_some_and(|a| a.job_id == job))
     }
 
-    fn can_withdraw(&self, id: &str) -> Result<(), String> {
+    fn can_withdraw(&self, id: &str) -> Result<(), Message> {
         if matches!(self.status(id), Some(Status::Running { .. }))
             || self
                 .last(id)
                 .is_some_and(|a| a.unresolved() || a.retry != Retry::None)
         {
-            return Err(format!("{id}: active or unresolved attempt"));
+            return Err(format!("{id}: active or unresolved attempt").into());
         }
         Ok(())
     }
@@ -573,7 +587,7 @@ impl State {
         &self.result
     }
 
-    pub(crate) fn material(&self, plan: &Plan, reference: &str) -> Result<Material, String> {
+    pub(crate) fn material(&self, plan: &Plan, reference: &str) -> Result<Material, Message> {
         let (id, port) = reference.split_once('.').unwrap();
 
         if id == "input" {
@@ -592,9 +606,12 @@ impl State {
             return Ok(outputs[port].clone());
         }
 
-        Err(format!(
-            "{reference} unavailable because {}",
-            status.cause(id)
+        Err(Message::joined(
+            " ",
+            [
+                format!("{reference} unavailable because").into(),
+                status.cause(id),
+            ],
         ))
     }
 
@@ -603,13 +620,13 @@ impl State {
         plan: &'a Plan,
         id: &str,
         port: &str,
-    ) -> Result<(u64, impl Iterator<Item = &'a Feedback>), String> {
+    ) -> Result<(u64, impl Iterator<Item = &'a Feedback>), Message> {
         let step = &plan.nodes[id];
         let Some(Resolved::Rejections { rejections }) = step.inputs.get(port) else {
-            return Err(format!("{id}.inputs.{port}: missing rejections binding"));
+            return Err(format!("{id}.inputs.{port}: missing rejections binding").into());
         };
         let Resolved::From { from } = &step.inputs["subject"] else {
-            return Err(format!("{id}.inputs.subject: missing producer"));
+            return Err(format!("{id}.inputs.subject: missing producer").into());
         };
         let subject = self.material(plan, from)?;
         let (producer, _) = subject
@@ -618,9 +635,7 @@ impl State {
             .ok_or("missing subject port")?;
         let history = self.history(producer);
         if history.is_empty() {
-            return Err(format!(
-                "{id}.inputs.{port}: missing history for {producer}"
-            ));
+            return Err(format!("{id}.inputs.{port}: missing history for {producer}").into());
         }
         // Attempts of one producer are sequential. Each return is already in full path order.
         let entries = history
@@ -631,7 +646,7 @@ impl State {
         Ok((subject.version, entries))
     }
 
-    fn inputs(&self, plan: &Plan, id: &str) -> Result<Map<Material>, String> {
+    fn inputs(&self, plan: &Plan, id: &str) -> Result<Map<Material>, Message> {
         let node = &plan.nodes[id];
         let contract = &plan.definitions[&node.uses].contract;
         let mut inputs = Map::new();
@@ -685,7 +700,7 @@ impl State {
                 Status::Cancelled => failure = Some(Status::Cancelled),
                 Status::Blocked { reason } if !matches!(failure, Some(Status::Cancelled)) => {
                     failure = Some(Status::Blocked {
-                        reason: format!("{id}: {reason}"),
+                        reason: Message::joined(": ", [id.as_str().into(), reason.clone()]),
                     });
                 }
                 Status::Held { .. } if failure.is_none() => {
@@ -720,7 +735,10 @@ impl State {
                 }
                 Err(e) => {
                     return Status::Failed {
-                        reason: format!("required output {name}: {e}"),
+                        reason: Message::joined(
+                            ": ",
+                            [format!("required output {name}").into(), e],
+                        ),
                     };
                 }
             }
@@ -734,7 +752,7 @@ impl State {
         plan: &Plan,
         id: &str,
         kind: &RequestKind,
-    ) -> Result<Map<Material>, String> {
+    ) -> Result<Map<Material>, Message> {
         if matches!(kind, RequestKind::Approval { retry: true, .. }) {
             // Selection itself can fail. Such a retry only authorizes
             // re-selection under the same plan, never bypasses validation.
@@ -753,7 +771,7 @@ impl State {
         }
     }
 
-    pub fn dialogue_stop(&self, id: &str) -> Option<&str> {
+    pub fn dialogue_stop(&self, id: &str) -> Option<&Message> {
         let revision = &self.nodes.get(id)?.revision;
         if matches!(revision.gate, Gate::Dialogue(_))
             && let Status::Blocked { reason } = &revision.status
@@ -764,11 +782,11 @@ impl State {
         None
     }
 
-    fn dialogue(&mut self, plan: &Plan, id: &str) -> Result<Status, String> {
+    fn dialogue(&mut self, plan: &Plan, id: &str) -> Result<Status, Message> {
         let attempt = self.request_attempt(id).unwrap();
         let action = &attempt.action;
         let Outcome::Blocked { message } = &attempt.receipt.as_ref().unwrap().outcome else {
-            return Err(format!("{id}: missing dialogue"));
+            return Err(format!("{id}: missing dialogue").into());
         };
         for (port, binding) in &plan.nodes[id].inputs {
             let Resolved::From { from } = binding else {
@@ -788,25 +806,26 @@ impl State {
                     )
                 };
                 return Ok(Status::Blocked {
-                    reason: format!(
-                        "{} · изменился вход {port} диалога с {} на {}. Сначала сверьте внешний результат. При необходимости остановите запуск через stop --abandon и начните новый.",
-                        action.attempt_id,
-                        address(previous),
-                        address(&current)
+                    reason: msg!(
+                        "{attempt} · dialogue input {port} changed from {previous} to {current}. Check the external result first. If necessary, end the run with stop --abandon and start a new one.",
+                        attempt = &action.attempt_id,
+                        port,
+                        previous = address(previous),
+                        current = address(&current),
                     ),
                 });
             }
         }
-        self.ask(plan, id, message.clone(), RequestKind::Question)
+        self.ask(plan, id, message.as_str().into(), RequestKind::Question)
     }
 
     fn ask(
         &mut self,
         plan: &Plan,
         id: &str,
-        message: String,
+        message: Message,
         kind: RequestKind,
-    ) -> Result<Status, String> {
+    ) -> Result<Status, Message> {
         let inputs = self.decision_inputs(plan, id, &kind)?;
         self.run.next_request += 1;
         let request_id = format!("Q{}-{}", self.run.next_request, self.run.id);
@@ -891,7 +910,7 @@ impl State {
                 let node = self.nodes.get_mut(id).unwrap();
                 node.revision.gate = Gate::Reply(attempt);
                 node.context.evidence.push(Evidence::Answer {
-                    question: request.message.clone(),
+                    question: request.message.english(),
                     answer: text.clone(),
                 });
                 node.revision.batch = version;
@@ -924,13 +943,13 @@ impl State {
             {
                 self.revision(id).gate = Gate::Reconsider(work, Box::new(request.clone()));
                 Status::Blocked {
-                    reason: format!("{key} rejected, resume for reconsideration"),
+                    reason: format!("{key} rejected, resume for reconsideration").into(),
                 }
             }
             (RequestKind::Approval { .. }, Answer::Reject, Gate::Approval(_)) => {
                 self.revision(id).gate = Gate::Obstacle;
                 Status::Blocked {
-                    reason: format!("{key} rejected, resume to check again"),
+                    reason: format!("{key} rejected, resume to check again").into(),
                 }
             }
             (RequestKind::Approval { retry: false, .. }, Answer::Approve, Gate::Open) => {
@@ -939,7 +958,7 @@ impl State {
                 }
             }
             (RequestKind::Approval { .. }, Answer::Reject, _) => Status::Blocked {
-                reason: format!("{key} rejected, resume for reconsideration"),
+                reason: format!("{key} rejected, resume for reconsideration").into(),
             },
             _ => {
                 return Err(Rejection::Request(
@@ -964,7 +983,7 @@ impl State {
         }
     }
 
-    fn select(&mut self, plan: &Plan, id: &str) -> Result<Option<Status>, String> {
+    fn select(&mut self, plan: &Plan, id: &str) -> Result<Option<Status>, Message> {
         let node = &plan.nodes[id];
 
         match dependencies(node, |id| &self.nodes[id].revision.status) {
@@ -979,14 +998,14 @@ impl State {
                 if !jsonschema::ext::cmp::equal(&self.material(plan, from)?.value, eq) =>
             {
                 return Ok(Some(Status::Skipped {
-                    reason: format!("{from} != {eq}"),
+                    reason: format!("{from} != {eq}").into(),
                 }));
             }
             Some(Condition::NonEmpty { non_empty })
                 if self.rejections(plan, id, non_empty)?.1.next().is_none() =>
             {
                 return Ok(Some(Status::Skipped {
-                    reason: format!("when.nonEmpty: {non_empty} is empty"),
+                    reason: format!("when.nonEmpty: {non_empty} is empty").into(),
                 }));
             }
             _ => {}
@@ -1056,7 +1075,7 @@ impl State {
         rule: ProcessRule,
         plan: &Plan,
         actions: &mut Vec<Intent>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         loop {
             let mut changed = false;
 
@@ -1108,7 +1127,7 @@ impl State {
                 {
                     self.revision(&id).automatic = None;
                     self.revision(&id).status = Status::Failed {
-                        reason: "Изменились входы автоповтора".into(),
+                        reason: msg!("The inputs of the automatic retry have changed"),
                     };
                     break;
                 }
@@ -1210,7 +1229,7 @@ impl State {
         outcome: &Outcome,
         diagnostics: &Diagnostics,
         rule: ProcessRule,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         if self.pending(attempt) {
             return Err("attempt not admitted".into());
         }
@@ -1219,7 +1238,7 @@ impl State {
             .nodes()
             .find(|(_, s)| matches!(s,Status::Running{attempt_id} if attempt_id==attempt))
         else {
-            return Err(format!("unknown or closed attempt {attempt}"));
+            return Err(format!("unknown or closed attempt {attempt}").into());
         };
         let id = id.clone();
         let last = self.run.record(&id, outcome, diagnostics)?;
@@ -1245,16 +1264,20 @@ impl State {
                 Status::Cancelled
             } else if !expired && let Outcome::Unstarted { message, .. } = outcome {
                 Status::Blocked {
-                    reason: message.clone(),
+                    reason: message.as_str().into(),
                 }
             } else if let Outcome::Unstarted { message, .. } | Outcome::Failed { message } = outcome
             {
                 Status::Failed {
-                    reason: format!("{cause}: {message}"),
+                    reason: format!("{cause}: {message}").into(),
                 }
             } else {
                 // A receipt establishes the fact, never acceptance of a withdrawn result.
-                self.retry(plan, &id, &format!("{cause}, external effects unknown"))?
+                self.retry(
+                    plan,
+                    &id,
+                    format!("{cause}, external effects unknown").into(),
+                )?
             };
 
             self.revision(&id).status = status;
@@ -1310,10 +1333,10 @@ impl State {
             self.revision(&id).status = if self.mode == Mode::Abandon {
                 Status::Cancelled
             } else if let OutputError::Response(reason) = error {
-                self.failed(plan, &id, reason, true)
+                self.failed(plan, &id, reason.into(), true)
             } else {
                 Status::Failed {
-                    reason: error.reason(),
+                    reason: error.reason().into(),
                 }
             };
             return Ok(());
@@ -1346,7 +1369,7 @@ impl State {
                     || outputs["commit"] != action.inputs["candidate"]
                     || outputs["commit"].value != commit
                 {
-                    return Err(format!("{id}: stale acceptance for {base} → {commit}"));
+                    return Err(format!("{id}: stale acceptance for {base} → {commit}").into());
                 }
                 Next::Finish(Outcome::Completed {
                     message,
@@ -1379,7 +1402,7 @@ impl State {
         let next = match &outcome {
             Outcome::Fact { .. } => return Err("unexpected process fact".into()),
             Outcome::Unstarted { message, .. } | Outcome::Failed { message } => {
-                self.failed(plan, &id, message.clone(), false)
+                self.failed(plan, &id, message.as_str().into(), false)
             }
             Outcome::Lost { message } => {
                 let context = &mut self.nodes.get_mut(&id).unwrap().context;
@@ -1388,12 +1411,12 @@ impl State {
                     Status::Waiting
                 } else {
                     Status::Failed {
-                        reason: message.clone(),
+                        reason: message.as_str().into(),
                     }
                 }
             }
             Outcome::Unknown { message } if self.mode != Mode::Abandon => {
-                self.retry(plan, &id, message)?
+                self.retry(plan, &id, message.as_str().into())?
             }
             Outcome::Blocked { .. } if self.mode != Mode::Abandon => {
                 self.revision(&id).gate = Gate::Dialogue(attempt.into());
@@ -1423,7 +1446,7 @@ impl State {
                 };
                 match check {
                     Err(error) => Status::Failed {
-                        reason: error.reason(),
+                        reason: error.reason().into(),
                     },
                     Ok(()) => Status::Succeeded {
                         outputs: outputs
@@ -1490,7 +1513,7 @@ impl State {
         }
     }
 
-    fn repeat(&mut self, plan: &Plan, nodes: &Names) -> Result<(), String> {
+    fn repeat(&mut self, plan: &Plan, nodes: &Names) -> Result<(), Message> {
         for id in nodes {
             self.can_withdraw(id)?;
         }
@@ -1530,7 +1553,7 @@ impl State {
         Ok(())
     }
 
-    fn invalidate(&mut self, plan: &Plan, root: &str, keep_root: bool) -> Result<(), String> {
+    fn invalidate(&mut self, plan: &Plan, root: &str, keep_root: bool) -> Result<(), Message> {
         let mut repeat = plan.affected(root);
         repeat.retain(|id| plan.job(id) == plan.job(root));
         if keep_root {
@@ -1653,12 +1676,12 @@ impl State {
             };
 
             self.revision(id).status = Status::Failed {
-                reason: format!("{cause} · maxRepairs={max} exhausted"),
+                reason: format!("{cause} · maxRepairs={max} exhausted").into(),
             };
         }
     }
 
-    fn progress(&mut self, plan: &Plan, id: &str, next: Next) -> Result<(), String> {
+    fn progress(&mut self, plan: &Plan, id: &str, next: Next) -> Result<(), Message> {
         self.revision(id).status = Status::Waiting;
         match next {
             Next::Continue(work) => {
@@ -1773,7 +1796,7 @@ impl State {
         rule: ProcessRule,
         root: &str,
         mut feedback: Vec<Feedback>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let chain = &plan.queue.as_ref().unwrap().chains[plan.job(root)];
         let author = chain.author.as_ref().filter(|_| root == chain.snapshot);
         if root == chain.snapshot {
@@ -1790,7 +1813,7 @@ impl State {
         }
         if let Some(author) = author {
             let Status::Succeeded { outputs } = &self.nodes[author].revision.status else {
-                return Err(format!("{root}: missing author {author}"));
+                return Err(format!("{root}: missing author {author}").into());
             };
             self.repair(plan, author, outputs.clone(), feedback);
             self.invalidate(plan, author, true)?;
@@ -1809,7 +1832,7 @@ impl State {
         Ok(())
     }
 
-    fn reviews(&mut self, rule: ProcessRule, plan: &Plan) -> Result<(), String> {
+    fn reviews(&mut self, rule: ProcessRule, plan: &Plan) -> Result<(), Message> {
         for (author, review) in &plan.reviews {
             let Status::Succeeded {
                 outputs: previous_outputs,
@@ -1854,7 +1877,7 @@ impl State {
         Ok(())
     }
 
-    fn retry(&mut self, plan: &Plan, id: &str, reason: &str) -> Result<Status, String> {
+    fn retry(&mut self, plan: &Plan, id: &str, reason: Message) -> Result<Status, Message> {
         let revision = match self.turn(id) {
             Some(Turn::Repair { repair, .. }) => {
                 format!("{} repair {}", repair[0].attempt_id, self.run.version)
@@ -1869,10 +1892,14 @@ impl State {
             .latest(id)
             .map_or(&plan.nodes[id].uses, |a| &a.assignment.uses);
         let subject = format!("{id} {operation}");
+        let question = msg!(
+            "Allow one retry of {subject}? The external effect may repeat.",
+            subject
+        );
         self.ask(
             plan,
             id,
-            format!("{reason}\nРазрешить один повтор {subject}? Возможен повтор внешнего эффекта."),
+            Message::joined("\n", [reason, question]),
             RequestKind::Approval {
                 subject,
                 revision,
@@ -1881,7 +1908,7 @@ impl State {
         )
     }
 
-    fn resume(&mut self, plan: &Plan) -> Result<(), String> {
+    fn resume(&mut self, plan: &Plan) -> Result<(), Message> {
         self.mode = Mode::Normal;
         self.requests.retain(|_, q| q.replacement.is_none());
         self.withdrawals.clear();
@@ -1917,7 +1944,7 @@ impl State {
                     Status::Waiting
                 }
                 (Status::Failed { reason } | Status::Blocked { reason }, _) => {
-                    self.retry(plan, id, &reason.clone())?
+                    self.retry(plan, id, reason.clone())?
                 }
                 _ => continue,
             };
@@ -1936,7 +1963,7 @@ impl State {
         outcome: &Outcome,
         diagnostics: &Diagnostics,
         rule: ProcessRule,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let prior = self.attempt(attempt).ok_or("missing attempt")?;
         let id = prior.action.node_id.clone();
 
@@ -1967,7 +1994,7 @@ impl State {
             let success = matches!(outcome, Outcome::Completed { .. }) && !saved.agrees(outcome);
             if started || success {
                 let unknown = Outcome::Unknown {
-                    message: "Подтверждён старт, последствия неизвестны".into(),
+                    message: "start confirmed, effects unknown".into(),
                 };
                 let outcome = if started && matches!(outcome, Outcome::Unstarted { .. }) {
                     &unknown
@@ -2032,12 +2059,10 @@ impl State {
                         .current_attempt(&id)
                         .is_some_and(|a| a.attempt_id == attempt)
                 {
-                    let block = "Новые сведения о последствиях запрещают автоповтор";
-                    self.last_mut(&id).retry_block = Some(block);
+                    let block = msg!("New evidence of effects forbids the automatic retry");
+                    self.last_mut(&id).retry_block = Some(block.clone());
                     self.revision(&id).automatic = None;
-                    self.revision(&id).status = Status::Failed {
-                        reason: block.into(),
-                    };
+                    self.revision(&id).status = Status::Failed { reason: block };
                 } else if self.last(&id).is_some_and(|a| a.retry != Retry::None) {
                     self.last_mut(&id).retry = Retry::None;
                     self.revision(&id).status = Status::Failed {
@@ -2247,9 +2272,9 @@ pub(crate) fn decide(
                 .map_err(Rejection::Request)?;
         }
         _ => {
-            return Err(Rejection::Request(
-                "Переход недоступен в текущем состоянии".into(),
-            ));
+            return Err(Rejection::Request(msg!(
+                "This transition is not available in the current state"
+            )));
         }
     }
 

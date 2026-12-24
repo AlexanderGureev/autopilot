@@ -4,6 +4,7 @@ use super::{
 };
 use crate::app::delivery::Stage;
 use crate::app::{Answer, Event, Outcome, Phase::*, Status, Turn};
+use crate::message::Message;
 use serde_json::{Value, json};
 
 const PROJECT_EDIT: &str = include_str!("../../../examples/generate/autopilot.toml");
@@ -16,21 +17,21 @@ fn manual() -> Add {
         ..Default::default()
     }
 }
-fn catalog(project: &str, body: &str, extra: &[(&str, &str)]) -> Result<Catalog, String> {
+fn catalog(project: &str, body: &str, extra: &[(&str, &str)]) -> Result<Catalog, Message> {
     let mut files = Map::from([("generate".into(), body.into())]);
     files.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    Catalog::read(project, &files).map_err(String::from)
+    Catalog::read(project, &files).map_err(Message::from)
 }
-fn rejects(c: &Catalog, parts: &[&str]) -> Result<(), String> {
+fn rejects(c: &Catalog, parts: &[&str]) -> Result<(), Message> {
     let mut s = empty(c);
     let err = select(&mut s, c, manual()).expect_err("unsafe chain accepted");
     ensure(
-        s.history.is_empty() && parts.iter().all(|word| err.contains(word)),
-        &format!("expected {parts:?} in {err}"),
+        s.history.is_empty() && parts.iter().all(|word| err.english().contains(word)),
+        &format!("expected {parts:?} in {}", err.english()),
     )
 }
 
-fn compilation(seed: u64) -> Result<(), String> {
+fn compilation(seed: u64) -> Result<(), Message> {
     let missing = catalog(
         &format!("{PROJECT_EDIT}\n[[milestones]]\nevery=1\nworkflow='absent'"),
         GENERATE,
@@ -40,7 +41,7 @@ fn compilation(seed: u64) -> Result<(), String> {
     for value in ["true", "false", "'x'"] {
         let project = PROJECT_EDIT.replace("[git]", &format!("[git]\nautoMerge={value}"));
         ensure(
-            matches!(catalog(&project,GENERATE,&[]),Err(e) if e.contains("approval")),
+            matches!(catalog(&project,GENERATE,&[]),Err(e) if e.english().contains("approval")),
             "obsolete key accepted",
         )?;
     }
@@ -291,7 +292,7 @@ kind="workflow"
 workflow="git-delivery"
 "#;
 
-fn writers(seed: u64) -> Result<(), String> {
+fn writers(seed: u64) -> Result<(), Message> {
     let nested = "version=1\ninputs=['v']\n[[nodes]]\nid='check'\nuses='review@1'\ninputs.subject={from='input.v'}\ncheck=true";
     let first =
         "version=1\n[[nodes]]\nid='one'\nuses='author@1'\nmaxRepairs=1\nresources=['single']";
@@ -373,7 +374,7 @@ fn writers(seed: u64) -> Result<(), String> {
     )
 }
 
-pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     compilation(seed)?;
     writers(seed)?;
     returns(seed)?;
@@ -384,7 +385,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn returns(seed: u64) -> Result<(), String> {
+fn returns(seed: u64) -> Result<(), Message> {
     for multiple in [false, true] {
         let mut project = AUTHOR_PROJECT.replace(
             "[operations.\"nested@1\"]\nkind=\"workflow\"\nworkflow=\"inside\"",
@@ -501,7 +502,7 @@ fn returns(seed: u64) -> Result<(), String> {
     s.replay()
 }
 
-fn verdicts(seed: u64) -> Result<(), String> {
+fn verdicts(seed: u64) -> Result<(), Message> {
     let chain = REVIEW.replace(
         r#"after = ["approve"]"#,
         r#"after = ["again"]
@@ -586,8 +587,10 @@ inputs.question = { value = "Confirm?" }"#,
         .ok_or("missing question")?;
     let summary = crate::simulation::public("status", held.summary("run", false, held.time()))?;
     ensure(
-        !summary.to_string().contains(&question.message)
-            && !json!(held.inbox()).to_string().contains(&question.message),
+        !summary.to_string().contains(&question.message.english())
+            && !json!(held.inbox())
+                .to_string()
+                .contains(&question.message.english()),
         "dependent wait disclosed owner question",
     )?;
 
@@ -787,7 +790,7 @@ inputs.question = { value = "Confirm?" }"#,
                 refused["gitResult"]["partial"] == true
                     && refused["attention"][0]["reason"]
                         .as_str()
-                        .is_some_and(|s| s.contains("отклонил"))
+                        .is_some_and(|s| s.contains("rejected"))
                     && refused["counts"]["requests"] == 0,
                 "rejected candidate still waiting for an answer",
             )?;
@@ -817,7 +820,7 @@ inputs.question = { value = "Confirm?" }"#,
     s.replay()
 }
 
-fn after_acceptance(seed: u64) -> Result<(), String> {
+fn after_acceptance(seed: u64) -> Result<(), Message> {
     let project = format!(
         "{PROJECT_EDIT}\n[operations.'publish@1']\nkind='external'\nargv=['publish']\ninputs.subject={{type='string'}}"
     );

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 use crate::app::{Build, FORMAT, materials};
+use crate::message::{Message, msg};
 
 const REPOSITORY: &str = "AlexanderGureev/autopilot";
 const STABLE: &str =
@@ -19,7 +20,7 @@ const HANDOFF_PREFIX: &str = ".pin-";
 const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 
 fn version(text: &str) -> io::Result<(&'static str, [u64; 3])> {
-    let invalid = || Error::other(format!("Некорректная версия {text:?}"));
+    let invalid = || Error::from(msg!("Invalid version {text}", text = format!("{text:?}")));
     let number = |s: &str| {
         s.parse::<u64>()
             .ok()
@@ -64,7 +65,7 @@ fn destination() -> io::Result<PathBuf> {
 fn folder(build: &Build) -> io::Result<PathBuf> {
     version(&build.version)?;
     if !valid_hash(&build.sha256) {
-        return Err(Error::other("Неверная SHA-256"));
+        return Err(Error::from(msg!("Wrong SHA-256")));
     }
 
     Ok(versions()?.join(format!("{}-{}", build.version, build.sha256)))
@@ -85,9 +86,9 @@ fn regular(path: &Path) -> io::Result<File> {
     let meta = file.metadata()?;
 
     if !meta.is_file() || meta.nlink() != 1 {
-        return Err(Error::other(format!(
-            "Ожидался отдельный файл {}",
-            path.display()
+        return Err(Error::from(msg!(
+            "{path} has to be a separate file",
+            path = path.display()
         )));
     }
     Ok(file)
@@ -108,7 +109,7 @@ impl Binary {
     fn verify(build: Build, path: PathBuf, file: File) -> io::Result<Self> {
         let meta = file.metadata()?;
         if materials::copy(&file, io::sink())? != build.sha256 {
-            return Err(Error::other("Бинарник отсутствует или повреждён"));
+            return Err(Error::from(msg!("The binary is missing or damaged")));
         }
 
         let binary = Self {
@@ -125,7 +126,7 @@ impl Binary {
     // exec, also confirm that the name still denotes the verified file.
     pub fn executable(&self) -> io::Result<&Path> {
         if identity(&self.path.symlink_metadata()?) != self.verified {
-            return Err(Error::other("Исполняемый файл сборки изменился"));
+            return Err(Error::from(msg!("The executable of the build has changed")));
         }
         rustix::fs::access(&self.path, rustix::fs::Access::EXEC_OK)?;
         Ok(&self.path)
@@ -134,7 +135,7 @@ impl Binary {
 
 fn marker(dir: &Path) -> io::Result<Build> {
     if !dir.symlink_metadata()?.is_dir() {
-        return Err(Error::other("Подмена каталога сборки"));
+        return Err(Error::from(msg!("The build directory was replaced")));
     }
     Ok(serde_json::from_reader(regular(&dir.join("owner"))?)?)
 }
@@ -142,7 +143,9 @@ fn marker(dir: &Path) -> io::Result<Build> {
 fn owner(dir: &Path) -> io::Result<Build> {
     let build = marker(dir)?;
     if dir != folder(&build)? {
-        return Err(Error::other("Чужой каталог сборки"));
+        return Err(Error::from(msg!(
+            "The build directory belongs to something else"
+        )));
     }
     Ok(build)
 }
@@ -150,7 +153,7 @@ fn owner(dir: &Path) -> io::Result<Build> {
 pub(crate) fn open(build: &Build) -> io::Result<Binary> {
     let dir = folder(build)?;
     if owner(&dir)? != *build {
-        return Err(Error::other("Неизвестная сборка"));
+        return Err(Error::from(msg!("Unknown build")));
     }
     let path = dir.join("autopilot");
     let file = regular(&path)?;
@@ -181,7 +184,7 @@ fn save(mut source: &File, build: &Build) -> io::Result<Binary> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
         let copy = File::open(path)?;
         if materials::copy(&copy, io::sink())? != build.sha256 {
-            return Err(Error::other("Сборка изменилась во время копирования"));
+            return Err(Error::from(msg!("The build changed while it was copied")));
         }
         copy.sync_all()?;
 
@@ -244,7 +247,9 @@ pub(crate) fn running() -> io::Result<Invocation> {
     {
         let build = owner(dir)?;
         if build.version != env!("CARGO_PKG_VERSION") || path != dir.join("autopilot") {
-            return Err(Error::other("Версия исполняемого файла изменилась"));
+            return Err(Error::from(msg!(
+                "The version of the executable has changed"
+            )));
         }
         return open(&build).map(Invocation::Managed);
     }
@@ -260,15 +265,15 @@ fn selected() -> io::Result<Binary> {
     let dir = path
         .parent()
         .filter(|p| p.parent() == Some(&root))
-        .ok_or_else(|| Error::other("Посторонняя ссылка autopilot"))?;
+        .ok_or_else(|| Error::from(msg!("The autopilot link is not ours")))?;
     let binary = open(&owner(dir)?)?;
     if binary.path != path {
-        return Err(Error::other("Посторонняя ссылка autopilot"));
+        return Err(Error::from(msg!("The autopilot link is not ours")));
     }
     Ok(binary)
 }
 
-pub(crate) fn managed() -> Result<Binary, String> {
+pub(crate) fn managed() -> Result<Binary, Message> {
     let check = || -> io::Result<Binary> {
         let dest = destination()?;
         let short = dest.with_file_name("ap");
@@ -288,21 +293,26 @@ pub(crate) fn managed() -> Result<Binary, String> {
             .canonicalize()?
             .join(
                 path.file_name()
-                    .ok_or_else(|| Error::other("неизвестный путь CLI"))?,
+                    .ok_or_else(|| Error::from(msg!("unknown CLI path")))?,
             );
         if path != dest && (path != short || fs::read_link(&short)? != Path::new("autopilot")) {
-            return Err(Error::other("вызвана копия или посторонняя ссылка"));
+            return Err(Error::from(msg!("a copy or a foreign link was called")));
         }
         let current = selected()?;
         if current.path != env::current_exe()?.canonicalize()?
             || current.build.version != env!("CARGO_PKG_VERSION")
         {
-            return Err(Error::other("текущая сборка изменилась"));
+            return Err(Error::from(msg!("the current build has changed")));
         }
         Ok(current)
     };
 
-    check().map_err(|e| format!("update доступен только в установке ~/.local/bin/autopilot ({e})"))
+    check().map_err(|e| {
+        msg!(
+            "update works only for the installation in ~/.local/bin/autopilot ({error})",
+            error = Message::from(e)
+        )
+    })
 }
 
 fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(Build, bool)> {
@@ -317,9 +327,10 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
         || data["command"] != "get"
         || data["data"]["storageVersion"] != FORMAT
     {
-        return Err(Error::other(format!(
-            "Дождитесь выпуска {} с форматом хранилища {FORMAT}",
-            version(release)?.0
+        return Err(Error::from(msg!(
+            "Wait for a {channel} release with storage format {format}",
+            channel = version(release)?.0,
+            format = FORMAT
         )));
     }
 
@@ -335,23 +346,24 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
         let (channel, order) = version(&current.build.version)?;
         let (target, next) = version(release)?;
         if previous.is_some_and(|initial| initial != &current.build) && channel != target {
-            return Err(Error::other(
-                "Другая команда сменила канал, проверьте --version",
-            ));
+            return Err(Error::from(msg!(
+                "Another command switched the channel, check --version"
+            )));
         }
 
         if current.build.version == release && current.build.sha256 != build.sha256 {
-            return Err(Error::other(format!(
-                "Версия {release} уже установлена с другим SHA-256. Сверьте источник и сборку."
+            return Err(Error::from(msg!(
+                "Version {release} is already installed with another SHA-256. Check the source and the build.",
+                release
             )));
         }
         if channel == target && next <= order {
             return Ok((current.build, false));
         }
     } else if previous.is_some() || dest.try_exists()? {
-        return Err(Error::other(format!(
-            "Ожидалась управляемая ссылка {}. Сохраните прежнюю установку отдельно.",
-            dest.display()
+        return Err(Error::from(msg!(
+            "{path} has to be a managed link. Keep the previous installation elsewhere.",
+            path = dest.display()
         )));
     }
 
@@ -371,7 +383,7 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
 pub(crate) fn bootstrap(tag: &str) -> io::Result<()> {
     let release = env!("CARGO_PKG_VERSION");
     if tag != format!("v{release}") {
-        return Err(Error::other("Неверный запрос установки"));
+        return Err(Error::from(msg!("Invalid installation request")));
     }
 
     install(&env::current_exe()?, release, None)?;
@@ -384,8 +396,10 @@ fn platform() -> io::Result<&'static str> {
         ("macos", "x86_64") => Ok("macos-x86_64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
         ("linux", "x86_64") => Ok("linux-x86_64"),
-        (os, arch) => Err(Error::other(format!(
-            "Нет сборки Autopilot для {os}-{arch}"
+        (os, arch) => Err(Error::from(msg!(
+            "There is no Autopilot build for {os}-{arch}",
+            os,
+            arch
         ))),
     }
 }
@@ -425,19 +439,21 @@ fn download(url: &str, dest: &Path, tmp: &Path) -> io::Result<()> {
     }
 
     let effective = String::from_utf8(reply.stdout)
-        .map_err(|_| Error::other("Недопустимый адрес загрузки Autopilot"))?;
+        .map_err(|_| Error::from(msg!("The Autopilot download address is not allowed")))?;
     let allowed = effective == url
         || effective.starts_with("https://release-assets.githubusercontent.com/")
         || effective.starts_with("https://objects.githubusercontent.com/");
     if !allowed {
-        return Err(Error::other("Недопустимый адрес загрузки Autopilot"));
+        return Err(Error::from(msg!(
+            "The Autopilot download address is not allowed"
+        )));
     }
     Ok(())
 }
 
 // Channel installers are parsed as data; only fixed local commands run.
 fn channel_release(script: &str, channel: &str, archive: &str) -> io::Result<(String, String)> {
-    let invalid = || Error::other("Неполный или неверный ответ канала");
+    let invalid = || Error::from(msg!("The channel reply is incomplete or invalid"));
     let prefix = format!("url=\"https://github.com/{REPOSITORY}/releases/download/v");
     let mut tags = script
         .lines()
@@ -469,7 +485,7 @@ fn channel_release(script: &str, channel: &str, archive: &str) -> io::Result<(St
     }
 
     let expected =
-        expected.ok_or_else(|| Error::other(format!("Ошибка проверки SHA-256 для {archive}")))?;
+        expected.ok_or_else(|| Error::from(msg!("SHA-256 check failed for {archive}", archive)))?;
     Ok((release.into(), expected))
 }
 
@@ -494,21 +510,32 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Upd
     let tmp = tempfile::tempdir()?;
 
     let channel_file = tmp.path().join("channel");
-    download(url, &channel_file, tmp.path())
-        .map_err(|e| Error::other(format!("Не удалось загрузить {channel} {e}")))?;
+    download(url, &channel_file, tmp.path()).map_err(|e| {
+        msg!(
+            "Could not download {name}: {error}",
+            name = channel,
+            error = Message::from(e)
+        )
+    })?;
 
     let (release, expected) =
         channel_release(&fs::read_to_string(&channel_file)?, channel, &archive)?;
     let archive_url =
         format!("https://github.com/{REPOSITORY}/releases/download/v{release}/{archive}");
     let archive_path = tmp.path().join(&archive);
-    download(&archive_url, &archive_path, tmp.path())
-        .map_err(|e| Error::other(format!("Не удалось загрузить {archive} {e}")))?;
+    download(&archive_url, &archive_path, tmp.path()).map_err(|e| {
+        msg!(
+            "Could not download {name}: {error}",
+            name = &archive,
+            error = Message::from(e)
+        )
+    })?;
 
     let actual = materials::copy(File::open(&archive_path)?, io::sink())?;
     if actual != expected {
-        return Err(Error::other(format!(
-            "Ошибка проверки SHA-256 для {archive}"
+        return Err(Error::from(msg!(
+            "SHA-256 check failed for {archive}",
+            archive
         )));
     }
 
@@ -523,9 +550,12 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Upd
         .spawn()?
         .wait_with_output()?;
     if !extract.status.success() {
-        return Err(Error::other(format!(
-            "Ошибка установки {release}. Требуется выпуск {channel} формата {FORMAT}. {}",
-            String::from_utf8_lossy(&extract.stderr).trim()
+        return Err(Error::from(msg!(
+            "Installation of {release} failed. A {channel} release of format {format} is required. {output}",
+            release,
+            channel,
+            format = FORMAT,
+            output = String::from_utf8_lossy(&extract.stderr).trim()
         )));
     }
 
@@ -534,8 +564,9 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Upd
         .arg("--version")
         .output()?;
     if !check.status.success() || check.stdout != format!("autopilot {release}\n").as_bytes() {
-        return Err(Error::other(format!(
-            "Версия CLI не совпадает с тегом v{release}"
+        return Err(Error::from(msg!(
+            "The CLI version does not match tag v{release}",
+            release
         )));
     }
 
@@ -593,13 +624,13 @@ fn retire(binary: &Binary, versions: &Path, preview: bool) -> io::Result<()> {
         if marker(dir)? != binary.build
             || identity(&dir.join("autopilot").symlink_metadata()?) != binary.verified
         {
-            return Err(Error::other("подмена сборки при очистке"));
+            return Err(Error::from(msg!("the build was replaced during cleaning")));
         }
 
         for entry in fs::read_dir(dir)? {
             let name = entry?.file_name();
             if name != "owner" && name != "autopilot" {
-                return Err(Error::other("посторонние файлы"));
+                return Err(Error::from(msg!("foreign files")));
             }
         }
         Ok(())
@@ -625,9 +656,18 @@ fn retire(binary: &Binary, versions: &Path, preview: bool) -> io::Result<()> {
     fs::remove_dir(retired)
 }
 
+fn kept(path: &Path, error: Error) -> Message {
+    msg!(
+        "{path} is kept: {error}. Repeat ap update",
+        path = path.display(),
+        error = Message::from(error)
+    )
+}
+
 pub(crate) fn collect(
     preview: bool,
-    references: impl FnOnce() -> Result<std::collections::BTreeSet<Build>, String>,
+    warn: impl Fn(&Message),
+    references: impl FnOnce() -> Result<std::collections::BTreeSet<Build>, Message>,
 ) -> io::Result<Vec<Build>> {
     let versions = versions()?;
     if !versions.try_exists()? {
@@ -654,10 +694,7 @@ pub(crate) fn collect(
                     protected.insert(build);
                 }
                 Ok(None) => {}
-                Err(e) => crate::app::diagnostic(format_args!(
-                    "Сохранён {}: {e}. Повторите ap update",
-                    path.display()
-                )),
+                Err(e) => warn(&kept(&path, e)),
             }
         } else {
             entries.push(path);
@@ -669,16 +706,13 @@ pub(crate) fn collect(
         match idle(&dir, active.as_ref().map(|b| &b.build), &protected) {
             Ok(Some(binary)) => candidates.push(binary),
             Ok(None) => {}
-            Err(e) => crate::app::diagnostic(format_args!(
-                "Сохранён {}: {e}. Повторите ap update",
-                dir.display()
-            )),
+            Err(e) => warn(&kept(&dir, e)),
         }
     }
 
     // A first append holds a shared lock until after commit. Take our
     // exclusive locks BEFORE reading the index so that no pin can be missed.
-    let retained = references().map_err(Error::other)?;
+    let retained = references()?;
     let mut freed = Vec::new();
     for candidate in candidates {
         if retained.contains(&candidate.build) {
@@ -686,9 +720,10 @@ pub(crate) fn collect(
         }
         match retire(&candidate, &versions, preview) {
             Ok(()) => freed.push(candidate.build),
-            Err(e) => crate::app::diagnostic(format_args!(
-                "Ошибка очистки {}: {e}. Повторите ap update",
-                candidate.path.display()
+            Err(e) => warn(&msg!(
+                "Could not clean {path}: {error}. Repeat ap update",
+                path = candidate.path.display(),
+                error = Message::from(e)
             )),
         }
     }

@@ -5,6 +5,7 @@ use super::{
 use crate::app::{
     Catalog, Event, Map, Outcome, Plan, Session, Status, queue::Add, sources::Inventory,
 };
+use crate::message::Message;
 
 const PROJECT: &str = r#"version=2
 [execution]
@@ -53,7 +54,7 @@ fn local(c: &Catalog) -> Session {
     Session::new(Plan::empty("/virtual".into(), None, c))
 }
 
-fn start(s: &mut Session) -> Result<(), String> {
+fn start(s: &mut Session) -> Result<(), Message> {
     send(
         s,
         Event::Begin {
@@ -62,7 +63,7 @@ fn start(s: &mut Session) -> Result<(), String> {
     )
 }
 
-fn done(s: &mut Session, id: &str, outcome: Outcome) -> Result<(), String> {
+fn done(s: &mut Session, id: &str, outcome: Outcome) -> Result<(), Message> {
     let action = s.state.latest(id).ok_or_else(|| format!("missing {id}"))?;
     send(
         s,
@@ -74,7 +75,7 @@ fn done(s: &mut Session, id: &str, outcome: Outcome) -> Result<(), String> {
     )
 }
 
-fn inputs() -> Result<(), String> {
+fn inputs() -> Result<(), Message> {
     let nested = CHILD
         .replace("copy@1", "child@1")
         .replace("inputs.second={from=\"input.text\"}\n", "");
@@ -82,7 +83,7 @@ fn inputs() -> Result<(), String> {
         PROJECT,
         &Map::from([("child".into(), CHILD.into()), ("outer".into(), nested)]),
     )?;
-    let text = "  пример = test\n ";
+    let text = "  sampl\u{e9} = test\n ";
     let number = "12345678901234567890.1234567890123456789";
     let object = r#"{"exact":123456789012345678901234567890}"#;
     let args = vec![
@@ -104,7 +105,8 @@ fn inputs() -> Result<(), String> {
         let key = bad.split_once('=').unwrap().0;
         input.retain(|v| !v.starts_with(&format!("{key}=")));
         input.push(bad.into());
-        let error = String::from(c.plan("/virtual".into(), "outer", &input).unwrap_err());
+        let error = c.plan("/virtual".into(), "outer", &input).unwrap_err();
+        let error = Message::from(error).english();
         ensure(
             error.contains(key) && !error.contains("secret"),
             "wrong input error",
@@ -194,7 +196,7 @@ fn inputs() -> Result<(), String> {
     Ok(())
 }
 
-fn limits() -> Result<(), String> {
+fn limits() -> Result<(), Message> {
     let names = (0..64).map(|i| format!("port{i:02}")).collect::<Vec<_>>();
     let ports = names
         .iter()
@@ -225,16 +227,17 @@ inputs.text={{type="string"}}
         &project,
         &Map::from([("many".into(), many), ("one".into(), one.into())]),
     )?;
-    let exact = "я".repeat(65536);
-    let error = String::from(
+    let exact = "\u{44f}".repeat(65536);
+    let error = Message::from(
         c.plan("/virtual".into(), "one", &[format!("text={exact}x")])
             .unwrap_err(),
-    );
+    )
+    .english();
     ensure(
         error.contains("text")
             && error.contains("131072")
             && error.contains("artifact")
-            && !error.contains('я'),
+            && !error.contains('\u{44f}'),
         "single input limit",
     )?;
     let mut s = local(&c);
@@ -246,11 +249,11 @@ inputs.text={{type="string"}}
     )?;
     let problem = select(&mut s, &c, manual("one", vec!["text=x".into()])).unwrap_err();
     ensure(
-        problem.contains("J2")
-            && problem.contains("text")
-            && problem.contains("8388608")
-            && problem.contains("artifact")
-            && !problem.contains('я')
+        problem.english().contains("J2")
+            && problem.english().contains("text")
+            && problem.english().contains("8388608")
+            && problem.english().contains("artifact")
+            && !problem.english().contains('\u{44f}')
             && s.history.len() == 1
             && s.plan.inputs.len() == 64,
         "plan limit failed",
@@ -259,7 +262,7 @@ inputs.text={{type="string"}}
     ensure(s.plan.inputs["J2/text"] == "", "empty string rejected")
 }
 
-pub(super) fn run() -> Result<Session, String> {
+pub(super) fn run() -> Result<Session, Message> {
     inputs()?;
     limits()?;
     let graph = r#"version=1

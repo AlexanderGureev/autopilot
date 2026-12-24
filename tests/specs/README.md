@@ -1,11 +1,11 @@
-# Образцы спек формата 1
+# Samples of spec format 1
 
-[Контракт](files.md) и [образцы с ожидаемыми результатами](fixtures/README.md) взяты без изменений из `skills/spec/` репозитория ai-skills. Источник — задача `6cc0f53w`, коммит `815890383f9208f13b9b11733e6dbd94b47bfbe7`. Ссылка на шаблон setup внутри контракта относится к этому коммиту. Сам шаблон в набор не входит.
+The [contract](files.md) and the [samples with expected results](fixtures/README.md) are unmodified copies from `skills/spec/` of the ai-skills repository, in its own language. The source is task `6cc0f53w`, commit `815890383f9208f13b9b11733e6dbd94b47bfbe7`. The link to the setup template inside the contract belongs to that commit. The template itself is not part of the set.
 
-Проверка [контрольных сумм](SHA256SUMS) из корня проекта
+Verify the [checksums](SHA256SUMS) from the project root
 
 ```sh
 (cd tests/specs && shasum -a 256 -c SHA256SUMS)
 ```
 
-Simulation сверяет те же файлы без доступа к ai-skills. Порядок [приёмки результата](../../docs/guide.md#приёмка-результата) описан в руководстве.
+Simulation checks the same files without access to ai-skills. The guide describes [how a result is accepted](../../docs/guide.md#accepting-a-result).

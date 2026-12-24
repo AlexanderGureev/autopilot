@@ -1,10 +1,10 @@
 
-Autopilot - локальный CLI на Rust. Он запускает команды и ИИ-агентов по графу, передаёт результаты между шагами и запрашивает решения человека. Программы работают с правами пользователя, без песочницы.
+Autopilot is a local CLI in Rust. It runs commands and AI agents by a graph, passes results between steps and asks a person for decisions. Programs work with the user's rights, without a sandbox.
 
-- [`autopilot.toml`](../examples/research/autopilot.toml) задаёт операции, типы входов и выходов, лимиты ресурсов.
-- [`workflows/<имя>.toml`](../examples/research/workflows/research.toml) связывает операции в граф. Один шаг может вызывать другой граф.
+- [`autopilot.toml`](../examples/research/autopilot.toml) declares operations, the types of inputs and outputs, and resource limits.
+- [`workflows/<name>.toml`](../examples/research/workflows/research.toml) links operations into a graph. A step can call another graph.
 
-## Архитектура Autopilot
+## Architecture of Autopilot
 
 ```text
                               AUTOPILOT
@@ -12,30 +12,30 @@ Autopilot - локальный CLI на Rust. Он запускает коман
                                   │
           ┌───────────────────────┼───────────────────────┐
           ▼                       ▼                       ▼
-      Источники             Графы в TOML             Исполнители
+       Sources             Graphs in TOML             Executors
           │                       │                       │
-   files · каталог       implement · спека        command · команда
-  specs · Markdown        develop · промпт         external · JSON
-                        git-delivery · коммит        agent · ИИ
-                           + графы проекта                │
+  files · directory      implement · spec         command · program
+  specs · Markdown        develop · prompt         external · JSON
+                        git-delivery · commit        agent · AI
+                          + project graphs                │
                                   │                       ▼
                                   │                codex · claude
                                   │                agy · opencode2
                                   ▼
-                         Управление запуском
+                             Run control
                                   │
           ┌───────────────────────┼───────────────────────┐
           ▼                       ▼                       ▼
-    Рабочая среда             Состояние              Уведомления
-    local · папки          SQLite · журнал            terminal
-   git · worktree         Файлы · материалы        desktop · macOS
+     Workspace                  State               Notifications
+  local · directories     SQLite · journal            terminal
+   git · worktrees        Files · materials        desktop · macOS
 ```
 
-[Три графа разработки](../src/development/) поставляются с CLI. `research` и `implement-heavy` ниже — примеры графов проекта. [Уведомления](guide.md#уведомления) включаются отдельно.
+[Three development graphs](../src/development/) come with the CLI. `research` and `implement-heavy` below are examples of project graphs. [Notifications](guide.md#notifications) are turned on separately.
 
-## 1. Два отчёта без ИИ
+## 1. Two reports without AI
 
-В [research](../examples/research) каждый файл из `inbox/` становится заданием в очереди. Общий лимит — два шага одновременно (`maxParallel = 2`). [Python-скрипт](../examples/research/bin/analyse) читает JSON из stdin и пишет ответ в stdout.
+In [research](../examples/research) every file from `inbox/` becomes a job in the queue. The shared limit is two steps at a time (`maxParallel = 2`). A [Python script](../examples/research/bin/analyse) reads JSON from stdin and writes its reply to stdout.
 
 ```text
                  monday.txt
@@ -43,58 +43,58 @@ Autopilot - локальный CLI на Rust. Он запускает коман
          ┌────────────┴────────────┐
          ▼                         ▼
        words                     lines
-      6 слов                   2 строки
+      6 words                  2 lines
          │                         │
          └────────────┬────────────┘
                       ▼
-           Сборка отчёта · combine
+           Build the report · combine
                       │
                       ▼
-           Согласование · approve
-          Владелец одобрил версию?
+           Approval · approve
+       Did the owner approve it?
          ┌────────────┴────────────┐
-        да                        нет
+        yes                       no
          ▼                         ▼
-      export                 Без экспорта
+      export                  No export
     report.txt
 ```
 
-У каждого задания своя папка. **Экспорт получает только одобренную версию.** После правки нужно новое согласие.
+Each job has its own directory. **The export gets only the approved version.** After a change a new consent is needed.
 
-### Как очередь распределяет два слота
+### How the queue shares two slots
 
-`autopilot add --source notes --all` ставит в [очередь](guide.md#локальная-очередь-и-входы) два задания — `monday.txt` (J1) и `tuesday.txt` (J2). При `run` планировщик выбирает готовые шаги по приоритету заданий. На схеме один запуск из журнала `autopilot events --timeline`.
+`autopilot add --source notes --all` puts two jobs in the [queue](guide.md#local-queue-and-inputs): `monday.txt` (J1) and `tuesday.txt` (J2). On `run` the scheduler chooses ready steps by the priority of their jobs. The drawing shows one run from the journal `autopilot events --timeline`.
 
 ```text
                  run · maxParallel = 2
                            │
                   ┌────────┴────────┐
                   ▼                 ▼
-   Время       Слот 1            Слот 2         Ждут владельца
+   Time        Slot 1            Slot 2        Wait for the owner
      │        J1/lines          J1/words               —
      │        J2/lines          J1/words               —
      │        J2/lines         J1/combine              —
      │        J2/words         J1/combine              —
-     │        J2/words          свободен              J1
-     │       J2/combine         свободен              J1
-     ▼        свободен          свободен            J1, J2
+     │        J2/words            free                J1
+     │       J2/combine           free                J1
+     ▼          free              free              J1, J2
 ```
 
-**Слот занимает один шаг.** Сначала оба слота получает J1. Когда `J1/lines` завершается, его слот занимает `J2/lines`. Пока J1 ждёт согласования, оба слота доступны другим заданиям. Если добавить J2 с `--after J1`, она начнётся только после успеха J1.
+**One step takes one slot.** At first J1 gets both slots. When `J1/lines` finishes, `J2/lines` takes its slot. While J1 waits for an approval, both slots are available to other jobs. If you add J2 with `--after J1`, it starts only after J1 succeeds.
 
-## 2. От задачи в Markdown до проверенного коммита
+## 2. From a task in Markdown to a checked commit
 
-В [implement-heavy](../examples/development/workflows/implement-heavy.toml) восемь узлов. **Каждая рамка соответствует одному блоку `[[nodes]]` в TOML.** Сверху указан `id` узла, внутри — его действия. Оба рецензента получают один снимок файлов.
+[implement-heavy](../examples/development/workflows/implement-heavy.toml) has eight nodes. **Each frame is one `[[nodes]]` block in the TOML.** The `id` of the node is at the top and its actions are inside. Both reviewers get one snapshot of the files.
 
 ```text
-                  Задача в Markdown
+                  A task in Markdown
                           ▼
             ┌────────── impl ───────────┐
-            │     Автор · Codex #A      │◄── доработка ───────┐
+            │     Author · Codex #A     │◄── repair ──────────┐
             └─────────────┬─────────────┘                     │
                           ▼                                   │
             ┌──────── snapshot ─────────┐                     │
-            │       Снимок файлов       │                     │
+            │   Snapshot of the files   │                     │
             └─────────────┬─────────────┘                     │
              ┌────────────┴────────────┐                      │
              ▼                         ▼                      │
@@ -103,38 +103,38 @@ Autopilot - локальный CLI на Rust. Он запускает коман
   └──────────┬──────────┘   └──────────┬──────────┘           │
              └────────────┬────────────┘                      │
                           ▼                                   │
-                    Оба одобрили? ─── нет ────────────────────┤
-                          │ да                                │
+                   Both approved? ─── no ─────────────────────┤
+                          │ yes                               │
                           ▼                                   │
             ┌───────── verify ──────────┐                     │
-            │ Проверка и коммит автора  │── ошибка ───────────┘
+            │ Check and author's commit │── error ────────────┘
             └─────────────┬─────────────┘
                           │ verify.commit
                           ▼
            ┌───────── candidate ─────────┐
-           │    Интеграция изменений     │
-           │   Повтор проверки проекта   │
+           │  Integrate the changes      │
+           │  Repeat the project check   │
            └──────────────┬──────────────┘
                           │ candidate.commit
                           ├───────────────────────────┐
                           ▼ from                      │
            ┌─────────── audit ───────────┐            │
-           │ Codex · архитектура коммита │            │
+           │ Codex · commit architecture │            │
            └──────────────┬──────────────┘            │
                           │ after                     │ from
                           ▼                           │
            ┌────────── deliver ──────────┐            │
-           │       Приёмка коммита       │◄───────────┘
+           │      Accept the commit      │◄───────────┘
            └─────────────────────────────┘
 ```
 
-При `check = true` **вердикт задаёт поле `accepted`**. Значение `false` означает отказ, даже если рецензент написал «approve». Движок дожидается обоих ответов и передаёт замечания вместе.
+With `check = true` **the field `accepted` is the verdict**. The value `false` means a refusal, even if the reviewer wrote "approve". The engine waits for both replies and passes the issues on together.
 
-Отказ рецензента или ошибка `verify` могут вернуть код автору #A. В этом графе разрешён один автоматический возврат (`maxRepairs = 1`). Новый снимок проверяют оба рецензента.
+A refusal by a reviewer or an error in `verify` can return the code to author #A. This graph permits one automatic return (`maxRepairs = 1`). Both reviewers check the new snapshot.
 
-### Аудит коммита
+### Audit of the commit
 
-`candidate` объединяет изменения и повторяет команду проекта `vp run verify`. Затем в **отдельном узле `audit`** Codex проверяет архитектуру полученного коммита. При блокирующей проблеме он задаёт вопрос владельцу. Во [встроенном графе `implement`](../src/development/implement.toml) аудита нет.
+`candidate` combines the changes and repeats the project command `vp run verify`. Then, in a **separate node `audit`**, Codex checks the architecture of the resulting commit. If there is a blocking problem, it asks the owner a question. The [built-in graph `implement`](../src/development/implement.toml) has no audit.
 
 ```toml
 [[nodes]]
@@ -149,103 +149,103 @@ inputs.candidate = { from = "candidate.commit" }
 after = ["audit"]
 ```
 
-Через `from` узлы `audit` и `deliver` получают один и тот же SHA коммита. Связь `after` разрешает приёмку только после успешного аудита.
+Through `from` the nodes `audit` and `deliver` get the same commit SHA. The `after` link permits the acceptance only after a successful audit.
 
-### Как объединяются параллельные правки
+### How parallel changes are combined
 
-В [Git-очереди](guide.md#очередь-локальной-ветки) задачи [009a](../examples/development/spec/actual/009a-equipment.md) (J1) и [010](../examples/development/spec/actual/010-inventory.md) (J2) начинают работу от коммита A в разных рабочих деревьях. Команда `run` фиксирует порядок интеграции **J1 → J2**. После старта `move` меняет только приоритет подготовки.
+In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/development/spec/actual/009a-equipment.md) (J1) and [010](../examples/development/spec/actual/010-inventory.md) (J2) begin from commit A in different worktrees. `run` fixes the integration order **J1 → J2**. After the start `move` changes only the preparation priority.
 
 ```text
-                       A · исходный коммит
+                        A · source commit
                 ┌───────────────┴───────────────┐
                 ▼                               ▼
          J1 · equipment                  J2 · inventory
            worktree 1                      worktree 2
                 │                               │
-              Ревью                           Ревью
+             Reviews                         Reviews
                 ▼                               ▼
    ┌─────── J1/verify ───────┐     ┌─────── J2/verify ───────┐
-   │        Коммит J1        │     │ Коммит J2 готов первым  │
+   │      The J1 commit      │     │ The J2 commit is first  │
    └────────────┬────────────┘     └────────────┬────────────┘
                 ▼                               │
    ┌───── J1/candidate ──────┐                  │
    │       B = A + J1        │                  │
-   │  Повтор проверки на B   │                  │
+   │  Repeat the check on B  │                  │
    └────────────┬────────────┘                  │
-                ▼                        Ждёт J1/deliver
+                ▼                      Waits for J1/deliver
    ┌─────── J1/audit ────────┐                  │
-   │    Codex проверяет B    │                  │
+   │     Codex checks B      │                  │
    └────────────┬────────────┘                  │
                 ▼                               │
    ┌────── J1/deliver ───────┐                  │
-   │     Приёмка · A → B     │                  │
+   │     Accepted · A → B    │                  │
    └────────────┬────────────┘                  │
                 └───────────────┬───────────────┘
                                 ▼
             ┌──────────── J2/candidate ─────────────┐
-            │        Слияние B с коммитом J2        │
-            │  Разрешение конфликта в modules.txt   │
-            │     Повтор проверки на C = B + J2     │
+            │     Merge B with the J2 commit        │
+            │   Resolve the modules.txt conflict    │
+            │     Repeat the check on C = B + J2    │
             └───────────────────┬───────────────────┘
                                 ▼
                 ┌────────── J2/audit ───────────┐
-                │       Codex проверяет C       │
+                │        Codex checks C         │
                 └───────────────┬───────────────┘
                                 ▼
                 ┌───────── J2/deliver ──────────┐
-                │        Приёмка · B → C        │
-                │    Обе правки в результате    │
+                │       Accepted · B → C        │
+                │  Both changes are the result  │
                 └───────────────────────────────┘
 ```
 
-Обе задачи добавляют строку в начало `modules.txt`. В [этом проекте](../examples/development/autopilot.toml) Autopilot поручает разрешение конфликта агенту Codex через `integration.resolve`. Без этой настройки конфликт разбирает владелец.
+Both tasks add a line at the top of `modules.txt`. In [this project](../examples/development/autopilot.toml) Autopilot asks a Codex agent to resolve the conflict through `integration.resolve`. Without this setting the owner deals with the conflict.
 
-**Зачем проверять дважды?** Две правки могут пройти проверку по отдельности и сломать сборку вместе. Пока J2 не принята, результатом остаётся B.
+**Why check twice?** Two changes may pass the check separately and break the build together. Until J2 is accepted, the result is still B.
 
-Autopilot хранит [итоговый коммит](guide.md#результат-запуска) до `clean`. Владелец решает, применять ли его к рабочей ветке.
+Autopilot keeps the [final commit](guide.md#run-result) until `clean`. The owner decides whether to apply it to the working branch.
 
-### Аудит группы задач
+### Audit of a group of tasks
 
-В этом проекте `[[milestones]]` с `every = 4` запускает [отдельный граф](../examples/development/workflows/audit.toml) после каждых четырёх принятых задач. В примере с двумя задачами он не запускается.
+In this project `[[milestones]]` with `every = 4` starts a [separate graph](../examples/development/workflows/audit.toml) after every four accepted tasks. In the example with two tasks it does not start.
 
 ```text
          J1/deliver.base                J4/deliver.commit
                 └───────────────┬───────────────┘
                                 ▼
                ┌────────── M1-1/audit ───────────┐
-               │  Codex · проверка серии J1–J4   │
+               │  Codex · check of the J1–J4 set │
                └────────────────┬────────────────┘
                                 ▼
-                        Можно начинать J5
+                          J5 may begin
 ```
 
-## Как запускается шаг
+## How a step starts
 
 ```text
-                TOML + входы
+                TOML + inputs
                       │
                       ▼
-                 Компилятор
-              Проверенный план
+                  Compiler
+              The checked plan
                       │
                       ▼
-                 Планировщик
-         Зависимости, слоты, ресурсы
+                  Scheduler
+        Dependencies, slots, resources
                       │
                       ▼
-              Движок · решение ◄───────────────┐
+              Engine · decision ◄──────────────┐
                       │                        │
                       ▼                        │
-           Запись допуска в SQLite             │
+       The admission goes to SQLite            │
                       │                        │
                       ▼                        │
-              Запуск программы ──────────► Результат
+             The program starts ─────────► Result
 ```
 
-[`autopilot plan`](architecture.md#путь-команды) раскрывает вложенные графы и проверяет типы и связи без исполнения. При `run` планировщик предлагает готовые шаги. Только движок меняет состояние запуска. Приложение сохраняет решение до запуска программы.
+[`autopilot plan`](architecture.md#the-path-of-a-command) expands nested graphs and checks types and links without executing anything. On `run` the scheduler proposes ready steps. Only the engine changes the state of the run. The application saves the decision before the program starts.
 
-После сбоя `resume` восстанавливает состояние по журналу. Если экспортёр мог записать файл, но подтверждение потерялось, [повтор требует решения владельца](guide.md#после-сбоя).
+After a failure `resume` restores the state from the journal. If an exporter may have written the file but the confirmation was lost, [a retry needs the owner's decision](guide.md#after-a-failure).
 
-## Как проверяют движок
+## How the engine is checked
 
-[Model checking](architecture.md#проверка-модели-исполнения) помогает найти ошибки, которые зависят от порядка событий. На небольшом графе тест перебирает последовательности событий до заданной глубины и на каждом шаге проверяет, соблюдаются ли правила. Например, при проверке второй версии движок должен [отклонить запоздалый ответ рецензента по первой](invariants.md#review).
+[Model checking](architecture.md#checking-the-execution-model) helps to find errors that depend on the order of events. On a small graph the test goes through sequences of events to a given depth and checks at each step that the rules hold. For example, while the second version is being checked, the engine has to [reject a late reply of a reviewer about the first one](invariants.md#review).

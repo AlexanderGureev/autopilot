@@ -5,6 +5,7 @@ use crate::core::{
     Operation, Outcome, Phase, Plan, Project, Queue, Resolved, Role, Status, Step, Submission,
     Task, Work, Workflow, parse,
 };
+use crate::message::msg;
 use serde_json::json;
 
 pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Workflow>, String> {
@@ -37,28 +38,30 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
             Role::Snapshot,
             &[][..],
             &["tree"][..],
-            "Снимок подготовленного рабочего дерева задания",
+            msg!("Snapshot of the prepared job worktree"),
         ),
         (
             "git.verify@1",
             Role::Verify,
             &["subject"],
             &["commit"],
-            "Проверка снимка и создание коммита автора",
+            msg!("Verify the snapshot and create the author commit"),
         ),
         (
             "git.candidate@1",
             Role::Candidate,
             &["source"],
             &["commit"],
-            "Интеграция с предыдущим результатом и повтор verify на SHA кандидата",
+            msg!("Integrate with the previous result and repeat verify on the candidate SHA"),
         ),
         (
             "git.deliver@1",
             Role::Deliver,
             &["candidate"],
             &["base", "commit"],
-            "Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней.",
+            msg!(
+                "Check the pair of SHAs and accept it into the run journal. The user branch stays as it was."
+            ),
         ),
     ] {
         add(
@@ -87,11 +90,15 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
                 include_str!("development/develop.toml"),
                 "prompt.author@1",
                 "prompt",
-                "Выполни request.inputs.prompt в request.workspace. Не меняй индекс и HEAD. При доработке учти request.repair.",
+                "Carry out request.inputs.prompt in request.workspace. Do not change the index or HEAD. On a repair, address request.repair. Write for people in the language of the task.",
             ),
         ] {
-            let mut def =
-                Definition::local(&[port], &[], "Выполнить задачу в отдельном дереве", None);
+            let mut def = Definition::local(
+                &[port],
+                &[],
+                msg!("Do the task in a separate worktree"),
+                None,
+            );
             def.operation = Operation::Agent {
                 executor: implementation.executor.clone(),
                 settings: implementation.settings.clone(),
@@ -661,9 +668,10 @@ fn resolve(q: &Queue, job: &str, mut w: Work, why: String) -> Next {
         Next::Approval {
             subject: "recheck-integration".into(),
             revision: format!("{},{},{}", w.target, w.source, w.candidate),
-            message: format!(
-                "{}: {why}. Исправьте без коммита и подтвердите сверку.",
-                w.slot
+            message: msg!(
+                "{slot}: {why}. Fix it without a commit and confirm the check.",
+                slot = &w.slot,
+                why
             ),
             approved: w,
         }
@@ -679,8 +687,9 @@ pub(crate) fn reject(plan: &Plan, id: &str, work: &Work, message: String) -> Nex
     Next::Approval {
         subject: "recheck-snapshot".into(),
         revision: format!("{id} {}", work.base),
-        message: format!(
-            "{message}. Исправьте файлы в рабочем дереве задания без коммита и подтвердите новый снимок."
+        message: msg!(
+            "{message}. Fix the files in the job worktree without a commit and confirm a new snapshot.",
+            message
         ),
         approved: work.clone(),
     }
@@ -737,10 +746,11 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                 Fact::ReadyToSeal => Next::Finish(Outcome::Failed {
                     message: format!("unexpected merge during {phase:?}"),
                 }),
-                Fact::Changed(message) => Next::Wait(format!(
-                    "{message}. Восстановите назначенные материалы и продолжите запуск или закройте его и создайте новую очередь от исправленной базы."
+                Fact::Changed(message) => Next::Wait(msg!(
+                    "{message}. Restore the assigned materials and resume the run, or close it and create a new queue from the corrected base.",
+                    message
                 )),
-                Fact::Obstacle(reason) => Next::Wait(reason.clone()),
+                Fact::Obstacle(reason) => Next::Wait(reason.as_str().into()),
                 Fact::Defect(reason) => repair(reason.clone()),
                 Fact::Conflict(why)
                     if phase == Integrate && q.routes[id].contains(&PrepareResolve) =>
@@ -818,9 +828,13 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                     "{job}/{}/{},{},{}",
                     assignment.generation, spec.id, w.target, w.candidate
                 ),
-                message: format!(
-                    "Принять критерии {:?} задания {} для {} → {}?\nПолные документы проверенной версии\n{}",
-                    spec.owner_criteria, spec.id, w.target, w.candidate, message
+                message: msg!(
+                    "Accept criteria {criteria} of job {job} for {target} → {candidate}?\nFull documents of the verified version\n{documents}",
+                    criteria = format!("{:?}", spec.owner_criteria),
+                    job = &spec.id,
+                    target = &w.target,
+                    candidate = &w.candidate,
+                    documents = message,
                 ),
                 approved: Work {
                     phase: CheckTarget,

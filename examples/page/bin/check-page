@@ -10,11 +10,11 @@ die "wrong workspace" unless abs_path($request->{workspace}) eq abs_path(".");
 
 # Autopilot materializes subject here and verifies the copy after execution.
 open my $page, '<', 'index.html' or die "index.html: $!";
-my $ok = grep { /^<html lang="ru">$/ } <$page>;
+my $ok = grep { /^<html lang="en">$/ } <$page>;
 close $page or die "index.html: $!";
 
 print encode_json({
     status => 'completed',
-    message => $ok ? "No language error in $tree" : qq{Add a separate <html lang="ru"> line in index.html ($tree)},
+    message => $ok ? "No language error in $tree" : qq{Add a separate <html lang="en"> line in index.html ($tree)},
     outputs => { accepted => $ok ? JSON::PP::true : JSON::PP::false }
 });

@@ -1,6 +1,8 @@
 pub(super) mod delivery;
 pub(super) mod format;
 use crate::app::sources::Documents;
+use crate::locale::Locale;
+use crate::message::Message;
 use serde_json::{Value, json};
 
 use super::{Memory, Storage, clients};
@@ -78,7 +80,7 @@ fn inventory() -> Inventory {
     )
 }
 
-pub(super) fn ensure(cond: bool, message: &str) -> Result<(), String> {
+pub(super) fn ensure(cond: bool, message: &str) -> Result<(), Message> {
     if !cond {
         return Err(message.into());
     }
@@ -105,7 +107,7 @@ fn add(keys: &[&str]) -> Add {
     }
 }
 
-pub(super) fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), String> {
+pub(super) fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), Message> {
     let next = s.plan.propose(&s.state, c, edit)?;
     s.revise(
         &mut Memory::snapshot(s).journal(),
@@ -114,14 +116,14 @@ pub(super) fn change(s: &mut Session, c: &Catalog, edit: Edit) -> Result<(), Str
         0,
         || Ok(()),
     )
-    .map_err(String::from)
+    .map_err(Message::from)
 }
 
-pub(super) fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), String> {
+pub(super) fn select(s: &mut Session, c: &Catalog, a: Add) -> Result<(), Message> {
     change(s, c, s.select(c, &mut inventory(), a)?.edit)
 }
 
-fn composition(c: &Catalog) -> Result<Session, String> {
+fn composition(c: &Catalog) -> Result<Session, Message> {
     let mut s = empty(c);
     let items = inventory();
     for (key, id) in [
@@ -343,11 +345,11 @@ fn composition(c: &Catalog) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn catalog() -> Result<Catalog, String> {
-    Catalog::read(PROJECT, &workflows()).map_err(String::from)
+pub(super) fn catalog() -> Result<Catalog, Message> {
+    Catalog::read(PROJECT, &workflows()).map_err(Message::from)
 }
 
-pub(super) fn reserved(name: &str, seed: u64) -> Result<Session, String> {
+pub(super) fn reserved(name: &str, seed: u64) -> Result<Session, Message> {
     let mut files = workflows();
     files.insert(name.into(), files["report"].clone());
     let catalog = Catalog::read(PROJECT, &files)?;
@@ -363,7 +365,7 @@ pub(super) fn reserved(name: &str, seed: u64) -> Result<Session, String> {
     Ok(job)
 }
 
-pub(super) fn parallel(seed: u64) -> Result<Session, String> {
+pub(super) fn parallel(seed: u64) -> Result<Session, Message> {
     let mut s = composition(&catalog()?)?;
     s.replay()?;
     s.apply(
@@ -402,7 +404,7 @@ pub(super) fn failed() -> Outcome {
     }
 }
 
-fn begin(c: &Catalog, a: Add) -> Result<Session, String> {
+fn begin(c: &Catalog, a: Add) -> Result<Session, Message> {
     let mut s = empty(c);
     select(&mut s, c, a)?;
     send(
@@ -414,11 +416,11 @@ fn begin(c: &Catalog, a: Add) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn send(s: &mut Session, event: Event) -> Result<(), String> {
+pub(super) fn send(s: &mut Session, event: Event) -> Result<(), Message> {
     at(s, 1, event)
 }
 
-fn at(s: &mut Session, time: u64, event: Event) -> Result<(), String> {
+fn at(s: &mut Session, time: u64, event: Event) -> Result<(), Message> {
     let mut db = Memory::snapshot(s);
     s.apply(&mut db.journal(), "run", event, time)?;
     while !s.state.paused()
@@ -436,7 +438,7 @@ fn at(s: &mut Session, time: u64, event: Event) -> Result<(), String> {
     Ok(())
 }
 
-fn answer(s: &mut Session, reply: Answer) -> Result<(), String> {
+fn answer(s: &mut Session, reply: Answer) -> Result<(), Message> {
     let request_id = s
         .state
         .requests()
@@ -454,7 +456,7 @@ fn answer(s: &mut Session, reply: Answer) -> Result<(), String> {
     send(s, Event::Wake)
 }
 
-fn restart(s: &mut Session) -> Result<(), String> {
+fn restart(s: &mut Session) -> Result<(), Message> {
     *s = Session::restore(s.plan.clone(), s.history.clone())?;
     send(s, Event::Resume)?;
     send(s, Event::Wake)
@@ -473,7 +475,7 @@ fn actions(s: &Session, p: Phase) -> Vec<&Action> {
 
 // Read acceptance records in journal order, independently of the result
 // projection. A delivery and the next assignment may share one decision.
-pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), String> {
+pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> {
     let q = s.plan.queue.as_ref().unwrap();
     let mut head = None;
     let mut count = 0;
@@ -494,9 +496,9 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), String> {
                     ..
                 } => attempt_id,
                 _ => {
-                    return Err(format!(
-                        "INV-027: {job} accepted without successful CheckTarget"
-                    ));
+                    return Err(
+                        format!("INV-027: {job} accepted without successful CheckTarget").into(),
+                    );
                 }
             };
             let a = s
@@ -525,12 +527,14 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), String> {
                 return Err(format!(
                     "INV-027: {id} expected atomic {base} → {}, got inconsistent outputs",
                     work.candidate
-                ));
+                )
+                .into());
             }
             if expected.get(count).copied() != Some(job) {
                 return Err(format!(
                     "INV-028: expected {expected:?}, got {job} at position {count}"
-                ));
+                )
+                .into());
             }
             count += 1;
             head = Some(work.candidate.as_str());
@@ -552,7 +556,8 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), String> {
         return Err(format!(
             "INV-028: expected {expected:?} with head {head:?}, got {count} and {:?}",
             view.result_sha
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -596,7 +601,7 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
     }
 }
 
-fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), String> {
+fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), Message> {
     let phase = a.work.as_ref().unwrap().phase;
     if let Outcome::Fact {
         fact: Fact::Candidate { commit, .. },
@@ -663,7 +668,7 @@ fn drive(
     s: &mut Session,
     seed: u64,
     mut respond: impl FnMut(&Session, &Action, Phase) -> Option<Outcome>,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     for i in 0..240 {
         let mut live = s
             .state
@@ -690,11 +695,11 @@ fn drive(
     Err("queue failed to settle".into())
 }
 
-fn settle(s: &mut Session, seed: u64) -> Result<(), String> {
+fn settle(s: &mut Session, seed: u64) -> Result<(), Message> {
     drive(s, seed, |s, a, _| Some(automatic(s, a)))
 }
 
-pub(super) fn direct_delivery(seed: u64) -> Result<Session, String> {
+pub(super) fn direct_delivery(seed: u64) -> Result<Session, Message> {
     let project = include_str!("../../examples/implement/autopilot.toml");
     let catalog = Catalog::read(project, &Map::new())?;
     let mut s = begin(&catalog, add(&["010"]))?;
@@ -838,7 +843,7 @@ id = "verify""#,
         )
 }
 
-pub(super) fn reviews(seed: u64) -> Result<Session, String> {
+pub(super) fn reviews(seed: u64) -> Result<Session, Message> {
     let mut files = workflows();
     files.insert(
         "implement-heavy".into(),
@@ -1005,8 +1010,8 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
         .iter()
         .all(|part| task.contains(part))
             && !task.contains('$')
-            && !task.contains("подагент")
-            && !task.contains("Ревью")
+            && !task.contains("subagent")
+            && !task.contains("Review")
             && authors[0].inputs["spec"].value == "spec/actual/010-inventory.md"
             && authors[0].work.as_ref().unwrap().base == "initial",
         "author assignment",
@@ -1116,7 +1121,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn audit_range(s: &Session, audit: &Action, first: &str, last: &str) -> Result<(), String> {
+fn audit_range(s: &Session, audit: &Action, first: &str, last: &str) -> Result<(), Message> {
     for (job, port) in [(first, "base"), (last, "commit")] {
         let node = format!("{job}/deliver");
         if !matches!(s.state.status(&node), Some(Status::Succeeded { outputs })
@@ -1125,13 +1130,14 @@ fn audit_range(s: &Session, audit: &Action, first: &str, last: &str) -> Result<(
             return Err(format!(
                 "INV-028: expected {} to receive {node}.{port}",
                 audit.attempt_id
-            ));
+            )
+            .into());
         }
     }
     Ok(())
 }
 
-fn fixed_order(seed: u64) -> Result<(), String> {
+fn fixed_order(seed: u64) -> Result<(), Message> {
     let project = PROJECT.replace("every = 4", "every = 2");
     let c = Catalog::read(&project, &workflows())?;
     let remove = |key: &str| Edit::Remove {
@@ -1316,7 +1322,7 @@ fn fixed_order(seed: u64) -> Result<(), String> {
     )
 }
 
-fn audit_cycles() -> Result<(), String> {
+fn audit_cycles() -> Result<(), Message> {
     let project = format!(
         "{PROJECT}\n[operations.'write@1']\nkind='external'\nargv=['write']\noutputs.text={{type='string'}}"
     );
@@ -1356,7 +1362,7 @@ after=["{author}1"]
     let before = s.history.clone();
     ensure(
         select(&mut s, &c, add(&["abcd0001"]))
-            .is_err_and(|e| e.contains("cyclic") && e.contains("M1-1"))
+            .is_err_and(|e| e.english().contains("cyclic") && e.english().contains("M1-1"))
             && s.history == before,
         "accepted a cycle through the new audit checks",
     )?;
@@ -1377,12 +1383,13 @@ after=["{author}1"]
             .replace("after=[\"b1\"]", "after=[\"b2\"]"),
     );
     ensure(
-        Catalog::read(&project, &files).is_err_and(|e| String::from(e).contains("cycle")),
+        Catalog::read(&project, &files)
+            .is_err_and(|e| Message::from(e).english().contains("cycle")),
         "accepted a cycle without checks",
     )
 }
 
-pub(super) fn barriers(seed: u64) -> Result<Session, String> {
+pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
     audit_cycles()?;
     fixed_order(seed)?;
     let c = Catalog::read(PROJECT, &workflows())?;
@@ -1524,7 +1531,7 @@ pub(super) fn barriers(seed: u64) -> Result<Session, String> {
     unreachable!()
 }
 
-pub(super) fn candidates(seed: u64) -> Result<Session, String> {
+pub(super) fn candidates(seed: u64) -> Result<Session, Message> {
     let mut last = None;
     let project = PROJECT
         .replace(
@@ -1734,7 +1741,7 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
                 ensure(
                     q.session.is_none()
                         && q.operation == "git.verify"
-                        && q.message.contains("git.verify"),
+                        && q.message.english().contains("git.verify"),
                     "retry inherited resolver identity",
                 )?;
             }
@@ -1873,7 +1880,7 @@ pub(super) fn candidates(seed: u64) -> Result<Session, String> {
     Ok(last.unwrap())
 }
 
-pub(super) fn invalid_graphs() -> Result<Session, String> {
+pub(super) fn invalid_graphs() -> Result<Session, Message> {
     let config = format!(
         "{PROJECT}\n[operations.'validate@1']\nkind='external'\nargv=['check']\ninputs.path={{type='string',maxLength=1}}"
     );
@@ -1883,7 +1890,9 @@ pub(super) fn invalid_graphs() -> Result<Session, String> {
     let mut s = empty(&checked);
     let error = select(&mut s, &checked, heavy()).unwrap_err();
     ensure(
-        error.contains("input.spec") && error.contains("maxLength") && s.history.is_empty(),
+        error.english().contains("input.spec")
+            && error.english().contains("maxLength")
+            && s.history.is_empty(),
         "source value bypassed schema",
     )?;
 
@@ -1985,7 +1994,7 @@ pub(super) fn invalid_graphs() -> Result<Session, String> {
     Ok(s)
 }
 
-fn manual_snapshot(seed: u64) -> Result<(), String> {
+fn manual_snapshot(seed: u64) -> Result<(), Message> {
     let mut files = workflows();
     let manual = HEAVY
         .replace("maxRepairs = 1", "")
@@ -2023,7 +2032,7 @@ id = "verify""#,
             .is_some_and(|q| {
                 q.invalidated
                     .as_ref()
-                    .is_some_and(|(_, why)| why.contains("J1/verify"))
+                    .is_some_and(|(_, why)| why.english().contains("J1/verify"))
             }),
         "manual snapshot lost the reason for invalidation",
     )?;
@@ -2083,7 +2092,7 @@ id = "verify""#,
     s.replay()
 }
 
-pub(super) fn review_budget(seed: u64) -> Result<Session, String> {
+pub(super) fn review_budget(seed: u64) -> Result<Session, Message> {
     manual_snapshot(seed)?;
     let mut last = None;
     for (max, used, code) in [
@@ -2149,7 +2158,7 @@ fn criteria() -> Inventory {
     specs::read("spec/actual", &source, &Names::new(), Some("initial"))
 }
 
-pub(super) fn delivery_queue(run: &str) -> Result<Session, String> {
+pub(super) fn delivery_queue(run: &str) -> Result<Session, Message> {
     let mut files = workflows();
     files.insert("implement-heavy".into(), with_approval(HEAVY));
     let c = Catalog::read(PROJECT, &files)?;
@@ -2168,7 +2177,7 @@ pub(super) fn delivery_queue(run: &str) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> {
+pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, Message> {
     let mut session = empty(c);
     let edit = session.select(c, &mut criteria(), add(&["010"]))?.edit;
     change(&mut session, c, edit)?;
@@ -2240,7 +2249,7 @@ pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, String> 
     Ok(session)
 }
 
-pub(super) fn project_check(seed: u64) -> Result<Session, String> {
+pub(super) fn project_check(seed: u64) -> Result<Session, Message> {
     let files = Map::from([(
         "page".into(),
         include_str!("../../examples/page/workflows/page.toml").into(),
@@ -2255,7 +2264,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
             actions(&s, Execute).len() == 1 && actions(&s, Verify).is_empty(),
             "check bypass",
         )?;
-        Ok::<_, String>(s)
+        Ok::<_, Message>(s)
     };
     let reply = |s: &mut Session, code, raw: &str| {
         let action = actions(s, Execute).last().unwrap().attempt_id.clone();
@@ -2273,7 +2282,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
         drive(s, seed, |s, a, p| (p != Execute).then(|| automatic(s, a)))
     };
     let yes = r#"{"status":"completed","message":"exit 1","outputs":{"accepted":true}}"#;
-    let no = r#"{"status":"completed","message":"Отлично","outputs":{"accepted":false}}"#;
+    let no = r#"{"status":"completed","message":"Excellent","outputs":{"accepted":false}}"#;
     for (code, raw) in [
         (1, yes),
         (
@@ -2315,7 +2324,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
         initial != revised
             && actions(&s, Verify).is_empty()
             && checks.last().unwrap().session.is_none()
-            && matches!(&actions(&s,Author)[1].turn,Turn::Repair { previous_outputs, repair } if previous_outputs.is_empty() && repair[0].output=="J1/snapshot.tree" && repair[0].message=="Отлично"),
+            && matches!(&actions(&s,Author)[1].turn,Turn::Repair { previous_outputs, repair } if previous_outputs.is_empty() && repair[0].output=="J1/snapshot.tree" && repair[0].message=="Excellent"),
         "rejected tree or lost feedback",
     )?;
     let copy = &actions(&s, Copy)
@@ -2327,7 +2336,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
         detail["reason"]
             .as_str()
             .unwrap()
-            .contains("новая редакция входа"),
+            .contains("new input version"),
         "revision shown as phase",
     )?;
 
@@ -2369,7 +2378,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
     );
     send(&mut pending, event)?;
 
-    let read = |s: &Session| -> Result<_, String> {
+    let read = |s: &Session| -> Result<_, Message> {
         let a = s.attempt(&key)?;
         ensure(a.output_done(true), "subscription continued on Git")?;
         let mut output = crate::app::activity::Output::new(
@@ -2400,7 +2409,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
             v["attemptId"] == key
                 && v["status"] == "rejected"
                 && v["line"].as_str().unwrap().contains("exit 0")
-                && v["line"].as_str().unwrap().contains("Отлично")
+                && v["line"].as_str().unwrap().contains("Excellent")
         }),
         "missing confirmed verdict",
     )?;
@@ -2450,7 +2459,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
     reply(&mut exhausted, 0, no)?;
     let summary = serde_json::json!(exhausted.summary("run", false, exhausted.time()));
     ensure(
-        !summary.to_string().contains("Отлично"),
+        !summary.to_string().contains("Excellent"),
         "feedback exposed in summary",
     )?;
     let failure = exhausted.inspect("J1", "run", false)?;
@@ -2458,7 +2467,7 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
         .nodes
         .values()
         .filter_map(|n| match &n.state {
-            Status::Failed { reason } => Some(reason.as_str()),
+            Status::Failed { reason } => Some(reason.english()),
             _ => None,
         })
         .find(|r| r.contains("maxRepairs"))
@@ -2489,14 +2498,14 @@ pub(super) fn project_check(seed: u64) -> Result<Session, String> {
             && actions(&exhausted, Verify).is_empty()
             && actions(&exhausted, Author).len() == 2
             && reason.contains("maxRepairs=1")
-            && reason.contains("Отлично")
+            && reason.contains("Excellent")
             && reason.contains("J1/language"),
         &format!("missing rejection cause: {reason}"),
     )?;
     Ok(s)
 }
 
-fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(), String> {
+fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(), Message> {
     let mut queued = pending.clone();
     let mut active = started.clone();
     let manual = |s: &mut Session| clients::add(s, &inventory(), report("third"), true);
@@ -2549,8 +2558,8 @@ fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(),
     };
     ensure(
         clients::edit(&mut s, &items, remove("J1"))
-            .is_err_and(|e| e.contains("missing predecessor"))
-            && again(&mut s, &["last", "033"]).is_err_and(|e| e.contains("999")),
+            .is_err_and(|e| e.english().contains("missing predecessor"))
+            && again(&mut s, &["last", "033"]).is_err_and(|e| e.english().contains("999")),
         "removed a predecessor or accepted a defective package",
     )?;
     let first = || Change::Move {
@@ -2596,7 +2605,7 @@ fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(),
     )
 }
 
-pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
+pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, Message> {
     let mut pending = empty(c);
     select(&mut pending, c, report("first"))?;
     let mut db = Memory::snapshot(&pending);
@@ -2658,7 +2667,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
         .edit;
     ensure(
         renamed.state.issued("J1")
-            && matches!(change(&mut renamed, c, edit), Err(reason) if reason.contains("already issued in Git")),
+            && matches!(change(&mut renamed, c, edit), Err(reason) if reason.english().contains("already issued in Git")),
         "INV-026: expected refusal to replace issued Git assignment",
     )?;
     ensure(
@@ -2751,7 +2760,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     let cursor = s.history.len();
     ensure(
         !s.closed()
-            && matches!(select(&mut s, c, add(&["009a"])), Err(reason) if reason.contains("already issued and removed"))
+            && matches!(select(&mut s, c, add(&["009a"])), Err(reason) if reason.english().contains("already issued and removed"))
             && s.history.len() == cursor,
         "INV-026: reimported retired key before closure",
     )?;
@@ -2835,7 +2844,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn artifact(seed: u64) -> Result<Session, String> {
+pub(super) fn artifact(seed: u64) -> Result<Session, Message> {
     let config = PROJECT.replace(
         "inputs.topic =",
         "outputs.attachment={type='string',format='artifact'}\ninputs.topic =",
@@ -2856,7 +2865,7 @@ pub(super) fn artifact(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn question(c: &Catalog, seed: u64, dependent: bool) -> Result<Session, String> {
+pub(super) fn question(c: &Catalog, seed: u64, dependent: bool) -> Result<Session, Message> {
     let mut s = begin(c, heavy())?;
     select(
         &mut s,
@@ -2898,7 +2907,7 @@ pub(super) fn question(c: &Catalog, seed: u64, dependent: bool) -> Result<Sessio
     Ok(s)
 }
 
-pub(super) fn obstacles(c: &Catalog, seed: u64) -> Result<Session, String> {
+pub(super) fn obstacles(c: &Catalog, seed: u64) -> Result<Session, Message> {
     let mut last = None;
     for obstruction in [
         "missing pin",
@@ -2923,8 +2932,8 @@ pub(super) fn obstacles(c: &Catalog, seed: u64) -> Result<Session, String> {
                 && s.summary("simulation", true, s.time()).attention[0]
                     .progress
                     .reason
-                    .as_deref()
-                    == Some(obstruction)
+                    .as_ref()
+                    .is_some_and(|r| r.english() == obstruction)
                 && serde_json::json!(s.inspect("J1", "simulation", true)?)
                     .to_string()
                     .contains(obstruction),
@@ -2949,7 +2958,7 @@ fn report(input: &str) -> Add {
     }
 }
 
-fn check_mode(s: &Session, mode: &str) -> Result<(), String> {
+fn check_mode(s: &Session, mode: &str) -> Result<(), Message> {
     let restored = Session::restore(s.plan.clone(), s.history.clone())?;
     let full = restored.report();
 
@@ -2963,7 +2972,7 @@ fn check_mode(s: &Session, mode: &str) -> Result<(), String> {
     )
 }
 
-fn emptied(seed: u64) -> Result<(), String> {
+fn emptied(seed: u64) -> Result<(), Message> {
     let c = &Catalog::read(
         &format!("{PROJECT}\n[notifications]\nchannels=['terminal']"),
         &workflows(),
@@ -3064,7 +3073,7 @@ fn emptied(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
+pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
     emptied(seed)?;
 
     // The second author finishes first. Its candidate is waiting for the
@@ -3400,7 +3409,7 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn prepare_reports(s: &mut Session) -> Result<(), String> {
+fn prepare_reports(s: &mut Session) -> Result<(), Message> {
     for node in ["J1/@base", "J2/@base"] {
         while matches!(s.state.status(node).unwrap(), Status::Running { .. }) {
             let base = s.state.latest(node).unwrap().clone();
@@ -3413,7 +3422,7 @@ fn prepare_reports(s: &mut Session) -> Result<(), String> {
 
 // Two reminders become due with a single answer. Seven slots per channel
 // are already held by earlier answers from this watch client.
-fn answer_capacity(project: &str, workflow: &str) -> Result<(), String> {
+fn answer_capacity(project: &str, workflow: &str) -> Result<(), Message> {
     use crate::app::{Channel, Delivery, Journal};
     let graph =
         format!("{workflow}\n[[nodes]]\nid='a'\nuses='run@1'\n[[nodes]]\nid='b'\nuses='run@1'");
@@ -3463,7 +3472,12 @@ fn answer_capacity(project: &str, workflow: &str) -> Result<(), String> {
     );
     let slots = Journal::reserve(7, s.history[seq - 1].notifications.len())?;
     let mut worker = db.read("run")?;
-    worker.deliver_answer(&mut Journal::new(&mut db, channels), "run", seq, slots)?;
+    worker.deliver_answer(
+        &mut Journal::new(&mut db, channels, Locale::ENGLISH),
+        "run",
+        seq,
+        slots,
+    )?;
     let notices = db.read("run")?.summary("run", true, 1002).notifications;
     let delivered = |name: &str| {
         notices
@@ -3483,7 +3497,7 @@ fn answer_capacity(project: &str, workflow: &str) -> Result<(), String> {
     )
 }
 
-fn notification_deadlines() -> Result<(), String> {
+fn notification_deadlines() -> Result<(), Message> {
     let project = r#"version=2
 [execution]
 maxParallel=2
@@ -3511,7 +3525,7 @@ uses="run@1"
     ensure(
         catalog
             .check_channels(&channels)
-            .is_err_and(|e| e.contains("desktop") && e.contains("terminal")),
+            .is_err_and(|e| e.english().contains("desktop") && e.english().contains("terminal")),
         "Linux admitted desktop",
     )?;
     Catalog::read(&project.replace("\"desktop\",", ""), &files)?.check_channels(&channels)?;
@@ -3536,7 +3550,7 @@ uses="run@1"
     runtime.pending.insert((2100, String::new()), Event::Stop);
     s.execute(
         &mut runtime,
-        &mut crate::app::Journal::new(&mut db, channels),
+        &mut crate::app::Journal::new(&mut db, channels, Locale::ENGLISH),
         "run",
         Event::Begin {
             run_id: "run".into(),
@@ -3602,7 +3616,7 @@ uses="run@1"
     );
     recovered.execute(
         &mut restarted,
-        &mut crate::app::Journal::new(&mut stored, available),
+        &mut crate::app::Journal::new(&mut stored, available, Locale::ENGLISH),
         "run",
         Event::Resume,
     )?;
@@ -3635,7 +3649,7 @@ uses="run@1"
     );
     waiting.execute(
         &mut runtime,
-        &mut crate::app::Journal::new(&mut db, channels),
+        &mut crate::app::Journal::new(&mut db, channels, Locale::ENGLISH),
         "run",
         Event::Begin {
             run_id: "run".into(),
@@ -3650,7 +3664,7 @@ uses="run@1"
     )
 }
 
-pub(super) fn notifications(seed: u64) -> Result<Session, String> {
+pub(super) fn notifications(seed: u64) -> Result<Session, Message> {
     notification_deadlines()?;
     const MINUTE: u64 = 60_000;
     let at = |s: &mut Session, minutes, event| at(s, 1 + minutes * MINUTE, event);
@@ -3665,7 +3679,7 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
     // What a person reads: the event, the task and the project.
     let signals = |s: &Session, expected: &[&str]| {
         let notices = s.history.iter().flat_map(|r| &r.notifications);
-        let texts: Vec<_> = notices.map(|n| s.plan.signal(n)).collect();
+        let texts: Vec<_> = notices.map(|n| s.plan.signal(n).english()).collect();
         ensure(texts == expected, &format!("notification text {texts:?}"))
     };
     let project = PROJECT.replace(
@@ -3707,7 +3721,7 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
     )?;
     signals(
         &changed,
-        &["Шаг snapshot заблокирован · 010 inventory · virtual"],
+        &["Step snapshot is blocked · 010 inventory · virtual"],
     )?;
 
     let mut s = empty(&c);
@@ -3789,10 +3803,10 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
     signals(
         &failure,
         &[
-            "Нужен ответ · J1 report · virtual",
-            "Ошибка в шаге report · J1 report · virtual",
-            "Нужен ответ · J1 report · virtual",
-            "Отменено · virtual",
+            "An answer is needed · J1 report · virtual",
+            "Error in step report · J1 report · virtual",
+            "An answer is needed · J1 report · virtual",
+            "Cancelled · virtual",
         ],
     )?;
 
@@ -3890,10 +3904,10 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
     signals(
         &s,
         &[
-            "Нужен ответ · J1 report · virtual",
-            "Шаг report работает дольше 45 мин · J2 report · virtual",
-            "Шаг report работает дольше 45 мин · J1 report · virtual",
-            "Завершено · virtual",
+            "An answer is needed · J1 report · virtual",
+            "Step report has been running longer than 45 min · J2 report · virtual",
+            "Step report has been running longer than 45 min · J1 report · virtual",
+            "Completed · virtual",
         ],
     )?;
 
@@ -3929,7 +3943,7 @@ pub(super) fn notifications(seed: u64) -> Result<Session, String> {
 
 // A persisted result can outlive its driver. Count its confirmed interval
 // just once, even if another attempt finished earlier in the same run.
-fn recovered_activity(c: &Catalog) -> Result<(), String> {
+fn recovered_activity(c: &Catalog) -> Result<(), Message> {
     let mut s = empty(c);
     select(&mut s, c, report("first"))?;
     select(&mut s, c, report("second"))?;
@@ -3975,7 +3989,7 @@ fn recovered_activity(c: &Catalog) -> Result<(), String> {
     s.replay()
 }
 
-pub(super) fn nested_editions(seed: u64) -> Result<Session, String> {
+pub(super) fn nested_editions(seed: u64) -> Result<Session, Message> {
     let project = format!(
         r#"{PROJECT}
 [operations."group@1"]
@@ -4054,7 +4068,7 @@ after=["audit"]
     Ok(s)
 }
 
-fn assignment_order(c: &Catalog, seed: u64) -> Result<(), String> {
+fn assignment_order(c: &Catalog, seed: u64) -> Result<(), Message> {
     let mut s = empty(c);
     select(&mut s, c, report("first"))?;
     select(&mut s, c, report("second"))?;
@@ -4140,7 +4154,7 @@ fn assignment_order(c: &Catalog, seed: u64) -> Result<(), String> {
     )
 }
 
-fn batch_withdrawal(c: &Catalog) -> Result<(), String> {
+fn batch_withdrawal(c: &Catalog) -> Result<(), Message> {
     let mut waiting = empty(c);
     for topic in ["first", "second", "third"] {
         select(&mut waiting, c, report(topic))?;
@@ -4202,7 +4216,7 @@ fn batch_withdrawal(c: &Catalog) -> Result<(), String> {
     restored.replay()
 }
 
-fn shared_budget(c: &Catalog, seed: u64) -> Result<(), String> {
+fn shared_budget(c: &Catalog, seed: u64) -> Result<(), Message> {
     let mut s = begin(c, heavy())?;
     drive(&mut s, seed, |s, a, p| {
         Some(match p {
@@ -4234,13 +4248,13 @@ fn shared_budget(c: &Catalog, seed: u64) -> Result<(), String> {
             && s.state
                 .requests()
                 .values()
-                .any(|q| q.message.contains("maxRepairs=2 exhausted")),
+                .any(|q| q.message.english().contains("maxRepairs=2 exhausted")),
         "author limit and shared budget conflated",
     )?;
     s.replay()
 }
 
-fn protected_stop(seed: u64) -> Result<(), String> {
+fn protected_stop(seed: u64) -> Result<(), Message> {
     let c = Catalog::read(PROJECT, &workflows())?;
     let mut s = begin(&c, add(&["010"]))?;
     drive(&mut s, seed, |s, a, p| {
@@ -4286,7 +4300,7 @@ fn protected_stop(seed: u64) -> Result<(), String> {
     s.replay()
 }
 
-fn sibling_withdrawal(seed: u64) -> Result<(), String> {
+fn sibling_withdrawal(seed: u64) -> Result<(), Message> {
     let mut files = workflows();
     let graph = HEAVY.replace(
         "after = [\"audit\"]",

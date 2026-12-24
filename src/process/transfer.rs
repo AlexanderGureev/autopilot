@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::app::runs::{Destination, Entry};
+use crate::message::{Message, msg};
 
 const COMMAND: &str = "internal-transfer";
 
@@ -50,7 +51,7 @@ pub(crate) fn decode(data: &str) -> io::Result<Destination> {
 
 // Older owners expose only status. Never forward their private payload or
 // stderr (both can contain values from the plan or captured command output).
-pub(crate) fn status(path: &Path, entry: &Entry) -> Result<crate::app::view::Summary, String> {
+pub(crate) fn status(path: &Path, entry: &Entry) -> Result<crate::app::view::Summary, Message> {
     let id = entry.address.id.as_str();
     let output = selected(path, Destination::Saved(entry.clone()), None)
         .map_err(|e| e.to_string())?
@@ -61,9 +62,10 @@ pub(crate) fn status(path: &Path, entry: &Entry) -> Result<crate::app::view::Sum
         .map_err(|e| e.to_string())?;
 
     if !output.status.success() {
-        return Err(format!(
-            "Владелец не смог восстановить историю (status --run {id}, {})",
-            output.status
+        return Err(msg!(
+            "The owner could not restore the history (status --run {id}, {status})",
+            id,
+            status = output.status
         ));
     }
     #[derive(serde::Deserialize)]
@@ -75,10 +77,10 @@ pub(crate) fn status(path: &Path, entry: &Entry) -> Result<crate::app::view::Sum
         data: crate::app::view::Summary,
     }
     let reply: Reply = serde_json::from_slice(&output.stdout)
-        .map_err(|_| "Неизвестная форма сводки от закреплённой сборки")?;
+        .map_err(|_| msg!("The pinned build sent a summary of an unknown form"))?;
     if reply.version != crate::app::JSON_VERSION || reply.command != "status" || reply.run_id != id
     {
-        return Err("Некорректный ответ владельца".into());
+        return Err(msg!("The owner sent an invalid reply"));
     }
     Ok(reply.data)
 }

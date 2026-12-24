@@ -1,17 +1,17 @@
 version = 1
-description = "Два исследования, вложенный автор, две рецензии, согласование и экспорт"
+description = "Two studies, a nested author, two reviews, an approval and an export"
 inputs = []
 outputs = {}
 
 [[nodes]]
 id = "left"
 uses = "project.collect@1"
-inputs.topic = { value = "История" }
+inputs.topic = { value = "History" }
 
 [[nodes]]
 id = "right"
 uses = "project.collect@1"
-inputs.topic = { value = "Применение" }
+inputs.topic = { value = "Use" }
 
 [[nodes]]
 id = "article"
@@ -35,7 +35,7 @@ check = true
 id = "approve"
 uses = "project.approve@1"
 inputs.subject = { from = "article.draft" }
-inputs.question = { value = "Разрешить экспорт этой редакции?" }
+inputs.question = { value = "Allow this version to be exported?" }
 after = ["review", "facts"]
 
 [[nodes]]

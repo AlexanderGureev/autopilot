@@ -3,6 +3,7 @@ use super::{
     runs::{Entry, Scope},
     view::{RunState, Summary},
 };
+use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -30,7 +31,7 @@ pub(crate) struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,11 +39,11 @@ pub(crate) struct Row {
 }
 
 pub(crate) struct Reading {
-    pub status: Result<Summary, String>,
-    pub size: Result<u64, String>,
+    pub status: Result<Summary, Message>,
+    pub size: Result<u64, Message>,
 }
 
-pub(crate) fn state(entry: &Entry, s: &Summary) -> Result<(), String> {
+pub(crate) fn state(entry: &Entry, s: &Summary) -> Result<(), Message> {
     let a = &entry.address;
     let queued = s.state == RunState::Queued;
     let last = s.order.iter().rev().find_map(|id| {
@@ -67,7 +68,9 @@ pub(crate) fn state(entry: &Entry, s: &Summary) -> Result<(), String> {
             Scope::Local => s.advice.queue_workspace != Some(QueueWorkspace::Local),
         }
     {
-        return Err("Сводка владельца расходится с индексом или ревизия изменилась".into());
+        return Err(msg!(
+            "The owner summary disagrees with the index, or the revision has changed"
+        ));
     }
     Ok(())
 }
@@ -110,7 +113,7 @@ pub(crate) fn list(
         }
         let errors: Vec<_> = status.err().into_iter().chain(reading.size.err()).collect();
         if !errors.is_empty() {
-            row.reason = Some(errors.join(". "));
+            row.reason = Some(Message::joined(". ", errors));
         }
         runs.push(row)
     }

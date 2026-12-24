@@ -57,3 +57,7 @@ harness = false
 [[example]]
 name = "architecture"
 path = "tools/architecture.rs"
+
+[[example]]
+name = "locales"
+path = "tools/locales.rs"

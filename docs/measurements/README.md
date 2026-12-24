@@ -1,19 +1,19 @@
-# Большие очереди · замеры 025
+# Large queues · measurements 025
 
-Медианы в миллисекундах на одном Mac arm64. Это исторические результаты двух сборок. Сравнивайте одинаковые `case` на одной машине.
+Medians in milliseconds on one arm64 Mac. These are historical results of two builds. Compare equal `case` values on one machine.
 
-| Операция | [До](025-before.jsonl) | [После ревью](025-revised.jsonl) |
+| Operation | [Before](025-before.jsonl) | [After review](025-revised.jsonl) |
 | --- | ---: | ---: |
-| `status` на 9 999 событиях | 36,4 | 31,1 |
-| Обновление открытого наблюдателя без ожидания и вывода | 15,8 | 6,1 |
-| `status` после 20 перестановок, 100 заданий local одним пакетом | 121,7 | 131,7 |
-| То же с поставкой в Git | 288,9 | 287,2 |
+| `status` on 9,999 events | 36.4 | 31.1 |
+| Updating an open observer without waiting and output | 15.8 | 6.1 |
+| `status` after 20 moves, 100 local jobs in one batch | 121.7 | 131.7 |
+| The same with delivery to Git | 288.9 | 287.2 |
 
-[Первая реализация](025-after.jsonl) · [Контрольный прогон на 9 999 событиях](025-control.jsonl). В контроле серии идут в порядке «до, после, после, до» с отдельным прогревом и новой базой. После ревью путь TMPDIR был на четыре байта короче.
+[First implementation](025-after.jsonl) · [Control pass on 9,999 events](025-control.jsonl). In the control the series go in the order "before, after, after, before" with a separate warm-up and a new database. After the review the TMPDIR path was four bytes shorter.
 
-## Повтор
+## Repeat
 
-Из корня исходников с локальным коммитом `722db62` и заполненным кешем Cargo. Нужны Git, Python 3 и Perl. Стенд собирает две версии CLI в `target/scale`, добавляет таймеры во временные исходники и использует отдельные HOME. Установщик локальный, сеть и модели не нужны.
+From the root of the sources with the local commit `722db62` and a filled Cargo cache. You need Git, Python 3 and Perl. The bench builds two versions of the CLI in `target/scale`, adds timers to temporary sources and uses separate HOME directories. The installer is local. No network or models are needed.
 
 ```sh
 T=$(mktemp -d)
@@ -25,12 +25,12 @@ python3 -I tests/scale.py > "$T/after.jsonl"
 python3 -I tests/scale.py --compare-control "$T/original" > "$T/control.jsonl"
 ```
 
-Без `--source` измеряется текущая копия. Условия записаны в `environment`. Входы детерминированы, связанные сценарии Simulation используют seed 42.
+Without `--source` the current copy is measured. The conditions are written to `environment`. The inputs are deterministic, and the related Simulation scenarios use seed 42.
 
-## Как читать JSONL
+## How to read the JSONL
 
-- `raw` — замеры по порядку, `median` — медиана, `p95` — элемент ранга ⌈0,95 × N⌉. При малой выборке это максимум. Некоторые операции измерены один раз.
-- `ms` включает запуск процесса, вывод и завершение. `rss` — пик одного процесса по `wait4`. Размеры в байтах. `history` — записи, `db` — файл SQLite, `materials` — остальные файлы состояния.
-- `journal` — 11 вызовов `status` после прогрева. `control` — два наблюдателя и 12 изменений. `observed` включает получение обоих снимков, `refresh` измеряет обработку в открытом клиенте. `idle-driver` считает проходы за 1,05 с.
-- `batch` и `single` сравнивают пакетный и поштучный импорт текстов по 8 КиБ. `delivery` добавляет поставку, `manual` — ручные задачи Git. `inline`, `limits` и `artifact` проверяют границы размера.
-- `local` и `installed` измеряют закрепление сборки, передачу управления и восстановление. `git` сравнивает одного и шесть авторов на 1 024 файлах и проверяет итоговый SHA. `git-busy` задерживает создание второго дерева, чтобы измерить реакцию на остановку.
+- `raw` holds the measurements in order, `median` the median and `p95` the element of rank ⌈0.95 × N⌉. For a small sample this is the maximum. Some operations were measured once.
+- `ms` includes starting the process, the output and the exit. `rss` is the peak of one process by `wait4`. Sizes are in bytes. `history` is the records, `db` the SQLite file and `materials` the other state files.
+- `journal` is 11 calls of `status` after a warm-up. `control` is two observers and 12 changes. `observed` includes getting both snapshots, `refresh` measures the processing in an open client. `idle-driver` counts the passes in 1.05 s.
+- `batch` and `single` compare importing texts of 8 KiB in a batch and one by one. `delivery` adds a delivery, `manual` adds manual Git jobs. `inline`, `limits` and `artifact` check the size limits.
+- `local` and `installed` measure pinning a build, handing over control and recovery. `git` compares one and six authors on 1,024 files and checks the final SHA. `git-busy` delays the creation of the second worktree to measure the reaction to a stop.

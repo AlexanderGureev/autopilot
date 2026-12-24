@@ -1,4 +1,6 @@
 use crate::app::WriteCheck;
+use crate::locale::Locale;
+use crate::message::Message;
 // Two independent front ends open the same in-memory journal. The real
 // operator still selects the address, checks rights and commits each change.
 use serde_json::{Value, json};
@@ -67,7 +69,7 @@ pub(super) fn continuation(
     id: &str,
     mut local: Session,
     next: Event,
-) -> Result<Session, String> {
+) -> Result<Session, Message> {
     db.sync(id, &mut local)?;
     let mut full = db.read(id)?;
     let same = |a: &Session, b: &Session| {
@@ -91,7 +93,7 @@ pub(super) fn continuation(
     Ok(full)
 }
 
-fn competing_answers(session: &Session, key: &str) -> Result<(), String> {
+fn competing_answers(session: &Session, key: &str) -> Result<(), Message> {
     let answer = |value: &str| Event::Answer {
         request_id: key.into(),
         answer: Answer::Text(value.into()),
@@ -115,16 +117,16 @@ fn competing_answers(session: &Session, key: &str) -> Result<(), String> {
                 .last()
                 .is_some_and(|r| r.event == answer("go") && r.actions.is_empty())
         {
-            return Err(format!(
-                "INV-025: expected one published answer after competing {value}"
-            ));
+            return Err(
+                format!("INV-025: expected one published answer after competing {value}").into(),
+            );
         }
         continuation(&db, ID, peer, Event::Wake)?;
     }
     Ok(())
 }
 
-pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), String> {
+pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), Message> {
     let db = RefCell::new(Memory::snapshot(s));
     let build = Build {
         version: "local".into(),
@@ -167,7 +169,7 @@ pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn invalid_retry_job(s: &Session) -> Result<(), String> {
+pub(super) fn invalid_retry_job(s: &Session) -> Result<(), Message> {
     let db = RefCell::new(Memory::snapshot(s));
     let build = Build {
         version: "local".into(),
@@ -186,7 +188,7 @@ pub(super) fn invalid_retry_job(s: &Session) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn answers(session: &Session) -> Result<Memory, String> {
+pub(super) fn answers(session: &Session) -> Result<Memory, Message> {
     let store = RefCell::new(Memory::snapshot(session));
     let build = Build {
         version: "local".into(),
@@ -280,7 +282,7 @@ pub(super) fn answers(session: &Session) -> Result<Memory, String> {
 }
 
 // Exercise the operator against a copy, keeping wall-clock timestamps out of the scenario.
-pub(super) fn edit(s: &mut Session, items: &Inventory, change: Change) -> Result<Value, String> {
+pub(super) fn edit(s: &mut Session, items: &Inventory, change: Change) -> Result<Value, Message> {
     let command = match change {
         Change::Add { .. } => "add",
         Change::Move { .. } => "move",
@@ -330,7 +332,7 @@ pub(super) fn edit(s: &mut Session, items: &Inventory, change: Change) -> Result
             !compare(&data["queue"], &saved)
         }
     {
-        return Err(format!("{command}: reply disagrees with queue"));
+        return Err(format!("{command}: reply disagrees with queue").into());
     }
     *s = saved;
     Ok(data)
@@ -341,11 +343,11 @@ pub(super) fn add(
     items: &Inventory,
     add: crate::app::queue::Add,
     preview: bool,
-) -> Result<Value, String> {
+) -> Result<Value, Message> {
     edit(s, items, Change::Add { add, preview })
 }
 
-pub(super) fn edits(session: &Session) -> Result<(), String> {
+pub(super) fn edits(session: &Session) -> Result<(), Message> {
     let store = RefCell::new(Memory::snapshot(session));
     let build = Build {
         version: "local".into(),
@@ -383,7 +385,7 @@ pub(super) fn edits(session: &Session) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn cancellation(s: &Session, job: crate::app::queue::Add) -> Result<(), String> {
+pub(super) fn cancellation(s: &Session, job: crate::app::queue::Add) -> Result<(), Message> {
     use crate::app::queue::Add;
 
     if s.state.finished() || s.state.issued("J3") {
@@ -448,7 +450,7 @@ pub(super) fn cancellation(s: &Session, job: crate::app::queue::Add) -> Result<(
         .into_iter()
         .chain([add(true, None), add(false, None)])
     {
-        if !matches!(client.change(None, edit), Err(Error::Request(message)) if message.contains("окончательной отмен"))
+        if !matches!(client.change(None, edit), Err(Error::Request(message)) if message.english().contains("final cancellation"))
         {
             return Err(
                 "INV-017: expected invalid_request for a fresh edit during cancellation".into(),
@@ -469,15 +471,15 @@ pub(super) fn cancellation(s: &Session, job: crate::app::queue::Add) -> Result<(
 }
 
 impl Storage for Client<'_> {
-    fn read(&self, id: &str) -> Result<Session, String> {
+    fn read(&self, id: &str) -> Result<Session, Message> {
         self.journal.borrow().read(id)
     }
 
-    fn sync(&self, id: &str, session: &mut Session) -> Result<(), String> {
+    fn sync(&self, id: &str, session: &mut Session) -> Result<(), Message> {
         self.journal.borrow().sync(id, session)
     }
 
-    fn receipt(&mut self, id: &str, key: &str, d: &Delivery) -> Result<(), String> {
+    fn receipt(&mut self, id: &str, key: &str, d: &Delivery) -> Result<(), Message> {
         self.journal.borrow_mut().receipt(id, key, d)
     }
 
@@ -496,7 +498,7 @@ impl Storage for Client<'_> {
             let mut driver = db.read(id)?;
             driver
                 .apply(&mut db.journal(), id, Event::Wake, driver.time())
-                .map_err(String::from)?;
+                .map_err(Message::from)?;
             self.live = false;
         }
         Ok(())
@@ -507,7 +509,7 @@ impl Registry for Client<'_> {
     type Access = ();
     type Driver = ();
 
-    fn index(&self) -> Result<Vec<Entry>, String> {
+    fn index(&self) -> Result<Vec<Entry>, Message> {
         let s = self.read(ID)?;
         let address = Address {
             id: ID.into(),
@@ -523,49 +525,51 @@ impl Registry for Client<'_> {
         }])
     }
 
-    fn catalog(&self) -> Result<Vec<Entry>, String> {
+    fn catalog(&self) -> Result<Vec<Entry>, Message> {
         self.index()
     }
 
-    fn bind(&mut self, _: &Entry) -> Result<&(), String> {
+    fn bind(&mut self, _: &Entry) -> Result<&(), Message> {
         Ok(&())
     }
 
-    fn recover_creation(&self, _: &Entry) -> Result<(), String> {
+    fn recover_creation(&self, _: &Entry) -> Result<(), Message> {
         Ok(())
     }
 
-    fn create(&mut self, _: &str, _: &Plan, _: Build, _: Option<String>) -> Result<(), String> {
+    fn create(&mut self, _: &str, _: &Plan, _: Build, _: Option<String>) -> Result<(), Message> {
         Err("unexpected creation".into())
     }
 
-    fn driver(&self, _: &str) -> Result<Option<()>, String> {
+    fn driver(&self, _: &str) -> Result<Option<()>, Message> {
         Ok((!self.live).then_some(()))
     }
 
-    fn live(&self, _: &str) -> Result<bool, String> {
+    fn live(&self, _: &str) -> Result<bool, Message> {
         Ok(self.live)
     }
 
-    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
+    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, Message> {
         self.sync(id, session)?;
         self.live(id)
     }
 }
 
 impl Host for Client<'_> {
+    fn warn(&self, _: &Message) {}
+
     type Database = Self;
     type Transfer = ();
 
-    fn database(&self, _: Use) -> Result<Self, String> {
+    fn database(&self, _: Use) -> Result<Self, Message> {
         Ok(*self)
     }
 
-    fn retained(&self, _: &str, _: &Session) -> Result<(), String> {
+    fn retained(&self, _: &str, _: &Session) -> Result<(), Message> {
         Ok(())
     }
 
-    fn reopen(&self, _: &Self, _: &Entry) -> Result<(), String> {
+    fn reopen(&self, _: &Self, _: &Entry) -> Result<(), Message> {
         Ok(())
     }
 
@@ -607,10 +611,14 @@ impl Host for Client<'_> {
 
     fn journal<'a>(&self, db: &'a mut Self) -> crate::app::Journal<'a> {
         let channel = crate::app::Channel::Async(|_| Ok(Box::new(|| Ok(true))));
-        crate::app::Journal::new(db, Map::from([("desktop".into(), channel)]))
+        crate::app::Journal::new(
+            db,
+            Map::from([("desktop".into(), channel)]),
+            Locale::ENGLISH,
+        )
     }
 
-    fn deliver_answer(&self, _: &Self, _: &str, _: usize, _: usize) -> Result<(), String> {
+    fn deliver_answer(&self, _: &Self, _: &str, _: usize, _: usize) -> Result<(), Message> {
         unreachable!("no asynchronous channels registered")
     }
 
@@ -659,7 +667,7 @@ pub(super) fn confirm(
     session: &Session,
     items: &Inventory,
     add: crate::app::queue::Add,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let store = RefCell::new(Memory::snapshot(session));
     let build = Build {
         version: "local".into(),

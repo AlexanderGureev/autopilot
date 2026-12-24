@@ -1,27 +1,27 @@
-# Разработка Autopilot через Autopilot
+# Developing Autopilot with Autopilot
 
-Запускайте установленный `autopilot` из корня репозитория на локальной ветке. Для первого запуска подойдёт версия 1.4.0. Первый `add` закрепляет сборку CLI, определения и базовый коммит. Тесты запускают CLI, собранный из проверяемых исходников. Ведущий процесс продолжает работать на закреплённой сборке.
+Start the installed `autopilot` from the root of the repository on a local branch. Version 1.4.0 is fine for the first run. The first `add` pins the CLI build, the definitions and the base commit. The tests start a CLI built from the sources being checked. The driver process keeps working on the pinned build.
 
-## Подготовить задачу
+## Prepare a task
 
-1. Подготовьте [инструменты сборки](release.md#локальная-подготовка-альфы) и кеш Cargo через `cargo fetch --locked`. В рабочих деревьях проверки идут офлайн.
-2. Проверьте доступ к `codex` и `agy` в PATH, вход в оба CLI и разрешения. Автору нужна запись в выданном дереве и запуск проверок, рецензентам достаточно чтения и команд Git. Оба провайдера получат доступ к материалам задачи.
-3. Для новой задачи поручите `$spec` подготовить спеку. Проверьте полные ID в `depends` и номера критериев владельца в `ownerCriteria`. До постановки в очередь зафиксируйте готовые спеки в `spec/actual/` и изменения процесса в Git. Черновики и задачи с начатым вручную логом в работу не поступят.
+1. Prepare the [build tools](release.md#preparing-an-alpha-locally) and the Cargo cache with `cargo fetch --locked`. In the worktrees the checks run offline.
+2. Check that `codex` and `agy` are in PATH, that you are signed in to both CLIs and that the permissions are set. The author needs to write in its worktree and to run the checks, the reviewers only need to read and to use Git commands. Both providers get access to the materials of the task.
+3. For a new task ask `$spec` to prepare a spec. Check the full IDs in `depends` and the numbers of the owner's criteria in `ownerCriteria`. Before you queue them, commit the finished specs in `spec/actual/` and the changes to the workflow in Git. Drafts and tasks whose log was started by hand are not picked up.
 
-## Проверить план и запустить
+## Check the plan and run
 
-Для примера возьмём серию 040–042. Подставьте свои ID из `available`. Диагностика для документов старого формата в `spec/archive/` не мешает выбрать готовые спеки.
+Take the series 040–042 as an example. Put in your own IDs from `available`. Diagnostics about documents of the old format in `spec/archive/` do not stop you from choosing finished specs.
 
 ```sh
 autopilot available
 autopilot add 040 041 042 --with-deps --dry-run
 ```
 
-Для одной задачи укажите только её ID. Например, `autopilot add 041 --with-deps --dry-run` включает недостающую 040. В полной серии после приёмки 040 задачи 041 и 042 могут готовиться параллельно. Порядок интеграции — 040 → 041 → 042.
+For one task give only its ID. For example, `autopilot add 041 --with-deps --dry-run` includes the missing 040. In the full series 041 and 042 can be prepared in parallel once 040 is accepted. The integration order is 040 → 041 → 042.
 
-В Codex можно поручить [`$autopilot`](../skills/autopilot/SKILL.md) тот же предпросмотр. Например, «`$autopilot` покажи план 041 с зависимостями без записи в очередь».
+In Codex you can ask [`$autopilot`](../skills/autopilot/SKILL.md) for the same preview. For example, "`$autopilot` show the plan of 041 with its dependencies without writing to the queue".
 
-Когда состав серии проверен и вы готовы запустить модели, создайте очередь и сверьте план перед `run`.
+When you have checked the series and are ready to start the models, create the queue and check the plan before `run`.
 
 ```sh
 autopilot add 040 041 042 --with-deps
@@ -29,16 +29,16 @@ autopilot plan
 autopilot run
 ```
 
-В уже работающей очереди `add` может сразу выдать новое задание. Для наблюдения откройте `autopilot watch` во втором терминале из той же папки.
+In a queue that is already working `add` may dispatch a new job at once. To watch, open `autopilot watch` in a second terminal from the same directory.
 
-## Как принимается результат
+## How a result is accepted
 
-[Операции и лимиты](../autopilot.toml) · [Граф одной задачи](../workflows/implement.toml)
+[Operations and limits](../autopilot.toml) · [The graph of one task](../workflows/implement.toml)
 
-1. Codex с GPT-6.3-Astra выполняет `$impl` в отдельном рабочем дереве, проверяет результат и переносит спеку с логом в архив кандидата.
-2. Две независимые сессии проверяют копии одного снимка. Astra сверяет критерии и ищет ошибки. Gemini 4 Neon через `agy` проверяет архитектуру и сложность. У всех трёх исполнителей уровень рассуждения `xhigh`. При отказе автор получает замечания завершившегося раунда вместе. После исправлений обе проверки повторяются. Лимит автоматических доработок — две на задачу.
-3. После обоих одобрений `./tools/check` проверяет снимок, затем запускается повторно на коммите кандидата после интеграции. Для непустого `ownerCriteria` требуется решение владельца по этой версии.
+1. Codex with GPT-6.3-Astra runs `$impl` in a separate worktree, checks the result and moves the spec with its log to the archive of the candidate.
+2. Two independent sessions check copies of one snapshot. Astra goes through the criteria and looks for defects. Gemini 4 Neon checks the architecture and complexity through `agy`. All three executors have the effort `xhigh`. On a refusal the author gets the issues of the finished round together. After the fixes both reviews are repeated. The limit is two automatic repairs per task.
+3. After both approvals `./tools/check` checks the snapshot and then runs again on the candidate commit after the integration. If `ownerCriteria` is not empty, the owner has to decide on this version.
 
-Если понадобилось решение, откройте `autopilot inbox` и `autopilot show Q` с ID вопроса. [Как ответить и продолжить](guide.md#ответ-владельца). При конфликте интеграции сверьте указанные файлы в дереве интеграции и исправьте их без коммита перед подтверждением повторной проверки.
+If a decision is needed, open `autopilot inbox` and `autopilot show Q` with the ID of the question. [How to answer and continue](guide.md#the-owners-answer). On an integration conflict check the files named in the integration tree and fix them without a commit before you confirm the repeated check.
 
-**Рабочая ветка остаётся прежней.** В `autopilot status --json` сверьте `data.gitResult`, включая `complete`, `diff` и `resultSha`. До `clean` [сохраните нужный коммит отдельной веткой](guide.md#результат-запуска). Применение к рабочей ветке и публикация остаются за владельцем.
+**The working branch stays as it was.** In `autopilot status --json` check `data.gitResult`, including `complete`, `diff` and `resultSha`. Before `clean` [save the commit you need as a separate branch](guide.md#run-result). Applying it to the working branch and publishing it are up to the owner.

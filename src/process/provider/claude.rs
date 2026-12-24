@@ -16,19 +16,19 @@ fn claude_error(value: &Value, exit_code: i32) -> String {
             .is_some_and(|s| s.starts_with("Not logged in"));
 
     let reason = match status {
-        _ if missing => "Not logged in. Выполните claude auth login.",
-        Some(401) => "HTTP 401. Проверьте claude auth status и выполните claude auth login.",
-        Some(403) => "HTTP 403. Проверьте права доступа к модели.",
-        Some(429) => "HTTP 429. Превышен лимит запросов.",
+        _ if missing => "Not logged in. Run claude auth login.",
+        Some(401) => "HTTP 401. Check claude auth status and run claude auth login.",
+        Some(403) => "HTTP 403. Check the access rights to the model.",
+        Some(429) => "HTTP 429. The request limit is exceeded.",
         Some(code @ 400..=599) => {
             return format!(
-                "Claude Code (exit {exit_code}). HTTP {code}. Подробности в каталоге попытки."
+                "Claude Code (exit {exit_code}). HTTP {code}. See the attempt directory for details."
             );
         }
         _ if value["api_error"] == "authentication_error" => {
-            "Ошибка авторизации. Проверьте claude auth status и выполните claude auth login."
+            "Authorization error. Check claude auth status and run claude auth login."
         }
-        _ => "Ошибка CLI. Подробности в stdout и stderr каталога попытки.",
+        _ => "CLI error. See stdout and stderr in the attempt directory.",
     };
 
     format!("Claude Code (exit {exit_code}). {reason}")

@@ -1,5 +1,5 @@
 version = 1
-description = "Реализация спеки, параллельное ревью Codex и Gemini, проверка и локальный коммит"
+description = "Implement a spec, review it with Codex and Gemini in parallel, verify and commit locally"
 inputs = ["spec"]
 
 [[nodes]]

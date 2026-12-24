@@ -10,8 +10,10 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Build, DIRECTORY, Database, MATERIALS, bound, directory, entries, error, file, valid_id,
+    Build, DIRECTORY, Database, MATERIALS, bound, directory, entries, error, file, refused,
+    valid_id,
 };
+use crate::message::{Message, msg};
 use rusqlite::Connection;
 use std::fs;
 
@@ -37,7 +39,7 @@ fn walk(
         if kind == FileType::Directory {
             let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
             if child.metadata()?.dev() != dir.metadata()?.dev() {
-                return Err(io::Error::other("Другая файловая система в материалах"));
+                return Err(msg!("The materials contain another file system").into());
             }
             walk(&child, &path, visit)?;
         }
@@ -51,7 +53,7 @@ fn discard_creation(
     state: &Path,
     name: &str,
     id: &str,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let access = format!("{id}.access");
     let mut lock = file(&state.join(&access), false)?;
     match lock.try_lock() {
@@ -67,7 +69,7 @@ fn discard_creation(
     lock.read_to_end(&mut marker).map_err(error)?;
     let (owner, _, saved): (String, Build, Vec<(u64, u64)>) =
         serde_json::from_slice(&marker).map_err(error)?;
-    let manifest = Manifest::scan(root, name, id).map_err(error)?;
+    let manifest = Manifest::scan(root, name, id).map_err(refused)?;
     let meta = lock.metadata().map_err(error)?;
     if owner != id
         || saved.len() != MATERIALS.len() + 2
@@ -100,14 +102,14 @@ fn discard_creation(
             return Err(error("wrong staging directory"));
         }
     }
-    manifest.remove(root, name, &access).map_err(error)
+    manifest.remove(root, name, &access).map_err(refused)
 }
 
 impl Database {
     // A writer can disappear after syncing staged documents but before the
     // first SQLite commit. Only the creator's locked access receipt identifies
     // these directories. A committed run is recovered by recover_creation.
-    pub(super) fn discard_interrupted(db: &Connection, state: &Path) -> Result<(), String> {
+    pub(super) fn discard_interrupted(db: &Connection, state: &Path) -> Result<(), Message> {
         let root = File::open(state).map_err(error)?;
         for item in fs::read_dir(state).map_err(error)? {
             let item = item.map_err(error)?;
@@ -118,15 +120,16 @@ impl Database {
             };
             if let Err(e) = discard_creation(db, &root, state, name, id) {
                 crate::app::diagnostic(format_args!(
-                    "Не удалось подтвердить временные материалы {}: {e}",
-                    item.path().display()
+                    "cannot confirm temporary materials {}: {}",
+                    item.path().display(),
+                    e.english()
                 ));
             }
         }
         Ok(())
     }
 
-    pub fn size(&self, id: &str) -> Result<u64, String> {
+    pub fn size(&self, id: &str) -> Result<u64, Message> {
         let dir = directory()?.join(id);
         if matches!(dir.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
             return Ok(0);
@@ -140,11 +143,11 @@ impl Database {
             if kind == FileType::RegularFile {
                 bytes = bytes
                     .checked_add(len)
-                    .ok_or_else(|| io::Error::other("Слишком большой размер материалов"))?;
+                    .ok_or_else(|| msg!("The materials are too large"))?;
             }
             Ok(())
         })
-        .map_err(error)?;
+        .map_err(refused)?;
         binding.materials.verify()?;
 
         Ok(bytes)
@@ -171,7 +174,7 @@ fn folder(dir: &File) -> io::Result<Mark> {
 fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Result<Mark> {
     let (file, before) = crate::app::receipt::regular(dir, name)?;
     if before.dev() != dir.metadata()?.dev() {
-        return Err(io::Error::other("Проверьте устройство файла"));
+        return Err(msg!("Check the device of the file").into());
     }
 
     let sha256 = if let Some((run, key)) = attempt {
@@ -186,7 +189,7 @@ fn regular(dir: &File, name: &OsStr, attempt: Option<(&str, &str)>) -> io::Resul
     let meta = file.metadata()?;
     let changed = (meta.ctime(), meta.ctime_nsec());
     if changed != (before.ctime(), before.ctime_nsec()) {
-        return Err(io::Error::other("Файл изменился во время проверки"));
+        return Err(msg!("The file changed during the check").into());
     }
     Ok(Mark::File {
         device: meta.dev(),
@@ -259,9 +262,7 @@ impl Manifest {
             Err(e) => return Err(e.into()),
         };
         if files.access.is_none() || root.metadata()?.dev() != state.metadata()?.dev() {
-            return Err(io::Error::other(
-                "Не подтверждён владелец каталога материалов",
-            ));
+            return Err(msg!("The owner of the materials directory is not confirmed").into());
         }
 
         files.paths.insert(PathBuf::new(), folder(&root)?);
@@ -278,7 +279,7 @@ impl Manifest {
                             .parent()
                             .and_then(Path::file_name)
                             .and_then(OsStr::to_str)
-                            .ok_or_else(|| io::Error::other("Неизвестная попытка"))?;
+                            .ok_or_else(|| msg!("Unknown attempt"))?;
                         Some((id, key))
                     } else {
                         None
@@ -286,16 +287,14 @@ impl Manifest {
                     regular(dir, name, attempt)?
                 }
                 _ => {
-                    return Err(io::Error::other(
-                        "Проверьте ссылку или особый файл в материалах",
-                    ));
+                    return Err(msg!("Check the link or special file in the materials").into());
                 }
             };
 
             if !known(path, &mark, dir)? {
-                return Err(io::Error::other(
-                    "Неизвестные материалы. Проверьте файлы и git worktree list",
-                ));
+                return Err(
+                    msg!("Unknown materials. Check the files and git worktree list").into(),
+                );
             }
             files.paths.insert(path.to_owned(), mark);
             Ok(())
@@ -310,7 +309,8 @@ impl Manifest {
     }
 
     fn check_attempts(&self, id: &str) -> io::Result<()> {
-        let unconfirmed = || io::Error::other("Не подтверждена принадлежность каталога попытки");
+        let unconfirmed =
+            || io::Error::from(msg!("The owner of the attempt directory is not confirmed"));
         for (path, mark) in &self.paths {
             let Mark::Directory(device, inode) = mark else {
                 continue;
@@ -374,7 +374,7 @@ impl Manifest {
 
     fn remove_children(&self, dir: &File, parent: &Path) -> io::Result<()> {
         if self.paths[parent] != folder(dir)? {
-            return Err(io::Error::other("Подменён каталог материалов"));
+            return Err(msg!("The materials directory was replaced").into());
         }
         for (path, mark) in self
             .paths
@@ -401,7 +401,7 @@ fn remove_one(parent: &File, name: &OsStr, expected: &Mark) -> io::Result<()> {
         Mark::File { .. } => (regular(parent, name, None)?, AtFlags::empty()),
     };
     if mark != *expected {
-        return Err(io::Error::other("Подмена или изменение материалов"));
+        return Err(msg!("The materials were replaced or changed").into());
     }
     unlinkat(parent, name, flags)?;
     Ok(())

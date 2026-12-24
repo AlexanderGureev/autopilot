@@ -1,26 +1,28 @@
-![Autopilot — один граф, весь процесс](docs/assets/banner.webp)
+![Autopilot — one graph, every step](docs/assets/banner.webp)
 
 # Autopilot
 
-Autopilot запускает команды и ИИ-агентов на вашей машине. Задайте в TOML, какие шаги идут по очереди, какие можно выполнять параллельно и где нужно ваше согласие.
+**English** · [Russian](README.ru.md)
 
-Например, скрипту нужен список задач в JSON. Вы пишете промпт «Добавь флаг `--json` к команде `list`. Без флага оставь вывод как есть».
+Autopilot runs commands and AI agents on your machine. In TOML you say which steps go one after another, which can run in parallel and where your consent is needed.
+
+For example, a script needs a list of tasks as JSON. You write the prompt "Add a `--json` flag to the `list` command. Without the flag keep the output as it is".
 
 ```text
-                              ┌─→ Ревью Codex ──┐
-Задача → Промпт → Реализация ─┤                 ├─→ Статические проверки → Коммит
-                              └─→ Ревью Claude ─┘
+                                 ┌─→ Codex review ──┐
+Task → Prompt → Implementation ──┤                  ├─→ Static checks → Commit
+                                 └─→ Claude review ─┘
 ```
 
-В [примере с параллельным ревью](examples/development/workflows/implement-heavy.toml) Codex проверяет архитектуру, а Claude — производительность. Если есть замечания, автор получает их вместе. После доработки обе модели заново проверяют код.
+In the [example with parallel reviews](examples/development/workflows/implement-heavy.toml) Codex checks the architecture and Claude checks performance. If there are issues, the author gets them together. After the repair both models check the code again.
 
-Только после одобрения обеих моделей Autopilot запускает проверки проекта. Если они проходят, вы получаете коммит. Рабочая ветка остаётся прежней. [Сохраните коммит до `clean`](docs/guide.md#результат-запуска) и решите, применять ли его.
+Autopilot starts the project checks only after both models approve. If the checks pass, you get a commit. Your working branch stays as it was. [Save the commit before `clean`](docs/guide.md#run-result) and decide whether to apply it.
 
-**Публичная альфа.** Программы работают с вашими правами и могут передать данные модели. Используйте только доверенные проекты и провайдеров. Перед обновлением проверьте [совместимость хранилища](docs/guide.md#переход-на-формат-6).
+**Public alpha.** Programs work with your rights and may send data to a model. Use only trusted projects and providers. Before an update check that the [storage is compatible](docs/guide.md#moving-to-format-6).
 
-## Первый запуск
+## First run
 
-Установите последнюю стабильную версию на macOS или Linux (включая WSL 2). Выполните блок целиком в Bash или Zsh.
+Install the latest stable version on macOS or Linux (including WSL 2). Run the whole block in Bash or Zsh.
 
 ```sh
 url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
@@ -31,7 +33,7 @@ export PATH="$HOME/.local/bin:$PATH" &&
 autopilot --version
 ```
 
-Перейдите в [examples/checks](examples/checks). Если установлен только CLI, [создайте два файла в пустой папке](docs/guide.md#первый-запуск).
+Go to [examples/checks](examples/checks). If you only have the CLI, [create the two files in an empty directory](docs/guide.md#first-run).
 
 ```sh
 autopilot plan --workflow checks
@@ -39,17 +41,17 @@ autopilot run --workflow checks
 autopilot status --workflow checks
 ```
 
-`plan` покажет `format → test`. Обе команды просто печатают свои имена. **✓ Completed** означает, что обе прошли. Чтобы подключить свои проверки, замените `argv` в [autopilot.toml](examples/checks/autopilot.toml). Порядок задаёт `after` в [workflows/checks.toml](examples/checks/workflows/checks.toml).
+`plan` shows `format → test`. Both commands just print their names. **✓ Completed** means that both passed. To use your own checks, replace `argv` in [autopilot.toml](examples/checks/autopilot.toml). The order is set by `after` in [workflows/checks.toml](examples/checks/workflows/checks.toml).
 
-## Что дальше
+## What next
 
-| Задача | С чего начать |
+| Task | Where to begin |
 | --- | --- |
-| Собрать свой процесс | [Связи, условия и проверки](docs/guide.md#составление-графа) |
-| Обработать папку файлов | [Очередь и результаты](docs/guide.md#источники-и-документы) |
-| Получить проверенный коммит | [Пример без модели](examples/generate) или [разработка по спеке](docs/guide.md#приёмка-результата) |
-| Ответить на вопрос или продолжить после сбоя | [Управление запуском](docs/guide.md#наблюдение-и-продолжение) |
+| Build your own workflow | [Links, conditions and checks](docs/guide.md#building-a-graph) |
+| Process a directory of files | [Queue and results](docs/guide.md#sources-and-documents) |
+| Get a checked commit | [An example without a model](examples/generate) or [development by spec](docs/guide.md#accepting-a-result) |
+| Answer a question or continue after a failure | [Controlling a run](docs/guide.md#watching-and-continuing) |
 
-`autopilot get` открывает справку установленной версии. `autopilot get examples` показывает готовые проекты с файлами и командами.
+`autopilot get` opens the help of the installed version. `autopilot get examples` shows ready projects with their files and commands. `AUTOPILOT_LANG=ru` switches the interface to Russian.
 
-[Руководство](docs/guide.md) · [Архитектура](docs/architecture.md) · [Инварианты](docs/invariants.md) · [Выпуск](docs/release.md) · [MIT](LICENSE)
+[Guide](docs/guide.md) · [Architecture](docs/architecture.md) · [Invariants](docs/invariants.md) · [Release](docs/release.md) · [MIT](LICENSE)

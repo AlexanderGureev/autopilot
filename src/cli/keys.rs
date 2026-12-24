@@ -1,75 +1,113 @@
 // The short labels also drive the footer. The expanded table is checked
 // against the guide and used in both help and the interactive display.
-#[derive(Clone, Copy)]
-pub(super) struct Key(pub &'static str, pub &'static str, pub &'static str);
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 
-pub(super) const SELECT: Key = Key("↑↓", "Выбор", "Выбрать задачу или шаг, прокрутить текст");
+pub(super) struct Key(pub &'static str, Message, Message);
+
+impl Key {
+    pub fn label(&self, locale: &Locale) -> String {
+        locale.text(&self.1)
+    }
+
+    pub fn purpose(&self, locale: &Locale) -> String {
+        locale.text(&self.2)
+    }
+}
+
+pub(super) const SELECT: Key = Key(
+    "↑↓",
+    msg!("Select"),
+    msg!("Select a job or a step, scroll the text"),
+);
 pub(super) const OPEN: Key = Key(
     "Enter",
-    "Открыть",
-    "Открыть граф задачи, затем сессию шага. На группе — свернуть или раскрыть. Также →",
+    msg!("Open"),
+    msg!(
+        "Open the graph of a job, then the session of a step. On a group, collapse or expand it. Also →"
+    ),
 );
 pub(super) const BACK: Key = Key(
     "Esc",
-    "Назад",
-    "Вернуться на уровень выше, отменить ввод. Также ←",
+    msg!("Back"),
+    msg!("Go one level up, cancel the input. Also ←"),
 );
-pub(super) const LOCATE: Key = Key("g", "Сейчас", "Перейти к активному шагу и следить за ним");
-pub(super) const QUESTION: Key = Key("?", "Ответить", "Открыть вопрос, повторно — следующий");
+pub(super) const LOCATE: Key = Key(
+    "g",
+    msg!("Now"),
+    msg!("Go to the active step and follow it"),
+);
+pub(super) const QUESTION: Key = Key(
+    "?",
+    msg!("Reply"),
+    msg!("Open the question, again for the next one"),
+);
 pub(super) const TOOLS: Key = Key(
     "Enter",
-    "Подробно",
-    "В сессии агента показать или скрыть отдельные вызовы",
+    msg!("Details"),
+    msg!("In an agent session show or hide single calls"),
 );
-pub(super) const PREVIOUS: Key = Key("[ ]", "Попытка", "В сессии выбрать соседнюю попытку");
+pub(super) const PREVIOUS: Key = Key(
+    "[ ]",
+    msg!("Attempt"),
+    msg!("In a session choose a neighbouring attempt"),
+);
 pub(super) const FOLLOW: Key = Key(
     "G",
-    "В конец",
-    "В сессии вернуться к концу последней попытки",
+    msg!("To the end"),
+    msg!("In a session return to the end of the last attempt"),
 );
-pub(super) const HELP: Key = Key("h", "Помощь", "Открыть справку");
+pub(super) const HELP: Key = Key("h", msg!("Help"), msg!("Open the help"));
 pub(super) const REPLY: Key = Key(
     "Enter",
-    "Ответить",
-    "На вопросе ввести ответ и отправить его",
+    msg!("Reply"),
+    msg!("On a question type an answer and send it"),
 );
 pub(super) const APPROVE: Key = Key(
     "a",
-    "Одобрить",
-    "Одобрить показанную версию. Enter подтверждает",
+    msg!("Approve"),
+    msg!("Approve the version shown. Enter confirms"),
 );
 pub(super) const REJECT: Key = Key(
     "r",
-    "Отклонить",
-    "Отклонить показанную версию. Enter подтверждает",
+    msg!("Reject"),
+    msg!("Reject the version shown. Enter confirms"),
 );
 pub(super) const PAUSE: Key = Key(
     "p",
-    "Пауза",
-    "Приостановить или продолжить выдачу новых шагов",
+    msg!("Pause"),
+    msg!("Suspend or continue the dispatch of new steps"),
 );
 pub(super) const RETRY: Key = Key(
     "R",
-    "Повторить",
-    "На графе повторить упавшего агента. Enter подтверждает",
+    msg!("Retry"),
+    msg!("On the graph retry a failed agent. Enter confirms"),
 );
-pub(super) const COMMAND: Key = Key(":", "Команда", "Ввести команду очереди или ответ из файла");
+pub(super) const COMMAND: Key = Key(
+    ":",
+    msg!("Command"),
+    msg!("Enter a queue command or an answer from a file"),
+);
 pub(super) const CONFIRM: Key = Key(
     "y",
-    "Подтвердить",
-    "Записать добавление после предпросмотра",
+    msg!("Confirm"),
+    msg!("Write the addition after the preview"),
 );
-pub(super) const SUBMIT: Key = Key("Enter", "Отправить", "");
-pub(super) const STOP: Key = Key("Ctrl+C", "Стоп", "Остановить с возможностью resume");
+pub(super) const SUBMIT: Key = Key(
+    "Enter",
+    msg!("Send"),
+    msg!("Send the answer or the command"),
+);
+pub(super) const STOP: Key = Key("Ctrl+C", msg!("Stop"), msg!("Stop with a chance to resume"));
 pub(super) const DETACH: Key = Key(
     "q",
-    "В фон",
-    "Продолжить в фоне и освободить терминал. Вернуться к просмотру через ap watch",
+    msg!("Detach"),
+    msg!("Continue in the background and free the terminal. Return to the view with ap watch"),
 );
 pub(super) const CLOSE: Key = Key(
     "q",
-    "Выход",
-    "Закрыть просмотр. Ctrl+C у наблюдателя также оставляет работу активной",
+    msg!("Quit"),
+    msg!("Close the view. For an observer Ctrl+C also leaves the work active"),
 );
 
 pub(super) const VIEW: &[Key] = &[
@@ -79,36 +117,40 @@ pub(super) const CONTROL: &[Key] = &[REPLY, APPROVE, REJECT, PAUSE, RETRY, COMMA
 pub(super) const QUEUE: &[Key] = &[
     Key(
         ":add 010",
-        "Добавить",
-        "Предпросмотр добавления, возможна немедленная выдача",
+        msg!("Add"),
+        msg!("Preview an addition, jobs may be dispatched at once"),
     ),
     CONFIRM,
     Key(
         ":move J2 --first",
-        "Поднять",
-        "Повысить приоритет подготовки",
+        msg!("Raise"),
+        msg!("Raise the preparation priority"),
     ),
-    Key(":remove J2", "Снять", "Снять задачу без потребителей"),
     Key(
-        ":answer ID --file ПУТЬ",
-        "Ответить",
-        "Ответить на открытый вопрос из файла",
+        ":remove J2",
+        msg!("Remove"),
+        msg!("Remove a job without consumers"),
+    ),
+    Key(
+        ":answer ID --file PATH",
+        msg!("Reply"),
+        msg!("Answer an open question from a file"),
     ),
 ];
 pub(super) const DRIVER: &[Key] = &[STOP, DETACH];
 pub(super) const WATCH: &[Key] = &[CLOSE];
 
-pub(super) fn table() -> String {
+pub(super) fn table(locale: &Locale) -> String {
     let mut rows = Vec::new();
     for (mode, bindings) in [
-        ("Просмотр", VIEW),
-        ("Управление из проекта", CONTROL),
-        ("Команды", QUEUE),
-        ("Ведущий", DRIVER),
-        ("Наблюдатель", WATCH),
+        (tr!(locale, "View"), VIEW),
+        (tr!(locale, "Control from the project"), CONTROL),
+        (tr!(locale, "Commands"), QUEUE),
+        (tr!(locale, "Driver"), DRIVER),
+        (tr!(locale, "Observer"), WATCH),
     ] {
         for k in bindings {
-            rows.push(format!("| {mode} | `{}` | {} |", k.0, k.2));
+            rows.push(format!("| {mode} | `{}` | {} |", k.0, k.purpose(locale)));
         }
     }
     rows.join("\n")

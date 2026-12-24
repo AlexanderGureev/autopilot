@@ -1,5 +1,5 @@
 version = 1
-description = "Автор принимает две заметки и возвращает именованный выход draft"
+description = "The author takes two notes and returns the named output draft"
 inputs = ["left", "right"]
 outputs.draft = { from = "write.draft" }
 

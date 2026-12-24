@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{Mode, QueueWorkspace, Record, Status, delivery::GitResult, view::Summary};
 use crate::core::{Job, Replacement, Request as Question};
+use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -16,13 +17,13 @@ pub(crate) trait Registry: Storage {
     type Access;
     type Driver;
 
-    fn index(&self) -> Result<Vec<Entry>, String>;
+    fn index(&self) -> Result<Vec<Entry>, Message>;
 
-    fn catalog(&self) -> Result<Vec<Entry>, String>;
+    fn catalog(&self) -> Result<Vec<Entry>, Message>;
 
-    fn bind(&mut self, entry: &Entry) -> Result<&Self::Access, String>;
+    fn bind(&mut self, entry: &Entry) -> Result<&Self::Access, Message>;
 
-    fn recover_creation(&self, entry: &Entry) -> Result<(), String>;
+    fn recover_creation(&self, entry: &Entry) -> Result<(), Message>;
 
     fn create(
         &mut self,
@@ -30,28 +31,30 @@ pub(crate) trait Registry: Storage {
         plan: &Plan,
         build: Build,
         previous: Option<String>,
-    ) -> Result<(), String>;
+    ) -> Result<(), Message>;
 
-    fn driver(&self, id: &str) -> Result<Option<Self::Driver>, String>;
+    fn driver(&self, id: &str) -> Result<Option<Self::Driver>, Message>;
 
-    fn live(&self, id: &str) -> Result<bool, String>;
+    fn live(&self, id: &str) -> Result<bool, Message>;
 
-    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String>;
+    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, Message>;
 }
 
 pub(crate) trait Host {
     type Database: Registry;
     type Transfer;
 
-    fn database(&self, usage: Use) -> Result<Self::Database, String>;
+    fn database(&self, usage: Use) -> Result<Self::Database, Message>;
 
-    fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), String>;
+    fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), Message>;
 
-    fn retained(&self, id: &str, session: &Session) -> Result<(), String>;
+    fn retained(&self, id: &str, session: &Session) -> Result<(), Message>;
 
     fn workspace(&self) -> Result<String, Error>;
 
     fn executor(&self) -> bool;
+    // Tell the person at the terminal without changing the reply.
+    fn warn(&self, message: &Message);
 
     fn build(&self) -> Option<&Build>;
 
@@ -78,7 +81,7 @@ pub(crate) trait Host {
         id: &str,
         seq: usize,
         count: usize,
-    ) -> Result<(), String>;
+    ) -> Result<(), Message>;
     fn collect_answers(&self) {}
 
     fn output(&self) -> Open;
@@ -109,9 +112,9 @@ pub(crate) trait Host {
 
 pub(crate) fn authorize(executor: bool) -> Result<(), Error> {
     if executor {
-        return Err(Error::Request(
-            "Исполнитель AUTOPILOT_ROLE не может управлять Autopilot".into(),
-        ));
+        return Err(Error::Request(msg!(
+            "The executor AUTOPILOT_ROLE cannot control Autopilot"
+        )));
     }
     Ok(())
 }
@@ -127,7 +130,7 @@ pub(crate) fn workspace() -> Result<String, Error> {
 fn new_id() -> Result<String, Error> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| Error::Runtime(e.to_string()))?;
+        .map_err(|e| Error::Runtime(e.to_string().into()))?;
     Ok(format!("{}-{}", time.as_nanos(), std::process::id()))
 }
 
@@ -192,9 +195,9 @@ pub(crate) struct RetryProposal {
     pub cursor: usize,
     pub mode: Mode,
     pub executor: String,
-    pub reason: String,
+    pub reason: Message,
     pub versions: Map<u64>,
-    pub resolution: String,
+    pub resolution: Message,
     pub next_read: Vec<String>,
     pub confirmation: String,
 }
@@ -232,24 +235,24 @@ impl Session {
             mode,
             a,
         ))
-        .map_err(|e| Error::Runtime(e.to_string()))?;
+        .map_err(|e| Error::Runtime(e.to_string().into()))?;
         let (outcome, d) = self.state.receipt(&a.attempt_id).unwrap();
-        let mut reason = match outcome {
-            super::Outcome::Unstarted { .. } => "Отказ до старта".to_string(),
-            super::Outcome::Lost { .. } => "Сессия недоступна".into(),
-            super::Outcome::Completed { .. } => "Выходы агента не прошли проверку".into(),
-            _ => "Ошибка вызова агента".into(),
-        };
+        let mut reason = vec![match outcome {
+            super::Outcome::Unstarted { .. } => msg!("Refused before the start"),
+            super::Outcome::Lost { .. } => msg!("The session is unavailable"),
+            super::Outcome::Completed { .. } => msg!("The agent outputs failed the check"),
+            _ => msg!("Agent call error"),
+        }];
         if let Some(tool) = &d.missing_tool {
-            reason.push_str(&format!(" · не найдена программа {tool}"));
+            reason.push(msg!("program {tool} not found", tool));
         }
         if let Some(code) = d.exit_code {
-            reason.push_str(&format!(" · exit {code}"));
+            reason.push(format!("exit {code}").into());
         }
         let operation = if self.state.paused() {
-            "Продолжить запуск и повторить шаг. Может начаться и другая разрешённая работа."
+            msg!("Resume the run and retry the step. Other permitted work may start too.")
         } else {
-            "Повторить шаг один раз."
+            msg!("Retry the step once.")
         };
         Ok(RetryProposal {
             node_id: step.into(),
@@ -257,15 +260,18 @@ impl Session {
             cursor,
             mode,
             executor: a.assignment.provider().unwrap().into(),
-            reason,
+            reason: Message::joined(" · ", reason),
             versions: a
                 .inputs
                 .iter()
                 .map(|(name, m)| (name.clone(), m.version))
                 .collect(),
-            resolution: format!(
-                "{operation} Возможны повторные расходы и внешние эффекты. Сохраняются назначение, рабочая копия и настройки плана. Изменения TOML потребуют нового назначения."
-            ),
+            resolution: Message::sentences([
+                operation,
+                msg!(
+                    "Costs and external effects may repeat. The assignment, the working copy and the plan settings stay the same. TOML changes need a new assignment."
+                ),
+            ]),
             next_read: super::view::attempt_args(run, &a.attempt_id),
             confirmation: super::receipt::digest(&token),
         })
@@ -353,7 +359,7 @@ pub(crate) struct Listing {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Delta {
     pub replacement: Option<Replacement>,
-    pub excluded: Map<String>,
+    pub excluded: Map<Message>,
     pub before: Listing,
     #[serde(flatten)]
     pub selection: Subject,
@@ -384,7 +390,7 @@ pub(crate) struct RunDetails {
     pub retries: Map<usize>,
     pub unknown: Map<String>,
     pub requests: Map<Question>,
-    pub waits: Map<String>,
+    pub waits: Map<Message>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -435,7 +441,9 @@ pub(crate) struct Reader<D> {
 impl<H: Host> Operator<'_, H> {
     fn check_workspace(&self, workspace: &str) -> Result<(), Error> {
         if self.host.workspace()? != workspace {
-            return Err(Error::Request("Только чтение вне каталога проекта".into()));
+            return Err(Error::Request(msg!(
+                "Read only outside the project directory"
+            )));
         }
         Ok(())
     }
@@ -498,7 +506,9 @@ impl<H: Host> Operator<'_, H> {
         let transferred = incoming.is_some();
         let by_id = matches!(request, Selection::Id(_));
         let route = match incoming {
-            Some(target) => target.confirm(&request, usage).map_err(Error::Conflict),
+            Some(target) => target
+                .confirm(&request, usage)
+                .map_err(|e| Error::Conflict(e.into())),
             None => {
                 let entries = if usage == Use::Read {
                     db.catalog()
@@ -506,7 +516,7 @@ impl<H: Host> Operator<'_, H> {
                     db.index()
                 };
                 runs::select(&entries.map_err(Error::Storage)?, &request, usage)
-                    .map_err(Error::Request)
+                    .map_err(|e| Error::Request(e.into()))
             }
         }?;
 
@@ -514,7 +524,7 @@ impl<H: Host> Operator<'_, H> {
             Route::Saved(entry) => entry,
             Route::Vacant { previous } => {
                 if self.observed.is_some() {
-                    return Err(Error::Conflict("Очередь сменилась".into()));
+                    return Err(Error::Conflict(msg!("The queue has been replaced")));
                 }
                 if usage == Use::Create && self.host.build().is_none() {
                     return Err(self.host.pin(request, previous));
@@ -528,7 +538,7 @@ impl<H: Host> Operator<'_, H> {
 
         let a = &entry.address;
         if self.observed.is_some_and(|(id, _)| id != a.id) {
-            return Err(Error::Conflict("Изменился выбранный запуск".into()));
+            return Err(Error::Conflict(msg!("The selected run has changed")));
         }
         *self.run_id = Some(a.id.clone());
         if !matches!(usage, Use::Read | Use::Preview) {
@@ -545,7 +555,7 @@ impl<H: Host> Operator<'_, H> {
             let access = db.bind(&entry).map_err(Error::Storage)?;
             if self.host.build() != Some(&a.build) {
                 if self.observed.is_some() {
-                    return Err(Error::Conflict("Сменилась сборка запуска".into()));
+                    return Err(Error::Conflict(msg!("The build of the run has changed")));
                 }
                 return Err(self.host.forward(&entry, access));
             }
@@ -562,14 +572,14 @@ impl<H: Host> Operator<'_, H> {
             let changed = match self.host.sources() {
                 Ok(current) => current != q.catalog,
                 Err(e) => {
-                    super::diagnostic(String::from(e));
+                    self.host.warn(&e.into());
                     true
                 }
             };
             if changed {
-                super::diagnostic(format_args!(
-                    "Очередь {} использует сохранённые autopilot.toml и workflows. Для новых определений создайте новую очередь.",
-                    a.id
+                self.host.warn(&msg!(
+                    "Queue {id} uses the saved autopilot.toml and workflows. New definitions need a new queue.",
+                    id = &a.id
                 ));
             }
         }
@@ -588,9 +598,9 @@ impl<H: Host> Operator<'_, H> {
                 .as_ref()
                 .is_none_or(|q| q.revision != revision)
         {
-            return Err(Error::Conflict(
-                "Очередь изменилась, проверьте текущие задачи".into(),
-            ));
+            return Err(Error::Conflict(msg!(
+                "The queue has changed, check the current jobs"
+            )));
         }
 
         Ok(Selected {
@@ -702,7 +712,7 @@ impl<H: Host> Operator<'_, H> {
                 confirmation: Some(token),
             } => {
                 let run =
-                    run.ok_or_else(|| Error::Request("retry --confirm требует --run ID".into()))?;
+                    run.ok_or_else(|| Error::Request(msg!("retry --confirm requires --run ID")))?;
                 let reader = self.control(Some(run))?;
                 reader
                     .session
@@ -710,9 +720,9 @@ impl<H: Host> Operator<'_, H> {
                     .check_retry_path(&step)
                     .map_err(Error::Request)?;
                 let conflict = || {
-                    Error::Conflict(
-                        "Версия изменилась. Заново сверьте шаг через status и retry".into(),
-                    )
+                    Error::Conflict(msg!(
+                        "The version has changed. Check the step again with status and retry"
+                    ))
                 };
                 let proposal =
                     reader
@@ -730,7 +740,7 @@ impl<H: Host> Operator<'_, H> {
             Change::Stop => Event::Stop,
             Change::Abandon if run.is_some() => Event::Cancel,
             Change::Abandon => {
-                return Err(Error::Request("stop --abandon требует --run ID".into()));
+                return Err(Error::Request(msg!("stop --abandon requires --run ID")));
             }
             Change::Answer { request, read } => {
                 let Reader {
@@ -753,7 +763,7 @@ impl<H: Host> Operator<'_, H> {
                     seq,
                     session.history[seq - 1].notifications.len(),
                 ) {
-                    session.delivery_failed(&mut self.journal(&mut db), &id, seq, e);
+                    session.delivery_failed(&mut self.journal(&mut db), &id, seq, e.english());
                 }
                 let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
                 let result = session.answer_result(live, &request);
@@ -765,13 +775,13 @@ impl<H: Host> Operator<'_, H> {
                     .queue(Task::Change(edit), |_, _| Monitor::Batch, notify)
                     .map_err(|e| match e {
                         Error::Request(_) | Error::Project(_) | Error::Io(_) if confirming => {
-                            Error::Conflict(
-                                "Изменились входы. Сверьте очередь и повторите предпросмотр."
-                                    .into(),
-                            )
+                            Error::Conflict(msg!(
+                                "The inputs have changed. Check the queue and repeat the preview."
+                            ))
                         }
-                        Error::Conflict(reason) => Error::Conflict(format!(
-                            "{reason}. Заново сверьте очередь и предлагаемое изменение."
+                        Error::Conflict(reason) => Error::Conflict(msg!(
+                            "{reason}. Check the queue and the proposed change again.",
+                            reason
                         )),
                         other => other,
                     });
@@ -788,9 +798,9 @@ impl<H: Host> Operator<'_, H> {
         } else if db.live(&id).map_err(Error::Storage)? {
             None
         } else {
-            return Err(Error::Request(
-                "Исполнитель отключился. Используйте ap resume.".into(),
-            ));
+            return Err(Error::Request(msg!(
+                "The driver has disconnected. Use ap resume."
+            )));
         };
 
         if let Some(lease) = lease {
@@ -922,14 +932,15 @@ impl<H: Host> Operator<'_, H> {
         session.plan.check_begin()?;
         let Some(_driver) = db.driver(id).map_err(Error::Storage)? else {
             if session.history.is_empty() {
-                return Err(Error::Conflict("Право ведения занято".into()));
+                return Err(Error::Conflict(msg!("Another driver holds the run")));
             }
             db.sync(id, &mut session).map_err(Error::Storage)?;
             return self.report(session, id, true);
         };
 
         let mut runtime = self.host.runtime(id)?;
-        runs::preflight(&session.plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
+        runs::preflight(&session.plan, |key| self.host.program(key))
+            .map_err(|e| Error::MissingTool(e.into()))?;
         observe(id, &session);
 
         let started = session.execute_observed(
@@ -995,7 +1006,9 @@ impl<H: Host> Operator<'_, H> {
         let plan = compile(root)?;
         if let Some((id, mut session)) = selected.current {
             if plan != session.plan {
-                return Err(Error::Request(format!("conflict with active run {id}")));
+                return Err(Error::Request(
+                    format!("conflict with active run {id}").into(),
+                ));
             }
             let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
             return self.report(session, &id, live);
@@ -1017,9 +1030,9 @@ impl<H: Host> Operator<'_, H> {
             && add.replace
             && add.keys.len() != 1
         {
-            return Err(Error::Request(
-                "--replace требует ровно один ключ. Используйте ap add КЛЮЧ --replace".into(),
-            ));
+            return Err(Error::Request(msg!(
+                "--replace takes exactly one key. Use ap add KEY --replace"
+            )));
         }
         let usage = match task {
             Task::Run => Use::Start,
@@ -1052,7 +1065,7 @@ impl<H: Host> Operator<'_, H> {
 
         let q = session.plan.queue.as_ref().unwrap();
         let inventory = |name: Option<&str>| {
-            let (name, source) = catalog.source(name).map_err(Error::Request)?;
+            let (name, source) = catalog.source(name).map_err(|e| Error::Request(e.into()))?;
             let items =
                 self.host
                     .inventory(source, q.target.as_ref(), session.history.is_empty())?;
@@ -1138,9 +1151,10 @@ impl<H: Host> Operator<'_, H> {
             .plan
             .propose(&session.state, &catalog, edit)
             .map_err(|reason| match Error::from(reason) {
-                Error::Request(reason) if adding => {
-                    Error::Request(format!("Изменение отклонено, ничего не записано. {reason}"))
-                }
+                Error::Request(reason) if adding => Error::Request(Message::sentences([
+                    msg!("The change was rejected, nothing was written."),
+                    reason,
+                ])),
                 other => other,
             })?;
         catalog.check_assignments(&proposal.plan)?;
@@ -1183,12 +1197,14 @@ impl<H: Host> Operator<'_, H> {
         let token = || {
             serde_json::to_vec(&(&id, &target, plan, &definitions, &inventory_version, review))
                 .map(|bytes| super::receipt::digest(&bytes))
-                .map_err(|e| Error::Runtime(e.to_string()))
+                .map_err(|e| Error::Runtime(e.to_string().into()))
         };
         if let Some(expected) = confirmation
             && expected != token()?
         {
-            return Err(Error::Conflict("Изменились входы или очередь".into()));
+            return Err(Error::Conflict(msg!(
+                "The inputs or the queue have changed"
+            )));
         }
         if preview {
             let confirmation = token()?;
@@ -1206,7 +1222,8 @@ impl<H: Host> Operator<'_, H> {
         let cursor = session.history.len();
         let changed = after.revision != q.revision;
         if adding && started && changed && review.is_none() {
-            runs::preflight(plan, |key| self.host.program(key)).map_err(Error::MissingTool)?;
+            runs::preflight(plan, |key| self.host.program(key))
+                .map_err(|e| Error::MissingTool(e.into()))?;
             if !paused {
                 notify();
             }
@@ -1221,15 +1238,15 @@ impl<H: Host> Operator<'_, H> {
             let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
             let creating = session.history.is_empty();
             session.revise(&mut self.journal(&mut db), &id, proposal, now, || {
-                let conflict = |e: Error| super::WriteError::Conflict(String::from(e));
+                let conflict = |e: Error| super::WriteError::Conflict(e.into());
                 if self.target(&root).map_err(conflict)? != target
                     || (creating || definitions.is_some())
                         && &self.host.sources().map_err(conflict)?
                             != definitions.as_ref().unwrap_or(&catalog.sources)
                 {
-                    return Err(super::WriteError::Conflict(
-                        "Изменились адрес очереди, база или определения".into(),
-                    ));
+                    return Err(super::WriteError::Conflict(msg!(
+                        "The queue address, base or definitions have changed"
+                    )));
                 }
                 Ok(())
             })?;

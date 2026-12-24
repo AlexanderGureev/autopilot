@@ -200,14 +200,14 @@ impl Agy {
                         // Report only the category, never the path or provider text.
                         let detail = match value["denied_actions"].as_array() {
                             Some(actions) if actions.iter().any(|a| a["action"] == "read_file") => {
-                                " · отказ в чтении файла (read_file в denied_actions)"
+                                " · a file read was denied (read_file in denied_actions)"
                             }
                             Some(actions) if !actions.is_empty() => {
-                                " · есть запрещённые действия (denied_actions)"
+                                " · some actions were denied (denied_actions)"
                             }
                             _ => "",
                         };
-                        result = Some(Err(format!("нет result.structured_output{detail}")));
+                        result = Some(Err(format!("result.structured_output is missing{detail}")));
                     } else {
                         result = Some(strict_reply(
                             value["structured_output"].take(),

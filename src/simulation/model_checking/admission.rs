@@ -1,5 +1,6 @@
 use super::{Effect, Examples, begin, events, explore, original, starts};
 use crate::app::{Action, Event, Outcome, Session, Status};
+use crate::message::Message;
 use crate::simulation::Simulation;
 
 pub(in crate::simulation) const NAME: &str = "model-check-admission";
@@ -12,17 +13,21 @@ const FINISH_A: &str = "Finished(A)";
 const FINISH_B: &str = "Finished(B)";
 const REPORT: [&str; DEPTH] = ["Pause", "Resume", ADMIT_A, ADMIT_B, FINISH_A, FINISH_B];
 
-pub(in crate::simulation) fn mismatch(reason: String) -> String {
-    format!("parallel-join, {WIDTH} requests, depth {DEPTH} after Begin: {reason}")
+pub(in crate::simulation) fn mismatch(reason: Message) -> Message {
+    format!(
+        "parallel-join, {WIDTH} requests, depth {DEPTH} after Begin: {}",
+        reason.english()
+    )
+    .into()
 }
 
-pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+pub(in crate::simulation) fn run(
+    mut sim: Simulation,
+    initial: Session,
+) -> Result<Session, Message> {
     let root = begin(&initial, &sim.run_id)?;
     if let Some(c) = starts(&root.history[0]).find(|a| a.node_id == "C") {
-        return Err(format!(
-            "INV-005: expected no C at Begin, got {}",
-            c.attempt_id
-        ));
+        return Err(format!("INV-005: expected no C at Begin, got {}", c.attempt_id).into());
     }
     let a = original(&root, "A")?;
     let b = original(&root, "B")?;
@@ -95,7 +100,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     examples.finish(&sim.run_id)
 }
 
-fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
+fn check(branch: &Session, ids: &[String; 2]) -> Result<(), Message> {
     let (last, prior) = branch.history.split_last().unwrap();
     // Use committed commands as evidence even if the engine lost a withdrawal.
     let stopped = branch
@@ -118,26 +123,29 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
         if stopped.is_some() {
             return Err(format!(
                 "INV-001: expected revoked attempt to stay revoked, got admission of {attempt_id}"
-            ));
+            )
+            .into());
         }
         if admitted(attempt_id) {
             return Err(format!(
                 "INV-002: expected one admission, got repeated admission of {attempt_id}"
-            ));
+            )
+            .into());
         }
         if paused {
             return Err(format!(
                 "INV-003: expected no admission during pause, got admission of {attempt_id}"
-            ));
+            )
+            .into());
         }
     }
 
     if let Event::Finished { attempt_id, .. } = &last.event
         && !admitted(attempt_id)
     {
-        return Err(format!(
-            "INV-004: expected admission first, got Finished for {attempt_id}"
-        ));
+        return Err(
+            format!("INV-004: expected admission first, got Finished for {attempt_id}").into(),
+        );
     }
 
     if let Some(stop) = stopped {
@@ -147,13 +155,15 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
                 if matches!(branch.state.status(node), Some(Status::Succeeded { .. })) {
                     return Err(format!(
                         "INV-004: expected only a late fact for {attempt_id}, got {node} success"
-                    ));
+                    )
+                    .into());
                 }
                 if let Some(c) = starts(last).find(|a| a.node_id == "C") {
                     return Err(format!(
                         "INV-004: expected no C after late {attempt_id}, got {}",
                         c.attempt_id
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -164,7 +174,8 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
             return Err(format!(
                 "INV-005: expected no C during pause or after stop/cancel, got {}",
                 c.attempt_id
-            ));
+            )
+            .into());
         }
         let (a, left) = check_input(branch, c, "A", &ids[0], "left")?;
         let (b, right) = check_input(branch, c, "B", &ids[1], "right")?;
@@ -172,7 +183,7 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), String> {
             return Err(format!(
                 "INV-005: expected versions in acceptance order ({} at {a}, {} at {b}), got {left} and {right} for {}",
                 ids[0], ids[1], c.attempt_id
-            ));
+            ).into());
         }
     }
     Ok(())
@@ -184,7 +195,7 @@ fn check_input(
     node: &str,
     id: &str,
     port: &str,
-) -> Result<(usize, u64), String> {
+) -> Result<(usize, u64), Message> {
     let accepted = branch
         .history
         .iter()
@@ -209,13 +220,15 @@ fn check_input(
         return Err(format!(
             "INV-005: expected accepted {node}.text of {id}, got premature {}",
             c.attempt_id
-        ));
+        )
+        .into());
     };
     let Some(input) = c.inputs.get(port) else {
         return Err(format!(
             "INV-005: expected {port} from {node}.text of {id}, got no input for {}",
             c.attempt_id
-        ));
+        )
+        .into());
     };
     for (at, material) in [("accepted result", text), (port, input)] {
         if material.source != format!("{node}.text") {
@@ -224,27 +237,31 @@ fn check_input(
                 material.source,
                 material.attempt_id.as_deref().unwrap_or("unknown attempt"),
                 c.attempt_id
-            ));
+            )
+            .into());
         }
         if material.attempt_id.as_deref() != Some(id) {
             return Err(format!(
                 "INV-005: expected attempt ID {id} at {at}, got {} for {}",
                 material.attempt_id.as_deref().unwrap_or("unknown attempt"),
                 c.attempt_id
-            ));
+            )
+            .into());
         }
     }
     if input.value != text.value || outputs.get("text") != Some(&text.value) {
         return Err(format!(
             "INV-005: expected {port} from {node}.text of {id}, got a different value for {}",
             c.attempt_id
-        ));
+        )
+        .into());
     }
     if input.version != text.version {
         return Err(format!(
             "INV-005: expected {port} version {} of {id}, got version {} for {}",
             text.version, input.version, c.attempt_id
-        ));
+        )
+        .into());
     }
     Ok((index + 1, text.version))
 }

@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::materials::Manifest;
 use super::{
     Binding, Database, acquire, acquire_at, available, check_materials, decode, digest, directory,
-    entries, error, file, rename, valid_id,
+    entries, error, file, refused, rename, valid_id,
 };
 use crate::app::cleanup::{Checked, Error, Snapshot, Store, Target};
 use crate::app::runs::Entry;
+use crate::message::{Message, msg};
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
@@ -27,7 +28,7 @@ pub(crate) struct Guard {
     checksum: Vec<u8>,
 }
 
-fn pending(db: &Connection) -> Result<Vec<Target>, String> {
+fn pending(db: &Connection) -> Result<Vec<Target>, Message> {
     let mut query = db
         .prepare("SELECT id,receipt,digest FROM cleanups ORDER BY id")
         .map_err(error)?;
@@ -38,7 +39,7 @@ fn pending(db: &Connection) -> Result<Vec<Target>, String> {
         let checksum: Vec<u8> = row.get(2).map_err(error)?;
         let Receipt { entry, result, .. } = decode(row.get(1).map_err(error)?, checksum.clone())?;
         if !valid_id(&id) || entry.address.id != id || !entry.closed {
-            return Err(error("Повреждено свидетельство удаления"));
+            return Err(error(msg!("The removal receipt is damaged")));
         }
         targets.push(Target {
             entry,
@@ -56,17 +57,17 @@ fn staged(id: &str) -> String {
 fn exclusive(access: &File) -> Result<(), Error> {
     match access.try_lock() {
         Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => Err(Error::Request(
-            "Запуск занят исполнителем или читателем".into(),
-        )),
+        Err(TryLockError::WouldBlock) => Err(Error::Request(msg!(
+            "The run is in use by a driver or a reader"
+        ))),
         Err(e) => Err(Error::Storage(error(e))),
     }
 }
 
-fn ensure_saved(db: &Connection, entry: &Entry) -> Result<(), String> {
+fn ensure_saved(db: &Connection, entry: &Entry) -> Result<(), Message> {
     let id = &entry.address.id;
     if entries(db, Some(id))?.first() != Some(entry) {
-        return Err(error("Запуск или его ревизия изменились"));
+        return Err(error(msg!("The run or its revision has changed")));
     }
     available(db, id)
 }
@@ -78,7 +79,7 @@ impl Store for Database {
     // A crash after staging but before commit leaves a *saved* run.
     // Only ordinary access restores its original name. A history listing
     // and a cleanup preview never perform recovery on the user's behalf.
-    fn interrupted(&self, entry: &Entry) -> Result<Option<(PathBuf, Binding)>, String> {
+    fn interrupted(&self, entry: &Entry) -> Result<Option<(PathBuf, Binding)>, Message> {
         let dir = directory()?;
         let id = &entry.address.id;
         let name = staged(id);
@@ -95,7 +96,7 @@ impl Store for Database {
         Ok(Some((path, binding)))
     }
 
-    fn restore(&self, binding: Binding) -> Result<(), String> {
+    fn restore(&self, binding: Binding) -> Result<(), Message> {
         let id = &binding.address.id;
         binding.materials.verify()?;
         let state = File::open(directory()?).map_err(error)?;
@@ -103,7 +104,7 @@ impl Store for Database {
         state.sync_all().map_err(error)
     }
 
-    fn targets(&self) -> Result<Vec<Target>, String> {
+    fn targets(&self) -> Result<Vec<Target>, Message> {
         let Some(db) = &self.connection else {
             return Ok(Vec::new());
         };
@@ -149,11 +150,11 @@ impl Store for Database {
                 params![id, checksum], |r| r.get(0)).map_err(error)?;
             let saved: Receipt = decode(text, checksum.clone())?;
             let name = staged(id);
-            let files = Manifest::scan(&state, &name, id).map_err(error)?;
+            let files = Manifest::scan(&state, &name, id).map_err(refused)?;
             if saved.entry != *entry || !files.subset(&saved.files) {
-                return Err(Error::Storage(
-                    "Оставшиеся материалы изменились или подменены".into(),
-                ));
+                return Err(Error::Storage(msg!(
+                    "The remaining materials were changed or replaced"
+                )));
             }
             (access, name, files)
         } else {
@@ -163,10 +164,14 @@ impl Store for Database {
             match dir.join(staged(id)).symlink_metadata() {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Storage(error(e))),
-                Ok(_) => return Err(Error::Storage("Занят путь для удаления материалов".into())),
+                Ok(_) => {
+                    return Err(Error::Storage(msg!(
+                        "The path for removing materials is taken"
+                    )));
+                }
             }
 
-            let files = Manifest::scan(&state, id, id).map_err(error)?;
+            let files = Manifest::scan(&state, id, id).map_err(refused)?;
             binding.materials.verify()?;
             (Some(binding.access), id.clone(), files)
         };
@@ -196,7 +201,7 @@ impl Store for Database {
         })
     }
 
-    fn commit(&mut self, guard: &Guard) -> Result<PathBuf, String> {
+    fn commit(&mut self, guard: &Guard) -> Result<PathBuf, Message> {
         let entry = &guard.receipt.entry;
         let id = &entry.address.id;
         let name = staged(id);
@@ -204,12 +209,12 @@ impl Store for Database {
         let text = serde_json::to_string(&guard.receipt).map_err(error)?;
         let state = &guard.state;
 
-        if Manifest::scan(state, id, id).map_err(error)? != guard.receipt.files {
-            return Err(error("Материалы изменились перед удалением"));
+        if Manifest::scan(state, id, id).map_err(refused)? != guard.receipt.files {
+            return Err(error(msg!("The materials changed before the removal")));
         }
         // Withdraw the name reversibly before committing the evidence.
         rename(state, id, &name)?;
-        let mut save = || -> Result<(), String> {
+        let mut save = || -> Result<(), Message> {
             state.sync_all().map_err(error)?;
             let db = self.connection.as_mut().ok_or("no runs")?;
             let tx = db
@@ -233,30 +238,32 @@ impl Store for Database {
                     .map_err(error)?
                     != 1
             {
-                return Err(error("История изменилась"));
+                return Err(error(msg!("The history has changed")));
             }
             tx.commit().map_err(error)
         };
 
         if let Err(e) = save() {
-            rename(state, &name, id).map_err(|other| format!("{e}. {other}"))?;
+            rename(state, &name, id).map_err(|other| Message::joined(". ", [e.clone(), other]))?;
             state.sync_all().map_err(error)?;
             return Err(e);
         }
         Ok(destination)
     }
 
-    fn finish(&mut self, guard: &Guard) -> Result<(), String> {
+    fn finish(&mut self, guard: &Guard) -> Result<(), Message> {
         let id = &guard.receipt.entry.address.id;
         let db = self.connection.as_ref().ok_or("no runs")?;
         let name = staged(id);
         let access = format!("{id}.access");
-        let files = Manifest::scan(&guard.state, &name, id).map_err(error)?;
+        let files = Manifest::scan(&guard.state, &name, id).map_err(refused)?;
         if files != guard.receipt.files {
-            return Err(error("Оставшиеся материалы изменились"));
+            return Err(error(msg!("The remaining materials have changed")));
         }
 
-        files.remove(&guard.state, &name, &access).map_err(error)?;
+        files
+            .remove(&guard.state, &name, &access)
+            .map_err(refused)?;
         if db
             .execute(
                 "DELETE FROM cleanups WHERE id=?1 AND digest=?2",
@@ -265,7 +272,7 @@ impl Store for Database {
             .map_err(error)?
             != 1
         {
-            return Err(error("Свидетельство удаления изменилось"));
+            return Err(error(msg!("The removal receipt has changed")));
         }
         Ok(())
     }

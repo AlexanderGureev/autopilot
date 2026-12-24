@@ -1,45 +1,50 @@
 use super::{
     Action, Diagnostics, Event, Launch, Outcome, Plan, Poll, Recovery, Runtime, Site, Work, runs,
 };
+use crate::message::Message;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) trait Workspace: Clone + Send + 'static {
-    fn source_head(&self, root: &str, branch: &str) -> Result<String, String>;
+    fn source_head(&self, root: &str, branch: &str) -> Result<String, Message>;
     fn documents(
         &self,
         root: &str,
         rev: &str,
         dirs: &[&str],
-    ) -> Result<super::sources::Documents, String>;
+    ) -> Result<super::sources::Documents, Message>;
     fn changes(
         &self,
         root: &str,
         before: &str,
         after: &str,
         folders: &super::Names,
-    ) -> Result<super::Names, String>;
+    ) -> Result<super::Names, Message>;
     fn path(
         &self,
         root: &str,
         queue: &super::Queue,
         action: &Action,
-    ) -> Result<(String, Option<String>), String>;
+    ) -> Result<(String, Option<String>), Message>;
     fn check_program(
         &self,
         root: &str,
         queue: &super::Queue,
         action: &Action,
-    ) -> Result<(), String>;
-    fn perform(&self, root: &str, queue: &super::Queue, action: &Action)
-    -> Result<Outcome, String>;
+    ) -> Result<(), Message>;
+    fn perform(
+        &self,
+        root: &str,
+        queue: &super::Queue,
+        action: &Action,
+    ) -> Result<Outcome, Message>;
     fn recover(
         &self,
         root: &str,
         queue: &super::Queue,
         action: &Action,
-    ) -> Result<Option<Outcome>, String>;
+    ) -> Result<Option<Outcome>, Message>;
 }
 
 pub(crate) trait Programs {
@@ -70,7 +75,7 @@ pub(crate) struct Environment<R, G> {
     worker: GitWorker,
 }
 
-type GitJob = JoinHandle<Result<Poll, String>>;
+type GitJob = JoinHandle<Result<Poll, Message>>;
 
 #[derive(Default)]
 struct GitWorker {
@@ -171,7 +176,7 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         self.processes.interrupted()
     }
 
-    fn now(&self) -> Result<u64, String> {
+    fn now(&self) -> Result<u64, Message> {
         super::now()
     }
 
@@ -180,7 +185,7 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         plan: &Plan,
         action: &Action,
         previous: Option<&str>,
-    ) -> Result<Option<Site>, String> {
+    ) -> Result<Option<Site>, Message> {
         if action.work.is_some() {
             let program = action
                 .assignment
@@ -227,36 +232,36 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         site: &Site,
         admitted: Instant,
         previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         if !action.assignment.git() {
             let tools = runs::PreparedTools::for_action(plan, action, site.workspace.clone());
-            return self
-                .processes
-                .start(action, site, tools, admitted, previous);
+            self.processes
+                .start(action, site, tools, admitted, previous)?;
+            return Ok(());
         }
 
         self.submit_git(plan, action, site, GitTask::Perform)
     }
 
-    fn release(&mut self, attempt: &str) -> Result<(), String> {
-        self.processes.release(attempt)
+    fn release(&mut self, attempt: &str) -> Result<(), Message> {
+        Ok(self.processes.release(attempt)?)
     }
 
-    fn stop(&mut self, attempt: &str) -> Result<(), String> {
-        self.processes.stop(attempt)
+    fn stop(&mut self, attempt: &str) -> Result<(), Message> {
+        Ok(self.processes.stop(attempt)?)
     }
 
-    fn wait(&mut self, limit: Duration, monitor: super::Monitor) -> Result<(), String> {
+    fn wait(&mut self, limit: Duration, monitor: super::Monitor) -> Result<(), Message> {
         // A Git worker can finish after its last child has exited.
         let limit = if self.working() {
             limit.min(Duration::from_millis(20))
         } else {
             limit
         };
-        self.processes.wait(limit, monitor)
+        Ok(self.processes.wait(limit, monitor)?)
     }
 
-    fn next(&mut self, _can_wait: bool) -> Result<Poll, String> {
+    fn next(&mut self, _can_wait: bool) -> Result<Poll, Message> {
         let process = self.processes.next()?;
         if matches!(process, Poll::Pending) {
             for slot in [&mut self.worker.locating, &mut self.worker.working] {
@@ -293,7 +298,7 @@ fn git_site(
     action: &Action,
     handed: bool,
     program: Option<&'static str>,
-) -> Result<Site, String> {
+) -> Result<Site, Message> {
     let (workspace, identity) = git.path(root, queue, action)?;
     let launch = if action.assignment.git() {
         Launch::Git { identity }
@@ -309,13 +314,17 @@ fn git_site(
                 && let Some(spec) = queue.editions.get(&action.job_id)
             {
                 super::specs::working_copy(spec, &workspace, handed && phase == super::Phase::Author)
-                    .map_err(|why| format!(
-                        "{why}. Восстановите оригинал в дереве задания. Для изменения постановки нужна новая очередь от новой базы."
-                    ))?;
+                    .map_err(|why| {
+                        format!(
+                            "{why}. Restore the original in the job worktree. A changed task needs a new queue from a new base."
+                        )
+                    })?;
             }
-            runs::launch(&workspace, identity, action, |_| program)
+            Ok(runs::launch(&workspace, identity, action, |_| program)?)
         };
-        prepare().unwrap_or_else(|message| Launch::Unavailable { message })
+        prepare().unwrap_or_else(|e: Message| Launch::Unavailable {
+            message: e.english(),
+        })
     };
     Ok(Site { workspace, launch })
 }
@@ -333,7 +342,7 @@ impl GitTask {
         queue: &super::Queue,
         action: &Action,
         site: &Site,
-    ) -> Result<Event, String> {
+    ) -> Result<Event, Message> {
         let Launch::Git { identity } = &site.launch else {
             return Err("expected Git admission".into());
         };
@@ -348,7 +357,7 @@ impl GitTask {
                 .map_err(|e| e.to_string())?
                 != *owner
         {
-            return Err(format!("worktree changed: {}", site.workspace));
+            return Err(format!("worktree changed: {}", site.workspace).into());
         }
 
         let diagnostics = Diagnostics {
@@ -357,7 +366,10 @@ impl GitTask {
                     action.work.as_ref().unwrap().phase,
                     super::Phase::CheckTarget | super::Phase::Cleanup
                 ))
-            .then(|| git.source_head(root, &queue.git().branch)),
+            .then(|| {
+                git.source_head(root, &queue.git().branch)
+                    .map_err(|e| e.english())
+            }),
             workspace: Some(site.workspace.clone()),
             ..Default::default()
         };
@@ -370,7 +382,9 @@ impl GitTask {
         let inspect = |outcome| {
             scope
                 .inspect(git, root, outcome)
-                .unwrap_or_else(|message| Outcome::Failed { message })
+                .unwrap_or_else(|e| Outcome::Failed {
+                    message: e.english(),
+                })
         };
         match self {
             Self::Perform => Ok(Event::Finished {
@@ -405,7 +419,7 @@ impl<R, G: Workspace> Environment<R, G> {
         action: &Action,
         site: &Site,
         task: GitTask,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let site = site.clone();
         let worker = self.spawn_git(plan, action, move |git, root, queue, action| {
             let event = task.run(git, root, queue, action, &site)?;
@@ -419,8 +433,8 @@ impl<R, G: Workspace> Environment<R, G> {
         &mut self,
         plan: &Plan,
         action: &Action,
-        task: impl FnOnce(&G, &str, &super::Queue, &Action) -> Result<Poll, String> + Send + 'static,
-    ) -> Result<GitJob, String> {
+        task: impl FnOnce(&G, &str, &super::Queue, &Action) -> Result<Poll, Message> + Send + 'static,
+    ) -> Result<GitJob, Message> {
         // Share one immutable queue across phases of the same revision.
         let queue = plan.queue.as_ref().unwrap();
         if self
@@ -437,7 +451,7 @@ impl<R, G: Workspace> Environment<R, G> {
         let action = action.clone();
         std::thread::Builder::new()
             .spawn(move || task(&git, &root, &queue, &action))
-            .map_err(|e| e.to_string())
+            .map_err(Into::into)
     }
 }
 
@@ -452,9 +466,9 @@ impl<R: Programs, G: Workspace> Recovery for Environment<R, G> {
         action: &Action,
         site: &Site,
         retry: bool,
-    ) -> Result<Option<Event>, String> {
+    ) -> Result<Option<Event>, Message> {
         if !action.assignment.git() {
-            return self.processes.reconcile(action, site);
+            return Ok(self.processes.reconcile(action, site)?);
         }
 
         // At takeover there are no live programs owned by this driver.
@@ -489,7 +503,7 @@ impl Inspection<'_> {
         git: &impl Workspace,
         root: &str,
         outcome: Outcome,
-    ) -> Result<Outcome, String> {
+    ) -> Result<Outcome, Message> {
         use super::{Fact, Map, Names, Phase, specs};
         let Outcome::Completed { outputs, .. } = &outcome else {
             return Ok(outcome);
@@ -511,9 +525,9 @@ impl Inspection<'_> {
         };
         let problem = |why: String| Outcome::Fact {
             fact: match w.phase {
-                Phase::Capture => Fact::Defect(format!("Доработайте в дереве задания. {why}")),
+                Phase::Capture => Fact::Defect(format!("Repair it in the job worktree. {why}")),
                 Phase::InspectCandidate => {
-                    Fact::Conflict(format!("Исправьте в дереве интеграции. {why}"))
+                    Fact::Conflict(format!("Fix it in the integration worktree. {why}"))
                 }
                 _ => Fact::Changed(why),
             },

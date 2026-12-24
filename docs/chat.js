@@ -97,7 +97,7 @@ function conversation(root) {
     tools.classList.toggle('folded', fold)
     set(toolsHead, 'aria-expanded', String(!fold))
     set(toolsHead, 'data-state', t < at.queued ? 'run' : 'done')
-    toolsTitle.textContent = t < at.queued ? 'Собираю конвейер…' : summaryTitle
+    toolsTitle.textContent = t < at.queued ? tr('Building the workflow…') : summaryTitle
     show(reply, t >= at.reply)
 
     // Words of the request become the graph, the limit, the signal and the queue.
@@ -113,7 +113,7 @@ function conversation(root) {
     }
 
     const queued = t >= at.jobs.at(-1)
-    boardState.textContent = queued ? `${jobs.length} задач в очереди` : 'Очередь пуста'
+    boardState.textContent = queued ? tr(['{n} task in the queue', '{n} tasks in the queue'], { n: jobs.length }) : tr('The queue is empty')
     set(boardState, 'data-tone', queued ? 'idle' : '')
     set(handoff, 'data-on', String(t >= at.done))
 

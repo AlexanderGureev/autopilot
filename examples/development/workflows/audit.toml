@@ -1,5 +1,5 @@
 version = 1
-description = "Оценить принятый диапазон base..head"
+description = "Assess the accepted range base..head"
 inputs = ["base", "head"]
 
 [[nodes]]

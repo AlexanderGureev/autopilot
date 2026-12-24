@@ -1,6 +1,7 @@
 // A read model over committed records. Questions aren't actions and can
 // disappear without an Answer, so retain their public fields during replay.
 use crate::core::Evidence;
+use crate::message::{Message, msg};
 use std::collections::BTreeMap;
 
 use super::{
@@ -63,40 +64,41 @@ impl Plan {
     }
 
     // Git checkout and cleanup are steps of the queue, named by their route.
-    pub(crate) fn service(&self, id: &str) -> Option<&'static str> {
+    pub(crate) fn service(&self, id: &str) -> Option<Message> {
         let step = self.nodes.get(id)?;
         if !matches!(self.definitions[&step.uses].operation, Operation::Local) {
             return None;
         }
         match self.queue.as_ref()?.routes.get(id)?.first()? {
-            Phase::Checkout => Some("Подготовка"),
-            Phase::Cleanup => Some("Очистка"),
+            Phase::Checkout => Some(msg!("Prepare")),
+            Phase::Cleanup => Some(msg!("Clean up")),
             _ => None,
         }
     }
 
     // The name of a step inside its own task.
-    pub(crate) fn step_name<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(crate) fn step_name(&self, id: &str) -> Message {
         self.service(id).unwrap_or_else(|| {
             id.strip_prefix(self.job(id))
                 .and_then(|rest| rest.strip_prefix('/'))
                 .unwrap_or(id)
+                .into()
         })
     }
 }
 
 impl Question {
-    pub fn outcome(&self, session: &Session) -> &'static str {
+    pub fn outcome(&self, session: &Session) -> Message {
         match self.resolution(session) {
-            None => "Ждёт ответа",
-            Some((_, Some(Answer::Approve))) if self.retry => "Повтор одобрен",
+            None => msg!("Waiting for an answer"),
+            Some((_, Some(Answer::Approve))) if self.retry => msg!("Retry approved"),
             Some((_, Some(Answer::Approve))) if self.invalidated.is_some() => {
-                "Одобрено, согласие утратило силу"
+                msg!("Approved, the consent is no longer valid")
             }
-            Some((_, Some(Answer::Approve))) => "Одобрено",
-            Some((_, Some(Answer::Reject))) => "Отклонено",
-            Some((_, Some(Answer::Text(_)))) => "Ответ принят",
-            Some((_, None)) => "Запрос отозван без ответа",
+            Some((_, Some(Answer::Approve))) => msg!("Approved"),
+            Some((_, Some(Answer::Reject))) => msg!("Rejected"),
+            Some((_, Some(Answer::Text(_)))) => msg!("Answer accepted"),
+            Some((_, None)) => msg!("Request withdrawn without an answer"),
         }
     }
 
@@ -276,7 +278,11 @@ impl Session {
                         .map(|f| f.node_id.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    reasons.push(format!("{checks} вернул на доработку {producer}"));
+                    reasons.push(msg!(
+                        "{checks} returned {producer} for repair",
+                        checks,
+                        producer
+                    ));
                 }
             }
             // A manual snapshot returns to the owner without an author turn.
@@ -285,10 +291,13 @@ impl Session {
                 && let Event::Finished { attempt_id, .. } | Event::Reconciled { attempt_id, .. } =
                     &record.event
             {
-                reasons.push(format!("После {attempt_id} требуется повторная проверка"));
+                reasons.push(msg!(
+                    "A new check is required after {attempt_id}",
+                    attempt_id
+                ));
             }
             if !reasons.is_empty() {
-                q.invalidated = Some((self.history.len(), reasons.join(". ")));
+                q.invalidated = Some((self.history.len(), Message::joined(". ", reasons)));
             }
         }
 
@@ -467,15 +476,17 @@ impl Session {
         attempts
     }
 
-    pub fn attempt(&self, key: &str) -> Result<Attempt<'_>, String> {
+    pub fn attempt(&self, key: &str) -> Result<Attempt<'_>, Message> {
         self.attempts()
             .into_iter()
             .find(|a| a.action.attempt_id == key)
-            .ok_or_else(|| format!("unknown attempt {key}"))
+            .ok_or_else(|| format!("unknown attempt {key}").into())
     }
 }
 
-pub(crate) const HIDDEN: &str = "Служебная диагностика агента скрыта";
+pub(crate) fn hidden() -> Message {
+    msg!("Internal agent diagnostics are hidden")
+}
 
 impl Action {
     pub(super) fn has_diagnostics(&self) -> bool {
@@ -541,7 +552,7 @@ impl Attempt<'_> {
     }
 }
 pub(crate) struct Issuance<'a> {
-    pub cause: &'static str,
+    pub cause: Message,
     pub(super) previous: Option<&'a Action>,
     pub(super) response: Option<(&'a Question, &'a Answer)>,
 }
@@ -578,22 +589,24 @@ impl Session {
                 Some(crate::core::RetryOrigin::Automatic { .. })
             ) =>
             {
-                "автоматический повтор"
+                msg!("automatic retry")
             }
-            _ if action.retry.is_some() => "разрешение повтора владельцем",
-            _ if !action.recovery.is_empty() => "восстановление сессии",
-            Turn::Answer { .. } if changed => "ответ на вопрос",
-            Turn::Repair { .. } if changed => "доработка по замечаниям",
-            _ if prior.is_some_and(|(_, _, p)| p.inputs != action.inputs) => "новая редакция входа",
+            _ if action.retry.is_some() => msg!("retry approved by the owner"),
+            _ if !action.recovery.is_empty() => msg!("session recovery"),
+            Turn::Answer { .. } if changed => msg!("answer to a question"),
+            Turn::Repair { .. } if changed => msg!("repair after feedback"),
+            _ if prior.is_some_and(|(_, _, p)| p.inputs != action.inputs) => {
+                msg!("new input version")
+            }
             _ if prior.is_some_and(|(_, _, p)| {
                 p.work.as_ref().map(|w| w.phase) != action.work.as_ref().map(|w| w.phase)
             }) =>
             {
-                "переход к следующей фазе"
+                msg!("next phase")
             }
-            _ if response.is_some() => "решение владельца",
-            _ if prior.is_some() => "повторная выдача",
-            _ => "первая выдача",
+            _ if response.is_some() => msg!("owner decision"),
+            _ if prior.is_some() => msg!("repeated dispatch"),
+            _ => msg!("first dispatch"),
         };
 
         Issuance {

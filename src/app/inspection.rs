@@ -1,12 +1,13 @@
 use super::activity::{Line, Missing, Observation, Observed, unknown};
 use super::delivery::Candidate;
-use super::steps::{Attempt, HIDDEN, Source, generation};
+use super::steps::{Attempt, Source, generation, hidden};
 use super::view::{Address, Advice, Artifact};
 use super::{
     Answer, Map, Material, Mode, Operation, Outcome, ProgramStart, Session, Site, Status, Turn,
     Values, WaitReason, Work,
 };
 use crate::core::Step;
+use crate::message::{Message, msg};
 use Observed::Known;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -150,7 +151,7 @@ pub(crate) struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub notice: Option<String>,
+    pub notice: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticFacts>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,7 +200,7 @@ pub(crate) struct Condition {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Response {
     pub request_id: String,
-    pub message: String,
+    pub message: Message,
     pub answer: Answer,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
@@ -230,13 +231,13 @@ pub(crate) struct AttemptView {
     pub recovery: Option<Vec<crate::core::Evidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<Response>,
-    pub reason: String,
+    pub reason: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<crate::core::RetryOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_cause: Option<super::RetryCause>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retry_block: Option<&'static str>,
+    pub retry_block: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -353,7 +354,7 @@ impl Attempt<'_> {
 }
 
 impl Session {
-    pub fn inspect(&self, name: &str, run: &str, live: bool) -> Result<Details, String> {
+    pub fn inspect(&self, name: &str, run: &str, live: bool) -> Result<Details, Message> {
         self.inspect_at(name, run, live, self.time())
     }
 
@@ -363,7 +364,7 @@ impl Session {
         run: &str,
         live: bool,
         now: u64,
-    ) -> Result<Details, String> {
+    ) -> Result<Details, Message> {
         let (job, ids) = self.selection(name)?;
         let mut nodes = Map::new();
 
@@ -420,7 +421,7 @@ impl Session {
             };
             if let Some(a) = attempts.last() {
                 info.site = a.site.cloned();
-                info.notice = a.hidden().then(|| HIDDEN.into());
+                info.notice = a.hidden().then(hidden);
                 info.stop_reason = a.expired.then(|| "attempt_timeout".into());
                 if let Some(result) = a.result {
                     info.diagnostics = Some(DiagnosticFacts::from(result.diagnostics));
@@ -653,14 +654,14 @@ impl Session {
             Missing::Pending
         } else {
             Missing::Unknown {
-                reason: "Нужна сверка".into(),
+                reason: msg!("Reconciliation is needed"),
             }
         };
         let session = match a.source {
             Source::Agent(_) => match a.session(None) {
                 Some(id) => Known(id.into()),
                 None if a.active => Observed::Missing(pending.clone()),
-                None => unknown("Нет подтверждения провайдера"),
+                None => unknown(msg!("The provider did not confirm it")),
             },
             _ => Observed::Missing(Missing::NotApplicable),
         };
@@ -669,7 +670,7 @@ impl Session {
             Some(r) => r
                 .diagnostics
                 .exit_code
-                .map_or_else(|| unknown("Код выхода не получен"), Known),
+                .map_or_else(|| unknown(msg!("The exit code was not received")), Known),
             None => Observed::Missing(pending.clone()),
         };
         let decision = match a.result {
@@ -704,10 +705,10 @@ impl Session {
             work: action.work.clone(),
             recovery: (!action.recovery.is_empty()).then(|| action.public_recovery()),
             response,
-            reason: format!("{} · {}", issuance.cause, action.reason),
+            reason: Message::joined(" · ", [issuance.cause, action.reason.as_str().into()]),
             retry: a.action.retry.clone(),
             retry_cause: self.state.retry_cause(&action.attempt_id),
-            retry_block: self.state.retry_block(&action.attempt_id),
+            retry_block: self.state.retry_block(&action.attempt_id).cloned(),
             previous_attempt_id: issuance.previous.map(|p| p.attempt_id.clone()),
             previous_outcome: previous.map(|r| r.outcome.clone()),
             previous_decision: previous.and_then(|r| r.record.changes.get(node)).cloned(),

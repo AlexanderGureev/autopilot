@@ -1,5 +1,6 @@
 pub(super) use crate::app::view::Kind;
 use crate::app::view::{Job, RunState, Summary};
+use crate::locale::{Locale, tr};
 use unicode_width::UnicodeWidthStr;
 
 use super::marks::{Mark, SLOT, mark};
@@ -28,71 +29,70 @@ pub(super) fn stamp(start: u64, time: Option<u64>) -> String {
     time.map_or("??:??".into(), |t| elapsed(t.saturating_sub(start)))
 }
 
-pub(super) fn step_time(ms: Option<&u64>, running: bool) -> String {
+pub(super) fn step_time(locale: &Locale, ms: Option<&u64>, running: bool) -> String {
     match ms {
-        Some(ms) if *ms < 1000 && !running => "< 1 с".into(),
+        Some(ms) if *ms < 1000 && !running => tr!(locale, "< 1 s"),
         Some(ms) => elapsed(*ms),
         None => "—".into(),
     }
 }
 
-// The noun after «N из».
-pub(super) fn out_of(n: usize, one: &'static str, many: &'static str) -> &'static str {
-    if n % 10 == 1 && n % 100 != 11 {
-        one
-    } else {
-        many
-    }
-}
-
-pub(super) fn progress(kind: Kind) -> (&'static str, &'static str, &'static str) {
+pub(super) fn progress(locale: &Locale, kind: Kind) -> (&'static str, &'static str, String) {
     match kind {
-        Kind::Running => (ORANGE, "●", "В работе"),
-        Kind::Paused => (GOLD, "Ⅱ", "Пауза"),
-        Kind::NeedsAttention => (GOLD, "◆", "Нужно решение"),
-        Kind::Failed => (RED, "×", "Ошибка"),
-        Kind::Completed => (GREEN, "✓", "Завершено"),
-        Kind::Cancelled => (MUTED, "×", "Отменено"),
-        Kind::Waiting => (MUTED, "○", "Ожидание"),
+        Kind::Running => (ORANGE, "●", tr!(locale, "In progress")),
+        Kind::Paused => (GOLD, "Ⅱ", tr!(locale, "Pause")),
+        Kind::NeedsAttention => (GOLD, "◆", tr!(locale, "Decision needed")),
+        Kind::Failed => (RED, "×", tr!(locale, "Error")),
+        Kind::Completed => (GREEN, "✓", tr!(locale, "Completed")),
+        Kind::Cancelled => (MUTED, "×", tr!(locale, "Cancelled")),
+        Kind::Waiting => (MUTED, "○", tr!(locale, "Waiting")),
     }
 }
 
 pub(super) fn state(
+    locale: &Locale,
     s: &Session,
     id: &str,
     live: bool,
     tick: usize,
-) -> (&'static str, &'static str, &'static str) {
+) -> (&'static str, &'static str, String) {
     if s.answerable() && s.state.requests().values().any(|q| q.node_id == id) {
-        return (GOLD, "?", "Ждёт ответа");
+        return (GOLD, "?", tr!(locale, "Waiting for an answer"));
     }
     match s.state.status(id).unwrap_or(&Status::Waiting) {
-        Status::Succeeded { .. } => (GREEN, "✓", "Готово"),
-        Status::Skipped { .. } => (MUTED, "–", "Пропущен"),
-        Status::Failed { .. } => (RED, "×", "Ошибка"),
-        Status::Blocked { .. } if s.state.verifying(id) => (GOLD, "!", "Нужна сверка"),
-        Status::Blocked { .. } => (GOLD, "!", "Блокировка"),
-        Status::Held { .. } => (MUTED, "○", "Задержан"),
-        Status::Cancelled => (MUTED, "×", "Отменён"),
-        Status::Running { .. } if !live => (GOLD, "!", "Нужна сверка"),
-        Status::Running { .. } => (ORANGE, spinner(tick), "Выполняется"),
-        Status::Active => (BLUE, "◆", "Открыт"),
-        Status::Waiting => (MUTED, "○", "Ожидает"),
+        Status::Succeeded { .. } => (GREEN, "✓", tr!(locale, "Done")),
+        Status::Skipped { .. } => (MUTED, "–", tr!(locale, "Skipped")),
+        Status::Failed { .. } => (RED, "×", tr!(locale, "Error")),
+        Status::Blocked { .. } if s.state.verifying(id) => {
+            (GOLD, "!", tr!(locale, "Reconciliation is needed"))
+        }
+        Status::Blocked { .. } => (GOLD, "!", tr!(locale, "Blocked")),
+        Status::Held { .. } => (MUTED, "○", tr!(locale, "Held")),
+        Status::Cancelled => (MUTED, "×", tr!(locale, "Step cancelled")),
+        Status::Running { .. } if !live => (GOLD, "!", tr!(locale, "Reconciliation is needed")),
+        Status::Running { .. } => (ORANGE, spinner(tick), tr!(locale, "Running")),
+        Status::Active => (BLUE, "◆", tr!(locale, "Started")),
+        Status::Waiting => (MUTED, "○", tr!(locale, "Not started")),
     }
 }
 
 // The full name outside the job shown in the header.
-pub(super) fn label(s: &Session, id: &str, heading: Option<&str>) -> String {
+pub(super) fn label(locale: &Locale, s: &Session, id: &str, heading: Option<&str>) -> String {
     let job = s.plan.job(id);
     match s.plan.service(id) {
-        _ if heading == Some(job) => s.plan.step_name(id).into(),
-        Some(title) => format!("{job}/{title}"),
+        _ if heading == Some(job) => locale.text(&s.plan.step_name(id)),
+        Some(title) => format!("{job}/{}", locale.text(&title)),
         None => id.into(),
     }
 }
 
 // The name inside its group and the depth of that group in the tree.
-pub(super) fn short(s: &Session, id: &str, heading: Option<&str>) -> (usize, String) {
+pub(super) fn short(
+    locale: &Locale,
+    s: &Session,
+    id: &str,
+    heading: Option<&str>,
+) -> (usize, String) {
     let mut depth = 0;
     let mut parent = s.plan.nodes[id].parent.as_deref();
     while let Some(p) = parent {
@@ -101,7 +101,7 @@ pub(super) fn short(s: &Session, id: &str, heading: Option<&str>) -> (usize, Str
     }
 
     if s.plan.service(id).is_some() {
-        return (depth, label(s, id, heading));
+        return (depth, label(locale, s, id, heading));
     }
     let name = s.plan.nodes[id]
         .parent
@@ -148,7 +148,7 @@ impl Actor {
     }
 }
 
-pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
+pub(super) fn actor(locale: &Locale, s: &Session, id: &str, full: bool) -> Actor {
     let operation = s
         .state
         .latest(id)
@@ -183,8 +183,8 @@ pub(super) fn actor(s: &Session, id: &str, full: bool) -> Actor {
             name: executor.clone(),
             mark: mark(executor),
         },
-        Operation::Approval => plain(GOLD, "Владелец".into()),
-        Operation::Workflow { .. } => plain(MUTED, "Процесс".into()),
+        Operation::Approval => plain(GOLD, tr!(locale, "Owner")),
+        Operation::Workflow { .. } => plain(MUTED, tr!(locale, "Workflow")),
         Operation::Local => plain(BLUE, "Git".into()),
     }
 }
@@ -200,20 +200,22 @@ pub(super) fn notes<'a>(s: &'a Session, id: &str) -> Vec<(&'a str, &'a str)> {
     }
 }
 
-pub(super) fn reason<'a>(s: &'a Session, id: &str) -> Option<&'a str> {
+pub(super) fn reason(locale: &Locale, s: &Session, id: &str) -> Option<String> {
     match s.state.status(id)? {
-        Status::Blocked { .. } if s.state.verifying(id) => {
-            Some("Повтор одобрен. Проверьте последствия предыдущей попытки.")
-        }
+        Status::Blocked { .. } if s.state.verifying(id) => Some(tr!(
+            locale,
+            "The retry is approved. Check the effects of the previous attempt."
+        )),
         Status::Failed { reason }
         | Status::Blocked { reason }
         | Status::Skipped { reason }
-        | Status::Held { reason } => Some(reason),
+        | Status::Held { reason } => Some(locale.text(reason)),
         _ => None,
     }
 }
 
 pub(super) struct Frame<'a> {
+    pub(super) locale: &'a Locale,
     pub(super) s: &'a Session,
     pub(super) canvas: Canvas,
     pub(super) status: Summary,

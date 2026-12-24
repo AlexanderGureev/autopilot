@@ -7,6 +7,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::message::msg;
+
 pub(super) const WINDOW: u64 = 128 * 1024;
 const NAME: &str = "activity";
 const SIZE: usize = 32;
@@ -29,7 +31,7 @@ pub(super) fn create(dir: &Path) -> Shared {
 
 impl Writer {
     fn append(&mut self, index: usize, n: usize) -> io::Result<()> {
-        let time = crate::app::now().map_err(io::Error::other)?;
+        let time = crate::app::now()?;
         self.ends[index] += n as u64;
         let fields = [
             time,
@@ -137,9 +139,9 @@ impl Index {
             if self.offset > 0 {
                 self.ends = file.ends(self.offset - 1)?;
                 if matches!(range, Range::Window) {
-                    batch.gap = Some(format!(
-                        "Метки до порции {} за окном наблюдения",
-                        self.offset + 1
+                    batch.gap = Some(msg!(
+                        "Marks before portion {n} are outside the window",
+                        n = self.offset + 1
                     ));
                 }
             }
@@ -149,7 +151,7 @@ impl Index {
             self.broken = true;
         }
         if self.broken {
-            return Err(io::Error::other("Метки заменены, сокращены или повреждены"));
+            return Err(msg!("Marks were replaced, truncated or damaged").into());
         }
 
         let mut marks = Vec::new();
@@ -170,9 +172,12 @@ impl Index {
                 || end > sizes[stream]
             {
                 self.broken = true;
-                batch.gap = Some(format!(
-                    "Повреждена метка {} · поток {stream}, байты {start}..{end}",
-                    self.offset + 1
+                batch.gap = Some(msg!(
+                    "Mark {n} is damaged · stream {stream}, bytes {start}..{end}",
+                    n = self.offset + 1,
+                    stream,
+                    start,
+                    end
                 ));
                 break;
             }
@@ -194,9 +199,10 @@ impl Index {
         batch.more = !self.broken && self.offset < size;
         if !batch.more && !self.broken {
             if self.ends != sizes || !file.size.is_multiple_of(SIZE as u64) {
-                batch.gap = Some(format!(
-                    "Неполные метки · границы {:?}..{sizes:?}, общий порядок неизвестен",
-                    self.ends
+                batch.gap = Some(msg!(
+                    "Marks are incomplete · bounds {ends}..{sizes}, the overall order is unknown",
+                    ends = format!("{:?}", self.ends),
+                    sizes = format!("{sizes:?}")
                 ));
             }
             if self.ends == sizes {

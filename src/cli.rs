@@ -3,14 +3,28 @@ pub(crate) mod commands;
 mod examples;
 pub(crate) mod help;
 pub(crate) use cleanup::confirm;
+
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 mod changes;
 mod keys;
+mod manual;
 mod observation;
 pub(crate) mod plan;
 mod terminal;
 pub(crate) mod watch;
 
-pub(crate) const ACTIVE_QUEUE: &str = "При разрешённой выдаче ведущий может сразу выдать задачи после записи.\nНа паузе и после stop требуется resume или явное продолжение в retry.";
+pub(crate) fn active_queue() -> Message {
+    Message::joined(
+        "\n",
+        [
+            msg!("If dispatch is permitted, the driver may dispatch jobs right after the write."),
+            msg!(
+                "On a pause and after stop, resume or an explicit continuation in retry is needed."
+            ),
+        ],
+    )
+}
 
 use clap::{CommandFactory, Parser, Subcommand};
 use observation::{command_line, safe, single_line, size};
@@ -21,11 +35,11 @@ use std::fmt::Write;
 #[command(
     version,
     disable_help_subcommand = true,
-    before_help = "Агенту — сначала autopilot get",
-    about = "Публичная альфа для локальных проектов. Каждый запускает граф TOML на своей машине.\nИспользуйте доверенные программы и провайдеры. Изоляции чужого кода нет.\nФорматы могут меняться. Условия перехода и сохранения результата — autopilot get."
+    before_help = "Agents, start with autopilot get",
+    about = "Public alpha for local projects. Everyone runs a TOML graph on their own machine.\nUse trusted programs and providers. Foreign code is not isolated.\nThe formats may change. The conditions of a move and of keeping results — autopilot get."
 )]
 pub(crate) struct Args {
-    /// JSON в stdout, JSONL для events, watch и logs --follow
+    /// JSON on stdout, JSONL for events, watch and logs --follow
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -34,132 +48,132 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Показать запуски всех веток и прямых процессов этой рабочей папки
+    /// Show the runs of all branches and direct workflows of this workspace
     #[command(after_help = "ap history --json")]
     History,
 
-    /// Необратимо удалить материалы свободных закрытых запусков в этой папке
+    /// Remove the materials of free closed runs in this directory for good
     #[command(after_help = "ap clean --dry-run")]
     Clean {
-        /// Один runId из ap history. Без --dry-run удаление без вопроса
+        /// One runId from ap history. Without --dry-run it removes without asking
         #[arg(long)]
         run: Option<String>,
-        /// Только показать план. Для общей очистки без этого флага нужен ответ yes в терминале
+        /// Only show the plan. Without this flag a common clean needs the answer yes in a terminal
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Обновить управляемую установку CLI через сеть или выбрать канал
+    /// Update the managed CLI installation over the network or choose a channel
     #[command(after_help = "ap update stable")]
     Update {
-        /// Без аргумента остаётся текущий канал. nightly экспериментальный
+        /// Without an argument the current channel stays. nightly is experimental
         #[arg(value_parser = ["stable", "nightly"])]
         channel: Option<String>,
     },
 
-    /// Показать корневую справку или справку команды
+    /// Show the root help or the help of a command
     #[command(after_help = "ap help plan")]
     Help {
-        /// Имя команды из ap get commands
+        /// A command name from ap get commands
         command: Option<String>,
     },
 
-    /// Открыть руководство установленной версии. Примеры доступны без проекта
+    /// Open the guide of the installed version. The examples need no project
     #[command(after_help = "ap get examples checks")]
     Get {
-        /// commands, имя команды, examples, workflows или operations. Без темы — руководство
+        /// commands, a command name, examples, workflows or operations. Without a topic, the guide
         topic: Option<String>,
-        /// Только для карточки примера, процесса или операции (имя@версия) из списка
+        /// Only for the card of an example, a workflow or an operation (name@version) from the list
         name: Option<String>,
     },
 
-    /// Показать записи источника, расхождения и препятствия
+    /// Show the records of a source, differences and obstacles
     #[command(after_help = "ap available --json")]
     Available {
         #[arg(long)]
         source: Option<String>,
     },
 
-    /// Показать задачи очереди, приоритет, связи, барьеры и состояние
+    /// Show the queue jobs, their priority, links, barriers and state
     #[command(after_help = "ap queue")]
     Queue,
 
-    /// Добавить задачи в очередь проекта без запуска ведущего процесса
+    /// Add jobs to the project queue without starting a driver
     #[command(after_help = "ap add 010 --workflow implement --dry-run")]
     Add {
-        /// Источник из autopilot.toml (обязателен при нескольких)
+        /// A source from autopilot.toml (required if there are several)
         #[arg(long, requires = "sources")]
         source: Option<String>,
-        /// Ключи из ap available. Иначе --all или --workflow
+        /// Keys from ap available. Otherwise --all or --workflow
         #[arg(group = "sources", required_unless_present_any = ["all", "workflow", "input"])]
         keys: Vec<String>,
-        /// Процесс из ap get workflows. По умолчанию процесс источника
+        /// A workflow from ap get workflows. By default the workflow of the source
         #[arg(long)]
         workflow: Option<String>,
-        /// имя=значение для --workflow без источника. Можно повторять
+        /// name=value for --workflow without a source. Can be repeated
         #[arg(long, requires = "workflow", conflicts_with_all = ["keys", "with_deps", "replace"])]
         input: Vec<String>,
-        /// Все доступные неназначенные записи вместо списка. Исключает --replace и --input
+        /// All available unassigned records instead of a list. Excludes --replace and --input
         #[arg(long, group = "sources", conflicts_with_all = ["keys", "replace", "input"])]
         all: bool,
-        /// Добавить недостающие зависимости записей или --all
+        /// Add the missing dependencies of the records or of --all
         #[arg(long, requires = "sources")]
         with_deps: bool,
-        /// Заменить назначение одной записи. После выдачи только при отказе files в local
+        /// Replace the assignment of one record. After dispatch only for a failed files record in local
         #[arg(long, requires = "keys")]
         replace: bool,
-        /// Дождаться jobId из ap queue. Можно повторять
+        /// Wait for a jobId from ap queue. Can be repeated
         #[arg(long)]
         after: Vec<String>,
-        /// Проверить изменение и план без записи
+        /// Check the change and the plan without a write
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Изменить приоритет ожидающей задачи, сохранив зависимости и барьеры
+    /// Change the priority of a waiting job and keep its dependencies and barriers
     #[command(after_help = "ap move J2 --first")]
     Move {
-        /// jobId из ap queue
+        /// A jobId from ap queue
         id: String,
-        /// В начало очереди. Выберите --first или --before
+        /// To the front of the queue. Choose --first or --before
         #[arg(long, required_unless_present = "before", conflicts_with = "before")]
         first: bool,
-        /// Перед указанной задачей
+        /// Before the given job
         #[arg(long)]
         before: Option<String>,
     },
 
-    /// Снять ожидающую задачу без потребителей
+    /// Remove a waiting job without consumers
     #[command(after_help = "ap remove J2")]
     Remove {
-        /// jobId из ap queue
+        /// A jobId from ap queue
         id: String,
-        /// Разрешить снятие сверенной остановленной задачи без потребителей
+        /// Allow the removal of a stopped and reconciled job without consumers
         #[arg(long)]
         abandon: bool,
     },
 
-    /// Проверить и показать план без запуска программ
+    /// Check and show the plan without starting programs
     #[command(after_help = "ap plan --workflow checks --graph")]
     Plan {
-        /// Прямой процесс из ap get workflows. Без флага — очередь проекта
+        /// A direct workflow from ap get workflows. Without it, the project queue
         #[arg(long)]
         workflow: Option<String>,
-        /// имя=значение для --workflow. Можно повторять
+        /// name=value for --workflow. Can be repeated
         #[arg(long, requires = "workflow")]
         input: Vec<String>,
-        /// Раскрываемая схема Markdown. Исключает --json с полным планом
+        /// An expandable Markdown diagram. Excludes --json with the full plan
         #[arg(long, conflicts_with = "json")]
         graph: bool,
     },
 
-    /// Запустить доверенный проект после проверки плана и поручения владельца
+    /// Run a trusted project once the plan is checked and the owner has asked
     #[command(after_help = "ap run --workflow checks")]
     Run {
-        /// Прямой процесс из ap get workflows. Без флага — сохранённая очередь проекта
+        /// A direct workflow from ap get workflows. Without it, the saved project queue
         #[arg(long)]
         workflow: Option<String>,
-        /// имя=значение для --workflow. Можно повторять
+        /// name=value for --workflow. Can be repeated
         #[arg(long, requires = "workflow")]
         input: Vec<String>,
     },
@@ -167,22 +181,22 @@ pub(crate) enum Command {
     #[command(flatten)]
     Saved(Control),
 
-    /// Смоделировать граф без исполнения или проверить встроенный сценарий
+    /// Simulate a graph without executing it, or check a built-in scenario
     #[command(after_help = "ap simulate --scenario blocked-and-resume --seed 42")]
     Simulate {
-        /// Прямой процесс вместо очереди проекта. Исключает --scenario
+        /// A direct workflow instead of the project queue. Excludes --scenario
         #[arg(long, conflicts_with = "scenario")]
         workflow: Option<String>,
-        /// имя=значение для --workflow. Можно повторять
+        /// name=value for --workflow. Can be repeated
         #[arg(long, requires = "workflow", conflicts_with_all = ["scenario", "seed"])]
         input: Vec<String>,
-        /// JSON с ответами шагов прямого графа. Формат и примеры — ap get simulate
+        /// JSON with the answers of the steps of a direct graph. Format and examples in ap get simulate
         #[arg(long, requires = "workflow", conflicts_with_all = ["scenario", "seed"], value_name = "FILE.json")]
         answers: Option<std::path::PathBuf>,
-        /// Сценарий из ap get simulate --json с заданными ответами, без проекта
+        /// A scenario from ap get simulate --json with set answers, without a project
         #[arg(long)]
         scenario: Option<String>,
-        /// Число для повтора только с --scenario, по умолчанию 0
+        /// A number to repeat a run, only with --scenario, 0 by default
         #[arg(long, requires = "scenario", conflicts_with = "workflow")]
         seed: Option<u64>,
     },
@@ -220,161 +234,161 @@ pub(crate) enum Command {
 
 #[derive(Subcommand)]
 pub(crate) enum Control {
-    /// Показать состояние запуска, ведущий процесс и следующие действия
+    /// Show the state of a run, its driver and the next actions
     #[command(after_help = "ap status --workflow checks --json")]
     Status {
-        /// Прямой процесс в текущей папке. Исключает --run
+        /// A direct workflow in the current directory. Excludes --run
         #[arg(long, conflicts_with = "run")]
         workflow: Option<String>,
-        /// runId из ap history для чтения из любой папки
+        /// A runId from ap history to read from any directory
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Наблюдать из второго терминала, в рабочей папке также управлять запуском
+    /// Watch from a second terminal and, in the workspace, control the run too
     #[command(after_help = "ap watch --workflow checks")]
     Watch {
-        /// Прямой процесс в текущей папке. Исключает --run
+        /// A direct workflow in the current directory. Excludes --run
         #[arg(long, conflicts_with = "run")]
         workflow: Option<String>,
-        /// runId из ap history для чтения из любой папки
+        /// A runId from ap history to read from any directory
         #[arg(long)]
         run: Option<String>,
-        /// С --json пропустить сводки до указанного cursor включительно
+        /// With --json skip the summaries up to and including the given cursor
         #[arg(long, requires = "json")]
         since: Option<usize>,
     },
 
-    /// Показать шаг, задачу или попытку и причины ожидания
+    /// Show a step, a job or an attempt and why it waits
     #[command(after_help = "ap inspect --run ID --attempt A --json")]
     Inspect {
-        /// jobId или путь шага из плана. Обязателен без --attempt
+        /// A jobId or a step path from the plan. Required without --attempt
         #[arg(required_unless_present = "attempt", conflicts_with = "attempt")]
         id: Option<String>,
-        /// attemptId из status или inspect вместо ID. Требует --run
+        /// An attemptId from status or inspect instead of the ID. Requires --run
         #[arg(long, requires = "run")]
         attempt: Option<String>,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Показать видимую активность задачи, шага или одной попытки
+    /// Show the visible activity of a job, a step or one attempt
     #[command(after_help = "ap logs --run ID --attempt A --tail 0 --follow")]
     Logs {
-        /// jobId или путь шага из плана, включая прежние назначения. Обязателен без --attempt
+        /// A jobId or a step path from the plan, earlier assignments included. Required without --attempt
         #[arg(required_unless_present_any = ["attempt", "follow"], conflicts_with_all = ["attempt", "follow"])]
         id: Option<String>,
-        /// attemptId из status или inspect вместо ID. Требует --run
+        /// An attemptId from status or inspect instead of the ID. Requires --run
         #[arg(long, requires = "run")]
         attempt: Option<String>,
-        /// Следить только за --attempt, без перехода на повтор
+        /// Follow only --attempt and do not switch to a retry
         #[arg(long, requires = "attempt")]
         follow: bool,
-        /// Общий предел записей активности. 0 с --follow показывает только прирост
+        /// The common limit of activity records. 0 with --follow shows only what is new
         #[arg(long, default_value_t = 20)]
         tail: usize,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Прочитать полные события движка в JSONL или хронологию с выводом
+    /// Read the full engine events as JSONL, or a timeline with output
     #[command(after_help = "ap events --run ID --timeline --json")]
     Events {
-        /// Только записи, затрагивающие attemptId из inspect. Требует --run
+        /// Only the records that concern an attemptId from inspect. Requires --run
         #[arg(long, requires = "run")]
         attempt: Option<String>,
-        /// Хронология с видимой активностью. Исключает --since
+        /// A timeline with the visible activity. Excludes --since
         #[arg(long, conflicts_with = "since")]
         timeline: bool,
-        /// События строго после cursor, по умолчанию 0
+        /// Events strictly after the cursor, 0 by default
         #[arg(long)]
         since: Option<usize>,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Ждать внимания или завершения без срока по умолчанию. До старта очереди ждёт запуска
+    /// Wait for attention or completion, without a limit by default. Before a queue starts it waits for the start
     #[command(after_help = "ap wait --run ID --for completed --timeout 10m")]
     Wait {
-        /// Условия через запятую. Завершение всегда останавливает ожидание
+        /// Conditions separated by commas. Completion always ends the wait
         #[arg(long="for", default_value="attention,completed", value_delimiter=',', value_parser=["attention","completed"])]
         conditions: Vec<String>,
-        /// Предел только для этого наблюдателя. Целое время, например 30s, 10m или 1h
+        /// A limit for this observer only. A whole duration, for example 30s, 10m or 1h
         #[arg(long, value_parser=crate::app::reading::Wait::duration)]
         timeout: Option<std::time::Duration>,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Показать все запросы запуска, ожидающие решения владельца
+    /// Show all requests of a run that wait for the owner's decision
     #[command(after_help = "ap inbox --run ID")]
     Inbox {
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Сверить вопрос, предмет и редакцию перед ответом
+    /// Check the question, the subject and the version before answering
     #[command(after_help = "ap show Q17 --run ID")]
     Show {
-        /// requestId открытого раунда из ap inbox
+        /// The requestId of an open round from ap inbox
         request: String,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Записать только ответ владельца по открытому запросу из рабочей папки
+    /// Record nothing but the owner's answer to an open request from the workspace
     #[command(after_help = "ap answer Q17 --run ID --file - --json")]
     Answer {
-        /// requestId из ap inbox. Сначала проверьте ap show
+        /// A requestId from ap inbox. Check ap show first
         request: String,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
         #[command(flatten)]
         decision: Decision,
     },
 
-    /// Приостановить выдачу новых действий из рабочей папки
+    /// Suspend the dispatch of new actions from the workspace
     #[command(after_help = "ap pause --run ID")]
     Pause {
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Из рабочей папки остановить исполнителей с сохранением истории и эффектов
+    /// Stop the executors from the workspace and keep the history and effects
     #[command(after_help = "ap stop --run ID")]
     Stop {
-        /// Окончательно отменить запуск без возможности продолжить. Требует --run
+        /// Cancel the run for good, it cannot be resumed. Requires --run
         #[arg(long, requires = "run")]
         abandon: bool,
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
 
-    /// Показать предложение повтора одного сбоя агента или подтвердить его
+    /// Show a proposal to retry one agent failure, or confirm it
     #[command(after_help = "ap retry J1/agy --run ID --json")]
     Retry {
-        /// Полный путь шага из status
+        /// The full step path from status
         step: String,
         #[arg(long)]
         run: Option<String>,
-        /// Явное согласие владельца для показанной версии
+        /// The owner's explicit consent for the version shown
         #[arg(long, value_name = "TOKEN")]
         confirm: Option<String>,
     },
 
-    /// Из рабочей папки сверить незакрытый запуск, снять паузу и продолжить работу
+    /// From the workspace reconcile an open run, lift the pause and continue
     #[command(after_help = "ap resume --run ID")]
     Resume {
-        /// runId из ap history
+        /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
     },
@@ -383,16 +397,16 @@ pub(crate) enum Control {
 #[derive(clap::Args)]
 #[group(multiple = false)]
 pub(crate) struct Decision {
-    /// Дословный ответ на question. Выберите не более одного способа ответа
+    /// The literal answer to a question. Choose at most one way to answer
     #[arg(long)]
     text: Option<String>,
-    /// Ответ из файла или - для stdin до EOF (по умолчанию stdin)
+    /// The answer from a file, or - for stdin up to EOF (stdin by default)
     #[arg(long)]
     file: Option<String>,
-    /// Передать явное согласие владельца на approval
+    /// Pass the owner's explicit consent to an approval
     #[arg(long)]
     approve: bool,
-    /// Передать отказ владельца по approval
+    /// Pass the owner's rejection of an approval
     #[arg(long)]
     reject: bool,
 }
@@ -466,7 +480,7 @@ impl Command {
                 let count = after.len();
                 let after: crate::app::Names = after.into_iter().collect();
                 if after.len() != count {
-                    return Err(Failure::request("Повтор jobId в --after"));
+                    return Err(Failure::request(msg!("A jobId is repeated in --after")));
                 }
                 Change::Add {
                     add: Add {
@@ -516,12 +530,12 @@ impl Command {
 pub(crate) struct Failure {
     diagnostic: Option<Box<crate::app::ReferenceError>>,
     code: &'static str,
-    message: String,
+    message: Message,
     exit: u8,
 }
 
 impl Failure {
-    pub fn request(message: impl Into<String>) -> Self {
+    pub fn request(message: impl Into<Message>) -> Self {
         Self {
             diagnostic: None,
             code: "invalid_request",
@@ -547,36 +561,46 @@ impl Failure {
             } else {
                 &arg
             };
-            return Self::request(format!(
-                "Неизвестная команда или параметр {invalid:?}. Откройте ap get commands"
+            return Self::request(msg!(
+                "Unknown command or parameter {name}. See ap get commands",
+                name = format!("{invalid:?}")
             ));
         };
 
         let reason = match e.kind() {
             ErrorKind::UnknownArgument if argv.iter().any(|a| a == "--input" || a == "--text") => {
-                "Проверьте параметры. Значение с дефисом передайте через знак равенства".into()
+                msg!(
+                    "Check the parameters. Pass a value that starts with a hyphen after an equals sign"
+                )
             }
-            ErrorKind::UnknownArgument => format!("Лишний или неизвестный аргумент {arg}"),
+            ErrorKind::UnknownArgument => msg!("Extra or unknown argument {arg}", arg),
             ErrorKind::ArgumentConflict => {
-                format!("Несовместимые аргументы {arg} и {}", field(Key::PriorArg))
+                msg!(
+                    "Arguments {arg} and {other} exclude each other",
+                    arg,
+                    other = field(Key::PriorArg)
+                )
             }
-            ErrorKind::MissingRequiredArgument => format!("Укажите {arg}"),
+            ErrorKind::MissingRequiredArgument => msg!("Give {arg}", arg),
             ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
                 let choices = field(Key::ValidValue);
                 if !choices.is_empty() {
-                    return Self::request(format!(
-                        "Недопустимое значение для {arg}. Допустимы {choices}"
+                    return Self::request(msg!(
+                        "Invalid value for {arg}. Valid are {choices}",
+                        arg,
+                        choices
                     ));
                 }
                 if arg.contains("--timeout") {
-                    format!(
-                        "Для {arg} требуется положительное целое время, например 30s, 10m или 1h"
+                    msg!(
+                        "{arg} needs a positive whole duration, for example 30s, 10m or 1h",
+                        arg
                     )
                 } else {
-                    format!("Проверьте значение для {arg}")
+                    msg!("Check the value for {arg}", arg)
                 }
             }
-            _ => format!("Проверьте параметры команды {command}"),
+            _ => msg!("Check the parameters of command {command}", command),
         };
         let usage = e
             .get(Key::Usage)
@@ -587,23 +611,23 @@ impl Failure {
         } else {
             usage.replace(" --json", "")
         };
-        Self::request(format!("{reason}\n{usage}"))
+        Self::request(Message::joined("\n", [reason, usage.into()]))
     }
 
     pub fn stale() -> Self {
         Self {
             diagnostic: None,
             code: "stale_request",
-            message: "Устаревший запрос или другое решение.".into(),
+            message: msg!("The request is stale or decided differently."),
             exit: 2,
         }
     }
 
-    pub fn execution(code: &'static str, message: String) -> Self {
+    pub fn execution(code: &'static str, message: impl Into<Message>) -> Self {
         Self {
             diagnostic: None,
             code,
-            message,
+            message: message.into(),
             exit: 1,
         }
     }
@@ -618,7 +642,7 @@ impl From<crate::app::Error> for Failure {
             Error::Project(error) => {
                 let (message, diagnostic) = match error {
                     crate::app::ProjectError::Message(message) => (message, None),
-                    crate::app::ProjectError::Reference(error) => (error.to_string(), Some(error)),
+                    crate::app::ProjectError::Reference(error) => (error.message(), Some(error)),
                 };
                 return Self {
                     diagnostic,
@@ -640,11 +664,14 @@ impl From<crate::app::Error> for Failure {
             Error::Git(message) => ("git", message),
             Error::WaitTimeout(id) => (
                 "wait_timeout",
-                format!("Истёк срок ожидания. Проверьте autopilot status --run {id}"),
+                msg!(
+                    "The wait has timed out. Check autopilot status --run {id}",
+                    id
+                ),
             ),
             Error::MissingTool(message) => ("missing_tool", message),
             Error::Build(message) => ("build", message),
-            Error::Interrupted => ("runtime", "Запуск прерван до начала".into()),
+            Error::Interrupted => ("runtime", msg!("The run was interrupted before it began")),
             Error::Runtime(message) => ("runtime", message),
         };
         Self::execution(code, message)
@@ -652,6 +679,7 @@ impl From<crate::app::Error> for Failure {
 }
 
 pub(crate) fn print_result(
+    locale: &Locale,
     command: &str,
     machine: bool,
     run_id: Option<String>,
@@ -678,7 +706,8 @@ pub(crate) fn print_result(
             code
         }
         Err(e) => {
-            let message = e.message.trim_end();
+            let message = locale.text(&e.message);
+            let message = message.trim_end();
             if !machine {
                 crate::app::diagnostic(message);
             }
@@ -701,9 +730,9 @@ pub(crate) fn print_result(
     exit
 }
 
-pub(crate) fn history(data: &crate::app::history::History) -> String {
+pub(crate) fn history(locale: &Locale, data: &crate::app::history::History) -> String {
     if data.runs.is_empty() {
-        return "Сохранённых запусков нет.".into();
+        return tr!(locale, "There are no saved runs.");
     }
     let mut text = String::new();
     for row in &data.runs {
@@ -712,20 +741,28 @@ pub(crate) fn history(data: &crate::app::history::History) -> String {
             .as_deref()
             .or(row.branch.as_deref())
             .unwrap_or("local");
-        let state = row.state.map_or("состояние неизвестно", |s| s.label());
+        let state = row
+            .state
+            .map_or_else(|| tr!(locale, "state unknown"), |s| s.label().into());
         let mut line = format!(
             "{}  {}  v{}  {}  {}",
             row.run_id,
             what,
             row.build.version,
             state,
-            size(row.size_bytes)
+            size(locale, row.size_bytes)
         );
         if let (Some(nodes), Some(attempts)) = (row.nodes, row.attempts) {
-            write!(line, " · шагов {nodes}, попыток {attempts}").unwrap();
+            let counts = tr!(
+                locale,
+                "steps {nodes}, attempts {attempts}",
+                nodes,
+                attempts
+            );
+            write!(line, " · {counts}").unwrap();
         }
         if let Some(reason) = &row.reason {
-            write!(line, "  ·  {reason}").unwrap();
+            write!(line, "  ·  {}", locale.text(reason)).unwrap();
         }
         writeln!(text, "{}", single_line(&line)).unwrap();
     }
@@ -733,6 +770,7 @@ pub(crate) fn history(data: &crate::app::history::History) -> String {
 }
 
 pub(crate) fn answer(
+    locale: &Locale,
     request: &str,
     run: &str,
     result: crate::app::view::AnswerResult,
@@ -740,42 +778,49 @@ pub(crate) fn answer(
 ) -> String {
     use crate::app::view::AfterAnswer;
 
-    let mut text = format!("Ответ {request} записан.");
+    let mut first = vec![msg!("Answer {request} is recorded.", request)];
+    let mut rest = Vec::new();
     if !result.replacements.is_empty() {
         let jobs = result
             .replacements
             .into_iter()
             .collect::<Vec<_>>()
             .join(", ");
-        write!(text," Одобрены отзывы {jobs}. Повторите add --replace для каждого файла. До замены resume отменит согласие.").unwrap();
+        first.push(msg!(
+            "Withdrawals {jobs} are approved. Repeat add --replace for each file. Until the replacement resume drops the consent.",
+            jobs
+        ));
     }
     match result.next {
         AfterAnswer::Questions(count) => {
-            write!(text, " Осталось вопросов: {count}.").unwrap();
+            first.push(msg!("Questions left: {count}.", count));
             if watch {
-                text.push_str(" Следующий вопрос → ?");
+                first.push(msg!("Next question → ?"));
             } else {
-                write!(text, "\nСначала проверить\n→ ap inbox --run {run}").unwrap();
+                rest.push(msg!("Check first"));
+                rest.push(format!("→ ap inbox --run {run}").into());
             }
         }
-        AfterAnswer::Status => write!(
-            text,
-            "\nСначала проверьте препятствие → ap status --run {run}"
-        )
-        .unwrap(),
+        AfterAnswer::Status => rest.push(msg!(
+            "Check the obstacle first → ap status --run {run}",
+            run
+        )),
         AfterAnswer::Resume { rejected } => {
             if rejected {
-                text.push_str(" Для пересмотра отказа нужен resume.");
+                first.push(msg!("Reconsidering the rejection takes a resume."));
             }
-            write!(text, "\nПродолжение может запустить другие разрешённые действия.\nПо поручению владельца → ap resume --run {run}").unwrap();
+            rest.push(msg!("Resuming may start other permitted actions."));
+            rest.push(msg!("When the owner asks → ap resume --run {run}", run));
         }
         AfterAnswer::None => {}
     }
 
-    observation::safe(&text)
+    let lines = std::iter::once(Message::sentences(first)).chain(rest);
+    observation::safe(&locale.text(&Message::joined("\n", lines)))
 }
 
 fn append_outputs(
+    locale: &Locale,
     text: &mut String,
     outputs: &crate::app::Map<crate::app::Material>,
     job: &str,
@@ -793,11 +838,9 @@ fn append_outputs(
     }
 
     if shortened {
-        writeln!(
-            text,
-            "Полный результат → autopilot inspect {job} --run {run_id} --json"
-        )
-        .unwrap();
+        let command = format!("autopilot inspect {job} --run {run_id} --json");
+        let full = tr!(locale, "Full result → {command}", command);
+        writeln!(text, "{full}").unwrap();
     }
 }
 

@@ -1,5 +1,6 @@
 use super::{Effect, Examples, begin, explore, original, probe, starts};
 use crate::app::{Edit, Event, Mode, Plan, Session};
+use crate::message::Message;
 use crate::simulation::{Reply, checks, site};
 
 use Effect::{Recorded, Redundant, Rejected};
@@ -11,13 +12,15 @@ const ADD: &str = "Add(J2)";
 const FINISH: &str = "Finished(format)";
 const REPORT: [&str; 2] = ["Cancel", FINISH];
 
-pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     verify(&format!("{NAME}-{seed}")).map_err(|reason| {
-        format!("checks local, Cancel, Add(J2) until recorded, Finished(format), Resume, depth {DEPTH} after Add(J1) → Begin → Admit(J1/format): {reason}")
+        reason.within(format!(
+            "checks local, Cancel, Add(J2) until recorded, Finished(format), Resume, depth {DEPTH} after Add(J1) → Begin → Admit(J1/format)"
+        ))
     })
 }
 
-fn verify(run: &str) -> Result<Session, String> {
+fn verify(run: &str) -> Result<Session, Message> {
     let catalog = checks().map_err(|_| "expected checks catalog, got fixture error")?;
     let initial = Session::new(Plan::empty("/simulation".into(), None, &catalog));
     let add = |s: &Session| {
@@ -37,9 +40,7 @@ fn verify(run: &str) -> Result<Session, String> {
     };
     let (effect, queued) = probe(&initial, run, &first)?;
     if effect != Recorded || queued.state.begun() {
-        return Err(format!(
-            "expected queued J1, got {effect:?} or unexpected start"
-        ));
+        return Err(format!("expected queued J1, got {effect:?} or unexpected start").into());
     }
 
     let started = begin(&queued, run)?;
@@ -53,7 +54,8 @@ fn verify(run: &str) -> Result<Session, String> {
     if effect != Recorded || root.state.pending(id) || !root.state.running().eq([id]) {
         return Err(format!(
             "expected only admitted {id}, got {effect:?} or different reservations"
-        ));
+        )
+        .into());
     }
 
     // Freeze the compiled edit, but submit it against each parent's current cursor.
@@ -125,8 +127,9 @@ fn check(
     effect: Effect,
     branch: &Session,
     id: &str,
-) -> Result<(), String> {
-    let violation = |reason: &str| format!("INV-017: {reason} (J1, J2, {id}, {effect:?})");
+) -> Result<(), Message> {
+    let violation =
+        |reason: &str| Message::from(format!("INV-017: {reason} (J1, J2, {id}, {effect:?})"));
     let Some(cancel) = branch.history.iter().position(|r| r.event == Event::Cancel) else {
         if matches!(event, Event::Cancel | Event::Revise { .. }) && effect != Recorded {
             return Err(violation(

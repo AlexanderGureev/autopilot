@@ -1,5 +1,6 @@
 use super::{Effect, Examples, begin, explore, original, probe, retry_question, starts};
 use crate::app::{Action, Diagnostics, Event, Mode, Outcome, ProgramStart, Session, Status};
+use crate::message::Message;
 use crate::simulation::{Reply, site};
 
 use Effect::{Recorded, Redundant, Rejected};
@@ -39,13 +40,14 @@ const EXAMPLES: &[(&[&str], Effect, &[&str])] = &[
     (&REPORT, Recorded, &["B", "F"]),
 ];
 
-pub(in crate::simulation) fn mismatch(reason: String) -> String {
+pub(in crate::simulation) fn mismatch(reason: Message) -> Message {
     format!(
-        "resources, maxParallel 2, gpu 1, {WIDTH} requests, depth {DEPTH} after Begin → Admit(A) → Admit(E): {reason}"
-    )
+        "resources, maxParallel 2, gpu 1, {WIDTH} requests, depth {DEPTH} after Begin → Admit(A) → Admit(E): {}",
+        reason.english()
+    ).into()
 }
 
-fn admit(parent: &Session, run: &str, action: &Action) -> Result<Session, String> {
+fn admit(parent: &Session, run: &str, action: &Action) -> Result<Session, Message> {
     let id = &action.attempt_id;
     let admit = Event::Admit {
         attempt_id: id.clone(),
@@ -53,16 +55,17 @@ fn admit(parent: &Session, run: &str, action: &Action) -> Result<Session, String
     };
     let (effect, branch) = probe(parent, run, &admit)?;
     if effect == Recorded {
-        check(&branch).map_err(|reason| format!("Admit({}): {reason}", action.node_id))?;
+        check(&branch)
+            .map_err(|reason| format!("Admit({}): {}", action.node_id, reason.english()))?;
     }
     if effect != Recorded
         || branch.state.pending(id)
         || branch.state.receipt(id).is_some()
         || !branch.history.last().unwrap().actions.is_empty()
     {
-        return Err(format!(
-            "expected only admission of {id}, got {effect:?} or unexpected state"
-        ));
+        return Err(
+            format!("expected only admission of {id}, got {effect:?} or unexpected state").into(),
+        );
     }
     Ok(branch)
 }
@@ -99,14 +102,14 @@ fn requests(a: &str, e: &str) -> Vec<(String, Event)> {
     ]
 }
 
-pub(in crate::simulation) fn run(run: &str, initial: Session) -> Result<Session, String> {
+pub(in crate::simulation) fn run(run: &str, initial: Session) -> Result<Session, Message> {
     let plan = &initial.plan;
     if plan.execution.max_parallel != 2 || plan.resources.get("gpu") != Some(&1) {
         return Err("expected maxParallel 2 and one gpu, got different plan limits".into());
     }
 
     let started = begin(&initial, run)?;
-    check(&started).map_err(|reason| format!("Begin: {reason}"))?;
+    check(&started).map_err(|reason| format!("Begin: {}", reason.english()))?;
     let a = original(&started, "A")?;
     let e = original(&started, "E")?;
     if started.history[0].actions.len() != 2 || a.attempt_id == e.attempt_id {
@@ -149,32 +152,34 @@ fn example(
     branch: &Session,
     owners: &[(&str, &str)],
     a: &str,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let (_, _, expected) = EXAMPLES.iter().find(|(p, _, _)| *p == path).unwrap();
     if !owners.iter().map(|(node, _)| node).eq(expected.iter()) {
-        return Err(format!(
-            "required example: expected owners {expected:?}, got {owners:?}"
-        ));
+        return Err(
+            format!("required example: expected owners {expected:?}, got {owners:?}").into(),
+        );
     }
     for &(node, id) in owners {
         if matches!(node, "B" | "F") && !branch.state.pending(id) {
             return Err(format!(
                 "required example: expected reservation for {id}, got no pending attempt"
-            ));
+            )
+            .into());
         }
     }
     if path == ["Cancel", RELEASED, DONE_E] && !matches!(branch.state.result(), Status::Cancelled) {
         return Err(format!(
             "required example: expected cancelled run, got {}",
             branch.state.result().label()
-        ));
+        )
+        .into());
     }
     if *path == REPORT[..3]
         && (!parent.state.requests().is_empty() || !retry_question(branch, "A", a))
     {
         return Err(format!(
             "required example: expected a new retry question for {a} on release, got different questions"
-        ));
+        ).into());
     }
     if path == REPORT
         && (branch.state.requests() != parent.state.requests()
@@ -187,14 +192,14 @@ fn example(
     {
         return Err(format!(
             "required example: expected the same open question and no retry of {a}, got a changed question or assignment"
-        ));
+        ).into());
     }
     Ok(())
 }
 
 // A reservation is live from Start. Only committed evidence for that same
 // attempt releases it, before any new assignments in the decision.
-fn check(branch: &Session) -> Result<Vec<(&str, &str)>, String> {
+fn check(branch: &Session) -> Result<Vec<(&str, &str)>, Message> {
     let mut owners = Vec::<(&str, &str)>::new();
     let mut mode = Mode::Normal;
     for record in &branch.history {
@@ -223,7 +228,7 @@ fn check(branch: &Session) -> Result<Vec<(&str, &str)>, String> {
                     mode.label(),
                     action.attempt_id,
                     branch.plan.nodes[&action.node_id].resources
-                ));
+                ).into());
             }
             owners.push((&action.node_id, &action.attempt_id));
         }
@@ -241,7 +246,8 @@ fn check(branch: &Session) -> Result<Vec<(&str, &str)>, String> {
     if owners != held {
         return Err(format!(
             "INV-013: expected slot and gpu reservations from journal {owners:?}, got {held:?}"
-        ));
+        )
+        .into());
     }
 
     let limit = branch.plan.execution.max_parallel;
@@ -249,7 +255,8 @@ fn check(branch: &Session) -> Result<Vec<(&str, &str)>, String> {
         return Err(format!(
             "INV-011: expected at most maxParallel {limit} slots, got {} owners {owners:?}",
             owners.len()
-        ));
+        )
+        .into());
     }
 
     let gpu: Vec<_> = owners
@@ -258,9 +265,7 @@ fn check(branch: &Session) -> Result<Vec<(&str, &str)>, String> {
         .map(|(_, id)| *id)
         .collect();
     if gpu.len() > 1 {
-        return Err(format!(
-            "INV-012: expected at most one gpu owner, got {gpu:?}"
-        ));
+        return Err(format!("INV-012: expected at most one gpu owner, got {gpu:?}").into());
     }
 
     let last = branch.history.last().unwrap();
@@ -277,7 +282,7 @@ fn check(branch: &Session) -> Result<Vec<(&str, &str)>, String> {
         return Err(format!(
             "INV-015: expected {limit} occupied slots and one gpu owner, got {} slots {owners:?}, gpu {gpu:?} (assignments {attempts:?})",
             owners.len()
-        ));
+        ).into());
     }
     Ok(owners)
 }

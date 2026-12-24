@@ -7,9 +7,10 @@ use std::path::Path;
 
 use serde_json::json;
 
-use common::{Sandbox, validate};
+use common::{Sandbox, russian, validate};
 
 const PLAN: &[&str] = &["plan", "--workflow", "graph"];
+const PLAN_CHECKS: &[&str] = &["plan", "--workflow", "checks"];
 
 fn requests() {
     let dir = Sandbox::new();
@@ -159,7 +160,7 @@ fn requests() {
             &format!("get {topic}"),
         );
         let list = dir.start(&["get", topic]).wait(0);
-        let hint = list.split("Карточка → ap ").nth(1).unwrap();
+        let hint = list.split("Card → ap ").nth(1).unwrap();
         dir.start(&hint.split_whitespace().collect::<Vec<_>>())
             .wait(0);
     }
@@ -183,12 +184,54 @@ fn requests() {
     );
 }
 
+// A second language may change only the words for a person.
+fn languages() {
+    let mut dir = Sandbox::new();
+    dir.copy("examples/checks");
+    let requests = [
+        (PLAN_CHECKS, 0),
+        (&["simulate", "--workflow", "checks"], 3),
+        (&["get", "commands"], 0),
+        (&["get", "examples", "checks"], 0),
+        (&["run", "--help"], 0),
+        (&["get", "unknown"], 2),
+        (&["plan", "--wrong"], 2),
+    ];
+    let replies = |dir: &Sandbox, json: &[&str]| {
+        requests.map(|(args, code)| dir.start(&[args, json].concat()).streams(code))
+    };
+    let (text, json) = (replies(&dir, &[]), replies(&dir, &["--json"]));
+
+    dir.language = Some("ru");
+    assert_eq!(replies(&dir, &["--json"]), json);
+    for (english, russian) in text.iter().zip(replies(&dir, &[])) {
+        assert_ne!(*english, russian);
+    }
+    let (plan, _) = dir.start(PLAN_CHECKS).streams(0);
+    let warning = "Programs may change project files and use system resources.";
+    assert!(plan.contains(&russian(warning)), "{plan}");
+    let keys: String = dir
+        .start(&["get", "watch"])
+        .wait(0)
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with('|'))
+        .collect();
+    assert!(
+        include_str!("../docs/guide.ru.md").contains(&keys) && !keys.is_empty(),
+        "update the key table of the Russian guide"
+    );
+
+    dir.language = Some("de");
+    let (_, refusal) = dir.start(PLAN_CHECKS).streams(2);
+    assert!(refusal.contains("AUTOPILOT_LANG") && refusal.contains("en or ru"));
+}
+
 fn guide() {
     let dir = Sandbox::new();
     assert!(
         dir.start(&["--help"])
             .wait(0)
-            .starts_with("Агенту — сначала autopilot get")
+            .starts_with("Agents, start with autopilot get")
     );
 
     let commands = dir.cli(&["get", "commands"], 0);
@@ -215,7 +258,7 @@ fn guide() {
         assert_eq!(page, dir.start(&["help", name]).wait(0));
         let purpose = about.as_str().unwrap();
         assert!(!purpose.is_empty() && root.contains(purpose) && page.contains(purpose));
-        assert!(!page.contains("$defs") && page.contains("Пример"));
+        assert!(!page.contains("$defs") && page.contains("Example"));
         let detail = dir.cli(&["get", name], 0);
         if matches!(name.as_str(), "watch" | "run" | "resume") {
             let keys = detail["data"]["keys"].as_str().unwrap();
@@ -329,7 +372,7 @@ fn guide() {
 
     let preview = dir.start(&["simulate", "--workflow", "checks"]).wait(3);
     assert!(preview.contains("format") && preview.contains("stdout"));
-    assert!(preview.contains("не запускались") && !preview.contains("history"));
+    assert!(preview.contains("no programs were started") && !preview.contains("history"));
 
     let scenario = dir
         .start(&["simulate", "--scenario", "checks", "--seed", "42"])
@@ -338,7 +381,7 @@ fn guide() {
     assert!(!scenario.contains("history"));
 
     let status = dir.start(&["status", "--workflow", "checks"]).wait(0);
-    assert!(status.contains("Сохранённых запусков нет"));
+    assert!(status.contains("There are no saved runs"));
 
     let project = include_str!("../examples/checks/autopilot.toml")
         .replace("/bin/echo", "tool-not-installed");
@@ -503,7 +546,7 @@ fn workflow_answers(dir: &Sandbox, workflow: &str) {
 
         let mut file = example.clone();
         file["nodes"]["left"] =
-            json!([{"response":{"status":"blocked","message":"Какой вариант?"}}]);
+            json!([{"response":{"status":"blocked","message":"Which option?"}}]);
         let question = run(&file, 3);
         assert!(question["data"]["waitingFor"].is_null());
         assert_eq!(
@@ -518,10 +561,10 @@ fn workflow_answers(dir: &Sandbox, workflow: &str) {
             .unwrap()
             .push(example["nodes"]["left"][0].clone());
         invalid(&file.to_string(), "left[1]");
-        file["nodes"]["left"][1] = json!({"answer":{"text":"Б"}});
+        file["nodes"]["left"][1] = json!({"answer":{"text":"B"}});
         let resumed = run(&file, 3);
         let waiting = &resumed["data"]["waitingFor"];
-        assert_eq!(waiting["action"]["turn"]["answer"], "Б");
+        assert_eq!(waiting["action"]["turn"]["answer"], "B");
         file["nodes"]["left"]
             .as_array_mut()
             .unwrap()
@@ -566,7 +609,7 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
 
     let broken = source
         .replace("words.count", "words.coutn")
-        .replace("Экспортировать эту редакцию отчёта?", "private-neighbour");
+        .replace("Export this version of the report?", "private-neighbour");
     dir.write(path, &broken);
     let error = dir.cli(&plan, 2);
     let diagnostic = &error["error"]["diagnostic"];
@@ -631,13 +674,13 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
 
     fs::create_dir_all(dir.root.path().join("inbox")).unwrap();
     let empty = dir.start(&["available"]).wait(0);
-    assert!(empty.contains("notes") && empty.contains("список пуст"));
+    assert!(empty.contains("notes") && empty.contains("the list is empty"));
     let key = "-day 'one'.txt";
     dir.write(&format!("inbox/{key}"), "");
     let excluded = dir.start(&["add", "--all", "--dry-run"]).wait(0);
     assert!(
         excluded.contains(key)
-            && excluded.contains("Исключено")
+            && excluded.contains("Excluded")
             && excluded.contains("ap add")
             && !excluded.contains("ap run"),
         "{excluded}"
@@ -656,18 +699,18 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
     assert!(
         preview.contains(key)
             && preview.contains("ap run")
-            && preview.contains("заново")
-            && preview.contains("запустят до записи")
+            && preview.contains("revisions again")
+            && preview.contains("starts before the write")
     );
     let added = dir.start(&["add", "--", key]).wait(0);
     assert!(
-        added.contains("Изменения записаны")
+        added.contains("The changes are written")
             && added.contains("notes/-day")
-            && !added.contains("Интеграция")
+            && !added.contains("Integration")
     );
     let removed = dir.start(&["remove", "J1"]).wait(0);
     assert!(
-        removed.contains("Снято  J1")
+        removed.contains("Removed  J1")
             && removed.contains(key)
             && removed.contains("ap add")
             && !removed.contains("ap run"),
@@ -718,7 +761,7 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
     assert!(
         replacement.contains("001-first.md")
             && replacement.contains("001-second.md")
-            && replacement.contains("обычный → исполняемый"),
+            && replacement.contains("regular → executable"),
         "{replacement}"
     );
 }
@@ -798,7 +841,7 @@ fn examples() {
             let shipped = Path::new(directory).join(path);
             let body = fs::read_to_string(shipped).unwrap();
             assert_eq!(text, &body);
-            assert!(page.contains(&format!("--- Файл {path} ---\n{body}")));
+            assert!(page.contains(&format!("--- File {path} ---\n{body}")));
             fs::create_dir_all(dir.root.path().join(path).parent().unwrap()).unwrap();
             dir.write(path, &body);
         }
@@ -850,11 +893,11 @@ fn examples() {
                     assert!(pos("left  codex") < pos("article/write  codex"));
                     assert!(pos("right  codex") < pos("article/write  codex"));
                     assert!(pos("article/write  codex") < pos("facts  codex"));
-                    assert!(pos("review  claude") < pos("approve  согласование"));
-                    assert!(pos("approve  согласование") < pos("export  external"));
+                    assert!(pos("review  claude") < pos("approve  the owner approves"));
+                    assert!(pos("approve  the owner approves") < pos("export  external"));
                     for fact in [
                         "∥ right",
-                        "объединение",
+                        "join",
                         "article/write.draft → facts.subject",
                         "maxRepairs = 1",
                         "↩ article/write",
@@ -863,14 +906,14 @@ fn examples() {
                     ] {
                         assert!(text.contains(fact), "{text}");
                     }
-                    assert_eq!(text.matches("объединение").count(), 2, "{text}");
-                    assert!(!text.contains("Собери материал"));
+                    assert_eq!(text.matches("join").count(), 2, "{text}");
+                    assert!(!text.contains("Collect material"));
                 } else if name == "conditions" {
                     assert!(
                         text.find("gate  external").unwrap() < text.find("A  external").unwrap()
                     );
                     assert!(
-                        text.contains("gate.text → A (when == «yes»)")
+                        text.contains("gate.text → A (when == “yes”)")
                             && text.contains("B → C (after)")
                     );
                 }
@@ -909,13 +952,13 @@ fn examples() {
                 prepare["data"]["permissions"]
                     .as_str()
                     .unwrap()
-                    .contains("повтор verify")
+                    .contains("repeat verify")
             );
             assert!(
                 delivery["data"]["permissions"]
                     .as_str()
                     .unwrap()
-                    .contains("журнал запуска")
+                    .contains("run journal")
             );
             assert!(!delivery.to_string().contains("project.report"));
         }
@@ -991,7 +1034,7 @@ fn queue_guide() {
     }
     assert_eq!(
         get("workflows", "implement")["example"],
-        "autopilot add СПЕКА --workflow implement --dry-run"
+        "autopilot add SPEC --workflow implement --dry-run"
     );
     assert!(
         get("workflows", "develop")["example"]
@@ -1017,7 +1060,7 @@ fn queue_guide() {
     dir.write("workflows/wrap.toml","version=1\ninputs=['spec']\noutputs.commit={from='inner.commit'}\n[[nodes]]\nid='inner'\nuses='wrapped@1'\ninputs.spec={from='input.spec'}");
     assert_eq!(
         get("workflows", "wrap")["example"],
-        "autopilot add СПЕКА --workflow wrap --dry-run"
+        "autopilot add SPEC --workflow wrap --dry-run"
     );
     let source = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
     dir.write(
@@ -1099,7 +1142,7 @@ fn schemas() {
         }
         dir
     };
-    let review = example("#### Дополнительные аргументы агента", "review");
+    let review = example("#### Extra agent arguments", "review");
     let card = review.cli(&["get", "operations", "review@1"], 0);
     validate(
         &review.cli(&["get", "get"], 0)["data"]["resultSchema"],
@@ -1126,7 +1169,7 @@ fn schemas() {
 
     for (heading, name, executor, model) in [
         (
-            "#### Модель и уровень рассуждения",
+            "#### Model and reasoning effort",
             "reviews",
             "codex",
             "gpt-5.4",
@@ -1326,7 +1369,7 @@ fn agent_settings() {
         "-print-timeout",
         "--opt=--model",
         r#"{"key":"--prompt"}"#,
-        "два слова",
+        "zwei Wörter",
         "",
         "</summary>&\n\t\u{1b}\u{7f}\u{202e}"
     ]);
@@ -1355,14 +1398,14 @@ fn agent_settings() {
             args
         );
         if command != card {
-            assert!(text.contains("расширять полномочия"), "{text}");
+            assert!(text.contains("widen the agent's permissions"), "{text}");
         }
     }
     dir.write("workflows/graph.toml", &format!("{graph}\nargs=[]"));
     for command in [PLAN, &graph_view] {
         let text = dir.start(command).wait(0);
         assert!(
-            text.contains("args = []") && !text.contains("расширять полномочия"),
+            text.contains("args = []") && !text.contains("widen the agent's permissions"),
             "{text}"
         );
     }
@@ -1418,8 +1461,7 @@ kind='approval'
     );
     for view in [PLAN, &["plan", "--workflow", "graph", "--graph"]] {
         let text = dir.start(view).wait(0);
-        for word in ["retry отключён", "transient", "60 с", "внешние эффекты"]
-        {
+        for word in ["retry is off", "transient", "60 s", "external effects"] {
             assert!(text.contains(word), "{text}");
         }
     }
@@ -1471,7 +1513,7 @@ kind='approval'
         }
     }
     for (limit, hint) in [
-        (0, "удалите"),
+        (0, "remove the field"),
         (7, r#"retry = { limit = 7, on = ["unstarted"] }"#),
     ] {
         dir.write(
@@ -2075,7 +2117,7 @@ fn generated_toml() {
     let dir = Sandbox::new();
     dir.write(
         "autopilot.toml",
-        &PROJECT.replace("inputs.arg", "inputs.'тема'"),
+        &PROJECT.replace("inputs.arg", "inputs.'thème'"),
     );
     let operation = dir.cli(&["get", "operations", "probe@1"], 0);
     let example = operation["data"]["example"].as_str().unwrap();
@@ -2789,10 +2831,10 @@ fn scenarios() {
     invariants(scenarios);
     let page = dir.start(&["simulate", "--help"]).wait(0);
     let listed: Vec<_> = page
-        .split_once("Сценарии (--scenario)")
+        .split_once("Scenarios (--scenario)")
         .unwrap()
         .1
-        .split_once("Подробнее")
+        .split_once("More — ")
         .unwrap()
         .0
         .split_whitespace()
@@ -2900,7 +2942,7 @@ fn scenarios() {
                         let reason = report["data"]["state"]["nodes"]["A/verify"]["reason"]
                             .as_str()
                             .unwrap();
-                        assert!(reason.contains("кодом 1") && !reason.contains("Some("));
+                        assert!(reason.contains("code 1") && !reason.contains("Some("));
                     }
 
                     scenario(name, 43, 0);
@@ -2940,6 +2982,7 @@ fn scenarios() {
 fn main() {
     requests();
     guide();
+    languages();
     schemas();
     examples();
     queue_guide();
@@ -3101,7 +3144,7 @@ fn review_plans() {
             "check = true\nwhen={from='review.accepted',eq=true}",
         ),
         graph.replace(
-            "inputs.question = { value = \"Разрешить экспорт этой редакции?\" }",
+            "inputs.question = { value = \"Allow this version to be exported?\" }",
             "",
         ),
         graph.replace(
@@ -3184,11 +3227,11 @@ fn review_plans() {
             "↩ article/write",
             "maxRepairs = 1",
             "facts ∥ review → recheck",
-            "условная проверка",
+            "conditional check",
             "when.nonEmpty",
-            "пропуск без выходов",
+            "a skip without outputs",
             "recheck → approve",
-            "согласование версии владельцем",
+            "the owner approves a version",
             "approve → export",
         ] {
             assert!(text.contains(marker), "{marker} in {text}");
@@ -3197,8 +3240,8 @@ fn review_plans() {
     for args in [&plan[..], &["plan", "--workflow", "article", "--graph"][..]] {
         let text = dir.start(args).wait(0);
         for marker in [
-            "условная проверка",
-            "обязательная проверка",
+            "conditional check",
+            "required check",
             "when.nonEmpty",
             "rejections [facts, review]",
         ] {
@@ -3517,7 +3560,7 @@ elsif($args!~/diff|ls-files/){die $args}
     assert!(
         text.contains("invalidResponse")
             && text.contains("Resolve")
-            && text.contains("внешние эффекты"),
+            && text.contains("external effects"),
         "{text}"
     );
     assert_eq!(dir.cli(&["queue"], 0), queue);
@@ -3618,7 +3661,11 @@ id="audit""#)
             .replace("['--custom']", "[]")
             .replace("effort='high'", "effort='high'\nargs=[]"),
     );
-    assert!(!dir.start(&add).wait(0).contains("расширять полномочия"));
+    assert!(
+        !dir.start(&add)
+            .wait(0)
+            .contains("widen the agent's permissions")
+    );
     dir.write(heavy, &workflow);
     dir.write("autopilot.toml", &project);
     let listing = dir.cli(&["available"], 0);
@@ -3628,12 +3675,12 @@ id="audit""#)
     );
     let choices = dir.start(&["available"]).wait(0);
     assert!(
-        choices.contains("Доступно 4 · назначено 0 · препятствия или изменения 1")
+        choices.contains("Available 4 · assigned 0 · obstacles or changes 1")
             && choices.contains("refs/heads/main")
             && choices.contains("UTF-8")
             && choices
                 .lines()
-                .any(|l| l.starts_with("099") && l.contains("Препятствие"))
+                .any(|l| l.starts_with("099") && l.contains("Obstacle"))
             && !choices.contains("# 001"),
         "{choices}"
     );
@@ -3663,11 +3710,11 @@ id="audit""#)
     for part in [
         "refs/heads/main",
         "0 → 4",
-        "расширять полномочия",
+        "widen the agent's permissions",
         "J1",
         "001",
         "task",
-        "не записаны",
+        "not written",
         "--json",
     ] {
         assert!(text.contains(part), "{text}");
@@ -3697,7 +3744,7 @@ id="audit""#)
     let before = dir.cli(&["queue"], 0);
     let choices = dir.start(&["available"]).wait(0);
     assert!(
-        choices.contains("Доступно 0 · назначено 4 · препятствия или изменения 1")
+        choices.contains("Available 0 · assigned 4 · obstacles or changes 1")
             && choices
                 .lines()
                 .any(|l| l.starts_with("001") && l.contains("J1") && l.contains("implement")),
@@ -3705,11 +3752,11 @@ id="audit""#)
     );
     let same = dir.start(&["add", "001"]).wait(0);
     assert!(
-        same.contains("Без изменений")
+        same.contains("No changes")
             && same.contains("ap plan")
             && same.contains("J1 · specs/001")
             && same.contains("ap run")
-            && !same.contains("сразу выдать")
+            && !same.contains("may dispatch")
     );
     let replacement = dir
         .start(&[
@@ -3722,17 +3769,19 @@ id="audit""#)
         ])
         .wait(0);
     assert!(
-        replacement.lines().any(|line| line.starts_with("Замена")
-            && line.contains("J1")
-            && line.contains("0 → 1"))
+        replacement
+            .lines()
+            .any(|line| line.starts_with("Replacement")
+                && line.contains("J1")
+                && line.contains("0 → 1"))
             && replacement.contains("implement → implement-heavy"),
         "{replacement}"
     );
-    assert!(replacement.contains("расширять полномочия"));
+    assert!(replacement.contains("widen the agent's permissions"));
     let (_, refusal) = dir
         .start(&["add", "001", "--replace", "--after", "J1"])
         .streams(2);
-    assert!(refusal.contains("отклонено"));
+    assert!(refusal.contains("rejected"));
     let report = dir
         .start(&[
             "add",
@@ -3746,13 +3795,13 @@ id="audit""#)
         ])
         .wait(0);
     assert!(
-        report.contains("После")
+        report.contains("After")
             && report
                 .lines()
-                .any(|line| line.contains("вручную") && line.ends_with("J1")),
+                .any(|line| line.contains("manual") && line.ends_with("J1")),
         "{report}"
     );
-    assert!(!report.contains("расширять полномочия"));
+    assert!(!report.contains("widen the agent's permissions"));
     assert_eq!(dir.cli(&["queue"], 0), before);
     let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);
     assert_eq!(err["error"]["code"], "invalid_request");
@@ -3784,7 +3833,7 @@ id="audit""#)
     assert!(text.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
     assert_eq!(dir.start(&["watch"]).wait(0), text);
     let queue = dir.start(&["queue"]).wait(0);
-    assert!(queue.contains("J4") && queue.contains("Приоритет") && !queue.contains("Ожидание"));
+    assert!(queue.contains("J4") && queue.contains("Priority") && !queue.contains("Waiting"));
     for command in ["events", "watch"] {
         assert!(
             dir.start(&[command, "--since", &cursor, "--json"])
@@ -3820,20 +3869,18 @@ id="audit""#)
         let view = dir.start(args).wait(0);
         for fact in [
             "M1-1/audit",
-            "Барьер аудита M1-1",
-            "приоритет 4",
+            "Audit barrier M1-1",
+            "priority 4",
             "J1 → J2 → J3 → J4",
             "npm ci",
             "vp run verify",
-            "Повтор verify на коммите кандидата",
-            "Приёмка в результат запуска",
+            "Verify again on the candidate commit",
+            "Acceptance into the run result",
         ] {
             assert!(view.contains(fact), "{fact}");
         }
-        assert!(
-            view.find("J4/deliver  локально").unwrap() < view.find("M1-1/audit  codex").unwrap()
-        );
-        assert!(!view.contains("instruction") && !view.contains("## Критерии"));
+        assert!(view.find("J4/deliver  local").unwrap() < view.find("M1-1/audit  codex").unwrap());
+        assert!(!view.contains("instruction") && !view.contains("## Acceptance"));
     }
     assert!(
         dir.cli(
@@ -3871,10 +3918,10 @@ id="audit""#)
         let text = dir.start(args).wait(0);
         let line = text
             .lines()
-            .find(|l| l.contains("J1/candidate  локально"))
+            .find(|l| l.contains("J1/candidate  local"))
             .unwrap();
         assert!(
-            line.contains("возможное исправление интеграции")
+            line.contains("a possible integration fix")
                 && line.contains("codex")
                 && line.contains("model = custom")
                 && line.contains("effort = deep")
@@ -3884,7 +3931,7 @@ id="audit""#)
         assert!(!text.contains("model = resolver"));
     }
     let graph = dir.start(&["plan", "--graph"]).wait(0);
-    assert!(graph.find("J2/deliver  локально").unwrap() < graph.find("J1  процесс").unwrap());
+    assert!(graph.find("J2/deliver  local").unwrap() < graph.find("J1  workflow").unwrap());
     dir.write("branch", "detached");
     dir.cli(&["add", "001"], 2);
     for command in ["status", "pause", "resume", "stop"] {

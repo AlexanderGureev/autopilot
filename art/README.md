@@ -1,25 +1,32 @@
-# Сайт Autopilot
+# The Autopilot site
 
-Из корня репозитория выполните `make landing` и откройте [127.0.0.1:8000](http://127.0.0.1:8000/). Нужен Python 3. Другой порт задаётся через `make landing PORT=8001`.
+From the root of the repository run `make landing` and open [127.0.0.1:8000](http://127.0.0.1:8000/). The Russian page is at [/ru/](http://127.0.0.1:8000/ru/). You need Python 3. To choose another port use `make landing PORT=8001`.
 
-| Что меняется | Файлы |
+| What changes | Files |
 | --- | --- |
-| Разделы, навигация, быстрый старт | [index.html](../docs/index.html), [style.css](../docs/style.css) |
-| Переписка и терминал | [chat.js](../docs/chat.js), [run.js](../docs/run.js) |
-| Камера, звук, переключатель питания | [site.js](../docs/site.js), координаты `rooms` |
-| Песочница с частью правил TOML | [workbench.js](../docs/workbench.js) |
-| Шахта, свет и механизмы | [Autopilot.blend](Autopilot.blend), [factory.js](../docs/factory.js). При смене силуэта обновите контур `workshop` |
+| Sections, navigation, quick start | [index.html](../docs/index.html), [style.css](../docs/style.css) |
+| The conversation and the terminal | [chat.js](../docs/chat.js), [run.js](../docs/run.js) |
+| The camera, the sound, the power switch | [site.js](../docs/site.js), the coordinates `rooms` |
+| The sandbox with some of the TOML rules | [workbench.js](../docs/workbench.js) |
+| Russian wording | [site.toml](../locales/ru/site.toml), words of the CLI in [messages.toml](../locales/ru/messages.toml) |
+| The shaft, the light and the machines | [Autopilot.blend](Autopilot.blend), [factory.js](../docs/factory.js). If the silhouette changes, update the outline `workshop` |
 
-## Проверка
+## Two languages
 
-- Включите уменьшение движения. В песочнице `checks` должен завершиться с `✓ Completed`. При замене первой строки на `version = 2` запуск блокируется.
-- Сверьте примеры с CLI. В `examples/checks` выполните `autopilot plan --workflow checks`. Для `implement-heavy` в примере разработки с настроенным Git используйте `autopilot add 010 --workflow implement-heavy --dry-run`. Запуск очереди идёт без `--workflow`.
-- Для статического хостинга скопируйте `docs/` и замените **в копии** `guide.md` выводом `./tools/landing --guide`. Локальный сервер и Pages делают это автоматически.
-- Pages подставляет версию последней опубликованной nightly в `#quickstart`, вывод установщика и подвал. После [публикации](../docs/release.md) проверьте в чистом HOME, что установщик и пример скачиваются по одному тегу. Ожидайте `format → test` и `✓ Completed`.
+`docs/index.html` is a template. English is written in it and in the scripts, and [pages.py](../tools/pages.py) builds a static page for each language. A phrase is `{{Get started}}` in the page and `tr('Queued')` in a script. The demos repeat the CLI, so their words come from the same catalogue.
 
-## Графика
+- After a change run `./tools/landing --check`. It finds a phrase without a translation and a translation that nobody uses.
+- For static hosting run `./tools/landing --build DIRECTORY`. Pages does the same with the version of the latest stable release and whole addresses.
 
-Рендер света из Blender 5.2 и упаковка фона из корня проекта требуют Blender и cwebp.
+## Checking
+
+- Turn on reduced motion. In the sandbox `checks` has to end with `✓ Completed`. If you change the first line to `version = 2`, the run is blocked.
+- Compare the examples with the CLI. In `examples/checks` run `autopilot plan --workflow checks`. For `implement-heavy`, in the development example with Git set up, use `autopilot add 010 --workflow implement-heavy --dry-run`. A queue starts without `--workflow`.
+- After [publishing](../docs/release.md) check in a clean HOME that the installer and the example are downloaded by one tag. Expect `format → test` and `✓ Completed`.
+
+## Graphics
+
+Rendering the light from Blender 5.2 and packing the background from the root of the project need Blender and cwebp.
 
 ```sh
 mkdir -p target
@@ -27,9 +34,10 @@ blender --background --factory-startup art/Autopilot.blend -o "$PWD/target/shaft
 cwebp -q 95 -m 6 -sharp_yuv target/shaft-0001.png -o docs/assets/shaft.webp
 ```
 
-- `hero-bg.jpg` — статичный фон без JavaScript. `og.jpg` — снимок первого экрана 1200 × 630. Pages подставляет абсолютный URL.
-- Для шапки README запустите `python3 -m http.server --bind 127.0.0.1 -d . 8001` из корня. Откройте [banner.html](http://127.0.0.1:8001/art/banner.html?t=3.1). Параметр `t` выбирает кадр в секундах. Снимите `.banner` размером 1280 × 480 с прозрачным фоном при `deviceScaleFactor: 2`. Сверьте заголовок с сайтом.
+- `hero-bg.jpg` is the static background without JavaScript. `og-en.jpg` and `og-ru.jpg` are pictures of the first screen, 1200 × 630.
+- For the header of a README start `make landing` and open [banner.html](http://127.0.0.1:8000/banner.html?t=3.1) or [ru/banner.html](http://127.0.0.1:8000/ru/banner.html?t=3.1). The parameter `t` chooses the frame in seconds. Take a picture of `.banner`, 1280 × 480, with a transparent background and `deviceScaleFactor: 2`. Compare the heading with the site.
 
 ```sh
 cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv banner.png -o docs/assets/banner.webp
+cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv banner.ru.png -o docs/assets/banner.ru.webp
 ```

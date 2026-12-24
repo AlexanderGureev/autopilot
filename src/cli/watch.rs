@@ -24,6 +24,8 @@ use signal_hook::{consts::signal::*, iterator::Signals};
 use super::{Command, Control, Failure};
 use crate::app::control::{Change, Host, Operator, Reader, Reply, Request, RetryProposal};
 use crate::app::{Monitor, Names, Session, activity::Open};
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 use graph::Graph;
 use paint::Canvas;
 
@@ -66,6 +68,7 @@ pub(super) fn observed(
 // Run shows the preflight plan. Resume starts on the reconciled session.
 // Opening the screen only once is essential after q.
 pub(super) fn launch<'a>(
+    locale: &'a Locale,
     machine: bool,
     mut apply: impl FnMut(&str, Change, usize) -> Result<Reply, Failure> + 'a,
     open: Open,
@@ -86,7 +89,7 @@ pub(super) fn launch<'a>(
                 } else {
                     Mode::Run
                 };
-                match Screen::open(mode, open) {
+                match Screen::open(locale, mode, open) {
                     Ok(mut view) => {
                         if let Some(step) = selected.take() {
                             view.ui.selected = step;
@@ -95,10 +98,10 @@ pub(super) fn launch<'a>(
                         }
                         screen = Some(view);
                     }
-                    Err(e) => report(&format!("Autopilot · {}\n", e.message)),
+                    Err(e) => report(&format!("Autopilot · {}\n", locale.text(&e.message))),
                 }
             } else if !s.state.begun() {
-                crate::app::diagnostic(super::plan::render(&s.plan, false));
+                crate::app::diagnostic(super::plan::render(locale, &s.plan, false));
             }
         }
 
@@ -118,9 +121,10 @@ pub(super) fn launch<'a>(
             let mut rows = view.ui.result_rows(s, view.canvas());
             // A final answer can close the graph before the next repaint.
             if view.last.is_none()
-                && let Some(Message::Answer(request)) = &view.ui.message
+                && let Some(Note::Answer(request)) = &view.ui.message
             {
                 rows.push(super::answer(
+                    locale,
                     request,
                     id,
                     s.answer_result(true, request),
@@ -143,12 +147,16 @@ pub(super) fn launch<'a>(
                 drop(screen.take());
                 match detach(id) {
                     Ok(()) => monitor = Monitor::Background,
-                    Err(e) => report(&format!("Не удалось перейти в фон · {e}\n")),
+                    Err(e) => {
+                        let error = Message::from(e);
+                        let text = tr!(locale, "Could not detach · {error}", error);
+                        report(&format!("{text}\n"));
+                    }
                 }
             }
             Err(e) => {
                 drop(screen.take());
-                report(&format!("Autopilot · {}\n", e.message));
+                report(&format!("Autopilot · {}\n", locale.text(&e.message)));
             }
         }
         monitor
@@ -156,6 +164,7 @@ pub(super) fn launch<'a>(
 }
 
 pub(super) fn watch<H: Host>(
+    locale: &Locale,
     reader: &mut Reader<H::Database>,
     writable: bool,
     host: &H,
@@ -163,7 +172,7 @@ pub(super) fn watch<H: Host>(
     open: Open,
 ) -> Result<(), Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
-    let mut view = Screen::open(Mode::Watch, open)?;
+    let mut view = Screen::open(locale, Mode::Watch, open)?;
     view.ui.writable = writable;
     let id = reader.id.clone();
 
@@ -184,20 +193,20 @@ pub(super) fn watch<H: Host>(
                 break;
             };
             if code == 2 {
-                ui.result(Err(Failure::request(
-                    "Проверьте обновлённое состояние и заново откройте предложение через R",
-                )));
+                ui.result(Err(Failure::request(msg!(
+                    "Check the updated state and open the proposal again with R"
+                ))));
             } else if code != 0 || !reader.refresh()? {
                 break;
             }
-            view = Screen::open(Mode::Watch, open)?;
+            view = Screen::open(locale, Mode::Watch, open)?;
             view.ui = ui;
         }
     }
     Ok(())
 }
 
-pub(super) fn confirm(text: &str) -> Result<bool, Failure> {
+pub(super) fn confirm(locale: &Locale, text: &str) -> Result<bool, Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
     let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
     let mut raw = saved.clone();
@@ -207,8 +216,10 @@ pub(super) fn confirm(text: &str) -> Result<bool, Failure> {
     let result: io::Result<bool> = (|| {
         writeln!(
             io::stdout(),
-            "{}\r\nEnter  подтвердить    Esc  отмена\r",
-            text.replace('\n', "\r\n")
+            "{}\r\nEnter  {}    Esc  {}\r",
+            text.replace('\n', "\r\n"),
+            tr!(locale, "confirm"),
+            tr!(locale, "cancel")
         )?;
         loop {
             if signals.pending().next().is_some() {
@@ -247,7 +258,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(role: Mode, open: Open) -> Result<Self, Failure> {
+    fn open(locale: &Locale, role: Mode, open: Open) -> Result<Self, Failure> {
         let driver = role != Mode::Watch;
         let terminal = terminal().map_err(io_error)?;
         let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
@@ -286,6 +297,7 @@ impl Screen {
             saved,
             open,
             ui: Browser {
+                locale: locale.clone(),
                 writable: driver,
                 role,
                 follow: true,
@@ -531,13 +543,14 @@ enum Escape {
     Sequence,
 }
 
-enum Message {
+enum Note {
     Answer(String),
     Info(String),
 }
 
 #[derive(Default)]
 struct Browser {
+    locale: Locale,
     writable: bool,
     role: Mode,
     takeover: Option<Vec<String>>,
@@ -555,7 +568,7 @@ struct Browser {
     scroll: usize,
     prompt: Option<Prompt>,
     line: Vec<u8>,
-    message: Option<Message>,
+    message: Option<Note>,
     escape: Escape,
 }
 
@@ -693,7 +706,8 @@ impl Browser {
 
         let answering = matches!(key, b'\r' | b'\n') && matches!(self.page, Page::Question(_));
         if !self.writable && (answering || matches!(key, b'R' | b'p' | b':' | b'a' | b'r')) {
-            self.message = Some(Message::Info("Только чтение вне каталога проекта".into()));
+            let note = tr!(self.locale, "Read only outside the project directory");
+            self.message = Some(Note::Info(note));
             return true;
         }
         if self.prompt.is_some() {
@@ -723,11 +737,11 @@ impl Browser {
                                     revision,
                                 )?
                                 else {
-                                    return Err(Failure::request("Нет предпросмотра очереди"));
+                                    return Err(Failure::request(msg!("The queue has no preview")));
                                 };
                                 add.confirmation = change.confirmation().map(str::to_owned);
                                 self.page = Page::Preview(
-                                    super::changes::revision(&change),
+                                    super::changes::revision(&self.locale, &change),
                                     Box::new(add),
                                     revision,
                                 );
@@ -916,19 +930,21 @@ impl Browser {
             Ok(Reply::Answer(request, _)) => {
                 self.back();
                 self.follow = true;
-                Some(Message::Answer(request))
+                Some(Note::Answer(request))
             }
-            Ok(Reply::Edited(change)) => Some(Message::Info(format!(
-                "Очередь обновлена · версия {}",
-                change.after().revision
+            Ok(Reply::Edited(change)) => Some(Note::Info(tr!(
+                self.locale,
+                "The queue is updated · version {n}",
+                n = change.after().revision
             ))),
             Ok(_) => None,
             Err(e) if e.code == "stale_request" && matches!(self.page, Page::Question(Some(_))) => {
-                Some(Message::Info(e.message))
+                Some(Note::Info(self.locale.text(&e.message)))
             }
             Err(e) => {
                 self.scroll = 0;
-                self.page = Page::Error(format!("{} · {}", e.code, e.message));
+                let text = self.locale.text(&e.message);
+                self.page = Page::Error(format!("{} · {text}", e.code));
                 None
             }
         };
@@ -972,12 +988,13 @@ impl Browser {
         s: &Session,
         id: &str,
     ) -> Result<(Change, usize), Failure> {
-        let args = shlex::split(line).ok_or_else(|| Failure::request("Незакрытая кавычка"))?;
+        let args =
+            shlex::split(line).ok_or_else(|| Failure::request(msg!("A quote is not closed")))?;
         let mut argv: Vec<_> = std::iter::once("autopilot".into())
             .chain(args.into_iter().map(std::ffi::OsString::from))
             .collect();
         // The prompt accepts changes and answers only. It has no simulation menu.
-        let mut cmd = super::help::parse(&mut argv, &[])
+        let mut cmd = super::help::parse(&self.locale, &mut argv, &[])
             .map_err(|e| Failure::syntax(line.split_whitespace().next().unwrap_or(""), &argv, e))?
             .command;
         match &mut cmd {
@@ -998,13 +1015,13 @@ impl Browser {
                     && decision.text.is_none()
                     && decision.file.as_deref().is_none_or(|path| path == "-")
                 {
-                    return Err(Failure::request(
-                        "Нажмите Enter для ответа или укажите --file ПУТЬ",
-                    ));
+                    return Err(Failure::request(msg!(
+                        "Press Enter to answer or give --file PATH"
+                    )));
                 }
                 *run = Some(id.into());
             }
-            _ => return Err(Failure::request("См. autopilot get watch")),
+            _ => return Err(Failure::request(msg!("See autopilot get watch"))),
         }
         Ok((cmd.change()?.1, revision))
     }

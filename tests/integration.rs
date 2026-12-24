@@ -6,6 +6,7 @@ mod terminal;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::{
@@ -15,7 +16,7 @@ use nix::{
 };
 use serde_json::{Value, json};
 
-use common::{Sandbox, validate};
+use common::{Sandbox, russian, validate};
 
 fn checks(dir: &Sandbox) {
     dir.copy("examples/checks");
@@ -24,10 +25,11 @@ fn checks(dir: &Sandbox) {
     // stdout. Both streams appear together in a first-time user's terminal.
     let (result, plan) = dir.start(&["run", "--workflow", "checks"]).streams(0);
     assert!(plan.contains("/bin/echo format") && plan.contains("/bin/echo test"));
-    assert!(plan.contains("format → test") && plan.contains("изменять файлы"));
+    assert!(plan.contains("format → test") && plan.contains("may change project files"));
     assert!(result.contains("checks") && result.contains("✓ Completed"));
     assert!(
-        result.contains("2 из 2") && result.contains("Выдано действий 2, включая служебные фазы")
+        result.contains("2 of 2")
+            && result.contains("Actions dispatched 2, service phases included")
     );
     assert!(plan.lines().count() + result.lines().count() <= 10);
 
@@ -37,7 +39,7 @@ fn checks(dir: &Sandbox) {
 
     let status = dir.start(&["status", "--workflow", "checks"]).wait(0);
     assert_eq!(status.matches("✓ Completed").count(), 1);
-    assert!(status.contains("checks") && status.contains("2 из 2"));
+    assert!(status.contains("checks") && status.contains("2 of 2"));
 
     let real = dir.cli(&["run", "--workflow", "checks"], 0);
     let simulated = dir.cli(&["simulate", "--scenario", "checks"], 0);
@@ -353,39 +355,71 @@ fn main() {
         agents(&Sandbox::new());
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("series") {
+        series();
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("delivery") {
+        deliveries();
+        delivery::crash(&Sandbox::new());
+        return;
+    }
+
+    // Suites mostly wait for real processes and share no project or HOME.
+    // The longest ones start first, at most one per available core.
+    let suites: [fn(); 8] = [
+        || pinned(&Sandbox::new()),
+        managed,
+        deliveries,
+        || python("tests/specs.py"),
+        processes,
+        || python("tests/examples.py"),
+        || python("tests/documents.py"),
+        || sqlite(&Sandbox::new()),
+    ];
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(suites.len()) {
+            scope.spawn(|| {
+                while let Some(suite) = suites.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    suite();
+                }
+            });
+        }
+    });
+
+    println!("Integration OK (child processes, SQLite recovery, Git worktrees)");
+}
+
+fn series() {
     delivery::invalid_log(&Sandbox::new());
     delivery::retention();
     delivery::conflicts();
-    if std::env::args().nth(1).as_deref() == Some("series") {
-        return;
-    }
+}
+
+fn deliveries() {
+    series();
     delivery::repro(&Sandbox::new());
     delivery::preflight(&Sandbox::new());
     delivery::protected_checkout(&Sandbox::new());
     delivery::route(&Sandbox::new());
     delivery::retry_preview(&Sandbox::new());
-    if std::env::args().nth(1).as_deref() == Some("delivery") {
-        delivery::crash(&Sandbox::new());
-        return;
-    }
-    // Simulation cannot observe real filter invocation, child writes, file
-    // identity, or a writer killed between document publication and SQLite.
-    // Checkout conversion and substitution between prepare and the first
-    // path consumer can only be observed in the real assigned worktree.
-    for suite in ["tests/documents.py", "tests/specs.py", "tests/examples.py"] {
-        let status = std::process::Command::new("python3")
-            .args(["-I", suite, env!("CARGO_BIN_EXE_autopilot")])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{suite}: {status}");
-    }
-    pinned(&Sandbox::new());
-    processes();
-    sqlite(&Sandbox::new());
+}
 
-    println!("Integration OK (child processes, SQLite recovery, Git worktrees)");
+// Simulation cannot observe real filter invocation, child writes, file
+// identity, or a writer killed between document publication and SQLite.
+// Checkout conversion and substitution between prepare and the first
+// path consumer can only be observed in the real assigned worktree.
+fn python(suite: &str) {
+    let status = std::process::Command::new("python3")
+        .args(["-I", suite, env!("CARGO_BIN_EXE_autopilot")])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{suite}: {status}");
 }
 
 // Only real binaries can exercise exec, inherited locks and incompatible
@@ -427,6 +461,7 @@ fn terminals() {
     observation::flags(&Sandbox::new());
     observation::streams(&Sandbox::new());
     terminal::interactive(&Sandbox::new());
+    terminal::language(Sandbox::new());
     terminal::background(&Sandbox::new());
     terminal::backpressure(&Sandbox::new());
     terminal::streams(&Sandbox::new());
@@ -439,7 +474,6 @@ fn processes() {
     stalled_terminal(&Sandbox::new());
     controls();
     article(&Sandbox::new());
-    managed();
 }
 
 fn managed() {
@@ -487,9 +521,16 @@ fn release(dir: &Sandbox) {
 // The engine cannot observe a shell continuing in the caller's project after a
 // failed download. Exercise the same plain text that the landing page copies.
 fn quickstart(dir: &Sandbox) {
-    let (_, html) = include_str!("../docs/index.html")
-        .split_once("<kbd id=\"quickstart\">")
+    let site = dir.home.path().join("site");
+    let status = std::process::Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/landing"))
+        .arg("--build")
+        .arg(&site)
+        .status()
         .unwrap();
+    assert!(status.success(), "{status}");
+    let html = fs::read_to_string(site.join("index.html")).unwrap();
+    let (_, html) = html.split_once("<kbd id=\"quickstart\">").unwrap();
     let (commands, _) = html.split_once("</kbd>").unwrap();
 
     dir.copy("examples/checks");
@@ -590,7 +631,7 @@ args=["--extra", "claude only"]
     assert!(
         pending.contains("? Needs attention")
             && pending.contains(&format!("ap inbox --run {id}"))
-            && pending.contains("Открытых вопросов: 2")
+            && pending.contains("Open questions: 2")
     );
     assert!(pending.contains(id) && !pending.contains("history"));
     for modified in [
@@ -636,7 +677,7 @@ args=["--extra", "claude only"]
             terminal::after_peer(prior_watch.take().unwrap(), id);
         }
         let confirmation = dir.start(&args).wait(0);
-        assert!(confirmation.contains(&format!("Ответ {request} записан.")));
+        assert!(confirmation.contains(&format!("Answer {request} is recorded.")));
         assert_eq!(
             confirmation.contains(&format!("ap inbox --run {id}")),
             partial
@@ -667,8 +708,8 @@ args=["--extra", "claude only"]
             assert!(text.contains(&format!("1:one:{n}")));
         }
         if scope == "one" {
-            assert!(text.contains("Исполнитель последней выдачи 1:one:3    codex"));
-            assert!(text.contains("Выдано действий 3"));
+            assert!(text.contains("Executor of the last dispatch 1:one:3    codex"));
+            assert!(text.contains("Actions dispatched 3"));
             assert_eq!(text.matches("--attempt").count(), 1);
             assert!(text.contains(&format!("inspect --run {id} --attempt 1:one:3")));
         }
@@ -727,7 +768,7 @@ args=["--extra", "claude only"]
                     }
                     let v = dir.start(&args).wait(0);
                     assert!(
-                        v.contains("Служебная диагностика агента скрыта")
+                        v.contains("Internal agent diagnostics are hidden")
                             && !v.contains("hidden-after-lost"),
                         "{cmd} {key} {v}"
                     );
@@ -1872,7 +1913,7 @@ fn invalid_agy(dir: &Sandbox) {
         .unwrap()["line"]
         .as_str()
         .unwrap();
-    assert!(message.len() <= 32 * 1024 && message.ends_with("[усечено]"));
+    assert!(message.len() <= 32 * 1024 && message.ends_with("[truncated]"));
     assert!(message.contains("inside-record"));
     terminal::long_message(dir, id);
 }
@@ -1954,7 +1995,7 @@ inputs.summary={type="object"}
     assert_eq!(rows.last().unwrap()["attemptId"], "1:review:2");
     assert_eq!(rows.iter().filter(|r| r["kind"] == "stderr").count(), 1);
     let text = dir.start(&["logs", "review", "--tail", "1"]).wait(0);
-    assert!(text.find("История попытки").unwrap() < text.find("review version B").unwrap());
+    assert!(text.find("Attempt history").unwrap() < text.find("review version B").unwrap());
     let q = status["attention"][0]["requestId"].as_str().unwrap();
     let request = dir.cli(&["show", q], 0);
     assert_eq!(request["data"]["kind"], "approval");
@@ -2397,14 +2438,14 @@ sleep 120 unless -e "ok";
             "--json",
         ])
         .wait(0);
-    assert!(trail.contains("before crash") && trail.contains("сверка"));
+    assert!(trail.contains("before crash") && trail.contains("reconciliation"));
     let paused = dir.cli(&["pause"], 0);
     assert_eq!(idle["data"]["executors"][0]["durationMs"], 0);
     assert!(paused["data"]["executors"].as_array().unwrap().is_empty());
     assert_eq!(paused["data"]["unknown"]["one"], "1:one:1");
     let unknown = dir.cli(&["logs", "one", "--run", id], 0);
-    assert!(unknown.to_string().contains("Исход неизвестен"));
-    assert!(!unknown.to_string().contains("Ошибка исполнителя"));
+    assert!(unknown.to_string().contains("outcome is unknown"));
+    assert!(!unknown.to_string().contains("Executor error"));
     let recovered = view();
     assert_eq!(recovered["state"], "finished");
     assert_eq!(recovered["durationMs"]["status"], "unknown");
@@ -2553,7 +2594,7 @@ argv=["/bin/echo","ok"]
                 assert!(!text.contains("hidden-agent-stderr"));
                 assert!(
                     text.contains("exit 19")
-                        && text.contains("до первого сообщения")
+                        && text.contains("before its first message")
                         && text.contains(&hint),
                     "{text}"
                 );
@@ -2664,7 +2705,7 @@ retry={limit=1,delay='1s',on=['transient']}
         again["data"]["retryBlock"]
             .as_str()
             .unwrap()
-            .contains("лимит")
+            .contains("limit")
     );
     validate(
         &dir.cli(&["get", "inspect"], 0)["data"]["resultSchema"],

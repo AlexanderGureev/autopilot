@@ -1,27 +1,29 @@
 ---
 name: autopilot
-description: Помогает собрать и проверить локальный граф работ, управлять очередью разработки, наблюдать за выполнением и продолжать прерванный запуск через Autopilot.
+description: Helps build and check a local graph of work, manage the development queue, follow a run and continue an interrupted one with Autopilot.
 ---
 
-Сначала вызови `autopilot get`. Уточни команды через `ap get ИМЯ`. Если имя `ap` занято, используй `autopilot`.
+Start with `autopilot get`. Look commands up with `ap get NAME`. If the name `ap` is taken, use `autopilot`.
 
-## До запуска
+Write to the owner in their language. `AUTOPILOT_LANG=ru` switches the interface to Russian. JSON is the same in every language.
 
-- Работай только с доверенными проектами и провайдерами. Исполнители имеют права пользователя. Передавай коллегам TOML, скрипты и разрешённые входы. Сохраняй историю и ключи в частном хранилище.
-- Начни с `ap get examples`. Для примера возьми `data.files` из JSON и команды `chmod` из карточки. Для `workflows` и `operations` нужен весь проект, включая вложенные графы. Навык автора необязателен. Проверки качества задавай отдельными узлами, как в `page`.
-- Проверь `plan` или `add --dry-run`. Покажи зависимости, приоритет и порядок интеграции. Для выполнения получи поручение владельца. Ведущий может сразу выдать добавленную задачу. После старта `move` сохраняет порядок интеграции.
+## Before a run
 
-## Спеки и решения
+- Work only with trusted projects and providers. Executors have the user's rights. Give colleagues the TOML, scripts and permitted inputs. Keep the history and keys in private storage.
+- Begin with `ap get examples`. For an example take `data.files` from the JSON and the `chmod` command from its card. `workflows` and `operations` need the whole project, nested graphs included. A skill for the author is optional. Declare quality checks as separate nodes, as in `page`.
+- Check `plan` or `add --dry-run`. Show the dependencies, the priority and the integration order. To start work, get the owner's instruction. A driver may dispatch an added job at once. After the start `move` keeps the integration order.
 
-- Открой `ap get add` и `ap get examples publish`. Сверь `format = 1`, полные ID в `depends` и пункты `ownerCriteria`. Проверь `ap available` и `ap add ID --with-deps --dry-run`.
-- Для чтения в local передай `text` или `file`. Для поставки из Git передай исходный `path` обязательному автору. Сохрани постановку, соседние документы и черновики. После переноса ищи ту же пару в `archive`.
-- `completed` в кандидате означает готовность автора. Для `accept-criteria` покажи владельцу оба документа из указанного коммита, все номера и оба SHA. При новой паре запроси новое решение.
-- Открой `inbox` и `show`. Передай через `answer` только дословный ответ или явное решение владельца. Ответ видит исполнитель. Не передавай секреты, не копируй переписку в документы.
+## Specs and decisions
 
-## Продолжение и результат
+- Open `ap get add` and `ap get examples publish`. Check `format = 1`, the full IDs in `depends` and the items in `ownerCriteria`. Check `ap available` and `ap add ID --with-deps --dry-run`.
+- To read in local pass `text` or `file`. To deliver from Git pass the original `path` to the required author. Keep the assignment, the neighbouring documents and the drafts. After the move look for the same pair in `archive`.
+- `completed` in a candidate means that the author is done. For `accept-criteria` show the owner both documents from the given commit, all the item numbers and both SHAs. A new pair needs a new decision.
+- Open `inbox` and `show`. Pass to `answer` only the owner's exact words or their explicit decision. The executor sees the answer. Do not pass secrets and do not copy the conversation into documents.
 
-- Проверь `status --run ID --json`, особенно `build`, `live`, `attention` и `nextRead`. Сверь `outcome` и `decision` через `inspect --attempt`. При неизвестном исходе проверь последствия до повтора. Закрытие `watch` не останавливает работу, `wait` её не возобновляет.
-- Выданное Git-задание заменить нельзя. Для отказавшего файла local после `stop` и сверки запроси отзыв. После одобрения `replace-assignment` повтори `add --replace` до `resume`.
-- Покажи вклад из `data.delivery`, проверки, конфликты, команды diff и общий `gitResult`. При сбое экспорта после приёмки сохрани SHA и объясни повтор экспортёра.
-- Перед `clean` предупреди об удалении истории и материалов. Покажи `git branch ИМЯ ИТОГОВЫЙ_SHA` для сохранения. Владелец сам применяет результат через `git merge --ff-only ИТОГОВЫЙ_SHA` после проверки ветки, HEAD и чистоты каталога.
-- Перед несовместимым обновлением сохрани установку, сборки, состояние и деревья. Для чистого HOME следуй `docs/guide.md`.
+## Continuing and the result
+
+- Check `status --run ID --json`, above all `build`, `live`, `attention` and `nextRead`. Compare `outcome` and `decision` with `inspect --attempt`. If the outcome is unknown, check the consequences before a retry. Closing `watch` does not stop the work, and `wait` does not resume it.
+- A dispatched Git assignment cannot be replaced. For a failed local file, request a withdrawal after `stop` and a check. Once `replace-assignment` is approved, repeat `add --replace` before `resume`.
+- Show the contribution from `data.delivery`, the checks, the conflicts, the diff commands and the overall `gitResult`. If an export fails after acceptance, save the SHA and explain how to repeat the exporter.
+- Before `clean` warn that the history and materials will be deleted. Show `git branch NAME FINAL_SHA` to keep the result. The owner applies it with `git merge --ff-only FINAL_SHA` after checking the branch, HEAD and that the directory is clean.
+- Before an incompatible update save the installation, the builds, the state and the trees. For a clean HOME follow `docs/guide.md`.

@@ -3,6 +3,7 @@ use crate::app::{
     Answer, Event, Mode, ProgramStart, Record, Session, Status,
     events::{Entry, QuestionEvent},
 };
+use crate::message::Message;
 use crate::simulation::{
     documents, missing_output,
     queue::{ensure, failed},
@@ -120,7 +121,7 @@ fn requests(
     (edits + 4 + 2 * opened.len(), variants)
 }
 
-fn approved(s: &Session, run: &str, review: &Event) -> Result<Session, String> {
+fn approved(s: &Session, run: &str, review: &Event) -> Result<Session, Message> {
     let (effect, branch) = probe(s, run, review)?;
     let Some(q) = branch
         .state
@@ -128,9 +129,9 @@ fn approved(s: &Session, run: &str, review: &Event) -> Result<Session, String> {
         .values()
         .find(|q| q.replacement.is_some())
     else {
-        return Err(format!(
-            "Review: expected withdrawal question, got {effect:?} without one"
-        ));
+        return Err(
+            format!("Review: expected withdrawal question, got {effect:?} without one").into(),
+        );
     };
     let event = Event::Answer {
         request_id: q.request_id.clone(),
@@ -144,13 +145,16 @@ fn approved(s: &Session, run: &str, review: &Event) -> Result<Session, String> {
     Ok(branch)
 }
 
-pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
-    verify(&format!("{NAME}-{seed}")).map_err(|e| format!(
-        "INV-026: local first/A, Review and Revise with current and original cursor, Effect(T1), Resume, Stop, Wake, two answers per question, depth {DEPTH}: {e}"
-    ))
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
+    verify(&format!("{NAME}-{seed}")).map_err(|e| {
+        format!(
+        "INV-026: local first/A, Review and Revise with current and original cursor, Effect(T1), Resume, Stop, Wake, two answers per question, depth {DEPTH}: {}", e.english()
+        )
+        .into()
+    })
 }
 
-fn verify(run: &str) -> Result<Session, String> {
+fn verify(run: &str) -> Result<Session, Message> {
     let (root, proposal) = documents::replacement(run)?;
     let cursor = root.history.len();
     let [review, _] = proposal(cursor);
@@ -199,7 +203,7 @@ fn verify(run: &str) -> Result<Session, String> {
                         Ok(())
                     },
                 )
-                .map_err(|e| format!("after {label}: {e}"))?;
+                .map_err(|e| format!("after {label}: {}", e.english()))?;
         }
     }
     let mut report = None;
@@ -208,7 +212,7 @@ fn verify(run: &str) -> Result<Session, String> {
         let verified = frontier
             .finish()
             .and_then(|()| examples.finish(run))
-            .map_err(|e| format!("after {label}: {e}"))?;
+            .map_err(|e| format!("after {label}: {}", e.english()))?;
         if selected {
             report = Some(verified);
         }
@@ -243,7 +247,7 @@ fn check(
     event: &Event,
     effect: Effect,
     s: &Session,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     if effect == Conflict {
         return Ok(());
     }
@@ -292,7 +296,7 @@ fn check(
         _ => Recorded,
     };
     if effect != expected {
-        return Err(format!("expected {expected:?}, got {effect:?}"));
+        return Err(format!("expected {expected:?}, got {effect:?}").into());
     }
 
     if effect != Recorded {
@@ -305,7 +309,8 @@ fn check(
         return Err(format!(
             "expected J1 issue={issue}, got {} actions",
             record.actions.len()
-        ));
+        )
+        .into());
     }
     if let Event::ReviewReplacement { review, .. } = event {
         ensure(
@@ -331,7 +336,8 @@ fn check(
         return Err(format!(
             "expected withdrawal {consent:?} exclusive of retry, got {:?}",
             actual.keys().collect::<Vec<_>>()
-        ));
+        )
+        .into());
     }
 
     let replaced = replaced || matches!(event, Event::Revise { .. });
@@ -352,7 +358,7 @@ fn assignments(
     s: &Session,
     records: &[Record],
     replaced: bool,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let second = records.iter().flat_map(starts).next();
     let expected = second.or_else(|| {
         if replaced {

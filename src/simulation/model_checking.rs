@@ -13,6 +13,7 @@ use crate::app::{
     Action, Error, Event, Intent, Outcome, ProgramStart, Record, RequestKind, Session, Storage,
     protocol::request,
 };
+use crate::message::Message;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Effect {
@@ -23,7 +24,7 @@ enum Effect {
     Redundant,
 }
 
-fn probe(parent: &Session, run: &str, event: &Event) -> Result<(Effect, Session), String> {
+fn probe(parent: &Session, run: &str, event: &Event) -> Result<(Effect, Session), Message> {
     probe_at(parent, run, event, parent.history.len() as u64)
 }
 
@@ -32,11 +33,11 @@ fn probe_at(
     run: &str,
     event: &Event,
     time: u64,
-) -> Result<(Effect, Session), String> {
+) -> Result<(Effect, Session), Message> {
     probe_from(&restore(parent, run)?, run, event, time)
 }
 
-fn restore(parent: &Session, run: &str) -> Result<Session, String> {
+fn restore(parent: &Session, run: &str) -> Result<Session, Message> {
     let replay = Memory::snapshot(parent)
         .read(run)
         .map_err(|_| "expected parent replay, got a replay error")?;
@@ -51,7 +52,7 @@ fn probe_from(
     run: &str,
     event: &Event,
     time: u64,
-) -> Result<(Effect, Session), String> {
+) -> Result<(Effect, Session), Message> {
     let mut db = Memory::snapshot(parent);
     let mut branch = parent.clone();
     let result = branch.apply(&mut db.journal(), run, event.clone(), time);
@@ -69,9 +70,7 @@ fn probe_from(
         Event::Revise {revision, ..} | Event::ReviewReplacement {revision, ..} | Event::Retry {cursor:revision,..}
         if *revision != parent.history.len());
     if outdated != (effect == Effect::Conflict) {
-        return Err(format!(
-            "expected version conflict={outdated}, got {effect:?}"
-        ));
+        return Err(format!("expected version conflict={outdated}, got {effect:?}").into());
     }
 
     let expected_plan = match (effect, event) {
@@ -104,20 +103,21 @@ fn probe_from(
         || branch.state != parent.state
         || branch.receipts != parent.receipts
     {
-        return Err(format!(
-            "expected unchanged journal and state, got changes on {effect:?}"
-        ));
+        return Err(
+            format!("expected unchanged journal and state, got changes on {effect:?}").into(),
+        );
     }
     Ok((effect, branch))
 }
 
-fn begin(initial: &Session, run: &str) -> Result<Session, String> {
+fn begin(initial: &Session, run: &str) -> Result<Session, Message> {
     let (effect, session) = probe(initial, run, &Event::Begin { run_id: run.into() })?;
     if effect != Effect::Recorded {
         return Err(format!(
             "expected Begin at {} ms, got {effect:?}",
             initial.history.len()
-        ));
+        )
+        .into());
     }
     Ok(session)
 }
@@ -129,7 +129,7 @@ fn starts(record: &Record) -> impl Iterator<Item = &Action> {
     })
 }
 
-fn original<'a>(root: &'a Session, node: &str) -> Result<&'a Action, String> {
+fn original<'a>(root: &'a Session, node: &str) -> Result<&'a Action, Message> {
     let action = starts(root.history.last().ok_or("missing Begin")?)
         .find(|a| a.node_id == node)
         .ok_or_else(|| format!("expected {node} at Begin, got no assignment"))?;
@@ -139,7 +139,8 @@ fn original<'a>(root: &'a Session, node: &str) -> Result<&'a Action, String> {
         return Err(format!(
             "expected reservation, got invalid attempt {}",
             action.attempt_id
-        ));
+        )
+        .into());
     }
     Ok(action)
 }
@@ -154,7 +155,11 @@ fn retry_question(session: &Session, node: &str, id: &str) -> bool {
         })
 }
 
-fn events(sim: &mut Simulation, root: &Session, action: &Action) -> Result<(Event, Event), String> {
+fn events(
+    sim: &mut Simulation,
+    root: &Session,
+    action: &Action,
+) -> Result<(Event, Event), Message> {
     let site = site(&root.plan, action);
     let external = request(&site.workspace, &sim.run_id, action).is_some();
     let attempt = &action.attempt_id;
@@ -168,9 +173,9 @@ fn events(sim: &mut Simulation, root: &Session, action: &Action) -> Result<(Even
     } if attempt_id == attempt && outputs.contains_key("text") && diagnostics.program_start == Some(ProgramStart::Confirmed)
         && diagnostics.group_stopped == Some(true))
     {
-        return Err(format!(
-            "expected success and stopped group for {attempt}, got invalid reply"
-        ));
+        return Err(
+            format!("expected success and stopped group for {attempt}, got invalid reply").into(),
+        );
     }
     Ok((
         Event::Admit {
@@ -193,25 +198,21 @@ impl Examples<'_> {
         path: &[String],
         effect: Effect,
         branch: &Session,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Message> {
         if effect != Effect::Recorded
             && self
                 .required
                 .iter()
                 .any(|(p, _)| p.len() > path.len() && p[..path.len()] == *path)
         {
-            return Err(format!(
-                "required prefix: expected Recorded, got {effect:?}"
-            ));
+            return Err(format!("required prefix: expected Recorded, got {effect:?}").into());
         }
         let Some(index) = self.required.iter().position(|(p, _)| *p == path) else {
             return Ok(false);
         };
         let (_, expected) = self.required.remove(index);
         if expected != effect {
-            return Err(format!(
-                "required example: expected {expected:?}, got {effect:?}"
-            ));
+            return Err(format!("required example: expected {expected:?}, got {effect:?}").into());
         }
         if path == self.report {
             self.saved = Some(Memory::snapshot(branch));
@@ -219,12 +220,13 @@ impl Examples<'_> {
         Ok(true)
     }
 
-    fn finish(self, run: &str) -> Result<Session, String> {
+    fn finish(self, run: &str) -> Result<Session, Message> {
         if let Some((example, expected)) = self.required.first() {
             return Err(format!(
                 "missing required example {}: expected {expected:?}, got no probe",
                 example.join(" → ")
-            ));
+            )
+            .into());
         }
         self.saved
             .ok_or("expected report example, got no branch")?
@@ -240,8 +242,8 @@ fn explore(
     run: &str,
     limit: usize,
     requests: impl Fn(&Session) -> (usize, Vec<(String, Event)>),
-    mut check: impl FnMut(&[String], &Session, &Event, Effect, &Session) -> Result<(), String>,
-) -> Result<(), String> {
+    mut check: impl FnMut(&[String], &Session, &Event, Effect, &Session) -> Result<(), Message>,
+) -> Result<(), Message> {
     let mut frontier = Frontier::new(root, limit);
     for _ in 1..=limit {
         frontier.advance(run, 1, &requests, &mut check)?;
@@ -273,8 +275,8 @@ impl Frontier {
         run: &str,
         tick_ms: u64,
         requests: impl Fn(&Session) -> (usize, Vec<(String, Event)>),
-        mut check: impl FnMut(&[String], &Session, &Event, Effect, &Session) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut check: impl FnMut(&[String], &Session, &Event, Effect, &Session) -> Result<(), Message>,
+    ) -> Result<(), Message> {
         let depth = self.completed + 1;
         let parents = self.parents;
         let mut visited = 0;
@@ -286,7 +288,7 @@ impl Frontier {
             // Replay the common prefix once. Each child extends an independent
             // copy of that replay with its own committed decision.
             let replay = restore(&parent, run)
-                .map_err(|e| format!("after [{}]: {e}", prefix.join(" → ")))?;
+                .map_err(|e| format!("after [{}]: {}", prefix.join(" → "), e.english()))?;
             let time = parent.history.len() as u64 * tick_ms;
             let (width, variants) = requests(&parent);
             if variants.len() != width {
@@ -294,7 +296,7 @@ impl Frontier {
                     "incomplete coverage at depth {depth} after [{}]: expected {width} requests, got {}",
                     prefix.join(" → "),
                     variants.len()
-                ));
+                ).into());
             }
             expected += width;
             visited += 1;
@@ -305,12 +307,12 @@ impl Frontier {
                 {
                     return Err(format!(
                         "incomplete coverage at depth {depth}: expected distinct requests, got duplicate {label}"
-                    ));
+                    ).into());
                 }
 
                 let mut path = prefix.clone();
                 path.push(label.clone());
-                let trace = |reason: String| {
+                let trace = |reason: Message| {
                     let ids: Vec<_> = parent
                         .history
                         .iter()
@@ -330,11 +332,12 @@ impl Frontier {
                             q.revision
                         )
                     });
-                    format!(
-                        "{}: {reason} ({position}assignments [{}])",
+                    Message::from(format!(
+                        "{}: {} ({position}assignments [{}])",
                         path.join(" → "),
+                        reason.english(),
                         ids.join(", ")
-                    )
+                    ))
                 };
                 let (effect, branch) = probe_from(&replay, run, event, time).map_err(trace)?;
                 check(&path, &parent, event, effect, &branch).map_err(trace)?;
@@ -352,12 +355,14 @@ impl Frontier {
             return Err(format!(
                 "incomplete coverage at depth {depth}: expected {parents} histories, got {}",
                 visited
-            ));
+            )
+            .into());
         }
         if probes != expected {
             return Err(format!(
                 "incomplete coverage at depth {depth}: expected {expected} probes, got {probes}"
-            ));
+            )
+            .into());
         }
         self.histories = next;
         self.parents = recorded;
@@ -365,14 +370,14 @@ impl Frontier {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), String> {
+    fn finish(self) -> Result<(), Message> {
         let Self {
             completed, limit, ..
         } = self;
         if completed != limit {
-            return Err(format!(
-                "incomplete coverage: expected depth {limit}, got {completed}"
-            ));
+            return Err(
+                format!("incomplete coverage: expected depth {limit}, got {completed}").into(),
+            );
         }
         Ok(())
     }

@@ -6,6 +6,7 @@ use super::pages::{self, Item};
 use super::paint::*;
 use super::{Browser, Failure, Mode as ScreenMode, Open, Page, Prompt};
 use crate::app::{Mode, Operation, Session, Status};
+use crate::locale::tr;
 
 impl Frame<'_> {
     // The dot in the mark repeats the run state in the colours of the table.
@@ -23,18 +24,18 @@ impl Frame<'_> {
         }
     }
 
-    pub(super) fn headline(&self) -> (&'static str, &'static str, &'static str) {
+    pub(super) fn headline(&self) -> (&'static str, &'static str, String) {
         if self.queued() {
-            (MUTED, "○", "В очереди")
+            (MUTED, "○", tr!(self.locale, "Queued"))
         } else if !self.s.closed() && (!self.live || self.status.mode == Mode::Stopped) {
             // Nothing moves without a driver, whatever else the run waits for.
-            (GOLD, "Ⅱ", "Остановлен")
+            (GOLD, "Ⅱ", tr!(self.locale, "Stopped"))
         } else if self.s.answerable() && self.s.state.paused() {
-            (GOLD, "Ⅱ", "Пауза")
+            (GOLD, "Ⅱ", tr!(self.locale, "Pause"))
         } else if self.status.counts.requests > 0 {
-            (GOLD, "?", "Нужен ответ")
+            (GOLD, "?", tr!(self.locale, "An answer is needed"))
         } else {
-            progress(self.kind())
+            progress(self.locale, self.kind())
         }
     }
 
@@ -106,12 +107,12 @@ impl Frame<'_> {
             if let (Some(files), Some(added), Some(removed)) =
                 (v.files_changed, v.additions, v.deletions)
             {
-                facts.push((MUTED, format!("Файлов {files}")));
+                facts.push((MUTED, tr!(self.locale, "Files {files}", files)));
                 facts.push((GREEN, format!("+{added}")));
                 facts.push((RED, format!("−{removed}")));
             }
             if r.partial {
-                facts.push((GOLD, "Частичный результат".into()));
+                facts.push((GOLD, tr!(self.locale, "Partial result")));
             }
             return facts;
         }
@@ -125,29 +126,34 @@ impl Frame<'_> {
     // A queue is measured in tasks, a single workflow in steps. The numbers
     // always stay, the scale takes the room that is left.
     fn scale(&self, line: &mut Line, graphs: &[Graph], reserve: usize) {
-        let (inks, done, one, many) = match graphs {
+        let (inks, done, tasks) = match graphs {
             [] => return,
             [graph] => {
                 let done = self.s.step_counts(&graph.steps).ready();
-                (self.inks(&graph.steps), done, "шага", "шагов")
+                (self.inks(&graph.steps), done, false)
             }
             _ => {
                 let kinds = (0..graphs.len()).map(|i| self.task_kind(&graphs[i], i));
                 let done = kinds.clone().filter(|k| *k == Kind::Completed).count();
                 let ink = |kind| match kind {
                     Kind::Waiting => FAINT,
-                    kind => progress(kind).0,
+                    kind => progress(self.locale, kind).0,
                 };
-                (kinds.map(ink).collect(), done, "задачи", "задач")
+                (kinds.map(ink).collect(), done, true)
             }
         };
         let total = inks.len();
         if total == 0 {
-            line.put(MUTED, "Нет шагов");
+            line.put(MUTED, &tr!(self.locale, "No steps"));
             return;
         }
 
-        let count = format!(" из {total} {}", out_of(total, one, many));
+        let count = if tasks {
+            tr!(self.locale, "of {total} job" | "of {total} jobs", total)
+        } else {
+            tr!(self.locale, "of {total} step" | "of {total} steps", total)
+        };
+        let count = format!(" {count}");
         let digits = done.to_string();
         let room = line
             .left
@@ -164,7 +170,7 @@ impl Frame<'_> {
     fn inks(&self, steps: &[String]) -> Vec<&'static str> {
         let ink = |id: &String| match self.s.state.status(id) {
             None | Some(Status::Waiting | Status::Held { .. }) => FAINT,
-            _ => state(self.s, id, self.live, 0).0,
+            _ => state(self.locale, self.s, id, self.live, 0).0,
         };
         steps.iter().map(ink).collect()
     }
@@ -292,13 +298,13 @@ impl Columns {
         let mut actors = 0;
         let mut time = 0;
         for row in &graph.rows {
-            let (depth, text) = short(s, &row.id, frame.heading);
+            let (depth, text) = short(frame.locale, s, &row.id, frame.heading);
             let mut used = 2 * depth + text.width();
             if let Some(flow) = workflow(s, &row.id) {
                 used += 2 + 2 + flow.width();
             }
             name = name.max(used);
-            actors = actors.max(actor(s, &row.id, false).width());
+            actors = actors.max(actor(frame.locale, s, &row.id, false).width());
             time = time.max(frame.time(&row.id).width());
         }
 
@@ -342,7 +348,7 @@ impl Columns {
         let s = frame.s;
         let id = row.id.as_str();
         let selected = id == ui.selected;
-        let (tone, mark, status) = state(s, id, frame.live, frame.tick);
+        let (tone, mark, status) = state(frame.locale, s, id, frame.live, frame.tick);
         let busy = matches!(tone, ORANGE | GOLD | RED);
 
         let mut line = frame.canvas.line();
@@ -360,7 +366,7 @@ impl Columns {
         }
         line.spaces(2);
 
-        let (depth, name) = short(s, id, frame.heading);
+        let (depth, name) = short(frame.locale, s, id, frame.heading);
         let style = match (selected, busy) {
             (true, _) => BOLD,
             (_, true) => PLAIN,
@@ -384,7 +390,7 @@ impl Columns {
             line.cell(self.actor, |cell| {
                 if !s.plan.is_call(id) {
                     let working = (tone == ORANGE).then_some(frame.tick);
-                    actor(s, id, false).put(cell, busy, working);
+                    actor(frame.locale, s, id, false).put(cell, busy, working);
                 }
             });
         }
@@ -397,9 +403,9 @@ impl Columns {
         let repairs = frame.status.counts.repairs.get(id).copied();
         line.spaces(GAP);
         if matches!(tone, GOLD | RED) {
-            line.put(tone, status);
+            line.put(tone, &status);
         } else if let Some(n) = repairs.filter(|n| *n > 0) {
-            line.put(MUTED, &format!("доработка {n}"));
+            line.put(MUTED, &tr!(frame.locale, "repair {n}", n));
         }
         line.finish()
     }
@@ -423,13 +429,13 @@ impl Browser {
             .collect();
         let names = steps
             .iter()
-            .map(|id| label(s, id, heading).width())
+            .map(|id| label(&self.locale, s, id, heading).width())
             .max()
             .unwrap_or_default()
             .clamp(8, 32);
         let actors = steps
             .iter()
-            .map(|id| actor(s, id, false).width())
+            .map(|id| actor(&self.locale, s, id, false).width())
             .max()
             .unwrap_or_default()
             .clamp(8, 24);
@@ -444,25 +450,30 @@ impl Browser {
                 };
                 let mut line = canvas.line();
                 line.spaces(2);
-                line.put(
-                    MUTED,
-                    &format!("…  ещё {}  ·  подробнее  ", steps.len() - 6),
+                let more = tr!(
+                    self.locale,
+                    "…  {n} more  ·  details in",
+                    n = steps.len() - 6
                 );
+                line.put(MUTED, &more);
+                line.spaces(2);
                 line.put(PLAIN, &watch);
                 lines.push(line.finish());
                 break;
             }
 
-            let (color, mark, _) = state(s, id, false, 0);
+            let (color, mark, _) = state(&self.locale, s, id, false, 0);
             let mut line = canvas.line();
             line.spaces(2);
             line.put(color, mark);
             line.spaces(2);
-            line.column(names, PLAIN, &label(s, id, heading));
+            line.column(names, PLAIN, &label(&self.locale, s, id, heading));
             line.spaces(4);
-            line.cell(actors, |cell| actor(s, id, false).put(cell, false, None));
+            line.cell(actors, |cell| {
+                actor(&self.locale, s, id, false).put(cell, false, None)
+            });
             line.spaces(4);
-            line.put(MUTED, &step_time(durations.get(*id), false));
+            line.put(MUTED, &step_time(&self.locale, durations.get(*id), false));
             lines.push(line.finish().trim_end().to_owned());
         }
         if !lines.is_empty() {
@@ -537,7 +548,9 @@ impl Browser {
             open,
         );
 
+        let locale = self.locale.clone();
         let frame = Frame {
+            locale: &locale,
             s,
             canvas: c,
             live,
@@ -592,8 +605,9 @@ impl Browser {
         let mut lines = Vec::new();
         if frame.s.plan.queue.is_some() {
             let counts = frame.s.step_counts(&graph.steps);
-            let word = out_of(counts.total, "шага", "шагов");
-            let count = format!("{} из {} {word}", counts.ready(), counts.total);
+            let total = counts.total;
+            let count = tr!(frame.locale, "of {total} step" | "of {total} steps", total);
+            let count = format!("{} {count}", counts.ready());
             lines.push(frame.trail(Some(graph), None, &[(MUTED, &count)]));
             if height >= 10 {
                 lines.push(String::new());
@@ -637,7 +651,7 @@ impl Browser {
         let Some((selected, index)) = focus else {
             let mut line = c.line();
             line.spaces(2);
-            line.put(MUTED, "В графе пока нет шагов");
+            line.put(MUTED, &tr!(frame.locale, "The graph has no steps yet"));
             lines.push(line.finish());
             return lines;
         };
@@ -652,18 +666,23 @@ impl Browser {
 
         if panel > 0 {
             let id = selected.id.as_str();
-            let (tone, _, status) = state(frame.s, id, frame.live, frame.tick);
+            let (tone, _, status) = state(frame.locale, frame.s, id, frame.live, frame.tick);
             let at = graph.rows.iter().position(|r| r.id == id).unwrap() + 1;
             let place = if hidden {
-                format!("{at} из {}", graph.rows.len())
+                tr!(
+                    frame.locale,
+                    "{n} of {total}",
+                    n = at,
+                    total = graph.rows.len()
+                )
             } else {
                 String::new()
             };
             lines.push(String::new());
             lines.push(frame.rule(&place, |line| {
-                line.put(BOLD, &label(frame.s, id, frame.heading));
+                line.put(BOLD, &label(frame.locale, frame.s, id, frame.heading));
                 line.spaces(3);
-                line.put(tone, status);
+                line.put(tone, &status);
             }));
             lines.push(String::new());
             lines.extend(self.panel(frame, selected, limit));
@@ -678,7 +697,7 @@ impl Browser {
         let c = frame.canvas;
         let id = row.id.as_str();
         let definition = &s.plan.definitions[&s.plan.nodes[id].uses];
-        let (tone, ..) = state(s, id, frame.live, frame.tick);
+        let (tone, ..) = state(frame.locale, s, id, frame.live, frame.tick);
         let clip = |text: &str, style, limit| super::queue::clipped(text, style, c, limit);
 
         if s.plan.is_call(id) {
@@ -687,12 +706,13 @@ impl Browser {
                 .nodes
                 .values()
                 .filter(|n| n.parent.as_deref() == Some(id));
-            return clip(&format!("Шагов внутри: {}", inner.count()), MUTED, 1);
+            let steps = tr!(frame.locale, "Steps inside: {n}", n = inner.count());
+            return clip(&steps, MUTED, 1);
         }
 
         let mut lines = match definition.description.as_deref() {
-            Some(text) if !text.trim().is_empty() => clip(text, MUTED, 1),
-            _ => clip(&actor(s, id, true).name, MUTED, 1),
+            Some(text) if !text.trim().is_empty() => clip(frame.locale.phrase(text), MUTED, 1),
+            _ => clip(&actor(frame.locale, s, id, true).name, MUTED, 1),
         };
         let question = s
             .state
@@ -702,12 +722,9 @@ impl Browser {
         // Git reports commits and trees. They stay in ap inspect.
         let local = matches!(definition.operation, Operation::Local);
         let (style, news) = if let Some(q) = question {
-            (PLAIN, Some(q.message.clone()))
-        } else if let Some(reason) = reason(s, id) {
-            (
-                if tone == MUTED { MUTED } else { PLAIN },
-                Some(reason.to_owned()),
-            )
+            (PLAIN, Some(frame.locale.text(&q.message)))
+        } else if let Some(reason) = reason(frame.locale, s, id) {
+            (if tone == MUTED { MUTED } else { PLAIN }, Some(reason))
         } else if let Some(wait) = frame.status.waits.get(id).and_then(|w| w.first()) {
             (MUTED, Some(frame.wait_text(wait, s.plan.job(id))))
         } else if let Some(words) = frame.voices.latest(id) {
@@ -727,9 +744,10 @@ impl Browser {
         }
         if tone == ORANGE && lines.len() < height {
             for (check, text) in notes(s, id) {
-                let check = label(s, check, frame.heading);
+                let check = label(frame.locale, s, check, frame.heading);
                 let text = super::voice::headline(text).unwrap_or_default();
-                lines.extend(clip(&format!("Замечания {check}   {text}"), MUTED, 1));
+                let title = tr!(frame.locale, "Feedback of {check}", check);
+                lines.extend(clip(&format!("{title}   {text}"), MUTED, 1));
             }
             lines.truncate(height);
         }
@@ -740,22 +758,26 @@ impl Browser {
     fn notice(&self, frame: &Frame) -> Option<(&'static str, String)> {
         let s = frame.s;
         if self.role != ScreenMode::Watch && !s.state.begun() {
-            return Some((GOLD, "Программы могут изменять файлы проекта".into()));
+            return Some((GOLD, tr!(frame.locale, "Programs may change project files")));
         }
         if let Some(message) = &self.message {
             let text = match message {
-                super::Message::Answer(request) => crate::cli::answer(
+                super::Note::Answer(request) => crate::cli::answer(
+                    frame.locale,
                     request,
                     frame.run(),
                     s.answer_result(frame.live, request),
                     true,
                 ),
-                super::Message::Info(text) => text.clone(),
+                super::Note::Info(text) => text.clone(),
             };
             return Some((GOLD, text));
         }
         if !frame.writable {
-            return Some((MUTED, "Только чтение вне каталога проекта".into()));
+            return Some((
+                MUTED,
+                tr!(frame.locale, "Read only outside the project directory"),
+            ));
         }
         if frame.live || s.closed() {
             return None;
@@ -769,16 +791,20 @@ impl Browser {
             .is_some_and(verifying)
             && let Some(args) = &frame.status.advice.next_step
         {
-            return Some((GOLD, format!("После сверки → ap {}", args.join(" "))));
+            let command = format!("ap {}", args.join(" "));
+            return Some((
+                GOLD,
+                tr!(frame.locale, "After reconciling → {command}", command),
+            ));
         }
         let text = if frame.queued() {
-            "Запустить → ap run"
+            tr!(frame.locale, "Start → ap run")
         } else if frame.status.counts.requests > 0 {
-            "После ответа → ap resume"
+            tr!(frame.locale, "After the answer → ap resume")
         } else {
-            "Продолжить → ap resume"
+            tr!(frame.locale, "Continue → ap resume")
         };
-        Some((GOLD, text.into()))
+        Some((GOLD, text))
     }
 
     fn footer(&self, frame: &Frame, gap: bool) -> Vec<String> {
@@ -789,27 +815,36 @@ impl Browser {
 
         if let Some(prompt) = &self.prompt {
             let submit = if matches!(prompt, Prompt::Decision { .. }) {
-                " подтвердить   "
+                tr!(frame.locale, "confirm")
             } else {
-                " отправить   "
+                tr!(frame.locale, "send")
             };
+            let submit = format!(" {submit}   ");
+            let cancel = format!(" {}", tr!(frame.locale, "cancel"));
             let keys = [
                 (BOLD, SUBMIT.0),
-                (MUTED, submit),
+                (MUTED, submit.as_str()),
                 (BOLD, BACK.0),
-                (MUTED, " отмена"),
+                (MUTED, cancel.as_str()),
             ];
             // A narrow screen leaves more room to the answer itself.
             let shown = if c.width < 60 { 2 } else { keys.len() };
             line.sides(&keys[..shown], |line| {
                 match prompt {
-                    Prompt::Text(_) => line.put(STRONG, "Ответ  "),
+                    Prompt::Text(_) => {
+                        line.put(STRONG, &tr!(frame.locale, "Answer"));
+                        line.spaces(2);
+                    }
                     Prompt::Command(_) => line.put(STRONG, ":"),
                     Prompt::Decision {
                         approve, revision, ..
                     } => {
-                        let verb = if *approve { APPROVE.1 } else { REJECT.1 };
-                        line.put(STRONG, &format!("{verb} версию {revision}?"));
+                        let ask = if *approve {
+                            tr!(frame.locale, "Approve version {revision}?", revision)
+                        } else {
+                            tr!(frame.locale, "Reject version {revision}?", revision)
+                        };
+                        line.put(STRONG, &ask);
                         return;
                     }
                 }
@@ -829,7 +864,9 @@ impl Browser {
                 && add.split_whitespace().next() == Some("add")
             {
                 let mut warning = c.line();
-                warning.put(GOLD, "  :add может сразу выдать работу без run");
+                warning.spaces(2);
+                let note = tr!(frame.locale, ":add may dispatch work at once, without run");
+                warning.put(GOLD, &note);
                 lines = vec![warning.finish()];
             }
             lines.push(line.finish());
@@ -844,8 +881,9 @@ impl Browser {
             last.extend([STOP, DETACH]);
         }
         let mut room = line.left;
-        for key in &last {
-            room = room.saturating_sub(key.0.width() + key.1.width() + 4);
+        let last: Vec<_> = last.iter().map(|k| (k.0, k.label(frame.locale))).collect();
+        for (key, text) in &last {
+            room = room.saturating_sub(key.width() + text.width() + 4);
         }
 
         let mut notice = self.notice(frame);
@@ -893,16 +931,17 @@ impl Browser {
 
     // The keys that matter on this page, the most useful first. A narrow
     // screen drops them from the end.
-    fn keys(&self, frame: &Frame) -> Vec<(&'static str, &'static str, &'static str)> {
+    fn keys(&self, frame: &Frame) -> Vec<(&'static str, &'static str, String)> {
         use crate::app::RequestKind;
         use crate::cli::keys::*;
         let s = frame.s;
-        let hint = |key: Key| (BOLD, key.0, key.1);
-        let scroll = (BOLD, SELECT.0, "Прокрутка");
+        let locale = frame.locale;
+        let hint = |key: Key| (BOLD, key.0, key.label(locale));
+        let scroll = (BOLD, SELECT.0, tr!(locale, "Scroll"));
         let asked = frame.status.counts.requests > 0;
         let mut keys = Vec::new();
         if asked && !matches!(self.page, Page::Question(_)) {
-            keys.push((GOLD, QUESTION.0, QUESTION.1));
+            keys.push((GOLD, QUESTION.0, QUESTION.label(locale)));
         }
 
         match &self.page {
@@ -917,8 +956,8 @@ impl Browser {
                 keys.extend([
                     hint(SELECT),
                     match group {
-                        true if self.folded.contains(step) => (BOLD, OPEN.0, "Раскрыть"),
-                        true => (BOLD, OPEN.0, "Свернуть"),
+                        true if self.folded.contains(step) => (BOLD, OPEN.0, tr!(locale, "Expand")),
+                        true => (BOLD, OPEN.0, tr!(locale, "Collapse")),
                         false => hint(OPEN),
                     },
                 ]);
@@ -929,7 +968,7 @@ impl Browser {
             Page::Session(view) => {
                 keys.push(hint(BACK));
                 match view.tools_expanded() {
-                    Some(true) => keys.push((BOLD, TOOLS.0, "Кратко")),
+                    Some(true) => keys.push((BOLD, TOOLS.0, tr!(locale, "Brief"))),
                     Some(false) => keys.push(hint(TOOLS)),
                     None => {}
                 }
@@ -952,7 +991,7 @@ impl Browser {
                     None => {}
                 }
                 if frame.status.counts.requests > 1 || asked && key.is_none() {
-                    keys.push((BOLD, QUESTION.0, "Следующий"));
+                    keys.push((BOLD, QUESTION.0, tr!(locale, "Next question")));
                 }
                 keys.extend([hint(BACK), scroll]);
             }
@@ -961,7 +1000,7 @@ impl Browser {
         if matches!(self.page, Page::Queue | Page::Graph) {
             if frame.writable && frame.live && s.answerable() {
                 keys.push(match s.state.paused() {
-                    true => (BOLD, PAUSE.0, "Продолжить"),
+                    true => (BOLD, PAUSE.0, tr!(locale, "Continue")),
                     false => hint(PAUSE),
                 });
             }
@@ -977,37 +1016,50 @@ impl Browser {
                 .map(|line| Item::Text(PLAIN, line.to_owned()))
                 .collect()
         };
-        let confirm = |key: &str| format!("{key} подтвердить   {} отмена", BACK.0);
+        let locale = frame.locale;
+        let confirm = |key: &str| {
+            format!(
+                "{key} {}   {} {}",
+                tr!(locale, "confirm"),
+                BACK.0,
+                tr!(locale, "cancel")
+            )
+        };
         let (title, right, items) = match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
             Page::Retry(p) => (
-                "Повтор агента".to_owned(),
+                tr!(locale, "Agent retry"),
                 confirm(SUBMIT.0),
                 lines(&crate::cli::observation::proposal(
+                    locale,
                     p,
                     frame.status.run_id.as_deref().unwrap(),
                 )),
             ),
-            Page::Preview(text, ..) => ("Предпросмотр".into(), confirm(CONFIRM.0), lines(text)),
+            Page::Preview(text, ..) => (tr!(locale, "Preview"), confirm(CONFIRM.0), lines(text)),
             Page::Error(e) => (
-                "Ошибка".into(),
+                tr!(locale, "Error"),
                 String::new(),
                 vec![Item::Text(RED, e.clone())],
             ),
             Page::Help => (
-                "Клавиши".into(),
+                tr!(locale, "Keys"),
                 // A pinned run opens the screen of its own build.
                 concat!("Autopilot ", env!("CARGO_PKG_VERSION")).into(),
                 pages::help(
+                    locale,
                     self.role != ScreenMode::Watch,
                     frame.s.plan.queue.is_some(),
                     frame.writable,
                 ),
             ),
             Page::Question(None) => (
-                "Вопросы".into(),
+                tr!(locale, "Questions"),
                 String::new(),
-                vec![Item::Text(MUTED, "Открытых вопросов нет".into())],
+                vec![Item::Text(
+                    MUTED,
+                    tr!(locale, "There are no open questions"),
+                )],
             ),
             Page::Question(Some(key)) => {
                 let (node, items) = pages::question(frame, key);
@@ -1015,16 +1067,17 @@ impl Browser {
                     let job = frame.s.plan.job(node);
                     self.graphs.iter().find(|g| g.id == job)
                 });
-                let step = node.map(|id| label(frame.s, id, graph.map(|g| g.id.as_str())));
+                let step =
+                    node.map(|id| label(frame.locale, frame.s, id, graph.map(|g| g.id.as_str())));
                 let count = frame.status.counts.requests;
                 let right = if count > 1 {
-                    format!("Открытых вопросов {count}")
+                    tr!(locale, "Open questions {n}", n = count)
                 } else {
                     String::new()
                 };
                 let head = frame.trail(
                     graph,
-                    Some(step.as_deref().unwrap_or("Вопрос")),
+                    Some(&step.unwrap_or_else(|| tr!(locale, "Question"))),
                     &[(MUTED, &right)],
                 );
                 return (head, pages::paint(&items, frame.canvas));

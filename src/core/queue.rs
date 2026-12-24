@@ -2,6 +2,7 @@ use super::compiler::{Catalog, approvals, reviews};
 
 use super::engine::State;
 use super::model::*;
+use crate::message::{Message, msg};
 
 pub(crate) enum Edit {
     Manual {
@@ -73,11 +74,11 @@ impl Queue {
         self.target.as_ref().expect("Git operation in Git queue")
     }
 
-    fn index(&self, key: &str) -> Result<usize, String> {
+    fn index(&self, key: &str) -> Result<usize, Message> {
         self.jobs
             .iter()
             .position(|j| j.job_id == key)
-            .ok_or_else(|| format!("Неизвестный jobId {key}, см. ap queue"))
+            .ok_or_else(|| msg!("Unknown jobId {key}, see ap queue", key))
     }
 
     fn edit(
@@ -92,7 +93,7 @@ impl Queue {
             Edit::Move { key, before } => {
                 let i = self.index(&key).map_err(Rejection::Request)?;
                 if state.issued(&self.jobs[i].job_id) {
-                    return Err(Rejection::Request(format!("{key} already issued")));
+                    return Err(Rejection::Request(format!("{key} already issued").into()));
                 }
                 let job = self.jobs.remove(i);
                 let at = before
@@ -106,12 +107,12 @@ impl Queue {
                 if self.chains.get(id).is_some_and(|c| {
                     matches!(state.status(&c.deliver), Some(Status::Succeeded { .. }))
                 }) {
-                    return Err(Rejection::Request(format!("{id} already delivered")));
+                    return Err(Rejection::Request(format!("{id} already delivered").into()));
                 }
                 if state.issued(id) && !(abandon && state.removable(id)) {
-                    return Err(Rejection::Request(format!(
-                        "{id}: already issued, stop and reconcile before --abandon"
-                    )));
+                    return Err(Rejection::Request(
+                        format!("{id}: already issued, stop and reconcile before --abandon").into(),
+                    ));
                 }
                 if state.ever_issued(id)
                     && let Some(key) = self.jobs[i].source.as_ref()
@@ -131,7 +132,9 @@ impl Queue {
             } => {
                 let graph = catalog.workflow(&workflow).map_err(Rejection::Request)?;
                 let id = self.push(workflow, None, after);
-                let bound = graph.bind(&id, &input).map_err(Rejection::Request)?;
+                let bound = graph
+                    .bind(&id, &input)
+                    .map_err(|e| Rejection::Request(e.into()))?;
                 self.jobs.last_mut().unwrap().inputs = bound.keys().cloned().collect();
                 values.insert(id, bound);
             }
@@ -155,10 +158,13 @@ impl Queue {
                         .get(&origin.name)
                         .is_some_and(|set| set.contains(key))
                     {
-                        return Err(Rejection::Request(format!(
-                            "{}:{key}: already issued and removed, start a new queue",
-                            origin.name
-                        )));
+                        return Err(Rejection::Request(
+                            format!(
+                                "{}:{key}: already issued and removed, start a new queue",
+                                origin.name
+                            )
+                            .into(),
+                        ));
                     }
 
                     let previous = self.producer(&origin.name, key);
@@ -166,9 +172,9 @@ impl Queue {
                         let id = job.job_id.clone();
                         let old = job.source.as_ref().unwrap();
                         if replace && state.issued(&id) && self.target.is_some() {
-                            return Err(Rejection::Request(format!(
-                                "{id} already issued in Git, start a new queue"
-                            )));
+                            return Err(Rejection::Request(
+                                format!("{id} already issued in Git, start a new queue").into(),
+                            ));
                         }
                         if old == &origin
                             && job.workflow == workflow
@@ -179,9 +185,11 @@ impl Queue {
                         }
                         if !replace {
                             let hint = if state.issued(&id) && self.target.is_some() {
-                                "восстановите назначенные материалы или закройте запуск и создайте новую очередь от исправленной базы"
+                                msg!(
+                                    "restore the assigned materials, or close the run and create a new queue from the corrected base"
+                                )
                             } else {
-                                "use --replace"
+                                "use --replace".into()
                             };
                             let material =
                                 self.material_change(job, &origin.revision, edition.as_ref());
@@ -191,18 +199,22 @@ impl Queue {
                                     job.workflow, old.requires, job.after, origin.requires
                                 )
                             });
-                            return Err(Rejection::Request(format!(
-                                "{id} {}:{key} already assigned: {difference}, {hint}",
+                            let assigned = format!(
+                                "{id} {}:{key} already assigned: {difference}",
                                 origin.name
+                            );
+                            return Err(Rejection::Request(Message::joined(
+                                ", ",
+                                [assigned.into(), hint],
                             )));
                         }
                         if state.begun()
                             && catalog.requires_assignment(&job.workflow)
                                 != catalog.requires_assignment(&workflow)
                         {
-                            return Err(Rejection::Request(format!(
-                                "{id}: cannot change delivery after start"
-                            )));
+                            return Err(Rejection::Request(
+                                format!("{id}: cannot change delivery after start").into(),
+                            ));
                         }
 
                         let job = self.jobs.iter_mut().find(|j| j.job_id == id).unwrap();
@@ -215,7 +227,7 @@ impl Queue {
                         id
                     } else {
                         if replace {
-                            return Err(Rejection::Request(format!("{key} not assigned")));
+                            return Err(Rejection::Request(format!("{key} not assigned").into()));
                         }
                         self.push(workflow, Some(origin), after.clone())
                     };
@@ -257,7 +269,7 @@ impl Queue {
         })
     }
 
-    pub fn dependencies(&self, j: &Job) -> Result<Names, String> {
+    pub fn dependencies(&self, j: &Job) -> Result<Names, Message> {
         self.dependencies_via(j, None, &self.editions)
     }
 
@@ -299,7 +311,7 @@ impl Queue {
         j: &Job,
         path: Option<&str>,
         assigned: &Map<Edition>,
-    ) -> Result<Names, String> {
+    ) -> Result<Names, Message> {
         let mut deps = j.after.clone();
         if let Some(origin) = &j.source {
             let path = path.unwrap_or(&origin.key);
@@ -321,14 +333,15 @@ impl Queue {
                     return Err(format!(
                         "{path} → {key}: {reason}, {} requires {}, {} assigned {}",
                         j.job_id, j.workflow, producer.job_id, producer.workflow
-                    ));
+                    )
+                    .into());
                 }
                 deps.insert(producer.job_id.clone());
             }
         }
         for id in &deps {
             if !self.jobs.iter().any(|p| &p.job_id == id) {
-                return Err(format!("unknown --after {id}"));
+                return Err(format!("unknown --after {id}").into());
             }
         }
         Ok(deps)
@@ -336,7 +349,7 @@ impl Queue {
 
     // A queued result takes precedence over historical evidence. Once a
     // consumer waits for this job, removal cannot silently restore the proof.
-    fn reconcile_proofs(&mut self, state: &State) -> Result<(), String> {
+    fn reconcile_proofs(&mut self, state: &State) -> Result<(), Message> {
         for index in 0..self.jobs.len() {
             let job = &self.jobs[index];
             let Some(source) = &job.source else { continue };
@@ -350,10 +363,7 @@ impl Queue {
                 continue;
             }
             if state.issued(&job.job_id) {
-                return Err(format!(
-                    "{}: cannot change an issued dependency",
-                    job.job_id
-                ));
+                return Err(format!("{}: cannot change an issued dependency", job.job_id).into());
             }
             let job = &mut self.jobs[index];
             let source = job.source.as_mut().unwrap();
@@ -371,7 +381,7 @@ impl Queue {
         catalog: &Catalog,
         paths: &Map<String>,
         assigned: &Map<Edition>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let mut pending = self
             .jobs
             .iter()
@@ -381,7 +391,7 @@ impl Queue {
                     self.dependencies_via(j, paths.get(&j.job_id).map(String::as_str), assigned)?,
                 ))
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<Result<Vec<_>, Message>>()?;
         let deliveries: Names = self
             .jobs
             .iter()
@@ -410,7 +420,8 @@ impl Queue {
                         .iter()
                         .map(|(j, d)| (&j.job_id, d))
                         .collect::<Vec<_>>()
-                ));
+                )
+                .into());
             };
             let (job, _) = pending.remove(i);
             for (_, deps) in &mut pending {
@@ -517,7 +528,7 @@ impl Plan {
                 Definition::local(
                     &[],
                     &["base"],
-                    "Зафиксировать принятую базу, создать отдельное рабочее дерево",
+                    msg!("Pin the accepted base, create a separate worktree"),
                     None,
                 ),
             );
@@ -556,7 +567,8 @@ impl Plan {
             )
             .map_err(Rejection::Project)?;
         }
-        (catalog.configure)(catalog, &mut plan, &mut q).map_err(Rejection::Project)?;
+        (catalog.configure)(catalog, &mut plan, &mut q)
+            .map_err(|e| Rejection::Project(e.into()))?;
         for pair in q.order.windows(2) {
             let prev = &q.chains[&pair[0]].deliver;
             let next = &q.chains[&pair[1]].candidate;
@@ -568,7 +580,9 @@ impl Plan {
                 .workflow(&audit.workflow)
                 .map_err(Rejection::Project)?;
             if catalog.requires_assignment(&audit.workflow) {
-                return Err(Rejection::Project(format!("{id}: audit cannot deliver")));
+                return Err(Rejection::Project(
+                    format!("{id}: audit cannot deliver").into(),
+                ));
             }
             let first = &q.chains[&audit.group[0]].deliver;
             let last = audit.group.last().unwrap();
@@ -596,13 +610,15 @@ impl Plan {
         }
         for (id, audit) in &old.audits {
             if state.issued(id) && q.audits.get(id) != Some(audit) {
-                return Err(Rejection::Request(format!("{id}: audit already started")));
+                return Err(Rejection::Request(
+                    format!("{id}: audit already started").into(),
+                ));
             }
         }
 
         plan.queue = Some(q);
-        approvals(&plan).map_err(Rejection::Project)?;
-        reviews(&mut plan).map_err(Rejection::Project)?;
+        approvals(&plan).map_err(|e| Rejection::Project(e.into()))?;
+        reviews(&mut plan).map_err(|e| Rejection::Project(e.into()))?;
 
         for (id, step) in &plan.nodes {
             if state.issued(plan.job(id))
@@ -610,9 +626,9 @@ impl Plan {
                 && old.needs != step.needs
                 && (id.ends_with("/@base") || state.latest(id).is_some())
             {
-                return Err(Rejection::Request(format!(
-                    "{id}: changed issued dependency or barrier"
-                )));
+                return Err(Rejection::Request(
+                    format!("{id}: changed issued dependency or barrier").into(),
+                ));
             }
         }
         if plan.queue.as_ref().unwrap().target.is_some() {
@@ -629,7 +645,7 @@ impl Plan {
         workflow: &str,
         inputs: Map<Resolved>,
         deps: Names,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let graph = catalog
             .graphs
             .get(workflow)
@@ -640,7 +656,8 @@ impl Plan {
                 "{workflow} expects {:?}, assignment has {:?}",
                 contract.inputs.keys(),
                 inputs.keys()
-            ));
+            )
+            .into());
         }
         for (key, binding) in &inputs {
             if let Resolved::From { from } = binding
@@ -680,7 +697,7 @@ impl Plan {
                 Definition::local(
                     &[],
                     &[],
-                    "Освободить собственные чистые деревья после приёмки",
+                    msg!("Release own clean worktrees after acceptance"),
                     None,
                 ),
             );

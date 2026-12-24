@@ -5,11 +5,12 @@ use super::model_checking::{
 };
 use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
 use crate::app::{Catalog, Intent, Status};
+use crate::message::Message;
 
 use Scenario::{Check, Graph};
 
 enum Scenario {
-    Check(fn(u64) -> Result<Session, String>),
+    Check(fn(u64) -> Result<Session, Message>),
     Graph(&'static str),
 }
 
@@ -145,7 +146,7 @@ pub(crate) fn names() -> Vec<&'static str> {
     SCENARIOS.iter().map(|(name, _)| *name).collect()
 }
 
-pub(crate) fn named(name: &str, seed: u64) -> Option<Result<Value, String>> {
+pub(crate) fn named(name: &str, seed: u64) -> Option<Result<Value, Message>> {
     let (_, scenario) = SCENARIOS.iter().find(|(key, _)| *key == name)?;
     let result = match scenario {
         Check(run) => run(seed),
@@ -160,11 +161,11 @@ pub(crate) fn named(name: &str, seed: u64) -> Option<Result<Value, String>> {
     });
 
     Some(report.map_err(|e| {
-        format!("{name} seed {seed}: {e}. Repeat: autopilot simulate --scenario {name} --seed {seed} --json")
+        format!("{name} seed {seed}: {}. Repeat: autopilot simulate --scenario {name} --seed {seed} --json", e.english()).into()
     }))
 }
 
-fn graph(name: &str, workflow: &str, seed: u64) -> Result<(Simulation, Session), String> {
+fn graph(name: &str, workflow: &str, seed: u64) -> Result<(Simulation, Session), Message> {
     let mut simulation = Simulation {
         run_id: format!("{name}-{seed}"),
         ..Default::default()
@@ -173,11 +174,11 @@ fn graph(name: &str, workflow: &str, seed: u64) -> Result<(Simulation, Session),
     Ok((simulation, Session::new(plan)))
 }
 
-fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, String> {
+fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, Message> {
     let (mut simulation, mut session) = graph(name, workflow, seed)?;
     let result = simulation
         .begin(&mut session)
-        .map_err(String::from)
+        .map_err(Message::from)
         .and_then(|()| {
             if simulation.missing.is_some() {
                 return Err("expected reply, got no fixture".into());
@@ -201,9 +202,11 @@ fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, String> {
             .collect();
 
         return Err(format!(
-            "first mismatch: expected scenario contract, got {reason}. Events: {}",
+            "first mismatch: expected scenario contract, got {}. Events: {}",
+            reason.english(),
             json!(events)
-        ));
+        )
+        .into());
     }
 
     Ok(session)
@@ -214,14 +217,14 @@ fn fixture(
     workflow: &str,
     seed: u64,
     sim: &mut Simulation,
-) -> Result<super::Plan, String> {
+) -> Result<super::Plan, Message> {
     let mut answers: Map<Map<Reply>> =
         toml::from_str(include_str!("../../scenarios/answers.toml")).map_err(|e| format!("{e}"))?;
     sim.replies = answers.remove(workflow).ok_or("missing scenario data")?;
     if workflow == "checks" {
         return super::checks()?
             .plan("/simulation".into(), workflow, &[])
-            .map_err(String::from);
+            .map_err(Message::from);
     }
 
     let mut files: Map<String> = Map::from([
@@ -364,10 +367,10 @@ fn fixture(
 
     Catalog::read(project, &files)?
         .plan("/simulation".into(), workflow, &[])
-        .map_err(String::from)
+        .map_err(Message::from)
 }
 
-fn verify(name: &str, session: &Session) -> Result<(), String> {
+fn verify(name: &str, session: &Session) -> Result<(), Message> {
     let mut starts = Map::new();
     let mut accepted = Map::new();
     let mut stops = Vec::new();
@@ -383,10 +386,9 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             match action {
                 Intent::Start(a) => {
                     if starts.insert(a.node_id.clone(), (i, a)).is_some() {
-                        return Err(format!(
-                            "expected one start of {}, got duplicate",
-                            a.node_id
-                        ));
+                        return Err(
+                            format!("expected one start of {}, got duplicate", a.node_id).into(),
+                        );
                     }
                 }
                 Intent::Stop { attempt_id } => stops.push(attempt_id),
@@ -423,10 +425,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
     };
 
     if expected.len() != starts.len() || expected.iter().any(|id| !starts.contains_key(*id)) {
-        return Err(format!(
-            "expected starts {expected:?}, got {:?}",
-            starts.keys()
-        ));
+        return Err(format!("expected starts {expected:?}, got {:?}", starts.keys()).into());
     }
 
     if matches!(
@@ -443,7 +442,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 || limits[1]["name"] != "gpu"
                 || limits[1]["attemptIds"] != json!(["1:A:1"])
             {
-                return Err(format!("missing capacity holders: {limits}"));
+                return Err(format!("missing capacity holders: {limits}").into());
             }
         }
         if name == "nested-join"
@@ -453,7 +452,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 .iter()
                 .any(|w| w["state"] == "active")
         {
-            return Err(format!("missing active call: {pending}"));
+            return Err(format!("missing active call: {pending}").into());
         }
         if name == "parallel-join" {
             let details = serde_json::json!(live.inspect("C", "r", true)?);
@@ -462,7 +461,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 || pending["C"][1]["attemptId"] != "1:B:1"
                 || details["nodes"]["C"]["attemptIds"] != json!([])
             {
-                return Err(format!("incomplete join: {details}"));
+                return Err(format!("incomplete join: {details}").into());
             }
             let (index, c) = starts["C"];
             let Event::Finished {
@@ -489,7 +488,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                             && v["event"]["attemptId"] == *previous
                     })
                 {
-                    return Err(format!("split engine record: {rows:?}"));
+                    return Err(format!("split engine record: {rows:?}").into());
                 }
             }
             let output = || crate::app::events::Timeline {
@@ -515,7 +514,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 || logs[0]["attemptId"] != c.attempt_id
                 || logs[0]["kind"] != "stdout"
             {
-                return Err(format!("unexpected shared tail: {logs:?}"));
+                return Err(format!("unexpected shared tail: {logs:?}").into());
             }
             let mut timeline = Vec::new();
             session.events(None, 0, Some(output()), |v| {
@@ -529,18 +528,18 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 || timeline[index + 3]["attemptId"] != c.attempt_id
                 || timeline[index + 4]["cursor"] != index + 2
             {
-                return Err(format!("unexpected timeline {timeline:?}"));
+                return Err(format!("unexpected timeline {timeline:?}").into());
             }
             let attempt = session.attempt(&c.attempt_id)?;
             let view = serde_json::json!(session.inspect_attempt(&attempt, "r", false, 100));
             if view.get("phase").is_some()
                 || view["executor"]["kind"] != "external"
-                || !view["reason"].as_str().unwrap().contains("первая выдача")
+                || !view["reason"].as_str().unwrap().contains("first dispatch")
                 || view["inputs"] != json!(c.inputs)
                 || view["decision"]["status"] != "succeeded"
                 || view["needs"]["A"]["status"] != "succeeded"
             {
-                return Err(format!("unknown join version: {view}"));
+                return Err(format!("unknown join version: {view}").into());
             }
         }
     }
@@ -582,15 +581,16 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         }
     }
     if session.exit_code() != code {
-        return Err(format!("expected exit {code}, got {}", session.exit_code()));
+        return Err(format!("expected exit {code}, got {}", session.exit_code()).into());
     }
 
-    let after = |id: &str, producer: &str| -> Result<(), String> {
+    let after = |id: &str, producer: &str| -> Result<(), Message> {
         if accepted.get(producer).is_none_or(|&i| i > starts[id].0) {
             return Err(format!(
                 "expected {id} after {producer} success, got start at {}",
                 starts[id].0
-            ));
+            )
+            .into());
         }
         Ok(())
     };
@@ -618,7 +618,8 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 if accepted.get(id).is_none_or(|i| *i >= failed) {
                     return Err(format!(
                         "expected {id} success before failure at event {failed}, got {accepted:?}"
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -644,13 +645,13 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
         "blocked"
             if reason("one") != "1. Decide?\n\n| A | B |\n|---|---|\n| x | y |\n\nChoose A." =>
         {
-            return Err(format!("expected complete Markdown, got {}", reason("one")));
+            return Err(format!("expected complete Markdown, got {}", reason("one")).into());
         }
         "missing-input" | "missing-condition"
             if !matches!(session.state.status("B"), Some(Status::Failed { .. }))
                 || !reason("B").contains("A.text") =>
         {
-            return Err(format!("expected missing A.text, got {}", reason("B")));
+            return Err(format!("expected missing A.text, got {}", reason("B")).into());
         }
         "missing-output"
             if !state["result"]["reason"]
@@ -674,10 +675,9 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 || !reason.contains("start failure")
                 || reason.contains('\\')
             {
-                return Err(format!(
-                    "expected unescaped root cause, got {} bytes",
-                    reason.len()
-                ));
+                return Err(
+                    format!("expected unescaped root cause, got {} bytes", reason.len()).into(),
+                );
             }
         }
         "invalid-resource" => after("C", "B")?,
@@ -696,7 +696,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 || view["executor"]["kind"] != "command"
                 || view.get("phase").is_some()
             {
-                return Err(format!("command counts or phase: {view}, {counts}"));
+                return Err(format!("command counts or phase: {view}, {counts}").into());
             }
         }
         "parallel-join" | "nested-join" => {
@@ -725,7 +725,7 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
                 {
                     return Err(format!(
                         "INV-022: expected {source}.text through {call} at C.{port}, got different material"
-                    ));
+                    ).into());
                 }
             }
         }
@@ -743,11 +743,12 @@ fn verify(name: &str, session: &Session) -> Result<(), String> {
             if times != [0, 0, 1, 3, 0, 4] || starts["B"].0 == 0 || !accepted.contains_key("D") {
                 return Err(format!(
                     "expected GPU handoffs at [0,0,1,3] and slots at [0,4], got {times:?}"
-                ));
+                )
+                .into());
             }
         }
         "cancel" if stops.len() != 2 => {
-            return Err(format!("expected two stop actions, got {stops:?}"));
+            return Err(format!("expected two stop actions, got {stops:?}").into());
         }
         "bindings" => {
             after("combine/inner", "001")?;

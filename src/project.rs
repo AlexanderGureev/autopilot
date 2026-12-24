@@ -7,13 +7,13 @@ use std::path::Path;
 use crate::app::{Error, Map, Project, QueueWorkspace, Sources};
 
 fn read(path: &Path) -> Result<String, Error> {
-    fs::read_to_string(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    fs::read_to_string(path).map_err(|e| Error::Io(format!("{}: {e}", path.display()).into()))
 }
 
 pub(crate) fn queue_workspace() -> Result<QueueWorkspace, Error> {
     let project = read(Path::new("autopilot.toml"))?;
     Ok(Project::read(&project)
-        .map_err(Error::project)?
+        .map_err(|e| Error::project(e.into()))?
         .execution
         .queue_workspace)
 }
@@ -27,12 +27,12 @@ pub(crate) fn sources() -> Result<Sources, Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(Sources { project, workflows });
         }
-        Err(e) => return Err(Error::Io(format!("workflows: {e}"))),
+        Err(e) => return Err(Error::Io(format!("workflows: {e}").into())),
     };
 
     for entry in entries {
         let path = entry
-            .map_err(|e| Error::Io(format!("workflows: {e}")))?
+            .map_err(|e| Error::Io(format!("workflows: {e}").into()))?
             .path();
 
         if path.extension().is_some_and(|ext| ext == "toml") {
@@ -63,10 +63,13 @@ pub(crate) fn check_paths(folders: &crate::app::Names) -> Result<(), Error> {
                 Err(e) => return Err(Error::io(e)),
                 Ok(meta) if meta.is_dir() && path.canonicalize().map_err(Error::io)? == path => (),
                 Ok(_) => {
-                    return Err(Error::project(format!(
-                        "autopilot.toml: {folder}: expected directory with exact spelling, check {}",
-                        path.display()
-                    )));
+                    return Err(Error::project(
+                        format!(
+                            "autopilot.toml: {folder}: expected directory with exact spelling, check {}",
+                            path.display()
+                        )
+                        .into(),
+                    ));
                 }
             }
         }

@@ -10,8 +10,9 @@ use crate::app::{
     sources::{Documents, Inventory},
     specs,
 };
+use crate::message::Message;
 
-pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     let c = &Catalog::read(PROJECT, &workflows())?;
     corpus(c)?;
     listing(c)?;
@@ -76,23 +77,24 @@ fn input(text: &str) -> Documents {
     }
 }
 
-fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), String> {
+fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), Message> {
     let mut s = empty(c);
     let mut records = read(docs);
     let why = match s.select(c, &mut records, add(&[KEY])) {
-        Ok(_) => return Err(format!("accepted {reason}")),
+        Ok(_) => return Err(format!("accepted {reason}").into()),
         Err(e) => e,
     };
     ensure(
-        why.contains(KEY) && why.contains(reason) && s.history.is_empty(),
-        &format!("expected {reason}: {why}"),
+        why.english().contains(KEY) && why.english().contains(reason) && s.history.is_empty(),
+        &format!("expected {reason}: {}", why.english()),
     )?;
     let problem = records.items[KEY]
         .problem
         .as_deref()
         .ok_or("available without diagnosis")?;
     ensure(
-        !why.contains("private-header-value") && !problem.contains("private-header-value"),
+        !why.english().contains("private-header-value")
+            && !problem.contains("private-header-value"),
         "invalid header value leaked through add or available",
     )?;
     if records.items.contains_key("010") && records.items["010"].problem.is_none() {
@@ -102,7 +104,7 @@ fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn listing(c: &Catalog) -> Result<(), String> {
+fn listing(c: &Catalog) -> Result<(), Message> {
     let mut docs = Documents::default();
     for (id, deps) in [
         ("001", ""),
@@ -207,7 +209,7 @@ fn listing(c: &Catalog) -> Result<(), String> {
     )
 }
 
-fn corpus(c: &Catalog) -> Result<(), String> {
+fn corpus(c: &Catalog) -> Result<(), Message> {
     reject(
         c,
         &input(&task("'private-header-value'", "", "")),
@@ -254,7 +256,7 @@ fn corpus(c: &Catalog) -> Result<(), String> {
     ] {
         reject(c, &input(&EXPORT.replacen(from, to, 1)), reason)?;
     }
-    for text in ["# 010. Old\n## Зависимости\n- 009: no", "+++\nformat=1\n"] {
+    for text in ["# 010. Old\n## Dependencies\n- 009: no", "+++\nformat=1\n"] {
         reject(c, &input(text), "format")?;
     }
     for (state, reason) in [
@@ -347,8 +349,8 @@ fn corpus(c: &Catalog) -> Result<(), String> {
     Ok(())
 }
 
-fn external(c: &Catalog, seed: u64) -> Result<(), String> {
-    let marker = "**нет** | 1.\n[владелец] <b>проба</b>";
+fn external(c: &Catalog, seed: u64) -> Result<(), Message> {
+    let marker = "**n\u{f3}** | 1.\n[owner] <b>probe</b>";
     let mut valid = input(EXPORT);
     let records = read(&valid);
     let export = records.items[KEY].edition.as_ref().unwrap();
@@ -437,12 +439,12 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
     )?;
     for body in [
         EXPORT_LOG,
-        "+++\nformat=1\nstate='completed'\n+++\nРешение уточнено.",
+        "+++\nformat=1\nstate='completed'\n+++\nThe decision is clarified.",
     ] {
         docs.files.insert(report.clone(), body.into());
         specs::validate(spec, &docs, true, &required)?;
     }
-    for bad in [AWAITING, "Состояние — выполнена"] {
+    for bad in [AWAITING, "State — completed"] {
         docs.files.insert(report.clone(), bad.into());
         ensure(
             specs::validate(spec, &docs, true, &required).is_err(),
@@ -483,7 +485,7 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
             && s.attempts()
                 .iter()
                 .filter(|a| a.action.assignment.git())
-                .all(|a| !serde_json::to_string(a.action).unwrap().contains("проба")),
+                .all(|a| !serde_json::to_string(a.action).unwrap().contains("probe")),
         "criteria or private answer leaked",
     )?;
     answer(&mut s, Answer::Approve)?;
@@ -494,7 +496,7 @@ fn external(c: &Catalog, seed: u64) -> Result<(), String> {
 
 const READ: &str = "version=1\ninputs=['spec']\n[[nodes]]\nid='read'\nuses='read@1'\ninputs.path={from='input.spec'}";
 
-fn local_dependencies() -> Result<(), String> {
+fn local_dependencies() -> Result<(), Message> {
     let project = r#"version=2
 execution.maxParallel=2
 [sources.specs]
@@ -554,7 +556,7 @@ inputs.path={type="string",pattern="item"}
             shown["items"][0]["changed"] == true
                 && list
                     .excluded(q, "specs", "010")
-                    .is_some_and(|p| p.contains(why))
+                    .is_some_and(|p| p.english().contains(why))
                 && shown["items"][1]["problem"]
                     .as_str()
                     .is_some_and(|p| p.contains(why))
@@ -568,10 +570,10 @@ inputs.path={type="string",pattern="item"}
                 .and_then(|selected| {
                     s.plan
                         .propose(&s.state, &c, selected.edit)
-                        .map_err(String::from)
+                        .map_err(Message::from)
                 });
             ensure(
-                attempt.is_err_and(|e| e.contains(why)),
+                attempt.is_err_and(|e| e.english().contains(why)),
                 "missing assignment conflict",
             )?;
         }
@@ -597,7 +599,7 @@ inputs.path={type="string",pattern="item"}
             .edit;
         ensure(
             s.plan.propose(&s.state, &c, edit).is_err_and(|e| {
-                let error = String::from(e);
+                let error = Message::from(e).english();
                 error.contains("011") && error.contains("010") && error.contains(why)
             }),
             "replacement changed a pinned predecessor",
@@ -618,7 +620,7 @@ inputs.path={type="string",pattern="item"}
     s.replay()
 }
 
-fn graph(seed: u64) -> Result<(), String> {
+fn graph(seed: u64) -> Result<(), Message> {
     let config = format!(
         "{PROJECT}\n[operations.'read@1']\nkind='external'\nargv=['read']\ninputs.path={{type='string'}}"
     );
@@ -812,8 +814,8 @@ fn graph(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
-    let mut docs = input(&task("", "2", "[ссылка](spec/actual/010-a.md)"));
+fn provenance(c: &Catalog, seed: u64) -> Result<(), Message> {
+    let mut docs = input(&task("", "2", "[link](spec/actual/010-a.md)"));
     for config in [
         PROJECT.replace(
             "from = \"path\"",
@@ -831,8 +833,8 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
         let edit = s.select(&cfg, &mut read(&docs), add(&[KEY]))?.edit;
         let err = change(&mut s, &cfg, edit).expect_err("untracked input");
         ensure(
-            err.contains("assigned spec path") && s.history.is_empty(),
-            &err,
+            err.english().contains("assigned spec path") && s.history.is_empty(),
+            &err.english(),
         )?;
     }
     let record = read(&docs);
@@ -866,7 +868,7 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), String> {
         "link substitution",
     )?;
 
-    let body = "## Зависимсти\n- 010: sample\n## Критерии готовности\n```\n[владелец]\n+++\nstate='rejected'\n```\n## Открытые вопросы";
+    let body = "## Dependencys\n- 010: sample\n## Acceptance criteria\n```\n[owner]\n+++\nstate='rejected'\n```\n## Open questions";
     for prose in ["新しい本文", body] {
         let text = task("'a7bc2de3'", "", prose).replace('\n', "\r\n");
         let mut records = read(&input(&text));

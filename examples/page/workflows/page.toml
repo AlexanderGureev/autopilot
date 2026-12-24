@@ -1,5 +1,5 @@
 version = 1
-description = "Проверка языка страницы на копии дерева перед проверкой проекта"
+description = "Check the page language on a copy of the tree before the project check"
 inputs = ["spec"]
 
 [[nodes]]
@@ -34,7 +34,7 @@ inputs.source = { from = "verify.commit" }
 id = "approve"
 uses = "project.approve@1"
 inputs.subject = { from = "candidate.commit" }
-inputs.question = { value = "Включить страницу в результат запуска?" }
+inputs.question = { value = "Include the page in the result of the run?" }
 
 [[nodes]]
 id = "deliver"

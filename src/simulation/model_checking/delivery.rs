@@ -3,6 +3,7 @@ use crate::app::{
     Action, Answer, Event, Fact, Material, Mode, Operation, Outcome, Phase, Phase::*, RequestKind,
     Session, Status, steps::Attempt,
 };
+use crate::message::Message;
 use crate::simulation::{
     accepted,
     queue::{self, ensure},
@@ -21,18 +22,19 @@ fn admit(s: &Session, a: &Action) -> Event {
     }
 }
 
-fn record(s: &Session, run: &str, event: Event) -> Result<Session, String> {
+fn record(s: &Session, run: &str, event: Event) -> Result<Session, Message> {
     let (effect, branch) = probe(s, run, &event)?;
     if effect != Effect::Recorded {
         return Err(format!(
             "at {} ms expected Recorded, got {effect:?}",
             s.history.len()
-        ));
+        )
+        .into());
     }
     Ok(branch)
 }
 
-fn prepare(run: &str) -> Result<Session, String> {
+fn prepare(run: &str) -> Result<Session, Message> {
     let mut s = begin(&queue::delivery_queue(run)?, run)?;
     let q = s.plan.queue.as_ref().unwrap();
     ensure(
@@ -59,7 +61,7 @@ fn prepare(run: &str) -> Result<Session, String> {
                 break;
             };
             let phase = a.work.as_ref().unwrap().phase;
-            let context = |e: String| format!("{} {phase:?}: {e}", a.attempt_id);
+            let context = |e: Message| e.within(format!("{} {phase:?}", a.attempt_id));
             let step = (a.node_id.clone(), phase);
             if completed.contains(&step) {
                 return Err(context("unexpected repeat during preparation".into()));
@@ -76,7 +78,8 @@ fn prepare(run: &str) -> Result<Session, String> {
                         "INV-028: premature {} {:?}",
                         early.attempt_id,
                         early.work.as_ref().unwrap().phase
-                    ));
+                    )
+                    .into());
                 }
                 if let Some(q) = prefix
                     .state
@@ -84,10 +87,8 @@ fn prepare(run: &str) -> Result<Session, String> {
                     .values()
                     .find(|q| q.node_id != "J1/approve")
                 {
-                    return Err(context(format!(
-                        "unexpected early question {}",
-                        q.request_id
-                    )));
+                    let early = format!("unexpected early question {}", q.request_id);
+                    return Err(context(early.into()));
                 }
             }
         }
@@ -121,7 +122,7 @@ fn completed<'a>(
     attempts: &'a [Attempt<'a>],
     node: &str,
     phase: Phase,
-) -> Result<&'a Attempt<'a>, String> {
+) -> Result<&'a Attempt<'a>, Message> {
     let mut matching = attempts.iter().filter(|a| {
         a.action.node_id == node && a.action.work.as_ref().is_some_and(|w| w.phase == phase)
     });
@@ -144,7 +145,8 @@ fn completed<'a>(
         return Err(format!(
             "expected one admitted success for {phase:?}, got inconsistent {}",
             a.action.attempt_id
-        ));
+        )
+        .into());
     }
     Ok(a)
 }
@@ -155,7 +157,7 @@ fn copy_check(
     node: &str,
     material: &Material,
     port: &str,
-) -> Result<u64, String> {
+) -> Result<u64, Message> {
     let copy = completed(attempts, node, Copy)?;
     let check = completed(attempts, node, Execute)?;
     let confirm = completed(attempts, node, AcceptCopy)?;
@@ -183,14 +185,15 @@ fn copy_check(
         return Err(format!(
             "expected confirmed {node} on {} v{}, got inconsistent {} / {}",
             material.source, material.version, check.action.attempt_id, confirm.action.attempt_id
-        ));
+        )
+        .into());
     }
     Ok(confirmed.record.time)
 }
 
 // All continuations share this immutable prefix. Check actual inputs and
 // receipts once, before trusting the candidate in either approval.
-fn evidence(s: &Session) -> Result<Evidence, String> {
+fn evidence(s: &Session) -> Result<Evidence, Message> {
     let attempts = s.attempts();
     let snapshot = completed(&attempts, "J1/snapshot", Capture)?;
     let tree = accepted(s, snapshot.action, "tree")?;
@@ -214,8 +217,8 @@ fn evidence(s: &Session) -> Result<Evidence, String> {
     let confirm = completed(&attempts, "J1/candidate", Confirm)?;
     let id = &confirm.action.attempt_id;
     let pair = format!("J1/candidate {BASE} → {sha} {id}");
-    let recheck =
-        completed(&attempts, "J1/candidate", Recheck).map_err(|e| format!("{pair}: {e}"))?;
+    let recheck = completed(&attempts, "J1/candidate", Recheck)
+        .map_err(|e| format!("{pair}: {}", e.english()))?;
     let candidate = s
         .state
         .status("J1/candidate")
@@ -235,7 +238,7 @@ fn evidence(s: &Session) -> Result<Evidence, String> {
             return Err(format!(
                 "{pair}: expected git.verify in workspace of {}, got different command or workspace for {}",
                 origin.action.attempt_id, action.attempt_id
-            ));
+            ).into());
         }
     }
     if confirm.site.unwrap().workspace != integration.site.unwrap().workspace
@@ -262,7 +265,8 @@ fn evidence(s: &Session) -> Result<Evidence, String> {
     {
         return Err(format!(
             "{pair}: expected verified snapshot and rechecked candidate, got inconsistent evidence"
-        ));
+        )
+        .into());
     }
     copy_check(s, &attempts, "J1/audit", candidate, "commit")?;
     let g = s.state.requests().values().next().ok_or("missing G")?;
@@ -309,7 +313,7 @@ fn criteria(s: &Session) -> Option<&str> {
         .map(|q| q.id.as_str())
 }
 
-fn gates(s: &Session, proof: &Evidence) -> Result<(), String> {
+fn gates(s: &Session, proof: &Evidence) -> Result<(), Message> {
     let b = &proof.candidate;
     let graph = approved(s, &proof.graph);
     let open = |id: &str| {
@@ -340,7 +344,7 @@ fn gates(s: &Session, proof: &Evidence) -> Result<(), String> {
         return Err(format!(
             "expected one K only after G and successful CheckCriteria, got G approved={graph}, CheckCriteria {:?} completed at {checked:?}, K {ids:?}",
             docs.map(|a| &a.attempt_id)
-        ));
+        ).into());
     }
     let decision = decisions.first();
     if let Some(q) = decision {
@@ -350,7 +354,7 @@ fn gates(s: &Session, proof: &Evidence) -> Result<(), String> {
             || Some(q.index) != checked
             || q.attempt.as_ref() != docs.map(|a| &a.attempt_id)
             || !matches!(&q.approval, Some((name, r)) if name == "accept-criteria" && r == &revision)
-            || !q.message.contains("[3, 7]")
+            || !q.message.english().contains("[3, 7]")
             || q.closed.is_none() != open(&q.id)
             || open(&q.id) != s.state.requests().contains_key(&q.id)
             || q.closed.is_none()
@@ -360,10 +364,9 @@ fn gates(s: &Session, proof: &Evidence) -> Result<(), String> {
                         && k.inputs.get("candidate") == Some(b)
                 })
         {
-            return Err(format!(
-                "expected K on {revision} [3, 7], got inconsistent {}",
-                q.id
-            ));
+            return Err(
+                format!("expected K on {revision} [3, 7], got inconsistent {}", q.id).into(),
+            );
         }
     }
 
@@ -385,7 +388,7 @@ fn gates(s: &Session, proof: &Evidence) -> Result<(), String> {
             return Err(format!(
                 "expected G, documents and K before CheckTarget, got {:?} {} (G={graph}, K={consent})",
                 w.phase, a.attempt_id
-            ));
+            ).into());
         }
     }
     Ok(())
@@ -409,7 +412,7 @@ fn check_request(
     event: &Event,
     effect: Effect,
     revoked: bool,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let mode = parent.state.mode();
     let expected = match event {
         Event::Answer { request_id, answer } => {
@@ -456,7 +459,7 @@ fn check_request(
         _ => Recorded,
     };
     if expected != effect {
-        return Err(format!("expected {expected:?}, got {effect:?}"));
+        return Err(format!("expected {expected:?}, got {effect:?}").into());
     }
     Ok(())
 }
@@ -467,7 +470,7 @@ fn check(
     effect: Effect,
     s: &Session,
     proof: &Evidence,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     // Unknown already confirms release. A later Stop cannot withdraw that attempt.
     let revoked = parent.history.iter().any(|r| r.event == Event::Cancel)
         || parent
@@ -479,7 +482,7 @@ fn check(
     if effect != Recorded {
         return Ok(());
     }
-    gates(s, proof).map_err(|e| format!("INV-027: {e}"))?;
+    gates(s, proof).map_err(|e| format!("INV-027: {}", e.english()))?;
     let record = s.history.last().unwrap();
     let paused = s
         .history
@@ -503,16 +506,17 @@ fn check(
         .map(|a| &a.attempt_id)
         .collect();
     if targets.len() != usize::from(issue) || targets.iter().any(|id| !s.state.pending(id)) {
-        return Err(format!(
-            "INV-027: expected CheckTarget reservation={issue}, got {targets:?}"
-        ));
+        return Err(
+            format!("INV-027: expected CheckTarget reservation={issue}, got {targets:?}").into(),
+        );
     }
     if let Event::Admit { attempt_id, .. } = event
         && (s.state.pending(attempt_id) || !s.state.running().any(|id| id == attempt_id))
     {
         return Err(format!(
             "INV-027: expected live {attempt_id} after Admit, got no active admission"
-        ));
+        )
+        .into());
     }
 
     let success = match event {
@@ -539,7 +543,8 @@ fn check(
     {
         return Err(format!(
             "INV-027: expected acceptance={accept}, got inconsistent decision on {success:?}"
-        ));
+        )
+        .into());
     }
     continuity(parent, s, proof, accepted(s))
 }
@@ -549,7 +554,7 @@ fn continuity(
     s: &Session,
     proof: &Evidence,
     accepted: bool,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     queue::deliveries(s, if accepted { &["J1"] } else { &[] })?;
     ensure(
         !s.closed() || s.history.iter().any(|r| r.event == Event::Cancel),
@@ -580,7 +585,8 @@ fn continuity(
             "INV-028: expected J2 Integrate issue={issue}, base {BASE}, target {}, got {:?}",
             proof.candidate.value,
             actual.map(|a| (&a.attempt_id, &a.work.as_ref().unwrap().target))
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -592,7 +598,7 @@ fn answer(id: &str, answer: Answer) -> Event {
     }
 }
 
-fn advance(s: &mut Session, run: &str, proof: &Evidence, event: Event) -> Result<(), String> {
+fn advance(s: &mut Session, run: &str, proof: &Evidence, event: Event) -> Result<(), Message> {
     let next = record(s, run, event.clone())?;
     check(s, &event, Effect::Recorded, &next, proof)?;
     *s = next;
@@ -605,7 +611,7 @@ fn reserve(
     proof: &Evidence,
     id: &str,
     phase: Phase,
-) -> Result<Action, String> {
+) -> Result<Action, Message> {
     advance(s, run, proof, answer(id, Answer::Approve))?;
     advance(s, run, proof, Event::Wake)?;
     let a = delivery(s, phase)
@@ -738,11 +744,11 @@ impl Start {
     }
 }
 
-pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     let run = &format!("{NAME}-{seed}");
-    let mut s = prepare(run).map_err(|e| format!("INV-027 setup G: {e}"))?;
-    let proof = evidence(&s).map_err(|e| format!("INV-027 setup G: {e}"))?;
-    gates(&s, &proof).map_err(|e| format!("INV-027 setup G: {e}"))?;
+    let mut s = prepare(run).map_err(|e| format!("INV-027 setup G: {}", e.english()))?;
+    let proof = evidence(&s).map_err(|e| format!("INV-027 setup G: {}", e.english()))?;
+    gates(&s, &proof).map_err(|e| format!("INV-027 setup G: {}", e.english()))?;
     let pair = format!(
         "J1 generation 0 {BASE} → {} G={}",
         proof.candidate.value.as_str().unwrap(),
@@ -760,7 +766,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
     push(Start::Graph, "G (4–6 requests)".to_owned(), &s, 4);
     // A defect may also prevent building a later start. Prefer the shortest
     // failing continuation over a failure to construct that start.
-    let setup = (|| -> Result<(), String> {
+    let setup = (|| -> Result<(), Message> {
         let docs = reserve(&mut s, run, &proof, &proof.graph, CheckCriteria)?;
         let success = queue::success(&s, &docs);
         advance(&mut s, run, &proof, success)?;
@@ -796,7 +802,10 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
                     },
                 )
                 .map_err(|e| {
-                    format!("INV-027/INV-028: {pair}, start {label}, depth {limit}: {e}")
+                    format!(
+                        "INV-027/INV-028: {pair}, start {label}, depth {limit}: {}",
+                        e.english()
+                    )
                 })?;
         }
     }
@@ -805,11 +814,11 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
         let branch = frontier
             .finish()
             .and_then(|()| examples.finish(run))
-            .map_err(|e| format!("INV-027/INV-028: {pair}, start {label}: {e}"))?;
+            .map_err(|e| format!("INV-027/INV-028: {pair}, start {label}: {}", e.english()))?;
         if matches!(phase, Start::Target) {
             report = Some(branch);
         }
     }
-    setup.map_err(|e| format!("INV-027: {pair}, setup: {e}"))?;
+    setup.map_err(|e| format!("INV-027: {pair}, setup: {}", e.english()))?;
     report.ok_or_else(|| "INV-028: missing J2 report".into())
 }

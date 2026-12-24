@@ -6,10 +6,10 @@ ownerCriteria = []
 
 # 009a. equipment
 
-## Цель
+## Goal
 
-Добавь в начало списка modules.txt название equipment. Сохрани ранее добавленные названия при интеграции.
+Add the name equipment to the top of the list in modules.txt. Keep the names added earlier when integrating.
 
-## Критерии готовности
+## Acceptance criteria
 
-1. В modules.txt есть отдельная строка equipment.
+1. modules.txt has a separate line equipment.

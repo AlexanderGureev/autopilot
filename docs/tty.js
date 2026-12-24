@@ -107,8 +107,6 @@ const termui = (() => {
     return s >= 3600 ? `${Math.floor(s / 3600)}:${clock}` : clock
   }
 
-  const outOf = (n, one, many) => n % 10 === 1 && n % 100 !== 11 ? one : many
-
   // A frame: its size, the clock of the animation and empty lines.
   const canvas = (cols, rows, tick) => ({ cols, rows, tick, line: () => new Line(cols) })
 
@@ -154,7 +152,7 @@ const termui = (() => {
 
   function scale(f, line, view, reserve) {
     const total = view.inks.length
-    const count = ` из ${total} ${outOf(total, view.one, view.many)}`
+    const count = ` ${view.total(total)}`
     const digits = String(view.done)
     const size = Math.min(line.left - width(digits) - width(count) - 3 - reserve, Math.max(2 * total - 1, 44))
 
@@ -307,7 +305,7 @@ const termui = (() => {
       const at = steps.findIndex(step => step.id === selected)
       const step = steps[at]
       const { tone, status } = states.get(selected)
-      const place = rows.length > count ? `${at + 1} из ${steps.length}` : ''
+      const place = rows.length > count ? tr('{n} of {total}', { n: at + 1, total: steps.length }) : ''
       lines.push(f.line(), rule(f, [[BOLD, step.label ?? step.id], [PLAIN, '   '], [tone, status]], place), f.line())
       lines.push(...panel(step, limit).slice(0, limit))
     }
@@ -377,7 +375,7 @@ const termui = (() => {
     line.spaces(2)
 
     if (prompt) {
-      const hints = [[BOLD, 'Enter', 'key:Enter'], [MUTED, ` ${prompt.submit}   `, 'key:Enter'], [BOLD, 'Esc', 'key:Escape'], [MUTED, ' отмена', 'key:Escape']]
+      const hints = [[BOLD, 'Enter', 'key:Enter'], [MUTED, ` ${prompt.submit}   `, 'key:Enter'], [BOLD, 'Esc', 'key:Escape'], [MUTED, ` ${tr('cancel')}`, 'key:Escape']]
       line.sides(f.cols < 60 ? hints.slice(0, 2) : hints, left => {
         left.put(STRONG, prompt.label)
         if (prompt.text === undefined) return
@@ -414,7 +412,7 @@ const termui = (() => {
 
   // Box lines are drawn in CSS and other symbols sit in one cell, because the
   // web font has neither.
-  const SAFE = /[ -~ -ÿЁ-џ–—…›↑↓]/
+  const SAFE = /[ -~\u00a0-\u00ff\u0401-\u045f–—…›↑↓]/
   const BOX = { '━': 'b-h2', '─': 'b-h1', '│': 'b-v', '├': 'b-vr', '╮': 'b-ld', '╯': 'b-lu', '▏': 'b-bar' }
   const escape = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
@@ -460,7 +458,7 @@ const termui = (() => {
 
   return {
     PLAIN, BOLD, MUTED, FAINT, ORANGE, STRONG, GOLD, GREEN, RED, BLUE, GAP, SLOT, MARKS,
-    Line, canvas, width, clamp, elapsed, spinner, outOf,
+    Line, canvas, width, clamp, elapsed, spinner,
     putMark, segments, header, trail, rule, clipped, panelLimit, graph, text, footer, paint, ratio
   }
 })()

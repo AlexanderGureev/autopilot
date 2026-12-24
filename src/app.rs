@@ -24,6 +24,8 @@ pub(crate) mod work;
 pub(crate) use crate::core::{Mode, Request, RequestKind, WaitKind, WaitReason};
 pub(crate) use crate::core::{ProcessRule, ProjectError, ReferenceError};
 use crate::core::{State, decide};
+use crate::locale::Locale;
+use crate::message::{Message, msg};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -49,9 +51,9 @@ impl Commit<'_> {
 }
 
 pub(crate) trait Storage {
-    fn read(&self, id: &str) -> Result<Session, String>;
-    fn sync(&self, id: &str, session: &mut Session) -> Result<(), String>;
-    fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String>;
+    fn read(&self, id: &str) -> Result<Session, Message>;
+    fn sync(&self, id: &str, session: &mut Session) -> Result<(), Message>;
+    fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), Message>;
     fn append(
         &mut self,
         run: &str,
@@ -95,6 +97,8 @@ pub(crate) struct Journal<'a> {
     storage: &'a mut dyn Storage,
     dispatch: Dispatch,
     channels: Map<Channel>,
+    // Notices are the only text the application itself hands to a person.
+    locale: Locale,
     pending: Outbox,
 }
 
@@ -121,7 +125,7 @@ pub(crate) trait Recovery {
         action: &Action,
         site: &Site,
         retry: bool,
-    ) -> Result<Option<Event>, String>;
+    ) -> Result<Option<Event>, Message>;
 
     fn working(&self) -> bool {
         false
@@ -157,7 +161,7 @@ pub(crate) enum Monitor {
 pub(crate) enum Poll {
     Prepared {
         attempt_id: String,
-        site: Result<Site, String>,
+        site: Result<Site, Message>,
     },
     Gate(String),
     Ready(Box<Event>),
@@ -165,11 +169,11 @@ pub(crate) enum Poll {
     Yield,
 }
 
-pub(crate) fn now() -> Result<u64, String> {
+pub(crate) fn now() -> Result<u64, Message> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|t| t.as_millis() as u64)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string().into())
 }
 
 pub(crate) trait Runtime {
@@ -177,7 +181,7 @@ pub(crate) trait Runtime {
         false
     }
 
-    fn now(&self) -> Result<u64, String>;
+    fn now(&self) -> Result<u64, Message>;
     fn monotonic(&self) -> Instant {
         Instant::now()
     }
@@ -187,7 +191,7 @@ pub(crate) trait Runtime {
         plan: &Plan,
         action: &Action,
         previous: Option<&str>,
-    ) -> Result<Option<Site>, String>;
+    ) -> Result<Option<Site>, Message>;
     fn available(&self, _: &Action) -> bool {
         true
     }
@@ -198,21 +202,21 @@ pub(crate) trait Runtime {
         site: &Site,
         admitted: Instant,
         previous: impl FnOnce() -> Option<protocol::TurnAddress>,
-    ) -> Result<(), String>;
-    fn release(&mut self, attempt_id: &str) -> Result<(), String>;
-    fn stop(&mut self, attempt_id: &str) -> Result<(), String>;
-    fn next(&mut self, can_wait: bool) -> Result<Poll, String>;
-    fn wait(&mut self, limit: Duration, monitor: Monitor) -> Result<(), String>;
+    ) -> Result<(), Message>;
+    fn release(&mut self, attempt_id: &str) -> Result<(), Message>;
+    fn stop(&mut self, attempt_id: &str) -> Result<(), Message>;
+    fn next(&mut self, can_wait: bool) -> Result<Poll, Message>;
+    fn wait(&mut self, limit: Duration, monitor: Monitor) -> Result<(), Message>;
 }
 
 #[derive(Clone)]
 pub(crate) struct Question {
     pub id: String,
-    pub message: String,
+    pub message: Message,
     pub attempt: Option<String>,
     pub approval: Option<(String, String)>,
     pub edition: Option<u64>,
-    pub invalidated: Option<(usize, String)>,
+    pub invalidated: Option<(usize, Message)>,
     pub retry: bool,
     pub opened: u64,
     pub index: usize,
@@ -262,25 +266,24 @@ impl Session {
         }
     }
 
-    pub fn restore(plan: Plan, records: Vec<Record>) -> Result<Self, String> {
+    pub fn restore(plan: Plan, records: Vec<Record>) -> Result<Self, Message> {
         let mut session = Self::new(plan);
 
         session.extend(records)?;
         Ok(session)
     }
 
-    pub fn extend(&mut self, records: Vec<Record>) -> Result<(), String> {
+    pub fn extend(&mut self, records: Vec<Record>) -> Result<(), Message> {
         for record in records {
             self.commit(record.time, record.event.clone(), |actual| {
                 if *actual.record != record {
-                    return Err(WriteError::Storage(format!(
-                        "replay mismatch at {}",
-                        record.time
-                    )));
+                    return Err(WriteError::Storage(
+                        format!("replay mismatch at {}", record.time).into(),
+                    ));
                 }
                 Ok(())
             })
-            .map_err(|e| format!("replay failed: {}", String::from(e)))?;
+            .map_err(|e| Message::from(e).within("replay failed"))?;
         }
 
         Ok(())
@@ -350,7 +353,7 @@ impl Session {
 
         self.history
             .try_reserve(1)
-            .map_err(|e| Error::Runtime(e.to_string()))?;
+            .map_err(|e| Error::Runtime(e.to_string().into()))?;
         save(Commit {
             before: self,
             record: &record,
@@ -477,7 +480,7 @@ impl Session {
         let fact = Event::Reconciled {
             attempt_id,
             outcome: Outcome::Unstarted {
-                message: "Отозвано до допуска".into(),
+                message: "withdrawn before admission".into(),
                 temporary: false,
             },
             diagnostics: Diagnostics {
@@ -488,7 +491,7 @@ impl Session {
         self.apply(db, id, fact, now)
     }
 
-    pub fn replay(&self) -> Result<(), String> {
+    pub fn replay(&self) -> Result<(), Message> {
         let copy = Self::restore(self.plan.clone(), self.history.clone())?;
 
         if copy.state != self.state {
@@ -711,9 +714,9 @@ impl Session {
         } = &command
             && *confirmed != self.history.len()
         {
-            return Err(Error::Conflict(
-                "Сверка изменила версию. Заново проверьте шаг через retry".into(),
-            ));
+            return Err(Error::Conflict(msg!(
+                "Reconciliation changed the version. Check the step again with retry"
+            )));
         }
         let mut wake = matches!(command, Event::Resume | Event::Retry { .. });
         // Once due, a contender waits for the usual resource or dependency

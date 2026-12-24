@@ -1,4 +1,5 @@
 use super::super::model::*;
+use crate::message::Message;
 
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct SessionOwner {
@@ -87,7 +88,7 @@ pub(super) struct Attempt {
     pub retry: Retry,
     pub batch: u64,
     pub retry_cause: Option<RetryCause>,
-    pub retry_block: Option<&'static str>,
+    pub retry_block: Option<Message>,
     pub repair: Option<Repair>,
 }
 
@@ -127,7 +128,7 @@ impl Journal {
         id: &str,
         outcome: &Outcome,
         diagnostics: &Diagnostics,
-    ) -> Result<&mut Attempt, String> {
+    ) -> Result<&mut Attempt, Message> {
         let attempt = self.attempts.get_mut(id).unwrap().last_mut().unwrap();
         attempt.record(outcome, diagnostics)?;
 
@@ -177,7 +178,7 @@ impl Receipt {
         }
     }
 
-    pub fn merge(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), String> {
+    pub fn merge(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), Message> {
         let before = &self.diagnostics;
         let irreversible = before.irreversible_effect || diagnostics.irreversible_effect;
         if before.group_stopped == Some(true) && diagnostics.group_stopped == Some(false) {
@@ -254,7 +255,7 @@ impl Receipt {
 }
 
 impl Attempt {
-    fn record(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), String> {
+    fn record(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), Message> {
         let receipt = self.receipt.get_or_insert_with(|| {
             Box::new(Receipt {
                 conflicting: false,

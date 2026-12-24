@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
-"""Bind the release to one push, prepare native or full assets and verify publication."""
+"""Bind the release to one push, prepare native or full assets, verify publication and retry lost jobs."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
+import time
+
+# An ignored cache would keep a disposable Git worktree alive.
+sys.dont_write_bytecode = True
+from pages import build
 
 
 dist = Path("dist")
 component = r"(?:0|[1-9][0-9]*)"
 version = rf"{component}\.{component}\.{component}"
 tag_pattern = re.compile(rf"v(?P<base>{version})(?:-nightly\.(?P<number>[1-9][0-9]*))?")
-all_archives = [
+# Releases up to 1.4.0 also have a build for Intel Macs. SHA256SUMS keeps this order.
+retired_archive = "autopilot-macos-x86_64.tar.gz"
+known_archives = [
     f"autopilot-{system}-{arch}.tar.gz"
     for system in ("macos", "linux")
     for arch in ("arm64", "x86_64")
 ]
+all_archives = [name for name in known_archives if name != retired_archive]
 
 
 def require(condition, message):
@@ -87,7 +94,7 @@ def candidate(repo, tag, archives, *, prepare):
         digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
 
     # The common installer is a new file. Its own native check must travel
-    # with the four original archive checks, including on a publish retry.
+    # with the original archive checks, including on a publish retry.
     if archives == all_archives:
         source = os.environ["RELEASE_SHA"]
         require(re.fullmatch("[a-f0-9]{40}", source), "Invalid release commit")
@@ -190,9 +197,11 @@ def missing_assets(repo, release, tag, source, expected=None):
         require(fingerprint(expected["install.sh"][1]) in body, f"{tag}: different release candidate")
 
     missing = set(all_archives + ["SHA256SUMS", "install.sh"])
+    allowed = missing if expected else missing | {retired_archive}
+    seen = set()
     for asset in release["assets"]:
         name = asset["name"]
-        require(name in missing, f"{tag}: unexpected or duplicate remote asset: {name}")
+        require(name in allowed and name not in seen, f"{tag}: unexpected or duplicate remote asset: {name}")
         size, digest = asset["size"], asset.get("digest")
         require(
             asset["state"] == "uploaded" and size > 0 and re.fullmatch("sha256:[0-9a-f]{64}", digest or "")
@@ -203,9 +212,9 @@ def missing_assets(repo, release, tag, source, expected=None):
         # Stable releases predating the two channels don't have a fingerprint.
         if name == "install.sh" and (release["prerelease"] or "<!-- install.sh " in body):
             require(fingerprint(digest) in body, f"{tag}: installer differs from the verified candidate")
-        missing.remove(name)
+        seen.add(name)
 
-    return missing
+    return missing - seen
 
 
 def verified_installer(repo, release):
@@ -230,10 +239,10 @@ def verified_installer(repo, release):
         require(len(data) == asset["size"] and "sha256:" + digest == asset["digest"],
                 f"{tag}: invalid download of {name}")
         digests[name] = digest
-        if name not in all_archives:
+        if name not in known_archives:
             files[name] = data
 
-    sums = checksums(digests, all_archives).encode()
+    sums = checksums(digests, [name for name in known_archives if name in digests]).encode()
     installer = files["install.sh"]
     require(
         files["SHA256SUMS"] == sums and sums in installer
@@ -328,17 +337,47 @@ def pages(repo):
     nightly = newest(inventory, nightly=True)
     installer = verified_installer(repo, nightly) if nightly else None
 
-    html = Path("docs/index.html").read_text()
-    for prefix in ("^autopilot ", "<span>Autopilot "):
-        html, count = re.subn(rf"({prefix}){version}(?:-nightly\.\d+)?", rf"\g<1>{tag[1:]}", html, flags=re.MULTILINE)
-        require(count == 1, f"Expected one version after {prefix}")
-
-    shutil.copytree("docs", dist, ignore=shutil.ignore_patterns("nightly.sh"))
-    (dist / "index.html").write_text(html)
+    build(Path.cwd(), dist, version=tag[1:], url=os.environ["SITE_URL"])
     if installer:
         (dist / "nightly.sh").write_bytes(installer)
         print(f"nightly.sh: {nightly['tag_name']}")
     print(f"Latest: {tag}")
+
+
+def retry(repo, number):
+    # GitHub cancels a job that gets no hosted runner in 15 minutes and does not
+    # queue it again. Only such jobs are repeated. A failed check needs a fix.
+    run = f"repos/{repo}/actions/runs/{number}"
+    attempt = 1
+    while True:
+        try:
+            state = api(run)
+        except subprocess.CalledProcessError as error:
+            print(f"Could not read the run, asking again: {error}", flush=True)
+            state = None
+
+        if not state or state["status"] != "completed" or state["run_attempt"] < attempt:
+            time.sleep(60)
+            continue
+        if state["conclusion"] == "success":
+            break
+
+        jobs = api(f"{run}/jobs?filter=latest&per_page=100")["jobs"]
+        failed = [job for job in jobs if job["conclusion"] not in ("success", "skipped")]
+        lost = failed and all(job["conclusion"] == "cancelled" and not job["runner_name"] for job in failed)
+        # A run cancelled by a person has its own conclusion.
+        if state["conclusion"] != "failure" or not lost:
+            print(f"Not retrying: {state['conclusion']}, {[job['name'] for job in failed]}")
+            return
+
+        attempt = state["run_attempt"] + 1
+        require(attempt <= 10, "No hosted runner after 10 attempts")
+        print(f"No runner for {[job['name'] for job in failed]}, starting attempt {attempt}", flush=True)
+        subprocess.run(["gh", "api", f"{run}/rerun-failed-jobs", "-X", "POST"], check=True)
+
+    # A run repeated with the workflow token may not start other workflows by itself.
+    subprocess.run(["gh", "api", f"repos/{repo}/actions/workflows/pages.yml/dispatches",
+                    "-X", "POST", "-f", "ref=main"], check=True)
 
 
 def main(args):
@@ -350,10 +389,14 @@ def main(args):
         pages(os.environ["GITHUB_REPOSITORY"])
         return
 
+    if args == ["retry"]:
+        retry(os.environ["GITHUB_REPOSITORY"], os.environ["RELEASE_RUN"])
+        return
+
     preparing = args[:1] == ["prepare"] and len(args) <= 2
     require(
         preparing or args in (["stamp"], ["publish"]),
-        "Usage: tools/release-assets identify | stamp | prepare [platform] | publish | pages",
+        "Usage: tools/release-assets identify | stamp | prepare [platform] | publish | pages | retry",
     )
 
     tag = os.environ["RELEASE_TAG"]

@@ -2,6 +2,7 @@ use super::{
     Binding, Catalog, Edit, Event, Import, Journal, Map, Names, Origin, Session, Status, Values,
     sources::Inventory,
 };
+use crate::message::{Message, msg};
 
 #[derive(Default, Clone)]
 pub(crate) struct Add {
@@ -27,7 +28,7 @@ impl Session {
         catalog: &Catalog,
         items: &mut Inventory,
         add: Add,
-    ) -> Result<Selected, String> {
+    ) -> Result<Selected, Message> {
         let q = self.plan.queue.as_ref().ok_or("not a queue")?;
         let mut assigned = Vec::new();
         if add.keys.is_empty() && !add.all {
@@ -37,7 +38,9 @@ impl Session {
             return Ok(Selected {
                 assigned,
                 edit: Edit::Manual {
-                    workflow: add.workflow.ok_or("Для ручной задачи укажите --workflow")?,
+                    workflow: add
+                        .workflow
+                        .ok_or(msg!("Give --workflow for a manual job"))?,
                     input: add.input,
                     after: add.after,
                 },
@@ -50,7 +53,7 @@ impl Session {
         let workflow = add.workflow.as_ref().unwrap_or(&source.workflow);
         items
             .diagnose(q, name, catalog, workflow)
-            .map_err(|e| format!("{name} {:?}: {e}", add.keys))?;
+            .map_err(|e| e.within(format!("{name} {:?}", add.keys)))?;
         let delivery = catalog.requires_assignment(workflow);
 
         let keys = if add.all {
@@ -80,14 +83,14 @@ impl Session {
                 && job.source.as_ref().unwrap().revision == proof.revision
             {
                 if !selected.insert(key.clone()) {
-                    return Err(format!("{name}: duplicate key {key}"));
+                    return Err(format!("{name}: duplicate key {key}").into());
                 }
                 assigned.push(job.job_id.clone());
                 continue;
             }
             let id = items.find(&key)?;
             if !selected.insert(id.to_owned()) {
-                return Err(format!("{name}: duplicate key {id}"));
+                return Err(format!("{name}: duplicate key {id}").into());
             }
             if !add.all
                 && let Some(job) = q.producer(name, id)
@@ -104,7 +107,7 @@ impl Session {
             index += 1;
             let item = &items.items[&key];
             if let Some(problem) = &item.problem {
-                return Err(format!("{name}:{path}: {problem}"));
+                return Err(format!("{name}:{path}: {problem}").into());
             }
 
             let mut requires = Map::new();
@@ -130,11 +133,12 @@ impl Session {
                 } else {
                     return Err(format!(
                         "{chain}: unavailable for {workflow}, requires a compatible assignment"
-                    ));
+                    )
+                    .into());
                 };
                 if assigned.is_none() && selected.insert(dep.clone()) {
                     if !add.with_deps {
-                        return Err(format!("{chain} missing, use --with-deps"));
+                        return Err(format!("{chain} missing, use --with-deps").into());
                     }
                     pending.push((dep.clone(), chain));
                 }

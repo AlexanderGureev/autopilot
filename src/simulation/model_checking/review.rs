@@ -2,6 +2,7 @@ use super::{Effect, Examples, Frontier, begin, probe, starts};
 use crate::app::{
     Action, Answer, Event, Map, Material, Mode, Outcome, RequestKind, Session, Status, Turn,
 };
+use crate::message::Message;
 use crate::simulation::{
     accepted,
     agents::{self, AUTHOR},
@@ -22,7 +23,7 @@ struct Round {
     start: usize,
 }
 
-fn append(s: &Session, run: &str, event: &Event, expected: &[&str]) -> Result<Session, String> {
+fn append(s: &Session, run: &str, event: &Event, expected: &[&str]) -> Result<Session, Message> {
     let (effect, branch) = probe(s, run, event)?;
     let issued: Vec<_> = branch
         .history
@@ -38,12 +39,13 @@ fn append(s: &Session, run: &str, event: &Event, expected: &[&str]) -> Result<Se
         return Err(format!(
             "at {} ms expected Recorded with {expected:?}, got {effect:?} with {issued:?}",
             s.history.len()
-        ));
+        )
+        .into());
     }
     Ok(branch)
 }
 
-fn admit(s: &mut Session, run: &str, node: &str) -> Result<Action, String> {
+fn admit(s: &mut Session, run: &str, node: &str) -> Result<Action, Message> {
     let a = s
         .state
         .reservations()
@@ -54,9 +56,10 @@ fn admit(s: &mut Session, run: &str, node: &str) -> Result<Action, String> {
         attempt_id: a.attempt_id.clone(),
         site: site(&s.plan, &a),
     };
-    *s = append(s, run, &event, &[]).map_err(|e| format!("Admit({}): {e}", a.attempt_id))?;
+    *s = append(s, run, &event, &[])
+        .map_err(|e| format!("Admit({}): {}", a.attempt_id, e.english()))?;
     if s.state.pending(&a.attempt_id) || !s.state.running().any(|id| id == &a.attempt_id) {
-        return Err(format!("expected live {}, got no admission", a.attempt_id));
+        return Err(format!("expected live {}, got no admission", a.attempt_id).into());
     }
     Ok(a)
 }
@@ -71,11 +74,11 @@ fn completed(a: &Action, port: &str, value: &str) -> Event {
     )
 }
 
-fn submit(mut s: Session, run: &str) -> Result<(Session, Round), String> {
+fn submit(mut s: Session, run: &str) -> Result<(Session, Round), Message> {
     let writer = admit(&mut s, run, AUTHOR)?;
     let event = completed(&writer, "draft", "article.txt");
     s = append(&s, run, &event, &CHECKS)
-        .map_err(|e| format!("Finished({}): {e}", writer.attempt_id))?;
+        .map_err(|e| format!("Finished({}): {}", writer.attempt_id, e.english()))?;
     let draft = accepted(&s, &writer, "draft")?.clone();
     let checks = [admit(&mut s, run, "facts")?, admit(&mut s, run, "review")?];
     for a in &checks {
@@ -83,7 +86,8 @@ fn submit(mut s: Session, run: &str) -> Result<(Session, Round), String> {
             return Err(format!(
                 "expected fresh {} on {}, got different subject or inherited session",
                 a.attempt_id, writer.attempt_id
-            ));
+            )
+            .into());
         }
     }
     if !matches!(s.state.status("article"), Some(Status::Succeeded {outputs}) if outputs.get("draft") == Some(&draft))
@@ -93,7 +97,7 @@ fn submit(mut s: Session, run: &str) -> Result<(Session, Round), String> {
         return Err(format!(
             "expected article output from {} before approval, got inconsistent call or early question",
             writer.attempt_id
-        ));
+        ).into());
     }
     let start = s.history.len();
     Ok((
@@ -107,18 +111,15 @@ fn submit(mut s: Session, run: &str) -> Result<(Session, Round), String> {
     ))
 }
 
-fn first(run: &str) -> Result<(Session, Round), String> {
+fn first(run: &str) -> Result<(Session, Round), Message> {
     let plan = agents::report().map_err(|_| "expected report plan, got fixture error")?;
     if plan.execution.max_parallel != 2 {
-        return Err(format!(
-            "expected two slots, got {}",
-            plan.execution.max_parallel
-        ));
+        return Err(format!("expected two slots, got {}", plan.execution.max_parallel).into());
     }
     submit(prepare(plan, run, &[AUTHOR])?, run)
 }
 
-fn prepare(plan: crate::app::Plan, run: &str, after: &[&str]) -> Result<Session, String> {
+fn prepare(plan: crate::app::Plan, run: &str, after: &[&str]) -> Result<Session, Message> {
     let mut s = begin(&Session::new(plan), run)?;
     let left = admit(&mut s, run, "left")?;
     let right = admit(&mut s, run, "right")?;
@@ -130,7 +131,8 @@ fn prepare(plan: crate::app::Plan, run: &str, after: &[&str]) -> Result<Session,
             return Err(format!(
                 "expected accepted notes of {}, got different inputs",
                 a.attempt_id
-            ));
+            )
+            .into());
         }
     }
     Ok(s)
@@ -243,12 +245,12 @@ fn resubmit(
     one: &Round,
     old: &[Event; 2],
     run: &str,
-) -> Result<(Session, Round), String> {
-    let refused = append(v1, run, &old[0], &[]).map_err(|e| format!("facts-: {e}"))?;
-    let returned =
-        append(&refused, run, &old[1], &[AUTHOR]).map_err(|e| format!("facts- → review+: {e}"))?;
-    let (v2, two) =
-        submit(returned, run).map_err(|e| format!("facts- → review+ → resubmit: {e}"))?;
+) -> Result<(Session, Round), Message> {
+    let refused = append(v1, run, &old[0], &[]).map_err(|e| format!("facts-: {}", e.english()))?;
+    let returned = append(&refused, run, &old[1], &[AUTHOR])
+        .map_err(|e| format!("facts- → review+: {}", e.english()))?;
+    let (v2, two) = submit(returned, run)
+        .map_err(|e| format!("facts- → review+ → resubmit: {}", e.english()))?;
     if !matches!(one.writer.turn, Turn::Initial)
         || !matches!(two.writer.turn, Turn::Repair { .. })
         || two.draft.artifact.is_none()
@@ -270,11 +272,11 @@ fn resubmit(
     Ok((v2, two))
 }
 
-fn ask(v2: &Session, two: &Round, run: &str) -> Result<Session, String> {
+fn ask(v2: &Session, two: &Round, run: &str) -> Result<Session, Message> {
     let first = append(v2, run, &verdict(&two.checks[0], true), &[])
-        .map_err(|e| format!("INV-024: facts+: {e}"))?;
+        .map_err(|e| format!("INV-024: facts+: {}", e.english()))?;
     let q1 = append(&first, run, &verdict(&two.checks[1], true), &[])
-        .map_err(|e| format!("INV-024: facts+ → review+: {e}"))?;
+        .map_err(|e| format!("INV-024: facts+ → review+: {}", e.english()))?;
     check_round(&q1, run, two)?;
     Ok(q1)
 }
@@ -284,12 +286,12 @@ enum Probes<'a> {
     Answers(&'a Material),
 }
 
-pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
+pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     let run = &format!("{NAME}-{seed}");
-    invalidation(run).map_err(|e| format!("INV-023 early consent: {e}"))?;
-    delayed_skip(run).map_err(|e| format!("INV-024 delayed skip: {e}"))?;
-    selected_history(run).map_err(|e| format!("INV-024 selected history: {e}"))?;
-    let (v1, one) = first(run).map_err(|e| format!("report setup V1: INV-024: {e}"))?;
+    invalidation(run).map_err(|e| format!("INV-023 early consent: {}", e.english()))?;
+    delayed_skip(run).map_err(|e| format!("INV-024 delayed skip: {}", e.english()))?;
+    selected_history(run).map_err(|e| format!("INV-024 selected history: {}", e.english()))?;
+    let (v1, one) = first(run).map_err(|e| format!("report setup V1: INV-024: {}", e.english()))?;
     let old = [
         verdict(&one.checks[0], false),
         verdict(&one.checks[1], true),
@@ -304,7 +306,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
         Probes::Verdicts(&one, 8, verdicts(&one, &[])),
     )];
     let setup = match next {
-        Err(e) => Err(format!("report setup V2: INV-024: {e}")),
+        Err(e) => Err(format!("report setup V2: INV-024: {}", e.english())),
         Ok((v2, ref two)) => {
             let question = ask(&v2, two, run);
             cases.push((
@@ -322,7 +324,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
                         Probes::Answers(&two.draft),
                     ));
                 })
-                .map_err(|e| format!("report setup Q1: {e}"))
+                .map_err(|e| format!("report setup Q1: {}", e.english()))
         }
     };
     for depth in 1..=5 {
@@ -356,10 +358,12 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
                         check()
                             .and_then(|()| examples.observe(path, effect, branch))
                             .map(|_| ())
-                            .map_err(|e| format!("{id}: {e}"))
+                            .map_err(|e| e.within(id.to_string()))
                     },
                 )
-                .map_err(|e| format!("report, two slots, {label}, depth {limit}: {e}"))?;
+                .map_err(|e| {
+                    format!("report, two slots, {label}, depth {limit}: {}", e.english())
+                })?;
         }
     }
     let mut report = None;
@@ -367,7 +371,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, String> {
         let verified = frontier
             .finish()
             .and_then(|()| examples.finish(run))
-            .map_err(|e| format!("report, {label}: {e}"))?;
+            .map_err(|e| format!("report, {label}: {}", e.english()))?;
         if matches!(probes, Probes::Answers(_)) {
             report = Some(verified);
         }
@@ -382,8 +386,8 @@ fn orders(
     run: &str,
     replies: [Event; 2],
     late: &[Event],
-    mut check: impl FnMut(&Session, usize, bool) -> Result<(), String>,
-) -> Result<(), String> {
+    mut check: impl FnMut(&Session, usize, bool) -> Result<(), Message>,
+) -> Result<(), Message> {
     let mut seen = [false; 2];
     super::explore(
         root,
@@ -429,22 +433,19 @@ fn orders(
     Ok(())
 }
 
-fn one_return(s: &Session, writer: &Action, check: &str) -> Result<(), String> {
+fn one_return(s: &Session, writer: &Action, check: &str) -> Result<(), Message> {
     let mut issued = s.state.reservations();
     if !matches!(issued.next(),Some(a) if a.node_id==AUTHOR &&
         matches!(&a.turn, Turn::Repair{repair,..} if repair.len()==1 && repair[0].attempt_id==writer.attempt_id && repair[0].node_id==check))
         || issued.next().is_some()
         || !s.state.requests().is_empty()
     {
-        return Err(format!(
-            "expected one return from {check} for {}",
-            writer.attempt_id
-        ));
+        return Err(format!("expected one return from {check} for {}", writer.attempt_id).into());
     }
     Ok(())
 }
 
-fn delayed_skip(run: &str) -> Result<(), String> {
+fn delayed_skip(run: &str) -> Result<(), Message> {
     let graph = agents::RECHECK
         .replace("id = \"review\"", "id='review'\nafter=['facts']")
         .replace(
@@ -488,7 +489,7 @@ fn delayed_skip(run: &str) -> Result<(), String> {
                         .as_str()
                         .is_some_and(|r| r.contains("issues"))
                 {
-                    return Err(format!("lost skip on rejected edition: {c}"));
+                    return Err(format!("lost skip on rejected edition: {c}").into());
                 }
                 return Ok(());
             }
@@ -501,7 +502,7 @@ fn delayed_skip(run: &str) -> Result<(), String> {
     )
 }
 
-fn selected_history(run: &str) -> Result<(), String> {
+fn selected_history(run: &str) -> Result<(), Message> {
     let graph = agents::RECHECK
         .replace(
             "rejections = [\"review\", \"facts\"]",
@@ -552,7 +553,7 @@ fn selected_history(run: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn reservations(s: &Session, expected: &[&Action]) -> Result<(), String> {
+fn reservations(s: &Session, expected: &[&Action]) -> Result<(), Message> {
     let cancelled = s.state.mode() == Mode::Abandon;
     if s.state.reservations().ne(expected.iter().copied())
         || expected.iter().any(|a| {
@@ -566,7 +567,8 @@ fn reservations(s: &Session, expected: &[&Action]) -> Result<(), String> {
                 .reservations()
                 .map(|a| (&a.attempt_id, s.state.withdrawn(&a.attempt_id)))
                 .collect::<Vec<_>>()
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -576,7 +578,7 @@ fn check_effect(
     event: &Event,
     effect: Effect,
     s: &Session,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let mode = parent.state.mode();
     let expected = match event {
         Event::Answer { request_id, answer } => {
@@ -611,7 +613,7 @@ fn check_effect(
             Event::Finished { attempt_id, .. } => attempt_id,
             _ => "command",
         };
-        return Err(format!("{id}: expected {expected:?}, got {effect:?}"));
+        return Err(format!("{id}: expected {expected:?}, got {effect:?}").into());
     }
     if effect == Recorded {
         let expected = match event {
@@ -621,16 +623,13 @@ fn check_effect(
             _ => mode,
         };
         if s.state.mode() != expected {
-            return Err(format!(
-                "expected mode {expected:?}, got {:?}",
-                s.state.mode()
-            ));
+            return Err(format!("expected mode {expected:?}, got {:?}", s.state.mode()).into());
         }
     }
     Ok(())
 }
 
-fn check_question(s: &Session, run: &str, draft: &Material) -> Result<(), String> {
+fn check_question(s: &Session, run: &str, draft: &Material) -> Result<(), Message> {
     let questions = s.step("approve").questions;
     let author = draft
         .attempt_id
@@ -664,7 +663,8 @@ fn check_question(s: &Session, run: &str, draft: &Material) -> Result<(), String
             return Err(format!(
                 "expected {id} about {revision}, closure {closed:?}, got {} closed at {:?}",
                 q.id, q.closed
-            ));
+            )
+            .into());
         }
         if closed.is_none() {
             open += 1;
@@ -677,7 +677,7 @@ fn check_question(s: &Session, run: &str, draft: &Material) -> Result<(), String
             }) {
                 return Err(format!(
                     "expected open {id} for job 1 approve on {revision}, got missing or different request"
-                ));
+                ).into());
             }
         }
     }
@@ -685,7 +685,8 @@ fn check_question(s: &Session, run: &str, draft: &Material) -> Result<(), String
         return Err(format!(
             "expected {open} approval requests, got {:?}",
             s.state.requests().keys()
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -697,7 +698,7 @@ fn check_owner(
     s: &Session,
     run: &str,
     draft: &Material,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     check_question(s, run, draft)?;
     let previous = parent.step("approve").questions;
     let last = previous.last().ok_or("expected Q1, got none")?;
@@ -723,7 +724,8 @@ fn check_owner(
             previous.len() + usize::from(reopen),
             last.id,
             questions.len()
-        ));
+        )
+        .into());
     }
 
     let approved = questions
@@ -733,16 +735,12 @@ fn check_owner(
         Some(Status::Succeeded { outputs })
             if approved && outputs.get("subject") == Some(draft) => {}
         Some(Status::Succeeded { .. }) => {
-            return Err(format!(
-                "expected consent on {}, got wrong approval output",
-                last.id
-            ));
+            return Err(
+                format!("expected consent on {}, got wrong approval output", last.id).into(),
+            );
         }
         _ if approved => {
-            return Err(format!(
-                "expected approved material for {}, got none",
-                last.id
-            ));
+            return Err(format!("expected approved material for {}, got none", last.id).into());
         }
         _ => {}
     }
@@ -772,14 +770,15 @@ fn check_owner(
                 .iter()
                 .map(|a| (&a.attempt_id, a.inputs.get("document").map(|m| m.version)))
                 .collect::<Vec<_>>()
-        ));
+        )
+        .into());
     }
     reservations(s, &exports)
 }
 
 // Count only facts about this submission recorded before withdrawal.
 // A paused finish contributes to the group even when it cannot issue work.
-fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
+fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), Message> {
     let records = &s.history[round.start..];
     let mut paused = false;
     let mut facts = Map::new();
@@ -801,7 +800,8 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
                 {
                     return Err(format!(
                         "expected current stopped reviewer {attempt_id}, got stale or changed fact"
-                    ));
+                    )
+                    .into());
                 }
                 let yes = outputs
                     .get("accepted")
@@ -838,7 +838,8 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
             "expected {} author reservations and no other work, got {:?}",
             usize::from(issue),
             issued.iter().map(|a| &a.attempt_id).collect::<Vec<_>>()
-        ));
+        )
+        .into());
     }
     reservations(s, &issued)?;
     let expected = usize::from(second || issue);
@@ -848,7 +849,8 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
         return Err(format!(
             "expected {expected} charged repairs, got {:?}",
             s.state.repairs()
-        ));
+        )
+        .into());
     }
 
     let approval = selected.filter(|_| !repair);
@@ -860,7 +862,8 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
             "expected approval opening at {approval:?} and no consent, got {:?}, status {:?}",
             questions.iter().map(|q| &q.id).collect::<Vec<_>>(),
             s.state.status("approve").map(Status::label)
-        ));
+        )
+        .into());
     }
     if repair {
         check_repair(s, round, &rejected, issued.first().copied())?;
@@ -871,10 +874,7 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
             } else if s.state.mode() != Mode::Abandon
                 && !s.state.running().any(|id| id == &a.attempt_id)
             {
-                return Err(format!(
-                    "expected pending {}, got lost reviewer",
-                    a.attempt_id
-                ));
+                return Err(format!("expected pending {}, got lost reviewer", a.attempt_id).into());
             }
         }
         if !matches!(s.state.status(AUTHOR), Some(Status::Succeeded { outputs }) if outputs.get("draft") == Some(&round.draft))
@@ -882,7 +882,8 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
             return Err(format!(
                 "expected intact submission {}, got invalidation",
                 round.writer.attempt_id
-            ));
+            )
+            .into());
         }
     }
     if repair && second && records.last().is_some_and(|r| r.event == Event::Resume) {
@@ -890,7 +891,8 @@ fn check_round(s: &Session, run: &str, round: &Round) -> Result<(), String> {
             return Err(format!(
                 "expected retry question after limit for {}, got none",
                 round.writer.attempt_id
-            ));
+            )
+            .into());
         }
     } else {
         check_question(s, run, &round.draft)?;
@@ -903,7 +905,7 @@ fn check_repair(
     round: &Round,
     rejected: &[(&String, &String)],
     issued: Option<&Action>,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let author = &round.writer.attempt_id;
     let Some(
         turn @ Turn::Repair {
@@ -912,7 +914,7 @@ fn check_repair(
         },
     ) = s.state.turn(AUTHOR)
     else {
-        return Err(format!("expected feedback about {author}, got no repair"));
+        return Err(format!("expected feedback about {author}, got no repair").into());
     };
     if previous_outputs.len() != 1
         || previous_outputs.get("draft") != Some(&round.draft)
@@ -927,7 +929,8 @@ fn check_repair(
         return Err(format!(
             "expected previous draft of {author} and feedback from {:?}, got different repair",
             rejected.iter().map(|(n, _)| n).collect::<Vec<_>>()
-        ));
+        )
+        .into());
     }
     if let Some(a) = issued {
         let session = s
@@ -943,22 +946,24 @@ fn check_repair(
             return Err(format!(
                 "expected new repair of {author} in original session, got inconsistent {}",
                 a.attempt_id
-            ));
+            )
+            .into());
         }
     } else if matches!(round.writer.turn, Turn::Repair { .. })
         && s.state.mode() != Mode::Abandon
-        && !matches!(s.state.status(AUTHOR), Some(Status::Failed {reason}) if reason.contains("maxRepairs=1"))
+        && !matches!(s.state.status(AUTHOR), Some(Status::Failed {reason}) if reason.english().contains("maxRepairs=1"))
         && !super::retry_question(s, AUTHOR, author)
     {
         return Err(format!(
             "expected exhausted repair limit for {author}, got no failure or retry question"
-        ));
+        )
+        .into());
     }
     Ok(())
 }
 
 // Keep an independent approval open through the entire race, including replay.
-fn invalidation(run: &str) -> Result<(), String> {
+fn invalidation(run: &str) -> Result<(), Message> {
     let mut root = begin(&Session::new(agents::early_plan()?), run)?;
     for (id, next) in [("A", &["Z"][..]), ("I", &[]), ("Z", &["C"])] {
         let a = admit(&mut root, run, id)?;
@@ -1053,7 +1058,7 @@ fn invalidation(run: &str) -> Result<(), String> {
                         Recorded
                     };
                     if effect != expected {
-                        return Err(format!("admission {effect:?}, expected {expected:?}"));
+                        return Err(format!("admission {effect:?}, expected {expected:?}").into());
                     }
                 }
                 if let Some(i) = returned {

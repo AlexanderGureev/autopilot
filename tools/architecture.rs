@@ -200,6 +200,17 @@ impl Imports<'_> {
             );
         }
 
+        // Rules and adapters return messages. The language is chosen where the
+        // text leaves for a person: a terminal or a notification.
+        if base.first() == Some(&"locale") {
+            assert!(
+                matches!(owner, "main" | "cli" | "simulation" | "locale")
+                    || matches!(self.module, "app" | "app::notifications"),
+                "{}: return a Message and let the interface choose the language",
+                self.module
+            );
+        }
+
         let execution = matches!(
             base.as_slice(),
             [
@@ -266,8 +277,8 @@ impl Imports<'_> {
                         );
                     }
                     if self.module == "app::cleanup" || self.module == "app::history" {
-                        assert_eq!(
-                            layer, "app",
+                        assert!(
+                            matches!(layer, "app" | "message"),
                             "{}: use the owner summary and index, not engine internals",
                             self.module
                         );
@@ -275,6 +286,7 @@ impl Imports<'_> {
                     assert!(
                         owner == "main"
                             || owner == layer
+                            || matches!(layer, "message" | "locale")
                             || owner == "app" && layer == "core"
                             || owner == "core" && layer == "contract"
                             || owner == "development" && matches!(layer, "core" | "contract")

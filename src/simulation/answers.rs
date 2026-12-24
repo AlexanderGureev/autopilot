@@ -2,6 +2,7 @@ use crate::app::{
     Action, Answer, Diagnostics, Error, Event, Map, Operation, Outcome, Plan, ProgramStart,
     RequestKind, Session, protocol,
 };
+use crate::message::Message;
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -44,7 +45,7 @@ pub(crate) fn schema() -> Value {
 }
 
 impl Entry {
-    fn parse(mut value: Value, operation: &Operation) -> Result<Self, String> {
+    fn parse(mut value: Value, operation: &Operation) -> Result<Self, Message> {
         let fields = value.as_object_mut().ok_or("expected an object")?;
         let entry = if let Some(answer) = fields.remove("answer") {
             let compatible = match operation {
@@ -101,7 +102,7 @@ impl Entry {
 
 pub(super) type Answers = Map<VecDeque<(usize, Entry)>>;
 
-pub(super) fn parse(text: &str, plan: &Plan) -> Result<Answers, String> {
+pub(super) fn parse(text: &str, plan: &Plan) -> Result<Answers, Message> {
     // Four containers around a response, plus response and outputs.
     let mut file = protocol::json_located(text, 6, |path| {
         let reason = "duplicate JSON field";
@@ -131,7 +132,7 @@ pub(super) fn parse(text: &str, plan: &Plan) -> Result<Answers, String> {
             .ok_or_else(|| format!("unknown node {id:?}"))?;
         let op = &plan.definitions[&node.uses].operation;
         if !op.is_program() && !matches!(op, Operation::Approval) {
-            return Err(format!("{id}: expected a program or approval node"));
+            return Err(format!("{id}: expected a program or approval node").into());
         }
 
         let values = values
@@ -139,7 +140,8 @@ pub(super) fn parse(text: &str, plan: &Plan) -> Result<Answers, String> {
             .ok_or_else(|| format!("{id}: expected array"))?;
         let mut entries = VecDeque::new();
         for (i, value) in values.iter_mut().enumerate() {
-            let entry = Entry::parse(value.take(), op).map_err(|e| format!("{id}[{i}]: {e}"))?;
+            let entry = Entry::parse(value.take(), op)
+                .map_err(|e| format!("{id}[{i}]: {}", e.english()))?;
             entries.push_back((i, entry));
         }
         answers.insert(id.clone(), entries);
@@ -217,9 +219,9 @@ pub(super) fn next(
 ) -> Result<Option<Event>, Error> {
     if let Some(id) = missing {
         if let Some((i, _)) = answers.get(id).and_then(VecDeque::front) {
-            return Err(Error::Request(format!(
-                "--answers: {id}[{i}]: expected program result"
-            )));
+            return Err(Error::Request(
+                format!("--answers: {id}[{i}]: expected program result").into(),
+            ));
         }
         return Ok(None);
     }
@@ -227,9 +229,9 @@ pub(super) fn next(
     if session.exit_code() == 0 {
         for (id, entries) in answers {
             if let Some((i, _)) = entries.front() {
-                return Err(Error::Request(format!(
-                    "--answers: {id}[{i}]: unused entry"
-                )));
+                return Err(Error::Request(
+                    format!("--answers: {id}[{i}]: unused entry").into(),
+                ));
             }
         }
         return Ok(None);
@@ -247,9 +249,9 @@ pub(super) fn next(
         return Ok(None);
     };
     let Entry::Decision { answer } = entry else {
-        return Err(Error::Request(format!(
-            "--answers: {id}[{i}]: expected answer"
-        )));
+        return Err(Error::Request(
+            format!("--answers: {id}[{i}]: expected answer").into(),
+        ));
     };
     Ok(Some(Event::Answer {
         request_id: question.request_id.clone(),

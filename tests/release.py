@@ -16,7 +16,7 @@ repo = "fixture/autopilot"
 state = Path("github.json")
 root = Path(__file__).resolve().parents[1]
 dist = Path("dist")
-platforms = ["macos-arm64", "macos-x86_64", "linux-arm64", "linux-x86_64"]
+platforms = ["macos-arm64", "linux-arm64", "linux-x86_64"]
 
 
 def read():
@@ -71,11 +71,25 @@ def gh(args):
         return {"object": tags[tag]}
     if endpoint.startswith("git/ref/tags/"):
         target = tags[key]
-        if mode == "moved" and key in releases and len(releases[key]["assets"]) == 6:
+        if mode == "moved" and key in releases and len(releases[key]["assets"]) == 5:
             target = {"type": "commit", "sha": "0" * 40}
         return {"object": target}
     if endpoint.startswith("git/tags/"):
         return {"object": data["objects"][key]}
+
+    if endpoint.startswith("actions/"):
+        attempts = data["attempts"]
+        if "POST" in args:
+            data["posts"].append(endpoint)
+            if key == "rerun-failed-jobs":
+                attempts.pop(0)
+            save(data)
+            return {}
+        conclusion, jobs = attempts[0]
+        if endpoint == "actions/runs/7":
+            return {"status": "completed", "conclusion": conclusion, "run_attempt": data["total"] - len(attempts) + 1}
+        assert endpoint == "actions/runs/7/jobs?filter=latest&per_page=100"
+        return {"jobs": [{"name": "build", "conclusion": result, "runner_name": runner} for result, runner in jobs]}
 
     if endpoint == "releases":
         if "POST" not in args:
@@ -114,7 +128,7 @@ def gh(args):
     assert endpoint == f"releases/{key}"
     release = next(item for item in releases.values() if str(item["id"]) == key)
     if "PATCH" in args:
-        assert release["draft"] and fields["draft"] == "false" and len(release["assets"]) == 6
+        assert release["draft"] and fields["draft"] == "false" and len(release["assets"]) == 5
         release["draft"] = False
         if fields["make_latest"] == "true":
             assert not release["prerelease"]
@@ -131,8 +145,8 @@ def gh(args):
 
 def run(*args, mode="", fails=False, **variables):
     env = dict(os.environ, PATH=f"{Path.cwd()}:/usr/bin:/bin", GITHUB_REPOSITORY=repo,
-               MODE=mode, **variables)
-    result = subprocess.run(["tools/release-assets", *args], env=env, capture_output=True, text=True)
+               SITE_URL="https://site.invalid/autopilot", MODE=mode, **variables)
+    result = subprocess.run([sys.executable, "tools/release-assets", *args], env=env, capture_output=True, text=True)
     assert (result.returncode != 0) == fails, (args, mode, result)
     if fails:
         assert "AssertionError" not in result.stderr and "KeyError" not in result.stderr, result.stderr
@@ -264,7 +278,7 @@ def conflicts(tag, source):
     publish(tag, source, "bad-digest", True)
     complete = read()
     release = complete["releases"][tag]
-    assert release["draft"] and len(release["assets"]) == 6
+    assert release["draft"] and len(release["assets"]) == 5
     publish(tag, source, "moved", True)
     assert read() == complete
 
@@ -282,13 +296,36 @@ def conflicts(tag, source):
     save(complete)
 
 
+def retries():
+    original = read()
+    done = ("success", "GitHub Actions 1")
+    lost = ("failure", [done, ("cancelled", None), ("skipped", None)])
+    broken = ("failure", [("cancelled", None), ("failure", "GitHub Actions 2")])
+    stopped = ("cancelled", [("cancelled", None)])
+    success = ("success", [done])
+    rerun = "actions/runs/7/rerun-failed-jobs"
+    pages = "actions/workflows/pages.yml/dispatches"
+
+    for attempts, posts, fails in (
+        ([lost, lost, success], [rerun, rerun, pages], False),
+        ([lost, broken], [rerun], False),
+        ([stopped], [], False),
+        ([lost] * 11, [rerun] * 9, True),
+    ):
+        save(dict(original, attempts=attempts, total=len(attempts), posts=[]))
+        run("retry", RELEASE_RUN="7", fails=fails)
+        assert read()["posts"] == posts, (attempts, read()["posts"])
+    save(original)
+
+
 def existing_stable(tag, source):
     annotate(tag, source)
     # The old installer embeds the URL and checksums, without a version
-    # assertion or a fingerprint in the release description.
+    # assertion or a fingerprint in the release description. It also has a
+    # build for Intel Macs that new releases don't publish.
     dist.mkdir()
     sums = ""
-    for platform in platforms:
+    for platform in ["macos-arm64", "macos-x86_64", "linux-arm64", "linux-x86_64"]:
         archive = dist / f"autopilot-{platform}.tar.gz"
         archive.write_text(platform)
         sums += f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
@@ -320,8 +357,17 @@ def pages(tag, nightly=None):
     else:
         assert not script.exists()
 
-    html = (dist / "index.html").read_text()
+    for language, page in (("en", "index.html"), ("ru", "ru/index.html")):
+        quickstart(language, (dist / page).read_text(), tag)
+
+
+def quickstart(language, html, tag):
+    assert f'<html lang="{language}">' in html
     assert f"\nautopilot {tag[1:]}\n" in html and f"<span>Autopilot {tag[1:]}</span>" in html
+    # A search engine and a preview need whole addresses.
+    site = "https://site.invalid/autopilot/"
+    assert f'hreflang="ru" href="{site}ru/"' in html and f'content="{site}assets/og-{language}.jpg"' in html
+
     commands = html.split('<kbd id="quickstart">')[1].split("</kbd>")[0]
     # Latest can change after Pages renders the sample output.
     offline = """
@@ -345,9 +391,12 @@ def scenario():
     Path("gh").symlink_to(Path(__file__).resolve())
     Path("tools").symlink_to(root / "tools")
     Path("files").mkdir()
-    Path("docs").mkdir()
-    shutil.copy(root / "docs/index.html", "docs")
+    shutil.copytree(root / "locales/ru", "locales/ru")
+    shutil.copytree(root / "docs", "docs", ignore=shutil.ignore_patterns("*.md", "measurements"))
+    for file in ("guide.md", "guide.ru.md"):
+        Path("docs", file).write_text("Guide")
     save({"tags": {}, "objects": {}, "releases": {}, "latest": None})
+    retries()
     git("init", "-q", "-b", "main")
     legacy = "v0.1.2"
     existing_stable(legacy, commit(legacy[1:]))

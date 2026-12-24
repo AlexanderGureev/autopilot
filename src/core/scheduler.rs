@@ -2,6 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::model::{Map, Names, Plan, Status, Step};
+use crate::message::{Message, msg};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -22,9 +23,9 @@ pub(crate) enum WaitKind {
 }
 
 pub(super) enum Readiness {
-    Waiting(String),
-    Held(String),
-    Skipped(String),
+    Waiting(Message),
+    Held(Message),
+    Skipped(Message),
     Ready,
 }
 
@@ -35,8 +36,10 @@ fn blockers<'a, 's>(
     let parent = step.parent.iter().filter_map(move |id| {
         let reason = match status(id) {
             Status::Active => return None,
-            Status::Skipped { reason } => Readiness::Skipped(format!("{id}: {reason}")),
-            Status::Waiting => Readiness::Waiting(format!("call {id}")),
+            Status::Skipped { reason } => {
+                Readiness::Skipped(Message::joined(": ", [id.as_str().into(), reason.clone()]))
+            }
+            Status::Waiting => Readiness::Waiting(format!("call {id}").into()),
             other => Readiness::Held(other.cause(id)),
         };
         Some((WaitKind::Call, id.as_str(), reason))
@@ -46,7 +49,7 @@ fn blockers<'a, 's>(
         let reason = match status(id) {
             Status::Succeeded { .. } | Status::Skipped { .. } => return None,
             Status::Waiting | Status::Running { .. } | Status::Active => {
-                Readiness::Waiting(format!("dependency {id}"))
+                Readiness::Waiting(format!("dependency {id}").into())
             }
             other => Readiness::Held(other.cause(id)),
         };
@@ -133,7 +136,7 @@ pub(super) fn candidates(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WaitReason {
     pub kind: WaitKind,
-    pub reason: String,
+    pub reason: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,7 +152,7 @@ pub(crate) struct WaitReason {
 }
 
 impl WaitReason {
-    pub fn new(kind: WaitKind, reason: impl Into<String>) -> Self {
+    pub fn new(kind: WaitKind, reason: impl Into<Message>) -> Self {
         Self {
             kind,
             reason: reason.into(),
@@ -199,7 +202,8 @@ pub(crate) fn waits<'a>(
                     } else {
                         "dependency"
                     }
-                ),
+                )
+                .into(),
                 Readiness::Ready => unreachable!(),
             };
             let mut wait = WaitReason::new(kind, reason);
@@ -220,7 +224,12 @@ pub(crate) fn waits<'a>(
 
         if let Some((attempt, retry)) = delay(id, now) {
             let seconds = (retry.due_at - now).div_ceil(1000);
-            let reason = format!("Повтор {}/{} через {seconds} с", retry.number, retry.limit);
+            let reason = msg!(
+                "Retry {number}/{limit} in {seconds} s",
+                number = retry.number,
+                limit = retry.limit,
+                seconds
+            );
             reasons.push(WaitReason {
                 attempt_id: Some(attempt.into()),
                 retry: Some(retry),
@@ -229,7 +238,7 @@ pub(crate) fn waits<'a>(
         } else if matches!(status, Status::Held { .. }) && reasons.is_empty() {
             reasons.push(WaitReason::new(
                 WaitKind::Held,
-                format!("Шаг {id} удержан. Подробности в inspect"),
+                msg!("Step {id} is held. See inspect for details", id),
             ));
         } else if reasons.is_empty() {
             for resource in capacity.exhausted(step) {

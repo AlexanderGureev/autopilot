@@ -1,8 +1,9 @@
 use crate::app::view::Job;
+use crate::locale::tr;
+use crate::message::msg;
 use unicode_width::UnicodeWidthStr;
 
 use super::Browser;
-use super::actions::counted;
 use super::frame::*;
 use super::graph::Graph;
 use super::marks::SLOT;
@@ -47,27 +48,32 @@ impl Frame<'_> {
         let kinds: Vec<_> = (0..graphs.len())
             .map(|i| self.task_kind(&graphs[i], i))
             .collect();
-        let paused = if self.live {
-            "на паузе"
-        } else {
-            "остановлено"
-        };
         let mut facts = Vec::new();
-        for (kind, one, many) in [
-            (Kind::NeedsAttention, "ждёт решения", "ждут решения"),
-            (Kind::Failed, "с ошибкой", "с ошибкой"),
-            (Kind::Running, "в работе", "в работе"),
-            (Kind::Paused, paused, paused),
-            (Kind::Waiting, "в очереди", "в очереди"),
-            (Kind::Cancelled, "отменено", "отменено"),
+        for kind in [
+            Kind::NeedsAttention,
+            Kind::Failed,
+            Kind::Running,
+            Kind::Paused,
+            Kind::Waiting,
+            Kind::Cancelled,
         ] {
-            let count = kinds.iter().filter(|k| **k == kind).count();
-            if count > 0 {
-                facts.push((
-                    progress(kind).0,
-                    format!("{count} {}", out_of(count, one, many)),
-                ));
+            let n = kinds.iter().filter(|k| **k == kind).count();
+            if n == 0 {
+                continue;
             }
+            let text = match kind {
+                Kind::NeedsAttention => {
+                    msg!("{n} waits for a decision" | "{n} wait for a decision", n)
+                }
+                Kind::Failed => msg!("{n} failed", n),
+                Kind::Running => msg!("{n} in progress", n),
+                Kind::Paused if self.live => msg!("{n} paused", n),
+                Kind::Paused => msg!("{n} stopped", n),
+                Kind::Waiting => msg!("{n} queued", n),
+                Kind::Cancelled => msg!("{n} cancelled", n),
+                Kind::Completed => unreachable!(),
+            };
+            facts.push((progress(self.locale, kind).0, self.locale.text(&text)));
         }
         facts
     }
@@ -78,19 +84,20 @@ impl Frame<'_> {
             && let Some(node) = &wait.node_id
         {
             let task = plan.job(node);
-            return if plan.queue.is_some() && task != job {
-                format!("Ждёт {}", plan.task_key(task))
+            let name = if plan.queue.is_some() && task != job {
+                plan.task_key(task).to_owned()
             } else {
-                format!("Ждёт {}", label(self.s, node, Some(job)))
+                label(self.locale, self.s, node, Some(job))
             };
+            return tr!(self.locale, "Waits for {name}", name);
         }
         if let Some(resource) = &wait.name {
-            return format!("Ждёт ресурс {resource}");
+            return tr!(self.locale, "Waits for resource {resource}", resource);
         }
         match wait.kind {
-            WaitKind::MaxParallel => "Ждёт свободного исполнителя".into(),
-            WaitKind::Queued => "В очереди".into(),
-            _ => wait.reason.clone(),
+            WaitKind::MaxParallel => tr!(self.locale, "Waits for a free executor"),
+            WaitKind::Queued => tr!(self.locale, "Queued"),
+            _ => self.locale.text(&wait.reason),
         }
     }
 
@@ -111,7 +118,7 @@ impl Frame<'_> {
             .map(|id| self.s.plan.task_key(id))
             .collect();
         if !self.queued() && !ahead.is_empty() {
-            return format!("Ждёт {}", ahead.join(", "));
+            return tr!(self.locale, "Waits for {name}", name = ahead.join(", "));
         }
 
         let p = &job.progress;
@@ -121,29 +128,31 @@ impl Frame<'_> {
             // A long queue would repeat the same words on every row.
             .filter(|wait| wait.kind != WaitKind::MaxParallel)
             .map_or_else(
-                || "В очереди".into(),
+                || tr!(self.locale, "Queued"),
                 |wait| self.wait_text(wait, &job.job_id),
             )
     }
 
     fn current(&self, line: &mut Line, graph: &Graph, job: &Job, kind: Kind) {
         let p = &job.progress;
-        let (tone, _, name) = match progress(kind) {
+        let (tone, _, name) = match progress(self.locale, kind) {
             // The driver is gone together with the step it was running.
-            (tone, icon, _) if kind == Kind::Paused && !self.live => (tone, icon, "Прервано"),
+            (tone, icon, _) if kind == Kind::Paused && !self.live => {
+                (tone, icon, tr!(self.locale, "Interrupted"))
+            }
             other => other,
         };
         let step = p
             .node_id
             .as_deref()
-            .map(|id| label(self.s, id, Some(&graph.id)));
+            .map(|id| label(self.locale, self.s, id, Some(&graph.id)));
         match (kind, step) {
             (Kind::Completed, _) => {}
             (Kind::Running, _) => {
                 let steps = self.active(graph);
                 for (i, id) in steps.iter().enumerate() {
-                    let name = label(self.s, id, Some(&graph.id));
-                    let who = actor(self.s, id, false);
+                    let name = label(self.locale, self.s, id, Some(&graph.id));
+                    let who = actor(self.locale, self.s, id, false);
                     if i > 0 {
                         line.spaces(GAP);
                     }
@@ -152,7 +161,7 @@ impl Frame<'_> {
                     let more = if rest > 1 { GAP + 2 } else { 0 };
                     if steps.len() > 1 && line.left < name.width() + SLOT + more {
                         let text = match i {
-                            0 => counted(rest, ["шаг", "шага", "шагов"]),
+                            0 => tr!(self.locale, "{n} step" | "{n} steps", n = rest),
                             _ => format!("+{rest}"),
                         };
                         line.put(tone, &text);
@@ -165,9 +174,11 @@ impl Frame<'_> {
                 }
             }
             (Kind::Waiting, _) => line.put(tone, &self.waiting(job)),
-            _ if p.request_id.is_some() => line.put(tone, "Нужен ответ"),
+            _ if p.request_id.is_some() => {
+                line.put(tone, &tr!(self.locale, "An answer is needed"));
+            }
             (_, Some(step)) => line.put(tone, &format!("{name}  ·  {step}")),
-            _ => line.put(tone, name),
+            _ => line.put(tone, &name),
         }
     }
 
@@ -181,7 +192,7 @@ impl Frame<'_> {
     }
 
     fn icon(&self, kind: Kind, asked: bool) -> (&'static str, &'static str) {
-        let (tone, mark, _) = progress(kind);
+        let (tone, mark, _) = progress(self.locale, kind);
         match kind {
             _ if asked => (tone, "?"),
             Kind::Running => (tone, spinner(self.tick)),
@@ -210,7 +221,7 @@ impl Frame<'_> {
             levels.insert(row.id.clone(), level + usize::from(shown));
             if shown {
                 stages.resize(stages.len().max(level + 1), Vec::new());
-                stages[level].push(label(self.s, &row.id, Some(&graph.id)));
+                stages[level].push(label(self.locale, self.s, &row.id, Some(&graph.id)));
             }
         }
         stages
@@ -232,15 +243,15 @@ impl Frame<'_> {
             .as_ref()
             .and_then(|id| self.s.state.requests().get(id))
         {
-            lines.extend(clipped(&q.message, PLAIN, c, height));
+            lines.extend(clipped(&self.locale.text(&q.message), PLAIN, c, height));
         } else if matches!(p.kind, Kind::Failed | Kind::NeedsAttention) {
             let why = p
                 .node_id
                 .as_deref()
-                .and_then(|id| reason(self.s, id))
-                .or(p.reason.as_deref())
+                .and_then(|id| reason(self.locale, self.s, id))
+                .or_else(|| p.reason.as_ref().map(|r| self.locale.text(r)))
                 .unwrap_or_default();
-            lines.extend(clipped(why, PLAIN, c, height));
+            lines.extend(clipped(&why, PLAIN, c, height));
         } else if p.kind == Kind::Completed {
             if let Some(text) = self.report(graph) {
                 lines.extend(clipped(&text, PLAIN, c, height.saturating_sub(2)));
@@ -249,7 +260,8 @@ impl Frame<'_> {
                 lines.push(String::new());
                 let mut line = c.line();
                 line.spaces(2);
-                line.put(MUTED, "Коммит  ");
+                line.put(MUTED, &tr!(self.locale, "Commit"));
+                line.spaces(2);
                 line.put(PLAIN, &format!("{sha:.8}"));
                 lines.push(line.finish());
             }
@@ -259,7 +271,7 @@ impl Frame<'_> {
         let active = self.active(graph);
         let names: Vec<_> = active
             .iter()
-            .map(|id| label(self.s, id, Some(&graph.id)))
+            .map(|id| label(self.locale, self.s, id, Some(&graph.id)))
             .collect();
         let width = names.iter().map(|n| n.width()).max().unwrap_or_default();
         let times: Vec<_> = active.iter().map(|id| self.time(id)).collect();
@@ -267,7 +279,7 @@ impl Frame<'_> {
         for (&id, name) in active.iter().zip(&names).take(height.saturating_sub(2)) {
             let mut line = c.line();
             line.spaces(2);
-            let who = actor(self.s, id, false);
+            let who = actor(self.locale, self.s, id, false);
             match who.mark {
                 Some(mark) => mark.put(&mut line, Some(self.tick), false),
                 None => line.column(SLOT, ORANGE, spinner(self.tick)),
@@ -278,7 +290,8 @@ impl Frame<'_> {
             line.spaces(GAP);
             let words = self.voices.latest(id).or_else(|| {
                 let step = &self.s.plan.definitions[&self.s.plan.nodes[id].uses];
-                step.description.as_deref().and_then(headline)
+                let text = step.description.as_deref()?;
+                headline(self.locale.phrase(text))
             });
             line.put(PLAIN, &words.unwrap_or_default());
             lines.push(line.finish());
@@ -286,8 +299,8 @@ impl Frame<'_> {
         for (check, text) in active.iter().flat_map(|id| notes(self.s, id)) {
             let mut line = c.line();
             line.spaces(2 + SLOT);
-            line.put(MUTED, "Замечания ");
-            line.put(MUTED, &label(self.s, check, Some(&graph.id)));
+            let check = label(self.locale, self.s, check, Some(&graph.id));
+            line.put(MUTED, &tr!(self.locale, "Feedback of {check}", check));
             line.spaces(GAP);
             line.put(PLAIN, &headline(text).unwrap_or_default());
             lines.push(line.finish());
@@ -300,7 +313,8 @@ impl Frame<'_> {
             }
             let mut line = c.line();
             line.spaces(2);
-            line.put(MUTED, "Дальше  ");
+            line.put(MUTED, &tr!(self.locale, "Next"));
+            line.spaces(2);
             line.put(MUTED, &ahead);
             lines.push(line.finish());
         }
@@ -380,15 +394,19 @@ impl Browser {
         let c = frame.canvas;
         let Some(selected) = self.graphs.get(self.task) else {
             let text = if frame.s.closed() {
-                "Очередь закрыта".into()
+                tr!(frame.locale, "The queue is closed")
             } else if frame.s.state.begun() {
                 let add = if frame.writable { ":add" } else { "ap add" };
-                format!(
-                    "Очередь пуста  ·  {add} КЛЮЧ или {add} --workflow ИМЯ\nОтмена в терминале  ·  ap stop --abandon --run {}",
-                    frame.run()
-                )
+                let fill = tr!(
+                    frame.locale,
+                    "The queue is empty  ·  {add} KEY or {add} --workflow NAME",
+                    add
+                );
+                let command = format!("ap stop --abandon --run {}", frame.run());
+                let cancel = tr!(frame.locale, "Cancel in a terminal  ·  {command}", command);
+                format!("{fill}\n{cancel}")
             } else {
-                "Очередь пуста  ·  :add ID добавит задачу".into()
+                tr!(frame.locale, "The queue is empty  ·  :add ID adds a job")
             };
             return paint(&[Item::Text(MUTED, text)], c);
         };
@@ -499,7 +517,7 @@ impl Browser {
             if !body.is_empty() {
                 lines.push(String::new());
                 let place = if count < total {
-                    format!("{} из {total}", self.task + 1)
+                    tr!(frame.locale, "{n} of {total}", n = self.task + 1, total)
                 } else {
                     String::new()
                 };

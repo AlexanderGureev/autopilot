@@ -1,12 +1,14 @@
 use super::{
     observation::{detailed_table, display_control, escaped, table},
-    plan::{ARGS_WARNING, jobs_with_args, names},
+    plan::{args_warning, jobs_with_args, names},
 };
 use crate::app::{
     Job, Origin, Target,
     control::{Revision, RevisionResult, Subject},
     sources::Available,
 };
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 use std::fmt::Write;
 
 // Preserve whitespace at column boundaries and distinguish a literal escape from a control.
@@ -50,12 +52,12 @@ fn argument(value: &str) -> String {
     }
 }
 
-pub(super) fn available(list: &Available) -> String {
+pub(super) fn available(locale: &Locale, list: &Available) -> String {
     let mut text = format!(
-        "Источник {} · {} · записей {}",
-        label(&list.source),
+        "{} · {} · {}",
+        tr!(locale, "Source {name}", name = label(&list.source)),
         scope(list.target.as_ref()),
-        list.items.len()
+        tr!(locale, "records {n}", n = list.items.len())
     );
     let mut blocked = 0;
     let mut assigned = 0;
@@ -65,18 +67,17 @@ pub(super) fn available(list: &Available) -> String {
         let mut state = if item.problem.is_some() || item.changed == Some(true) {
             blocked += 1;
             if item.changed == Some(true) {
-                "Изменено"
+                tr!(locale, "Changed")
             } else {
-                "Препятствие"
+                tr!(locale, "Obstacle")
             }
         } else if item.job_id.is_some() {
             assigned += 1;
-            "Назначено"
+            tr!(locale, "Assigned")
         } else {
             example.get_or_insert(&item.key);
-            "Доступно"
-        }
-        .to_owned();
+            tr!(locale, "Available")
+        };
         if let (Some(id), Some(workflow)) = (&item.job_id, &item.workflow) {
             write!(state, " · {id} · {workflow}").unwrap();
         }
@@ -91,29 +92,32 @@ pub(super) fn available(list: &Available) -> String {
                     .join(", "),
                 state,
             ],
-            item.problem.as_deref(),
+            item.problem.as_ref().map(|problem| locale.text(problem)),
         ));
     }
     if rows.is_empty() {
-        text.push_str(" · список пуст");
+        write!(text, " · {}", tr!(locale, "the list is empty")).unwrap();
     } else {
-        write!(
-            text,
-            "\nДоступно {} · назначено {assigned} · препятствия или изменения {blocked}",
-            rows.len() - assigned - blocked
-        )
-        .unwrap();
+        let counts = tr!(
+            locale,
+            "Available {available} · assigned {assigned} · obstacles or changes {blocked}",
+            available = rows.len() - assigned - blocked,
+            assigned,
+            blocked
+        );
+        write!(text, "\n{counts}").unwrap();
         let title = if list.items.iter().any(|s| s.title.is_some()) {
-            "Название"
+            tr!(locale, "Title")
         } else {
-            ""
+            String::new()
         };
         let deps = if list.items.iter().any(|s| !s.references.is_empty()) {
-            "Требует"
+            tr!(locale, "Requires")
         } else {
-            ""
+            String::new()
         };
-        detailed_table(&mut text, ["Ключ", title, deps, "Состояние"], rows, true);
+        let titles = [tr!(locale, "Key"), title, deps, tr!(locale, "State")];
+        detailed_table(&mut text, titles, rows, true);
     }
     // A NUL cannot cross argv. Such a source could only have been selected implicitly.
     let source = if list.source.contains('\0') {
@@ -121,29 +125,54 @@ pub(super) fn available(list: &Available) -> String {
     } else {
         format!(" --source={}", argument(&list.source))
     };
-    let key = example.map_or_else(|| "КЛЮЧ".into(), |key| argument(key));
-    write!(text, "\n\nПроверить пакет  ap add --dry-run{source} -- {key}\nДля зависимостей может понадобиться --with-deps или совместимое назначение.\nПолные ревизии   ap available --json{source}").unwrap();
+    let key = example.map_or_else(|| "KEY".into(), |key| argument(key));
+    write!(
+        text,
+        "\n\n{}\n{}\n{}",
+        tr!(
+            locale,
+            "Check a batch    {command}",
+            command = format!("ap add --dry-run{source} -- {key}")
+        ),
+        tr!(
+            locale,
+            "Dependencies may need --with-deps or a compatible assignment."
+        ),
+        tr!(
+            locale,
+            "Full revisions   {command}",
+            command = format!("ap available --json{source}")
+        )
+    )
+    .unwrap();
     text
 }
 
-fn source(job: &Job) -> String {
+fn source(locale: &Locale, job: &Job) -> String {
     job.source.as_ref().map_or_else(
-        || "вручную".into(),
+        || tr!(locale, "manual"),
         |s| format!("{}/{}", label(&s.name), label(&s.key)),
     )
 }
 
-fn replacement(text: &mut String, old: &Job, new: &Job, executable_change: Option<bool>) {
+fn replacement(
+    locale: &Locale,
+    text: &mut String,
+    old: &Job,
+    new: &Job,
+    executable_change: Option<bool>,
+) {
     let prior = old.source.as_ref().unwrap();
     let next = new.source.as_ref().unwrap();
+    let mut change = |name: String, old: &str, new: &str| {
+        write!(text, "\n  {name}  {old} → {new}").unwrap();
+    };
     if old.workflow != new.workflow {
-        write!(
-            text,
-            "\n  Процесс  {} → {}",
-            escaped(&old.workflow),
-            escaped(&new.workflow)
-        )
-        .unwrap();
+        change(
+            tr!(locale, "Workflow"),
+            &escaped(&old.workflow),
+            &escaped(&new.workflow),
+        );
     }
     if old.after != new.after {
         let links = |job: &Job| {
@@ -153,28 +182,27 @@ fn replacement(text: &mut String, old: &Job, new: &Job, executable_change: Optio
                 names(&job.after)
             }
         };
-        write!(text, "\n  --after  {} → {}", links(old), links(new)).unwrap();
+        change("--after".into(), &links(old), &links(new));
     }
     if prior.revision != next.revision {
-        write!(
-            text,
-            "\n  Ревизия входа  {:.12} → {:.12}",
-            prior.revision, next.revision
-        )
-        .unwrap();
+        change(
+            tr!(locale, "Input revision"),
+            &format!("{:.12}", prior.revision),
+            &format!("{:.12}", next.revision),
+        );
     }
     if let (Some(a), Some(b)) = (&prior.document, &next.document)
         && a.path != b.path
     {
-        write!(text, "\n  Путь  {} → {}", label(&a.path), label(&b.path)).unwrap();
+        change(tr!(locale, "Path"), &label(&a.path), &label(&b.path));
     }
     if let Some(executable) = executable_change {
-        let mode = if executable {
-            "обычный → исполняемый"
-        } else {
-            "исполняемый → обычный"
-        };
-        write!(text, "\n  Режим файла  {mode}").unwrap();
+        let modes = [tr!(locale, "regular"), tr!(locale, "executable")];
+        change(
+            tr!(locale, "File mode"),
+            &modes[usize::from(!executable)],
+            &modes[usize::from(executable)],
+        );
     }
     if prior.requires != next.requires || prior.proofs != next.proofs {
         let links = |s: &Origin| {
@@ -185,17 +213,15 @@ fn replacement(text: &mut String, old: &Job, new: &Job, executable_change: Optio
                 escaped(&names(&keys))
             }
         };
-        write!(
-            text,
-            "\n  Зависимости источника  {} → {}",
-            links(prior),
-            links(next)
-        )
-        .unwrap();
+        change(
+            tr!(locale, "Source dependencies"),
+            &links(prior),
+            &links(next),
+        );
     }
 }
 
-fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
+fn additions(locale: &Locale, text: &mut String, revision: &Revision, reused: &[String]) {
     let change = &revision.change;
     let after = revision.after();
     let mut changed = std::collections::BTreeSet::new();
@@ -211,18 +237,21 @@ fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
             Some(old) if old.generation == job.generation => continue,
             Some(old) => {
                 replaced = Some((old, job));
-                ("Замена", format!("{} → {}", old.generation, job.generation))
+                (
+                    tr!(locale, "Replacement"),
+                    format!("{} → {}", old.generation, job.generation),
+                )
             }
-            None => ("Добавление", job.generation.to_string()),
+            None => (tr!(locale, "Addition"), job.generation.to_string()),
         };
         changed.insert(job.job_id.as_str());
         let deps = after.dependencies(job).expect("compiled dependencies");
-        let mut origin = source(job);
+        let mut origin = source(locale, job);
         if let Some(title) = after.editions.get(&job.job_id).and_then(|e| e.title()) {
             write!(origin, " · {title}").unwrap();
         }
         rows.push([
-            action.into(),
+            action,
             job.job_id.clone(),
             origin,
             job.workflow.clone(),
@@ -238,18 +267,18 @@ fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
     table(
         text,
         [
-            "Действие",
-            "ID",
-            "Источник / ключ",
-            "Процесс",
-            "Приоритет",
-            "Пок.",
-            "После",
+            tr!(locale, "Action"),
+            "ID".into(),
+            tr!(locale, "Source / key"),
+            tr!(locale, "Workflow"),
+            tr!(locale, "Priority"),
+            tr!(locale, "Gen."),
+            tr!(locale, "After"),
         ],
         rows,
     );
     if let Some((old, new)) = replaced {
-        replacement(text, old, new, change.executable_change);
+        replacement(locale, text, old, new, change.executable_change);
     }
     if let RevisionResult::Preview { plan, .. } = &revision.result
         && jobs_with_args(plan).any(|id| {
@@ -259,7 +288,7 @@ fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
                 })
         })
     {
-        write!(text, "\n{ARGS_WARNING}").unwrap();
+        write!(text, "\n{}", args_warning(locale)).unwrap();
     }
     if let RevisionResult::Preview { plan, .. } = &revision.result {
         for (id, step) in &plan.nodes {
@@ -271,14 +300,14 @@ fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
                     .is_some_and(|a| a.group.iter().any(|j| changed.contains(j.as_str())))
             {
                 if let Some(policy) = &step.retry {
-                    write!(text, "\n{id} · {}", super::plan::retry(policy)).unwrap();
+                    write!(text, "\n{id} · {}", super::plan::retry(locale, policy)).unwrap();
                 }
                 if let Some(service) = &step.service_retry {
                     write!(
                         text,
                         "\n{id} · {:?} · {}",
                         service.phases,
-                        super::plan::retry(&service.retry)
+                        super::plan::retry(locale, &service.retry)
                     )
                     .unwrap();
                 }
@@ -287,47 +316,58 @@ fn additions(text: &mut String, revision: &Revision, reused: &[String]) {
     }
     for id in reused {
         let job = after.jobs.iter().find(|j| &j.job_id == id).unwrap();
-        write!(text, "\nУже назначено  {id} · {}", escaped(&source(job))).unwrap();
+        let assigned = tr!(locale, "Already assigned  {id}", id);
+        write!(text, "\n{assigned} · {}", escaped(&source(locale, job))).unwrap();
     }
     for (key, reason) in &change.excluded {
-        write!(text, "\nИсключено  {} · {}", label(key), escaped(reason)).unwrap();
+        let excluded = tr!(locale, "Excluded  {key}", key = label(key));
+        write!(text, "\n{excluded} · {}", escaped(&locale.text(reason))).unwrap();
     }
 }
 
-pub(super) fn revision(edit: &Revision) -> String {
+pub(super) fn revision(locale: &Locale, edit: &Revision) -> String {
     let before = &edit.change.before;
     let after = edit.after();
     let changed = before.revision != after.revision;
     let preview = matches!(edit.result, RevisionResult::Preview { .. });
     let result = match &edit.result {
-        RevisionResult::Preview { .. } if !changed => "Предпросмотр · без изменений и записи",
-        RevisionResult::Preview { .. } => "Предпросмотр · изменения не записаны",
+        RevisionResult::Preview { .. } if !changed => {
+            tr!(locale, "Preview · no changes, nothing written")
+        }
+        RevisionResult::Preview { .. } => tr!(locale, "Preview · the changes are not written"),
         RevisionResult::Applied {
             withdrawal: Some(w),
             ..
-        } if w.request_created => "Запрос на отзыв записан",
+        } if w.request_created => tr!(locale, "The withdrawal request is written"),
         RevisionResult::Applied {
             withdrawal: Some(_),
             ..
-        } => "Запрос на отзыв уже открыт · без записи",
-        RevisionResult::Applied { .. } if changed => "Изменения записаны",
-        RevisionResult::Applied { .. } => "Без изменений · без записи",
+        } => tr!(
+            locale,
+            "The withdrawal request is already open · nothing written"
+        ),
+        RevisionResult::Applied { .. } if changed => tr!(locale, "The changes are written"),
+        RevisionResult::Applied { .. } => tr!(locale, "No changes · nothing written"),
+    };
+    let jobs = tr!(
+        locale,
+        "jobs {before} → {after}",
+        before = before.jobs.len(),
+        after = after.jobs.len()
+    );
+    let version = if preview {
+        tr!(locale, "Proposed version")
+    } else {
+        tr!(locale, "Version")
     };
     let mut text = format!(
-        "{result} · {} · задач {} → {}\n{} {} → {}",
+        "{result} · {} · {jobs}\n{version} {} → {}",
         scope(after.target.as_ref()),
-        before.jobs.len(),
-        after.jobs.len(),
-        if preview {
-            "Предлагаемая редакция"
-        } else {
-            "Редакция"
-        },
         before.revision,
         after.revision
     );
     match &edit.change.selection {
-        Subject::Add { reused } => additions(&mut text, edit, reused),
+        Subject::Add { reused } => additions(locale, &mut text, edit, reused),
         Subject::Job { job_id } => {
             let i = before
                 .jobs
@@ -336,22 +376,24 @@ pub(super) fn revision(edit: &Revision) -> String {
                 .unwrap();
             let job = &before.jobs[i];
             if let Some(at) = after.jobs.iter().position(|j| &j.job_id == job_id) {
-                write!(
-                    text,
-                    "\nПеремещение  {job_id} · приоритет {} → {}",
-                    i + 1,
-                    at + 1
-                )
-                .unwrap();
+                let line = tr!(
+                    locale,
+                    "Move  {id} · priority {before} → {after}",
+                    id = job_id,
+                    before = i + 1,
+                    after = at + 1
+                );
+                write!(text, "\n{line}").unwrap();
             } else {
-                write!(
-                    text,
-                    "\nСнято  {job_id} · {} · {} · прежний приоритет {}",
-                    escaped(&source(job)),
-                    escaped(&job.workflow),
-                    i + 1
-                )
-                .unwrap();
+                let line = tr!(
+                    locale,
+                    "Removed  {id} · {source} · {workflow} · earlier priority {n}",
+                    id = job_id,
+                    source = escaped(&source(locale, job)),
+                    workflow = escaped(&job.workflow),
+                    n = i + 1
+                );
+                write!(text, "\n{line}").unwrap();
             }
         }
     }
@@ -368,31 +410,42 @@ pub(super) fn revision(edit: &Revision) -> String {
             .iter()
             .map(|j| j.job_id.as_str())
             .collect::<Vec<_>>();
-        write!(text, "\n\nПриоритет  {}", priority.join(" → ")).unwrap();
+        write!(
+            text,
+            "\n\n{}  {}",
+            tr!(locale, "Priority"),
+            priority.join(" → ")
+        )
+        .unwrap();
     }
     if before.order != after.order {
-        write!(
-            text,
-            "\nИнтеграция до     {}\nИнтеграция после  {}",
-            sequence(&before.order),
-            sequence(&after.order)
-        )
-        .unwrap();
+        let old = tr!(
+            locale,
+            "Integration before  {order}",
+            order = sequence(&before.order)
+        );
+        let new = tr!(
+            locale,
+            "Integration after   {order}",
+            order = sequence(&after.order)
+        );
+        write!(text, "\n{old}\n{new}").unwrap();
     } else if !after.order.is_empty() {
-        write!(
-            text,
-            "\nИнтеграция без изменений  {}",
-            sequence(&after.order)
-        )
-        .unwrap();
+        let line = tr!(
+            locale,
+            "Integration unchanged  {order}",
+            order = sequence(&after.order)
+        );
+        write!(text, "\n{line}").unwrap();
     }
     if let Some(review) = &edit.change.replacement {
-        write!(
-            text,
-            "\n\nНужно согласие владельца на отзыв {} поколения {}.",
-            review.job_id, review.generation
-        )
-        .unwrap();
+        let consent = tr!(
+            locale,
+            "The owner has to approve the withdrawal of {job}, generation {n}.",
+            job = &review.job_id,
+            n = review.generation
+        );
+        write!(text, "\n\n{consent}").unwrap();
         if let RevisionResult::Applied {
             withdrawal: Some(w),
             ..
@@ -403,46 +456,64 @@ pub(super) fn revision(edit: &Revision) -> String {
                 .iter()
                 .find(|j| j.job_id == review.job_id)
                 .unwrap();
-            write!(
-                text,
-                "\nНазначение сохранено  {} · {}\nПроверить последствия  ap show {} --run {}",
-                source(job),
-                escaped(&job.workflow),
-                argument(&w.request.request_id),
-                argument(&review.run_id)
-            )
-            .unwrap();
-        }
-        text.push_str(
-            "\nПосле согласия повторите add --replace до resume. Новые входы проверятся заново.",
-        );
-    }
-    text.push_str("\n\n");
-    if after.jobs.is_empty() {
-        text.push_str("Очередь пуста. Выберите или исправьте записи и добавьте их через ap add.\n");
-    } else if !edit.started {
-        text.push_str("До старта очереди для выполнения нужен ap run.\n");
-        if preview && changed {
-            text.push_str(
-                "Если её запустят до записи, ведущий сможет сразу выдать новые задачи.\n",
+            let kept = tr!(
+                locale,
+                "The assignment is kept  {source} · {workflow}",
+                source = source(locale, job),
+                workflow = escaped(&job.workflow)
             );
+            let check = tr!(
+                locale,
+                "Check the effects  {command}",
+                command = format!(
+                    "ap show {} --run {}",
+                    argument(&w.request.request_id),
+                    argument(&review.run_id)
+                )
+            );
+            write!(text, "\n{kept}\n{check}").unwrap();
+        }
+        let next = tr!(
+            locale,
+            "After approval repeat add --replace before resume. The new inputs are checked again."
+        );
+        write!(text, "\n{next}").unwrap();
+    }
+    let mut notes = Vec::new();
+    if after.jobs.is_empty() {
+        notes.push(msg!(
+            "The queue is empty. Choose or correct records and add them with ap add."
+        ));
+    } else if !edit.started {
+        notes.push(msg!("The queue has not started, ap run starts it."));
+        if preview && changed {
+            notes.push(msg!(
+                "If it starts before the write, the driver may dispatch the new jobs at once."
+            ));
         }
     } else if changed {
         if edit.paused {
-            text.push_str("Выдача приостановлена. Для продолжения нужен resume.\n");
+            notes.push(msg!("Dispatch is suspended. Resume is needed to continue."));
         }
         if preview && edit.change.replacement.is_none() {
-            text.push_str(
-                "При применении ведущий может сразу выдать задачи, если выдача разрешена.\n",
-            );
+            notes.push(msg!(
+                "Once applied, the driver may dispatch jobs at once if dispatch is permitted."
+            ));
         } else if !edit.paused {
-            writeln!(text, "{}", super::ACTIVE_QUEUE).unwrap();
+            notes.push(super::active_queue());
         }
     }
     if preview {
-        text.push_str("Полный план — тот же ap add --dry-run с --json.\nОтдельный add заново проверит очередь, состав и ревизии записей.\nТокена CLI нет. Первый сохраняющий add закрепляет определения очереди.");
+        notes.extend([
+            msg!("The full plan is the same ap add --dry-run with --json."),
+            msg!("A separate add checks the queue, the contents and the record revisions again."),
+            msg!("The CLI has no token. The first saving add pins the definitions of the queue."),
+        ]);
     } else {
-        text.push_str("Сверить состав — ap queue, план — ap plan. Версия могла измениться.");
+        notes.push(msg!(
+            "ap queue shows the contents, ap plan shows the plan. The version may have changed."
+        ));
     }
+    write!(text, "\n\n{}", locale.text(&Message::joined("\n", notes))).unwrap();
     text
 }

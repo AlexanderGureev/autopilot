@@ -133,7 +133,7 @@ exit 0
     for (id, slug) in [("010", "one"), ("020", "two")] {
         s.write(
             &format!("spec/actual/{id}-{slug}.md"),
-            &format!("+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n# {id}. task\n## Критерии готовности\n1. Код\n"),
+            &format!("+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n# {id}. task\n## Acceptance criteria\n1. Code\n"),
         );
     }
     git(s, &["init", "-b", "main"]);
@@ -320,9 +320,9 @@ pub(super) fn route(s: &Sandbox) {
     let preview = s
         .start(&["add", "three", "--after", "J2", "--dry-run"])
         .wait(0);
-    assert!(preview.contains("J1, J2") && preview.contains("сразу выдать"));
+    assert!(preview.contains("J1, J2") && preview.contains("may dispatch"));
     let more = s.start(&["add", "three", "--after", "J2"]).wait(0);
-    assert!(more.contains("Изменения записаны") && more.contains("сразу выдать"));
+    assert!(more.contains("The changes are written") && more.contains("may dispatch"));
     assert_eq!(s.cli(&["queue"], 0)["runId"], id);
     assert_eq!(s.cli(&["run"], 3)["runId"], id);
     git(s, &["switch", "-c", "diversion"]);
@@ -605,7 +605,7 @@ pub(super) fn protected_checkout(s: &Sandbox) {
     git(s, &["add", ".gitattributes"]);
     s.write(
         "spec/actual/010-one.md",
-        "+++\nformat=1\ndepends=[]\nownerCriteria=[1]\n+++\n# 010. task\n## Критерии готовности\n1. Код\n",
+        "+++\nformat=1\ndepends=[]\nownerCriteria=[1]\n+++\n# 010. task\n## Acceptance criteria\n1. Code\n",
     );
     git(s, &["commit", "-am", "manual delivery"]);
     let old = git(s, &["rev-parse", "HEAD"]);
@@ -1225,7 +1225,7 @@ pub(super) fn retention() {
     let view = old.start(&["status"]).wait(0);
     assert!(
         view.contains(series["resultSha"].as_str().unwrap())
-            && view.contains("git branch ИМЯ")
+            && view.contains("git branch NAME")
             && view.contains("git merge --ff-only")
     );
 
@@ -1339,7 +1339,7 @@ pub(super) fn retention() {
         assert!(
             s.start(&["clean", "--run", id, "--dry-run"])
                 .wait(0)
-                .contains(&format!("git branch ИМЯ {b}"))
+                .contains(&format!("git branch NAME {b}"))
         );
         git(s, &["branch", "saved", b]);
         // A ref and a matching marker can both point at the wrong commit.
@@ -1409,7 +1409,7 @@ pub(super) fn retention() {
         assert!(
             s.start(&["clean", "--run", id, "--dry-run"])
                 .wait(0)
-                .contains(&format!("git branch ИМЯ {b}"))
+                .contains(&format!("git branch NAME {b}"))
         );
         s.cli(&["clean", "--run", id], 0);
         assert!(git(s, &["for-each-ref", "refs/autopilot/"]).is_empty());
@@ -1562,7 +1562,7 @@ pub(super) fn invalid_log(s: &Sandbox) {
     assert_eq!(failed["error"]["code"], "git");
     let reason = failed["error"]["message"].as_str().unwrap();
     assert!(reason.contains("cat-file") && reason.contains("17"));
-    assert!(!reason.contains("Критерии готовности"));
+    assert!(!reason.contains("Acceptance criteria"));
     fs::remove_file(home.join("deny-read")).unwrap();
 
     for name in ["go", "invalid-log"] {

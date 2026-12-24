@@ -9,6 +9,8 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+use crate::message::msg;
+
 pub(crate) const FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
@@ -23,7 +25,7 @@ pub(crate) fn regular(
     let name = name.as_ref();
     let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
-        return Err(io::Error::other("не обычный файл"));
+        return Err(msg!("not a regular file").into());
     }
 
     let file = File::from(openat(dir, name, FLAGS, Mode::empty())?);
@@ -33,7 +35,7 @@ pub(crate) fn regular(
         || meta.dev() != stat.st_dev as u64
         || meta.ino() != stat.st_ino
     {
-        return Err(io::Error::other("файл подменён"));
+        return Err(msg!("the file was replaced").into());
     }
     Ok((file, meta))
 }
@@ -233,7 +235,7 @@ pub(crate) fn verify_attempt(data: &[u8], run: &str, expected_key: &str) -> io::
         attempt: String,
     }
 
-    let invalid = || io::Error::other("Не подтверждена принадлежность квитанции попытки");
+    let invalid = || io::Error::from(msg!("The owner of the attempt receipt is not confirmed"));
     let (owner, address): (String, Address) =
         decode(Path::new("result"), data).map_err(|_| invalid())?;
     if owner != run || key(&address.attempt) != expected_key {

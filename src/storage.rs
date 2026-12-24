@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::runs::{Address, Entry, Scope, Use};
 use crate::app::{Build, Delivery, FORMAT, Map, Plan, Record, Session, Storage, WriteError};
+use crate::message::{Argument, Message, msg};
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
@@ -69,13 +70,13 @@ struct Verified {
     inputs: crate::app::Names,
 }
 
-fn data_version(db: &Connection) -> Result<i64, String> {
+fn data_version(db: &Connection) -> Result<i64, Message> {
     db.pragma_query_value(None, "data_version", |r| r.get(0))
         .map_err(error)
 }
 
 impl Verified {
-    fn verify_inputs(&self, store: &Path) -> Result<(), String> {
+    fn verify_inputs(&self, store: &Path) -> Result<(), Message> {
         for hash in &self.inputs {
             crate::app::materials::verify(store, hash).map_err(error)?;
         }
@@ -86,7 +87,7 @@ impl Verified {
         &self,
         tx: &Connection,
         entry: &Entry,
-    ) -> Result<(Sha256, Vec<Stored<Record>>), String> {
+    ) -> Result<(Sha256, Vec<Stored<Record>>), Message> {
         let id = &entry.address.id;
         let after = self.version;
         let format: u32 = tx
@@ -148,7 +149,7 @@ struct Materials {
 
 impl Materials {
     // Long-lived readers and drivers must notice replacement after bind.
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self) -> Result<(), Message> {
         for (path, original) in &self.paths {
             let current = path.symlink_metadata().map_err(error)?;
             if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
@@ -186,11 +187,16 @@ impl Drop for Materials {
     }
 }
 
-fn error(e: impl std::fmt::Display) -> String {
-    format!("Хранилище: {e}")
+fn error(e: impl Argument) -> Message {
+    msg!("Storage: {error}", error = e)
 }
 
-pub(crate) fn directory() -> Result<PathBuf, String> {
+// Checks of saved files explain themselves inside an io::Error.
+fn refused(e: std::io::Error) -> Message {
+    error(Message::from(e))
+}
+
+pub(crate) fn directory() -> Result<PathBuf, Message> {
     crate::app::local("state/autopilot").map_err(error)
 }
 
@@ -198,7 +204,7 @@ fn digest(text: &str) -> Vec<u8> {
     Sha256::digest(text).to_vec()
 }
 
-fn decode<T: serde::de::DeserializeOwned>(text: String, checksum: Vec<u8>) -> Result<T, String> {
+fn decode<T: serde::de::DeserializeOwned>(text: String, checksum: Vec<u8>) -> Result<T, Message> {
     if digest(&text) != checksum {
         return Err("SQLite: damaged history or plan".into());
     }
@@ -207,7 +213,7 @@ fn decode<T: serde::de::DeserializeOwned>(text: String, checksum: Vec<u8>) -> Re
 }
 
 // Read only the shared contract. Do not even deserialize a foreign plan.
-fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
+fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, Message> {
     let mut query = db.prepare(
         "SELECT id,workspace,kind,root,name,build_version,sha256,version,closed,created,summary_digest,base,repository_id
          FROM runs WHERE (?1 IS NULL OR id=?1) ORDER BY created DESC"
@@ -274,7 +280,7 @@ fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, String> {
     .collect()
 }
 
-fn available(db: &Connection, id: &str) -> Result<(), String> {
+fn available(db: &Connection, id: &str) -> Result<(), Message> {
     if db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM cleanups WHERE id=?1)",
@@ -283,7 +289,7 @@ fn available(db: &Connection, id: &str) -> Result<(), String> {
         )
         .map_err(error)?
     {
-        return Err(error("Незавершённое удаление этого ID"));
+        return Err(error(msg!("The removal of this ID is unfinished")));
     }
     Ok(())
 }
@@ -300,13 +306,13 @@ fn preparing(id: &str) -> String {
     format!(".new-{id}")
 }
 
-fn rename(state: &File, from: &str, to: &str) -> Result<(), String> {
+fn rename(state: &File, from: &str, to: &str) -> Result<(), Message> {
     renameat_with(state, from, state, to, RenameFlags::NOREPLACE).map_err(error)
 }
 
 // A run ID becomes visible only after its first commit and disappears
 // before the deletion commits. Even an empty published queue needs a row.
-fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), String> {
+fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), Message> {
     let known: std::collections::BTreeSet<_> = index
         .iter()
         .map(|entry| entry.address.id.as_str())
@@ -340,7 +346,7 @@ fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), String> {
     Ok(())
 }
 
-fn file(path: &Path, new: bool) -> Result<File, String> {
+fn file(path: &Path, new: bool) -> Result<File, Message> {
     let f = File::options()
         .read(true)
         .write(new)
@@ -358,7 +364,7 @@ fn file(path: &Path, new: bool) -> Result<File, String> {
 
 // The access file is never replaced. Its shared flock spans selection,
 // exec and observation, independent of the driver lease and SQLite.
-fn acquire(address: Address) -> Result<Binding, String> {
+fn acquire(address: Address) -> Result<Binding, Message> {
     let dir = directory()?.join(&address.id);
     acquire_at(address, false, None, dir)
 }
@@ -368,7 +374,7 @@ fn acquire_at(
     creating: bool,
     previous: Option<String>,
     dir: PathBuf,
-) -> Result<Binding, String> {
+) -> Result<Binding, Message> {
     let state = directory()?;
     let id = &address.id;
     if !valid_id(id) {
@@ -390,7 +396,7 @@ fn acquire_at(
 
         let meta = path.symlink_metadata().map_err(|e| {
             if path == dir && e.kind() == std::io::ErrorKind::NotFound {
-                error("Каталог материалов отсутствует")
+                error(msg!("The materials directory is missing"))
             } else {
                 error(e)
             }
@@ -431,7 +437,7 @@ fn acquire_at(
 }
 
 // Check the shared header without allowing SQLite to recover a foreign journal.
-pub(crate) fn check_format() -> Result<(), String> {
+pub(crate) fn check_format() -> Result<(), Message> {
     use std::os::unix::fs::FileExt;
     let path = directory()?.join("runs.sqlite3");
     if path.is_symlink() {
@@ -444,17 +450,21 @@ pub(crate) fn check_format() -> Result<(), String> {
             .map_err(error)?;
         let version = u32::from_be_bytes(raw);
         if version != FORMAT {
-            return Err(format!(
-                "{}: incompatible SQLite format {version}, expected {FORMAT}. Сохраните старую установку и состояние отдельно, см. docs/guide.md",
-                path.display()
-            ));
+            return Err(Message::sentences([
+                format!(
+                    "{}: incompatible SQLite format {version}, expected {FORMAT}.",
+                    path.display()
+                )
+                .into(),
+                msg!("Keep the old installation and state aside, see docs/guide.md"),
+            ]));
         }
     }
     Ok(())
 }
 
 impl Database {
-    pub fn open(usage: Use) -> Result<Self, String> {
+    pub fn open(usage: Use) -> Result<Self, Message> {
         let dir = directory()?;
         let path = dir.join("runs.sqlite3");
         check_format()?;
@@ -509,9 +519,7 @@ impl Database {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(error)?;
         if version != FORMAT {
-            return Err(format!(
-                "incompatible SQLite format {version}, expected {FORMAT}"
-            ));
+            return Err(format!("incompatible SQLite format {version}, expected {FORMAT}").into());
         }
 
         let check: String = db
@@ -543,7 +551,7 @@ impl Database {
 
     // Transfer the exact revision just written without selecting "latest"
     // again. The inherited access lock protects it through child startup.
-    pub fn committed(&self, id: &str, seq: usize) -> Result<(Entry, &File), String> {
+    pub fn committed(&self, id: &str, seq: usize) -> Result<(Entry, &File), Message> {
         let binding = bound(&self.binding, id)?;
         let saved = binding.verified.borrow();
         let verified = saved
@@ -572,7 +580,7 @@ impl crate::app::control::Registry for Database {
 
     // Listing individual runs tolerates a gap in one private history.
     // Creation and collection still require a complete database.
-    fn index(&self) -> Result<Vec<Entry>, String> {
+    fn index(&self) -> Result<Vec<Entry>, Message> {
         if let Some(db) = &self.connection {
             let incomplete: bool = db
                 .query_row(
@@ -591,7 +599,7 @@ impl crate::app::control::Registry for Database {
         self.catalog()
     }
 
-    fn catalog(&self) -> Result<Vec<Entry>, String> {
+    fn catalog(&self) -> Result<Vec<Entry>, Message> {
         let Some(db) = &self.connection else {
             return Ok(Vec::new());
         };
@@ -601,7 +609,7 @@ impl crate::app::control::Registry for Database {
         Ok(index)
     }
 
-    fn bind(&mut self, entry: &Entry) -> Result<&File, String> {
+    fn bind(&mut self, entry: &Entry) -> Result<&File, Message> {
         let binding = self.binding.insert(acquire(entry.address.clone())?);
         let db = self.connection.as_ref().ok_or("unknown run")?;
         let now = binding.entry(db)?;
@@ -613,7 +621,7 @@ impl crate::app::control::Registry for Database {
 
     // A crash between the first SQLite commit and rename leaves a real
     // session. Only ordinary access can publish it, never a history preview.
-    fn recover_creation(&self, entry: &Entry) -> Result<(), String> {
+    fn recover_creation(&self, entry: &Entry) -> Result<(), Message> {
         if entry.version != 1 {
             return Ok(());
         }
@@ -640,7 +648,7 @@ impl crate::app::control::Registry for Database {
         plan: &Plan,
         build: Build,
         previous: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let address = Address {
             id: id.into(),
             workspace: plan.workspace.clone(),
@@ -655,7 +663,7 @@ impl crate::app::control::Registry for Database {
         Ok(())
     }
 
-    fn driver(&self, id: &str) -> Result<Option<File>, String> {
+    fn driver(&self, id: &str) -> Result<Option<File>, Message> {
         let run = self.run_directory(id)?;
 
         // Only candidates take this short lock. Once we rule out a driver,
@@ -671,11 +679,11 @@ impl crate::app::control::Registry for Database {
         Ok(Some(run))
     }
 
-    fn live(&self, id: &str) -> Result<bool, String> {
+    fn live(&self, id: &str) -> Result<bool, Message> {
         has_driver(&self.run_directory(id)?)
     }
 
-    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {
+    fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, Message> {
         // Observe the lease before the last event, which precedes its release.
         let active = self.live(id)?;
         self.sync(id, session)?;
@@ -684,7 +692,7 @@ impl crate::app::control::Registry for Database {
 }
 
 impl Database {
-    fn run_directory(&self, id: &str) -> Result<File, String> {
+    fn run_directory(&self, id: &str) -> Result<File, Message> {
         let binding = bound(&self.binding, id)?;
         let dir = directory()?;
         let path = if binding.materials.creating {
@@ -697,7 +705,7 @@ impl Database {
             .map_err(error)
     }
 
-    fn receipts(db: &Connection, id: &str) -> Result<Map<Delivery>, String> {
+    fn receipts(db: &Connection, id: &str) -> Result<Map<Delivery>, Message> {
         let mut receipts = Map::new();
         let mut query = db
             .prepare("SELECT key,receipt,digest FROM deliveries WHERE run=?1")
@@ -712,7 +720,7 @@ impl Database {
         Ok(receipts)
     }
 
-    pub fn load(&self, id: &str) -> Result<Session, String> {
+    pub fn load(&self, id: &str) -> Result<Session, Message> {
         let db = self.connection.as_ref().ok_or("unknown run")?;
         let binding = bound(&self.binding, id)?;
         let tx = db.unchecked_transaction().map_err(error)?;
@@ -748,7 +756,7 @@ impl Database {
         session: &mut Session,
         verified: &mut Verified,
         initial: Map<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let id = &entry.address.id;
         let after = session.history.len();
         if entry.version < after
@@ -790,7 +798,7 @@ impl Database {
     }
 }
 
-fn bound<'a>(binding: &'a Option<Binding>, id: &str) -> Result<&'a Binding, String> {
+fn bound<'a>(binding: &'a Option<Binding>, id: &str) -> Result<&'a Binding, Message> {
     let binding = binding
         .as_ref()
         .filter(|b| b.address.id == id)
@@ -801,7 +809,7 @@ fn bound<'a>(binding: &'a Option<Binding>, id: &str) -> Result<&'a Binding, Stri
 }
 
 impl Binding {
-    fn publish(&self) -> Result<(), String> {
+    fn publish(&self) -> Result<(), Message> {
         let id = &self.address.id;
         let state = File::open(directory()?).map_err(error)?;
         self.materials.verify()?;
@@ -809,7 +817,7 @@ impl Binding {
         state.sync_all().map_err(error)
     }
 
-    fn entry(&self, db: &Connection) -> Result<Entry, String> {
+    fn entry(&self, db: &Connection) -> Result<Entry, Message> {
         entries(db, Some(&self.address.id))?
             .pop()
             .filter(|e| e.address == self.address)
@@ -824,11 +832,11 @@ struct Stored<T> {
 }
 
 impl Storage for Database {
-    fn read(&self, id: &str) -> Result<Session, String> {
+    fn read(&self, id: &str) -> Result<Session, Message> {
         self.load(id)
     }
 
-    fn sync(&self, id: &str, session: &mut Session) -> Result<(), String> {
+    fn sync(&self, id: &str, session: &mut Session) -> Result<(), Message> {
         let db = self.connection.as_ref().ok_or("no runs")?;
         let binding = bound(&self.binding, id)?;
         let mut proof = binding.verified.borrow_mut();
@@ -842,7 +850,7 @@ impl Storage for Database {
         Self::replay(tx, &entry, session, verified, Map::new())
     }
 
-    fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
+    fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), Message> {
         let db = self.connection.as_mut().ok_or("storage is read only")?;
         let binding = bound(&self.binding, run)?;
         let text = serde_json::to_string(delivery).map_err(error)?;
@@ -963,7 +971,7 @@ impl Storage for Database {
             if shared {
                 publication.try_lock().map_err(|e| match e {
                     std::fs::TryLockError::WouldBlock => {
-                        WriteError::Conflict("Идёт запись материалов запуска".into())
+                        WriteError::Conflict(msg!("The run materials are being written"))
                     }
                     std::fs::TryLockError::Error(e) => WriteError::Storage(error(e)),
                 })?;
@@ -974,8 +982,9 @@ impl Storage for Database {
                 let path = store.join(&hash);
                 let saved = file.persist_noclobber(&path).map_err(|e| {
                     if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                        WriteError::Conflict(format!(
-                            "Материал {hash} уже опубликован другим процессом"
+                        WriteError::Conflict(msg!(
+                            "Another process has already published material {hash}",
+                            hash
                         ))
                     } else {
                         WriteError::Storage(error(e.error))
@@ -1003,9 +1012,9 @@ impl Storage for Database {
             if matches!(check, WriteCheck::Scope(_))
                 && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
             {
-                WriteError::Conflict(
-                    "Очередь занята записью, проверьте состав перед повтором".into(),
-                )
+                WriteError::Conflict(msg!(
+                    "The queue is busy with a write, check its contents before a retry"
+                ))
             } else {
                 WriteError::Storage(error(e))
             }
@@ -1019,7 +1028,7 @@ impl Storage for Database {
                 a.key(), |r| r.get(0)
             ).optional().map_err(error)?;
             if !binding.materials.creating || last != binding.previous {
-                return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
+                return Err(WriteError::Conflict(msg!("The saved version has changed")));
             }
 
             let (kind, root, name) = a.key();
@@ -1044,7 +1053,7 @@ impl Storage for Database {
                 return Err(error("unconfirmed writer version").into());
             }
             if current.version != version {
-                return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
+                return Err(WriteError::Conflict(msg!("The saved version has changed")));
             }
             if current.closed != verified.closed {
                 return Err(error("run state changed without a decision").into());
@@ -1069,7 +1078,7 @@ impl Storage for Database {
             "UPDATE runs SET version=version+1,closed=?3,summary_digest=?4 WHERE id=?1 AND version=?2",
             params![id,version as i64,closed,checksum],
         ).map_err(error)? != 1 {
-            return Err(WriteError::Conflict("Сохранённая версия изменилась".into()));
+            return Err(WriteError::Conflict(msg!("The saved version has changed")));
         }
 
         let record_digest = digest(&data);
@@ -1101,7 +1110,7 @@ impl Storage for Database {
             binding.materials.creating = false;
             binding
                 .publish()
-                .map_err(|e| format!("{e}. Проверьте ap status --run {id}"))?;
+                .map_err(|e| msg!("{error}. Check ap status --run {id}", error = e, id))?;
             self.binding = Some(acquire(entry.address)?);
         }
 
@@ -1127,7 +1136,7 @@ impl Storage for Database {
 
 // Only a driver holds the run directory exclusively. Shared probes never
 // conflict with each other or change the lifetime of the .access lock.
-fn has_driver(run: &File) -> Result<bool, String> {
+fn has_driver(run: &File) -> Result<bool, Message> {
     match run.try_lock_shared() {
         Ok(()) => {
             run.unlock().map_err(error)?;

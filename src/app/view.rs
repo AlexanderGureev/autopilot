@@ -5,6 +5,7 @@ use super::{
     Build, Origin, Phase, ProgramStart, QueueWorkspace, Site, Target, WaitKind, WaitReason,
 };
 use crate::core::{Notice, Replacement, Request};
+use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -118,7 +119,7 @@ pub(crate) struct Progress {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
@@ -188,7 +189,7 @@ pub(crate) struct Advice {
     pub target: Option<Target>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_workspace: Option<QueueWorkspace>,
-    pub resolution: String,
+    pub resolution: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_read: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,7 +290,7 @@ pub(crate) struct Job {
     pub group: Option<Vec<String>>,
     pub progress: Progress,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_for: Option<String>,
+    pub waiting_for: Option<Message>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -429,7 +430,7 @@ pub(crate) struct InboxItem {
 }
 
 impl Progress {
-    fn new(kind: Kind, reason: impl Into<String>) -> Self {
+    fn new(kind: Kind, reason: impl Into<Message>) -> Self {
         let reason = reason.into();
         Self {
             kind,
@@ -465,7 +466,7 @@ impl Attempt<'_> {
             finished_at: match self.end() {
                 Some(t) => Observed::Known(t),
                 None if self.active && live => Observed::Missing(Missing::Pending),
-                None => unknown("Время окончания не подтверждено"),
+                None => unknown(msg!("The end time is not confirmed")),
             },
             timeout_ms: action.timeout_ms,
             stop_reason: if self.expired {
@@ -485,7 +486,7 @@ impl Attempt<'_> {
     }
     pub(super) fn elapsed(&self, live: bool, now: u64) -> Observed<u64> {
         self.duration(live, now).map_or_else(
-            || unknown("Время окончания не подтверждено"),
+            || unknown(msg!("The end time is not confirmed")),
             Observed::Known,
         )
     }
@@ -602,17 +603,19 @@ impl Session {
         self.questions.keys().any(|id| self.rejected(id))
     }
 
-    fn barrier(&self, item: &Attention) -> Option<&'static str> {
+    fn barrier(&self, item: &Attention) -> Option<Message> {
         let node = item.progress.node_id.as_deref();
         if item.progress.kind == Kind::Failed
             && item.progress.attempt_id.is_none()
             && item.repair_limit.is_none()
         {
-            Some(
-                "Ошибка зафиксированного входа или обязательного выхода. Повтор с тем же входом не поможет. Оператору нужен исправленный план.",
-            )
+            Some(msg!(
+                "A pinned input or a required output is wrong. A retry with the same input will not help. The operator needs a corrected plan."
+            ))
         } else if node.is_some_and(|id| self.state.obstacle(id)) {
-            Some("Оператору нужно устранить препятствие и продолжить запуск.")
+            Some(msg!(
+                "The operator has to remove the obstacle and resume the run."
+            ))
         } else {
             None
         }
@@ -736,35 +739,39 @@ impl Session {
             // Only structured evidence belongs in the summary. Executor
             // messages and the engine's detailed refusal stay in inspect.
             let cause = match attempt_id.as_deref().and_then(|a| self.state.receipt(a)) {
-                _ if self.state.dialogue_stop(id).is_some() => "Изменились входы диалога".into(),
-                _ if self.rejected(id) => "Владелец отклонил запрос.".into(),
+                _ if self.state.dialogue_stop(id).is_some() => {
+                    msg!("The dialogue inputs have changed")
+                }
+                _ if self.rejected(id) => msg!("The owner rejected the request."),
                 _ if let Some(budget) = &limit => {
-                    let scope = match budget.scope {
-                        RepairScope::Author => "автора",
-                        RepairScope::Git => "Git",
-                    };
-                    format!("Исчерпан лимит доработок {scope} ({})", budget.limit)
+                    let limit = budget.limit;
+                    match budget.scope {
+                        RepairScope::Author => {
+                            msg!("The author has no repairs left ({limit})", limit)
+                        }
+                        RepairScope::Git => msg!("Git has no repairs left ({limit})", limit),
+                    }
                 }
                 Some((_, d)) if let Some(tool) = &d.missing_tool => {
-                    format!("missing_tool after prepare · {tool}")
+                    format!("missing_tool after prepare · {tool}").into()
                 }
                 Some((
                     super::Outcome::Fact {
                         fact: super::Fact::Obstacle(why),
                     },
                     _,
-                )) => why.clone(),
-                _ if self.state.verifying(id) => "Нужна сверка последствий".into(),
-                _ if self.state.obstacle(id) => "Препятствие".into(),
+                )) => why.as_str().into(),
+                _ if self.state.verifying(id) => msg!("The effects have to be reconciled"),
+                _ if self.state.obstacle(id) => msg!("Obstacle"),
                 _ if let Some(block) = attempt_id
                     .as_deref()
                     .and_then(|a| self.state.retry_block(a)) =>
                 {
-                    block.into()
+                    block.clone()
                 }
-                _ if attempt_id.is_some() && kind == Failed => "Шаг не принят".into(),
-                _ if kind == Failed => "Ошибка входа или обязательного выхода".into(),
-                _ => "Требуется решение владельца".into(),
+                _ if attempt_id.is_some() && kind == Failed => msg!("The step was not accepted"),
+                _ if kind == Failed => msg!("Input or required output error"),
+                _ => msg!("The owner has to decide"),
             };
             list.push(self.issue(
                 Progress {
@@ -781,7 +788,7 @@ impl Session {
             let progress = if let Status::Failed { .. } = self.state.result() {
                 Progress {
                     job_id: Some(self.plan.job_id.clone()),
-                    ..Progress::new(Failed, "Ошибка обязательного выхода")
+                    ..Progress::new(Failed, msg!("Required output error"))
                 }
             } else if self.state.paused() {
                 Progress::new(Paused, self.state.mode().label())
@@ -799,7 +806,7 @@ impl Session {
         items
     }
 
-    pub(super) fn wait_reasons(&self) -> Map<String> {
+    pub(super) fn wait_reasons(&self) -> Map<Message> {
         if !self.state.begun() {
             return Map::new();
         }
@@ -832,21 +839,33 @@ impl Session {
         for reasons in waits.values_mut() {
             if !self.state.begun() {
                 if reasons.is_empty() {
-                    reasons.push(WaitReason::new(WaitKind::Queued, "Запуск ещё не начат"));
+                    reasons.push(WaitReason::new(
+                        WaitKind::Queued,
+                        msg!("The run has not started yet"),
+                    ));
                 }
                 continue;
             }
             if self.state.paused() {
                 reasons.push(WaitReason::new(
                     WaitKind::Pause,
-                    format!("Выдача остановлена ({:?})", self.state.mode()),
+                    msg!(
+                        "Dispatch is stopped ({mode})",
+                        mode = format!("{:?}", self.state.mode())
+                    ),
                 ));
             }
             if !live {
-                reasons.push(WaitReason::new(WaitKind::NoDriver, "Нет ведущего процесса"));
+                reasons.push(WaitReason::new(
+                    WaitKind::NoDriver,
+                    msg!("There is no driver"),
+                ));
             }
             if reasons.is_empty() {
-                reasons.push(WaitReason::new(WaitKind::Dispatch, "Ожидается выдача"));
+                reasons.push(WaitReason::new(
+                    WaitKind::Dispatch,
+                    msg!("Waiting for dispatch"),
+                ));
             }
         }
         (waits, order)
@@ -952,7 +971,9 @@ impl Session {
                             super::activity::Entry::marker,
                             |line| super::activity::Marker {
                                 kind: line.kind,
-                                time: line.time.unwrap_or_else(|| unknown("Нет метки приёма")),
+                                time: line
+                                    .time
+                                    .unwrap_or_else(|| unknown(msg!("No receipt mark"))),
                                 success: line.success,
                             },
                         )
@@ -1016,7 +1037,7 @@ impl Session {
                 return Progress {
                     node_id: Some(node.clone()),
                     job_id: Some(self.plan.job(node).into()),
-                    ..Progress::new(Waiting, &waits[node][0].reason)
+                    ..Progress::new(Waiting, waits[node][0].reason.clone())
                 };
             }
             Progress::new(Waiting, if live { "scheduler" } else { "resume" })
@@ -1135,10 +1156,13 @@ impl Session {
                     && item.progress.request_id.is_none()
             })
         {
-            advice.resolution.push_str(&format!(
-                " Результат одноимённого шага в nodes[{:?}].state.",
-                self.plan.job_id
-            ));
+            advice.resolution = Message::sentences([
+                advice.resolution,
+                msg!(
+                    "The result of the step with the same name is in nodes[{name}].state.",
+                    name = format!("{:?}", self.plan.job_id)
+                ),
+            ]);
         }
         Summary {
             run_id: (!self.history.is_empty()).then(|| id.into()),
@@ -1200,18 +1224,18 @@ impl Session {
                 .queue
                 .as_ref()
                 .map(|_| self.plan.execution.queue_workspace),
-            resolution: String::new(),
+            resolution: Message::default(),
             next_read: None,
             next_step: None,
         };
 
         if self.closed() {
             data.resolution = if self.state.unknown().is_empty() {
-                String::from("Запуск закрыт. Продолжение не требуется.")
+                msg!("The run is closed. There is nothing to resume.")
             } else {
-                format!(
-                    "Запуск закрыт. Проверьте неизвестные внешние эффекты {:?}. Продолжение не требуется.",
-                    self.state.unknown()
+                msg!(
+                    "The run is closed. Check the unknown external effects {effects}. There is nothing to resume.",
+                    effects = format!("{:?}", self.state.unknown())
                 )
             };
             return data;
@@ -1219,13 +1243,13 @@ impl Session {
         if self.state.mode() == Mode::Abandon {
             data.resolution = if live {
                 data.next_read = Some(args(["wait", "--run", run, "--for", "completed", "--json"]));
-                String::from(
-                    "Идёт окончательная отмена. Дождитесь остановки выданных действий. Ответы недоступны.",
+                msg!(
+                    "The final cancellation is in progress. Wait until the dispatched actions stop. Answers are unavailable."
                 )
             } else {
                 data.next_step = Some(resume);
-                String::from(
-                    "Оператору нужна сверка выданных действий для завершения отмены. Ответы недоступны.",
+                msg!(
+                    "The operator has to reconcile the dispatched actions to finish the cancellation. Answers are unavailable."
                 )
             };
             return data;
@@ -1233,19 +1257,20 @@ impl Session {
         if self.plan.empty_queue() {
             data.next_read = Some(args(["get", "add", "--json"]));
             data.resolution = if self.state.begun() {
-                format!(
-                    "Очередь пуста. Пополните её через add или отмените запуск командой ap stop --abandon --run {run}."
+                msg!(
+                    "The queue is empty. Fill it with add or cancel the run with ap stop --abandon --run {run}.",
+                    run
                 )
             } else {
-                String::from(
-                    "Очередь пуста. Оператору нужно выбрать задачу в проекте и выполнить add КЛЮЧ или add --workflow ИМЯ.",
+                msg!(
+                    "The queue is empty. The operator has to choose a job in the project and run add KEY or add --workflow NAME."
                 )
             };
             return data;
         }
         if !self.state.begun() {
             data.next_step = Some(args(["run"]));
-            data.resolution = String::from("Оператору нужно запустить очередь проекта.");
+            data.resolution = msg!("The operator has to start the project queue.");
             return data;
         }
 
@@ -1261,8 +1286,9 @@ impl Session {
         if let Some(path) = node
             && self.state.retryable(&self.plan, path).is_ok()
         {
-            data.resolution = format!(
-                "Можно повторить отдельно шаг {path}. Сверьте попытку и расходы. Общий resume пересмотрит и другие препятствия."
+            data.resolution = msg!(
+                "Step {path} can be retried on its own. Check the attempt and the costs. A plain resume will reconsider the other obstacles too.",
+                path
             );
             if selected == Some(path) {
                 data.next_read = Some(step_args("retry", run, path));
@@ -1272,87 +1298,100 @@ impl Session {
 
         let replacements = self.replacements();
         let count = self.state.requests().len();
-        let mut text = if count > 1
-            && selected.is_none()
-            && issue.is_some_and(|p| p.progress.request_id.is_some())
+        let mut text = Vec::new();
+        if count > 1 && selected.is_none() && issue.is_some_and(|p| p.progress.request_id.is_some())
         {
             data.next_read = Some(args(["inbox", "--run", run]));
-            let resume = if self
+            text.push(msg!("Open questions: {count}.", count));
+            text.push(msg!("Check each version with show."));
+            if self
                 .state
                 .requests()
                 .values()
                 .any(|q| q.replacement.is_some())
                 || !self.state.withdrawals().is_empty()
             {
-                " После одобрения отзывов повторите add --replace для каждого файла до resume."
+                text.push(msg!(
+                    "After approving the withdrawals repeat add --replace for each file before resume."
+                ));
             } else if !live || self.state.paused() {
-                " После ответов потребуется resume."
-            } else {
-                ""
-            };
-            format!("Открытых вопросов: {count}. Сверьте каждую версию через show.{resume}")
+                text.push(msg!("Resume is needed after the answers."));
+            }
         } else if let Some(request) = issue.and_then(|p| p.progress.request_id.as_deref()) {
             data.next_read = Some(args(["show", request, "--run", run, "--json"]));
             let question = &self.state.requests()[request];
-            let mut text = if let Some(a) = self.state.unresolved(&question.node_id) {
-                format!(
-                    "Исход {a} неизвестен. До разрешения повтора владелец должен проверить внешние последствия."
-                )
-            } else {
-                "Требуется ответ владельца.".into()
-            };
+            text.push(
+                if let Some(attempt) = self.state.unresolved(&question.node_id) {
+                    msg!(
+                        "The outcome of {attempt} is unknown. The owner has to check the external effects before allowing a retry.",
+                        attempt
+                    )
+                } else {
+                    msg!("The owner has to answer.")
+                },
+            );
             match &question.kind {
                 crate::core::RequestKind::Approval { revision, .. } => {
-                    text.push_str(&format!(" Сверьте версию {revision} в show. Для answer выберите --approve или --reject."));
+                    text.push(msg!(
+                        "Check version {revision} in show. Answer with --approve or --reject.",
+                        revision
+                    ));
                 }
                 crate::core::RequestKind::Question => {
                     data.next_step = Some(args(["answer", request, "--run", run, "--file", "-"]));
                 }
             }
             if question.replacement.is_some() {
-                text.push_str(" После согласия повторите add --replace до resume.");
+                text.push(msg!("After approval repeat add --replace before resume."));
             } else if replacements.is_empty() && (!live || self.state.paused()) {
-                text.push_str(" После ответа потребуется resume.");
+                text.push(msg!("Resume is needed after the answer."));
             }
-            text
         } else if !replacements.is_empty() {
             data.next_read = Some(args(["queue", "--json"]));
-            String::new()
         } else if let Some(reason) = node.and_then(|id| self.state.dialogue_stop(id)) {
-            reason.to_owned()
+            text.push(reason.clone());
         } else if node.is_some_and(|id| self.rejected(id)) {
             data.next_step = Some(resume.clone());
-            "Решение об отказе записано. При пересмотре проверьте новый вопрос и его версию.".into()
+            text.push(msg!(
+                "The rejection is recorded. To reconsider, check the new question and its version."
+            ));
         } else if let Some(barrier) = issue.and_then(|p| self.barrier(p)) {
             if node.is_some_and(|n| self.state.obstacle(n)) {
                 data.next_step = Some(resume.clone());
             }
-            barrier.into()
+            text.push(barrier);
         } else if let Some(n) = node {
             data.next_step = Some(resume.clone());
-            if issue.is_some_and(|item| item.repair_limit.is_some()) {
-                "Сверьте замечания к отклонённой редакции в inspect шага. Пересмотр требует решения владельца.".into()
+            text.push(if issue.is_some_and(|item| item.repair_limit.is_some()) {
+                msg!(
+                    "Check the feedback on the rejected version in inspect of the step. The owner has to decide on a reconsideration."
+                )
             } else if self.state.verifying(n) {
-                "Нужна сверка последствий перед повтором.".into()
+                msg!("The effects have to be reconciled before a retry.")
             } else {
-                "Устраните причину перед запросом повтора.".into()
-            }
+                msg!("Remove the cause before asking for a retry.")
+            });
         } else if self.state.paused()
             || !live
             || self.state.finished() && self.state.retry_deadlines().next().is_none()
         {
             data.next_step = Some(resume.clone());
-            "Для продолжения нужен resume.".into()
+            text.push(msg!("Resume is needed to continue."));
         } else {
             data.next_read = Some(wait);
-            "Участие владельца не требуется.".into()
-        };
+            text.push(msg!("The owner is not needed."));
+        }
 
         if !replacements.is_empty() {
             let ids = replacements.into_iter().collect::<Vec<_>>().join(", ");
-            text.push_str(&format!(" Одобрены отзывы {ids}. Повторите add --replace для каждого файла до resume. Продолжение без замены отменит согласие."));
+            text.push(msg!(
+                "Withdrawals {ids} are approved. Repeat add --replace for each file before resume. Resuming without a replacement drops the consent.",
+                ids
+            ));
         } else if !live && !self.state.finished() && count == 0 {
-            text.push_str(" Требуется сверка незавершённых выдач через resume.");
+            text.push(msg!(
+                "Unfinished dispatches have to be reconciled with resume."
+            ));
             data.next_step = Some(resume);
         }
         if data
@@ -1360,31 +1399,39 @@ impl Session {
             .as_ref()
             .is_some_and(|args| args[0] == "resume")
         {
-            text.push_str(" Продолжение может запустить и другие разрешённые действия.");
+            text.push(msg!("Resuming may start other permitted actions too."));
         }
         if live
             && !self.state.paused()
             && selected.is_some_and(|n| matches!(self.state.status(n), Some(Status::Waiting)))
             && issue.is_none()
         {
-            text.insert_str(0, "Шаг будет выбран автоматически после выполнения зависимостей и освобождения ресурсов. ");
+            text.insert(
+                0,
+                msg!(
+                    "The step will be chosen automatically once its dependencies are met and resources are free."
+                ),
+            );
         }
         if let Some(n) = selected {
             match self.state.status(n) {
-                Some(Status::Running { attempt_id }) => text.insert_str(
+                Some(Status::Running { attempt_id }) => text.insert(
                     0,
-                    &format!("Выдано {attempt_id}. Дождитесь подтверждённого исхода. "),
+                    msg!(
+                        "{attempt_id} is dispatched. Wait for a confirmed outcome.",
+                        attempt_id
+                    ),
                 ),
                 Some(Status::Skipped { .. } | Status::Succeeded { .. }) => {
-                    text.insert_str(0, "Шаг завершён. Для запуска в целом — ")
+                    text.insert(0, msg!("The step is done. For the run as a whole —"))
                 }
                 Some(Status::Waiting | Status::Held { .. }) if issue.is_some() => {
-                    text.insert_str(0, "Шаг остаётся в ожидании. ")
+                    text.insert(0, msg!("The step is still waiting."))
                 }
                 _ => {}
             }
         }
-        data.resolution = text;
+        data.resolution = Message::sentences(text);
         data
     }
 
@@ -1408,7 +1455,7 @@ impl Session {
         })
     }
 
-    fn resolve(&self, name: &str) -> Result<String, String> {
+    fn resolve(&self, name: &str) -> Result<String, Message> {
         if self.plan.nodes.contains_key(name) {
             return Ok(name.into());
         }
@@ -1421,15 +1468,12 @@ impl Session {
             .collect();
         match choices.as_slice() {
             [id] => Ok(id.clone()),
-            [] => Err(format!(
-                "unknown node {name}, choose {:?}",
-                self.plan.nodes.keys()
-            )),
-            _ => Err(format!("ambiguous node {name}, choose {choices:?}")),
+            [] => Err(format!("unknown node {name}, choose {:?}", self.plan.nodes.keys()).into()),
+            _ => Err(format!("ambiguous node {name}, choose {choices:?}").into()),
         }
     }
 
-    pub(super) fn selection(&self, name: &str) -> Result<(String, super::Names), String> {
+    pub(super) fn selection(&self, name: &str) -> Result<(String, super::Names), Message> {
         let job = name == self.plan.job_id
             || self.plan.queue.is_some()
                 && self.plan.nodes.contains_key(name)

@@ -1,5 +1,5 @@
 version = 1
-description = "Снимок задания, проверка и приёмка в результат запуска"
+description = "Job snapshot, verification and acceptance into the run result"
 
 [[nodes]]
 id = "snapshot"

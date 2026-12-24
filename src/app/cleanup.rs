@@ -8,6 +8,7 @@ use super::{
     Build, history, materials,
     runs::{Entry, Scope},
 };
+use crate::message::{Message, msg};
 
 pub(crate) struct Target {
     pub entry: Entry,
@@ -28,18 +29,18 @@ pub(crate) struct Checked<G> {
 }
 
 pub(crate) enum Error {
-    Request(String),
-    Storage(String),
+    Request(Message),
+    Storage(Message),
 }
 
-impl From<String> for Error {
-    fn from(reason: String) -> Self {
+impl From<Message> for Error {
+    fn from(reason: Message) -> Self {
         Self::Storage(reason)
     }
 }
 
 impl Error {
-    fn reason(self) -> String {
+    fn reason(self) -> Message {
         match self {
             Self::Request(reason) | Self::Storage(reason) => reason,
         }
@@ -50,17 +51,17 @@ pub(crate) trait Store {
     type Guard;
     type Staged;
 
-    fn interrupted(&self, entry: &Entry) -> Result<Option<(PathBuf, Self::Staged)>, String>;
-    fn restore(&self, staged: Self::Staged) -> Result<(), String>;
+    fn interrupted(&self, entry: &Entry) -> Result<Option<(PathBuf, Self::Staged)>, Message>;
+    fn restore(&self, staged: Self::Staged) -> Result<(), Message>;
 
-    fn targets(&self) -> Result<Vec<Target>, String>;
+    fn targets(&self) -> Result<Vec<Target>, Message>;
     fn lock(
         &mut self,
         target: &Target,
         result: Option<&str>,
     ) -> Result<Checked<Self::Guard>, Error>;
-    fn commit(&mut self, guard: &Self::Guard) -> Result<PathBuf, String>;
-    fn finish(&mut self, guard: &Self::Guard) -> Result<(), String>;
+    fn commit(&mut self, guard: &Self::Guard) -> Result<PathBuf, Message>;
+    fn finish(&mut self, guard: &Self::Guard) -> Result<(), Message>;
 }
 
 pub(crate) struct Request<'a> {
@@ -75,14 +76,14 @@ pub(crate) enum Check<'a> {
     Recovery,
 }
 
-type CheckGit = fn(&Path, &str, &super::Target, &Path, Check<'_>) -> Result<(), String>;
+type CheckGit = fn(&Path, &str, &super::Target, &Path, Check<'_>) -> Result<(), Message>;
 
 fn check_materials(
     entry: &Entry,
     path: &Path,
     phase: Check<'_>,
     git: CheckGit,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let address = &entry.address;
     if let Scope::Git(target) = &address.scope {
         return git(
@@ -99,10 +100,10 @@ fn check_materials(
         return Ok(());
     }
     materials::check_local(path, &address.id, matches!(address.scope, Scope::Local))
-        .map_err(|e| format!("Локальные материалы {}: {e}", address.id))
+        .map_err(|e| Message::from(e).within(msg!("Local materials {id}", id = &address.id)))
 }
 
-pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result<(), String> {
+pub(crate) fn reopen(store: &impl Store, entry: &Entry, git: CheckGit) -> Result<(), Message> {
     if let Some((path, staged)) = store.interrupted(entry)? {
         check_materials(entry, &path, Check::Reopen, git)?;
         store.restore(staged)?;
@@ -129,14 +130,14 @@ pub(crate) struct Row {
     pub size_bytes: u64,
     pub recovery: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub preserve: Option<String>,
+    pub preserve: Option<Message>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Skipped {
     pub run_id: String,
-    pub reason: String,
+    pub reason: Message,
 }
 
 struct Candidate {
@@ -149,7 +150,12 @@ struct Candidate {
 impl Candidate {
     fn row(&self) -> Row {
         let a = &self.target.entry.address;
-        let preserve=self.result.as_ref().map(|sha|format!("Служебные ссылки будут удалены. Можно потерять доступ к результату. До очистки выполните git branch ИМЯ {sha}"));
+        let preserve = self.result.as_ref().map(|sha| {
+            msg!(
+                "The service refs will be removed. The result may become unreachable. Before cleaning run git branch NAME {sha}",
+                sha
+            )
+        });
         Row {
             run_id: a.id.clone(),
             build: a.build.clone(),
@@ -164,9 +170,9 @@ impl Candidate {
 pub(crate) fn clean<S: Store>(
     store: &mut S,
     request: Request<'_>,
-    status: impl Fn(&mut S, &Entry) -> Result<super::view::Summary, String>,
+    status: impl Fn(&mut S, &Entry) -> Result<super::view::Summary, Message>,
     git: CheckGit,
-    release: fn(&Path, &str, &super::Target, &Path) -> Result<(), String>,
+    release: fn(&Path, &str, &super::Target, &Path) -> Result<(), Message>,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
     confirm: impl FnOnce(&Removal) -> Result<bool, Error>,
 ) -> Result<(u8, Removal), Error> {
@@ -180,7 +186,7 @@ pub(crate) fn clean<S: Store>(
         let summary;
         let (artifacts, result, phase) = if target.receipt.is_none() {
             if !entry.closed {
-                return Err(Error::Request("Запуск не закрыт".into()));
+                return Err(Error::Request(msg!("The run is not closed")));
             }
 
             summary = status(store, entry)?;
@@ -223,9 +229,7 @@ pub(crate) fn clean<S: Store>(
     }
 
     if run.is_some() && plan.is_empty() {
-        return Err(Error::Request(
-            "Неизвестный ID запуска в этой рабочей папке".into(),
-        ));
+        return Err(Error::Request(msg!("Unknown run ID in this workspace")));
     }
     let mut result = Removal {
         workspace: workspace.into(),
@@ -273,7 +277,7 @@ pub(crate) fn clean<S: Store>(
             outcome => {
                 let reason = outcome
                     .err()
-                    .unwrap_or_else(|| Error::Request("Материалы изменились".into()));
+                    .unwrap_or_else(|| Error::Request(msg!("The materials have changed")));
                 if run.is_some() {
                     return Err(reason);
                 }
@@ -285,7 +289,7 @@ pub(crate) fn clean<S: Store>(
             }
         };
 
-        let mut delete = || -> Result<(), String> {
+        let mut delete = || -> Result<(), Message> {
             let path = if target.receipt.is_none() {
                 let path = store.commit(&checked.guard)?;
                 changed = true;
@@ -301,7 +305,7 @@ pub(crate) fn clean<S: Store>(
         };
         match delete() {
             Ok(()) => removed.push(candidate.row()),
-            Err(reason) => failures.push(format!("{id} — {reason}")),
+            Err(reason) => failures.push(Message::joined(" — ", [id.as_str().into(), reason])),
         }
     }
 
@@ -313,11 +317,13 @@ pub(crate) fn clean<S: Store>(
         let skipped: Vec<_> = result
             .skipped
             .iter()
-            .map(|r| format!("{} — {}", r.run_id, r.reason))
+            .map(|r| Message::joined(" — ", [r.run_id.as_str().into(), r.reason.clone()]))
             .collect();
-        return Err(Error::Storage(format!(
-            "Завершены {completed:?}. Не завершены {}. Пропущены {skipped:?}. Проверьте ap clean --dry-run",
-            failures.join(", ")
+        return Err(Error::Storage(msg!(
+            "Finished [{completed}]. Not finished {failures}. Skipped [{skipped}]. Check ap clean --dry-run",
+            completed = completed.join(", "),
+            failures = Message::joined(", ", failures),
+            skipped = Message::joined(", ", skipped),
         )));
     }
 

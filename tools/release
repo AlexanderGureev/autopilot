@@ -21,7 +21,7 @@ case "$(uname -s):$format" in
     Linux:ELF*'executable, ARM aarch64,'*) platform=linux-arm64 ;;
     Linux:ELF*'executable, x86-64,'*) platform=linux-x86_64 ;;
     *)
-        echo "Неподдерживаемый формат бинарника $bin — $format" >&2
+        echo "Unsupported binary format for $bin: $format" >&2
         exit 1
         ;;
 esac
@@ -30,9 +30,9 @@ out="$bin-$platform.tar.gz"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-cp "$bin" LICENSE README.md Cargo.lock "$stage/"
-for path in docs/guide.md docs/architecture.md docs/invariants.md docs/release.md \
-    docs/assets/banner.webp skills/autopilot/SKILL.md \
+cp "$bin" LICENSE README.md README.ru.md Cargo.lock "$stage/"
+for path in docs/guide.md docs/guide.ru.md docs/architecture.md docs/invariants.md docs/release.md \
+    docs/assets/banner.webp docs/assets/banner.ru.webp skills/autopilot/SKILL.md \
     docs/measurements/README.md docs/measurements/025-before.jsonl docs/measurements/025-after.jsonl \
     docs/measurements/025-control.jsonl docs/measurements/025-revised.jsonl \
     scenarios/answers.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml
@@ -68,5 +68,5 @@ for name in examples():
 PYTHON
 
 COPYFILE_DISABLE=1 tar --format ustar --numeric-owner -czf "$out" -C "$stage" \
-    autopilot LICENSE README.md Cargo.lock docs skills examples scenarios
+    autopilot LICENSE README.md README.ru.md Cargo.lock docs skills examples scenarios
 printf '%s\n' "$out"

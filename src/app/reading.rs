@@ -9,6 +9,7 @@ use super::{
     events::Timeline,
     now,
 };
+use crate::message::msg;
 
 pub(crate) struct Wait {
     pub attention: bool,
@@ -19,7 +20,7 @@ impl Wait {
     pub fn duration(value: &str) -> Result<Duration, &'static str> {
         crate::core::duration_ms(value)
             .map(Duration::from_millis)
-            .ok_or("Укажите положительное целое время с суффиксом s, m или h")
+            .ok_or("expected a positive whole duration with the suffix s, m or h")
     }
 
     pub fn observe(
@@ -177,7 +178,7 @@ impl<D: Registry> Reader<D> {
         let mut data = self
             .session
             .inspect_at(
-                node.ok_or_else(|| Error::Request("Укажите шаг или попытку".into()))?,
+                node.ok_or_else(|| Error::Request(msg!("Give a step or an attempt")))?,
                 &self.id,
                 live,
                 now().map_err(Error::Runtime)?,
@@ -187,7 +188,7 @@ impl<D: Registry> Reader<D> {
             let store = row.locate(&self.id)?;
             let hash = &row.sha256;
             let size = super::materials::verify(&store, hash)
-                .map_err(|e| Error::Storage(format!("artifact {hash}: {e}")))?;
+                .map_err(|e| Error::Storage(format!("artifact {hash}: {e}").into()))?;
 
             row.size_bytes = Some(size);
         }
@@ -215,7 +216,7 @@ impl<D: Registry> Reader<D> {
         };
         self.session
             .logs(
-                node.ok_or_else(|| Error::Request("Укажите шаг или попытку".into()))?,
+                node.ok_or_else(|| Error::Request(msg!("Give a step or an attempt")))?,
                 tail,
                 timeline,
             )

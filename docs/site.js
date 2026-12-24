@@ -106,7 +106,7 @@ function syncAudio() {
 function setSound(on) {
   audio ??= new AudioContext()
   soundButtons.forEach(button => button.setAttribute('aria-pressed', on))
-  find('.sound-state').textContent = on ? 'Звук вкл.' : 'Звук выкл.'
+  find('.sound-state').textContent = on ? tr('Sound on') : tr('Sound off')
   if (on && paused) toggleMotion(false)
   else syncAudio()
 }
@@ -116,7 +116,7 @@ soundButtons.forEach(button => button.addEventListener('click', () => setSound(s
 function toggleMotion(stop) {
   paused = stop
   document.body.classList.toggle('paused', stop)
-  motion.title = stop ? 'Запустить анимацию' : 'Приостановить анимацию'
+  motion.title = stop ? tr('Start the animation') : tr('Pause the animation')
   motion.setAttribute('aria-label', motion.title)
   find('use', motion).setAttribute('href', stop ? '#play' : '#pause')
   syncAudio()
@@ -140,7 +140,7 @@ const slides = findAll('.slides article')
 const dial = findAll('.dial li')
 const rooms = [
   { x: 208, y: 396, span: 291, label: 'Codex' },
-  { x: 663, y: 405, span: 283, label: 'Codex и Claude Code' },
+  { x: 663, y: 405, span: 283, label: tr('Codex and Claude Code') },
   { x: 328, y: 658, span: 271, label: 'npm test' },
   { x: 660, y: 741, span: 299, label: 'Git' }
 ]
@@ -519,7 +519,7 @@ const hud = find('.hud')
 const rail = find('.rail')
 const railItems = findAll('.rail li')
 const sections = railItems.map(item => find(find('a', item).getAttribute('href')))
-const titles = ['Одно сообщение агенту', 'Один экран, вся очередь', 'Пример: от задачи до коммита', 'Что меняется', 'Песочница', 'Надёжность', 'Быстрый старт']
+const titles = [tr('One message to the agent'), tr('One screen, the whole queue'), tr('Example: from a task to a commit'), tr('What changes'), tr('Sandbox'), tr('Reliability'), tr('Quick start')]
 const island = find('.island')
 const islandState = find('.island-state')
 const islandStep = find('.island-step')
@@ -593,8 +593,8 @@ function report() {
   hud.style.setProperty('--hud', active >= 0 || scrollY > innerHeight * .5 ? 1 : 0)
 
   const state = run.override ?? (done
-    ? { state: '✓ Завершено', step: 'все шаги пройдены', tone: 'ok' }
-    : { state: '● В работе', step: titles[Math.max(0, active)], tone: '' })
+    ? { state: `✓ ${tr('Completed')}`, step: tr('all steps are done'), tone: 'ok' }
+    : { state: `● ${tr('In progress')}`, step: titles[Math.max(0, active)], tone: '' })
   islandState.textContent = state.state
   islandStep.textContent = state.step
   islandCount.textContent = `${done ? railItems.length : Math.max(0, active) + 1}/${railItems.length}`
@@ -638,19 +638,19 @@ function escapeText(text) {
   const STEPS = [
     { id: 'write', who: 'codex', after: '├─╮' },
     { id: 'facts', who: 'codex', rails: '  │', after: '│ │' },
-    { id: 'review', who: 'claude', about: 'Проверяет статью и сообщает вердикт и замечания', lane: 1, rails: '│  ', after: '│ │' },
-    { id: 'approve', who: 'Владелец', before: '├─╯', after: '│' },
+    { id: 'review', who: 'claude', about: tr('Reviews the article and returns a verdict and issues'), lane: 1, rails: '│  ', after: '│ │' },
+    { id: 'approve', who: tr('Owner'), before: '├─╯', after: '│' },
     { id: 'export', who: 'export-report' }
   ]
   const STATES = {
-    done: [GREEN, '✓', 'Готово'],
-    stale: [GOLD, '!', 'Нужна сверка'],
-    asking: [GOLD, '?', 'Ждёт ответа'],
-    waiting: [MUTED, '○', 'Ожидает']
+    done: [GREEN, '✓', tr('Done')],
+    stale: [GOLD, '!', tr('Reconciliation is needed')],
+    asking: [GOLD, '?', tr('Waiting for an answer')],
+    waiting: [MUTED, '○', tr('Not started')]
   }
   const QUESTIONS = {
-    review: 'Разрешить один повтор review? Возможен повтор внешнего эффекта.',
-    approve: 'Разрешить экспорт этой редакции?'
+    review: tr('Allow one retry of {subject}? The external effect may repeat.', { subject: 'review' }),
+    approve: tr('Allow this version to be exported?')
   }
 
   const demo = { steps: {}, last: 0 }
@@ -671,7 +671,7 @@ function escapeText(text) {
     powerSwitch.setAttribute('aria-pressed', 'true')
     powerSwitch.disabled = false
     resumeButton.hidden = true
-    hint.innerHTML = 'Выключите питание, пока идёт <b>проверка</b>'
+    hint.innerHTML = tr('Turn the power off while the <b>review</b> is running')
   }
 
   function advance(seconds) {
@@ -686,14 +686,14 @@ function escapeText(text) {
     demo.steps.approve.status = 'asking'
     demo.focus = 'approve'
     demo.phase = 'done'
-    run.override = { state: '? Нужен ответ', step: 'approve', tone: 'ask' }
+    run.override = { state: `? ${tr('An answer is needed')}`, step: 'approve', tone: 'ask' }
     report()
     sfx('ask')
     hint.innerHTML = demo.recovered
-      ? '<b>Ничего не потеряно.</b> Повторилась только прерванная проверка'
-      : 'Не успели? Попробуйте ещё раз'
+      ? tr('<b>Nothing is lost.</b> Only the interrupted review ran again')
+      : tr('Too late? Try once more')
     powerSwitch.disabled = true
-    offer('↺ Ещё раз', freshRun, true)
+    offer(`↺ ${tr('Once more')}`, freshRun, true)
   }
 
   function offer(html, action, ghost = false) {
@@ -722,9 +722,9 @@ function escapeText(text) {
     powerSwitch.disabled = true
     consoleBox.dataset.power = 'off'
     setPower('off')
-    run.override = { state: '× Прервано', step: 'питание отключено', tone: 'bad' }
+    run.override = { state: `× ${tr('Interrupted')}`, step: tr('the power is off'), tone: 'bad' }
     report()
-    hint.innerHTML = '<b>Работа прервана</b> посреди проверки'
+    hint.innerHTML = tr('<b>The work was cut off</b> in the middle of a review')
     offer('<span>❯</span>ap resume', resume)
   })
 
@@ -737,7 +737,7 @@ function escapeText(text) {
     consoleBox.dataset.power = 'boot'
     setPower('boot')
     later(1200, () => setPower('on'))
-    hint.innerHTML = 'Сверяю, что успело завершиться'
+    hint.innerHTML = tr('Checking what managed to finish')
 
     const finished = railItems.filter(item => item.classList.contains('done') || item.classList.contains('now'))
     finished.forEach((item, i) => later(300 + i * 160, () => {
@@ -748,10 +748,10 @@ function escapeText(text) {
       demo.phase = 'ask'
       demo.steps.review.status = 'asking'
       sfx('ask')
-      run.override = { state: '? Нужен ответ', step: 'review', tone: 'ask' }
+      run.override = { state: `? ${tr('An answer is needed')}`, step: 'review', tone: 'ask' }
       report()
-      hint.innerHTML = 'Готовое на месте. <b>Повтор только с&nbsp;вашего согласия</b>'
-      offer('Разрешить повтор', approve)
+      hint.innerHTML = tr('Finished work is in place. <b>A retry needs your consent</b>')
+      offer(tr('Allow the retry'), approve)
     })
   }
 
@@ -762,21 +762,21 @@ function escapeText(text) {
     powerSwitch.disabled = true
     run.override = null
     report()
-    hint.innerHTML = 'Повторяется только прерванная проверка'
+    hint.innerHTML = tr('Only the interrupted review runs again')
   }
 
   // ------------------------------------------------------------ the screen
 
   function look(step, tick) {
     const st = demo.steps[step.id]
-    const [tone, mark, status] = st.status === 'running' ? [ORANGE, spinner(tick), 'Выполняется'] : STATES[st.status]
+    const [tone, mark, status] = st.status === 'running' ? [ORANGE, spinner(tick), tr('Running')] : STATES[st.status]
     const time = st.status === 'running' ? elapsed(demo.clock - st.since) : st.length ? elapsed(st.length) : ''
     return { tone, mark, status, time, note: '' }
   }
 
   function panel(f, step, limit) {
     const st = demo.steps[step.id]
-    const news = st.status === 'asking' ? QUESTIONS[step.id] : st.status === 'running' ? 'Читаю черновик глазами редактора.' : ''
+    const news = st.status === 'asking' ? QUESTIONS[step.id] : st.status === 'running' ? tr('Reading the draft with the eyes of an editor.') : ''
     const about = step.about ? [...termui.clipped(f, MUTED, step.about, 1), f.line()] : []
     return [...about, ...termui.clipped(f, PLAIN, news, limit - about.length)]
   }
@@ -788,17 +788,16 @@ function escapeText(text) {
     const top = termui.header(f, {
       project: 'blog',
       place: 'article',
-      state: stopped ? [GOLD, 'Ⅱ', 'Остановлен'] : asking ? [GOLD, '?', 'Нужен ответ'] : [ORANGE, '●', 'В работе'],
+      state: stopped ? [GOLD, 'Ⅱ', tr('Stopped')] : asking ? [GOLD, '?', tr('An answer is needed')] : [ORANGE, '●', tr('In progress')],
       clock: elapsed(demo.clock),
       inks: STEPS.map(step => demo.steps[step.id].status === 'waiting' ? FAINT : look(step, 0).tone),
       done: STEPS.filter(step => demo.steps[step.id].status === 'done').length,
-      one: 'шага',
-      many: 'шагов',
+      total: total => tr(['of {total} step', 'of {total} steps'], { total }),
       facts: []
     })
     const bottom = termui.footer(f, {
-      keys: [...(asking ? [[GOLD, '?', 'Ответить']] : []), [BOLD, '↑↓', 'Выбор'], [BOLD, 'Enter', 'Открыть'], [BOLD, 'p', 'Пауза']],
-      last: [[BOLD, 'Ctrl+C', 'Стоп'], [BOLD, 'q', 'В фон']]
+      keys: [...(asking ? [[GOLD, '?', tr('Reply')]] : []), [BOLD, '↑↓', tr('Select')], [BOLD, 'Enter', tr('Open')], [BOLD, 'p', tr('Pause')]],
+      last: [[BOLD, 'Ctrl+C', tr('Stop')], [BOLD, 'q', tr('Detach')]]
     })
     const space = ROWS - top.length - bottom.length
     const { lines } = termui.graph(f, space, {
@@ -970,14 +969,14 @@ find('#replay').addEventListener('click', () => play(0))
 clipboardButton.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(commands)
-    copied.textContent = 'Скопировано'
+    copied.textContent = tr('Copied')
     find('use', clipboardButton).setAttribute('href', '#ok')
   } catch {
     player++
     screen.textContent = commands
     session.scrollTop = 0
     getSelection().selectAllChildren(screen)
-    copied.textContent = 'Текст выделен'
+    copied.textContent = tr('The text is selected')
   }
   setTimeout(() => {
     copied.textContent = ''
@@ -1000,14 +999,14 @@ briefButton.addEventListener('click', async () => {
   const text = brief.textContent.replace(/\s+/g, ' ').trim()
   try {
     await navigator.clipboard.writeText(text)
-    briefLabel.textContent = 'Скопировано'
+    briefLabel.textContent = tr('Copied')
     find('use', briefButton).setAttribute('href', '#ok')
   } catch {
     getSelection().selectAllChildren(brief)
-    briefLabel.textContent = 'Текст выделен'
+    briefLabel.textContent = tr('The text is selected')
   }
   setTimeout(() => {
-    briefLabel.textContent = 'Скопировать сообщение'
+    briefLabel.textContent = tr('Copy the message')
     find('use', briefButton).setAttribute('href', '#copy')
   }, 2200)
 })

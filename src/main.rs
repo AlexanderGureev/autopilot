@@ -7,6 +7,8 @@ mod core;
 mod development;
 mod git;
 mod installation;
+mod locale;
+mod message;
 mod notify;
 mod process;
 mod project;
@@ -21,6 +23,9 @@ use app::control::{self, Host, Registry, workspace};
 use app::runs::{Destination, Entry, Selection, Use};
 use cli::{Args, Command, Failure};
 use installation::Invocation;
+
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 
 // Execution, replay and Simulation all enter through Session::commit.
 impl app::Session {
@@ -64,12 +69,14 @@ impl app::Catalog {
             }
             Ok(())
         })
-        .map_err(Error::project)
+        .map_err(|e| Error::project(e.into()))
     }
 }
 
 struct Client {
     invocation: Invocation,
+    // Notices and warnings are for a person even when the reply is JSON.
+    locale: Locale,
     transferred: std::cell::Cell<Option<Destination>>,
     handoff: std::cell::Cell<Option<String>>,
     foreground: std::cell::Cell<Option<process::foreground::Detach>>,
@@ -77,7 +84,11 @@ struct Client {
 }
 
 impl Client {
-    fn new(invocation: Invocation, transferred: Option<(Destination, Option<String>)>) -> Self {
+    fn new(
+        invocation: Invocation,
+        locale: Locale,
+        transferred: Option<(Destination, Option<String>)>,
+    ) -> Self {
         let (transferred, handoff) = match transferred {
             Some((target, handoff)) => {
                 let owned = matches!(
@@ -91,6 +102,7 @@ impl Client {
         };
         Self {
             invocation,
+            locale,
             transferred: std::cell::Cell::new(transferred),
             handoff: std::cell::Cell::new(handoff),
             foreground: Default::default(),
@@ -108,6 +120,7 @@ impl Drop for Client {
 }
 
 fn execute(
+    locale: &Locale,
     args: Args,
     run_id: &mut Option<String>,
     host: &Client,
@@ -137,8 +150,8 @@ fn execute(
                 },
                 git::cleanup::check,
                 git::cleanup::release,
-                collect,
-                cli::confirm,
+                |preview| collect(&host.locale, preview),
+                |plan| cli::confirm(locale, plan),
             )
             .map(|(code, data)| {
                 (
@@ -146,9 +159,9 @@ fn execute(
                     if args.json {
                         serde_json::json!(data)
                     } else if code == 4 {
-                        Value::String("Очистка отменена.".into())
+                        Value::String(tr!(locale, "Cleaning was cancelled."))
                     } else {
-                        Value::String(cli::cleanup::render(&data, dry_run))
+                        Value::String(cli::cleanup::render(locale, &data, dry_run))
                     },
                 )
             })
@@ -174,12 +187,13 @@ fn execute(
                 if args.json {
                     serde_json::json!(data)
                 } else {
-                    Value::String(cli::history(&data))
+                    Value::String(cli::history(locale, &data))
                 },
             ))
         }
         Command::Help { command } => {
-            let text = cli::help::local(command.as_deref(), scenarios).map_err(Failure::request)?;
+            let text = cli::help::local(locale, command.as_deref(), scenarios)
+                .map_err(Failure::request)?;
             Ok((0, Value::String(text)))
         }
 
@@ -191,6 +205,7 @@ fn execute(
             };
 
             let data = cli::help::get(
+                locale,
                 topic.as_deref(),
                 name.as_deref(),
                 catalog.as_ref(),
@@ -220,13 +235,18 @@ fn execute(
                 if args.json {
                     result
                 } else {
-                    Value::String(format!("✓ Сценарий {name} пройден  ·  seed {seed}"))
+                    Value::String(tr!(
+                        locale,
+                        "✓ Scenario {name} passed  ·  seed {seed}",
+                        name,
+                        seed
+                    ))
                 },
             ))
         }
         command => cli::commands::execute(
-            command,
-            args.json,
+            locale,
+            Args { command, ..args },
             run_id,
             host,
             simulation::preview,
@@ -234,7 +254,7 @@ fn execute(
                 let pipe = host
                     .foreground
                     .take()
-                    .ok_or_else(|| std::io::Error::other("нет связи с терминалом"))?;
+                    .ok_or_else(|| msg!("no link to the terminal"))?;
                 process::foreground::detach(pipe, id)
             },
             |args| {
@@ -242,7 +262,7 @@ fn execute(
                 match process::foreground::start(args)? {
                     Launch::Exited(code) => Ok(Some(code)),
                     Launch::Detached(id) => {
-                        cli::commands::detached(&id);
+                        cli::commands::detached(locale, &id);
                         Ok(None)
                     }
                     Launch::Driver(_) => unreachable!(),
@@ -252,13 +272,13 @@ fn execute(
     }
 }
 
-fn update(channel: Option<String>, machine: bool) -> Result<(u8, Value), Failure> {
+fn update(locale: &Locale, channel: Option<String>, machine: bool) -> Result<(u8, Value), Failure> {
     control::authorize(executor())?;
     storage::check_format().map_err(Error::Storage)?;
     let current = installation::managed().map_err(Failure::request)?;
     let data = installation::update(current, channel.as_deref())
-        .map_err(|e| Failure::execution("update", e.to_string()))?;
-    collect(None);
+        .map_err(|e| Failure::execution("update", e))?;
+    collect(locale, None);
     if machine {
         return Ok((0, serde_json::json!(data)));
     }
@@ -266,13 +286,18 @@ fn update(channel: Option<String>, machine: bool) -> Result<(u8, Value), Failure
     let text = if data.changed {
         format!("Autopilot {} → {version}", data.previous_version)
     } else {
-        format!("Autopilot {version} уже установлен. Обновлений нет.")
+        tr!(
+            locale,
+            "Autopilot {version} is already installed. There are no updates.",
+            version
+        )
     };
     Ok((0, Value::String(text)))
 }
 
-fn collect(preview: Option<&[&str]>) -> Vec<app::Build> {
-    installation::collect(preview.is_some(), || {
+fn collect(locale: &Locale, preview: Option<&[&str]>) -> Vec<app::Build> {
+    let warn = |message: &Message| app::diagnostic(locale.text(message));
+    installation::collect(preview.is_some(), warn, || {
         let entries = storage::Database::open(Use::Read)?.index()?;
         Ok(entries
             .into_iter()
@@ -281,8 +306,9 @@ fn collect(preview: Option<&[&str]>) -> Vec<app::Build> {
             .collect())
     })
     .unwrap_or_else(|e| {
-        app::diagnostic(format_args!(
-            "Очистка сборок пропущена: {e}. Повторите ap update"
+        warn(&msg!(
+            "Builds were not cleaned: {error}. Repeat ap update",
+            error = Message::from(e)
         ));
         Vec::new()
     })
@@ -292,12 +318,36 @@ fn executor() -> bool {
     std::env::var_os("AUTOPILOT_ROLE").is_some()
 }
 
+fn json_requested(argv: &[std::ffi::OsString]) -> bool {
+    argv[1..]
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json")
+}
+
 fn main() -> ExitCode {
     let mut argv: Vec<_> = std::env::args_os().collect();
     let scenarios = simulation::scenarios::names();
     let mut transferred = None;
 
-    let parsed = match cli::help::parse(&mut argv, &scenarios) {
+    let language = std::env::var_os("AUTOPILOT_LANG").map(|s| s.to_string_lossy().into_owned());
+    let locale = match Locale::select(language.as_deref()) {
+        Ok(locale) => locale,
+        Err(e) => {
+            app::diagnostic(e.english());
+            return ExitCode::from(2);
+        }
+    };
+
+    // JSON is a contract and does not depend on the language.
+    let english = Locale::ENGLISH;
+    let spoken = |json_mode| if json_mode { &english } else { &locale };
+
+    let parse = |argv: &mut Vec<_>| {
+        let locale = spoken(json_requested(argv));
+        cli::help::parse(locale, argv, &scenarios)
+    };
+    let parsed = match parse(&mut argv) {
         Ok(Args {
             command:
                 Command::InternalExec {
@@ -333,13 +383,13 @@ fn main() -> ExitCode {
             ..
         }) => {
             return match control::authorize(executor())
-                .map_err(|_| std::io::Error::other("Неверный запрос установки"))
-                .and_then(|()| storage::check_format().map_err(std::io::Error::other))
+                .map_err(|_| std::io::Error::from(msg!("Invalid installation request")))
+                .and_then(|()| Ok(storage::check_format()?))
                 .and_then(|()| installation::bootstrap(&tag))
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    app::diagnostic(e);
+                    app::diagnostic(locale.text(&e.into()));
                     ExitCode::FAILURE
                 }
             };
@@ -361,10 +411,10 @@ fn main() -> ExitCode {
                 }
             };
             if matches!(target, Destination::Notify { .. }) && args.is_empty() {
-                return match notify_answer(target) {
+                return match notify_answer(locale.clone(), target) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
-                        app::diagnostic(&e);
+                        app::diagnostic(locale.text(&e));
                         ExitCode::FAILURE
                     }
                 };
@@ -372,15 +422,13 @@ fn main() -> ExitCode {
             let program = argv.into_iter().next().unwrap();
             argv = std::iter::once(program).chain(args).collect();
             transferred = Some((target, handoff));
-            cli::help::parse(&mut argv, &scenarios)
+            parse(&mut argv)
         }
         other => other,
     };
 
-    let json_mode = argv[1..]
-        .iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--json");
+    let json_mode = json_requested(&argv);
+    let spoken = spoken(json_mode);
     let command = argv[1..]
         .iter()
         .find(|s| !s.to_string_lossy().starts_with('-'))
@@ -396,27 +444,27 @@ fn main() -> ExitCode {
                 | Command::InternalInstall { .. }
                 | Command::InternalTransfer { .. },
             ..
-        }) => Err(Failure::request("Неверный внутренний вызов")),
+        }) => Err(Failure::request(msg!("Invalid internal call"))),
         Ok(Args {
             command: Command::Update { channel },
             ..
-        }) => update(channel, json_mode),
+        }) => update(spoken, channel, json_mode),
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
             .and_then(|invocation| {
-                let client = Client::new(invocation, transferred);
+                let client = Client::new(invocation, locale.clone(), transferred);
                 if !executor() && cli::commands::interactive_driver(&args) {
                     use process::foreground::Launch;
                     match process::foreground::launch().map_err(Error::io)? {
                         Launch::Driver(detach) => client.foreground.set(Some(detach)),
                         Launch::Exited(code) => return Ok((code, Value::String(String::new()))),
                         Launch::Detached(id) => {
-                            cli::commands::detached(&id);
+                            cli::commands::detached(spoken, &id);
                             return Ok((0, Value::Null));
                         }
                     }
                 }
-                execute(args, &mut run_id, &client, &scenarios)
+                execute(spoken, args, &mut run_id, &client, &scenarios)
             }),
         // Clap already terminates the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
@@ -426,15 +474,15 @@ fn main() -> ExitCode {
         Err(e) => Err(Failure::syntax(&command, &argv, e)),
     };
 
-    cli::print_result(&command, json_mode, run_id, result).into()
+    cli::print_result(spoken, &command, json_mode, run_id, result).into()
 }
 
-fn notify_answer(target: Destination) -> Result<(), String> {
+fn notify_answer(locale: Locale, target: Destination) -> Result<(), Message> {
     control::authorize(executor())?;
     let Destination::Notify { entry, slots } = target else {
         return Err("expected saved answer".into());
     };
-    let host = Client::new(installation::running().map_err(|e| e.to_string())?, None);
+    let host = Client::new(installation::running()?, locale, None);
     if host.build() != Some(&entry.address.build) || workspace()? != entry.address.workspace {
         return Err("wrong notification owner".into());
     }
@@ -446,10 +494,14 @@ fn notify_answer(target: Destination) -> Result<(), String> {
 }
 
 fn owner_error(id: &str, build: &app::Build, e: std::io::Error) -> std::io::Error {
-    std::io::Error::other(format!(
-        "Запуск {id} требует Autopilot {} SHA-256 {}. Восстановите точный бинарник из проверенного архива выпуска или оригинала локальной сборки по инструкции get update. {e}",
-        build.version, build.sha256
-    ))
+    msg!(
+        "Run {id} needs Autopilot {version} SHA-256 {sha}. Restore the exact binary from a verified release archive or from the original of the local build as described in get update. {error}",
+        id,
+        version = &build.version,
+        sha = &build.sha256,
+        error = Message::from(e)
+    )
+    .into()
 }
 
 impl Client {
@@ -457,23 +509,22 @@ impl Client {
         &self,
         db: &mut storage::Database,
         entry: &app::runs::Entry,
-    ) -> Result<app::view::Summary, String> {
+    ) -> Result<app::view::Summary, Message> {
         let a = &entry.address;
         let access = db.bind(entry)?;
         if self.invocation.binary().is_some_and(|b| b.build == a.build) {
             let session = db
                 .load(&a.id)
-                .map_err(|_| "Владелец не смог восстановить историю")?;
+                .map_err(|_| msg!("The owner could not restore the history"))?;
             if session.closed() {
                 self.retained(&a.id, &session)?;
             }
             return Ok(session.summary(&a.id, db.live(&a.id)?, app::now()?));
         }
 
-        let binary = installation::open(&a.build)
-            .map_err(|e| owner_error(&a.id, &a.build, e).to_string())?;
+        let binary = installation::open(&a.build).map_err(|e| owner_error(&a.id, &a.build, e))?;
         let _ = access;
-        process::transfer::status(binary.executable().map_err(|e| e.to_string())?, entry)
+        process::transfer::status(binary.executable()?, entry)
     }
 }
 
@@ -530,7 +581,7 @@ impl Host for Client {
     }
 
     fn journal<'a>(&self, db: &'a mut Self::Database) -> app::Journal<'a> {
-        app::Journal::new(db, channels())
+        app::Journal::new(db, channels(), self.locale.clone())
     }
 
     fn collect_answers(&self) {
@@ -557,7 +608,7 @@ impl Host for Client {
         id: &str,
         seq: usize,
         count: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         self.collect_answers();
         // Every configured asynchronous channel receives the same group.
         // Reserve its slots until this worker has finished the whole group.
@@ -601,18 +652,18 @@ impl Host for Client {
         git::scope(root)
     }
 
-    fn database(&self, usage: Use) -> Result<Self::Database, String> {
+    fn database(&self, usage: Use) -> Result<Self::Database, Message> {
         storage::Database::open(usage)
     }
 
-    fn retained(&self, id: &str, session: &app::Session) -> Result<(), String> {
+    fn retained(&self, id: &str, session: &app::Session) -> Result<(), Message> {
         let root = storage::directory()?.join(id);
         session.retained(|job, generation, attempt, commit| {
             git::cleanup::retained(&root, job, generation, attempt, commit)
         })
     }
 
-    fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), String> {
+    fn reopen(&self, db: &Self::Database, entry: &Entry) -> Result<(), Message> {
         app::cleanup::reopen(db, entry, git::cleanup::check)
     }
 
@@ -622,6 +673,10 @@ impl Host for Client {
 
     fn executor(&self) -> bool {
         executor()
+    }
+
+    fn warn(&self, message: &Message) {
+        app::diagnostic(self.locale.text(message));
     }
 
     fn runtime<'a>(&'a self, id: &'a str) -> Result<impl app::Runtime + app::Recovery + 'a, Error> {
@@ -640,7 +695,7 @@ impl Host for Client {
             },
             providers(),
         )
-        .map_err(|e| Error::Runtime(e.to_string()))?;
+        .map_err(|e| Error::Runtime(e.into()))?;
         Ok(app::work::Environment::new(
             processes,
             root.clone(),
@@ -657,7 +712,8 @@ impl Host for Client {
         target: Option<&app::Target>,
         first: bool,
     ) -> Result<app::sources::Inventory, Error> {
-        let adapter = app::sources::Adapter::get(&source.adapter).map_err(Error::project)?;
+        let adapter =
+            app::sources::Adapter::get(&source.adapter).map_err(|e| Error::project(e.into()))?;
         (adapter.read)(source, target, first)
     }
 }
@@ -691,7 +747,7 @@ impl app::sources::Adapter {
                 } else {
                     let store = storage::directory().map_err(Error::Storage)?;
                     app::materials::documents(root, &dirs, Some(&store), |_| true)
-                        .map_err(Error::Request)?
+                        .map_err(|e| Error::Request(e.into()))?
                 };
                 Ok(app::specs::read(
                     dir,
@@ -708,7 +764,7 @@ fn read_output(
     run: &str,
     attempt: &app::steps::Attempt,
     range: app::activity::Range,
-) -> Result<app::activity::Read, String> {
+) -> Result<app::activity::Read, Message> {
     process::output::reader(
         &storage::directory()?.join(run),
         &attempt.action.attempt_id,
@@ -765,10 +821,13 @@ fn catalog() -> Result<app::Catalog, Error> {
         if let app::Operation::Agent { executor, .. } = &def.operation
             && !providers.contains_key(executor)
         {
-            return Err(Error::project(format!(
-                "autopilot.toml {name}: unknown executor {executor}, choose {:?}",
-                providers.keys()
-            )));
+            return Err(Error::project(
+                format!(
+                    "autopilot.toml {name}: unknown executor {executor}, choose {:?}",
+                    providers.keys()
+                )
+                .into(),
+            ));
         }
     }
     Ok(catalog)

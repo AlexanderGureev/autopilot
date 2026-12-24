@@ -2,6 +2,7 @@ use crate::app::{
     Binding, Document, Error, Source, materials,
     sources::{Inventory, Record},
 };
+use crate::message::Message;
 use rustix::fs::{AtFlags, Dir, FileType, statat};
 use std::ffi::OsStr;
 use std::io;
@@ -13,8 +14,8 @@ pub(crate) fn read(source: &Source, store: &Path) -> Result<Inventory, Error> {
     let root = std::env::current_dir().map_err(Error::io)?;
     let folder = &source.directory;
     let dir = materials::source_directory(&root, folder, Some(store))
-        .map_err(|e| Error::Request(format!("{folder}: {e}")))?
-        .ok_or_else(|| Error::Request(format!("{folder}: source directory not found")))?;
+        .map_err(|e| Error::Request(Message::from(e).within(folder.as_str())))?
+        .ok_or_else(|| Error::Request(format!("{folder}: source directory not found").into()))?;
     let text = source
         .inputs
         .values()
@@ -24,8 +25,8 @@ pub(crate) fn read(source: &Source, store: &Path) -> Result<Inventory, Error> {
         ..Default::default()
     };
 
-    for entry in Dir::read_from(&dir).map_err(|e| Error::Io(e.to_string()))? {
-        let entry = entry.map_err(|e| Error::Io(e.to_string()))?;
+    for entry in Dir::read_from(&dir).map_err(|e| Error::Io(e.to_string().into()))? {
+        let entry = entry.map_err(|e| Error::Io(e.to_string().into()))?;
         let name = OsStr::from_bytes(entry.file_name().to_bytes());
         if name == "." || name == ".." {
             continue;

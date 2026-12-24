@@ -1,5 +1,6 @@
 use super::super::model::*;
 use super::{Mode, State};
+use crate::message::{Message, msg};
 
 impl State {
     pub(crate) fn withdrawals(&self) -> &Map<Replacement> {
@@ -19,7 +20,7 @@ impl State {
         &self,
         old: &Plan,
         new: &Plan,
-    ) -> Result<Option<Replacement>, String> {
+    ) -> Result<Option<Replacement>, Message> {
         let before = old.queue.as_ref().ok_or("expected queue")?;
         let after = new.queue.as_ref().ok_or("expected queue")?;
         for job in &before.jobs {
@@ -32,7 +33,7 @@ impl State {
             }
             // Even a workflow without external actions can have released its consumers.
             if matches!(self.status(id), Some(Status::Succeeded { .. })) {
-                return Err(format!("{id}: already succeeded"));
+                return Err(format!("{id}: already succeeded").into());
             }
             if !self.issued(id) {
                 continue;
@@ -46,7 +47,7 @@ impl State {
             let prior = job.source.as_ref().ok_or_else(reason)?;
             let source = next.source.as_ref().ok_or_else(reason)?;
             if before.target.is_some() || after.target.is_some() {
-                return Err(format!("{id} already issued in Git"));
+                return Err(format!("{id} already issued in Git").into());
             }
             if before.editions.contains_key(id)
                 || after.editions.contains_key(id)
@@ -81,7 +82,7 @@ impl State {
                     }
                 })
             {
-                return Err(reason());
+                return Err(reason().into());
             }
 
             let review = self.review(old, id)?;
@@ -90,7 +91,7 @@ impl State {
         Ok(None)
     }
 
-    pub(super) fn review(&self, plan: &Plan, id: &str) -> Result<Option<Replacement>, String> {
+    pub(super) fn review(&self, plan: &Plan, id: &str) -> Result<Option<Replacement>, Message> {
         let queue = plan.queue.as_ref().ok_or("expected queue")?;
         let job = queue
             .jobs
@@ -101,21 +102,21 @@ impl State {
             || queue.editions.contains_key(id)
             || job.source.as_ref().is_none_or(|s| s.document.is_none())
         {
-            return Err(format!("{id}: expected local document"));
+            return Err(format!("{id}: expected local document").into());
         }
         if self.mode != Mode::Stopped || self.closed() {
-            return Err(format!("{id}: stop and reconcile before --replace"));
+            return Err(format!("{id}: stop and reconcile before --replace").into());
         }
         for other in &queue.jobs {
             if self.issued(&other.job_id) && queue.dependencies(other)?.contains(id) {
-                return Err(format!("{id}: consumer {} already issued", other.job_id));
+                return Err(format!("{id}: consumer {} already issued", other.job_id).into());
             }
         }
         for request in self.requests.values().filter(|q| q.job_id == id) {
             if request.replacement.is_none()
                 && !matches!(request.kind, RequestKind::Approval { retry: true, .. })
             {
-                return Err(format!("{id}: outstanding request {}", request.request_id));
+                return Err(format!("{id}: outstanding request {}", request.request_id).into());
             }
         }
 
@@ -131,12 +132,12 @@ impl State {
                     .as_ref()
                     .ok_or_else(|| format!("{key}: missing receipt"))?;
                 if a.site.is_some() && !a.released() || a.unresolved() {
-                    return Err(format!(
-                        "{key}: reconcile unresolved outcome or resource first"
-                    ));
+                    return Err(
+                        format!("{key}: reconcile unresolved outcome or resource first").into(),
+                    );
                 }
                 if receipt.diagnostics.irreversible_effect {
-                    return Err(format!("{key}: irreversible effect"));
+                    return Err(format!("{key}: irreversible effect").into());
                 }
                 started |= receipt.diagnostics.program_start != Some(ProgramStart::NotStarted);
                 attempts.push(key.clone());
@@ -154,7 +155,7 @@ impl State {
                         });
         }
         if !failed {
-            return Err(format!("{id}: expected a failed assignment"));
+            return Err(format!("{id}: expected a failed assignment").into());
         }
 
         Ok(started.then(|| Replacement {
@@ -169,7 +170,7 @@ impl State {
         &mut self,
         plan: &Plan,
         review: &Replacement,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let id = &review.job_id;
         if self.review(plan, id)?.as_ref() != Some(review)
             || self.withdrawals.values().any(|r| &r.job_id == id)
@@ -178,14 +179,15 @@ impl State {
                 .values()
                 .any(|r| r.replacement.as_ref() == Some(review))
         {
-            return Err(format!("{id}: stale replacement"));
+            return Err(format!("{id}: stale replacement").into());
         }
         self.requests.retain(|_, q| q.job_id != *id);
 
         let revision = format!("{}:{id}:{}", review.run_id, review.generation);
-        let message = format!(
-            "Сверьте внешние последствия попыток {}. Можно отозвать назначение {revision}? После одобрения повторите add --replace. Решение не разрешает запуск.",
-            review.attempts.join(", ")
+        let message = msg!(
+            "Check the external effects of attempts {attempts}. May assignment {revision} be withdrawn? After approval repeat add --replace. The decision does not permit a start.",
+            attempts = review.attempts.join(", "),
+            revision,
         );
         self.ask(
             plan,

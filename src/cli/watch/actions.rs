@@ -2,6 +2,8 @@
 use std::collections::BTreeMap;
 
 use super::preview;
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 
 #[derive(Clone, Copy)]
 struct Tool<'a> {
@@ -10,8 +12,18 @@ struct Tool<'a> {
 }
 
 impl Tool<'_> {
-    fn title(self) -> String {
-        preview::tool(format!("{} {}", self.name, self.target).trim_end())
+    fn title(self, locale: &Locale) -> String {
+        let name = match self.name {
+            "Bash" | "run_command" => tr!(locale, "Run command"),
+            "read_file" | "Read" => tr!(locale, "Read file"),
+            "Grep" | "Glob" | "grep_search" => tr!(locale, "Search"),
+            "write_file" | "Write" => tr!(locale, "Write file"),
+            "Edit" | "update" => tr!(locale, "Edit file"),
+            "add" => tr!(locale, "Add file"),
+            "delete" => tr!(locale, "Delete file"),
+            other => other.into(),
+        };
+        preview::tool(locale, format!("{name} {}", self.target).trim_end())
     }
 }
 
@@ -30,16 +42,12 @@ pub(super) struct Actions<'a> {
 
 impl<'a> Actions<'a> {
     pub fn start(&mut self, id: Option<&'a str>, name: &'a str, target: &'a str) {
-        let (count, name) = match name {
-            "$" => (&mut self.commands, "$"),
-            "Bash" | "run_command" => (&mut self.commands, "Запуск команды"),
-            "read_file" | "Read" => (&mut self.reads, "Чтение файла"),
-            "Grep" | "Glob" | "grep_search" => (&mut self.searches, "Поиск"),
-            "write_file" | "Write" => (&mut self.edits, "Запись файла"),
-            "Edit" | "update" => (&mut self.edits, "Изменение файла"),
-            "add" => (&mut self.edits, "Добавление файла"),
-            "delete" => (&mut self.edits, "Удаление файла"),
-            other => (&mut self.other, other),
+        let count = match name {
+            "$" | "Bash" | "run_command" => &mut self.commands,
+            "read_file" | "Read" => &mut self.reads,
+            "Grep" | "Glob" | "grep_search" => &mut self.searches,
+            "write_file" | "Write" | "Edit" | "update" | "add" | "delete" => &mut self.edits,
+            _ => &mut self.other,
         };
         let tool = Tool { name, target };
         // Some streams announce the same call as pending and then running.
@@ -73,57 +81,55 @@ impl<'a> Actions<'a> {
         self.errors
     }
 
-    pub fn summary(&self) -> String {
-        let mut parts = Vec::new();
-        for (n, forms) in [
+    pub fn summary(&self, locale: &Locale) -> String {
+        let counts = [
             (
                 self.reads,
-                ["чтение файла", "чтения файлов", "чтений файлов"],
+                msg!("{n} file read" | "{n} file reads", n = self.reads),
             ),
-            (self.searches, ["поиск", "поиска", "поисков"]),
-            (self.commands, ["команда", "команды", "команд"]),
-            (self.edits, ["правка", "правки", "правок"]),
-            (self.other, ["вызов", "вызова", "вызовов"]),
-            (self.errors, ["ошибка", "ошибки", "ошибок"]),
-        ] {
-            if n == 0 {
-                continue;
-            }
-            parts.push(counted(n, forms));
-        }
+            (
+                self.searches,
+                msg!("{n} search" | "{n} searches", n = self.searches),
+            ),
+            (
+                self.commands,
+                msg!("{n} command" | "{n} commands", n = self.commands),
+            ),
+            (self.edits, msg!("{n} edit" | "{n} edits", n = self.edits)),
+            (self.other, msg!("{n} call" | "{n} calls", n = self.other)),
+            (
+                self.errors,
+                msg!("{n} error" | "{n} errors", n = self.errors),
+            ),
+        ];
+        let parts: Vec<_> = counts
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(_, text)| text)
+            .collect();
         if parts.is_empty() {
-            return "Результаты предыдущих действий".into();
+            return tr!(locale, "Results of earlier actions");
         }
-        parts.join(" · ")
+        locale.text(&Message::joined(" · ", parts))
     }
 
-    pub fn detail(&self, live: bool) -> Option<String> {
+    pub fn detail(&self, locale: &Locale, live: bool) -> Option<String> {
         if live && self.pending.len() == 1 {
             return self
                 .pending
                 .values()
                 .next()
-                .map(|tool| format!("Сейчас  {}", tool.title()));
+                .map(|tool| tr!(locale, "Now  {tool}", tool = tool.title(locale)));
         }
         if let Some(tool) = self.last_error {
-            return Some(format!("× {}", tool.title()));
+            return Some(format!("× {}", tool.title(locale)));
         }
         if self.reads + self.searches + self.commands + self.edits + self.other == 1 {
             return self
                 .single
                 .filter(|tool| !tool.target.is_empty())
-                .map(Tool::title);
+                .map(|tool| tool.title(locale));
         }
         None
     }
-}
-
-pub(super) fn counted(n: usize, forms: [&str; 3]) -> String {
-    let word = match (n % 10, n % 100) {
-        (_, 11..=14) => forms[2],
-        (1, _) => forms[0],
-        (2..=4, _) => forms[1],
-        _ => forms[2],
-    };
-    format!("{n} {word}")
 }

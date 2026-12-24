@@ -10,6 +10,8 @@ use crate::app::activity::{Activity, CallId, Entry, Feed, Open, record_text as p
 use crate::app::steps::{Attempt, Completion, Source, Step};
 use crate::app::{Event, Fact, Outcome, Question, Session, Status, Turn};
 use crate::cli::command_line;
+use crate::locale::{Locale, tr};
+use crate::message::{Message, msg};
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -113,7 +115,7 @@ impl Transcript {
         }
     }
 
-    fn output(&mut self, c: Canvas, attempt: &Attempt, live: bool) {
+    fn output(&mut self, locale: &Locale, c: Canvas, attempt: &Attempt, live: bool) {
         let done = attempt.output_done(live);
         self.feed.poll(done);
         let live = !done && self.feed.error.is_none();
@@ -149,9 +151,9 @@ impl Transcript {
                     last += 1;
                 }
                 let group = entries.range(at - first..=last - first);
-                action_rows(group, attempt.start, live && last + 1 == end, c)
+                action_rows(locale, group, attempt.start, live && last + 1 == end, c)
             } else {
-                let mut rows = paint(&[activity(entry, attempt.start, self.expanded)], c);
+                let mut rows = paint(&[activity(locale, entry, attempt.start, self.expanded)], c);
                 if !self.expanded && matches!(entry.activity, Activity::Message(_)) {
                     rows.push(String::new());
                 }
@@ -181,6 +183,7 @@ fn call_id(id: &Option<CallId>) -> Option<&str> {
 }
 
 fn action_rows<'a>(
+    locale: &Locale,
     entries: impl Iterator<Item = &'a Entry>,
     start: u64,
     live: bool,
@@ -200,9 +203,9 @@ fn action_rows<'a>(
     let mut items = vec![Item::Moment(
         stamp(start, time),
         tone,
-        format!("▸ {}", actions.summary()),
+        format!("▸ {}", actions.summary(locale)),
     )];
-    if let Some(text) = actions.detail(live) {
+    if let Some(text) = actions.detail(locale, live) {
         items.push(Item::Moment(
             String::new(),
             if actions.errors() == 0 { BLUE } else { GOLD },
@@ -213,36 +216,41 @@ fn action_rows<'a>(
     paint(&items, c)
 }
 
-fn activity(entry: &Entry, start: u64, expanded: bool) -> Item {
+fn activity(locale: &Locale, entry: &Entry, start: u64, expanded: bool) -> Item {
     let step = |id| call_id(id).map_or_else(String::new, |n| format!("#{} ", clean(n)));
     let (tone, text) = match &entry.activity {
         Activity::Stdout(text) => (PLAIN, format!("stdout  {text}")),
         Activity::Stderr(text) => (GOLD, format!("stderr  {text}")),
-        Activity::Message(text) if !expanded => (PLAIN, format!("● {}", brief::message(text))),
-        Activity::Message(text) => (PLAIN, format!("● Сообщение  {text}")),
+        Activity::Message(text) if !expanded => {
+            (PLAIN, format!("● {}", brief::message(locale, text)))
+        }
+        Activity::Message(text) => {
+            let label = tr!(locale, "Message");
+            (PLAIN, format!("● {label}  {text}"))
+        }
         Activity::Tool { name, target, id } => {
             let label = if name == "$" {
-                ""
+                String::new()
             } else {
-                "Инструмент  "
+                format!("{}  ", tr!(locale, "Tool"))
             };
             (BLUE, format!("› {label}{}{name} {target}", step(id)))
         }
-        Activity::Damage(text) => (RED, format!("! {text}")),
+        Activity::Damage(reason) => (RED, format!("! {}", locale.text(reason))),
         Activity::Result {
             success,
             output,
             id,
         } => {
             let (color, label) = if success.is_none() {
-                (MUTED, "Результат")
+                (MUTED, tr!(locale, "Result"))
             } else if *success == Some(true) {
-                (MUTED, "✓ Результат")
+                (MUTED, format!("✓ {}", tr!(locale, "Result")))
             } else {
-                (RED, "× Ошибка")
+                (RED, format!("× {}", tr!(locale, "Error")))
             };
             let body = if output.trim().is_empty() && *success == Some(false) {
-                "нет вывода"
+                &tr!(locale, "no output")
             } else {
                 output.trim_end()
             };
@@ -252,16 +260,16 @@ fn activity(entry: &Entry, start: u64, expanded: bool) -> Item {
     Item::Moment(stamp(start, entry.time), tone, text)
 }
 
-fn actor(attempt: &Attempt) -> String {
+fn actor(locale: &Locale, attempt: &Attempt) -> String {
     let who = match attempt.source {
-        Source::Git => "Git",
-        Source::Command(_) => "Команда",
-        Source::External(_) => "External",
+        Source::Git => "Git".into(),
+        Source::Command(_) => tr!(locale, "Command"),
+        Source::External(_) => "External".into(),
         Source::Agent(name) => return name.into(),
     };
     match &attempt.action.work {
         Some(w) => format!("{who}  ·  {:?}", w.phase),
-        None => who.into(),
+        None => who,
     }
 }
 
@@ -276,35 +284,42 @@ fn introduction(attempt: &Attempt) -> Vec<Item> {
 }
 
 fn verdict<'a>(
+    locale: &Locale,
     result: Completion<'a>,
     node: &str,
-) -> (&'static str, &'static str, Option<&'a str>) {
+) -> (&'static str, String, Option<&'a Message>) {
     match result.record.changes.get(node) {
-        Some(Status::Failed { reason }) => (RED, "отказ", Some(reason)),
-        Some(Status::Blocked { reason }) => (GOLD, "блокировка", Some(reason)),
-        Some(Status::Held { reason }) => (GOLD, "задержано", Some(reason)),
-        Some(Status::Skipped { reason }) => (MUTED, "пропуск", Some(reason)),
-        Some(Status::Cancelled) => (RED, "отмена", None),
-        Some(Status::Succeeded { .. }) => (GREEN, "принято", None),
-        Some(Status::Running { .. }) => (BLUE, "новая выдача", None),
-        _ => (MUTED, "ожидание", None),
+        Some(Status::Failed { reason }) => (RED, tr!(locale, "refused"), Some(reason)),
+        Some(Status::Blocked { reason }) => (GOLD, tr!(locale, "blocked"), Some(reason)),
+        Some(Status::Held { reason }) => (GOLD, tr!(locale, "held"), Some(reason)),
+        Some(Status::Skipped { reason }) => (MUTED, tr!(locale, "skipped"), Some(reason)),
+        Some(Status::Cancelled) => (RED, tr!(locale, "cancellation"), None),
+        Some(Status::Succeeded { .. }) => (GREEN, tr!(locale, "accepted"), None),
+        Some(Status::Running { .. }) => (BLUE, tr!(locale, "new dispatch"), None),
+        _ => (MUTED, tr!(locale, "waiting"), None),
     }
 }
 
-fn git_fact(fact: &Fact) -> String {
+fn git_fact(locale: &Locale, fact: &Fact) -> String {
     let (kind, text) = match fact {
-        Fact::ReadyToSeal => return "Git · чистое слияние, требуется коммит".into(),
-        Fact::Changed(text) => ("назначение изменилось", text),
-        Fact::Obstacle(text) => ("препятствие", text),
-        Fact::Defect(text) => ("дефект", text),
-        Fact::Conflict(text) => ("конфликт", text),
-        Fact::MergeConflict { message, .. } => ("конфликт слияния", message),
-        Fact::Candidate { commit, .. } => return format!("Git · подготовлен кандидат {commit}"),
+        Fact::ReadyToSeal => {
+            return format!("Git · {}", tr!(locale, "clean merge, a commit is needed"));
+        }
+        Fact::Changed(text) => (tr!(locale, "the assignment changed"), text),
+        Fact::Obstacle(text) => (tr!(locale, "obstacle"), text),
+        Fact::Defect(text) => (tr!(locale, "defect"), text),
+        Fact::Conflict(text) => (tr!(locale, "conflict"), text),
+        Fact::MergeConflict { message, .. } => (tr!(locale, "merge conflict"), message),
+        Fact::Candidate { commit, .. } => {
+            let ready = tr!(locale, "candidate {commit} is ready", commit);
+            return format!("Git · {ready}");
+        }
     };
     format!("Git · {kind} · {}", preview(text))
 }
 
 fn conclusion(
+    locale: &Locale,
     attempt: &Attempt,
     result: Completion,
     shown: Option<&str>,
@@ -327,30 +342,34 @@ fn conclusion(
         Outcome::Blocked { message } if Some(message.as_str()) == shown => (GOLD, "blocked".into()),
         Outcome::Blocked { message } => (GOLD, format!("blocked · {}", preview(message))),
         Outcome::Failed { message } => (RED, format!("failed · {}", preview(message))),
-        Outcome::Unstarted { message, .. } => (RED, format!("не запущено · {}", preview(message))),
-        Outcome::Lost { message } => (RED, format!("сессия потеряна · {}", preview(message))),
+        Outcome::Unstarted { message, .. } => {
+            let label = tr!(locale, "not started");
+            (RED, format!("{label} · {}", preview(message)))
+        }
+        Outcome::Lost { message } => {
+            let label = tr!(locale, "session lost");
+            (RED, format!("{label} · {}", preview(message)))
+        }
         Outcome::Unknown { .. }
             if result.diagnostics.group_stopped == Some(true)
                 && matches!(result.record.event, Event::Finished { .. }) =>
         {
-            let cause = if attempt.expired {
-                "Истёк лимит времени. "
-            } else {
-                ""
-            };
-            (
-                GOLD,
-                format!("{cause}Процесс остановлен. Последствия неизвестны."),
-            )
+            let expired = attempt.expired.then(|| msg!("The time limit has expired."));
+            let stopped = msg!("The process has stopped. The effects are unknown.");
+            let text = Message::sentences(expired.into_iter().chain([stopped]));
+            (GOLD, locale.text(&text))
         }
-        Outcome::Unknown { message } => (GOLD, format!("исход неизвестен · {}", preview(message))),
-        Outcome::Fact { fact } => (BLUE, git_fact(fact)),
-        Outcome::Cancelled => (RED, "отменено".into()),
+        Outcome::Unknown { message } => {
+            let label = tr!(locale, "outcome unknown");
+            (GOLD, format!("{label} · {}", preview(message)))
+        }
+        Outcome::Fact { fact } => (BLUE, git_fact(locale, fact)),
+        Outcome::Cancelled => (RED, tr!(locale, "cancelled")),
     };
     let label = if matches!(result.record.event, Event::Reconciled { .. }) {
-        "Сверка"
+        tr!(locale, "Reconciled")
     } else {
-        "Итог"
+        tr!(locale, "Outcome")
     };
     let mut items = Vec::new();
     if !compact {
@@ -362,7 +381,7 @@ fn conclusion(
                 items.push(Item::Moment(
                     t.clone(),
                     PLAIN,
-                    format!("● {}", brief::message(message)),
+                    format!("● {}", brief::message(locale, message)),
                 ));
                 items.push(Item::Gap);
             }
@@ -371,7 +390,7 @@ fn conclusion(
             items.push(Item::Moment(
                 t.clone(),
                 RED,
-                format!("× {}", brief::message(message)),
+                format!("× {}", brief::message(locale, message)),
             ));
             items.push(Item::Gap);
         }
@@ -385,67 +404,93 @@ fn conclusion(
         && matches!(result.outcome, Outcome::Completed { .. })
         && let Some(problem) = attempt.problem(shown)
     {
-        items.push(Item::Text(RED, preview(&problem.line).into_owned()));
+        let line = locale.text(&problem.line);
+        items.push(Item::Text(RED, preview(&line).into_owned()));
     }
     let (tone, decision, why) = if attempt.rejection().is_some() {
-        (RED, "отрицательный вердикт", None)
+        (RED, tr!(locale, "negative verdict"), None)
     } else if let Some(q) = question
         && matches!(result.record.changes.get(&attempt.action.node_id), Some(Status::Blocked { reason }) if *reason == q.message)
     {
         let decision = if q.retry {
-            "запросил разрешение на повтор"
+            tr!(locale, "asked for permission to retry")
         } else {
-            "запросил ответ"
+            tr!(locale, "asked for an answer")
         };
         (GOLD, decision, None)
     } else {
-        verdict(result, &attempt.action.node_id)
+        verdict(locale, result, &attempt.action.node_id)
     };
     let detail = match result.record.changes.get(&attempt.action.node_id) {
         Some(Status::Running { attempt_id }) => format!(" · {attempt_id}"),
         _ => why.filter(|reason| !matches!(result.outcome,
-            Outcome::Blocked { message } | Outcome::Failed { message } | Outcome::Unstarted { message, .. } if message == reason))
-            .map_or_else(String::new, |reason| format!(" · {}", preview(reason))),
+            Outcome::Blocked { message } | Outcome::Failed { message } | Outcome::Unstarted { message, .. } if *message == reason.english()))
+            .map_or_else(String::new, |reason| {
+                format!(" · {}", preview(&locale.text(reason)))
+            }),
     };
     if !compact {
-        items.push(Item::Moment(t, tone, format!("Движок  {decision}{detail}")));
+        items.push(Item::Moment(
+            t,
+            tone,
+            format!("{}  {decision}{detail}", tr!(locale, "Engine")),
+        ));
     } else if attempt.rejection().is_some() {
-        items.push(Item::Moment(t, RED, "× Отклонено".into()));
+        items.push(Item::Moment(
+            t,
+            RED,
+            format!("× {}", tr!(locale, "Rejected")),
+        ));
     } else if matches!(
         result.record.changes.get(&attempt.action.node_id),
         Some(Status::Succeeded { .. } | Status::Running { .. })
     ) {
         // The next service phase of an accepted answer is not news.
-        items.push(Item::Moment(t, GREEN, "✓ Принято".into()));
+        items.push(Item::Moment(
+            t,
+            GREEN,
+            format!("✓ {}", tr!(locale, "Accepted")),
+        ));
     } else if !matches!(result.outcome, Outcome::Failed { .. }) || !detail.is_empty() {
         items.push(Item::Moment(t, tone, format!("{decision}{detail}")));
     }
     items
 }
 
-fn question(s: &Session, q: &Question, start: u64) -> Vec<Item> {
+fn question(locale: &Locale, s: &Session, q: &Question, start: u64) -> Vec<Item> {
     let mut items = vec![
         Item::Gap,
         Item::Moment(
             stamp(start, Some(q.opened)),
             GOLD,
-            format!("Вопрос {}\n{}", q.id, preview(&q.message)),
+            format!(
+                "{}\n{}",
+                tr!(locale, "Question {id}", id = &q.id),
+                preview(&locale.text(&q.message))
+            ),
         ),
     ];
     if let Some((subject, revision)) = &q.approval {
-        items.push(Item::Field("Предмет".into(), PLAIN, subject.clone()));
-        items.push(Item::Field("Версия".into(), PLAIN, revision.clone()));
+        items.push(Item::Field(tr!(locale, "Subject"), PLAIN, subject.clone()));
+        items.push(Item::Field(
+            tr!(locale, "Subject version"),
+            PLAIN,
+            revision.clone(),
+        ));
     }
     let resolution = match q.resolution(s) {
-        None => Item::Text(BOLD, "Ждёт ответа · ? открыть".into()),
-        Some((time, _)) => Item::Moment(stamp(start, Some(time)), BOLD, q.outcome(s).into()),
+        None => Item::Text(BOLD, tr!(locale, "Waiting for an answer · ? opens it")),
+        Some((time, _)) => {
+            let outcome = locale.text(&q.outcome(s));
+            Item::Moment(stamp(start, Some(time)), BOLD, outcome)
+        }
     };
     items.push(resolution);
     if let Some((index, reason)) = &q.invalidated {
         items.push(Item::Moment(
             stamp(start, Some(s.history[*index].time)),
             GOLD,
-            reason.clone(),
+            locale.text(reason),
         ));
     }
     items
@@ -462,15 +507,16 @@ impl Transcript {
         scroll: &mut usize,
     ) -> Vec<String> {
         let s = frame.s;
+        let locale = frame.locale;
         let step = s.step(node);
         let c = frame.canvas;
-        let (tone, icon, status) = state(s, node, frame.live, frame.tick);
+        let (tone, icon, status) = state(locale, s, node, frame.live, frame.tick);
         let status = format!("{icon} {status}");
         let clock = match frame.time(node) {
             time if time.is_empty() => time,
             time => format!("   {time}"),
         };
-        let name = label(s, node, frame.heading);
+        let name = label(locale, s, node, frame.heading);
         let mut head = vec![frame.trail(graph, Some(&name), &[(tone, &status), (PLAIN, &clock)])];
 
         let index = self.pinned.or_else(|| step.preferred());
@@ -486,30 +532,30 @@ impl Transcript {
                 Source::Git => true,
                 Source::Command(_) | Source::External(_) => false,
             };
-            self.output(c, a, frame.live);
+            self.output(locale, c, a, frame.live);
             start = a.start;
             let count = step.attempts.len();
             let (style, state) = if a.unknown || a.active && !frame.live {
-                (GOLD, "нужна сверка")
+                (GOLD, tr!(locale, "reconciliation needed"))
             } else if let Some(r) = a.result.filter(|_| !a.active) {
-                let (color, label, _) = verdict(r, node);
+                let (color, label, _) = verdict(locale, r, node);
                 match r.outcome {
                     Outcome::Failed { .. } | Outcome::Unstarted { .. } | Outcome::Lost { .. } => {
-                        (RED, "ошибка")
+                        (RED, tr!(locale, "error"))
                     }
-                    Outcome::Unknown { .. } => (GOLD, "не подтверждено"),
-                    _ if a.rejection().is_some() => (RED, "отклонено"),
+                    Outcome::Unknown { .. } => (GOLD, tr!(locale, "not confirmed")),
+                    _ if a.rejection().is_some() => (RED, tr!(locale, "rejected")),
                     _ if matches!(
                         r.record.changes.get(node),
                         Some(Status::Running { .. } | Status::Waiting)
                     ) =>
                     {
-                        (color, "завершена")
+                        (color, tr!(locale, "finished"))
                     }
                     _ => (color, label),
                 }
             } else {
-                (ORANGE, "выдано")
+                (ORANGE, tr!(locale, "dispatched"))
             };
             // One quiet line: who works and what sets this attempt apart.
             // Service phases of Git surround the attempts of the executor.
@@ -517,13 +563,13 @@ impl Transcript {
             let turns = step.attempts.iter().filter(own).count();
             let turn = step.attempts[..=index].iter().filter(own).count();
             let repeated = turns > 1 && own(&a);
-            let mut facts = vec![actor(a)];
+            let mut facts = vec![actor(locale, a)];
             if repeated {
-                facts.push(format!("попытка {turn} из {turns}"));
+                facts.push(tr!(locale, "attempt {turn} of {turns}", turn, turns));
             }
             let mut tone = MUTED;
             if index + 1 < count || a.unknown {
-                facts.push(state.into());
+                facts.push(state);
                 tone = style;
             }
             if let Some(ms) = a.duration(frame.live, frame.now).filter(|_| repeated) {
@@ -535,7 +581,7 @@ impl Transcript {
                 .map(|time| frame.now.saturating_sub(time))
                 .filter(|ms| a.active && frame.live && *ms >= SILENCE);
             if let Some(ms) = silent {
-                facts.push(format!("молчит {}", elapsed(ms)));
+                facts.push(tr!(locale, "silent for {time}", time = elapsed(ms)));
             }
             if c.height >= 20 {
                 head.push(String::new());
@@ -544,9 +590,10 @@ impl Transcript {
             if compact {
                 if let Turn::Repair { repair, .. } = &a.action.turn {
                     for f in repair {
-                        let check = label(s, &f.node_id, frame.heading);
-                        intro.push(Item::Text(GOLD, format!("Замечания {check}")));
-                        intro.push(Item::Text(PLAIN, brief::message(&f.message)));
+                        let check = label(locale, s, &f.node_id, frame.heading);
+                        let title = tr!(locale, "Feedback of {check}", check);
+                        intro.push(Item::Text(GOLD, title));
+                        intro.push(Item::Text(PLAIN, brief::message(locale, &f.message)));
                         intro.push(Item::Gap);
                     }
                 }
@@ -555,7 +602,8 @@ impl Transcript {
                 if let Source::Agent(_) = a.source
                     && let Some(session) = a.session(self.feed.session.as_deref())
                 {
-                    intro.push(Item::Text(BLUE, format!("Сеанс  {}", preview(session))));
+                    let line = tr!(locale, "Session  {id}", id = preview(session));
+                    intro.push(Item::Text(BLUE, line));
                 }
             }
 
@@ -569,17 +617,22 @@ impl Transcript {
                     _ => None,
                 });
             if let Some(error) = &self.feed.error {
-                tail.push(Item::Text(RED, format!("! Вывод недоступен · {error}")));
+                let line = tr!(locale, "Output is unavailable · {error}", error);
+                tail.push(Item::Text(RED, format!("! {line}")));
                 for row in a.log_fallback(self.feed.missing).iter().rev().take(2) {
                     let name = row.kind.as_str();
                     if name == "message" {
                         // The conclusion or its question already renders the recorded message.
                         continue;
                     }
-                    let line = row.line.as_str();
+                    let line = locale.text(&row.line);
                     tail.push(Item::Text(
                         MUTED,
-                        format!("Из диагностики · {name}  {}", preview(line)),
+                        format!(
+                            "{} · {name}  {}",
+                            tr!(locale, "From diagnostics"),
+                            preview(&line)
+                        ),
                     ));
                 }
             } else if self.feed.entries.is_empty()
@@ -587,7 +640,7 @@ impl Transcript {
                 && a.active
                 && !matches!(a.source, Source::Git)
             {
-                tail.push(Item::Text(MUTED, "Ожидание вывода…".into()));
+                tail.push(Item::Text(MUTED, tr!(locale, "Waiting for output…")));
             }
             if let Some(result) = a.result {
                 let question = step
@@ -596,15 +649,14 @@ impl Transcript {
                     .copied()
                     .find(|q| q.attempt.as_deref() == Some(result.id));
                 let message = question.and_then(|_| a.agent_message()).or(shown);
-                let mut result = conclusion(a, result, message, question, compact);
+                let mut result = conclusion(locale, a, result, message, question, compact);
                 if self.feed.entries.is_empty() && matches!(result.first(), Some(Item::Gap)) {
                     result.remove(0);
                 }
                 tail.extend(result);
             }
         } else if step.questions.is_empty() {
-            let why = reason(s, node)
-                .map(str::to_owned)
+            let why = reason(locale, s, node)
                 .or_else(|| {
                     frame
                         .status
@@ -615,15 +667,14 @@ impl Transcript {
                 })
                 .unwrap_or_else(|| {
                     if s.closed() {
-                        "Запуск закрыт"
+                        tr!(locale, "The run is closed")
                     } else if !s.state.begun() {
-                        "Ожидает запуска"
+                        tr!(locale, "Waits for the start")
                     } else if s.state.paused() || !frame.live {
-                        "Ждёт продолжения"
+                        tr!(locale, "Waits to be resumed")
                     } else {
-                        "Ожидает выдачи"
+                        tr!(locale, "Waits for dispatch")
                     }
-                    .into()
                 });
             tail.push(Item::Text(tone, why));
         }
@@ -633,7 +684,7 @@ impl Transcript {
                 if q.attempt.as_deref()
                     == index.map(|i| step.attempts[i].action.attempt_id.as_str())
                 {
-                    tail.extend(question(s, q, start));
+                    tail.extend(question(locale, s, q, start));
                 }
             }
         } else {
@@ -646,11 +697,15 @@ impl Transcript {
                 if questions.peek().is_none() {
                     tail.push(Item::Text(
                         MUTED,
-                        format!("Редакция {} · без вопроса", material.revision().unwrap()),
+                        tr!(
+                            locale,
+                            "Version {edition} · no question",
+                            edition = material.revision().unwrap()
+                        ),
                     ));
                 }
                 for q in questions {
-                    tail.extend(question(s, q, start));
+                    tail.extend(question(locale, s, q, start));
                 }
             }
         }
@@ -668,7 +723,7 @@ impl Transcript {
             .map(|(i, (after, e))| {
                 (
                     Anchor::Output(*after, i + 1),
-                    paint(&[activity(e, start, self.expanded)], c),
+                    paint(&[activity(locale, e, start, self.expanded)], c),
                 )
             })
             .collect();
@@ -712,22 +767,23 @@ impl Transcript {
             if let Anchor::Output(id, part) = p.entry
                 && (id < self.feed.dropped || id == self.feed.dropped && part == 0)
             {
-                notes.push("Место вытеснено".into());
+                notes.push(tr!(locale, "This place has left the feed"));
             }
-            notes.push(format!(
-                "Новых записей +{}",
-                self.total.saturating_sub(p.seen)
+            notes.push(tr!(
+                locale,
+                "New records +{n}",
+                n = self.total.saturating_sub(p.seen)
             ));
         }
         if let Some(gap) = &self.feed.gap {
             notes.push(if self.agent && !self.expanded {
-                "Часть журнала пропущена · Enter для подробностей".into()
+                tr!(locale, "Part of the log is missing · Enter for details")
             } else {
-                gap.clone()
+                locale.text(gap)
             });
         }
         if self.feed.dropped != 0 {
-            notes.push(format!("Вытеснено {}", self.feed.dropped));
+            notes.push(tr!(locale, "Left the feed {n}", n = self.feed.dropped));
         }
         if !notes.is_empty() {
             head.extend(paint(&[Item::Text(GOLD, notes.join(" · "))], c));

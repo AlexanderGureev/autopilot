@@ -30,7 +30,7 @@ def variant(root, cli, version):
     source = root / "fixture"
     source.mkdir()
     shutil.copytree(ROOT / "src", source / "src")
-    for path in ("examples", "scenarios", "tools", "tests"):
+    for path in ("examples", "locales", "scenarios", "tools", "tests"):
         (source / path).symlink_to(ROOT / path)
     for path in ("Cargo.toml", "Cargo.lock"):
         data = (ROOT / path).read_text()
@@ -390,7 +390,7 @@ inputs.seq={value=[]}
         local("answer",question["requestId"],"--run",rid,"--file","-",data=b"yes")
     marker.parent.rename(root/"lost")
     lost = local("resume","--run",rid,code=1)
-    assert "каталог задания" in lost["error"]["message"] and not marker.parent.exists()
+    assert "job directory" in lost["error"]["message"] and not marker.parent.exists()
     (root/"lost").rename(marker.parent)
     result=local("resume","--run",rid)["data"]["state"]["nodes"]
     assert marker.read_text()=="J2\nJ2\n"
@@ -406,7 +406,7 @@ inputs.seq={value=[]}
     swapped.mkdir()
     (swapped/"foreign").write_text("keep")
     reason = local("clean","--run",rid,code=2)["error"]["message"]
-    assert "Подмена каталога задания" in reason and "git worktree" not in reason
+    assert "The job directory" in reason and "was replaced" in reason and "git worktree" not in reason
     assert (swapped/"foreign").read_text()=="keep"
     shutil.rmtree(swapped)
     (root/"actual-work").rename(swapped)
@@ -715,8 +715,8 @@ def commit_receipt():
                        (changed, hashlib.sha256(changed.encode()).digest(), rid))
         failed, signals = check(child, 1)
         signals = signals.decode()
-        assert failed["error"]["code"] == "storage" and "Завершено" not in signals
-        assert "Шаг one работает дольше 1 с · hold · receipt-at-commit" in signals
+        assert failed["error"]["code"] == "storage" and "Completed" not in signals
+        assert "Step one has been running longer than 1 s · hold · receipt-at-commit" in signals
         with sqlite3.connect(site.database) as db:
             assert db.execute("SELECT closed FROM runs WHERE id=?", (rid,)).fetchone() == (0,)
             db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?", (receipt, digest, rid))
@@ -813,7 +813,7 @@ inputs.question={value="SECRET?"}
 cd "$(dirname "$0")"
 echo "$*" >> approval-calls
 case "$*" in
-    *Завершено*) while ! test -e allow-receiver; do /bin/sleep .02; done ;;
+    *Completed*) while ! test -e allow-receiver; do /bin/sleep .02; done ;;
     *) if test -f hold-question; then exec /bin/sleep 30; fi ;;
 esac
 """)
@@ -822,7 +822,7 @@ esac
         (site.home / "hold-question").touch()
     driver = start(path, "run", "--workflow", "approve")
     try:
-        wait(lambda: calls.exists() and "Нужен ответ" in calls.read_text())
+        wait(lambda: calls.exists() and "An answer is needed" in calls.read_text())
         if not live:
             check(driver, 3)
         saved = run(path, "status", "--workflow", "approve")
@@ -834,10 +834,10 @@ esac
         args = ("answer", q["requestId"], "--run", rid, "--approve")
         started = time.monotonic()
         result, lines = check(start(path, *args))
-        assert result["data"]["accepted"] and lines.decode().count(f"Завершено · approve · {path.name}") == 1
+        assert result["data"]["accepted"] and lines.decode().count(f"Completed · approve · {path.name}") == 1
         elapsed = time.monotonic() - started
         assert elapsed < 1.5, "answer waited for desktop"
-        wait(lambda: "Завершено" in calls.read_text())
+        wait(lambda: "Completed" in calls.read_text())
         def desktop():
             status = run(path, "status", "--run", rid)["data"]
             return next(n["delivery"]["status"] for n in status["notifications"]
@@ -848,7 +848,7 @@ esac
         wait(lambda: desktop() == "delivered")
         if live:
             check(driver)
-        assert calls.read_text().count("Завершено") == 1 and "SECRET" not in calls.read_text()
+        assert calls.read_text().count("Completed") == 1 and "SECRET" not in calls.read_text()
         print(f"Answer acknowledged with live={live} in {elapsed*1000:.1f} ms before receiver release")
     finally:
         release.touch()
@@ -891,7 +891,7 @@ def recovered_notification():
     assert (path / "actions").read_text() == "start\n"
     assert {n["channel"]: n["delivery"]["status"] for n in final["status"]["notifications"]} == {
         "desktop": "delivered", "terminal": "delivered"}
-    assert (site.home / "receiver.recovered").read_text().count("Завершено") == 1
+    assert (site.home / "receiver.recovered").read_text().count("Completed") == 1
 
 
 def receivers():
@@ -916,7 +916,7 @@ exec /bin/sleep 60
     receiver.chmod(0o755)
     calls = site.home / "receiver.calls"
     driver = start(path, "run", "--workflow", "block")
-    wait(lambda: calls.exists() and "работает дольше" in calls.read_text())
+    wait(lambda: calls.exists() and "running longer" in calls.read_text())
     pid = int(calls.read_text().split()[0])
     with sqlite3.connect(site.database, timeout=.2) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -934,7 +934,7 @@ exec /bin/sleep 60
     calls.unlink()
     (path / "ask").write_text((path / "ask").read_text().replace('continue?', 'SECRET?'))
     driver = start(path, "run", "--workflow", "ask")
-    wait(lambda: calls.exists() and "Нужен ответ" in calls.read_text())
+    wait(lambda: calls.exists() and "An answer is needed" in calls.read_text())
     rid = run(path,"status","--workflow","ask")["runId"]
     question, = run(path, "inbox", "--run", rid)["data"]
     run(path, "answer", question["requestId"], "--run", rid, "--file", "-", data=b"continue")
@@ -943,7 +943,7 @@ exec /bin/sleep 60
     assert b"SECRET" not in stderr and "SECRET" not in calls.read_text()
     assert statuses(final["data"]["status"]) == {("desktop","unknown"),("terminal","delivered")}
     before = calls.read_text()
-    assert before.count("Нужен ответ") == before.count("Завершено") == 1
+    assert before.count("An answer is needed") == before.count("Completed") == 1
     run(path, "status", "--run", rid)
     assert calls.read_text() == before
 
@@ -1856,7 +1856,7 @@ exec /usr/bin/git "$@"
     before = snapshot()
     run(path, "clean", "--run", current, env=dict(site.env, AUTOPILOT_ROLE="executor"), code=2)
     refused, text = prompt(path, b"\n", code=4)
-    assert "остатки" in text and not refused["data"]["runs"] and snapshot() == before
+    assert "leftovers" in text and not refused["data"]["runs"] and snapshot() == before
     fresh = completed_queue()
     plan = batch(path, [current, fresh])
     result, _ = prompt(path, b"yes\n")

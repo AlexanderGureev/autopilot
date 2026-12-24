@@ -1,24 +1,26 @@
-# Autopilot · руководство
+# Autopilot guide
 
-`plan` проверяет граф. `run` запускает его. `status` показывает результат или причину остановки.
+**English** · [Russian](guide.ru.md)
 
-| Хочу | Перейти |
+`plan` checks a graph. `run` starts it. `status` shows the result or the reason it stopped.
+
+| I want to | Go to |
 | --- | --- |
-| Попробовать без Git и моделей | [Установка](#установка-и-первый-запуск) · [Первый запуск](#первый-запуск) · [Примеры](#три-рабочих-примера) |
-| Собрать свой процесс | [Граф](#составление-графа) · [Программа](#внешняя-программа) · [Агенты и проверки](#агенты-и-обязательные-проверки) |
-| Обработать несколько задач | [Очередь](#локальная-очередь-и-входы) · [Файлы](#источники-и-документы) · [Замена](#снимок-и-замена) |
-| Сохранить изменения в Git | [Настройка](#очередь-локальной-ветки) · [Спеки](#приёмка-результата) · [Сохранение коммита](#результат-запуска) |
-| Разобраться с запуском | [Состояние и ответы](#наблюдение-и-продолжение) · [Сбой](#после-сбоя) · [Очистка](#история-и-очистка) |
-| Обновить CLI | [Переход на формат 6](#переход-на-формат-6) · [Восстановление сборки](#восстановление-сборки) |
-| Автоматизировать проверки | [JSON и коды выхода](#команды-оператора) · [Симуляция](#симуляция-и-проверки) |
+| Try it without Git or models | [Installation](#installation-and-first-run) · [First run](#first-run) · [Examples](#three-working-examples) |
+| Build my own workflow | [Graph](#building-a-graph) · [Program](#external-program) · [Agents and checks](#agents-and-required-checks) |
+| Process several jobs | [Queue](#local-queue-and-inputs) · [Files](#sources-and-documents) · [Replacement](#snapshot-and-replacement) |
+| Keep changes in Git | [Setup](#local-branch-queue) · [Specs](#accepting-a-result) · [Saving the commit](#run-result) |
+| Find out what a run is doing | [State and answers](#watching-and-continuing) · [Failure](#after-a-failure) · [Cleanup](#history-and-cleanup) |
+| Update the CLI | [Moving to format 6](#moving-to-format-6) · [Restoring a build](#restoring-a-build) |
+| Automate checks | [JSON and exit codes](#operator-commands) · [Simulation](#simulation-and-checks) |
 
-**Публичная альфа.** Общего сервера и песочницы нет. Программы работают с вашими правами и могут передать данные модели. Делитесь только проверенными TOML, скриптами и разрешёнными входами. Не передавайте историю, ответы и ключи.
+**Public alpha.** There is no shared server and no sandbox. Programs work with your rights and may send data to a model. Share only checked TOML, scripts and permitted inputs. Do not share the history, answers or keys.
 
-## Установка и первый запуск
+## Installation and first run
 
-macOS, Linux или [WSL 2](https://learn.microsoft.com/ru-ru/windows/wsl/install). На Linux нужна glibc от 2.39 для ARM64, от 2.34 для x86-64. На 2.35 возможны предупреждения. Версию покажет `getconf GNU_LIBC_VERSION`.
+macOS, Linux or [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install). Linux needs glibc 2.39 or later on ARM64 and 2.34 or later on x86-64. Version 2.35 may print warnings. `getconf GNU_LIBC_VERSION` shows your version. New releases have no build for Intel Macs, 1.4.0 is the last one with it.
 
-Для первой установки последней стабильной версии выполните блок в Bash или Zsh. **Если уже есть запуски, [проверьте формат хранилища](#переход-на-формат-6).**
+To install the latest stable version for the first time, run this block in Bash or Zsh. **If you already have runs, [check the storage format](#moving-to-format-6).**
 
 ```sh
 url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
@@ -29,14 +31,24 @@ export PATH="$HOME/.local/bin:$PATH" &&
 autopilot --version
 ```
 
-`ap` — короткое имя `autopilot`. Если оно занято, используйте полное. Для новых окон добавьте `~/.local/bin` в PATH по подсказке установщика.
+`ap` is the short name of `autopilot`. If it is taken, use the full one. For new windows add `~/.local/bin` to PATH as the installer suggests.
 
-### Первый запуск
+### Interface language
 
-Перейдите в [examples/checks](../examples/checks) или в пустой папке сохраните оба TOML из `autopilot get examples checks` без строк-меток.
+The terminal speaks English by default. `AUTOPILOT_LANG=ru` switches help, messages and the `watch` screen to Russian. Add the line to your shell profile to keep the choice.
+
+```sh
+export AUTOPILOT_LANG=ru
+```
+
+JSON, the plan and the run journal are the same in every language, so scripts and colleagues read the same facts. The words of programs, agents and the system stay as they were written. The short reason of a failure comes from the journal and may be in English.
+
+### First run
+
+Go to [examples/checks](../examples/checks), or save both TOML files from `autopilot get examples checks` in an empty directory without the marker lines.
 
 <details>
-<summary>Создать оба файла одной вставкой в пустой папке</summary>
+<summary>Create both files with one paste in an empty directory</summary>
 
 ```sh
 mkdir workflows
@@ -74,41 +86,41 @@ autopilot run --workflow checks
 autopilot status --workflow checks
 ```
 
-`plan` покажет `format → test` без запуска. `run` вызовет `/bin/echo` дважды. В `status` ожидайте **✓ Completed** и **2 из 2**. После успеха следующий `run` выполнит всё заново.
+`plan` shows `format → test` without starting anything. `run` calls `/bin/echo` twice. In `status` expect **✓ Completed** and **2 of 2**. After a success the next `run` does everything again.
 
-### Три рабочих примера
+### Three working examples
 
-Начинайте каждый пример в отдельной папке. В карточке есть файлы и команды `chmod`. С `--json` тексты доступны по путям в `data.files`.
+Start each example in a directory of its own. Its card has the files and the `chmod` commands. With `--json` the texts are listed by path in `data.files`.
 
-| Задача | Карточка | Что проверить |
+| Task | Card | What to check |
 | --- | --- | --- |
-| Разработка | [`ap get examples developer`](../examples/developer) | Один граф получает задание из `prompt` и из файла. Сравните `title` в `inspect` |
-| Исследование | [`ap get examples research`](../examples/research) | Для `monday.txt` ожидаются 6 слов и 2 строки. Экспорт ждёт вашего согласия |
-| Чертежи | [`ap get examples drawings`](../examples/drawings) | SVG и PDF дают два отдельных `report.json`. В J3 нужно заменить повреждённый PDF |
+| Development | [`ap get examples developer`](../examples/developer) | One graph takes its assignment from a `prompt` and from a file. Compare `title` in `inspect` |
+| Research | [`ap get examples research`](../examples/research) | Expect 6 words and 2 lines for `monday.txt`. The export waits for your consent |
+| Drawings | [`ap get examples drawings`](../examples/drawings) | An SVG and a PDF give two separate `report.json` files. In J3 a damaged PDF has to be replaced |
 
-Все примеры — `ap get examples`. Список команд — `ap get commands`. `ap get add` и `ap add --help` равнозначны.
+`ap get examples` lists all examples and `ap get commands` all commands. `ap get add` and `ap add --help` are the same.
 
-В командах ниже заменяйте `ID` на `runId` из `ap history`, `J1` — на ID задания из `ap queue`, `Q` — на `requestId` из `ap inbox`.
+In the commands below replace `ID` with a `runId` from `ap history`, `J1` with a job ID from `ap queue` and `Q` with a `requestId` from `ap inbox`.
 
-## Составление графа
+## Building a graph
 
-[Проект](../examples/checks/autopilot.toml) версии 2 задаёт операции и лимиты. [Workflow](../examples/checks/workflows/checks.toml) версии 1 задаёт шаги `[[nodes]]`. Каждому шагу нужны уникальный `id` и ссылка `uses` на версию операции. Имя `input` зарезервировано.
+A [project](../examples/checks/autopilot.toml), version 2, declares operations and limits. A [workflow](../examples/checks/workflows/checks.toml), version 1, declares the `[[nodes]]` steps. Every step needs a unique `id` and a `uses` reference to a version of an operation. The name `input` is reserved.
 
-| Что нужно | Как записать |
+| What you need | How to write it |
 | --- | --- |
-| Задать порядок | `after = ["format"]` |
-| Дождаться результата и прочитать его | `inputs.left = { from = "A.text" }` |
-| Принять вход графа | `inputs = ["topic"]` в корне, `inputs.topic = { from = "input.topic" }` в узле |
-| Передать константу | `inputs.topic = { value = "История" }` |
-| Выполнить по условию | `when = { from = "gate.text", eq = "yes" }` |
-| Вернуть результат графа | `report = { from = "combine.report" }` в `[outputs]` |
-| Вложить другой граф | Операция `kind = "workflow"` с `workflow = "submission"`. Выходы доступны после успеха всего вызова |
+| Set the order | `after = ["format"]` |
+| Wait for a result and read it | `inputs.left = { from = "A.text" }` |
+| Accept an input of the graph | `inputs = ["topic"]` at the root, `inputs.topic = { from = "input.topic" }` in a node |
+| Pass a constant | `inputs.topic = { value = "History" }` |
+| Run on a condition | `when = { from = "gate.text", eq = "yes" }` |
+| Return a result of the graph | `report = { from = "combine.report" }` in `[outputs]` |
+| Nest another graph | An operation with `kind = "workflow"` and `workflow = "submission"`. Its outputs are available after the whole call succeeds |
 
-Ложное `when` пропускает узел. Следующий шаг с `after` может продолжить работу, а обязательный `from` на пропущенный выход даст ошибку. [Задайте одно условие источнику и читателю](../scenarios/workflows/conditions.toml).
+A false `when` skips the node. The next step with `after` may continue, but a required `from` that reads a skipped output is an error. [Give the source and its reader the same condition](../scenarios/workflows/conditions.toml).
 
-### Как найти операцию и исправить связь
+### How to find an operation and fix a reference
 
-В пустой папке откройте `ap get examples research --json`. Из `data.files` сохраните [autopilot.toml](../examples/research/autopilot.toml) и [workflows/research.toml](../examples/research/workflows/research.toml) по указанным путям. Для проверки и симуляции этих двух файлов достаточно. Схемы проекта, графа и плана есть в `ap get plan --json`, протокол программы — в `ap get run --json`.
+In an empty directory open `ap get examples research --json`. Save [autopilot.toml](../examples/research/autopilot.toml) and [workflows/research.toml](../examples/research/workflows/research.toml) from `data.files` under the given paths. These two files are enough for a check and a simulation. The schemas of the project, the graph and the plan are in `ap get plan --json`, the program protocol is in `ap get run --json`.
 
 ```sh
 ap get workflows
@@ -117,9 +129,9 @@ ap get operations words@1 --json
 ap plan --workflow research --input text=Notes
 ```
 
-В карточке графа `data.nodes.words` даёт `words@1`. В карточке операции у `data.outputs.count` указан целочисленный тип. Все операции перечисляет `ap get operations`. Вложенный вызов занимает одну строку в `data.nodes`, а в карточке операции есть имя вложенного графа `data.workflow`. Поле `data.uses` карточки графа перечисляет операции, которые вызывают этот граф.
+In the graph card `data.nodes.words` gives `words@1`. In the operation card `data.outputs.count` has an integer type. `ap get operations` lists all operations. A nested call takes one line in `data.nodes`, and the operation card names the nested graph in `data.workflow`. The `data.uses` field of a graph card lists the operations that call this graph.
 
-Замените в копии `words.count` на `words.coutn` и выполните `ap plan --workflow research --input text=Notes --json`. Команда завершится с кодом 2 и `error.code = "invalid_project"`. В `error.diagnostic` будут данные для исправления.
+In your copy change `words.count` to `words.coutn` and run `ap plan --workflow research --input text=Notes --json`. The command exits with code 2 and `error.code = "invalid_project"`. `error.diagnostic` holds what you need to fix it.
 
 ```json
 {
@@ -132,18 +144,18 @@ ap plan --workflow research --input text=Notes
 }
 ```
 
-Найдите в `file` узел с указанным `id` и проверьте `received` в его `inputs.words.from`. Выберите подходящую ссылку из `available`, сохраните `words.count` и повторите план. Индексы списков в `field` начинаются с нуля. Варианты показывают имена в контексте ошибки. Совместимость типов проверит следующий `plan`. Если для `unknown_operation` список пуст, сверьте `[operations]` в `autopilot.toml` или ранее полученный список встроенных операций. Каталогу нужны все корректные TOML на диске. Активная очередь может использовать закреплённые определения.
+Find the node with that `id` in `file` and check `received` in its `inputs.words.from`. Choose a suitable reference from `available`, save `words.count` and repeat the plan. List indexes in `field` start from zero. The options show the names in the context of the error. The next `plan` checks that the types match. If the list is empty for `unknown_operation`, check `[operations]` in `autopilot.toml` or the list of built-in operations you got earlier. The catalogue needs every TOML on disk to be valid. An active queue may use pinned definitions.
 
-В плане `lines ∥ words → combine` означает, что объединение ждёт обе ветви. Ветви могут идти параллельно в пределах ресурсов и `maxParallel`. Порядок соседних строк не задаёт зависимость. Знак `◇` отмечает решение владельца, `↩` — возврат с лимитом. Вложенные шаги показаны полными путями. Для раскрываемого Markdown добавьте `--graph`. В полном плане `--json` ищите определение по ключу `data.nodes.ID.uses` в `data.definitions`, а итоговые настройки вызова — в самом шаге. У шага без родителя или условия соответствующее поле `parent` или `when` отсутствует.
+In a plan `lines ∥ words → combine` means that the join waits for both branches. The branches may run in parallel within the resources and `maxParallel`. The order of neighbouring lines is not a dependency. `◇` marks an owner decision and `↩` a return with a limit. Nested steps are shown with full paths. Add `--graph` for collapsible Markdown. In the full plan from `--json` look up a definition by the key `data.nodes.ID.uses` in `data.definitions`. The final settings of a call are in the step itself. A step without a parent or a condition has no `parent` or `when` field.
 
-`plan` проверяет связи, типы и переданные входы. Наличие программ в PATH и результат работы проверяются при исполнении. Команда `ap simulate --workflow research --input text=Notes --json` без ответов остановится перед первым результатом программы с кодом 3. Шаг указан в `data.waitingFor.action.nodeId`. Подробности — `ap get simulate`. План и симуляция не запускают программы и не создают запуск в истории. Для задачи Git проверьте предложение очереди через `ap add --workflow developer --input prompt=Manual --dry-run` в подготовленном [проекте developer](../examples/developer).
+`plan` checks links, types and the inputs you passed. Whether programs are in PATH and what they return is checked during execution. Without answers `ap simulate --workflow research --input text=Notes --json` stops before the first program result with code 3. The step is in `data.waitingFor.action.nodeId`. For details see `ap get simulate`. A plan and a simulation start no programs and leave no run in the history. For a Git job check the queue proposal with `ap add --workflow developer --input prompt=Manual --dry-run` in a prepared [developer project](../examples/developer).
 
-### Внешняя программа
+### External program
 
-Для фиксированного `argv` и проверки по коду выхода используйте `command`. Для обмена JSON через stdin и stdout выберите `external`. [Пример на Python](../examples/research/bin/analyse) считает слова.
+For a fixed `argv` and a check by exit code use `command`. To exchange JSON over stdin and stdout choose `external`. [An example in Python](../examples/research/bin/analyse) counts words.
 
 <details>
-<summary>Объявление операции и формат ответа</summary>
+<summary>Declaring the operation and the reply format</summary>
 
 ```toml
 [operations."words@1"]
@@ -153,41 +165,41 @@ inputs.text = { type = "string", minLength = 1 }
 outputs.count = { type = "integer" }
 ```
 
-Программа читает один JSON UTF-8 из stdin. В нём `version = 1`, `runId`, `jobId`, `nodeId`, `attemptId`, `workspace` и `inputs`. В stdout верните один ответ, диагностику пишите в stderr.
+The program reads one UTF-8 JSON document from stdin. It has `version = 1`, `runId`, `jobId`, `nodeId`, `attemptId`, `workspace` and `inputs`. Return one reply on stdout and write diagnostics to stderr.
 
 ```json
-{"status":"completed","message":"Подсчёт окончен","outputs":{"count":6}}
+{"status":"completed","message":"Counting is done","outputs":{"count":6}}
 ```
 
-Нужны код 0, непустое `message` и точное соответствие портам. Только `completed` возвращает результаты. `blocked` задаёт вопрос, `failed` сообщает об отказе. Схемы обмена доступны в `ap get run --json`.
+Code 0, a non-empty `message` and an exact match with the ports are required. Only `completed` returns results. `blocked` asks a question and `failed` reports a refusal. The exchange schemas are in `ap get run --json`.
 
 </details>
 
 <details>
-<summary>Повторный ход и файлы</summary>
+<summary>A repeated turn and files</summary>
 
-- После вопроса с исходными входами приходят `requestId` и `answer`. При доработке вместо них приходят `previousOutputs` с версиями и значениями и `repair` с полями `attemptId` автора, `output`, `nodeId` проверяющего и `message`. У нового хода свой ID.
-- Для файла на обоих портах укажите `{ type = "string", format = "artifact" }`. Верните относительный путь внутри рабочей папки без символических ссылок. Каждый читатель получает отдельную копию. Простая строка передаётся буквально.
-- Процесс получает PATH, HOME и `AUTOPILOT_OUTPUT_DIR`. Оставайтесь в группе процессов для корректной остановки. `AUTOPILOT_ROLE=executor` блокирует случайные команды управления. Программа с внешним эффектом должна распознавать повтор самостоятельно.
+- After a question the same inputs come with `requestId` and `answer`. On a repair they come instead with `previousOutputs`, which holds revisions and values, and with `repair`, which holds the author's `attemptId`, the `output`, the reviewer's `nodeId` and the `message`. A new turn has its own ID.
+- For a file declare `{ type = "string", format = "artifact" }` on both ports. Return a relative path inside the working directory without symbolic links. Every reader gets its own copy. A plain string is passed literally.
+- The process gets PATH, HOME and `AUTOPILOT_OUTPUT_DIR`. Stay in the process group so that it can be stopped properly. `AUTOPILOT_ROLE=executor` blocks accidental control commands. A program with an external effect has to recognise a repeat itself.
 
 </details>
 
-### Агенты и обязательные проверки
+### Agents and required checks
 
-В [report](../examples/article/workflows/report.toml) два агента передают заметки [вложенному автору](../examples/article/workflows/submission.toml). Два рецензента проверяют одну редакцию. Затем владелец разрешает экспорт.
+In [report](../examples/article/workflows/report.toml) two agents pass notes to a [nested author](../examples/article/workflows/submission.toml). Two reviewers check the same version. Then the owner permits the export.
 
-1. У `agent` укажите `executor` (`codex`, `claude`, `agy` или `opencode2`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны.
-2. У каждого рецензента задайте `check = true`, общий `inputs.subject` и булев выход `accepted`. Без `check` это обычный выход.
-3. У автора `maxRepairs = 1` разрешает один общий возврат со всеми замечаниями. После исправления все рецензенты проверяют новую версию заново. По умолчанию автоматических доработок нет.
-4. Поставьте шаг `approve` с операцией `approval` после всех проверок. Передайте вопрос через `inputs.question`, редакцию через `inputs.subject`. Для экспорта читайте `approve.subject`. При смене редакции нужно новое согласие.
+1. Give an `agent` an `executor` (`codex`, `claude`, `agy` or `opencode2`) and either `instruction` or `skill`. Set up the matching CLI. Skills are optional.
+2. Give every reviewer `check = true`, the same `inputs.subject` and a boolean output `accepted`. Without `check` it is an ordinary output.
+3. For the author `maxRepairs = 1` permits one shared return with all the issues. After the fix every reviewer checks the new version again. By default there are no automatic repairs.
+4. Put an `approve` step with an `approval` operation after all checks. Pass the question in `inputs.question` and the version in `inputs.subject`. For the export read `approve.subject`. A changed version needs a new consent.
 
-Без моделей выполните `ap simulate --scenario parallel-review --seed 42 --json`. Для запуска откройте `ap get examples report`.
+Without models run `ap simulate --scenario parallel-review --seed 42 --json`. To start it for real open `ap get examples report`.
 
-Если рецензент завершился с ошибкой, проверьте `outcome` и `decision` через `ap inspect --run ID --attempt A --json`. Пока нет корректного вердикта, `accepted` остаётся `pending`. У Codex ищите `turn.failed` и причину остановки, если она известна. У `agy` даже при коде 0 нужен `result.structured_output`. При его отсутствии адаптер сообщает и об отказах в `denied_actions`. Для повтора одного вызова откройте [предложение](#после-сбоя) через `retry`. После устранения причины `ap resume --run ID` может открыть отдельный вопрос на повтор каждой неудавшейся проверки.
+If a reviewer ends with an error, check `outcome` and `decision` with `ap inspect --run ID --attempt A --json`. Until there is a valid verdict, `accepted` stays `pending`. For Codex look for `turn.failed` and the stop reason, if it is known. `agy` needs `result.structured_output` even with code 0. If it is missing, the adapter also reports refusals from `denied_actions`. To repeat one call open a [proposal](#after-a-failure) with `retry`. Once the cause is gone, `ap resume --run ID` may open a separate question about repeating each failed check.
 
-#### Независимая сверка исправлений
+#### Independent check of the fixes
 
-Сравните в `examples/article` планы `ap plan --workflow report` и `ap plan --workflow report-recheck --graph`. В [копии report](../examples/article/workflows/report-recheck.toml) перед согласованием добавлена проверка. В [операции project.recheck@1](../examples/article/autopilot.toml) объявлены дополнительный вход `issues` типа `array`, вход `subject` для файла и булев выход `accepted`.
+In `examples/article` compare the plans `ap plan --workflow report` and `ap plan --workflow report-recheck --graph`. In the [copy of report](../examples/article/workflows/report-recheck.toml) a check is added before the approval. The [operation project.recheck@1](../examples/article/autopilot.toml) declares an extra input `issues` of type `array`, the input `subject` for the file and a boolean output `accepted`.
 
 ```toml
 [[nodes]]
@@ -199,16 +211,16 @@ inputs.issues = { rejections = ["review", "facts"] }
 when = { nonEmpty = "issues" }
 ```
 
-В узле `approve` замените прежний `after` на `after = ["recheck"]`. Ссылка `rejections` уже задаёт ожидание рецензентов. Их отказ в текущем раунде возвращает редакцию автору до сверки. После исправления все проверки начинаются заново. Отказ самой сверки расходует тот же бюджет доработок.
+In the `approve` node replace the old `after` with `after = ["recheck"]`. The `rejections` reference already waits for the reviewers. If they refuse in the current round, the version goes back to the author before the recheck. After the fix all checks start again. A refusal by the recheck itself spends the same repair budget.
 
-- Укажите один или несколько разных ID проверок из того же вызова графа. Все должны проверять один исходный выход, включая путь производителя и порт. У `agent` и `external` можно задать несколько таких входов с разными именами и списками.
-- В `request.inputs.issues` приходят все прежние отказы выбранных проверок этого поколения задания в порядке возвратов, внутри раунда по полному пути. Повторы сохраняются. Каждая запись содержит путь проверки `nodeId`, попытку автора `attemptId`, порт `output` и полный `message`. Для снимка Git указан полный адрес выхода дерева, при ручном исправлении без автора — попытка снимка. Новая сессия рецензента ограничивает переданный контекст. Доверенная программа по-прежнему может читать доступные ей файлы.
-- Без условия проверка получает и пустой массив. С `when.nonEmpty` пустой список даёт `skipped` до запуска программы и проверки схемы входов. В `inspect` видна причина пропуска и `accepted = "skipped"` в `review.verdicts`. Выходов нет. У выданной попытки `inspect --attempt` показывает входы и сработавшее условие. Ограничение `maxItems` применяется ко всему передаваемому массиву, превышение останавливает проверку.
-- В Git поставьте сверку снимка перед `git.verify` и добавьте её в зависимости этого шага. Обязательные потребители `candidate.commit` до `deliver` должны оставаться безусловными.
+- Give one or several different check IDs from the same graph call. All of them have to check one source output, including the path of the producer and the port. An `agent` or `external` step may have several such inputs with different names and lists.
+- `request.inputs.issues` holds all earlier refusals of the chosen checks for this generation of the job, in the order of the returns and by full path inside a round. Repeats are kept. Each record has the path of the check `nodeId`, the author's attempt `attemptId`, the port `output` and the full `message`. For a Git snapshot the full address of the tree output is given, and for a manual fix without an author, the snapshot attempt. A new reviewer session limits the context that is passed. A trusted program can still read the files it has access to.
+- Without a condition the check also gets an empty array. With `when.nonEmpty` an empty list gives `skipped` before the program starts and before the input schema is checked. `inspect` shows the reason for the skip and `accepted = "skipped"` in `review.verdicts`. There are no outputs. For a dispatched attempt `inspect --attempt` shows the inputs and the condition that was met. The `maxItems` limit applies to the whole array, and exceeding it stops the check.
+- In Git put a recheck of the snapshot before `git.verify` and add it to the dependencies of that step. Required consumers of `candidate.commit` before `deliver` have to stay unconditional.
 
-#### Модель и уровень рассуждения
+#### Model and reasoning effort
 
-В `autopilot.toml` укажите `model` и `effort` рядом с `executor`. Например, два вызова одной операции могут проверить разные стороны проекта.
+In `autopilot.toml` set `model` and `effort` next to `executor`. For example, two calls of one operation can check different sides of a project.
 
 ```toml
 # autopilot.toml
@@ -219,7 +231,7 @@ kind = "agent"
 executor = "codex"
 model = "gpt-5.4"
 effort = "medium"
-instruction = "Проверь inputs.topic без правок и перечисли замечания в message."
+instruction = "Review inputs.topic without editing and list the issues in message."
 inputs.topic = { type = "string" }
 ```
 
@@ -230,20 +242,20 @@ version = 1
 [[nodes]]
 id = "docs"
 uses = "review@1"
-inputs.topic = { value = "Примеры в документации" }
+inputs.topic = { value = "Examples in the documentation" }
 
 [[nodes]]
 id = "logic"
 uses = "review@1"
 effort = "high"
-inputs.topic = { value = "Переходы состояния" }
+inputs.topic = { value = "State transitions" }
 ```
 
-`autopilot get operations review@1` покажет настройки операции. Выполните `autopilot plan --workflow reviews` или добавьте `--graph` для просмотра связей. У обоих вызовов модель `gpt-5.4`, у `docs` уровень `medium`, у `logic` — `high`. В `--json` исходные значения находятся в `data.definitions`, итоговые — в `data.nodes`. Предпросмотр работает без CLI провайдера и учётных данных.
+`autopilot get operations review@1` shows the settings of the operation. Run `autopilot plan --workflow reviews`, or add `--graph` to look at the links. Both calls have the model `gpt-5.4`, `docs` has the effort `medium` and `logic` has `high`. In `--json` the original values are in `data.definitions` and the final ones in `data.nodes`. The preview works without the provider CLI and without credentials.
 
-Каждое поле узла заменяет только одноимённое поле операции. Если вы пропустили поле на обоих уровнях, выбор остаётся за CLI. Задавайте непустые строки без пробельных и управляющих символов и без начального `-`. Названия в примере условны. Поддержку модели и уровня проверяет установленный CLI при исполнении. В `inspect` поле `executor` показывает запрос Autopilot. Фактический выбор провайдера может отличаться.
+Each field of a node replaces only the field of the same name in the operation. If you leave a field out on both levels, the choice stays with the CLI. Give non-empty strings without whitespace or control characters and without a leading `-`. The names in the example are placeholders. The installed CLI checks during execution whether it supports the model and the effort. In `inspect` the `executor` field shows what Autopilot asked for. The provider may actually choose something else.
 
-В проекте с [очередью Git](#очередь-локальной-ветки) настройте обоих встроенных авторов в `autopilot.toml` без копирования графов.
+In a project with a [Git queue](#local-branch-queue) set up both built-in authors in `autopilot.toml` without copying the graphs.
 
 ```toml
 [implementation]
@@ -252,11 +264,11 @@ model = "gpt-5.4"
 effort = "medium"
 ```
 
-Эти значения получат `spec.author@1` в `implement` и `prompt.author@1` в `develop`, в том числе при вызове этих операций из своих графов. У [кандидата](../examples/development/workflows/implement-heavy.toml) с `uses = "git.candidate@1"` можно переопределить настройки агента из `integration.resolve`. Они действуют только при исправлении интеграции (`Resolve`). Чистое слияние с успешными проверками обходится без этого вызова.
+`spec.author@1` in `implement` and `prompt.author@1` in `develop` get these values, also when your own graphs call these operations. On a [candidate](../examples/development/workflows/implement-heavy.toml) with `uses = "git.candidate@1"` you can override the settings of the `integration.resolve` agent. They apply only while an integration is being fixed (`Resolve`). A clean merge with successful checks does without this call.
 
-#### Дополнительные аргументы агента
+#### Extra agent arguments
 
-У агента с `executor` из списка `codex`, `claude`, `agy`, `opencode2` можно задать `args`. В этом примере только первый вызов передаёт Antigravity настройки чтения.
+An agent whose `executor` is `codex`, `claude`, `agy` or `opencode2` accepts `args`. In this example only the first call passes read settings to Antigravity.
 
 ```toml
 # autopilot.toml
@@ -265,7 +277,7 @@ version = 2
 [operations."review@1"]
 kind = "agent"
 executor = "agy"
-instruction = "Проверь документ и сообщи замечания."
+instruction = "Review the document and report the issues."
 args = ["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}']
 ```
 
@@ -283,17 +295,17 @@ uses = "review@1"
 args = []
 ```
 
-Сверьте `ap get operations review@1` и `ap plan --workflow review`. Без поля в узле действует список операции. Указанный список заменяет его целиком, `args = []` снимает все дополнительные аргументы. Модель и уровень сохраняются независимо. Правило действует и внутри вложенного графа. На самом вызове графа и других шагах без агента поле запрещено. В `[implementation]` оно задаёт список обоим встроенным авторам. У `git.candidate@1` оно заменяет список агента `integration.resolve` только для `Resolve`.
+Compare `ap get operations review@1` and `ap plan --workflow review`. Without the field in a node the list of the operation applies. A list in the node replaces it as a whole, and `args = []` removes all extra arguments. The model and the effort are kept independently. The rule also works inside a nested graph. The field is forbidden on the graph call itself and on other steps without an agent. In `[implementation]` it sets the list for both built-in authors. On `git.candidate@1` it replaces the list of the `integration.resolve` agent for `Resolve` only.
 
-Каждая строка даёт один аргумент, включая пустые строки, пробелы и повторы. Подстановок из входов, окружения или оболочки нет. При ответе, доработке и повторе действует закреплённый план. Список конкретной выдачи виден в `data.executor.args` у `ap inspect --run ID --attempt ATTEMPT_ID --json`. У Codex аргументы получает `exec` до `resume`, у OpenCode 2 только `run`.
+Each string is one argument, including empty strings, spaces and repeats. Nothing is substituted from inputs, the environment or the shell. The pinned plan applies to answers, repairs and retries. The list of a particular dispatch is in `data.executor.args` of `ap inspect --run ID --attempt ATTEMPT_ID --json`. For Codex `exec` gets the arguments before `resume`, for OpenCode 2 only `run` gets them.
 
-План проверяет каждое объявление, даже перекрытое. Запрещены NUL, отдельные `-` и `--`, ключи справки, версии и прямые конфликты с управлением моделью, протоколом, сеансом и рабочей папкой. Например, у Codex нельзя передать `--model`, `-mVALUE`, `--config`, `--trust` или отдельное слово `resume`. Проверка поэлементная, даже если строка задумана как значение другого ключа. Содержимое файлов и настроек Autopilot не разбирает. Поддержку остальных параметров и сочетаний определяет CLI при запуске.
+The plan checks every declaration, even an overridden one. NUL, a separate `-` or `--`, the help and version keys and direct conflicts with the control of the model, protocol, session and working directory are forbidden. For example, you cannot pass `--model`, `-mVALUE`, `--config`, `--trust` or the separate word `resume` to Codex. The check looks at each item, even if the string was meant as the value of another key. Autopilot does not parse the contents of files or settings. The CLI decides at the start whether it supports the other parameters and combinations.
 
-Используйте только доверенные аргументы. Они могут расширять полномочия агента и менять место его работы, включая удалённое исполнение. Не помещайте секреты в `args`. Они видны в TOML, плане, истории и списке процессов. У `agy` параметр `args = ["--dangerously-skip-permissions"]` автоматически одобряет все инструменты, включая запись файлов и запуск команд. Autopilot передаёт этот флаг и `--settings` только по явной настройке.
+Use only trusted arguments. They may widen the agent's permissions and change where it works, including remote execution. Do not put secrets in `args`. They are visible in the TOML, the plan, the history and the process list. For `agy`, `args = ["--dangerously-skip-permissions"]` approves every tool automatically, including file writes and commands. Autopilot passes this flag and `--settings` only when they are configured explicitly.
 
 #### Antigravity CLI
 
-Чтобы поручить шаг Antigravity, задайте `executor = "agy"`. Для запуска добавьте программу `agy` в PATH, заранее войдите в учётную запись и настройте разрешения в самом CLI. По умолчанию Autopilot не включает автоматическое одобрение действий. Модель в примере условная.
+To give a step to Antigravity set `executor = "agy"`. Before a run add the `agy` program to PATH, sign in and configure the permissions in the CLI itself. By default Autopilot does not turn on automatic approval of actions. The model in the example is a placeholder.
 
 ```toml
 # autopilot.toml
@@ -304,7 +316,7 @@ kind = "agent"
 executor = "agy"
 model = "gemini-3-pro"
 effort = "high"
-instruction = "Запиши назначение проекта одним предложением в outputs.summary."
+instruction = "Write the purpose of the project in one sentence to outputs.summary."
 outputs.summary = { type = "string" }
 ```
 
@@ -317,13 +329,13 @@ id = "describe"
 uses = "summary@1"
 ```
 
-Проверьте план командой `autopilot plan --workflow overview --json`. Команда `autopilot simulate --workflow overview --json` остановится в ожидании результата с кодом 3. Обе команды работают без установки `agy`.
+Check the plan with `autopilot plan --workflow overview --json`. `autopilot simulate --workflow overview --json` stops and waits for a result with code 3. Both commands work without `agy` installed.
 
-Каждая попытка выполняет один ход в [потоковом режиме Antigravity](https://antigravity.google/docs/cli/headless/) со встроенным сервером. Для ответа на вопрос или доработки Autopilot передаёт ID назначенной беседы через `--conversation`. Если беседа недоступна или CLI возвращает другой ID, попытка завершается отказом. Autopilot не отправляет задание повторно в новую беседу. Сверьте `requestedSession` и `session` в `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`.
+Each attempt makes one turn in the [streaming mode of Antigravity](https://antigravity.google/docs/cli/headless/) with its built-in server. For an answer to a question or a repair Autopilot passes the ID of the assigned conversation with `--conversation`. If the conversation is not available or the CLI returns another ID, the attempt fails. Autopilot does not send the assignment again to a new conversation. Compare `requestedSession` and `session` in `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`.
 
 #### OpenCode 2
 
-Добавьте команду `opencode2` в PATH и проверьте её через `opencode2 --version`. Заранее настройте доступ к модели и разрешения на действия в OpenCode. Для каждой попытки Autopilot запускает отдельный сервер на свободном локальном порту `127.0.0.1`. По умолчанию автоматическое одобрение действий не включается.
+Add the `opencode2` command to PATH and check it with `opencode2 --version`. Set up access to the model and the permissions for actions in OpenCode beforehand. For each attempt Autopilot starts a separate server on a free local port at `127.0.0.1`. Automatic approval of actions is off by default.
 
 ```toml
 # autopilot.toml
@@ -334,7 +346,7 @@ kind = "agent"
 executor = "opencode2"
 model = "acme/review"
 effort = "medium"
-instruction = "Проверь request.inputs.topic без правок и запиши вывод в outputs.text."
+instruction = "Review request.inputs.topic without editing and write the conclusion to outputs.text."
 inputs.topic = { type = "string" }
 outputs.text = { type = "string" }
 ```
@@ -346,44 +358,44 @@ version = 1
 [[nodes]]
 id = "docs"
 uses = "review@1"
-inputs.topic = { value = "Примеры в документации" }
+inputs.topic = { value = "Examples in the documentation" }
 
 [[nodes]]
 id = "logic"
 uses = "review@1"
 effort = "high"
-inputs.topic = { value = "Переходы состояния" }
+inputs.topic = { value = "State transitions" }
 ```
 
-Посмотрите выбор каждого узла через `autopilot plan --workflow opencode-review --json`. Без программы и учётных данных можно также выполнить `autopilot simulate --workflow opencode-review --json`. Она остановится в ожидании результата с кодом 3.
+See the choice for each node with `autopilot plan --workflow opencode-review --json`. Without the program and credentials you can also run `autopilot simulate --workflow opencode-review --json`. It stops and waits for a result with code 3.
 
-Условная модель `acme/review` наследуется обоими узлами. Вариант задавайте только в `effort`. Для него нужна модель в операции или узле. В TOML символ `#` запрещён в обоих полях. Адаптер сам добавит разделитель в аргумент `--model acme/review#high` для `logic`. Если оба поля пропущены, модель выбирает OpenCode.
+Both nodes inherit the placeholder model `acme/review`. Set the variant only in `effort`. It needs a model in the operation or the node. In TOML the `#` character is forbidden in both fields. The adapter adds the separator itself in the argument `--model acme/review#high` for `logic`. If both fields are left out, OpenCode chooses the model.
 
-Схема ответа передаётся в задании. После генерации Autopilot проверяет весь текст последнего шага как один объект JSON с полем `response`. У ответа со статусом `completed` обязательны `outputs`, даже если это пустой объект. При ошибке автоматического запроса на исправление нет.
+The reply schema is passed in the assignment. After generation Autopilot checks the whole text of the last step as one JSON object with the field `response`. A reply with the status `completed` has to have `outputs`, even if it is an empty object. If there is an error, no automatic request to correct it follows.
 
-До конца работы сохраняйте сессию и её рабочую папку. При продолжении после ответа владельца или для доработки Autopilot сверяет экспорт с ID сессии, каталогом и последним подтверждённым ходом узла. Если подтверждения нет, попытка останавливается до передачи задания. Причина и ID видны в `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`. Экспорт и отправка задания выполняются двумя вызовами CLI. Внешнее удаление или подмена сессии между вызовами остаются возможными.
+Keep the session and its working directory until the work ends. When Autopilot continues after an owner's answer or for a repair, it compares the export with the session ID, the directory and the last confirmed turn of the node. If there is no match, the attempt stops before the assignment is sent. The reason and the ID are in `autopilot inspect --run RUN_ID --attempt ATTEMPT_ID --json`. The export and the assignment are two CLI calls. A session can still be deleted or replaced from outside between them.
 
-### Срок программы
+### Program timeout
 
-| Параметр | Действие |
+| Parameter | Effect |
 | --- | --- |
-| `timeout = "10m"` в узле | Ограничивает каждый запуск программы с допуска, включая проверку CLI и паузу выдачи. Фазы видны в `timedPhases` |
-| `wait --timeout 10m` | Ограничивает ожидание одного наблюдателя |
-| `longRunningAfter = "45m"` | Только [уведомляет](#уведомления) |
+| `timeout = "10m"` in a node | Limits every start of a program from its admission, including the CLI check and a dispatch pause. The phases are in `timedPhases` |
+| `wait --timeout 10m` | Limits how long one observer waits |
+| `longRunningAfter = "45m"` | Only [notifies](#notifications) |
 
-Срок задаётся положительным целым без ведущих нулей с суффиксом `s`, `m` или `h`. По умолчанию срока нет. При `attempt_timeout` Autopilot останавливает группу попытки. Поздний успех остаётся в истории. Для повтора требуется решение владельца.
+A time is a positive integer without leading zeros and with the suffix `s`, `m` or `h`. By default there is no timeout. On `attempt_timeout` Autopilot stops the group of the attempt. A late success stays in the history. A retry needs the owner's decision.
 
-## Локальная очередь и входы
+## Local queue and inputs
 
-С `--workflow` команды `plan`, `simulate` и `run` относятся к прямому запуску. Без него — к очереди. У `add` этот флаг выбирает граф для задания.
+With `--workflow` the commands `plan`, `simulate` and `run` are about a direct run. Without it they are about the queue. For `add` this flag chooses the graph of a job.
 
-| Режим | Где выполняется | Как запустить |
+| Mode | Where it works | How to start |
 | --- | --- | --- |
-| Прямой | Корень проекта | `ap run --workflow checks` |
-| Очередь `local` по умолчанию | Своя папка на каждое поколение задания, даже внутри Git | `ap add --workflow checks`, затем `ap run` |
-| Очередь `git` | Отдельные деревья от закреплённой базы ветки | [Настроить Git](#очередь-локальной-ветки), затем `add` и `run` |
+| Direct | The project root | `ap run --workflow checks` |
+| A `local` queue, the default | Its own directory for each generation of a job, even inside Git | `ap add --workflow checks`, then `ap run` |
+| A `git` queue | Separate worktrees from the pinned base of the branch | [Set up Git](#local-branch-queue), then `add` and `run` |
 
-В [checks](../examples/checks) создайте две задачи. Вторая дождётся успеха первой. Чтобы разрешить независимую работу, опустите `--after J1`.
+Create two jobs in [checks](../examples/checks). The second one waits for the first to succeed. To let them work independently, leave out `--after J1`.
 
 ```sh
 ap add --workflow checks --dry-run
@@ -395,50 +407,50 @@ ap run
 ap inspect J2
 ```
 
-**Сначала проверьте предложение.** Укажите ключ из `ap available` или задайте ручное задание. Для ключа с пробелами и ведущим дефисом подойдёт `ap add --dry-run -- '-мой файл.txt'`. Для полного плана в том же вызове поставьте `--json` перед `--`. План может содержать входы и текст документов.
+**Check the proposal first.** Give a key from `ap available` or describe a manual job. For a key with spaces and a leading hyphen use `ap add --dry-run -- '-my file.txt'`. For the full plan in the same call put `--json` before `--`. The plan may contain inputs and the text of documents.
 
-Отдельный `add` заново проверяет очередь, состав и ревизии записей. Между вызовами они могут измениться. В CLI нет токена предпросмотра. В `watch` подтверждение относится к показанному предложению, включая исключённые записи при `--all`. Первый сохраняющий `add` закрепляет определения и сборку до закрытия.
+A separate `add` checks the queue, the contents and the record revisions again. They may change between the calls. The CLI has no preview token. In `watch` a confirmation belongs to the proposal on the screen, including the records that `--all` left out. The first `add` that writes pins the definitions and the build until the run is closed.
 
-**Сверьте результат по одному ответу.** В первой строке видны запись или предпросмотр, область и число заданий. Следом идут редакции и затронутые задания. В JSON сравните `data.change.before` с составом из таблицы. Сопоставляйте задания по `jobId`. Приоритет равен позиции в `jobs` с единицы, `order` задаёт порядок интеграции. Обязательные зависимости смотрите в `ap queue`.
+**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one, and `order` gives the integration order. For required dependencies see `ap queue`.
 
-| Команда | Состав в JSON | Что проверить |
+| Command | Contents in JSON | What to check |
 | --- | --- | --- |
-| `add --dry-run` | `data.plan.queue` | Предложенная редакция, входы плана и `data.plan.execution.queueWorkspace`. Записи нет |
-| `add` | `data.queue` | Новые ID, при замене новое `generation` того же задания. В `change.reused` перечислены прежние назначения в порядке явного выбора, включая подтверждённые архивом. Автоматические зависимости туда не входят |
-| `add --replace` с `data.request` | `data.queue` | Поколение и редакция прежние. `data.requestCreated` равно `true` при записи вопроса и `false` при повторном показе. Сверьте `request.replacement` с `change.replacement` |
-| `move` | `data.queue` | Найдите `data.change.jobId` в обоих списках. Позиции могут совпасть. После старта перенос приоритета сохраняет порядок интеграции |
-| `remove` | `data.queue` | Найдите снятый `data.change.jobId` в прежнем списке. История и внешние эффекты сохраняются |
+| `add --dry-run` | `data.plan.queue` | The proposed revision, the inputs of the plan and `data.plan.execution.queueWorkspace`. Nothing is written |
+| `add` | `data.queue` | New IDs, and on a replacement a new `generation` of the same job. `change.reused` lists the earlier assignments in the order you chose them, including those confirmed by the archive. Automatic dependencies are not listed there |
+| `add --replace` with `data.request` | `data.queue` | The generation and the revision stay the same. `data.requestCreated` is `true` when the question is written and `false` when it is shown again. Compare `request.replacement` with `change.replacement` |
+| `move` | `data.queue` | Find `data.change.jobId` in both lists. The positions may be equal. After the start a change of priority keeps the integration order |
+| `remove` | `data.queue` | Find the removed `data.change.jobId` in the earlier list. The history and external effects remain |
 
-Равные `revision` означают неизменный состав. Для повторной сверки используйте `ap queue` и `ap plan` с учётом возможной новой версии. При `version_conflict` проверьте очередь и предложение заново. При потере ответа на ручной `add` сначала найдите задание в очереди. Повтор создаст ещё одно задание.
+Equal `revision` values mean that the contents did not change. To check again use `ap queue` and `ap plan`, and allow for a new version. On `version_conflict` check the queue and the proposal once more. If the reply to a manual `add` was lost, look for the job in the queue first. A repeat creates one more job.
 
-**До старта** `data.started` равно `false`. Для непустой очереди понадобится `ap run`. После старта поле равно `true` даже без ведущего. При разрешённой выдаче работающий ведущий может сразу начать работу после записи. На паузе и после остановки выдача ждёт `resume` или явного продолжения при повторе агента.
+**Before the start** `data.started` is `false`. A queue that is not empty needs `ap run`. After the start the field is `true` even without a driver. If dispatch is permitted, a working driver may begin right after the write. During a pause and after a stop dispatch waits for `resume` or for an explicit continuation when an agent is retried.
 
-**Входы.** В [research](../examples/research) попробуйте `ap plan --workflow research --input 'text=Раз два'`. Укажите каждый вход один раз. Строка после первого `=` передаётся буквально, другие типы — одним JSON без повторных ключей. Значение должно пройти схемы всех читателей.
+**Inputs.** In [research](../examples/research) try `ap plan --workflow research --input 'text=One two'`. Give each input once. The string after the first `=` is passed literally, other types are passed as one JSON document without duplicate keys. The value has to match the schemas of all its readers.
 
 <details>
-<summary>Лимиты, рабочая папка и параллельность</summary>
+<summary>Limits, the working directory and parallel work</summary>
 
-- **Размер.** До 128 КиБ на значение, 8 МиБ на план и 127 вложенных массивов или объектов на порт. Считаются байты UTF-8 строки или компактного JSON. Для больших данных передавайте `artifact` по пути от корня.
-- **Рабочая папка.** В `local` проект целиком не копируется. Для `argv` путь программы вида `./bin/analyse` отсчитывается от корня проекта, остальные аргументы передаются буквально. Шаги одного задания используют общую папку.
-- **Параллельность.** `execution.maxParallel` по умолчанию равен 1. Для общего файла задайте в проекте `resources.report = 1`, у всех работающих с ним узлов — `resources = ["report"]`. Лимиты общие только внутри запуска.
+- **Size.** Up to 128 KiB per value, 8 MiB per plan and 127 nested arrays or objects per port. UTF-8 bytes of the string or of compact JSON are counted. For large data pass an `artifact` by its path from the root.
+- **Working directory.** In `local` the project is not copied as a whole. In `argv` a program path such as `./bin/analyse` is taken from the project root, the other arguments are passed literally. The steps of one job share a directory.
+- **Parallel work.** `execution.maxParallel` is 1 by default. For a shared file set `resources.report = 1` in the project and `resources = ["report"]` on every node that works with it. The limits are shared only inside one run.
 
 </details>
 
-**Порядок.** Повторяйте `--after` для нескольких зависимостей.
+**Order.** Repeat `--after` for several dependencies.
 
-| Действие | Команда |
+| Action | Command |
 | --- | --- |
-| Повысить приоритет подготовки | `ap move J2 --first` |
-| Снять ожидающую задачу без потребителей | `ap remove J2` |
-| Снять уже выданную задачу после остановки и сверки | `ap remove J2 --abandon` |
+| Raise the preparation priority | `ap move J2 --first` |
+| Remove a waiting job without consumers | `ap remove J2` |
+| Remove a dispatched job after a stop and a check | `ap remove J2 --abandon` |
 
-Принятую поставку и задачу с потребителями снять нельзя. Ключ снятого после выдачи задания занят до закрытия.
+An accepted delivery and a job with consumers cannot be removed. The key of a job removed after its dispatch stays taken until the run is closed.
 
-**Пустая очередь остаётся открытой.** Пополните её через `add`. До первого старта нужен `run`, после старта без ведущего — `resume --run ID`. Для окончательной отмены используйте `stop --abandon --run ID`.
+**An empty queue stays open.** Fill it with `add`. Before the first start it needs `run`, after the start without a driver it needs `resume --run ID`. To cancel for good use `stop --abandon --run ID`.
 
-## Источники и документы
+## Sources and documents
 
-В [documents](../examples/documents) программа копирует файл из `inbox`. Нужны Perl, JSON::PP и File::Copy.
+In [documents](../examples/documents) a program copies a file from `inbox`. It needs Perl, JSON::PP and File::Copy.
 
 ```sh
 ap available --source documents
@@ -449,12 +461,8 @@ ap run
 ap inspect J1 --json
 ```
 
-В `available` сначала проверьте препятствия и изменения, затем уже назначенные и свободные записи. Доступность относится к текущему источнику. Для пакета могут понадобиться `--with-deps` или совместимое назначение. В `ap available --json` поля `source`, `target` и `provenance` общие для `data.items`. У каждой записи есть `key` и `references`. Полная `revision` сохраняется и при проблеме, если хеш известен. При неизвестной ревизии назначенной записи нет и `changed`. Смотрите `problem`. Для `files` поле `path` содержит имя файла, `document.path` включает каталог.
-
-В ответе `inspect` в `data.artifacts` найдите `path`, `sizeBytes` и `sha256`. **Скопируйте нужный файл до `clean`.** Редактируйте свою копию. Изменение материала в хранилище может заблокировать согласование и продолжение.
-
 <details>
-<summary>Настроить источник в autopilot.toml и разобрать пропущенные записи</summary>
+<summary>Set up a source in autopilot.toml and sort out skipped records</summary>
 
 ```toml
 [sources.documents]
@@ -465,37 +473,37 @@ inputs.document = { from = "file" }
 inputs.label = { from = "path" }
 ```
 
-| Поле | Что получает шаг |
+| Field | What the step gets |
 | --- | --- |
-| `text` | Полный текст UTF-8 с исходными переносами строк |
-| `file` | Копию файла через порт `artifact` |
-| `path` | Для `files` имя файла с расширением, для `specs` путь от корня проекта |
+| `text` | The full UTF-8 text with its original line endings |
+| `file` | A copy of the file through an `artifact` port |
+| `path` | For `files` the file name with its extension, for `specs` the path from the project root |
 
-`files` читает только обычные файлы непосредственно в каталоге под корнем, без ссылок и `..`. Даже предпросмотр читает байты для SHA-256. При записи файлы читаются заново, включая незакоммиченные. Дальше запуск использует сохранённую версию.
+`files` reads only regular files directly in a directory under the root, without links or `..`. Even a preview reads the bytes for SHA-256. A write reads the files again, including uncommitted ones. After that the run uses the saved version.
 
-При нескольких источниках укажите `--source`. Для `add` нужен ключ источника, для `move`, `remove` и `--after` — ID задания из `queue`. Входы источника и ручные `--input` несовместимы. Смотрите `problem` в `available --json`. `--all` пропускает недоступные записи с объяснением в `data.change.excluded`. Явный выбор недоступного ключа отклоняет весь пакет.
+With several sources give `--source`. `add` needs a key of the source, while `move`, `remove` and `--after` need a job ID from `queue`. Source inputs and manual `--input` cannot be combined. See `problem` in `available --json`. `--all` skips unavailable records and explains why in `data.change.excluded`. Choosing an unavailable key explicitly rejects the whole batch.
 
 </details>
 
-### Снимок и замена
+### Snapshot and replacement
 
-До первой выдачи задания обновите вход из источника через `add КЛЮЧ --replace`. После выдачи замена доступна только для файла, обработка которого завершилась ошибкой в `local`. ID задания, граф и зависимости сохраняются.
+Before a job is first dispatched, update its input from the source with `add KEY --replace`. After dispatch a replacement is available only for a file whose processing failed in `local`. The job ID, the graph and the dependencies stay the same.
 
 <details>
-<summary>Заменить повреждённый PDF в примере drawings</summary>
+<summary>Replace the damaged PDF in the drawings example</summary>
 
-1. В [drawings](../examples/drawings) выполните `ap stop --run ID`. Проверьте `ap inspect J3 --run ID`, остановку программы и последствия. При неизвестном исходе, необратимом эффекте или действующем разрешении на повтор замена недоступна.
-2. Исправьте `inbox/section.pdf`. Проверьте `ap add section.pdf --replace --dry-run`, затем выполните `ap add section.pdf --replace`.
-3. Если старта точно не было, замена возможна сразу. При вопросе `replace-assignment` сверьте старую редакцию через `ap show Q --run ID`. Согласие владельца разрешает только отзыв этого поколения. После согласия **ещё раз выполните `ap add section.pdf --replace`**. При замене новые входы проверяются заново. Ранний `resume` отменит отзыв.
-4. Сверьте поколение в очереди и выполните `ap resume --run ID`. У нового поколения своя папка. Старая история доступна по ID попытки.
+1. In [drawings](../examples/drawings) run `ap stop --run ID`. Check `ap inspect J3 --run ID`, that the program has stopped and what it left behind. If the outcome is unknown, an effect is irreversible or a permission to retry is in force, a replacement is not available.
+2. Fix `inbox/section.pdf`. Check `ap add section.pdf --replace --dry-run`, then run `ap add section.pdf --replace`.
+3. If the program certainly did not start, the replacement happens at once. If you get a `replace-assignment` question, check the old version with `ap show Q --run ID`. The owner's consent permits only the withdrawal of this generation. After the consent **run `ap add section.pdf --replace` once more**. The replacement checks the new inputs again. An early `resume` cancels the withdrawal.
+4. Check the generation in the queue and run `ap resume --run ID`. The new generation has its own directory. The old history is available by attempt ID.
 
 </details>
 
-## Очередь локальной ветки
+## Local branch queue
 
-В корне Git-проекта на локальной ветке задайте `queueWorkspace = "git"` в `[execution]` и команду полной проверки `verify` в `[git]`. Зафиксируйте файлы проекта и права запуска скриптов. Первый сохраняющий `add` закрепляет исходный коммит. Смена ветки выбирает другую очередь.
+In the root of a Git project on a local branch set `queueWorkspace = "git"` in `[execution]` and the full check command `verify` in `[git]`. Commit the project files and the execute permissions of the scripts. The first `add` that writes pins the source commit. Switching the branch selects another queue.
 
-Для пробы без моделей создайте отдельный репозиторий по инструкции [`ap get examples generate`](../examples/generate). До коммита сделайте `tools/generate` и `tools/check` исполняемыми.
+To try it without models, create a separate repository as described in [`ap get examples generate`](../examples/generate). Make `tools/generate` and `tools/check` executable before the commit.
 
 ```sh
 ap add --workflow generate --dry-run
@@ -505,51 +513,51 @@ ap run
 ap status --json
 ```
 
-В принятом коммите появится `result.txt`. [Вариант review](../examples/generate/workflows/review.toml) запрашивает ваше согласие перед приёмкой.
+The accepted commit has a `result.txt`. The [review variant](../examples/generate/workflows/review.toml) asks for your consent before acceptance.
 
-### Результат запуска
+### Run result
 
-**Рабочая ветка остаётся прежней.** Коммиты удерживаются служебными ссылками до `clean`. Выполните предложенный `diff` в `repository` и сверьте обе версии.
+**The working branch stays as it was.** Service references hold the commits until `clean`. Run the suggested `diff` in `repository` and compare both versions.
 
-| Что сравнить | Команда | Поле |
+| What to compare | Command | Field |
 | --- | --- | --- |
-| Вклад задания | `ap inspect J1 --run ID --json` | `data.delivery` |
-| Всю серию от исходной базы | `ap status --run ID --json` | `data.gitResult` |
+| The contribution of a job | `ap inspect J1 --run ID --json` | `data.delivery` |
+| The whole series from its base | `ap status --run ID --json` | `data.gitResult` |
 
-До первой приёмки `resultSha` пуст. При отказе или отмене принятые изменения сохраняются. Сверьте `complete` и `partial`. **До очистки сохраните нужный `resultSha` своей веткой.**
+Until the first acceptance `resultSha` is empty. After a failure or a cancellation the accepted changes remain. Check `complete` and `partial`. **Before a cleanup save the `resultSha` you need as a branch of your own.**
 
 ```sh
-git branch ИМЯ ИТОГОВЫЙ_SHA
+git branch NAME FINAL_SHA
 ```
 
-Чтобы применить его, проверьте `git branch --show-current`, `git rev-parse HEAD` и `git status --short`. На выбранной чистой ветке выполните `git merge --ff-only ИТОГОВЫЙ_SHA`. При расхождении историй отдельно проверьте совмещение с новой базой.
+To apply it, check `git branch --show-current`, `git rev-parse HEAD` and `git status --short`. On the chosen clean branch run `git merge --ff-only FINAL_SHA`. If the histories have diverged, check separately how it combines with the new base.
 
-Если после приёмки упал экспорт, сохраните SHA, проверьте последствия через `inspect` и запросите повтор экспортёра через `resume` и `inbox`. Принятый коммит сохраняется.
+If an export failed after the acceptance, save the SHA, check the consequences with `inspect` and ask to repeat the exporter through `resume` and `inbox`. The accepted commit remains.
 
-### Подключение к графу
+### Connecting to a graph
 
-После последней правки вызовите `git-delivery` или задайте его [четыре шага явно](../examples/generate/workflows/review.toml). Для шагов, меняющих одно дерево, укажите порядок. Завершите проверки с возвратом к автору до следующей правки дерева.
+After the last edit call `git-delivery` or write its [four steps explicitly](../examples/generate/workflows/review.toml). Give an order to the steps that change the same tree. Finish the checks that return work to the author before the next edit of the tree.
 
 ```text
-snapshot → проверки снимка → verify → candidate → согласования → deliver
+snapshot → snapshot checks → verify → candidate → approvals → deliver
 ```
 
 <details>
-<summary>Проверки проекта, лимиты доработок, конфликты и аудит</summary>
+<summary>Project checks, repair limits, conflicts and audits</summary>
 
-- Автор меняет файлы, оставляя HEAD и индекс прежними. В `git.prepare` создавайте только игнорируемые результаты. `git.verify` обязателен и повторяется на коммите кандидата.
-- [page](../examples/page/workflows/page.toml) проверяет язык HTML на копии `snapshot.tree`. В [implement-heavy](../examples/development/workflows/implement-heavy.toml) две рецензии снимка и аудит кандидата. Сначала замените команды подготовки и проверки на свои.
-- Для автоматической доработки укажите `maxRepairs` последнему безусловному автору `agent` или `external` перед снимком. Доработка автора расходует его лимит и общий `git.maxRepairs`, разрешение конфликта — только общий. По умолчанию общий лимит равен нулю.
-- При конфликте без `integration.resolve` исправьте файлы в указанном дереве интеграции без коммита. Затем рассмотрите `recheck-integration`. Новая пара коммитов требует повторных проверок и согласований.
-- После старта `move` меняет приоритет подготовки. Порядок интеграции уже закреплён, новые поставки идут в конец. `[[milestones]]` с `every = 4` и `workflow = "audit"` задержит следующую группу до успеха аудита. Выданное Git-задание заменить нельзя.
+- The author changes files and leaves HEAD and the index alone. In `git.prepare` create only ignored results. `git.verify` is required and runs again on the candidate commit.
+- [page](../examples/page/workflows/page.toml) checks the language of the HTML on a copy of `snapshot.tree`. [implement-heavy](../examples/development/workflows/implement-heavy.toml) has two reviews of the snapshot and an audit of the candidate. First replace the preparation and check commands with your own.
+- For automatic repairs set `maxRepairs` on the last unconditional `agent` or `external` author before the snapshot. A repair by the author spends its own limit and the shared `git.maxRepairs`, resolving a conflict spends only the shared one. The shared limit is zero by default.
+- If there is a conflict and no `integration.resolve`, fix the files in the given integration tree without a commit. Then consider `recheck-integration`. A new pair of commits needs new checks and approvals.
+- After the start `move` changes the preparation priority. The integration order is already pinned, and new deliveries go to the end. `[[milestones]]` with `every = 4` and `workflow = "audit"` holds the next group until the audit succeeds. A dispatched Git job cannot be replaced.
 
 </details>
 
-### Приёмка результата
+### Accepting a result
 
-[Минимальный проект implement](../examples/implement/autopilot.toml) использует Codex и встроенный граф. [Пример publish](../examples/specs) работает без модели. В обоих источник `specs` передаёт `path` в обязательный шаг подготовки. Для простого чтения в `local` используйте `text` или `file`.
+The [minimal implement project](../examples/implement/autopilot.toml) uses Codex and a built-in graph. The [publish example](../examples/specs) works without a model. In both of them the `specs` source passes `path` to a required preparation step. For plain reading in `local` use `text` or `file`.
 
-Спека — задание в Markdown с шапкой TOML. Пример для `spec/actual/010-label.md` в UTF-8 без BOM, начиная с первой строки.
+A spec is an assignment in Markdown with a TOML header. This is an example for `spec/actual/010-label.md`, in UTF-8 without a BOM, starting from the first line.
 
 ```markdown
 +++
@@ -558,13 +566,13 @@ depends = []
 ownerCriteria = [2]
 +++
 
-# 010. Название продукта
+# 010. Product name
 
-1. В label.txt записана строка Autopilot.
-2. Владелец подтверждает написание названия.
+1. label.txt holds the line Autopilot.
+2. The owner confirms the spelling of the name.
 ```
 
-В шапке обязательны только три указанных поля. Другие ключи запрещены. В `depends` перечислите уникальные полные ID, в `ownerCriteria` — уникальные положительные номера пунктов. Пустые списки задавайте явно. Номер файла порядок не задаёт.
+The header has exactly these three required fields. Other keys are forbidden. List unique full IDs in `depends` and unique positive item numbers in `ownerCriteria`. Write empty lists explicitly. The file number does not set an order.
 
 ```sh
 ap available
@@ -574,12 +582,12 @@ ap plan
 ap run
 ```
 
-`--with-deps` включает недостающих предшественников. Для поставки нужен успех их заданий с принятыми коммитами. При отсутствии назначения засчитывается завершённая пара из закреплённой базы. Сверьте `available` до записи.
+`--with-deps` includes the missing predecessors. A delivery needs their jobs to succeed with accepted commits. If there is no assignment, a finished pair from the pinned base counts. Check `available` before the write.
 
-**При внешней сдаче** перенесите только выданную спеку в `spec/archive/`. Сохраните имя, байты и режим. В архиве создайте `010-label-log.md` с `format = 1`, `state = "completed"`, доказательствами по пунктам и итогом общей проверки.
+**For an external handover** move only the assigned spec to `spec/archive/`. Keep its name, bytes and mode. In the archive create `010-label-log.md` with `format = 1`, `state = "completed"`, evidence for each item and the result of the overall check.
 
 <details>
-<summary>Пример лога для 010-label.md</summary>
+<summary>An example log for 010-label.md</summary>
 
 ```markdown
 +++
@@ -587,135 +595,135 @@ format = 1
 state = "completed"
 +++
 
-1. grep -Fxq Autopilot label.txt прошёл.
-2. Написание проверит владелец на кандидате.
+1. grep -Fxq Autopilot label.txt passed.
+2. The owner checks the spelling on the candidate.
 
-Общая проверка проекта прошла.
+The overall project check passed.
 ```
 
 </details>
 
-`completed` в кандидате означает готовность автора. При непустом `ownerCriteria` после проверок графа появится отдельный вопрос `accept-criteria`. Через `ap show Q` откройте оба документа именно этого коммита, сверьте номера и оба SHA. Содержание Markdown оценивает человек.
+`completed` in a candidate means that the author is done. If `ownerCriteria` is not empty, a separate `accept-criteria` question appears after the checks of the graph. With `ap show Q` open both documents of exactly this commit and compare the numbers and both SHAs. A person judges the Markdown.
 
 <details>
-<summary>Имена, ручная работа и продолжение переноса</summary>
+<summary>Names, manual work and continuing a move</summary>
 
-- Сканируются сам каталог и соседний `archive` без подкаталогов. ID — три цифры с необязательной строчной латинской буквой либо восемь строчных латинских букв и цифр с минимум одной буквой. Точный ID важнее префикса. Префикс, имя или путь должны быть однозначны.
-- Для ручной работы оставьте пару в `actual` со статусом `working` или `awaiting-owner`. После приёмки перенесите в `archive` с `completed`. Архивные `deferred` и `rejected` зависимость не закрывают.
-- При продолжении `inputs.spec` сохраняет исходный путь. Найдите единственный оригинал в `actual` или `archive`. Завершите перенос без дубликатов, правок соседних документов и черновиков. Переписку оставьте в запуске.
-- В Git сверяются коммит, индекс, байты и режим. При расхождении проверьте преобразования checkout. Исправленная постановка после выдачи требует новой очереди от нового коммита. Старые документы автоматически не мигрируют.
+- Only the directory itself and the neighbouring `archive` are scanned, without subdirectories. An ID is three digits with an optional lowercase Latin letter, or eight lowercase Latin letters and digits with at least one letter. An exact ID wins over a prefix. A prefix, a name or a path has to be unambiguous.
+- For manual work leave the pair in `actual` with the state `working` or `awaiting-owner`. After acceptance move it to `archive` with `completed`. Archived `deferred` and `rejected` do not satisfy a dependency.
+- On a continuation `inputs.spec` keeps the original path. Find the only original in `actual` or `archive`. Finish the move without duplicates and without editing neighbouring documents or drafts. Leave the conversation in the run.
+- In Git the commit, the index, the bytes and the mode are compared. If they differ, check the checkout conversions. An assignment corrected after dispatch needs a new queue from a new commit. Old documents are not migrated automatically.
 
 </details>
 
-## Наблюдение и продолжение
+## Watching and continuing
 
-Найдите запуск через `ap history` в исходной папке. Ведущий процесс выдаёт работу. Им может стать `run`, `resume` или клиент, подтвердивший `retry`. Читать по ID можно из любой папки с тем же хранилищем. Управляйте из `workspace` запуска.
+Find the run with `ap history` in its original directory. The driver process dispatches work. `run`, `resume` or a client that confirmed a `retry` can become the driver. You can read by ID from any directory with the same storage. Control the run from its `workspace`.
 
-| Что выяснить | Команда |
+| What to find out | Command |
 | --- | --- |
-| Что работает и почему ждёт | `ap status --run ID` или `ap watch --run ID` |
-| Какие задания и зависимости есть в проекте | `ap queue` |
-| Что получилось у задания | `ap inspect J1 --run ID` |
-| Что сделал шаг | `ap inspect J1/words --run ID`, затем `ap logs J1/words --run ID --tail 20` |
-| Что случилось с конкретной попыткой | `ap inspect --run ID --attempt A --json` |
-| Что происходит сейчас | `ap logs --run ID --attempt A --follow` |
-| В каком порядке пришли события | `ap events --run ID --timeline` |
-| Когда нужно вмешаться | `ap wait --run ID` |
-| Закрылся ли запуск за 10 минут | `ap wait --run ID --for completed --timeout 10m` |
+| What is working and why something waits | `ap status --run ID` or `ap watch --run ID` |
+| Which jobs and dependencies the project has | `ap queue` |
+| What a job produced | `ap inspect J1 --run ID` |
+| What a step did | `ap inspect J1/words --run ID`, then `ap logs J1/words --run ID --tail 20` |
+| What happened to one attempt | `ap inspect --run ID --attempt A --json` |
+| What is happening now | `ap logs --run ID --attempt A --follow` |
+| In which order events came | `ap events --run ID --timeline` |
+| When you are needed | `ap wait --run ID` |
+| Whether the run closes within 10 minutes | `ap wait --run ID --for completed --timeout 10m` |
 
-Вместо `A` возьмите `attemptId` из `executors` или `attemptIds` в деталях шага. Для прямого `checks` используйте ID задачи `1` или имя шага `format`. `wait` сам работу не продолжает. Без срока `--for completed` может ждать и после паузы или отказа.
+For `A` take an `attemptId` from `executors` or `attemptIds` in the step details. For a direct `checks` use the job ID `1` or the step name `format`. `wait` itself does not continue the work. Without a timeout `--for completed` may also wait after a pause or a failure.
 
-Начните с `ap status --run ID --json`. Код 0 означает успешное чтение. Итог запуска даёт `data.state`. Для каждой проблемы в `data.attention` откройте запрос через `show` или шаг через `inspect`. При нескольких запросах начните с `inbox`. В `nextRead` лежат аргументы для чтения. Перед действием из `nextStep` прочитайте `resolution` и получите поручение владельца.
+Begin with `ap status --run ID --json`. Code 0 means that the reading succeeded. The result of the run is in `data.state`. For each problem in `data.attention` open the request with `show` or the step with `inspect`. If there are several requests, begin with `inbox`. `nextRead` holds the arguments for reading. Before you act on `nextStep`, read `resolution` and get the owner's instruction.
 
-У `inspect` поле `result` относится к выбранному заданию или шагу. В `nodes` видны версии, проверки и список `attemptIds` по порядку выдачи. Если шаг называется `1`, то в прямом графе `inspect 1` показывает итог запуска и полный результат шага в `nodes["1"].state`. Входы, сохранённые потоки и решение движка смотрите через `--attempt`. У агента stderr скрыт.
+In `inspect` the `result` field belongs to the chosen job or step. `nodes` shows revisions, checks and the list of `attemptIds` in the order of dispatch. If a step is called `1`, then in a direct graph `inspect 1` shows the outcome of the run, and the full result of the step is in `nodes["1"].state`. For the inputs, the saved streams and the engine decision use `--attempt`. The stderr of an agent is hidden.
 
-Сопоставьте `attention[].kind`, `outcome` исполнителя и код процесса `exitCode`. Код 0 возможен при отклонённом результате. Предел `repairLimit.limit` действует для автора (`scope=author`) или всего Git-задания (`scope=git`). Доработка ещё не выдана. Смотрите замечания в `inspect` шага, а по `rejectedAttemptId` — прежнюю редакцию.
+Compare `attention[].kind`, the executor's `outcome` and the process `exitCode`. Code 0 is possible with a rejected result. The limit `repairLimit.limit` applies to the author (`scope=author`) or to the whole Git job (`scope=git`). The repair has not been dispatched yet. See the issues in `inspect` of the step, and use `rejectedAttemptId` for the earlier version.
 
-Например, из сохранённого полного отчёта `ap run --json > run.json` можно выбрать те же поля через jq.
+For example, you can pick the same fields from a saved full report `ap run --json > run.json` with jq.
 
 ```sh
 jq '.data.status | {runId, state, steps: .counts.steps, attention, nextRead, resolution, nextStep}' run.json
 ```
 
-### Ответ владельца
+### The owner's answer
 
-1. Откройте `ap inbox --run ID`, затем `ap show Q --run ID` для нужного `requestId`. Сверьте вопрос, предмет и редакцию.
-2. Для `question` передайте дословный ответ через `ap answer Q --run ID --file -` до Ctrl+D. Для `approval` передайте явное решение владельца через `ap answer Q --run ID --approve` или `--reject`. Исполнитель видит ответ. Не передавайте секреты.
-3. `accepted` подтверждает запись. Сначала разберите `remainingRequests`, даже при `needsResume=true`. Запишите одобренные [замены](#снимок-и-замена). Проверьте препятствия в `status`, затем при необходимости выполните `ap resume --run ID`.
+1. Open `ap inbox --run ID`, then `ap show Q --run ID` for the `requestId` you need. Check the question, the subject and the version.
+2. For a `question` pass the exact answer with `ap answer Q --run ID --file -` up to Ctrl+D. For an `approval` pass the owner's explicit decision with `ap answer Q --run ID --approve` or `--reject`. The executor sees the answer. Do not pass secrets.
+3. `accepted` confirms the write. First deal with `remainingRequests`, even if `needsResume=true`. Write the approved [replacements](#snapshot-and-replacement). Check the obstacles in `status`, then run `ap resume --run ID` if needed.
 
-**Раннее согласование.** В [примере с двумя авторами](../scenarios/approval/workflows/early.toml) C сверяет статью A с таблицей Z. После C открывается вопрос P и одновременно запускается проверка таблицы D. Если D возвращает Z, результат C снимается. Открытый вопрос сразу закрывается без ответа, уже данное согласие теряет силу. После успешной перепроверки нужен новый `requestId` даже при прежней `revision`. Новая попытка автора меняет редакцию даже при совпадении текста.
+**Early approval.** In the [example with two authors](../scenarios/approval/workflows/early.toml) C compares article A with table Z. After C the question P opens, and at the same time the check D of the table starts. If D returns Z, the result of C is dropped. An open question closes at once without an answer, and a consent already given loses its force. After a successful recheck a new `requestId` is needed even if the `revision` is the same. A new attempt of the author changes the version even if the text is identical.
 
-Если нужен один просмотр после проверки таблицы, задайте для P `after = ["D"]`. При раннем согласовании публикация E может получить допуск до отказа D. Отзыв снимает резерв до допуска. Уже допущенная публикация может завершиться, её квитанция относится к исходной статье. Сам отзыв не запускает публикацию повторно. Сверьте внешний результат, прежде чем решать, как публиковать изменения.
+If you want to look only once after the table is checked, set `after = ["D"]` for P. With an early approval the publication E may be admitted before D refuses. A withdrawal releases the reservation before admission. A publication that has already been admitted may finish, and its receipt belongs to the original article. The withdrawal itself does not start the publication again. Check the external result before you decide how to publish the changes.
 
-В `watch` закрытая карточка остаётся на экране. Дочитайте прежнюю редакцию. Когда появится ID нового вопроса этого шага, нажмите `?`, сверьте версию и примите отдельное решение. По закрытому ID `show` возвращает `stale_request` с кодом 2. История шага доступна через Enter на графе, вся хронология — через `ap events --run ID --timeline`. Ответ остаётся в истории даже после утраты силы.
+In `watch` a closed card stays on the screen. Finish reading the earlier version. When the ID of a new question of this step appears, press `?`, check the version and make a separate decision. For a closed ID `show` returns `stale_request` with code 2. The history of the step is available with Enter on the graph, the whole timeline with `ap events --run ID --timeline`. An answer stays in the history even after it has lost its force.
 
-Если программа вернула `blocked`, при восстановлении тех же входов вопрос появится заново. При изменении входов диалог остановится. Проверьте обе версии в `inspect`, сверьте последствия и при необходимости выполните `ap stop --abandon --run ID` и начните новый запуск. Команда `resume` не переносит ответ на другую редакцию.
+If a program returned `blocked`, the question appears again once the same inputs are restored. If the dialogue inputs have changed, the dialogue stops. Check both versions in `inspect`, check the consequences and, if needed, run `ap stop --abandon --run ID` and begin a new run. `resume` does not carry an answer over to another version.
 
-| Управление | Последствия |
+| Control | Effect |
 | --- | --- |
-| `ap pause --run ID` | Новые действия ждут, допущенные могут закончить работу |
-| `ap stop --run ID` | Останавливает исполнителей, сохраняет возможность продолжить |
-| `ap resume --run ID` | Сверяет исходы, снимает паузу, может запустить работу и открыть новый вопрос после отказа |
-| `ap stop --abandon --run ID` | **Окончательная отмена.** Правки и вопросы закрываются сразу. Код 4 после освобождения ресурсов. История и внешние эффекты сохраняются |
+| `ap pause --run ID` | New actions wait, admitted ones may finish |
+| `ap stop --run ID` | Stops the executors and keeps the chance to continue |
+| `ap resume --run ID` | Reconciles outcomes, ends the pause, may start work and open a new question after a failure |
+| `ap stop --abandon --run ID` | **Cancels for good.** Changes and questions close at once. Code 4 once the resources are released. The history and external effects remain |
 
-Когда `ap run`, `ap resume` или `ap retry` становится ведущим, в интерактивном терминале открывается экран. Нажмите **`q` для работы в фоне**. Команда вернёт терминал с кодом 0 и подскажет `ap watch --run ID`. Окно можно закрыть. Этот код подтверждает переход в фон. Итог запуска смотрите через `ap status --run ID` или `ap wait --run ID --for completed`.
+When `ap run`, `ap resume` or `ap retry` becomes the driver in an interactive terminal, a screen opens. Press **`q` to work in the background**. The command gives the terminal back with code 0 and suggests `ap watch --run ID`. You can close the window. This code only confirms the move to the background. For the result of the run see `ap status --run ID` or `ap wait --run ID --for completed`.
 
-В фоне тот же ведущий продолжает работу, в том числе ждёт ответа или снятия паузы. Из корня проекта откройте `ap watch --run ID`, чтобы ответить через `?` или продолжить после паузы через `p`. Для остановки выполните `ap stop --run ID`. Если ведущий уже работает, повторный `resume` возвращает сводку. Вне TTY и с `--json` команды работают без экрана и возвращают результат как обычно.
+In the background the same driver goes on, and it also waits for an answer or for the end of a pause. From the project root open `ap watch --run ID` to answer with `?` or to continue after a pause with `p`. To stop it run `ap stop --run ID`. If a driver is already working, a repeated `resume` returns a summary. Outside a TTY and with `--json` the commands work without a screen and return the result as usual.
 
-**Ctrl+C на экране ведущего выполняет stop**, как SIGHUP и SIGTERM. У наблюдателя и в команде wait Ctrl+C закрывает просмотр. Кто управляет запуском, видно внизу экрана: у ведущего там `Ctrl+C Стоп` и `q В фон`, у наблюдателя — `q Выход`. После подтверждения повтора в watch подсказки сменятся, теперь запуском управляете вы.
+**Ctrl+C on the driver's screen performs stop**, and so do SIGHUP and SIGTERM. For an observer and in `wait`, Ctrl+C closes the view. The bottom of the screen shows who controls the run: the driver has `Ctrl+C Stop` and `q Detach`, an observer has `q Quit`. After you confirm a retry in `watch`, the hints change, because you now control the run.
 
-После остановки с неизвестным исходом проверьте, что исполнитель успел изменить. Одобрение разрешает один повтор. Если запуск по-прежнему остановлен, для продолжения после сверки выполните `ap resume --run ID`.
+After a stop with an unknown outcome check what the executor managed to change. An approval permits one retry. If the run is still stopped, run `ap resume --run ID` after the check to continue.
 
-**Экран показывает ход работы, подробности остаются в CLI.** Он состоит из трёх уровней: очередь, граф задачи и сессия шага. `Enter` или `→` открывает следующий уровень, `Esc` или `←` возвращает. Прямой запуск начинается сразу с графа.
+**The screen shows progress, the details stay in the CLI.** It has three levels: the queue, the graph of a job and the session of a step. `Enter` or `→` opens the next level, `Esc` or `←` goes back. A direct run starts with the graph.
 
-- **Очередь.** Слева состояние задачи и ID её спеки, затем пройденные шаги, время с начала работы и текущий шаг или причина ожидания. Под списком — последнее сообщение исполнителя, замечания проверки или вопрос выбранной задачи и оставшийся путь. Пока вы не выбрали строку сами, курсор указывает на вопрос, ошибку или активную задачу.
-- **Граф.** Шаги одной задачи, исполнители и время. Под графом описание выбранного шага и его последние новости.
-- **Вопрос.** `?` открывает его с любого уровня. Прочитайте материал и версию, затем нажмите `Enter` для ответа, `a` для одобрения или `r` для отказа.
+- **Queue.** On the left are the state of a job and the ID of its spec, then the finished steps, the time since the work began and the current step or the reason for waiting. Below the list are the last message of the executor, the issues of a check or the question of the selected job, and the remaining path. Until you choose a line yourself, the cursor points to a question, an error or the active job.
+- **Graph.** The steps of one job, the executors and the time. Below the graph are the description of the selected step and its latest news.
+- **Question.** `?` opens it from any level. Read the material and the version, then press `Enter` to answer, `a` to approve or `r` to reject.
 
-Толстая черта на шкале — пройденное и текущее, тонкая — оставшееся. Команды, входы и условия смотрите в `ap plan`, коммиты, каталоги и попытки — в `ap status` и `ap inspect`.
+The thick line on the scale is what is done and current, the thin one is what remains. For commands, inputs and conditions see `ap plan`, for commits, directories and attempts see `ap status` and `ap inspect`.
 
-На графе нажмите `Enter` на шаге, чтобы открыть сессию. Если активный исполнитель не пишет больше минуты, рядом с его именем появится «молчит» и время. Между сообщениями агента видна сводка действий и число ошибок. Один вызов и его результат с тем же ID учитываются вместе. При пропусках в ленте счётчики относятся к видимой части. Чтения считаются по вызовам, даже если агент несколько раз открывал один файл.
+On the graph press `Enter` on a step to open its session. If an active executor writes nothing for more than a minute, "silent for" and the time appear next to its name. Between the messages of an agent you see a summary of its actions and the number of errors. A call and its result with the same ID count as one. If the feed has gaps, the counters cover the visible part. File reads are counted by calls, even if the agent opened one file several times.
 
-Нажмите `Enter` в сессии агента, чтобы увидеть отдельные вызовы, их ID, результаты и полный текст сообщений в пределах ленты. Повторное нажатие возвращает сводку. В кратком виде оболочка и простые начальные присваивания скрыты. Например, для `/bin/zsh -lc 'export MODE=test; ./tools/check'` видно `$ ./tools/check`. В `ap logs` эти сокращения не применяются.
+Press `Enter` in the session of an agent to see single calls, their IDs, the results and the full text of the messages within the feed. Press it again to return to the summary. The short view hides the shell and simple assignments at the start. For example, `/bin/zsh -lc 'export MODE=test; ./tools/check'` is shown as `$ ./tools/check`. `ap logs` does not shorten anything.
 
 <details>
-<summary>Все клавиши терминала</summary>
+<summary>All terminal keys</summary>
 
-| Режим | Клавиши | Действие |
+| Mode | Keys | Action |
 | --- | --- | --- |
-| Просмотр | `↑↓` | Выбрать задачу или шаг, прокрутить текст |
-| Просмотр | `Enter` | Открыть граф задачи, затем сессию шага. На группе — свернуть или раскрыть. Также → |
-| Просмотр | `Esc` | Вернуться на уровень выше, отменить ввод. Также ← |
-| Просмотр | `g` | Перейти к активному шагу и следить за ним |
-| Просмотр | `?` | Открыть вопрос, повторно — следующий |
-| Просмотр | `Enter` | В сессии агента показать или скрыть отдельные вызовы |
-| Просмотр | `[ ]` | В сессии выбрать соседнюю попытку |
-| Просмотр | `G` | В сессии вернуться к концу последней попытки |
-| Просмотр | `h` | Открыть справку |
-| Управление из проекта | `Enter` | На вопросе ввести ответ и отправить его |
-| Управление из проекта | `a` | Одобрить показанную версию. Enter подтверждает |
-| Управление из проекта | `r` | Отклонить показанную версию. Enter подтверждает |
-| Управление из проекта | `p` | Приостановить или продолжить выдачу новых шагов |
-| Управление из проекта | `R` | На графе повторить упавшего агента. Enter подтверждает |
-| Управление из проекта | `:` | Ввести команду очереди или ответ из файла |
-| Команды | `:add 010` | Предпросмотр добавления, возможна немедленная выдача |
-| Команды | `y` | Записать добавление после предпросмотра |
-| Команды | `:move J2 --first` | Повысить приоритет подготовки |
-| Команды | `:remove J2` | Снять задачу без потребителей |
-| Команды | `:answer ID --file ПУТЬ` | Ответить на открытый вопрос из файла |
-| Ведущий | `Ctrl+C` | Остановить с возможностью resume |
-| Ведущий | `q` | Продолжить в фоне и освободить терминал. Вернуться к просмотру через ap watch |
-| Наблюдатель | `q` | Закрыть просмотр. Ctrl+C у наблюдателя также оставляет работу активной |
+| View | `↑↓` | Select a job or a step, scroll the text |
+| View | `Enter` | Open the graph of a job, then the session of a step. On a group, collapse or expand it. Also → |
+| View | `Esc` | Go one level up, cancel the input. Also ← |
+| View | `g` | Go to the active step and follow it |
+| View | `?` | Open the question, again for the next one |
+| View | `Enter` | In an agent session show or hide single calls |
+| View | `[ ]` | In a session choose a neighbouring attempt |
+| View | `G` | In a session return to the end of the last attempt |
+| View | `h` | Open the help |
+| Control from the project | `Enter` | On a question type an answer and send it |
+| Control from the project | `a` | Approve the version shown. Enter confirms |
+| Control from the project | `r` | Reject the version shown. Enter confirms |
+| Control from the project | `p` | Suspend or continue the dispatch of new steps |
+| Control from the project | `R` | On the graph retry a failed agent. Enter confirms |
+| Control from the project | `:` | Enter a queue command or an answer from a file |
+| Commands | `:add 010` | Preview an addition, jobs may be dispatched at once |
+| Commands | `y` | Write the addition after the preview |
+| Commands | `:move J2 --first` | Raise the preparation priority |
+| Commands | `:remove J2` | Remove a job without consumers |
+| Commands | `:answer ID --file PATH` | Answer an open question from a file |
+| Driver | `Ctrl+C` | Stop with a chance to resume |
+| Driver | `q` | Continue in the background and free the terminal. Return to the view with ap watch |
+| Observer | `q` | Close the view. For an observer Ctrl+C also leaves the work active |
 
-Лента сессии хранит до 1024 записей и 128 КиБ текста. Возможны пропуски. `??:??` означает неизвестное время. Для разбора откройте `logs` или `inspect`. Вне TTY и при `TERM=dumb` используется текст, `NO_COLOR=1` отключает цвет.
+The session feed keeps up to 1024 records and 128 KiB of text. Gaps are possible. `??:??` means that the time is unknown. To investigate open `logs` or `inspect`. Outside a TTY and with `TERM=dumb` text is used, and `NO_COLOR=1` turns colour off.
 
 </details>
 
-### После сбоя
+### After a failure
 
-**Повторить одного агента.** Допустим, на одном снимке упали `J1/architecture` и `J1/performance`. В корне проекта откройте `ap watch --run ID`, выберите задачу и стрелками выберите `J1/architecture`. Нажмите `R`. Сверьте путь, попытку, версию входа и последствия. `Esc` отменяет предложение, `Enter` разрешает один повтор. При открытом вопросе `R` покажет его. Для просмотра истории нажмите `Enter` на графе и `[ ]` в сессии.
+**Retry one agent.** Suppose `J1/architecture` and `J1/performance` failed on the same snapshot. In the project root open `ap watch --run ID`, choose the job and then `J1/architecture` with the arrows. Press `R`. Check the path, the attempt, the version of the input and the consequences. `Esc` cancels the proposal, `Enter` permits one retry. If a question is open, `R` shows it. To see the history press `Enter` on the graph and `[ ]` in the session.
 
-Тот же выбор из CLI можно воспроизвести на двух локальных имитаторах. Нужны пустая папка, POSIX-оболочка и `ap` в PATH. Имитатор возвращает отказ на первой попытке, затем успех.
+You can reproduce the same choice in the CLI with two local stand-ins. You need an empty directory, a POSIX shell and `ap` in PATH. The stand-in fails on the first attempt and then succeeds.
 
 ```sh
 mkdir workflows bin
@@ -755,7 +763,7 @@ ap run --workflow two --json
 ap status --json
 ```
 
-Ожидаемый код `run` равен 1. Подставьте `runId` вместо `ID`. На графе выберите `left` и нажмите `R`, затем `Esc` и `q`, чтобы сверить тот же выбор в оболочке.
+The expected code of `run` is 1. Put the `runId` in place of `ID`. On the graph choose `left` and press `R`, then `Esc` and `q`, to check the same choice in the shell.
 
 ```sh
 ap inspect left --run ID
@@ -763,7 +771,7 @@ ap retry left --run ID --json
 ap inspect --run ID --attempt 1:left:1 --json
 ```
 
-Код 3 у `retry` означает предложение или открытый вопрос. Для вопроса сверьте `ap show Q --run ID` и передайте решение через `answer`. Для предложения только после согласия владельца подставьте строку `data.confirmation` вместо `TOKEN`.
+Code 3 from `retry` means a proposal or an open question. For a question check `ap show Q --run ID` and pass the decision with `answer`. For a proposal put the string from `data.confirmation` in place of `TOKEN`, and only after the owner has agreed.
 
 ```sh
 ap retry left --run ID --confirm TOKEN --json
@@ -771,21 +779,21 @@ ap status --run ID
 ap events --run ID --json
 ```
 
-У `left` появится вторая попытка, `right` останется с ошибкой, итоговый код ведущего будет 1. У команды с живым ведущим ответом служит сводка. В журнале `event.type=retry` содержит подтверждённый `cursor`. У новой выдачи и в `inspect --attempt` поле `retry` указывает `kind=manual` и предыдущий `attemptId`. Для имени с начальным дефисом ставьте ключи перед путём, например `ap retry --run ID --json -- -left`.
+`left` gets a second attempt, `right` stays failed, and the final code of the driver is 1. If the driver is alive, the command answers with a summary. In the journal `event.type=retry` holds the confirmed `cursor`. For the new dispatch and in `inspect --attempt` the `retry` field has `kind=manual` and the previous `attemptId`. If a name starts with a hyphen, put the keys before the path, for example `ap retry --run ID --json -- -left`.
 
-**Что разрешает согласие.** Используются прежние настройки и рабочая копия без отката файлов. Возможны повторные расходы и внешние эффекты. Для изменений TOML потребуется новое назначение. При паузе и после `stop` предложение включает продолжение всего запуска и может привести к выдаче другой разрешённой работы. Общий `resume` пересматривает и другие препятствия, в том числе отменяет отзывы. Завершите одобренную замену до продолжения. При `version_conflict` сверьте состояние и получите новое предложение. При потере ответа проверьте журнал до следующего решения.
+**What the consent permits.** The earlier settings and working copy are used, and no files are rolled back. Costs and external effects may repeat. TOML changes need a new assignment. During a pause and after `stop` the proposal includes continuing the whole run and may lead to the dispatch of other permitted work. A plain `resume` also reconsiders other obstacles, including the cancellation of withdrawals. Finish an approved replacement before you continue. On `version_conflict` check the state and get a new proposal. If the reply was lost, check the journal before the next decision.
 
-| Признак | Действие |
+| Sign | Action |
 | --- | --- |
-| Ведущий исчез (`live=false`), запуск открыт и уже начат | Проверьте `status` и `inbox`. Для сверки и продолжения вызовите `resume` |
-| Эффект неизвестен (`unknown`) | Проверьте файлы, Git и внешнюю систему. После сверки и остановки группы одно согласие разрешает один повтор. Возможен повтор внешнего эффекта |
-| Программа завершилась с кодом 0, шаг не принят | Сравните `outcome` и `decision` в `inspect --attempt`. Проверьте схему выходов, `accepted`, замечания `turn.repair` и `maxRepairs` |
-| Ошибка закреплённого плана | Проверьте `resolution` и другие задания перед отменой. Исправьте TOML для нового запуска |
-| Нет места или ошибка записи | Прекратите добавления, освободите место вне хранилища, сверьте `history` и `status` до повтора. Сохраните SQLite, её журнал, материалы, сборки и деревья вместе |
+| The driver is gone (`live=false`), the run is open and has started | Check `status` and `inbox`. Call `resume` to reconcile and continue |
+| The effect is unknown (`unknown`) | Check the files, Git and the external system. After the check and once the group has stopped, one consent permits one retry. The external effect may repeat |
+| The program exited with code 0 and the step was not accepted | Compare `outcome` and `decision` in `inspect --attempt`. Check the output schema, `accepted`, the issues in `turn.repair` and `maxRepairs` |
+| An error in the pinned plan | Check `resolution` and the other jobs before you cancel. Correct the TOML for a new run |
+| No space or a write error | Stop adding, free space outside the storage, check `history` and `status` before a retry. Keep SQLite, its journal, the materials, the builds and the worktrees together |
 
-#### Автоматические повторы
+#### Automatic retries
 
-По умолчанию повторы выключены. В копии [проекта разработки](../examples/development/autopilot.toml) замените таблицу исполнения.
+By default retries are off. In a copy of the [development project](../examples/development/autopilot.toml) replace the execution table.
 
 ```toml
 [execution]
@@ -794,7 +802,7 @@ maxParallel = 2
 retry = { limit = 2, delay = "30s", on = ["unstarted", "transient"] }
 ```
 
-В [implement-heavy](../examples/development/workflows/implement-heavy.toml) добавьте строки в существующие блоки `[[nodes]]`.
+In [implement-heavy](../examples/development/workflows/implement-heavy.toml) add these lines to the existing `[[nodes]]` blocks.
 
 ```toml
 # impl
@@ -806,30 +814,30 @@ retry = { limit = 0 }
 retry = { limit = 3, delay = "10s", on = ["transient", "invalidResponse"] }
 ```
 
-У автора автоповторов нет. У `architecture` на Codex доступны два повтора до старта с интервалом 30 с. У `performance` на Claude Code три повтора с интервалом 10 с на обе причины вместе. Настройка шага полностью заменяет правило проекта, в том числе во вложенном графе. Ноль задавайте без остальных полей. При положительном лимите перечислите причины без повторений. Для задержки используйте целое положительное число с `s`, `m` или `h`. Только для `on = ["unstarted"]` можно опустить задержку и повторить сразу.
+The author has no automatic retries. `architecture` on Codex has two retries before the start, 30 s apart. `performance` on Claude Code has three retries, 10 s apart, for both causes together. The setting of a step replaces the project rule as a whole, also in a nested graph. Write zero without the other fields. With a positive limit list the causes without repeats. For the delay use a positive integer with `s`, `m` or `h`. Only `on = ["unstarted"]` lets you leave the delay out and retry at once.
 
-| Причина | Основание |
+| Cause | Grounds |
 | --- | --- |
-| `unstarted` | Подтверждён временный отказ до старта программы. Единственный вариант у command, external и служебных программ Git, включая Resolve |
-| `transient` | У Claude Code единственный корневой result содержит is_error=true и числовой api_error_status 429, 502, 503 или 504 |
-| `invalidResponse` | Подтверждены старт, завершение хода, сессия и код 0. Отсутствует ответ или неверны его JSON, порты или схемы. Проверяется итоговое сообщение Codex, structured_output Claude Code или agy, последний завершённый шаг OpenCode 2 |
+| `unstarted` | A temporary refusal before the program started is confirmed. The only option for command, external and the service programs of Git, including Resolve |
+| `transient` | The only root result of Claude Code has is_error=true and a numeric api_error_status of 429, 502, 503 or 504 |
+| `invalidResponse` | The start, the end of the turn, the session and code 0 are confirmed. The reply is missing, or its JSON, ports or schemas are wrong. The final message of Codex, structured_output of Claude Code or agy and the last finished step of OpenCode 2 are checked |
 
-План оставляет только поддерживаемые причины проекта. Неприменимая причина на шаге — ошибка. У вызова workflow, согласования и встроенной операции Git нельзя задать даже отключение. Для служебных программ см. `serviceRetry.phases` и `serviceRetry.retry`. Подготовка и приёмка копии отделены от рецензента.
+The plan keeps only the causes of the project that a step supports. A cause that does not apply on a step is an error. A workflow call, an approval and a built-in Git operation cannot even turn retries off. For service programs see `serviceRetry.phases` and `serviceRetry.retry`. Preparing and accepting a copy is separate from the reviewer.
 
-**После старта возможны повторные внешние эффекты и расходы.** Отсутствие доказанного эффекта не гарантирует безопасность. Текст ошибки, в том числе у Codex turn.failed, ничего не разрешает. Повреждённый поток, неоднозначный итог, отказ в доступе или авторизации, непустой denied_actions, неизвестный исход, таймаут и подтверждённый необратимый эффект исключают автоповтор. Корректный вердикт при запрещённом действии сохраняется. Ошибка файла или приёмки копии не считается ошибкой ответа. Корректные failed, blocked и замечания проверяющего обрабатываются отдельно.
+**After the start external effects and costs may repeat.** The lack of a proven effect does not make a retry safe. The text of an error, including turn.failed of Codex, permits nothing. A damaged stream, an ambiguous result, a denied access or authorization, a non-empty denied_actions, an unknown outcome, a timeout and a confirmed irreversible effect rule out an automatic retry. A valid verdict with a forbidden action is kept. An error in a file or in accepting a copy does not count as an error of the reply. Valid failed and blocked replies and the issues of a reviewer are handled separately.
 
-После подтверждения сбоя и остановки группы шаг освобождает ресурсы. В `status` и `inspect` ищите `waits` с `kind=retryDelay`, номером, лимитом, причиной и сроком `dueAt` в мс Unix. Пока ведущий жив и нет других препятствий, используйте `ap wait --run ID --for attention,completed --json`. Пауза и stop сохраняют срок. После потери ведущего выполните `resume`. Время ожидания не расходует timeout.
+Once the failure is confirmed and the group has stopped, the step releases its resources. In `status` and `inspect` look for `waits` with `kind=retryDelay`, the number, the limit, the cause and `dueAt` in Unix ms. While the driver is alive and nothing else is in the way, use `ap wait --run ID --for attention,completed --json`. A pause and a stop keep the due time. If the driver was lost, run `resume`. The waiting time does not count towards the timeout.
 
-Лимит расходуется при записи каждой дополнительной выдачи. При лимите 2 последовательность unstarted → transient → transient заканчивается отказом на третьей попытке. Ручной повтор и восстановление сессии сохраняют расход. Ответ на вопрос, смена фазы, доработка и новая редакция начинают новый ход. В `counts.retries` показан расход за текущий ход. В `inspect --attempt` у исходной попытки смотрите `retryCause` и при запрете `retryBlock`, у новой — `retry.kind=automatic` и `retry.attemptId` предыдущей попытки. После окончательного сбоя проверьте предложение `ap retry STEP --run ID`.
+The limit is spent when each extra dispatch is written. With a limit of 2 the sequence unstarted → transient → transient ends with a failure on the third attempt. A manual retry and a restored session keep what was spent. An answer to a question, a change of phase, a repair and a new version begin a new turn. `counts.retries` shows what was spent in the current turn. In `inspect --attempt` see `retryCause` on the original attempt and `retryBlock` if a retry was forbidden. On the new one see `retry.kind=automatic` and `retry.attemptId` of the previous attempt. After the final failure check the proposal `ap retry STEP --run ID`.
 
-**Переход.** Удалите `maxRetries = 0` из `[execution]`. Вместо прежнего `maxRetries = N` при положительном N запишите `retry = { limit = N, on = ["unstarted"] }`, подставив число.
+**Migration.** Remove `maxRetries = 0` from `[execution]`. Replace an earlier `maxRetries = N` with a positive N by `retry = { limit = N, on = ["unstarted"] }` with your number.
 
-### Уведомления
+### Notifications
 
 <details>
-<summary>Включить сигнал в терминале или на рабочем столе macOS</summary>
+<summary>Turn on a signal in the terminal or on the macOS desktop</summary>
 
-Для новых запусков добавьте в `autopilot.toml` нужные каналы. По умолчанию уведомления выключены.
+For new runs add the channels you need to `autopilot.toml`. Notifications are off by default.
 
 ```toml
 [notifications]
@@ -837,38 +845,38 @@ channels = ["terminal"]
 longRunningAfter = "45m"
 ```
 
-Уведомление называет событие, задачу и проект, например «Нужен ответ · 012 import-clients · shop». Сам вопрос, ответы и результаты в него не попадают. Откройте `ap watch` в каталоге проекта и нажмите `?`.
+A notification names the event, the job and the project, for example "An answer is needed · 012 import-clients · shop". It is in the language selected when the driver started. The question itself, the answers and the results are never in it. Open `ap watch` in the project directory and press `?`.
 
-`terminal` подаёт сигнал и пишет в stderr. После перехода в фон этот канал у ведущего отключён. Доставка в отключённый терминал отмечается как `failed`, результат шага сохраняется. На macOS доступен и `desktop`. Порог срабатывает один раз по суммарному активному времени задачи. В `status --json` проверьте `notifications`. `delivered` означает приём адаптером, `failed` — ошибку, `unknown` — отсутствие подтверждения. Автоповтора нет.
+`terminal` rings the bell and writes to stderr. Once the driver moves to the background, this channel is off. A delivery to a disconnected terminal is marked `failed`, and the result of the step is kept. On macOS `desktop` is available too. The threshold fires once, by the total active time of a job. Check `notifications` in `status --json`. `delivered` means that the adapter accepted it, `failed` is an error and `unknown` means that there was no confirmation. There is no automatic retry.
 
 </details>
 
-### Команды оператора
+### Operator commands
 
-С `--json` в stdout приходит документ версии 2 с `command`, при выборе запуска `runId` и одним из полей `data` или `error`. У `run` план идёт в stderr. `events`, `watch` и `logs --follow` в машинном режиме выдают JSONL.
+With `--json` stdout gets a document of version 2 with `command`, `runId` when a run is selected and one of the fields `data` or `error`. For `run` the plan goes to stderr. In machine mode `events`, `watch` and `logs --follow` print JSONL.
 
 <details>
-<summary>Поля status, чтение событий и схемы JSON</summary>
+<summary>Status fields, reading events and JSON schemas</summary>
 
-- **Успех.** У `status` ищите `data.state = "succeeded"` и `active = false`. В полном отчёте `run` сводка лежит в `data.status`, результат движка — в `data.state.result.status`. `mode` обозначает режим выдачи, `live` — присутствие ведущего.
-- **Прогресс.** В `counts.steps` готово `succeeded + skipped` из `total`. Каждый шаг вложенного процесса учтён один раз, сам вызов исключён. Даже при всех готовых шагах возможна ошибка обязательного выхода. `counts.nodes` и `counts.succeeded` учитывают и вызовы.
-- **Ожидание.** Для каждого пути из `waitOrder` смотрите все причины в `waits`, включая паузу и отсутствие ведущего. Число таких путей даёт `counts.waiting`. В `counts.active` учтены действующие выдачи. `counts.attempts` учитывает все выдачи, включая служебные. Фактический старт виден в `diagnostics.programStart`.
-- **Журнал.** Для продолжения чтения передайте последний `data.cursor` в `ap events --run ID --since N --json`. `watch` может пропускать промежуточные состояния. `--timeline` даёт разовый срез с начала. Перед публикацией проверьте команды, ответы, входы и диагностику на секреты.
-- **Схемы.** `ap get КОМАНДА --json` показывает `data.resultSchema` для поддерживаемых команд. `ap get plan --json` содержит схемы проекта, процесса и плана.
+- **Success.** In `status` look for `data.state = "succeeded"` and `active = false`. In the full report of `run` the summary is in `data.status` and the engine result in `data.state.result.status`. `mode` is the dispatch mode, `live` shows whether there is a driver.
+- **Progress.** In `counts.steps` `succeeded + skipped` out of `total` are done. Each step of a nested workflow is counted once, the call itself is not. Even with all steps done a required output may be an error. `counts.nodes` and `counts.succeeded` count the calls as well.
+- **Waiting.** For every path in `waitOrder` see all the reasons in `waits`, including a pause and a missing driver. `counts.waiting` is the number of these paths. `counts.active` counts the current dispatches. `counts.attempts` counts all dispatches, including service ones. The actual start is in `diagnostics.programStart`.
+- **Journal.** To continue reading pass the last `data.cursor` to `ap events --run ID --since N --json`. `watch` may skip intermediate states. `--timeline` gives a one-time view from the beginning. Before you publish it, check the commands, answers, inputs and diagnostics for secrets.
+- **Schemas.** `ap get COMMAND --json` shows `data.resultSchema` for the commands that support it. `ap get plan --json` has the schemas of the project, the workflow and the plan.
 
 </details>
 
-| Код | Значение |
+| Code | Meaning |
 | --- | --- |
-| 0 | Успех команды. Успешное чтение `status` даёт 0 при любом состоянии |
-| 1 | Отказ шага, `missing_tool`, `wait_timeout`, `scenario_mismatch` или ошибка среды. Проверьте `error.code` и `status` |
-| 2 | `invalid_request` или `invalid_project`. При `stale_request` заново откройте вопрос, при `version_conflict` перечитайте состояние |
-| 3 | Требуется решение, продолжение или ответ для симуляции |
-| 4 | Окончательная отмена запуска или отказ от очистки |
+| 0 | The command succeeded. A successful `status` returns 0 in any state |
+| 1 | A step failed, `missing_tool`, `wait_timeout`, `scenario_mismatch` or an error of the environment. Check `error.code` and `status` |
+| 2 | `invalid_request` or `invalid_project`. On `stale_request` open the question again, on `version_conflict` read the state again |
+| 3 | A decision, a continuation or an answer for a simulation is needed |
+| 4 | The run was cancelled for good or the cleanup was declined |
 
-### История и очистка
+### History and cleanup
 
-**Удаление необратимо.** Скопируйте файлы из `inspect`, [сохраните коммиты](#результат-запуска) и закройте читателей, включая `watch`. В исходной папке выполните предпросмотр.
+**A deletion cannot be undone.** Copy the files from `inspect`, [save the commits](#run-result) and close the readers, including `watch`. Preview it in the original directory.
 
 ```sh
 ap history
@@ -876,47 +884,47 @@ ap clean --dry-run
 ap clean --run ID --dry-run
 ```
 
-- `ap clean --run ID` удаляет выбранный свободный закрытый запуск **без вопроса**, включая историю, частные материалы и подтверждённые служебные ссылки Git.
-- `ap clean` требует `yes` для общего плана. Проверьте `runs`, `artifacts` и `skipped`. Открытые запуски защищены. Размер материалов не равен объёму освобождённого места.
+- `ap clean --run ID` deletes the chosen free closed run **without asking**, including the history, the private materials and the confirmed service references of Git.
+- `ap clean` needs `yes` for the common plan. Check `runs`, `artifacts` and `skipped`. Open runs are protected. The size of the materials is not the space you get back.
 
 <details>
-<summary>Если очистка прервалась или осталось дерево Git</summary>
+<summary>If a cleanup was interrupted or a Git worktree is left</summary>
 
-- После ошибки повторите предпросмотр. Для сохранившейся записи откройте `status --run ID`. Для остатков `recovery=true` повторите адресную очистку. Не удаляйте каталоги вручную.
-- Если осталось дерево, сверьте `git worktree list` и в самом дереве `git status --porcelain --ignored --untracked-files=all`. Посторонние файлы, включая игнорируемые, могут остановить очистку.
+- After an error repeat the preview. If a record is still there, open `status --run ID`. For leftovers with `recovery=true` repeat the cleanup of that run. Do not delete the directories by hand.
+- If a worktree is left, check `git worktree list` and, in the worktree itself, `git status --porcelain --ignored --untracked-files=all`. Foreign files, ignored ones included, can stop a cleanup.
 
 </details>
 
-## Обновление и восстановление
+## Updating and restoring
 
-### Переход на формат 6
+### Moving to format 6
 
-Выполните `autopilot get status --json` прежней сборкой. При `data.storageVersion = 6` переходите к [обычному обновлению](#обновление-в-пределах-формата).
+Run `autopilot get status --json` with the earlier build. If `data.storageVersion = 6`, go to the [ordinary update](#updating-within-the-format).
 
-**Форматы хранилища 5 и 6 несовместимы.** Автоматической миграции нет. До разделения окружений не выполняйте обновление и очистку.
+**Storage formats 5 and 6 are incompatible.** There is no automatic migration. Do not update or clean anything until the environments are separate.
 
-1. Старым CLI проверьте `history` в каждом проекте и `status --run ID`. Сохраните результаты, завершите работу или вызовите `stop`. Дождитесь выхода ведущих, наблюдателей и дочерних процессов.
-2. Оставьте прежние HOME и проект на месте. Копирование меняет inode и может помешать открытию истории. Сохраните всё, что потребуется для продолжения.
-   - состояние `~/.local/state/autopilot/` целиком, включая `runs.sqlite3`
-   - все сборки из `~/.local/share/autopilot/` и ссылки `~/.local/bin/autopilot` и `ap`
-   - репозиторий, регистрации, служебные ссылки и все деревья из `git worktree list --porcelain`. При недоступных деревьях не запускайте `git worktree prune` и сборку мусора.
-3. Установите совместимый выпуск в **отдельном чистом HOME**, проект подготовьте отдельно. Сверьте `data.storageVersion = 6` и пустую историю. Для отката остановите новую среду и вернитесь к исходной. Сверьте деревья, сборку и `status` до продолжения.
-4. Удалите `git.target` и `git.autoMerge`. При необходимости добавьте [`approval` перед `git.deliver`](../examples/generate/workflows/review.toml). Проверьте `plan` и `add --dry-run`. Ветку обновляет владелец.
+1. With the old CLI check `history` in every project and `status --run ID`. Save the results, finish the work or call `stop`. Wait until drivers, observers and child processes have exited.
+2. Leave the earlier HOME and project where they are. A copy changes the inode and may keep the history from opening. Save everything you need to continue.
+   - the state in `~/.local/state/autopilot/` as a whole, including `runs.sqlite3`
+   - all builds from `~/.local/share/autopilot/` and the links `~/.local/bin/autopilot` and `ap`
+   - the repository, the registrations, the service references and all worktrees from `git worktree list --porcelain`. While worktrees are not reachable, do not run `git worktree prune` or garbage collection.
+3. Install a compatible release in a **separate clean HOME** and prepare the project separately. Check that `data.storageVersion = 6` and that the history is empty. To go back, stop the new environment and return to the original one. Check the worktrees, the build and `status` before you continue.
+4. Remove `git.target` and `git.autoMerge`. If you need it, add an [`approval` before `git.deliver`](../examples/generate/workflows/review.toml). Check `plan` and `add --dry-run`. The owner updates the branch.
 
-### Обновление в пределах формата
+### Updating within the format
 
-`autopilot update` сохраняет канал. `autopilot update nightly` выбирает экспериментальную сборку, `autopilot update stable` — Latest. Для смены канала нужны совместимые форматы, стандартная установка и сеть. Историю каждого запуска обслуживает его сборка. Сверяйте `data.build.version` и `data.build.sha256` в `status --run ID --json`.
+`autopilot update` keeps the channel. `autopilot update nightly` chooses the experimental build and `autopilot update stable` the Latest release. Switching the channel needs compatible formats, a standard installation and the network. The history of every run is served by its own build. Check `data.build.version` and `data.build.sha256` in `status --run ID --json`.
 
-Проверить установленную версию можно через `autopilot --version`.
+`autopilot --version` shows the installed version.
 
-### Восстановление сборки
+### Restoring a build
 
-Возьмите оригинальный локальный бинарник или архив платформы и `SHA256SUMS` одного тега. Сверьте **архив**, затем версию и SHA-256 **самого бинарника** с данными ошибки запуска.
+Take the original local binary, or the archive of your platform and `SHA256SUMS` from the same tag. Check the **archive**, then the version and the SHA-256 of **the binary itself** against the data in the error of the run.
 
 <details>
-<summary>Проверить и распаковать архив для Apple Silicon</summary>
+<summary>Check and unpack the archive for Apple Silicon</summary>
 
-На Linux используйте `sha256sum` и архив своей платформы.
+On Linux use `sha256sum` and the archive of your platform.
 
 ```sh
 awk '$2 == "autopilot-macos-arm64.tar.gz"' SHA256SUMS | shasum -a 256 -c - &&
@@ -929,18 +937,18 @@ shasum -a 256 ./autopilot
 
 </details>
 
-Остановите процессы сборки. Сохраните повреждённые файлы отдельно. В `~/.local/share/autopilot/versions/<версия>-<sha256>/` нужны оба файла.
+Stop the processes of the build. Keep the damaged files separately. `~/.local/share/autopilot/versions/<version>-<sha256>/` needs both files.
 
-- Если цел файл `owner`, верните проверенный `autopilot` с правами `555`.
-- Если пропал весь каталог, восстановите его целиком вместе с `owner` по инструкции ниже.
+- If the `owner` file is intact, put the checked `autopilot` back with the permissions `555`.
+- If the whole directory is gone, restore it together with `owner` as described below.
 
 <details>
-<summary>Воссоздать каталог закреплённой сборки из проверенного архива</summary>
+<summary>Recreate the directory of a pinned build from a checked archive</summary>
 
-В корне распакованного архива укажите версию без `v` и полную сумму бинарника из ошибки. Пример `checks` создаст каталог в отдельном HOME. Переносите его только на свободное место.
+In the root of the unpacked archive give the version without `v` and the full checksum of the binary from the error. The `checks` example creates the directory in a separate HOME. Move it only to a free place.
 
 ```sh
-version=ВЕРСИЯ
+version=VERSION
 sha=SHA256
 store="$HOME/.local/share/autopilot/versions"
 binary="$PWD/autopilot"
@@ -955,19 +963,19 @@ mv "$recovery/.local/share/autopilot/versions/$version-$sha" "$store/"
 
 </details>
 
-Текущую ссылку оставьте на месте. Сверьте `data.build` в `ap status --run ID --json`.
+Leave the current link where it is. Check `data.build` in `ap status --run ID --json`.
 
-### Установка вручную и сборка из исходников
+### Manual installation and building from source
 
-В распакованном архиве используйте `./autopilot get`. Для сборки нужны Unix, Rust stable и Cargo. Выполните `cargo fetch --locked`, затем `cargo build --release --locked --offline`. Бинарник появится в `target/release/`. Для установки через Cargo есть `cargo install --path . --locked --offline`. Обновляйте такие копии тем же способом.
+In an unpacked archive use `./autopilot get`. A build needs Unix, stable Rust and Cargo. Run `cargo fetch --locked`, then `cargo build --release --locked --offline`. The binary appears in `target/release/`. To install through Cargo there is `cargo install --path . --locked --offline`. Update such copies the same way.
 
-При необходимости скопируйте [навык Autopilot](../skills/autopilot/SKILL.md) для Codex в свободный путь `~/.agents/skills/autopilot/SKILL.md`.
+If you need it, copy the [Autopilot skill](../skills/autopilot/SKILL.md) for Codex to a free path `~/.agents/skills/autopilot/SKILL.md`.
 
-## Симуляция и проверки
+## Simulation and checks
 
-### Прямой граф со своими ответами
+### A direct graph with your own answers
 
-Сохраните TOML из `ap get examples checks` в пустой папке. Команда `ap simulate --workflow checks` остановится перед результатом `format` с кодом 3. Чтобы пройти оба шага, сохраните рядом `checks.json` в UTF-8 и выполните команду ниже.
+Save the TOML from `ap get examples checks` in an empty directory. `ap simulate --workflow checks` stops before the result of `format` with code 3. To get through both steps, save `checks.json` next to it in UTF-8 and run the command below.
 
 ```json
 {"format":1,"nodes":{"format":[{"exit":0}],"test":[{"exit":0}]}}
@@ -977,32 +985,32 @@ mv "$recovery/.local/share/autopilot/versions/$version-$sha" "$store/"
 ap simulate --workflow checks --answers checks.json --json
 ```
 
-Удалите ключ `test` из `nodes` и повторите команду. При коде 3 смотрите `data.waitingFor.action.nodeId`. Добавьте в массив этого шага запись из `expected`, заполните выходы по `waitingFor.outputs` и начните заново. При `waitingFor: null` проверьте `data.state.requests`. Вопросы обрабатываются по полным путям узлов после завершения программ.
+Remove the key `test` from `nodes` and repeat the command. On code 3 see `data.waitingFor.action.nodeId`. Add a record from `expected` to the array of this step, fill in the outputs by `waitingFor.outputs` and start again. If `waitingFor: null`, check `data.state.requests`. Questions are handled by the full paths of the nodes after the programs have finished.
 
-Для статьи сохраните TOML из `ap get examples report` в другой папке. Скопируйте `article.json` из `ap get simulate` или извлеките его через jq. Исполнители моделей и скрипт экспорта не нужны.
+For the article save the TOML from `ap get examples report` in another directory. Copy `article.json` from `ap get simulate` or extract it with jq. Model executors and the export script are not needed.
 
 ```sh
 ap get simulate --json | jq '.data.examples["report-recheck"]' > article.json
 ap simulate --workflow report-recheck --answers article.json --json
 ```
 
-В `data.history` рецензент `review` просит добавить дату. Шаг `article/write` получает предыдущую редакцию и замечание. Затем `facts` и `review` проверяют новый материал, а `recheck` получает отказ из первой проверки. Уберите из файла запись `{"answer":"approve"}`, оставив пустой массив. Сверьте `inputs.subject` в открытом вопросе со второй редакцией. При `{"answer":"reject"}` экспорта нет. Верните одобрение и проверьте этот материал в `approve.subject` и на входе `export`.
+In `data.history` the reviewer `review` asks to add a date. The step `article/write` gets the earlier version and the issue. Then `facts` and `review` check the new material, and `recheck` gets the refusal from the first check. Remove the record `{"answer":"approve"}` from the file and leave an empty array. Compare `inputs.subject` in the open question with the second version. With `{"answer":"reject"}` there is no export. Put the approval back and check this material in `approve.subject` and at the input of `export`.
 
-В `nodes` каждому полному пути из плана соответствует массив в порядке обращений. Пропуск не расходует запись. Для `command` укажите целый `exit` и при необходимости строку `stdout`. Для `external` и `agent` передайте `response` по схеме `ap get run --json`. После `blocked` добавьте `{"answer":{"text":"Вариант Б"}}` и следующий результат. Лишние записи после успеха дают код 2. Схема файла доступна в `data.schemas.answers` команды `ap get simulate --json`.
+In `nodes` every full path from the plan has an array in the order of the calls. A skip does not use a record. For a `command` give an integer `exit` and, if needed, a string `stdout`. For `external` and `agent` pass a `response` by the schema from `ap get run --json`. After `blocked` add `{"answer":{"text":"Option B"}}` and the next result. Extra records after a success give code 2. The schema of the file is in `data.schemas.answers` of `ap get simulate --json`.
 
-К `exit` или `response` можно добавить `delayMs` в целых миллисекундах, по умолчанию 0. При сроке 1 с задержка 1001 мс оставит открытым служебный вопрос о повторе. Для новой пробы уменьшите её до 1000 мс и повторите команду. Виртуальное время ограничено 60 000 мс. Переполнение и превышение предела дают код 1.
+You can add `delayMs` in whole milliseconds to `exit` or `response`. The default is 0. With a timeout of 1 s a delay of 1001 ms leaves a service question about a retry open. For another try reduce it to 1000 ms and repeat the command. Virtual time is limited to 60,000 ms. An overflow and exceeding the limit give code 1.
 
-Каждый вызов начинает с пустой истории. Как и `plan`, команда читает указанные через `--input` входные файлы. В отчёте `preview` видны входы и ответы. Программы не запускаются. Выходным файлам назначаются синтетические версии по попытке и порту. Симуляция не проверяет наличие, байты и качество результата, не сохраняет запуск и не подтверждает согласие владельца.
+Every call begins with an empty history. Like `plan`, the command reads the input files given with `--input`. The `preview` report shows inputs and answers. No programs are started. Output files get synthetic revisions by attempt and port. A simulation does not check that a result exists, its bytes or its quality, does not save a run and does not confirm the owner's consent.
 
-### Встроенные сценарии
+### Built-in scenarios
 
-Для встроенных сценариев проект не нужен. Код 0 означает совпадение результата с ожиданиями сценария.
+Built-in scenarios need no project. Code 0 means that the result matched what the scenario expects.
 
 ```sh
 ap simulate --scenario parallel-join --seed 42 --json
 ap simulate --scenario parallel-join --seed 43 --json
 ```
 
-Сначала A завершится раньше B, затем наоборот. `ap get simulate` перечисляет сценарии. У `model-check-*` код 0 подтверждает весь ограниченный перебор, `data.history` показывает одну ветвь. Seed не сокращает обход.
+First A finishes before B, then the other way round. `ap get simulate` lists the scenarios. For `model-check-*` code 0 confirms the whole bounded search, and `data.history` shows one branch. The seed does not shorten the search.
 
-[Архитектура](../docs/architecture.md) · [Инварианты и команды повтора](../docs/invariants.md) · [Замеры](../docs/measurements/README.md) · [Подготовка и публикация выпуска](../docs/release.md)
+[Architecture](../docs/architecture.md) · [Invariants and repeat commands](../docs/invariants.md) · [Measurements](../docs/measurements/README.md) · [Preparing and publishing a release](../docs/release.md)

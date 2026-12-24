@@ -1,0 +1,235 @@
+# Reference notes of the commands. {{name}} is filled in by src/cli/help.rs.
+
+[shared]
+build = "The help describes the installed CLI. The build of a run is in data.build of ap status --run ID --json. Older builds may show agent stderr in the log."
+mode = "mode controls the dispatch of actions. The usual mode normal is possible before the start, at work, while waiting and after success. The other modes are paused, stopped and abandon."
+edit = """
+Limits
+On version_conflict check ap queue and the proposal again. No edits are allowed after a final cancellation. data.started marks the start even without a driver. After the write a working driver may dispatch permitted jobs at once. On a pause and after stop, dispatch waits for an explicit continuation."""
+exits = "0 success, 1 execution error or scenario mismatch, 2 request or configuration, 3 a decision or a continuation is needed, 4 final cancellation of a run or a declined clean"
+
+[commands.add]
+options = """
+Selection
+Use the keys from ap available. With several sources --source is required. Put -- before a key that starts with a hyphen. --after takes a jobId from ap queue and can be repeated. --with-deps applies the chosen workflow to the whole closure. --all skips unavailable records. An explicit error rejects the whole batch."""
+preview = """
+Preview
+ap add 004 --with-deps --dry-run checks the batch without a write. Add --json for the full plan. Compare data.change.before with data.plan.queue, the workspace kind is in data.plan.execution.queueWorkspace. A separate add checks the queue, the contents and the record revisions again. The CLI has no confirmation token. The watch screen checks the proposal it has shown."""
+record = """
+Write
+Drop --dry-run to write. The first saving add pins the build, the definitions and the working environment. A non-empty queue needs ap run before the start. For a manual job give --workflow and one --input name=value per input. If the reply is lost, check ap queue. Repeating a manual add creates one more job."""
+replacement = """
+Replacement
+ap add KEY --replace --dry-run shows a new generation of the same jobId. After dispatch only a failed local file can be replaced, after stop and reconciliation. When data.request is present, open ap show Q --run ID. requestCreated tells a new question from one that is already open. The approval covers only the withdrawal of the old generation. Repeat add --replace after the approval and before resume. The new inputs are checked again."""
+result = """
+Check
+In --json compare data.change.before and data.queue by jobId and generation. The position in jobs, counted from one, sets the priority, order sets the integration. Equal revisions mean the same contents. change.reused lists explicit repeated assignments, change.excluded lists what --all skipped and why. change.replacement means a withdrawal is needed."""
+source = """
+Source settings
+In [sources.NAME] set adapter, directory, workflow and inputs. The fields of files and specs are text (UTF-8), file (artifact) and path. For files the path equals the key, for specs it is the path from the project root. In local use text or file to reach the contents. For a delivery in Git pass path from the pinned base to a required preparation step. See ap get plan --json and ap get examples documents."""
+specs = """
+Specs
+Between +++ lines set format = 1, depends = [] (full IDs) and ownerCriteria = [] (numbers of the owner's checks). The log needs format = 1 and state. For an external submission move the unchanged spec and a log with state = "completed" to the neighbouring archive. See ap get examples publish. Name the skill the author needs in the instructions. ap get examples page shows a separate check."""
+warning = """
+Started queue
+{{active}}
+data.started shows that work has begun, even without a driver. After a final cancellation add and --dry-run return invalid_request. Once the queue is closed, add creates another one. On version_conflict check the queue and the proposal again."""
+
+[commands.answer]
+decision = "On stale_request check inbox and open the current ID with show. Repeating a required check withdraws the approval. Even with the same revision a new requestId is needed. Repeating the same answer writes nothing new. question takes literal text up to EOF. approval takes only an explicit human decision on subject and revision. accepted means that the answer is recorded. The command does not wait for desktop to acknowledge. The delivery is visible in status. If remainingRequests is present, first open ap inbox --run ID from nextRead, even with needsResume=true. Without questions remove the obstacles shown by ap status --run ID. With needsResume=true run ap resume --run ID when asked, to continue or reconcile. A rejection keeps the dependent steps stopped. resume allows a rejection to be reconsidered and may start other permitted actions. accept-criteria confirms the criteria of a particular candidate. Approving recheck-snapshot allows a new snapshot of the corrected worktree."
+privacy = "The assigned executor sees the answer, and it is kept in the private run materials. Do not pass secrets. clean removes the local history. A trusted program may write any text outside it, Autopilot does not filter that."
+replacement = "Approving replace-assignment allows the old assignment to be withdrawn. Before resume repeat add with the same key and --replace. replaceAssignment in the reply gives the jobId."
+
+[commands.available]
+preview = """
+Checking a batch
+ap add --source NAME --dry-run -- '-file with a space'. A record being available does not guarantee a successful plan or replacement. Dependencies may need --with-deps or a compatible assignment."""
+result = """
+Revisions
+ap available --json shows source, target, provenance and items without the document body. A record has key and references. When something is wrong, see problem. If the hash is unknown, there is no revision, and an assigned record has no changed. Otherwise changed marks a difference. For an assignment see jobId, workflow and generation."""
+selection = """
+Choosing a record
+ap available --source NAME reads the records to compute SHA-256. Check obstacles and changes first, then assignments. add takes the key from the first column. move, remove and --after take a jobId from ap queue."""
+
+[commands.clean]
+preview = "Start with autopilot history and autopilot clean --dry-run from the project root. The plan covers only this workspace. The artifacts list shows which outputs will be lost. The size of the materials in bytes does not promise the same gain in free space."
+protection = "remove takes a job out of the queue. Even an empty open queue is protected from clean. stop --abandon --run ID cancels a run for good and keeps its history. Close watch, check git worktree list and any changes left behind. Cleaning a closed git queue removes the service refs. Before that run git branch NAME FINAL_SHA."
+recovery = "After a failure repeat the preview. If the record is still there, check status --run ID. For leftovers with recovery=true repeat clean --run ID. Only free builds without references in any project are released. ap update checks the builds again."
+result = "Removes the history and materials of free closed runs for good. With --run ID it removes without asking. For the common plan type yes in the terminal, the default is no. Outside a terminal use --dry-run or --run ID."
+
+[commands.events]
+cursor = "JSONL, one document of version 2 per record. data.cursor is strictly greater than N, the first cursor is 1. Keep the last cursor. N = 0 by default."
+history = "Ordered records with time (ms), event, changes by full path and actions. notifications contains the recorded signals, status shows their delivery."
+"outcome.status" = ["fact", "completed", "failed", "blocked", "cancelled", "unstarted", "unknown", "lost"]
+sensitive = "Plain events includes full records, with inputs and agent stderr. Do not publish them unchecked. --timeline hides the internal agent diagnostics, but commands and user messages may contain secrets."
+state = "nodes, waits and result. Success contains outputs, a refusal contains reason."
+timeline = "A finite cut of decisions, questions and output up to the read boundary. Link opened with answered or withdrawn by requestId. If a consent is no longer valid, see changes of the step and reason in a later record. Short text, or JSONL with --json. Only engine records have a cursor. Unix time in ms. gap means a loss, clockSkew a clock difference. For parallel branches the display order does not prove a dependency."
+
+[commands.events."actions.type"]
+start = "An assignment before admission. nodeId, attemptId, inputs with source and version, assignment with the program and outputs, session, timeoutMs if any, reason. A retry has retry.attemptId of the previous dispatch. For an owner decision retry.kind=manual. automatic also has cause, number, limit and dueAt"
+stop = "attemptId"
+
+[commands.events."event.type"]
+activity = "the active time threshold is reached"
+admit = "admission of one attempt after a version check, site with the directory and the chosen program"
+answer = "the owner's decision"
+attempt_timeout = "the timeoutMs limit since admission is reached, only the named attempt stops"
+begin = "start"
+cancel = "final cancellation"
+finished = "attemptId, outcome, diagnostics"
+pause = "new dispatches are forbidden"
+reconciled = "a reconciled outcome"
+resume = "lift the pause and reconsider refusals"
+retry = "consent to retry nodeId after attemptId at version cursor, resume=true allows the run to continue"
+reviewReplacement = "check and open the replace-assignment request for a job generation"
+revise = "an immutable plan revision"
+stop = "interruption with everything saved"
+wake = "selection after a command or when a retry is due"
+
+[commands.events.status]
+active = "open graph"
+blocked = "owner decision"
+cancelled = "cancelled"
+failed = "error"
+held = "forbidden by a predecessor"
+running = "an attempt is assigned"
+skipped = "the condition is false"
+succeeded = "accepted"
+waiting = "waiting"
+
+[commands.get]
+errors = """
+List → card with a name from the list
+  ap get workflows → ap get workflows implement
+  ap get operations → ap get operations spec.author@1
+  ap get examples → ap get examples checks
+On a graph card nodes links a local ID with uses, and uses lists the calls of the graph itself. The cards show the project on disk. A queue may use pinned definitions. Keep autopilot.toml in the current directory together with every nested workflow it mentions. All workflows/*.toml are checked. The guide, the commands and the built-in examples are available before a project exists. Clean TOML — ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]'."""
+
+[commands.help]
+
+[commands.history]
+cleanup = "To check a removal in advance use autopilot clean --run ID --dry-run."
+read = "Copy the ID for status, watch, inspect, logs or events with --run ID. If the build is unavailable, see get update. Unknown state and sizeBytes are null in JSON, reason gives the cause."
+result = "From the project root shows the direct graphs and the local and git queues of this workspace, newest first. ID, workflow, local or the branch, the CLI version, the state from status and the bytes of the materials without following links."
+
+[commands.inspect]
+artifacts = "In Git compare delivery.baseSha and candidateSha. The diff command runs in repository. For successful outputs inspect JOB --run ID shows name, path, sizeBytes and sha256. Copy the result before you clean the run."
+result = "The plan, the waits, attemptIds of the current assignment and the next step. The executor belongs to the last dispatch. In ap inspect --run ID --attempt A compare phase, executor and reason. On attempt_timeout check timeoutMs, stopReason, resultKnown and nextRead. See site.workspace, site.program, requestedOutputs and requestedSession. On the original attempt check retryCause and retryBlock, on the new one retry.kind (manual or automatic) and retry.attemptId of the previous attempt. diagnostics.programStart is confirmed, notStarted or unknown. groupStopped says whether the group has stopped. The Git snapshot is a separate step after preparation. A retry has a reason of its own. Older assignments are available by dispatch ID. attemptId gives the task, the inputs, the executor outcome and the engine decision. On failed compare the adapter message and the exit code. On a refusal also see outcome.fact.defect, the accepted verdict, turn.repair and the maxRepairs limit. For a name that starts with a hyphen use inspect --run ID --json -- --help."
+review = "In review.verdicts the accepted field is true, false, pending or skipped. A skipped check has a reason in status and no outputs. For a dispatched comparison inspect --attempt shows the inputs and, with when.nonEmpty, also matched=true."
+selection = "inspect JOB returns the result of the job or of the run root. inspect STEP returns nodeId and the result of the chosen step only, with full outputs. nodes keeps the material versions. If a step has the same name as the root, inspect 1 returns both results, including nodes[1].state. The last dispatch is the last ID in attemptIds. Read the actual inputs and the available streams with --attempt."
+
+[commands.logs]
+build = "{{build}}"
+follow = "Ctrl+C and closing the pipe end only the view. Following ends with the attempt or when the driver is gone. With accepted=false the feedback is in the last message of this attempt or in a notice with the status rejected. For a late Git confirmation read the logs again."
+result = "A command gives stdout and stderr, external gives stderr, an agent gives messages, tools and results. Git has no stream. data is an array, with --follow it is JSONL. kind=notice explains, gap marks a loss. They do not use up --tail and keep their place among the attempts. historical marks past attempts, attemptIds lists the merged Git phases."
+storage = "If the files are lost, part of the diagnostics is still available without exact times. Commands and messages may contain secrets. The reason is in ap inspect --run ID --attempt A --json. Full events may contain sensitive data and neighbouring actions."
+
+[commands.move]
+options = """
+Priority
+Take a jobId from ap queue. ap move J2 --first or ap move J2 --before J1 changes the preparation priority. Dependencies and barriers stay. After the start the integration order is fixed. New deliveries go to the end."""
+result = """
+Check
+In --json find data.change.jobId in data.change.before.jobs and in data.queue.jobs. Positions are counted from one. Compare order separately. Equal revisions mean nothing moved."""
+warning = "{{edit}}"
+
+[commands.pause]
+result = "Suspends dispatch and admission until resume or an explicit continuation in retry. Actions that are already admitted may finish."
+
+[commands.plan]
+checks = "With check = true an array input with inputs.issues = { rejections = [\"review\", \"facts\"] } receives earlier refusals of the named checks of the same output. The condition when = { nonEmpty = \"issues\" } skips the comparison when the list is empty. A skipped step has no outputs. See report-recheck in ap get examples report."
+errors = "If a reference is unknown, see error.diagnostic in --json. Find file, node and field (indexes from zero) and compare received with available. For words.coutn choose words.count and repeat plan. If the operation name is unknown, check [operations] in autopilot.toml or the saved list of built-in operations. Add --graph for Markdown."
+result = "Checks a project of version 2 and shows a plan of version 2 without starting programs. local does not need Git. For agent arguments (args) and their limits see ap get. With --workflow pass one --input name=value per port. A [[nodes]] entry with a program accepts timeout = \"10m\". In the plan timeoutMs limits each phase in timedPhases separately. longRunningAfter only notifies. wait --timeout limits the observer. For automatic retries see data.retry in --json. After the start effects and costs may repeat. invalid_request concerns the request and --input, invalid_project concerns the TOML, the schema and the links."
+
+[commands.plan.retry]
+invalidResponse = "Any agent: a finished turn with code 0 and a missing or wrong response or outputs. A denied access or a damaged stream rules a retry out."
+node = "In [[nodes]] with a program, retry replaces the whole rule and { limit = 0 } turns it off. For example, retry = { limit = 3, delay = \"10s\", on = [\"transient\", \"invalidResponse\"] }. A positive duration with s, m or h becomes delayMs."
+project = "In [execution] set retry = { limit = 2, delay = \"30s\", on = [\"unstarted\", \"transient\"] }. There are no retries by default. A step inherits the causes it supports, the common limit and the interval."
+risk = "After the start external effects and costs may repeat."
+transient = "Claude Code only. A numeric api_error_status 429, 502, 503 or 504 in the only root result with is_error=true."
+unstarted = "A temporary refusal before the program starts. Only with this cause alone can delay be omitted. The only cause for command, external and the service programs of Git (serviceRetry)."
+
+[commands.queue]
+read = "For general diagnostics use status --run ID from nextRead. There is no ID before the first write. A started queue without jobs waits for add or stop --abandon --run ID."
+result = "The contents of the current queue by preparation priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order the Git integration order. progress of each row has an address and the explanation that is available."
+
+[commands.remove]
+options = """
+Removal
+Take a jobId from ap queue. ap remove J2 takes out a waiting job without consumers. A dispatched job needs a stop, a check of its effects and --abandon. Removal keeps the history and does not undo external effects."""
+result = """
+Check
+In --json find data.change.jobId in data.change.before.jobs. Compare revision and order with data.queue. Removing the last job keeps the queue and the build. Fill it with add. Before the start the state is queued, after the start attention, on a pause or after stop paused. After you fill a started queue that has no driver, run resume --run ID."""
+warning = "{{edit}}"
+
+[commands.resume]
+approval = "One approval of a retry gives exactly one retry on the same inputs after the stop is reconciled, or one repair with a new check. The effect may repeat. A rejection keeps the run stopped. The operator does not decide for the owner."
+keys = "{{keys}}"
+replacement = "Resuming without a replacement drops the withdrawal requests and approvals. After replace-assignment is approved, first repeat add --replace."
+result = "The pinned build reconciles executors, materials and results. Ctrl+C, SIGHUP and SIGTERM in the driver perform stop. A closed run cannot be resumed. On its own, resume of a started empty queue returns 3. Fill it with add or run stop --abandon --run ID. With several requests check the whole list with ap inbox --run ID and each subject with ap show Q --run ID. If the pinned data of the graph is wrong, study status and correct the plan for a new run. unknown means the effect is not established. Check it, then pass the owner's decision with answer."
+
+[commands.retry]
+keys = "{{keys}}"
+owner = "Check the cause, the version and the effects. Look at the attempt from nextRead. On an explicit owner decision run ap retry STEP --run ID --confirm TOKEN with the confirmation of this proposal. On version_conflict open the proposal again. Recording the consent allows one dispatch. See the result in the summary or in the driver's report."
+result = "In the project root choose the full path from status and inspect. For a path that starts with a hyphen use ap retry --run ID --json -- -step. Without --run the run is chosen as for resume. Without --confirm, with --json or outside a terminal, code 3 means a proposal or an open question from show. Answer the question with answer."
+terminal = "On the graph press R, then Enter to confirm or Esc to cancel (code 4 in the separate command). After a pause or stop the confirmation resumes the run and may dispatch other permitted work. With an open withdrawal finish the replacement first or drop it with a plain resume."
+
+[commands.run]
+errors = "Trusted programs work with the user's rights and have to stay in their own group. Check PATH and the execute permission. The timeout of a node includes the CLI check and a dispatch pause. longRunningAfter only notifies. When the run stops, open the request with show or the cause with inspect. To continue see autopilot get resume. While a driver works, resume returns a summary. After stop --abandon or a resume of its own the result and the summary come in the full report."
+keys = "{{keys}}"
+queue = "Without --workflow starts the queue on the build of the first saving add. A repeated run shows the state of a started queue even after its last job is removed. To continue after filling it without a driver use resume --run ID. A new direct graph uses the current version. To look before the start use autopilot plan."
+result = "In a terminal opens the queue with the progress of all jobs, or the graph of a single job. Outside a TTY prints text. With --json writes the plan to stderr and one final document to stdout. Success is visible in data.status.state=succeeded, active=false and data.state.result.status=succeeded. In both objects mode=normal means normal dispatch. An old run is served by the build pinned to it. See ap get status."
+
+[commands.simulate]
+answers = """
+Save the TOML from ap get examples checks and next to it checks.json
+{{checks}}
+  ap simulate --workflow checks --answers checks.json --json
+
+In another directory save the TOML from ap get examples report and next to it article.json
+{{article}}
+  ap simulate --workflow report-recheck --answers article.json --json
+review sends the article back to the author. Both checks repeat, recheck receives the earlier refusal, approve allows the simulated export of the second version."""
+errors = "In --json the waitingFor field describes the expected answer. For a scenario code 0 means that the expectations are met. To repeat it give the same seed (0 by default)."
+file = """
+One UTF-8 file, only for --workflow. In nodes give the full step paths from plan and, for each of them, an array of entries in order. A skip uses no entry. command needs an integer exit and may have a string stdout. external and agent need a response by the schema of ap get run --json. After blocked add {"answer":{"text":"Option B"}} and the next result. For an approval give {"answer":"approve"} or {"answer":"reject"}.
+Without a file the simulation waits for the first result. On code 3 extend the array of the step from data.waitingFor.action.nodeId with the entry from expected, and fill outputs by the port schema. If waitingFor is null, check data.state.requests. Questions are handled by path. Repeat the command from the beginning. On a rejection the export is closed. Extra entries on success give code 2.
+exit or response may have delayMs (whole ms from 0). On a timeout reduce delayMs to the step limit or below and try again. A service retry cannot be approved in the file. Virtual time is limited to 60000 ms."""
+result = """
+No programs are started. The preview report shows inputs and answers, the outcome is data.state.result.status. Input files are read as in plan. Output files have synthetic versions. A simulation does not check the bytes or the quality of a result and saves neither a run nor a consent. {{mode}}
+A built-in scenario works without a project. An example that tries different event orders
+  autopilot simulate --scenario model-check-admission --seed 42 --json
+For model-check-* code 0 confirms a full walk within the given bounds. The seed does not shorten it. data.history holds one branch. The bounds and commands are in docs/invariants.md."""
+
+[commands.status]
+build = "For a saved run, version and sha256 of the pinned CLI. Shown after closing too."
+progress = "Until a retry is due, waits has retryDelay and dueAt in Unix ms. counts.retries counts only the automatic dispatches of this turn. Done is counts.steps.succeeded + skipped of total. Workflow calls are excluded. counts.nodes and counts.succeeded cover the whole plan. counts.attempts counts dispatches including service phases, counts.active the current dispatches, counts.waiting the paths in waits. A dispatch does not prove that the program started."
+read = "Look through the whole attention and waits in waitOrder. kind is the state of the step, outcome the answer of the executor, exitCode the process code. If repairLimit has fired, open inspect of the step and check the feedback. rejectedAttemptId belongs to the rejected version. nextRead leads to inspect, show or inbox. Every failure has an inspect address. To retry a single agent open retry from nextRead of the step. Check resolution. Run nextStep only when the owner asks."
+result = "{{mode}} Works from any directory with --run ID. The result is in state, on success state=succeeded and active=false. workspace and target give the place of control. The last message is in inspect --attempt, the summary shows its kind and time. For Git gitResult shows the base and the last accepted commit, complete and the diff command. Every jobs[].accepted has its own pair of SHAs. executors contains the dispatched attempts, live means a driver process is present. Code 0 confirms the read even if the run failed. In the full report of run the summary is in data.status. Copy attemptId for inspect, logs and events --timeline. If the last job is removed after the start, the state is attention, on a pause and after stop paused."
+
+[commands.stop]
+result = "A plain stop halts the executors and leaves the open run in mode=stopped, state=paused. Only stop --abandon --run ID cancels for good. Before the start even an empty queue can be closed after remove without dispatching jobs. A plain stop allows the queue to be edited. Once a final cancellation is recorded, the contents are fixed, and questions and withdrawal approvals are closed. The history and unknown outcomes are kept. The cancellation code 4 comes after all reservations are released."
+
+[commands.update]
+channel = "Without an argument the channel of the installed version is kept. An explicit stable chooses Latest, nightly an experimental build. Both channels belong to the public alpha. Check autopilot --version and SHA-256."
+install = "Do the first installation by the README with the official install.sh. A managed ~/.local/bin/autopilot or its link ap is required. Cargo, a separate copy and the AUTOPILOT_ROLE executor cannot update the installation."
+recovery = "For the version named in the error, check the platform archive against SHA256SUMS or take the original of the local build. Check the SHA-256 of the binary itself and restore it as ~/.local/share/autopilot/versions/<version>-<sha256>/autopilot. Do not switch the current link. Details and the move from format 5 are in docs/guide.md."
+result = "channel, previousVersion, version and changed. Only a switch made by this command gives changed=true."
+runs = "The first record of run or add pins the build. A pause, answers, a repeated run and reading a closed history work with it offline. An update removes free builds without references."
+
+[commands.wait]
+result = "Before a queue starts it waits for the start. After that attention covers a request, a refusal, a pause and a missing driver. After the last job is removed wait returns 3, and --for completed waits for the closing. Any terminal outcome ends the wait. --for completed keeps waiting after a refusal that can be repaired, a pause or a lost driver, up to the next resume and beyond."
+timeout = "No limit by default. --timeout 10m limits only the client, Ctrl+C ends only the wait. When it expires, code 1, wait_timeout, runId and the hint status --run ID. The run goes on."
+
+[commands.watch]
+keys = "{{keys}}"
+notifications = """
+In autopilot.toml set [notifications]
+channels = ["terminal"]
+longRunningAfter = "45m"
+The threshold is optional, a whole number of s, m or h. A second channel, desktop, exists only on macOS. The text names the event, the job and the project. Questions, answers and results stay out of it, inbox shows them. In status see delivered, failed or unknown. Nothing is sent twice."""
+owner = "On a withdrawal the card keeps the previous version. When a new question of this step appears, press ? and check the version again. On the graph R opens a question or a retry proposal. Once you confirm a retry, you drive the run. From then on q leaves the work in the background and Ctrl+C performs stop. Check the subject, the version and the remaining questions. After the answer is recorded, check whether resume is needed."
+queue = "Put arguments with spaces in quotes. On version_conflict check the updated contents before you repeat. {{active}}"
+screen = "Queue → graph of a job → session of a step. Enter opens, Esc goes back, ? shows a question. The screen shows only the progress of the work. The plan is in ap plan, commits and directories are in ap status and ap inspect."
+session = "Outside the project root watch --run ID is read only. A session shows the dispatches of the current assignment, questions and confirmed results, also after completion. Between agent messages there is a summary of visible actions and errors. Enter expands messages, commands and results within the feed. The feed is limited and may have gaps. ?? means an unknown time. Commands and output may contain secrets. To diagnose a whole job use logs."
+stream = "Outside a TTY it prints text. --json always gives JSONL with status summaries and takes no input. The first snapshot and the changes until the driver exits. --since N skips events you have seen. A late receipt or the driver's exit may update a snapshot with the same cursor. All events in between are in get events."

@@ -1,58 +1,58 @@
-# Инварианты исполнения
+# Execution invariants
 
-Выберите гарантию в таблице. Ссылка в столбце «Проверка» ведёт к границам и командам повтора.
+Choose a guarantee in the table. The link in the "Check" column leads to its bounds and to the commands that repeat it.
 
-- **Model Checked** — [перебор порядков событий](architecture.md#проверка-модели-исполнения) на заданном графе. Глубина N включает все пробы после 0…N−1 новых записей.
-- **Simulation** — конкретные истории с заданными входами и ответами. Два уровня в строке означают, что сценарии проверяют случаи за пределами перебора.
+- **Model Checked** is a [search over event orders](architecture.md#checking-the-execution-model) on a given graph. Depth N includes all probes after 0…N−1 new records.
+- **Simulation** covers concrete histories with given inputs and answers. Two levels in a row mean that scenarios check cases outside the search.
 
-| ID | Гарантия | Проверка | Уровень |
+| ID | Guarantee | Check | Level |
 | --- | --- | --- | --- |
-| `INV-001` | Stop и Cancel навсегда отзывают исходные резервы A и B | [Допуск](#admission) | Model Checked |
-| `INV-002` | Один ID попытки получает не более одного допуска | [Допуск](#admission) | Model Checked |
-| `INV-003` | От Pause до Resume или Retry с явным продолжением допуск запрещён | [Допуск](#admission) | Model Checked |
-| `INV-004` | До допуска Finished отклоняется. После отзыва он не даёт успеха и не открывает C | [Допуск](#admission) | Model Checked |
-| `INV-005` | C получает оба принятых выхода с верными источниками, ID и версиями только вне паузы и без Stop или Cancel в истории | [Допуск](#admission) | Model Checked |
-| `INV-006` | При неизвестном исходе повтор требует согласия по действующему вопросу | [Повтор](#retry) | Model Checked |
-| `INV-007` | Одно согласие разрешает одну новую попытку с новым ID в границах модели | [Повтор](#retry) | Model Checked |
-| `INV-008` | После согласия до выдачи нужна новая сверка Unknown той же попытки | [Повтор](#retry) | Model Checked |
-| `INV-009` | Успех действующей T1 до выдачи T2 закрывает вопрос и исключает повтор | [Повтор](#retry) | Model Checked |
-| `INV-010` | Дубликат факта не создаёт вопрос или выдачу | [Повтор](#retry) | Model Checked |
-| `INV-011` | Число резервов не превышает `maxParallel` | [Ресурсы](#resources) | Model Checked |
-| `INV-012` | У GPU не более одного владельца | [Ресурсы](#resources) | Model Checked |
-| `INV-013` | Резерв принадлежит попытке с выдачи до подтверждения освобождения | [Ресурсы](#resources) | Model Checked |
-| `INV-014` | Выдача запрещена от Stop до Resume или Retry с явным продолжением и навсегда после Cancel | [Ресурсы](#resources) | Model Checked |
-| `INV-015` | При разрешённой выдаче после Finished или Wake заняты оба слота и GPU | [Ресурсы](#resources) | Model Checked |
-| `INV-016` | С выдачи T2 поздний факт T1 не меняет T2, узел или выдачи | [Изоляция](#isolation) | Model Checked + Simulation |
-| `INV-017` | Cancel фиксирует состав очереди. Закрытие ждёт освобождения всех резервов | [Отмена](#cancel) | Model Checked + Simulation |
-| `INV-018` | Успех требует завершённой работы и доступных выходов. Закрытый итог неизменен | [Завершение](#closure) | Simulation |
-| `INV-019` | Первый отзыв живой попытки даёт одну остановку. Её результат не принимается | [Квитанции](#timeout) | Model Checked |
-| `INV-020` | Сверка сохраняет доказанные факты и отклоняет противоречия. Успех действующей попытки принимается один раз после освобождения | [Квитанции](#timeout) | Model Checked |
-| `INV-021` | Автоповтор требует подтверждённой причины, срока и остатка общего лимита хода. Согласие учитывается отдельно | [Лимиты](#limits) | Model Checked + Simulation |
-| `INV-022` | Вход, условие и экспорт используют принятую редакцию | [Материалы](#material) | Simulation |
-| `INV-023` | Экспорт требует согласия по открытому вопросу о том же материале | [Согласие](#approval) | Model Checked + Simulation |
-| `INV-024` | Все вердикты относятся к одной редакции. Отказы образуют один раунд | [Рецензии](#review) | Model Checked + Simulation |
-| `INV-025` | Программа запускается только после записи допуска на актуальной версии | [Запись](#commit) | Simulation |
-| `INV-026` | Повтор прежнего назначения и его замена исключают друг друга | [Замена](#replacement) | Model Checked + Simulation |
-| `INV-027` | Проверки, согласия и успешная сверка цели относятся к одной паре коммитов | [Приёмка](#delivery) | Model Checked + Simulation |
-| `INV-028` | Каждая принятая пара продолжает результат в порядке поставок | [Порядок](#order) | Model Checked + Simulation |
+| `INV-001` | Stop and Cancel withdraw the original reservations of A and B forever | [Admission](#admission) | Model Checked |
+| `INV-002` | One attempt ID gets at most one admission | [Admission](#admission) | Model Checked |
+| `INV-003` | From Pause to Resume, or to Retry with an explicit continuation, admission is forbidden | [Admission](#admission) | Model Checked |
+| `INV-004` | Before admission Finished is rejected. After a withdrawal it gives no success and does not open C | [Admission](#admission) | Model Checked |
+| `INV-005` | C gets both accepted outputs with the right sources, IDs and revisions only outside a pause and without Stop or Cancel in the history | [Admission](#admission) | Model Checked |
+| `INV-006` | With an unknown outcome a retry needs consent to a current question | [Retry](#retry) | Model Checked |
+| `INV-007` | One consent permits one new attempt with a new ID within the bounds of the model | [Retry](#retry) | Model Checked |
+| `INV-008` | After the consent and before the dispatch a new reconciliation Unknown of the same attempt is needed | [Retry](#retry) | Model Checked |
+| `INV-009` | A success of the current T1 before T2 is dispatched closes the question and rules out a retry | [Retry](#retry) | Model Checked |
+| `INV-010` | A duplicate fact creates no question and no dispatch | [Retry](#retry) | Model Checked |
+| `INV-011` | The number of reservations does not exceed `maxParallel` | [Resources](#resources) | Model Checked |
+| `INV-012` | The GPU has at most one owner | [Resources](#resources) | Model Checked |
+| `INV-013` | A reservation belongs to its attempt from the dispatch until the release is confirmed | [Resources](#resources) | Model Checked |
+| `INV-014` | Dispatch is forbidden from Stop to Resume, or to Retry with an explicit continuation, and forever after Cancel | [Resources](#resources) | Model Checked |
+| `INV-015` | When dispatch is permitted, after Finished or Wake both slots and the GPU are taken | [Resources](#resources) | Model Checked |
+| `INV-016` | Once T2 is dispatched, a late fact of T1 does not change T2, the node or the dispatches | [Isolation](#isolation) | Model Checked + Simulation |
+| `INV-017` | Cancel fixes the contents of the queue. Closing waits until all reservations are released | [Cancellation](#cancel) | Model Checked + Simulation |
+| `INV-018` | A success needs finished work and available outputs. A closed result does not change | [Completion](#closure) | Simulation |
+| `INV-019` | The first withdrawal of a live attempt gives one stop. Its result is not accepted | [Receipts](#timeout) | Model Checked |
+| `INV-020` | Reconciliation keeps proven facts and rejects contradictions. A success of the current attempt is accepted once, after the release | [Receipts](#timeout) | Model Checked |
+| `INV-021` | An automatic retry needs a confirmed cause, its due time and something left of the shared limit of the turn. A consent is counted separately | [Limits](#limits) | Model Checked + Simulation |
+| `INV-022` | An input, a condition and an export use the accepted version | [Materials](#material) | Simulation |
+| `INV-023` | An export needs consent to an open question about the same material | [Consent](#approval) | Model Checked + Simulation |
+| `INV-024` | All verdicts belong to one version. Refusals make up one round | [Reviews](#review) | Model Checked + Simulation |
+| `INV-025` | A program starts only after its admission is written on the current version | [Writing](#commit) | Simulation |
+| `INV-026` | A retry of the earlier assignment and its replacement rule each other out | [Replacement](#replacement) | Model Checked + Simulation |
+| `INV-027` | The checks, the consents and the successful check of the target belong to one pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
+| `INV-028` | Each accepted pair continues the result in the order of deliveries | [Order](#order) | Model Checked + Simulation |
 
-Только запись продвигает обход. План меняется только при `Revise`. Конфликт, отказ, устаревший ответ и избыточная команда оставляют план, журнал и состояние прежними. Проверяются также повторные запросы и закрытые ID.
+Only a write moves the search forward. The plan changes only on `Revise`. A conflict, a refusal, a stale answer and a redundant command leave the plan, the journal and the state as they were. Repeated requests and closed IDs are checked too.
 
-**Как читать результат.** Код 0 подтверждает весь ограниченный обход, `data.history` показывает одну ветвь. Seed не сокращает поиск. При `scenario_mismatch` смотрите ID, начало, кратчайшее продолжение и команду повтора в `error.message`. При равенстве важен порядок начал, затем запросов.
+**How to read a result.** Code 0 confirms the whole bounded search, and `data.history` shows one branch. The seed does not shorten the search. On `scenario_mismatch` see the ID, the start, the shortest continuation and the repeat command in `error.message`. On a tie the order of the starts matters, then the order of the requests.
 
-Модели проверяют решения по переданным фактам. Они не доказывают завершение всех запусков и однократность внешнего эффекта. Реальные процессы, SQLite на диске, Git и терминал проверяет `cargo test --locked --offline --test integration`.
+The models check decisions made on the facts they are given. They do not prove that every run finishes or that an external effect happens once. Real processes, SQLite on disk, Git and the terminal are checked by `cargo test --locked --offline --test integration`.
 
-Далее T — попытка, Q — вопрос, J — задание, V — редакция. Время запросов равно длине журнала в миллисекундах, кроме модели срока с шагом 1 с.
+Below T is an attempt, Q a question, J a job and V a version. The time of a request equals the length of the journal in milliseconds, except in the timeout model, where the step is 1 s.
 
 <a name="admission"></a>
 
-## INV-001–INV-005. Допуск и передача результатов
+## INV-001–INV-005. Admission and passing results
 
-**parallel-join · 6 записей после Begin.** Зарезервированы A и B. Варианты по порядку — Pause, Resume, Stop, Cancel, затем Admit и успешный Finished для A, затем для B.
+**parallel-join · 6 records after Begin.** A and B are reserved. The options in order are Pause, Resume, Stop, Cancel, then Admit and a successful Finished for A, then for B.
 
-- `Stop → Resume → Admit(A)` отклоняет допуск. После паузы с продолжением он разрешён один раз. Преждевременный Finished отклоняется.
-- `Admit(A) → Cancel → Finished(A)` сохраняет факт без успеха A. C не выдаётся.
-- В обоих порядках завершения C получает `A.text = first` слева и `B.text = ok` справа. Более поздней записи приёмки соответствует большая версия.
+- `Stop → Resume → Admit(A)` rejects the admission. After a pause with a continuation it is permitted once. An early Finished is rejected.
+- `Admit(A) → Cancel → Finished(A)` keeps the fact without a success of A. C is not dispatched.
+- In both orders of completion C gets `A.text = first` on the left and `B.text = ok` on the right. The later record of acceptance has the higher revision.
 
 ```sh
 autopilot simulate --scenario model-check-admission --seed 42 --json
@@ -60,15 +60,15 @@ autopilot simulate --scenario model-check-admission --seed 42 --json
 
 <a name="retry"></a>
 
-## INV-006–INV-010. Восстановление и повтор
+## INV-006–INV-010. Recovery and retry
 
-**protocol · 6 записей после Unknown(T1).** Шаг `one` допущен, группа остановлена, открыт Q1. Варианты — Resume, Wake, Unknown и Success для T1, согласие и отказ по каждому вопросу. С выдачи T2 добавляются её Admit, Unknown и Success.
+**protocol · 6 records after Unknown(T1).** The step `one` is admitted, the group has stopped and Q1 is open. The options are Resume, Wake, Unknown and Success for T1, a consent and a refusal for each question. Once T2 is dispatched, its Admit, Unknown and Success are added.
 
-- `Approve(Q1) → Wake` не выдаёт T2. `Approve(Q1) → Unknown(T1) → Wake` выдаёт её один раз. Повтор Unknown до изменения фактов избыточен.
-- `Reject(Q1) → Resume` открывает Q2. Согласие по Q1 устарело.
-- Даже после согласия и новой сверки успех действующей T1 до выдачи T2 сохраняет `first`. Материал T2 — `ok`.
+- `Approve(Q1) → Wake` does not dispatch T2. `Approve(Q1) → Unknown(T1) → Wake` dispatches it once. Repeating Unknown before the facts change is redundant.
+- `Reject(Q1) → Resume` opens Q2. A consent to Q1 is stale.
+- Even after a consent and a new reconciliation, a success of the current T1 before the dispatch of T2 keeps `first`. The material of T2 is `ok`.
 
-Автоповтор, отзыв резерва до допуска и таймер проверяются отдельно.
+An automatic retry, the withdrawal of a reservation before admission and the timer are checked separately.
 
 ```sh
 autopilot simulate --scenario model-check-retry --seed 42 --json
@@ -76,11 +76,11 @@ autopilot simulate --scenario model-check-retry --seed 42 --json
 
 <a name="resources"></a>
 
-## INV-011–INV-015. Удержание и освобождение ресурсов
+## INV-011–INV-015. Holding and releasing resources
 
-**resources · 4 записи после допуска A и E.** Два слота, один GPU. A–D требуют GPU, E и F только слот. Пробы — Stop, Cancel, Resume, Wake, Unknown(A), Busy(A), Released(A), Done(A), Done(E). У Unknown нет подтверждения остановки, у Busy группа работает.
+**resources · 4 records after A and E are admitted.** Two slots, one GPU. A–D need the GPU, E and F need only a slot. The probes are Stop, Cancel, Resume, Wake, Unknown(A), Busy(A), Released(A), Done(A) and Done(E). Unknown has no confirmation that the group stopped, and with Busy the group is working.
 
-`Busy(A) → Done(E) → Released(A) → Wake` передаёт слот E задаче F. Только после освобождения A задача B получает GPU, хотя вопрос о повторе A открыт. После Cancel освобождение обоих резервов закрывает запуск. Новые назначения в этой модели не исполняются.
+`Busy(A) → Done(E) → Released(A) → Wake` gives the slot of E to job F. B gets the GPU only after A is released, although the question about retrying A is open. After Cancel the release of both reservations closes the run. New assignments are not executed in this model.
 
 ```sh
 autopilot simulate --scenario model-check-resources --seed 42 --json
@@ -88,9 +88,9 @@ autopilot simulate --scenario model-check-resources --seed 42 --json
 
 <a name="isolation"></a>
 
-## INV-016. Изоляция попыток
+## INV-016. Isolation of attempts
 
-В пределах шести записей [модели повтора](#retry) после выдачи T2 даже до её допуска поздний успех T1 не меняет резерв, квитанцию и вопрос T2. До выдачи действует INV-009.
+Within the six records of the [retry model](#retry), once T2 is dispatched and even before its admission, a late success of T1 does not change the reservation, the receipt or the question of T2. Before the dispatch INV-009 applies.
 
 ```sh
 autopilot simulate --scenario model-check-retry --seed 42 --json
@@ -98,7 +98,7 @@ autopilot simulate --scenario model-check-retry --seed 42 --json
 
 **Simulation**
 
-После согласия по Q2 последовательность `Success(T1) → Wake` не создаёт выдачу. Только `Unknown(T2) → Wake` открывает T3.
+After a consent to Q2 the sequence `Success(T1) → Wake` creates no dispatch. Only `Unknown(T2) → Wake` opens T3.
 
 ```sh
 autopilot simulate --scenario engine-state --seed 42 --json
@@ -106,11 +106,11 @@ autopilot simulate --scenario engine-state --seed 42 --json
 
 <a name="cancel"></a>
 
-## INV-017. Окончательная отмена
+## INV-017. Final cancellation
 
-**local, checks · 3 записи после допуска J1/format.** Пробы — Cancel, добавление J2 до её первой записи, отказ исходной попытки с остановкой группы, Resume.
+**local, checks · 3 records after J1/format is admitted.** The probes are Cancel, adding J2 before its first record, a failure of the original attempt with its group stopped, and Resume.
 
-`Add(J2) → Cancel` сохраняет J2. При обратном порядке правка отклоняется. `Cancel → Finished` освобождает последний слот и закрывает запуск с кодом 4.
+`Add(J2) → Cancel` keeps J2. In the reverse order the change is rejected. `Cancel → Finished` releases the last slot and closes the run with code 4.
 
 ```sh
 autopilot simulate --scenario model-check-cancel --seed 42 --json
@@ -118,7 +118,7 @@ autopilot simulate --scenario model-check-cancel --seed 42 --json
 
 **Simulation**
 
-Клиенты проверяют правки после Stop, запрет даже предпросмотра после Cancel и конфликт старого подтверждения. Отмена закрывает вопрос об отзыве, сохраняет неизвестный исход соседа.
+Clients check changes after Stop, that even a preview is forbidden after Cancel, and the conflict of an old confirmation. A cancellation closes the withdrawal question and keeps the unknown outcome of a neighbour.
 
 ```sh
 autopilot simulate --scenario queue-control --seed 42 --json
@@ -127,13 +127,13 @@ autopilot simulate --scenario documents --seed 42 --json
 
 <a name="closure"></a>
 
-## INV-018. Успех и окончательность
+## INV-018. Success and finality
 
 **Simulation**
 
-В Git снятие последней задачи сохраняет базу и открытую очередь. После пополнения второй Begin не нужен. В local снятие отказавшей задачи может оставить только успешные и закрыть очередь. Пустой прямой граф без обязательных выходов успешен.
+In Git, removing the last job keeps the base and the open queue. After it is filled again no second Begin is needed. In local, removing a failed job may leave only successful ones and close the queue. An empty direct graph without required outputs is successful.
 
-Незакрытый вопрос, живая попытка, отказ вложенной проверки или отсутствие обязательного выхода исключают успех. До закрытия допустима доработка. После закрытия поздние факты, ответы, Resume и Wake итог не меняют.
+An open question, a live attempt, a refusal by a nested check or a missing required output rule out a success. Before closing a repair is allowed. After closing late facts, answers, Resume and Wake do not change the result.
 
 ```sh
 autopilot simulate --scenario queue-control --seed 42 --json
@@ -148,19 +148,19 @@ autopilot simulate --scenario parallel-review --seed 42 --json
 
 <a name="timeout"></a>
 
-## INV-019–INV-020. Отзыв, квитанции и повтор
+## INV-019–INV-020. Withdrawal, receipts and retry
 
-**protocol · срок 1 с, без автоповторов.** Успех X возвращает `first`, Y — `ok`.
+**protocol · a timeout of 1 s, no automatic retries.** The success X returns `first`, Y returns `ok`.
 
-| Начало | Пробы по порядку | Глубина |
+| Start | Probes in order | Depth |
 | --- | --- | --- |
-| Допущена T1 | Таймер T1, Stop, Cancel, X с живой группой и эффектом, слабая сверка с освобождением, X, Y, доказанное отсутствие старта | 3 |
-| Таймер T1, затем Busy, Resume и Unknown с освобождением | Согласие по Q1, Unknown и Success T1, Wake, Cancel, Stop, таймер T1, Pause, Resume. С выдачи T2 ещё Admit, Success и Unknown T2 | 5 |
-| Stop вместо таймера, затем та же последовательность | Как во второй строке | 5 |
+| T1 is admitted | The timer of T1, Stop, Cancel, X with a live group and an effect, a weak reconciliation with a release, X, Y, proof that nothing started | 3 |
+| The timer of T1, then Busy, Resume and Unknown with a release | A consent to Q1, Unknown and Success of T1, Wake, Cancel, Stop, the timer of T1, Pause, Resume. Once T2 is dispatched, also Admit, Success and Unknown of T2 | 5 |
+| Stop instead of the timer, then the same sequence | As in the second row | 5 |
 
-Таймер после завершения избыточен. Таймер до успеха даёт одну остановку даже с последующим Stop. Слот занят до освобождения. Слабая сверка сохраняет X, старт и эффект. Противоречащие Y и отсутствие старта отклоняются.
+A timer after completion is redundant. A timer before the success gives one stop, even with a Stop that follows. The slot is taken until the release. A weak reconciliation keeps X, the start and the effect. The contradicting Y and the absence of a start are rejected.
 
-После отзыва и согласия нужна новая сверка T1. Её поздний успех остаётся в квитанции. На Wake возможна T2, старый таймер её не останавливает. Границу срока отдельно проверяет `attempt-timeout`.
+After a withdrawal and a consent a new reconciliation of T1 is needed. Its late success stays in the receipt. T2 is possible on Wake, and the old timer does not stop it. `attempt-timeout` checks the edge of the timeout separately.
 
 ```sh
 autopilot simulate --scenario model-check-timeout --seed 42 --json
@@ -168,11 +168,11 @@ autopilot simulate --scenario model-check-timeout --seed 42 --json
 
 <a name="limits"></a>
 
-## INV-021. Основания и лимиты повторов
+## INV-021. Grounds and limits of retries
 
-**Ожидающий агент · 4 записи с шагом 1 с.** После invalidResponse у T1 разрешён один повтор через 2 с. Общий обход проверяет Wake, адресный Retry, Pause, Resume, Stop, Cancel и Admit(T2). По времени и действиям журнала проверяются INV-003, INV-014 и INV-021. Выдача возможна единожды с границы срока, допуск требует действующего резерва и разрешённого режима. Достигнуты отказ конкурирующему Retry, выдача на границе и последующий допуск.
+**A waiting agent · 4 records with a step of 1 s.** After invalidResponse T1 is permitted one retry in 2 s. The shared search checks Wake, a targeted Retry, Pause, Resume, Stop, Cancel and Admit(T2). INV-003, INV-014 and INV-021 are checked by the times and the actions in the journal. A dispatch is possible once, from the due time on, and an admission needs a current reservation and a permitted mode. A refusal to a competing Retry, a dispatch on the edge and the admission that follows are all reached.
 
-**Агент · 4 записи после известного отказа T1.** Для INV-003, INV-014 и INV-021 перебираются подтверждения исходной версии, новое предложение при смене версии, Pause, Resume, Stop, Cancel, Wake и Admit(T2). Два клиента отправляют одно и то же решение. Повторное подтверждение после записи даёт конфликт. Одно согласие даёт не более одной выдачи. До явного продолжения выдача и допуск запрещены, после Cancel запрет окончательный. Достижимы Retry → Wake → Admit и Stop → Retry с продолжением → Wake → Admit.
+**An agent · 4 records after a known failure of T1.** For INV-003, INV-014 and INV-021 the search covers confirmations of the original version, a new proposal when the version changes, Pause, Resume, Stop, Cancel, Wake and Admit(T2). Two clients send the same decision. A repeated confirmation after the write gives a conflict. One consent gives at most one dispatch. Dispatch and admission are forbidden until an explicit continuation, and forever after Cancel. Retry → Wake → Admit and Stop → Retry with a continuation → Wake → Admit are reachable.
 
 ```sh
 autopilot simulate --scenario model-check-retry --seed 42 --json
@@ -180,11 +180,11 @@ autopilot simulate --scenario model-check-retry --seed 42 --json
 
 **Simulation**
 
-При `retry = { limit = 1, on = ["unstarted"] }` второй временный отказ до старта исчерпывает бюджет даже через паузу и восстановление. Лимит 0, постоянный отказ, таймер и неизвестный эффект сами по себе автоповтора не дают.
+With `retry = { limit = 1, on = ["unstarted"] }` a second temporary refusal before the start uses up the budget even across a pause and a recovery. A limit of 0, a permanent failure, a timer and an unknown effect give no automatic retry by themselves.
 
-Для unstarted → transient → transient при лимите 2 проверяются три выдачи. Срок начинается при освобождении группы. За 1 мс до срока и при занятом слоте выдача запрещена. Поздний успех, сведения о последствиях и отмена снимают ожидание. Проверены продолжение после срока и оставшийся лимит после ручного повтора.
+For unstarted → transient → transient with a limit of 2 three dispatches are checked. The delay begins when the group is released. Dispatch is forbidden 1 ms before the due time and while the slot is taken. A late success, news of consequences and a cancellation end the waiting. Continuing after the due time and the rest of the limit after a manual retry are checked.
 
-Если ведущий потерян после выдачи T2 до допуска, Resume подтверждает отсутствие старта и выдаёт T3 с теми же входами. После Pause резерв T2 сохраняется до явного продолжения. После Stop он отозван. Поздний допуск закрытой или отозванной T2 запрещён. У восстановления T3 нет второй отметки ручного или автоматического повтора и второго списания. Этот случай выходит за границы INV-007.
+If the driver is lost after T2 is dispatched and before its admission, Resume confirms that nothing started and dispatches T3 with the same inputs. After Pause the reservation of T2 is kept until an explicit continuation. After Stop it is withdrawn. A late admission of a closed or withdrawn T2 is forbidden. The recovery T3 has no second mark of a manual or automatic retry and is not charged twice. This case is outside the bounds of INV-007.
 
 ```sh
 autopilot simulate --scenario recovery --seed 42 --json
@@ -193,15 +193,15 @@ autopilot simulate --scenario engine-state --seed 42 --json
 
 <a name="material"></a>
 
-## INV-022. Пригодность материала
+## INV-022. Fitness of the material
 
 **Simulation**
 
-Сверяются источник, значение, версия, ID попытки и файла. Литералы и входы плана сохраняют версию 0 без попытки.
+The source, the value, the revision and the IDs of the attempt and the file are compared. Literals and inputs of the plan keep revision 0 without an attempt.
 
-- Пропуск допустим для `after`. Отсутствие обязательного входа, условия или выхода, несовместимая схема и отказ вложенной проверки блокируют зависимую работу.
-- Оба порядка завершения ветвей должны дать правильные порты сборщика. Для `nested-join` seed 43 меняет имя автора.
-- В `material` пропажа версии файла (42) и отказ программы (43) исключают экспорт. В `external-repair` после доработки передаётся новое резюме. Seed 1 добавляет проверку, 2 оставляет ложное условие, 4 даёт неполный ответ, 11 нарушает ограничение входа.
+- A skip is allowed for `after`. A missing required input, condition or output, an incompatible schema and a refusal by a nested check block the work that depends on them.
+- Both orders in which the branches finish have to give the collector the right ports. For `nested-join` seed 43 changes the name of the author.
+- In `material` a lost file version (42) and a failed program (43) rule out the export. In `external-repair` a new summary is passed after the repair. Seed 1 adds a check, 2 leaves the condition false, 4 gives an incomplete reply and 11 breaks a limit of the input.
 
 ```sh
 autopilot simulate --scenario conditions --seed 42 --json
@@ -222,37 +222,37 @@ autopilot simulate --scenario external-repair --seed 42 --json
 
 <a name="approval"></a>
 
-## INV-023. Действующее согласие
+## INV-023. A consent in force
 
-**report · два слота.** Знак означает значение `accepted` успешной проверки. Для INV-023 и INV-024 используются три начала.
+**report · two slots.** The sign is the value of `accepted` in a successful check. INV-023 and INV-024 use three starts.
 
-| Начало | Пробы по порядку | Глубина |
+| Start | Probes in order | Depth |
 | --- | --- | --- |
-| Допущены оба рецензента V1 | facts+, facts−, review+, review−, Pause, Resume, Wake, Cancel | 3 |
-| После facts− и review+ проверяется доработанная V2 | Два прежних вердикта V1, затем те же восемь проб для V2 | 3 |
-| После двух положительных вердиктов V2 открыт Q1 | Resume, Wake, Pause, Cancel, затем согласие, отказ и текст по каждому вопросу | 5 |
+| Both reviewers of V1 are admitted | facts+, facts−, review+, review−, Pause, Resume, Wake, Cancel | 3 |
+| After facts− and review+ the repaired V2 is being checked | The two earlier verdicts on V1, then the same eight probes for V2 | 3 |
+| After two positive verdicts on V2 Q1 is open | Resume, Wake, Pause, Cancel, then a consent, a refusal and a text for each question | 5 |
 
-В `Reject(Q1) → Resume → Wake → Approve(Q2) → Wake` экспорт получает V2 ровно один раз. Ответ по Q1 не заменит согласие по Q2. Пауза удерживает выдачу, отмена отзывает вопрос.
+In `Reject(Q1) → Resume → Wake → Approve(Q2) → Wake` the export gets V2 exactly once. An answer to Q1 does not replace a consent to Q2. A pause holds the dispatch and a cancellation withdraws the question.
 
 ```sh
 autopilot simulate --scenario model-check-review --seed 42 --json
 ```
 
-**[Раннее согласование](../scenarios/approval/workflows/early.toml) · два слота.** C сверяет статью с таблицей Z. D проверяет Z. U остаётся открытым на другом материале. Дополнительные начала того же обхода `model-check-review` проверяют потерю основания P при отказе D.
+**[Early approval](../scenarios/approval/workflows/early.toml) · two slots.** C compares the article with table Z. D checks Z. U stays open on another material. Extra starts of the same `model-check-review` search check that P loses its grounds when D refuses.
 
-| Начало | Пробы по порядку | Глубина |
+| Start | Probes in order | Depth |
 | --- | --- | --- |
-| После C открыт первый вопрос P, D допущена | D−, согласие, отказ, Pause, Resume, Wake | 3 |
-| Согласие записано, E зарезервирована | Те же шесть и допуск E | 3 |
-| После отзыва резерва, доработки Z и успеха C открыт новый вопрос P по прежней редакции | Новое согласие, старое согласие, старый допуск E, Wake | 3 |
+| After C the first question P is open and D is admitted | D−, a consent, a refusal, Pause, Resume, Wake | 3 |
+| The consent is written and E is reserved | The same six and the admission of E | 3 |
+| After the reservation is withdrawn, Z repaired and C successful, a new question P is open for the same version | A new consent, the old consent, the old admission of E, Wake | 3 |
 
-Проверяются оба порядка ответа и возврата, дубли, поздний ответ, оба порядка допуска и возврата, пауза и возобновление. После D− нет старого выхода P, нового допуска по нему или успешного завершения. При новом согласии два Wake дают ровно одну новую выдачу E.
+Both orders of an answer and a return, duplicates, a late answer, both orders of an admission and a return, a pause and a continuation are checked. After D− there is no old output of P, no new admission based on it and no successful completion. With a new consent two Wake events give exactly one new dispatch of E.
 
 **Simulation**
 
-`autopilot simulate --scenario parallel-review --seed 42 --json` проверяет версии и историю, в том числе редакцию без вопроса, цепочку вложенных согласований, пропуск, сохранение квитанции и диалог до и после отзыва. В Integration `cargo test --locked --offline --test integration -- terminal` проверяет подготовленное согласие при перерисовке, переход к вопросу именно выбранного шага и отдельный ответ.
+`autopilot simulate --scenario parallel-review --seed 42 --json` checks versions and history, including a version without a question, a chain of nested approvals, a skip, a kept receipt and a dialogue before and after a withdrawal. In Integration `cargo test --locked --offline --test integration -- terminal` checks a prepared consent during a repaint, the move to the question of exactly the selected step and a separate answer.
 
-После смены кандидата старое согласие не открывает аудит новой пары. Повторного запуска авторов нет.
+After the candidate changes, an old consent does not open the audit of the new pair. The authors are not started again.
 
 ```sh
 autopilot simulate --scenario queue-delivery --seed 42 --json
@@ -260,21 +260,21 @@ autopilot simulate --scenario queue-delivery --seed 42 --json
 
 <a name="review"></a>
 
-## INV-024. Целостность раунда
+## INV-024. Integrity of a round
 
-В [трёх началах report](#approval) проверяются оба порядка каждой пары вердиктов. Текст намеренно противоречит `accepted`. До второго вердикта нет ни доработки, ни согласования.
+In the [three starts of report](#approval) both orders of each pair of verdicts are checked. The text contradicts `accepted` on purpose. Until the second verdict there is neither a repair nor an approval.
 
-Два отказа V1 дают один возврат автору с прежней сессией, входами, материалом и замечаниями в порядке путей. V2 по тому же пути получает новый ID файла и новые сессии проверяющих. Поздние ответы V1 отклоняются. Повторный отказ исчерпывает лимит.
+Two refusals of V1 give one return to the author with the same session, inputs, material and the issues in the order of the paths. V2 at the same path gets a new file ID and new sessions of the reviewers. Late replies on V1 are rejected. A repeated refusal uses up the limit.
 
-Варианты [report-recheck](../examples/article/workflows/report-recheck.toml) используют два слота. В каждом начале обход до глубины 2 проверяет оба порядка завершения и дубли, подтверждает достижимость обеих перестановок и воспроизводит решения. A — `facts`, B — `review`, C — `recheck`. Сверка выбирает только отказы A.
+The variants of [report-recheck](../examples/article/workflows/report-recheck.toml) use two slots. From each start a search to depth 2 checks both orders of completion and duplicates, confirms that both permutations are reachable and replays the decisions. A is `facts`, B is `review` and C is `recheck`. The recheck takes only the refusals of A.
 
-| Начало | Пробы | Требуемый исход |
+| Start | Probes | Required outcome |
 | --- | --- | --- |
-| После A+ и B− на V1 допущены A и B на V2 | A+, B+ и два поздних ответа V1 | C пропущена, следующий отказ `final` возвращает V2 |
-| После A− и B+ на V1 допущены A и B на V2 | Те же четыре пробы | C получает ровно отказ A с V1 и предмет V2. После C+ отказ `final` возвращает V2 |
-| После A+ допущены B и независимый D (`delay`), C ждёт D через `after` в группе с B | B−, D завершён | C пропускается, ровно один возврат от B, без согласования и экспорта |
+| After A+ and B− on V1, A and B are admitted on V2 | A+, B+ and two late replies on V1 | C is skipped, the next refusal by `final` returns V2 |
+| After A− and B+ on V1, A and B are admitted on V2 | The same four probes | C gets exactly the refusal by A with V1 and the subject V2. After C+ a refusal by `final` returns V2 |
+| After A+, B and the independent D (`delay`) are admitted, C waits for D through `after` in one group with B | B−, D finished | C is skipped, exactly one return from B, no approval and no export |
 
-После двух успехов V2 дополнительно подаются оба поздних ответа V1. Они отклоняются. Продолжение до отказа `final` проверяется из каждого достигнутого порядка.
+After two successes on V2 both late replies on V1 are sent as well. They are rejected. The continuation up to the refusal by `final` is checked from each order reached.
 
 ```sh
 autopilot simulate --scenario model-check-review --seed 42 --json
@@ -282,7 +282,7 @@ autopilot simulate --scenario model-check-review --seed 42 --json
 
 **Simulation**
 
-В двух сверках после разных возвратов сохраняются оба прежних отказа. Пропуск завершает ожидание через `after`, чтение отсутствующего выхода даёт ошибку. Ручное исправление снимка сохраняет замечание только в своём задании. Сценарии доводят экспорт до конца, проверяют прерывание и ручную доработку сверх лимита. Повтор одного раунда не удваивает расход. После исправлений автора и интеграции личный расход равен 1, общий — 2. Независимый сосед выполняется один раз.
+In two rechecks after different returns both earlier refusals are kept. A skip ends the waiting through `after`, and reading a missing output gives an error. A manual fix of a snapshot keeps the issue only in its own job. The scenarios take the export to the end and check an interruption and a manual repair above the limit. Repeating a round is not charged twice. After fixes by the author and of the integration the author's own spending is 1 and the shared one is 2. An independent neighbour runs once.
 
 ```sh
 autopilot simulate --scenario parallel-review --seed 42 --json
@@ -295,15 +295,15 @@ autopilot simulate --scenario queue-editions --seed 42 --json
 
 <a name="commit"></a>
 
-## INV-025. Запись предшествует действию
+## INV-025. The write comes before the action
 
 **Simulation**
 
-Две сессии читают одну версию журнала в памяти. После конфликта состояние и следующие решения сверяются с полным восстановлением.
+Two sessions read one version of the journal in memory. After a conflict the state and the next decisions are compared with a full recovery.
 
-- Pause или Stop опережает Admit. При конфликте или ошибке хранения программа не получает работу.
-- Дубликат ответа избыточен, другой ответ устарел. Из конкурирующих правок записывается одна. После добавления J2 старый Begin отклонён.
-- В `documents` с seed 42 первым записано согласие на повтор, запрос отзыва получает `version_conflict`. С seed 43 первым записан отзыв, старый ответ получает `stale_request`.
+- Pause or Stop gets ahead of Admit. On a conflict or a storage error the program gets no work.
+- A duplicate answer is redundant, a different one is stale. Of two competing changes one is written. After J2 is added the old Begin is rejected.
+- In `documents` with seed 42 the consent to a retry is written first, and the withdrawal request gets `version_conflict`. With seed 43 the withdrawal is written first, and the old answer gets `stale_request`.
 
 ```sh
 autopilot simulate --scenario recovery --seed 42 --json
@@ -314,16 +314,16 @@ autopilot simulate --scenario documents --seed 42 --json
 
 <a name="replacement"></a>
 
-## INV-026. Повтор и замена назначения
+## INV-026. Retry and replacement of an assignment
 
-**local · 3 записи от каждого начала.** У J1 документ first/A, T1 завершилась отказом и освободила слот. J2 успешна, J3 ждёт J1. Поколение 0, редакция очереди 2.
+**local · 3 records from each start.** J1 has the document first/A, T1 ended with a failure and released its slot. J2 is successful and J3 waits for J1. The generation is 0 and the queue revision is 2.
 
-1. Открыт Q1 о повторе после Stop, Resume, Stop. Курсор 10.
-2. Дополнительно открыт и одобрен отзыв Q2. Курсор 12, план прежний.
+1. Q1 about a retry is open after Stop, Resume, Stop. The cursor is 10.
+2. In addition the withdrawal Q2 is open and approved. The cursor is 12 and the plan is the same.
 
-Пробы — запрос отзыва и запись замены на текущем и устаревшем курсоре до смены поколения, поздний необратимый эффект T1, Resume, Stop, Wake, согласие и отказ по каждому вопросу.
+The probes are the withdrawal request and the write of a replacement on the current and on a stale cursor before the generation changes, a late irreversible effect of T1, Resume, Stop, Wake, a consent and a refusal for each question.
 
-Согласие на повтор сохраняет прежний вход. Отзыв вытесняет Q1. В `Review → Approve(Q2) → Revise` только запись Revise меняет поколение на 1 и редакцию на 3. Resume без замены или подтверждённый эффект снимает разрешение.
+A consent to a retry keeps the earlier input. A withdrawal displaces Q1. In `Review → Approve(Q2) → Revise` only the write of Revise changes the generation to 1 and the revision to 3. Resume without a replacement or a confirmed effect removes the permission.
 
 ```sh
 autopilot simulate --scenario model-check-replacement --seed 42 --json
@@ -331,7 +331,7 @@ autopilot simulate --scenario model-check-replacement --seed 42 --json
 
 **Simulation**
 
-Проверяются блокировка при неизвестном исходе, занятом ресурсе и выданном потребителе, новый бюджет J1, история и расход соседа. После успеха новой попытки открывается J3. Выданную Git-задачу нельзя заменить или повторно импортировать после снятия.
+Blocking on an unknown outcome, a busy resource and a dispatched consumer, the new budget of J1 and the history and spending of a neighbour are checked. J3 opens once the new attempt succeeds. A dispatched Git job cannot be replaced or imported again after its removal.
 
 ```sh
 autopilot simulate --scenario documents --seed 42 --json
@@ -341,17 +341,17 @@ autopilot simulate --scenario queue-edits --seed 42 --json
 
 <a name="delivery"></a>
 
-## INV-027. Допустимость приёмки
+## INV-027. When acceptance is allowed
 
-**Git · два слота.** J2 готова первой. У J1 проверены снимок, обе рецензии, кандидат B и его аудит. H — принятый коммит, сначала база A. Для INV-027 и INV-028 используются три начала.
+**Git · two slots.** J2 is ready first. For J1 the snapshot, both reviews, the candidate B and its audit are checked. H is the accepted commit, at first the base A. INV-027 and INV-028 use three starts.
 
-| Начало | Пробы по порядку | Глубина |
+| Start | Probes in order | Depth |
 | --- | --- | --- |
-| Открыт вопрос графа G о H → B | Согласие и отказ по G, Wake, Cancel. После выдачи CheckCriteria ещё Admit и успешный Finished с документами B | 4 |
-| G одобрен, открыт K по пунктам 3 и 7 | Согласие и отказ по G, согласие, отказ и текст по K, Wake, Pause, Resume, Cancel | 3 |
-| Оба согласия записаны, допущена CheckTarget | Finished, сверка успеха, сверка Unknown с освобождением, Stop, Cancel, Wake | 3 |
+| The question of the graph G about H → B is open | A consent and a refusal for G, Wake, Cancel. Once CheckCriteria is dispatched, also Admit and a successful Finished with the documents of B | 4 |
+| G is approved, K about items 3 and 7 is open | A consent and a refusal for G, a consent, a refusal and a text for K, Wake, Pause, Resume, Cancel | 3 |
+| Both consents are written, CheckTarget is admitted | Finished, a reconciled success, a reconciled Unknown with a release, Stop, Cancel, Wake | 3 |
 
-Отказ по G блокирует проверку документов. Отказ по K удерживает сверку цели. В `Cancel → Finished` результат не принят. В обратном порядке сохраняются оба выхода. Успех уже освобождённой попытки после Unknown и Stop принимается без новой выдачи.
+A refusal for G blocks the check of the documents. A refusal for K holds the check of the target. In `Cancel → Finished` the result is not accepted. In the reverse order both outputs are kept. A success of an attempt already released after Unknown and Stop is accepted without a new dispatch.
 
 ```sh
 autopilot simulate --scenario model-check-delivery --seed 42 --json
@@ -359,7 +359,7 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 
 **Simulation**
 
-Конфликт и отрицательный аудит требуют проверки новой пары. Пересмотр отказа требует нового ID вопроса. Без согласования в графе и при пустых критериях возможна автоматическая приёмка после проверки кандидата.
+A conflict and a negative audit need a check of the new pair. Reconsidering a refusal needs a new question ID. Without an approval in the graph and with empty criteria an automatic acceptance is possible after the candidate is checked.
 
 ```sh
 autopilot simulate --scenario queue-candidate --seed 42 --json
@@ -371,9 +371,9 @@ autopilot simulate --scenario queue-direct-delivery --seed 42 --json
 
 <a name="order"></a>
 
-## INV-028. Непрерывность результата
+## INV-028. Continuity of the result
 
-В [модели поставки](#delivery) проверяются те же глубины 4, 3 и 3. В `Unknown → Success → Wake` только вторая сверка принимает `base = A` и `commit = B` вместе. Интеграция J2 получает базу автора A и цель B. Повтор квитанции не дублирует приёмку или выдачу. Завершение J2 за пределами перебора.
+In the [delivery model](#delivery) the same depths 4, 3 and 3 are checked. In `Unknown → Success → Wake` only the second reconciliation accepts `base = A` and `commit = B` together. The integration of J2 gets the author's base A and the target B. A repeated receipt does not duplicate the acceptance or the dispatch. The completion of J2 is outside the search.
 
 ```sh
 autopilot simulate --scenario model-check-delivery --seed 42 --json
@@ -381,7 +381,7 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 
 **Simulation**
 
-Отказ экспорта сохраняет принятую пару, зависимая задача ждёт успешного повтора экспорта. После смены приоритета и пополнения группы следуют порядку J2, J3, J5, J6. Аудит получает крайние коммиты своей группы и удерживает следующую до успеха. Снятие отказавшей J1 сохраняет порядок J2 → J3.
+A failed export keeps the accepted pair, and a dependent job waits until the export is repeated successfully. After a change of priority and an addition the groups follow the order J2, J3, J5, J6. An audit gets the outer commits of its group and holds the next one until it succeeds. Removing the failed J1 keeps the order J2 → J3.
 
 ```sh
 autopilot simulate --scenario queue-delivery --seed 42 --json
@@ -390,6 +390,6 @@ autopilot simulate --scenario queue-edits --seed 42 --json
 autopilot simulate --scenario queue-control --seed 42 --json
 ```
 
-## Как вести реестр
+## How to keep the registry
 
-При рефакторинге сохраняйте ID. Новой гарантии назначьте новый ID. Меняйте границы, сценарии и реестр вместе. `tests/simulation.rs` сверяет уровни и команды с каталогом CLI.
+Keep the IDs when you refactor. Give a new guarantee a new ID. Change the bounds, the scenarios and the registry together. `tests/simulation.rs` compares the levels and the commands with the catalogue of the CLI.

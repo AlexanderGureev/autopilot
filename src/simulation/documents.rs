@@ -9,6 +9,7 @@ use crate::app::{
     receipt,
     sources::{Inventory, Record},
 };
+use crate::message::Message;
 
 const PROJECT: &str = r#"version=2
 [execution]
@@ -83,12 +84,12 @@ fn local(c: &Catalog) -> Session {
     Session::new(Plan::empty("/virtual".into(), None, c))
 }
 
-fn import(s: &mut Session, c: &Catalog, items: &Inventory, a: Add) -> Result<(), String> {
+fn import(s: &mut Session, c: &Catalog, items: &Inventory, a: Add) -> Result<(), Message> {
     change(s, c, s.select(c, &mut items.clone(), a)?.edit)
 }
 
-fn limits(c: &Catalog) -> Result<(), String> {
-    let text = "я".repeat(65536);
+fn limits(c: &Catalog) -> Result<(), Message> {
+    let text = "\u{44f}".repeat(65536);
     for count in [1, 64] {
         let mut items = Inventory {
             provenance: "project:inbox".into(),
@@ -117,18 +118,18 @@ fn limits(c: &Catalog) -> Result<(), String> {
         let mut empty = local(c);
         let reason = import(&mut empty, c, &items, all()).unwrap_err();
         ensure(
-            reason.contains(key)
-                && reason.contains(limit)
-                && reason.contains("prompt")
+            reason.english().contains(key)
+                && reason.english().contains(limit)
+                && reason.english().contains("prompt")
                 && empty.history.is_empty()
                 && empty.plan.inputs.is_empty(),
-            &reason,
+            &reason.english(),
         )?;
     }
     Ok(())
 }
 
-fn selection(c: &Catalog) -> Result<(), String> {
+fn selection(c: &Catalog) -> Result<(), Message> {
     let mut mixed = inventory("valid");
     mixed.items.insert("A".into(), record("", "A"));
     mixed
@@ -201,7 +202,7 @@ fn selection(c: &Catalog) -> Result<(), String> {
     )?;
 
     let mut s = local(c);
-    let mut items = inventory("## Зависимости\n- 123: data\r\n");
+    let mut items = inventory("## D\u{e9}pendances\n- 123: data\r\n");
     let manual = Add {
         workflow: Some("read".into()),
         input: vec!["prompt=manual".into()],
@@ -249,7 +250,7 @@ fn selection(c: &Catalog) -> Result<(), String> {
                 .eq(["A", "J1", "z.txt"])
             && q.jobs.iter().all(|j| q.dependencies(j).unwrap().is_empty())
             && q.jobs[0].source.is_none()
-            && s.plan.inputs["J3/prompt"] == "## Зависимости\n- 123: data\r\n",
+            && s.plan.inputs["J3/prompt"] == "## D\u{e9}pendances\n- 123: data\r\n",
         "unstable selection or implicit edges",
     )?;
     let from_second = || Add {
@@ -356,9 +357,9 @@ fn selection(c: &Catalog) -> Result<(), String> {
     ensure(
         ["z.txt → A → J1", "outer", "read"]
             .iter()
-            .all(|part| error.contains(part))
+            .all(|part| error.english().contains(part))
             && indirect.history.len() == 1,
-        &error,
+        &error.english(),
     )?;
     items.accepted.insert("J1".into(), Default::default());
     let before = cycle.plan.clone();
@@ -379,7 +380,7 @@ fn selection(c: &Catalog) -> Result<(), String> {
     s.replay()
 }
 
-fn finish(s: &mut Session, node: &str, outcome: Outcome) -> Result<(), String> {
+fn finish(s: &mut Session, node: &str, outcome: Outcome) -> Result<(), Message> {
     let attempt_id = s
         .state
         .latest(node)
@@ -399,7 +400,7 @@ fn finish(s: &mut Session, node: &str, outcome: Outcome) -> Result<(), String> {
     )
 }
 
-fn completed_dependencies() -> Result<(), String> {
+fn completed_dependencies() -> Result<(), Message> {
     let project = r#"version=2
 [sources.first]
 adapter="files"
@@ -504,11 +505,11 @@ argv=["ask"]
     s.replay()
 }
 
-fn failure(c: &Catalog, outcome: Outcome) -> Result<Session, String> {
+fn failure(c: &Catalog, outcome: Outcome) -> Result<Session, Message> {
     failure_in(c, outcome, "run")
 }
 
-fn failure_in(c: &Catalog, outcome: Outcome, run: &str) -> Result<Session, String> {
+fn failure_in(c: &Catalog, outcome: Outcome, run: &str) -> Result<Session, Message> {
     let mut s = local(c);
     let items = inventory("original");
     import(
@@ -543,11 +544,11 @@ fn correction() -> Add {
     }
 }
 
-fn replace(s: &mut Session, c: &Catalog) -> Result<(), String> {
+fn replace(s: &mut Session, c: &Catalog) -> Result<(), Message> {
     import(s, c, &inventory("fixed"), correction())
 }
 
-pub(super) fn replacement(run: &str) -> Result<(Session, impl Fn(usize) -> [Event; 2]), String> {
+pub(super) fn replacement(run: &str) -> Result<(Session, impl Fn(usize) -> [Event; 2]), Message> {
     let catalog = Catalog::read(PROJECT, &workflows())?;
     let mut s = failure_in(&catalog, failed(), run)?;
     send(&mut s, Event::Resume)?;
@@ -622,7 +623,7 @@ fn approval(key: &str) -> Event {
     }
 }
 
-fn request(s: &Session) -> Result<String, String> {
+fn request(s: &Session) -> Result<String, Message> {
     ensure(s.state.requests().len() == 1, "expected one request")?;
     Ok(s.state.requests().keys().next().unwrap().clone())
 }
@@ -639,7 +640,7 @@ pub(super) fn late(effect: bool) -> Event {
     }
 }
 
-fn races(c: &Catalog, seed: u64) -> Result<(), String> {
+fn races(c: &Catalog, seed: u64) -> Result<(), Message> {
     let mut s = failure(
         c,
         Outcome::Unknown {
@@ -725,7 +726,7 @@ fn races(c: &Catalog, seed: u64) -> Result<(), String> {
     )
 }
 
-fn later_evidence(c: &Catalog, seed: u64) -> Result<(), String> {
+fn later_evidence(c: &Catalog, seed: u64) -> Result<(), Message> {
     if seed.is_multiple_of(2) {
         let mut s = failure(c, super::queue::out("unexpected", true.into()))?;
         ensure(
@@ -779,7 +780,7 @@ fn later_evidence(c: &Catalog, seed: u64) -> Result<(), String> {
     s.replay()
 }
 
-fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), String> {
+fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), Message> {
     let id = stopped
         .state
         .latest("J2/step")
@@ -839,7 +840,7 @@ fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), String> {
             matches!(
                 (approved, answer),
                 (true, Ok(())) | (false, Err(Error::Stale))
-            ) && matches!(restored.apply(&mut db.journal(), "run", reopen, 2), Err(Error::Request(message)) if message.contains("окончательной отмен"))
+            ) && matches!(restored.apply(&mut db.journal(), "run", reopen, 2), Err(Error::Request(message)) if message.english().contains("final cancellation"))
                 && replace(&mut restored, c).is_err()
                 && restored.history == s.history
                 && restored.plan == s.plan,
@@ -862,7 +863,7 @@ fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), String> {
     Ok(())
 }
 
-fn budgets(c: &Catalog, mut s: Session) -> Result<(), String> {
+fn budgets(c: &Catalog, mut s: Session) -> Result<(), Message> {
     let temporary = |s: &mut Session, node: &str| {
         let attempt_id = s
             .state
@@ -920,7 +921,7 @@ fn budgets(c: &Catalog, mut s: Session) -> Result<(), String> {
     s.replay()
 }
 
-fn multiple(c: &Catalog) -> Result<(), String> {
+fn multiple(c: &Catalog) -> Result<(), Message> {
     let mut s = local(c);
     let mut batch = add("A");
     batch.keys.push("J1".into());
@@ -969,8 +970,8 @@ fn multiple(c: &Catalog) -> Result<(), String> {
             ensure(
                 !cut.answer_result(false, &request).needs_resume
                     && view.advice.next_step.is_none()
-                    && view.advice.resolution.contains("J1")
-                    && view.advice.resolution.contains("add --replace")
+                    && view.advice.resolution.english().contains("J1")
+                    && view.advice.resolution.english().contains("add --replace")
                     && view
                         .advice
                         .next_read
@@ -1014,7 +1015,7 @@ fn workflows() -> Map<String> {
     ])
 }
 
-fn replacement_history() -> Result<(), String> {
+fn replacement_history() -> Result<(), Message> {
     use super::queue::out;
     use serde_json::json;
     let project = format!(
@@ -1086,7 +1087,7 @@ inputs.issues={{rejections=["review"]}}"#
     s.replay()
 }
 
-pub(super) fn run(seed: u64) -> Result<Session, String> {
+pub(super) fn run(seed: u64) -> Result<Session, Message> {
     replacement_history()?;
     let agents = Catalog::read(
         &PROJECT.replace(

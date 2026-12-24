@@ -76,9 +76,9 @@ def compare_screen(rid, q):
     assert ap("inspect", q["jobId"], "--run", rid)["data"]["delivery"] == pair
     expected = [pair["baseSha"][:8], pair["candidateSha"][:8]]
     if pair["filesChanged"] is not None:
-        expected.append(f'Файлов {pair["filesChanged"]} · +{pair["additions"]} −{pair["deletions"]}')
+        expected.append(f'Files {pair["filesChanged"]} · +{pair["additions"]} −{pair["deletions"]}')
     else:
-        expected.append("Статистика недоступна")
+        expected.append("Statistics are unavailable")
     text = subprocess.check_output([cli, "show", q["requestId"], "--run", rid], env=env, cwd=root).decode()
     assert all(word in text for word in expected)
     assert "diff --git" not in text and "<<<<<<<" not in text
@@ -92,21 +92,23 @@ def compare_screen(rid, q):
         with subprocess.Popen([cli, "watch", "--run", rid], cwd=root, env=dict(env, NO_COLOR="1", TERM="xterm"),
                               stdin=slave, stdout=slave, stderr=slave) as child:
             try:
-                def read_until(words):
+                def read_until(words, start=""):
                     deadline = time.monotonic() + 12
                     data = b""
-                    while not all(word.encode() in data for word in words):
+                    while not all(word.encode() in data[data.find(start.encode()):] for word in words):
                         ready = select.select([master], [], [], max(0, deadline - time.monotonic()))[0]
                         assert ready, (words, data[-3000:])
                         data += os.read(master, 16384)
                     return data
-                read_until(["Выход"])
+                read_until(["Quit"])
                 os.write(master, b"?")
                 seen = read_until(expected)
                 assert b"diff --git" not in seen and b"<<<<<<<" not in seen
                 resize(12, 29)
                 os.write(master, b"jj")
-                read_until(["Выход"])
+                # The rest of the previous frame may still be in the terminal. A new
+                # size clears the screen, and a low one gives the footer to the next step.
+                read_until(["After the answer"], start="\x1b[2J")
                 os.write(master, b"q")
                 assert child.wait(timeout=10) == 0
             finally:
@@ -226,6 +228,7 @@ for item in [dict(type="thread.started",thread_id="author-session"),
     # Even ignored Cargo output keeps a Git worktree from being released.
     (root / "tools").mkdir()
     shutil.copy(examples.parent / "tools/check", root / "tools/check")
+    write(root / "tools/landing", "#!/bin/sh\n")
     (root / ".gitignore").write_text("/target/\n")
     write(home / "bin/cargo", """#!/bin/sh
 set -eu
@@ -260,7 +263,7 @@ exec /usr/bin/git "$@"
         ap("run", code=3)
         q = request(rid)
         assert q["message"] == "Choose"
-        (home / "reply").write_text("**yes** | 1.\n[владелец] private")
+        (home / "reply").write_text("**yes** | 1.\n[owner] private")
         ap("answer", q["requestId"], "--file", str(home / "reply"))
         ap("resume", "--run", rid, code=3)
     else:

@@ -23,7 +23,7 @@ inputs.source = { from = "verify.commit" }
 id = "approve"
 uses = "project.approve@1"
 inputs.subject = { from = "candidate.commit" }
-inputs.question = { value = "Включить изменения в результат запуска?" }
+inputs.question = { value = "Include the changes in the result of the run?" }
 
 [[nodes]]
 id = "ship"

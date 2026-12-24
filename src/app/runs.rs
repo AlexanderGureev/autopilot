@@ -1,4 +1,5 @@
 use super::{Build, Error, Plan, Session, Target};
+use crate::message::msg;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Address {
@@ -177,9 +178,9 @@ impl Entry {
             && self.version != session.history.len();
 
         if session.closed() || (changed && !reporting) {
-            return Err(Error::Conflict(
-                "Изменилась версия выбранного запуска".into(),
-            ));
+            return Err(Error::Conflict(msg!(
+                "The version of the selected run has changed"
+            )));
         }
 
         Ok(())

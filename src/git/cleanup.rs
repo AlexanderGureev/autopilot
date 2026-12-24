@@ -4,6 +4,7 @@ use std::path::Path;
 
 use super::{Reservation, git, key};
 use crate::app::{Target, cleanup::Check, receipt};
+use crate::message::{Message, msg};
 
 // No branch selection, index refresh or worktree pruning. A registration
 // still matters if the checkout or its .git file has already disappeared.
@@ -13,13 +14,16 @@ pub(crate) fn check(
     target: &Target,
     materials: &Path,
     phase: Check<'_>,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let recovery = matches!(phase, Check::Recovery);
-    let problem = "Проверьте git worktree list, служебные ссылки и материалы Git";
-    let read = |args: &[&str]| git(root, args).map_err(|_| problem.to_owned());
+    let problem = || msg!("Check git worktree list, the service refs and the Git materials");
+    let read = |args: &[&str]| git(root, args).map_err(|_| problem());
     let pinned = super::check_base(root, id, target)?;
     if !recovery && !pinned {
-        return Err(format!("Утрачена база {}. {problem}", target.base));
+        return Err(Message::sentences([
+            msg!("Base {base} is lost.", base = &target.base),
+            problem(),
+        ]));
     }
 
     let original = materials.with_file_name(id);
@@ -29,7 +33,10 @@ pub(crate) fn check(
         .filter_map(|s| s.strip_prefix("worktree "))
     {
         if Path::new(path).starts_with(materials) || Path::new(path).starts_with(&original) {
-            return Err(format!("Осталась регистрация рабочего дерева. {problem}"));
+            return Err(Message::sentences([
+                msg!("A worktree is still registered."),
+                problem(),
+            ]));
         }
     }
 
@@ -39,17 +46,18 @@ pub(crate) fn check(
             let Some(delivery) = &job.accepted else {
                 continue;
             };
-            let sha = delivery.candidate_sha.as_deref().ok_or(problem)?;
-            let generation = job.generation.ok_or(problem)?;
+            let sha = delivery.candidate_sha.as_deref().ok_or_else(problem)?;
+            let generation = job.generation.ok_or_else(problem)?;
             let prefix = format!("refs/autopilot/{id}/{}-{generation}/", job.job_id);
             if !object(sha)
                 || !refs
                     .iter()
                     .any(|(name, oid)| name.starts_with(&prefix) && oid == sha)
             {
-                return Err(format!(
-                    "{}: нет подтверждённой ссылки на принятый коммит {sha}",
-                    job.job_id
+                return Err(msg!(
+                    "{job}: no confirmed ref to the accepted commit {sha}",
+                    job = &job.job_id,
+                    sha
                 ));
             }
             read(&["cat-file", "-e", &format!("{sha}^{{commit}}")])?;
@@ -59,7 +67,7 @@ pub(crate) fn check(
     // After commit the exact marker set is covered by the receipt. Some
     // of those files can already be gone, including the matching pairs.
     if !recovery {
-        markers(materials, id).map_err(|_| problem.to_owned())?;
+        markers(materials, id).map_err(|_| problem())?;
     }
     Ok(())
 }
@@ -70,11 +78,11 @@ pub(crate) fn retained(
     generation: usize,
     attempt: &str,
     commit: &str,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     verify_marker(root, &format!("{job}-{generation}"), &key(attempt), commit)
 }
 
-fn verify_marker(root: &Path, assignment: &str, name: &str, oid: &str) -> Result<(), String> {
+fn verify_marker(root: &Path, assignment: &str, name: &str, oid: &str) -> Result<(), Message> {
     use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read;
 
@@ -92,7 +100,7 @@ fn verify_marker(root: &Path, assignment: &str, name: &str, oid: &str) -> Result
         .read_to_string(&mut marker)
         .map_err(super::error)?;
     if marker != oid {
-        return Err(format!("{assignment}: expected reference {oid}"));
+        return Err(format!("{assignment}: expected reference {oid}").into());
     }
     Ok(())
 }
@@ -202,7 +210,7 @@ fn references(
     id: &str,
     materials: &Path,
     recovery: bool,
-) -> Result<super::Map<String>, String> {
+) -> Result<super::Map<String>, Message> {
     let prefix = format!("refs/autopilot/{id}/");
     let refs = super::direct_refs(root, &[&prefix])?;
     for (reference, oid) in &refs {
@@ -211,7 +219,7 @@ fn references(
             .and_then(|s| s.split_once('/'))
             .ok_or("foreign reference")?;
         verify_marker(materials, assignment, key, oid)
-            .map_err(|e| format!("unconfirmed reference {reference}: {e}"))?;
+            .map_err(|e| e.within(format!("unconfirmed reference {reference}")))?;
     }
     if !recovery {
         for item in fs::read_dir(materials.join("work")).map_err(super::error)? {
@@ -231,7 +239,7 @@ fn references(
                     marker.file_name().to_string_lossy()
                 );
                 if !refs.contains_key(&reference) {
-                    return Err(format!("missing reference {reference}"));
+                    return Err(format!("missing reference {reference}").into());
                 }
             }
         }
@@ -244,7 +252,7 @@ pub(crate) fn release(
     id: &str,
     target: &Target,
     materials: &Path,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let pinned = super::check_base(root, id, target)?;
     for (reference, oid) in references(root, id, materials, true)? {
         git(root, &["update-ref", "--no-deref", "-d", &reference, &oid])?;

@@ -4,8 +4,8 @@ depends = []
 ownerCriteria = [1]
 +++
 
-# 010. Подпись
+# 010. Label
 
-Создайте label.txt с единственной строкой Ready и переводом строки LF. Выполните ./bin/check.
+Create label.txt with the single line Ready and an LF line ending. Run ./bin/check.
 
-1. Владелец подтверждает текст подписи в проверенном коммите.
+1. The owner confirms the text of the label in the verified commit.

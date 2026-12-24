@@ -9,6 +9,7 @@ use super::{Provider, files};
 use crate::app::Map;
 use crate::app::activity::{Activity, Batch, Entry, RECORD, Range, Read};
 use crate::app::steps::Source;
+use crate::message::{Message, msg};
 
 use super::marks::WINDOW;
 
@@ -18,16 +19,16 @@ pub(crate) fn reader(
     source: Source,
     providers: &Map<Provider>,
     range: Range,
-) -> Result<Read, String> {
+) -> Result<Read, Message> {
     let path = crate::app::receipt::attempt_dir(root, attempt);
     let format = match source {
-        Source::Git => return Err("Git не имеет потоков процесса".into()),
+        Source::Git => return Err(msg!("Git has no process streams")),
         Source::Command(_) => Format::Text,
         Source::External(_) => Format::Hidden,
         Source::Agent(name) => Format::Provider(
             *providers
                 .get(name)
-                .ok_or_else(|| format!("Неизвестный исполнитель {name}"))?,
+                .ok_or_else(|| msg!("Unknown executor {name}", name))?,
         ),
     };
     let mut reader = Reader::default();
@@ -46,7 +47,7 @@ pub(crate) fn reader(
             ..Batch::default()
         };
         if let Err(e) = reader.read(&path, format, range, done, &mut batch) {
-            batch.error = Some(e.to_string());
+            batch.error = Some(e.into());
             batch.missing = [true, true];
             batch.more = false;
         }
@@ -149,7 +150,7 @@ impl Stream {
                     self.skip = true;
                     batch.entries.push(Entry {
                         time,
-                        activity: Activity::Damage("Длинная запись пропущена".into()),
+                        activity: Activity::Damage(msg!("A long record was skipped")),
                     });
                 } else {
                     self.line.push(byte);
@@ -182,9 +183,9 @@ impl Stream {
                     .entries
                     .push(self.text(stderr).unwrap_or_else(|| Entry {
                         time,
-                        activity: Activity::Damage(format!(
-                            "{} · бинарная или повреждённая строка",
-                            if stderr { "stderr" } else { "stdout" }
+                        activity: Activity::Damage(msg!(
+                            "{stream} · binary or damaged line",
+                            stream = if stderr { "stderr" } else { "stdout" }
                         )),
                     }));
             }
@@ -223,7 +224,10 @@ impl Reader {
         let marks = match super::marks::Snapshot::open(&dir) {
             Ok(file) => Some(file),
             Err(e) => {
-                batch.gap = Some(format!("Метки недоступны · {e}, общий порядок неизвестен"));
+                batch.gap = Some(msg!(
+                    "Marks are unavailable · {error}, the overall order is unknown",
+                    error = Message::from(e)
+                ));
                 None
             }
         };
@@ -238,7 +242,7 @@ impl Reader {
             let (file, meta) = match crate::app::receipt::regular(&dir, name) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    batch.error = Some(format!("{name} · {e}"));
+                    batch.error = Some(Message::joined(" · ", [name.into(), e.into()]));
                     batch.missing[i] = true;
                     continue;
                 }
@@ -248,12 +252,11 @@ impl Reader {
             let stream = &mut self.streams[i];
             let id = (meta.dev(), meta.ino());
             if stream.cursor.identity.is_some_and(|old| old != id) || size < stream.cursor.offset {
-                let change = if stream.cursor.identity == Some(id) {
-                    "сокращён"
+                batch.gap = Some(if stream.cursor.identity == Some(id) {
+                    msg!("{name} was truncated · skipped to byte {size}", name, size)
                 } else {
-                    "заменён"
-                };
-                batch.gap = Some(format!("{name} {change} · пропуск до байта {size}"));
+                    msg!("{name} was replaced · skipped to byte {size}", name, size)
+                });
                 batch.reset = true;
                 stream.line.clear();
                 stream.skip = false;
@@ -265,8 +268,10 @@ impl Reader {
                         let mut prev = [0];
                         file.read_exact_at(&mut prev, start - 1)?;
                         stream.skip = prev[0] != b'\n';
-                        batch.gap = Some(format!(
-                            "Вывод усечён · {name} до байта {start} за окном наблюдения"
+                        batch.gap = Some(msg!(
+                            "Output is cut · {name} before byte {start} is outside the window",
+                            name,
+                            start
                         ));
                         start
                     }
@@ -325,8 +330,13 @@ impl Reader {
         if let Some(file) = &cut.marks {
             match self.index.read(file, range, offsets, cut.sizes, batch) {
                 Ok(m) => marks = m,
-                Err(e) if !batch.reset => batch.gap = Some(e.to_string()),
-                Err(e) => batch.gap = Some(format!("{} · {e}", batch.gap.take().unwrap())),
+                Err(e) => {
+                    let earlier = batch.gap.take().filter(|_| batch.reset);
+                    batch.gap = Some(Message::joined(
+                        " · ",
+                        earlier.into_iter().chain([e.into()]),
+                    ));
+                }
             }
         }
         let mut chunks = [Vec::new(), Vec::new()];

@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use crate::app::{
     Action, Answer, Catalog, Diagnostics, Event, Map, Outcome, Plan, Session, Turn, protocol,
 };
+use crate::message::Message;
 
 const PROJECT: &str = include_str!("../../examples/article/autopilot.toml");
 const REPORT: &str = include_str!("../../examples/article/workflows/report.toml");
@@ -14,20 +15,20 @@ pub(super) const AUTHOR: &str = "article/write";
 macro_rules! require {
     ($test:expr) => {
         if !$test {
-            return Err(format!("expected {}", stringify!($test)));
+            return Err(format!("expected {}", stringify!($test)).into());
         }
     };
 }
 
-fn plan(slots: usize, limit: usize) -> Result<Plan, String> {
+fn plan(slots: usize, limit: usize) -> Result<Plan, Message> {
     plan_with_retries(slots, limit, 1)
 }
 
-fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan, String> {
+fn plan_with_retries(slots: usize, limit: usize, retries: usize) -> Result<Plan, Message> {
     configured(slots, limit, retries, "")
 }
 
-fn configured(slots: usize, limit: usize, retries: usize, author: &str) -> Result<Plan, String> {
+fn configured(slots: usize, limit: usize, retries: usize, author: &str) -> Result<Plan, Message> {
     report_plan(
         &PROJECT
             .replace(
@@ -48,11 +49,11 @@ fn configured(slots: usize, limit: usize, retries: usize, author: &str) -> Resul
     )
 }
 
-pub(super) fn report() -> Result<Plan, String> {
+pub(super) fn report() -> Result<Plan, Message> {
     report_plan(PROJECT, REPORT.into(), SUBMISSION.into())
 }
 
-pub(super) fn recheck_plan(graph: &str, bounds: &str, limit: usize) -> Result<Plan, String> {
+pub(super) fn recheck_plan(graph: &str, bounds: &str, limit: usize) -> Result<Plan, Message> {
     report_plan(
         &PROJECT.replace("type = \"array\"", &format!("type = 'array'{bounds}")),
         graph.into(),
@@ -60,16 +61,16 @@ pub(super) fn recheck_plan(graph: &str, bounds: &str, limit: usize) -> Result<Pl
     )
 }
 
-fn report_plan(project: &str, report: String, submission: String) -> Result<Plan, String> {
+fn report_plan(project: &str, report: String, submission: String) -> Result<Plan, Message> {
     Catalog::read(
         project,
         &Map::from([("report".into(), report), ("submission".into(), submission)]),
     )?
     .plan("/simulation".into(), "report", &[])
-    .map_err(String::from)
+    .map_err(Message::from)
 }
 
-fn send(s: &mut Session, event: Event) -> Result<(), String> {
+fn send(s: &mut Session, event: Event) -> Result<(), Message> {
     let mut db = super::Memory::snapshot(s);
     if matches!(
         event,
@@ -82,7 +83,7 @@ fn send(s: &mut Session, event: Event) -> Result<(), String> {
                 event,
                 s.history.len() as u64,
             )
-            .map_err(String::from);
+            .map_err(Message::from);
     }
 
     let mut runtime = super::Simulation {
@@ -90,27 +91,27 @@ fn send(s: &mut Session, event: Event) -> Result<(), String> {
         ..Default::default()
     };
     s.execute(&mut runtime, &mut db.journal(), "simulation", event)
-        .map_err(String::from)
+        .map_err(Message::from)
 }
 
-fn restart(s: &mut Session) -> Result<(), String> {
+fn restart(s: &mut Session) -> Result<(), Message> {
     s.replay()?;
     *s = Session::restore(s.plan.clone(), s.history.clone())?;
     Ok(())
 }
 
-fn resume(s: &mut Session) -> Result<(), String> {
+fn resume(s: &mut Session) -> Result<(), Message> {
     send(s, Event::Resume)
 }
 
-fn action<'a>(s: &'a Session, id: &str) -> Result<&'a Action, String> {
+fn action<'a>(s: &'a Session, id: &str) -> Result<&'a Action, Message> {
     s.state
         .latest(id)
         .filter(|a| s.state.running().any(|v| v == &a.attempt_id))
-        .ok_or_else(|| format!("expected running {id}, got {:?}", s.state.statuses()))
+        .ok_or_else(|| format!("expected running {id}, got {:?}", s.state.statuses()).into())
 }
 
-fn respond(s: &mut Session, id: &str, outcome: Outcome) -> Result<Event, String> {
+fn respond(s: &mut Session, id: &str, outcome: Outcome) -> Result<Event, Message> {
     let event = finished(action(s, id)?, outcome);
     send(s, event.clone())?;
     Ok(event)
@@ -141,7 +142,7 @@ pub(super) fn finished(a: &Action, outcome: Outcome) -> Event {
     }
 }
 
-fn finish(s: &mut Session, id: &str, outputs: Value) -> Result<Event, String> {
+fn finish(s: &mut Session, id: &str, outputs: Value) -> Result<Event, Message> {
     respond(
         s,
         id,
@@ -152,7 +153,7 @@ fn finish(s: &mut Session, id: &str, outputs: Value) -> Result<Event, String> {
     )
 }
 
-fn decide(s: &mut Session, id: &str, answer: Answer) -> Result<Event, String> {
+fn decide(s: &mut Session, id: &str, answer: Answer) -> Result<Event, Message> {
     let request_id = s
         .state
         .requests()
@@ -166,11 +167,11 @@ fn decide(s: &mut Session, id: &str, answer: Answer) -> Result<Event, String> {
     Ok(event)
 }
 
-fn submission(slots: usize, limit: usize) -> Result<Session, String> {
+fn submission(slots: usize, limit: usize) -> Result<Session, Message> {
     start_submission(plan(slots, limit)?)
 }
 
-fn start_submission(plan: Plan) -> Result<Session, String> {
+fn start_submission(plan: Plan) -> Result<Session, Message> {
     let slots = plan.execution.max_parallel;
     let mut s = Session::new(plan);
     send(
@@ -191,7 +192,7 @@ fn start_submission(plan: Plan) -> Result<Session, String> {
     Ok(s)
 }
 
-fn review_logs() -> Result<(), String> {
+fn review_logs() -> Result<(), Message> {
     use crate::app::activity::{Activity, Batch, Entry};
     use crate::app::events::Timeline;
 
@@ -329,7 +330,7 @@ fn review_logs() -> Result<(), String> {
     Ok(())
 }
 
-fn paired(s: &mut Session, facts: bool, review: bool) -> Result<(), String> {
+fn paired(s: &mut Session, facts: bool, review: bool) -> Result<(), Message> {
     for (id, yes) in [("review", review), ("facts", facts)] {
         let a = action(s, id)?;
         require!(a.session.is_none() && a.inputs.len() == 1 && matches!(a.turn, Turn::Initial));
@@ -338,7 +339,7 @@ fn paired(s: &mut Session, facts: bool, review: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn issued_issues(s: &Session) -> Result<Value, String> {
+fn issued_issues(s: &Session) -> Result<Value, Message> {
     let a = action(s, "recheck")?;
     require!(a.session.is_none() && matches!(a.turn, Turn::Initial));
     let request = json!(protocol::request("/simulation", "simulation", a));
@@ -346,7 +347,7 @@ fn issued_issues(s: &Session) -> Result<Value, String> {
     Ok(request["inputs"]["issues"].clone())
 }
 
-fn skipped_recheck() -> Result<(), String> {
+fn skipped_recheck() -> Result<(), Message> {
     let graph = RECHECK.replace(
         "id = \"export\"",
         "id='export'\nwhen={from='recheck.accepted',eq=true}",
@@ -378,13 +379,13 @@ fn skipped_recheck() -> Result<(), String> {
     decide(&mut s, "approve", Answer::Approve)?;
     resume(&mut s)?;
     require!(
-        matches!(s.state.status("export"),Some(crate::app::Status::Failed{reason}) if reason.contains("recheck.accepted"))
+        matches!(s.state.status("export"),Some(crate::app::Status::Failed{reason}) if reason.english().contains("recheck.accepted"))
             && s.state.latest("export").is_none()
     );
     Ok(())
 }
 
-fn recheck_rounds() -> Result<(), String> {
+fn recheck_rounds() -> Result<(), Message> {
     skipped_recheck()?;
     let mut s = start_submission(recheck_plan(RECHECK, ",maxItems=2", 3)?)?;
     let mut expected = Vec::new();
@@ -431,7 +432,7 @@ fn recheck_rounds() -> Result<(), String> {
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     paired(&mut s, true, true)?;
     require!(
-        matches!(s.state.status("recheck"),Some(crate::app::Status::Failed{reason}) if reason.contains("maxItems"))
+        matches!(s.state.status("recheck"),Some(crate::app::Status::Failed{reason}) if reason.english().contains("maxItems"))
             && s.state.latest("recheck").is_none()
             && s.state.requests().is_empty()
     );
@@ -441,18 +442,18 @@ fn recheck_rounds() -> Result<(), String> {
 const EARLY_PROJECT: &str = include_str!("../../scenarios/approval/autopilot.toml");
 const EARLY: &str = include_str!("../../scenarios/approval/workflows/early.toml");
 
-pub(super) fn early_plan() -> Result<Plan, String> {
+pub(super) fn early_plan() -> Result<Plan, Message> {
     early_graph(EARLY_PROJECT, EARLY, Map::new())
 }
 
-fn early_graph(project: &str, entry: &str, mut workflows: Map<String>) -> Result<Plan, String> {
+fn early_graph(project: &str, entry: &str, mut workflows: Map<String>) -> Result<Plan, Message> {
     workflows.insert("early".into(), entry.into());
     Catalog::read(project, &workflows)?
         .plan("/simulation".into(), "early", &[])
-        .map_err(String::from)
+        .map_err(Message::from)
 }
 
-fn early_start(plan: Plan, author: &str) -> Result<Session, String> {
+fn early_start(plan: Plan, author: &str) -> Result<Session, Message> {
     let mut s = Session::new(plan);
     send(
         &mut s,
@@ -468,7 +469,7 @@ fn early_start(plan: Plan, author: &str) -> Result<Session, String> {
     Ok(s)
 }
 
-fn recheck_article(s: &mut Session, change: bool) -> Result<(), String> {
+fn recheck_article(s: &mut Session, change: bool) -> Result<(), Message> {
     finish(s, "Z", json!({"text":"same"}))?;
     if change {
         finish(s, "C", json!({"accepted":false}))?;
@@ -480,7 +481,7 @@ fn recheck_article(s: &mut Session, change: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn early_review(answer: Option<Answer>, change: bool) -> Result<(), String> {
+fn early_review(answer: Option<Answer>, change: bool) -> Result<(), Message> {
     let mut s = early_start(early_plan()?, "A")?;
     let before = s.state.material(&s.plan, "A.text")?;
     let q1 = s.step("P").questions[0].id.clone();
@@ -576,8 +577,8 @@ fn early_review(answer: Option<Answer>, change: bool) -> Result<(), String> {
     if answer != Some(Answer::Reject) {
         let (index, why) = old.invalidated.as_ref().ok_or("missing return reason")?;
         require!(
-            why.contains("D")
-                && why.contains("Z")
+            why.english().contains("D")
+                && why.english().contains("Z")
                 && history.iter().any(|r| r["cursor"] == index + 1
                     && !r["changes"]["P"].is_null()
                     && r["reason"].as_str().is_some_and(|v| v.contains(&q1)))
@@ -594,7 +595,7 @@ fn early_review(answer: Option<Answer>, change: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn before_question() -> Result<(), String> {
+fn before_question() -> Result<(), Message> {
     let graph = EARLY
         .replace("\"A\"", "\"article\"")
         .replace("A.text", "article.text");
@@ -626,7 +627,7 @@ fn before_question() -> Result<(), String> {
     Ok(())
 }
 
-fn nested_review() -> Result<(), String> {
+fn nested_review() -> Result<(), Message> {
     let extra = r#"
 [operations."article@1"]
 kind="workflow"
@@ -721,7 +722,7 @@ inputs.text={from="P.subject"}
     Ok(())
 }
 
-fn publication(late: bool) -> Result<(), String> {
+fn publication(late: bool) -> Result<(), Message> {
     let graph = format!(
         "{EARLY}{}",
         r#"
@@ -783,7 +784,7 @@ inputs.question={value="Confirm receipt?"}
     Ok(())
 }
 
-fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), String> {
+fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), Message> {
     let project = EARLY_PROJECT.replace(
         "[operations.\"publish@1\"]\nkind = \"external\"\nargv = [\"/usr/bin/perl\", \"approval.pl\"]",
         "[operations.'publish@1']\nkind='agent'\nexecutor='codex'\ninstruction='publish'",
@@ -827,7 +828,7 @@ fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), String> {
     Ok(())
 }
 
-fn dialogue(late: bool, change: bool, answered: bool) -> Result<(), String> {
+fn dialogue(late: bool, change: bool, answered: bool) -> Result<(), Message> {
     let graph = if late && change {
         EARLY.replace(
             "inputs.document = { from = \"P.subject\" }",
@@ -883,9 +884,9 @@ fn dialogue(late: bool, change: bool, answered: bool) -> Result<(), String> {
             return Err("expected changed dialogue block".into());
         };
         require!(
-            ["1:E:1", "1:A:1", "1:A:2", "сверьте"]
+            ["1:E:1", "1:A:1", "1:A:2", "Check"]
                 .iter()
-                .all(|v| reason.contains(v))
+                .all(|v| reason.english().contains(v))
         );
         require!(s.state.requests().is_empty() && s.step("E").attempts.len() == 1);
     } else {
@@ -895,7 +896,7 @@ fn dialogue(late: bool, change: bool, answered: bool) -> Result<(), String> {
                 && questions.last().unwrap().attempt.as_ref() == Some(&original.attempt_id)
         );
         require!(s.state.requests().values().any(|q| q.node_id == "E"
-            && q.message == "Which page?"
+            && q.message.english() == "Which page?"
             && q.inputs == original.inputs));
         decide(&mut s, "E", Answer::Text("fresh".into()))?;
         send(&mut s, Event::Wake)?;
@@ -904,7 +905,7 @@ fn dialogue(late: bool, change: bool, answered: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn reviews(seed: u64) -> Result<Session, String> {
+pub(super) fn reviews(seed: u64) -> Result<Session, Message> {
     if seed == 42 {
         early_review(None, true)?;
         early_review(None, false)?;
@@ -1072,7 +1073,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     restart(&mut s)?;
     let question = s.state.requests().values().next().unwrap();
     require!(
-        question.message == "Разрешить экспорт этой редакции?"
+        question.message.english() == "Allow this version to be exported?"
             && question.inputs["subject"] == accepted
     );
     let details = serde_json::json!(s.inspect("approve", "r", true)?);
@@ -1143,7 +1144,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn check_assignment(s: &Session, action: &Action, arg: &str) -> Result<(), String> {
+fn check_assignment(s: &Session, action: &Action, arg: &str) -> Result<(), Message> {
     let original = &s.step(&action.node_id).attempts[0]
         .action
         .assignment
@@ -1156,7 +1157,7 @@ fn check_assignment(s: &Session, action: &Action, arg: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), String> {
+fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), Message> {
     let key = &action(s, id)?.attempt_id;
     let detail = serde_json::json!(s.inspect_attempt(&s.attempt(key)?, "r", true, s.time()));
 
@@ -1164,7 +1165,7 @@ fn check_cause(s: &Session, id: &str, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn blocked() -> Result<Session, String> {
+pub(super) fn blocked() -> Result<Session, Message> {
     let mut s = Session::new(plan(2, 1)?);
     let before = super::public("inspect", s.inspect("left", "simulation", false)?)?;
     let left = &before["nodes"]["left"];
@@ -1198,7 +1199,7 @@ pub(super) fn blocked() -> Result<Session, String> {
     require!(s.state.finished() && s.exit_code() == 3);
     restart(&mut s)?;
     resume(&mut s)?;
-    check_cause(&s, "left", "ответ на вопрос")?;
+    check_cause(&s, "left", "answer to a question")?;
     let a = action(&s, "left")?;
     require!(a.session.as_deref() == Some("session-1:left:1") && s.state.attempts()["right"] == 1);
     require!(json!(a.assignment.operation) == left["executor"]);
@@ -1236,7 +1237,7 @@ pub(super) fn blocked() -> Result<Session, String> {
             },
         },
     )?;
-    check_cause(&s, "left", "восстановление сессии")?;
+    check_cause(&s, "left", "session recovery")?;
     let restored = action(&s, "left")?;
     let attempt = s.attempt(&restored.attempt_id)?;
     let view = super::public(
@@ -1295,7 +1296,7 @@ fn check_turn(
     issued: usize,
     admitted: &[usize],
     retries: usize,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let attempts = s.step(node).attempts;
     let ids: Vec<_> = attempts.iter().map(|a| &a.action.attempt_id).collect();
     let actual: Vec<_> = s
@@ -1321,12 +1322,12 @@ fn check_turn(
         return Err(format!(
             "INV-021: {node} retry limit {}, expected {issued} distinct assignments for the same turn and inputs, admissions {admitted:?}, retries {retries}, got {ids:?}, admissions {actual:?}, retries {spent}",
             s.plan.execution.retry.as_ref().unwrap().limit
-        ));
+        ).into());
     }
     Ok(())
 }
 
-fn no_launch(s: &Session, id: &str) -> Result<(), String> {
+fn no_launch(s: &Session, id: &str) -> Result<(), Message> {
     use crate::app::{Intent, ProgramStart};
     let releases = s
         .history
@@ -1352,12 +1353,12 @@ fn no_launch(s: &Session, id: &str) -> Result<(), String> {
         return Err(format!(
             "INV-021: expected one release of unadmitted {id} without Stop, got {releases} releases, stop {stopped}, receipt {:?}",
             s.state.receipt(id)
-        ));
+        ).into());
     }
     Ok(())
 }
 
-fn launch_limits() -> Result<(), String> {
+fn launch_limits() -> Result<(), Message> {
     for (limit, failure) in [
         (0, temporary()),
         (
@@ -1388,7 +1389,7 @@ fn launch_limits() -> Result<(), String> {
     Ok(())
 }
 
-fn admission() -> Result<(), String> {
+fn admission() -> Result<(), Message> {
     use super::{BeforeAdmission, Memory, Simulation, Storage};
     use crate::app::{Error, Status};
 
@@ -1427,7 +1428,7 @@ fn admission() -> Result<(), String> {
             return Err(format!(
                 "INV-025: expected no submission on lost Admit (pause={paused}, storage failure={failed}), got {:?}",
                 runtime.submitted
-            ));
+            ).into());
         }
         super::clients::continuation(&db, id, s, Event::Resume)?;
         let mut restored = db.read(id)?;
@@ -1515,7 +1516,7 @@ fn admission() -> Result<(), String> {
     restored.replay()
 }
 
-pub(super) fn recovery(seed: u64) -> Result<Session, String> {
+pub(super) fn recovery(seed: u64) -> Result<Session, Message> {
     launch_limits()?;
     admission()?;
     reservation(None, false)?;
@@ -1662,10 +1663,10 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     finish(&mut s, "review", json!({"accepted":true}))?;
-    check_cause(&s, AUTHOR, "доработка по замечаниям")?;
+    check_cause(&s, AUTHOR, "repair after feedback")?;
     respond(&mut s, AUTHOR, temporary())?;
     restart(&mut s)?;
-    check_cause(&s, AUTHOR, "автоматический повтор")?;
+    check_cause(&s, AUTHOR, "automatic retry")?;
     require!(s.state.repairs()[AUTHOR] == 1);
     match seed % 3 {
         0 => {
@@ -1691,7 +1692,7 @@ pub(super) fn recovery(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
+pub(super) fn interruptions(seed: u64) -> Result<Session, Message> {
     let mut s = start_submission(recheck_plan(RECHECK, "", 0)?)?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     let interruption = match seed % 4 {
@@ -1845,13 +1846,13 @@ pub(super) fn interruptions(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn assignments() -> Result<(), String> {
+fn assignments() -> Result<(), Message> {
     use crate::app::{AgentTask, Operation};
 
     for (id, field, text) in [
-        ("impl", "instruction", "Проверка не выполнена"),
+        ("impl", "instruction", "The check did not run"),
         ("work", "skill", "impl"),
-        ("review", "skill", "разбор"),
+        ("review", "skill", "analysis"),
         ("impl", "skill", "other"),
     ] {
         let project = format!(
@@ -1920,7 +1921,7 @@ uses="work@1"
     Ok(())
 }
 
-pub(super) fn external(seed: u64) -> Result<Session, String> {
+pub(super) fn external(seed: u64) -> Result<Session, Message> {
     assignments()?;
     let project = r#"version=2
 [operations."write@1"]
@@ -1984,9 +1985,9 @@ inputs.text={from="write.summary"}
             run_id: "simulation".into(),
         },
     )?;
-    let request = |s: &Session| -> Result<Value, String> {
+    let request = |s: &Session| -> Result<Value, Message> {
         let request = protocol::request(&s.plan.workspace, "r", action(s, "write")?).unwrap();
-        serde_json::to_value(request).map_err(|e| e.to_string())
+        serde_json::to_value(request).map_err(|e| e.to_string().into())
     };
     let before = request(&s)?;
     finish(&mut s, "write", json!({"draft":"A","summary":"A"}))?;
@@ -2069,7 +2070,7 @@ inputs.text={from="write.summary"}
     Ok(s)
 }
 
-fn nested_failure() -> Result<(), String> {
+fn nested_failure() -> Result<(), Message> {
     let project = r#"version=2
 [execution]
 maxParallel=2
@@ -2171,7 +2172,11 @@ text={from="optional.text"}
     let summary = blocked.summary("simulation", false, blocked.time());
     require!(
         summary.advice.next_read.as_ref().unwrap()[0] == "show"
-            && summary.advice.resolution.contains("nodes[\"1\"].state")
+            && summary
+                .advice
+                .resolution
+                .english()
+                .contains("nodes[\"1\"].state")
     );
 
     for (id, text) in [
@@ -2196,7 +2201,7 @@ text={from="optional.text"}
     Ok(())
 }
 
-fn rejected_call_input() -> Result<(), String> {
+fn rejected_call_input() -> Result<(), Message> {
     let project = r#"version=2
 [operations."produce@1"]
 kind="external"
@@ -2252,7 +2257,7 @@ inputs.arg={from="start.text"}
                 && summary["resolution"]
                     .as_str()
                     .unwrap()
-                    .contains("исправленный план")
+                    .contains("corrected plan")
                 && summary["counts"]["attempts"] == 1
                 && summary["counts"]["requests"] == 0
                 && session.exit_code() == 1
@@ -2261,7 +2266,7 @@ inputs.arg={from="start.text"}
     Ok(())
 }
 
-fn clients(plan: Plan) -> Result<(), String> {
+fn clients(plan: Plan) -> Result<(), Message> {
     use super::Storage;
 
     let id = "simulation";
@@ -2284,7 +2289,7 @@ fn clients(plan: Plan) -> Result<(), String> {
     cli.replay()
 }
 
-fn observers(plan: Plan) -> Result<(), String> {
+fn observers(plan: Plan) -> Result<(), Message> {
     use crate::app::{Error, reading::Wait};
     use std::{cell::Cell, time::Duration};
 
@@ -2379,7 +2384,7 @@ fn observers(plan: Plan) -> Result<(), String> {
     Ok(())
 }
 
-fn parallel_failures() -> Result<(), String> {
+fn parallel_failures() -> Result<(), Message> {
     let config = r#"version=2
 [execution]
 maxParallel=3
@@ -2553,7 +2558,7 @@ after=["left","right"]
     Ok(())
 }
 
-pub(super) fn operator() -> Result<Session, String> {
+pub(super) fn operator() -> Result<Session, Message> {
     parallel_failures()?;
     nested_failure()?;
     rejected_call_input()?;
@@ -2767,7 +2772,7 @@ argv=["ask"]
     require!(
         matches!(first.outcome, Outcome::Completed { .. })
             && first.diagnostics.exit_code == Some(0)
-            && matches!(&first.record.changes["ask"],crate::app::Status::Failed{reason} if reason.contains("outputs.value"))
+            && matches!(&first.record.changes["ask"],crate::app::Status::Failed{reason} if reason.english().contains("outputs.value"))
             && matches!(
                 step.attempts[1].result.unwrap().record.changes["ask"],
                 crate::app::Status::Succeeded { .. }
@@ -2937,7 +2942,7 @@ argv=["ask"]
         repeated["reason"]
             .as_str()
             .unwrap()
-            .contains("разрешение повтора")
+            .contains("retry approved")
             && repeated["response"]["revision"].is_string()
     );
     require!(
@@ -2970,7 +2975,7 @@ argv=["ask"]
     Ok(s)
 }
 
-pub(super) fn material(seed: u64) -> Result<Session, String> {
+pub(super) fn material(seed: u64) -> Result<Session, Message> {
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: "r".into() })?;
     for id in ["left", "right"] {
@@ -3006,7 +3011,7 @@ pub(super) fn material(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-pub(super) fn attempt_timeout() -> Result<Session, String> {
+pub(super) fn attempt_timeout() -> Result<Session, Message> {
     use super::{Memory, Reply, Simulation};
     use crate::app::{Intent, ProgramStart, Status};
 
@@ -3042,10 +3047,10 @@ uses="run@1"
 resources=["slot"]
 timeout="1s"
 "#;
-    let compile = |graph: &str| -> Result<Plan, String> {
+    let compile = |graph: &str| -> Result<Plan, Message> {
         Catalog::read(project, &Map::from([("work".into(), graph.into())]))?
             .plan("/simulation".into(), "work", &[])
-            .map_err(String::from)
+            .map_err(Message::from)
     };
     for bad in ["0s", "01m", "1", "1ms", "18446744073709551615h"] {
         require!(compile(&graph.replace("1s", bad)).is_err());
@@ -3093,7 +3098,7 @@ timeout="1s"
     let mut db = Memory::snapshot(&s);
     let mut apply = |s: &mut Session, t, event| {
         s.apply(&mut db.journal(), "r", event, t)
-            .map_err(String::from)
+            .map_err(Message::from)
     };
     apply(&mut s, 0, Event::Begin { run_id: "r".into() })?;
     let a = action(&s, "a")?.clone();
@@ -3247,7 +3252,7 @@ timeout="1s"
     Ok(s)
 }
 
-fn changed_path() -> Result<(), String> {
+fn changed_path() -> Result<(), Message> {
     let catalog = Catalog::read(
         r#"version=2
 [operations."write@1"]
@@ -3304,7 +3309,7 @@ instruction="editor"
         .insert("fixture".into(), "/original/model".into());
     runtime.begin(&mut s)?;
     let original = "1:write:1";
-    let inspect = |s: &Session, id: &str| -> Result<Value, String> {
+    let inspect = |s: &Session, id: &str| -> Result<Value, Message> {
         Ok(serde_json::json!(s.inspect_attempt(
             &s.attempt(id)?,
             "path",
@@ -3350,7 +3355,7 @@ instruction="editor"
     s.replay()
 }
 
-pub(super) fn lifecycle(seed: u64) -> Result<Session, String> {
+pub(super) fn lifecycle(seed: u64) -> Result<Session, Message> {
     result_before_release(seed.is_multiple_of(2))?;
     release_before_retry(seed)?;
     for automatic in [false, true] {
@@ -3428,19 +3433,19 @@ pub(super) fn lifecycle(seed: u64) -> Result<Session, String> {
     Ok(s)
 }
 
-fn delayed_retry() -> Result<(), String> {
+fn delayed_retry() -> Result<(), Message> {
     use super::{Memory, Simulation};
     use crate::app::{AgentFact, ProgramStart, Status, Storage};
-    let plan = |other: &str| -> Result<Plan, String> {
+    let plan = |other: &str| -> Result<Plan, Message> {
         Ok(Catalog::read("version=2\n[execution]\nretry={limit=2,on=['transient','unstarted'],delay='2s'}\n[resources]\nseat=1\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='work'\nargs=['--same']",
             &Map::from([("work".into(),format!("version=1\n[[nodes]]\nid='a'\nuses='a@1'\nresources=['seat']\n{other}"))]))?.plan("/simulation".into(),"work",&[])?)
     };
-    let apply = |s: &mut Session, time, event| -> Result<(), String> {
+    let apply = |s: &mut Session, time, event| -> Result<(), Message> {
         let mut db = Memory::snapshot(s);
         s.apply(&mut db.journal(), "simulation", event, time)
-            .map_err(String::from)
+            .map_err(Message::from)
     };
-    let start = |other: &str| -> Result<Session, String> {
+    let start = |other: &str| -> Result<Session, Message> {
         let mut s = Session::new(plan(other)?);
         send(
             &mut s,
@@ -3638,7 +3643,7 @@ fn delayed_retry() -> Result<(), String> {
     s = db.read("simulation")?;
     s.execute(&mut driver, &mut db.journal(), "simulation", Event::Resume)?;
     require!(driver.now == 2500 && driver.submitted == ["1:a:2"] && s.state.requests().is_empty());
-    let transient = |s: &Session| -> Result<Event, String> {
+    let transient = |s: &Session| -> Result<Event, Message> {
         Ok(Event::Finished {
             attempt_id: action(s, "a")?.attempt_id.clone(),
             outcome: super::queue::failed(),
@@ -3678,12 +3683,14 @@ fn delayed_retry() -> Result<(), String> {
     check_turn(&s, "a", 3, &[1, 2, 3], 2)?;
     require!(
         s.retry_proposal("simulation", "a").is_ok()
-            && s.state.retry_block("1:a:3") == Some("Исчерпан лимит автоповторов")
+            && s.state
+                .retry_block("1:a:3")
+                .is_some_and(|b| b.english() == "The automatic retry limit is used up")
     );
     s.replay()
 }
 
-fn reservation(interrupt: Option<Event>, automatic: bool) -> Result<(), String> {
+fn reservation(interrupt: Option<Event>, automatic: bool) -> Result<(), Message> {
     use super::{BeforeAdmission, Memory, Simulation, Storage, site};
     use crate::app::Error;
     let run = "simulation";
@@ -3768,7 +3775,7 @@ fn reservation(interrupt: Option<Event>, automatic: bool) -> Result<(), String> 
     restored.replay()
 }
 
-fn lost_before_admission(s: &Session) -> Result<(), String> {
+fn lost_before_admission(s: &Session) -> Result<(), Message> {
     use super::{BeforeAdmission, Memory, Simulation, Storage, site};
     use crate::app::{Error, Mode};
 
@@ -3810,7 +3817,7 @@ fn lost_before_admission(s: &Session) -> Result<(), String> {
     restored.replay()
 }
 
-fn release_before_retry(seed: u64) -> Result<(), String> {
+fn release_before_retry(seed: u64) -> Result<(), Message> {
     use crate::app::{ProgramStart, Status};
 
     let mut s = Session::new(plan(1, 1)?);
@@ -3902,7 +3909,7 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
         },
     )?;
     require!(
-        matches!(s.state.status("left"),Some(Status::Failed{reason}) if reason=="command refused")
+        matches!(s.state.status("left"),Some(Status::Failed{reason}) if reason.english()=="command refused")
     );
     require!(s.state.unknown().is_empty() && s.state.requests().is_empty());
     check_turn(&s, "left", 2, &[1, 2], 0)?;
@@ -3913,7 +3920,7 @@ fn release_before_retry(seed: u64) -> Result<(), String> {
     s.replay()
 }
 
-fn stopped_repair() -> Result<(), String> {
+fn stopped_repair() -> Result<(), Message> {
     use crate::app::ProgramStart;
 
     let mut s = submission(2, 1)?;
@@ -4008,7 +4015,7 @@ fn stopped_repair() -> Result<(), String> {
     s.replay()
 }
 
-fn withdrawn_session(late: bool) -> Result<(), String> {
+fn withdrawn_session(late: bool) -> Result<(), Message> {
     let mut s = Session::new(plan(1, 1)?);
     send(
         &mut s,
@@ -4075,12 +4082,12 @@ fn withdrawn_session(late: bool) -> Result<(), String> {
         },
     )?;
     require!(
-        matches!(s.state.status("right"),Some(crate::app::Status::Failed{reason}) if reason.contains("reused a session"))
+        matches!(s.state.status("right"),Some(crate::app::Status::Failed{reason}) if reason.english().contains("reused a session"))
     );
     s.replay()
 }
 
-fn result_before_release(missing: bool) -> Result<(), String> {
+fn result_before_release(missing: bool) -> Result<(), Message> {
     let mut s = Session::new(plan(1, 1)?);
     send(
         &mut s,

@@ -188,6 +188,11 @@ header, .colophon { display: flex; align-items: center; }
 header { position: absolute; top: clamp(25px, 4.25svh, 58px); left: var(--gutter); right: var(--gutter); justify-content: space-between; z-index: 2; }
 .brand { display: flex; align-items: center; font-size: 26px; font-weight: 650; letter-spacing: -.052em; gap: 8px; }
 .brand img { margin-left: -.15em; }
+.header-side { display: flex; align-items: center; gap: 30px; }
+.lang { display: flex; gap: 4px; font: 500 12px/1 var(--mono); letter-spacing: .04em; }
+.lang a { padding: 7px 6px; color: var(--dim); }
+.lang a:hover { color: var(--orange); }
+.lang [aria-current] { color: inherit; box-shadow: inset 0 -1px var(--orange); }
 .guide { display: flex; align-items: center; gap: 8px; font-size: 15px; letter-spacing: -.015em; font-weight: 500; }
 .guide:hover { color: var(--orange); }
 .guide svg { width: 17px; }
@@ -1582,6 +1587,8 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
   header { top: 23px; }
   .brand { font-size: 22px; gap: 5px; }
   .brand img { height: 35px; width: 35px; }
+  .header-side { gap: 14px; }
+  .lang { font-size: 11px; }
   .guide { font-size: 13px; gap: 5px; }
   .guide svg { width: 15px; }
   .intro { margin-top: 0; }

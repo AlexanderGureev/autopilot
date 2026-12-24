@@ -1,168 +1,180 @@
-# Как Autopilot выполняет граф
+# How Autopilot executes a graph
 
-**План определяет связи. Планировщик предлагает работу. Движок принимает решения.** Приложение сохраняет каждое решение до передачи действия исполнителю. Так запуск можно восстановить по журналу.
+**The plan defines the links. The scheduler proposes work. The engine makes the decisions.** The application saves every decision before an action goes to an executor. This is why a run can be restored from its journal.
 
-[Путь команды](#путь-команды) · [Карта кода](#карта-реализации) · [Восстановление](#эффект-и-восстановление) · [Git](#от-дерева-до-результата-запуска) · [Расширение](#где-вносить-изменения) · [Проверки](#проверка-модели-исполнения)
+[Path of a command](#the-path-of-a-command) · [Code map](#code-map) · [Recovery](#effects-and-recovery) · [Git](#from-a-tree-to-the-run-result) · [Extending](#where-to-make-changes) · [Checks](#checking-the-execution-model)
 
-## Два документа
+## Two documents
 
-В [research](../examples/research) источник `notes` читает два файла. Каждый становится **заданием** — графом с конкретными входами. Оба задания входят в один **запуск** очереди. У запуска один план и общий лимит в два слота.
+In [research](../examples/research) the source `notes` reads two files. Each becomes a **job**, a graph with concrete inputs. Both jobs belong to one **run** of the queue. The run has one plan and a shared limit of two slots.
 
 ```text
 J1  monday.txt  → words ∥ lines → combine → approve → export
 J2  tuesday.txt → words ∥ lines → combine → approve → export
 ```
 
-`words` и `lines` читают один текст. `combine` ждёт оба числа. Пока владелец читает первый отчёт, свободный слот можно отдать второму заданию. Оба экспорта пишут `report.txt` в разные папки.
+`words` and `lines` read one text. `combine` waits for both numbers. While the owner reads the first report, the free slot can go to the second job. Both exports write `report.txt` to different directories.
 
-| Вопрос | Где ответ |
+| Question | Where the answer is |
 | --- | --- |
-| Какой документ поступил? | Источник, ключ, ревизия и привязки входов сохраняются при `add` |
-| Кто читает результат? | `from` связывает порты. `after` задаёт только порядок |
-| Кто начнёт первым? | Среди готовых задач действуют приоритет, `maxParallel` и ёмкости ресурсов |
-| Какую версию можно экспортировать? | [Граф](../examples/research/workflows/research.toml) передаёт `approve.subject`. Смена материала отзывает зависимые решения |
+| Which document came in? | The source, the key, the revision and the bindings of the inputs are saved by `add` |
+| Who reads the result? | `from` links ports. `after` only sets the order |
+| Who starts first? | Among the ready jobs the priority, `maxParallel` and the capacity of the resources decide |
+| Which version may be exported? | The [graph](../examples/research/workflows/research.toml) passes `approve.subject`. A changed material withdraws the decisions that depend on it |
 
-Проверьте в папке примера через `ap add --source notes --all --dry-run`. В прямом варианте `ap plan --workflow research --input 'text=Раз два'` тот же граф получает текст из команды.
+Check it in the directory of the example with `ap add --source notes --all --dry-run`. In the direct variant `ap plan --workflow research --input 'text=One two'` the same graph gets its text from the command.
 
-## Путь команды
+## The path of a command
 
 ```text
-TOML + входы → компилятор → план
-                              ↓
-         событие → Engine ← планировщик
-             ↑        ↓
-             │     запись решения с проверкой версии
-             │        ↓
-             └── факт исполнения ← разрешённое действие
+TOML + inputs → compiler → plan
+                             ↓
+          event → Engine ← scheduler
+            ↑        ↓
+            │     the decision is written with a version check
+            │        ↓
+            └── execution fact ← permitted action
 ```
 
-1. **Проверка.** В [checks](../examples/checks) команды `plan --workflow checks` и `run --workflow checks` проходят один компилятор. Он проверяет ссылки и схемы, раскрывает вложенные графы. Предпросмотр заканчивается здесь.
-2. **Выдача.** Готов только `format`. Движок резервирует слот и выдаёт действие `start`. Оно получает уникальный `attemptId`. Это **попытка**, даже если программу впоследствии не запустят.
-3. **Допуск.** Приложение проверяет рабочую папку и программу. Только сохранённый `admit` разрешает старт. Если другой клиент раньше записал паузу, резерв ждёт. При `stop` он отзывается.
-4. **Результат.** Исполнитель возвращает `finished`. Движок проверяет ответ и решает, доступен ли `test`. В `inspect --attempt` физический исход виден в `outcome`, решение — в `decision`.
+1. **Check.** In [checks](../examples/checks) the commands `plan --workflow checks` and `run --workflow checks` go through one compiler. It checks references and schemas and expands nested graphs. A preview ends here.
+2. **Dispatch.** Only `format` is ready. The engine reserves a slot and dispatches the action `start`. It gets a unique `attemptId`. This is an **attempt**, even if the program is never started.
+3. **Admission.** The application checks the working directory and the program. Only a saved `admit` permits the start. If another client has already written a pause, the reservation waits. On `stop` it is withdrawn.
+4. **Result.** The executor returns `finished`. The engine checks the reply and decides whether `test` is available. In `inspect --attempt` the physical outcome is in `outcome` and the decision is in `decision`.
 
-## Карта реализации
+## Code map
 
-Стрелки показывают направление импортов. Конкретные реализации выбирает `src/main.rs`.
+The arrows show the direction of imports. `src/main.rs` chooses the concrete implementations.
 
 ```text
 CLI/TUI, Simulation → app → core → contract
-внешние адаптеры    → app
+external adapters   → app
 development         → core, contract
+any layer           → message
+CLI/TUI             → locale → message
 ```
 
-| Владелец | Ответственность | Где читать в `src/` |
+| Owner | Responsibility | Where to read in `src/` |
 | --- | --- | --- |
-| Интерфейсы | Аргументы, клавиши, подтверждения, вывод | `cli.rs`, `cli/commands.rs`, `cli/watch.rs` |
-| Приложение | Адрес запуска, ведущий процесс, команды, чтение | `app/control.rs`, `app/runs.rs`, `app/reading.rs` |
-| Источники | Файлы, шапки спек, привязки и пакет изменений | `project/files.rs`, `app/specs.rs`, `app/sources.rs`, `app/queue.rs` |
-| Компилятор | Раскрытие, порты, циклы, полный план очереди | `core/compiler.rs`, `core/ports.rs`, `core/queue.rs` |
-| Планировщик | Готовые шаги и причины ожидания | `core/scheduler.rs` |
-| Engine | Все переходы, резервы, попытки и вопросы | `core/engine.rs`, `core/engine/` |
-| Процесс разработки | Каталог, цепочка поставки и предложение следующего действия | `development.rs`, `development/`, `contract.rs` |
-| Среда исполнения | Действия, процессы, рабочие деревья, материалы и квитанции | `app/work.rs`, `process.rs`, `git.rs`, `app/materials.rs`, `app/receipt.rs` |
-| Хранилище | Атомарная запись, версия и целостность | `storage.rs`, `storage/` |
-| Представления | Сводка, попытки, поставки, схемы ответов | `app/view.rs`, `app/inspection.rs`, `app/delivery.rs`, `app/schema.rs` |
+| Interfaces | Arguments, keys, confirmations, output | `cli.rs`, `cli/commands.rs`, `cli/watch.rs` |
+| Messages and language | Text for people in English, its wording in another language | `message.rs`, `locale.rs`, `cli/manual.rs`, `../locales/` |
+| Application | The address of a run, the driver process, commands, reading | `app/control.rs`, `app/runs.rs`, `app/reading.rs` |
+| Sources | Files, headers of specs, bindings and the batch of changes | `project/files.rs`, `app/specs.rs`, `app/sources.rs`, `app/queue.rs` |
+| Compiler | Expansion, ports, cycles, the full plan of the queue | `core/compiler.rs`, `core/ports.rs`, `core/queue.rs` |
+| Scheduler | Ready steps and reasons for waiting | `core/scheduler.rs` |
+| Engine | All transitions, reservations, attempts and questions | `core/engine.rs`, `core/engine/` |
+| Development process | The catalogue, the delivery chain and the proposal of the next action | `development.rs`, `development/`, `contract.rs` |
+| Runtime | Actions, processes, worktrees, materials and receipts | `app/work.rs`, `process.rs`, `git.rs`, `app/materials.rs`, `app/receipt.rs` |
+| Storage | Atomic writes, versions and integrity | `storage.rs`, `storage/` |
+| Views | The summary, attempts, deliveries, reply schemas | `app/view.rs`, `app/inspection.rs`, `app/delivery.rs`, `app/schema.rs` |
 
-Ядро синхронно. Время, ID и факты приходят на вход. Правило процесса возвращает предложение `Next`. Только Engine меняет состояние. Исполнение, воспроизведение и Simulation используют одни переходы.
+The core is synchronous. The time, IDs and facts come in as inputs. A process rule returns a `Next` proposal. Only the Engine changes the state. Execution, replay and Simulation use the same transitions.
 
-## Задания и адреса
+### Language of messages
 
-| Режим | Ключ открытого запуска | Рабочая папка |
+A rule or an adapter returns a `Message`: an English template with named arguments. The interface renders it in the selected `Locale` at the moment it prints. `locales/ru/messages.toml` maps the English template to Russian, and `locales/<language>/` holds the guide, the command notes and the example cards.
+
+- **English is canonical.** JSON, comparisons and the journal use the English text. On opening, the application replays the journal and gets the templates back, so any language can read any run.
+- **Facts from outside stay as they are.** Words of programs, agents, the owner and the system, and technical diagnostics are plain strings in every language.
+- **One switch.** `main.rs` reads `AUTOPILOT_LANG` once and passes the `Locale` on. `tools/locales.rs` checks that every template has a translation with the same arguments, that nothing is left over and that both editions of the guide have the same commands.
+
+## Jobs and addresses
+
+| Mode | Key of an open run | Working directory |
 | --- | --- | --- |
-| Прямой | Канонический корень и workflow | Корень проекта |
-| `local` | Канонический корень | Каталог поколения задания |
-| `git` | Общий каталог Git и полное имя локальной ветки | Дерево с отсоединённым HEAD |
+| Direct | The canonical root and the workflow | The project root |
+| `local` | The canonical root | The directory of the job generation |
+| `git` | The common Git directory and the full name of the local branch | A worktree with a detached HEAD |
 
-Первый записанный `add` закрепляет определения. Предпросмотр и запись используют одно предложение изменения. Перед применением Engine снова проверяет факты. `Begin` фиксирует порядок интеграций. Позиция задания меняет приоритет подготовки.
+The first `add` that writes pins the definitions. A preview and a write use one proposal of the change. Before it is applied the Engine checks the facts again. `Begin` fixes the order of integrations. The position of a job changes the priority of its preparation.
 
-### Владельцы и сроки жизни фактов
+### Owners and lifetimes of facts
 
-| Что меняется | Что остаётся |
+| What changes | What stays |
 | --- | --- |
-| Событие продвигает курсор журнала | `queue.revision` меняется только при правке плана очереди |
-| [Замена назначения](guide.md#снимок-и-замена) меняет поколение, папку, контекст и бюджеты | ID задания, история и нумерация попыток |
-| Доработка создаёт новую редакцию | Исходное поручение автора. Зависящие от редакции проверки и согласования повторяются |
-| Ответ, отзыв или отмена закрывают запрос | ID и причина закрытия в истории. Повтор того же ответа не создаёт записи |
-| Завершается попытка | Слот и ресурсы остаются у неё до подтверждения освобождения |
+| An event moves the journal cursor | `queue.revision` changes only when the plan of the queue is edited |
+| [Replacing an assignment](guide.md#snapshot-and-replacement) changes the generation, the directory, the context and the budgets | The job ID, the history and the numbering of attempts |
+| A repair creates a new version | The original instruction of the author. The checks and approvals that depend on the version are repeated |
+| An answer, a withdrawal or a cancellation closes a request | The ID and the reason for closing stay in the history. Repeating the same answer creates no record |
+| An attempt ends | It keeps its slot and resources until the release is confirmed |
 
-Графовое согласование действует, пока сохраняются исходный материал, передавшие его согласования и обязательные результаты проверок производителя, включая разрешённый пропуск. Компилятор прослеживает раскрытые входы и выходы. Связь `after` сама по себе задаёт порядок. При возврате движок одним переходом сбрасывает проверки, зависимые согласования и право допуска по старому резерву. Факт ответа сохраняется в журнале. Повторная проверка той же редакции требует другого `requestId`.
+An approval in a graph is in force as long as the original material, the approvals that passed it on and the required results of the producer's checks remain, including a permitted skip. The compiler follows the expanded inputs and outputs. An `after` link by itself only sets the order. On a return the engine drops the checks, the dependent approvals and the right of admission of the old reservation in one transition. The fact of the answer stays in the journal. A repeated check of the same version needs another `requestId`.
 
-Граница внешнего действия — запись `admit`. Раннее согласование параллельно с D допускает публикацию до возврата таблицы. Явное ожидание D исключает эту гонку. После допуска исход сохраняется с исходными входами. Выход программы имеет собственные основания. Диалог по `blocked` привязан к попытке и её входам. При их изменении требуется сверка результата. [Пример и действия владельца](guide.md#ответ-владельца).
+The boundary of an external action is the `admit` record. An early approval in parallel with D allows a publication before the table is returned. An explicit wait for D rules this race out. After the admission the outcome is saved with the original inputs. The output of a program has grounds of its own. A `blocked` dialogue is tied to the attempt and its inputs. If they change, the result has to be reconciled. [An example and the owner's actions](guide.md#the-owners-answer).
 
-## Контракт попытки
+## The contract of an attempt
 
-`actions` хранит исполнителя, версию входов, поручение, выходы и сессию. `admit.site` фиксирует место исполнения и выбранную программу. Среда исполнения владеет группами процессов и каналами. Свидетельство старта основной программы, исход и остановка групп записываются раздельно.
+`actions` holds the executor, the version of the inputs, the instruction, the outputs and the session. `admit.site` fixes the place of execution and the chosen program. The runtime owns the process groups and the pipes. The evidence that the main program started, the outcome and the stop of the groups are written separately.
 
-Если исполнителю нужен частный сервер, адаптер задаёт команду, проверяет адрес и готовит подключение. Справка, сервер и проверка сессии входят в срок подготовки. По запросу адаптера приложение передаёт адрес последнего подтверждённого хода текущего поколения задания. Журнал остаётся у приложения.
+If an executor needs a private server, the adapter gives the command, checks the address and prepares the connection. The help, the server and the check of the session count towards the preparation time. When the adapter asks, the application passes the address of the last confirmed turn of the current job generation. The journal stays with the application.
 
-Перед разрешением старта сервера среда исполнения закрепляет за попыткой группу клиента и отдельную группу сторожа с сервером. При завершении попытки или гибели ведущего сторож закрывает stdin сервера и ждёт его выхода. Для освобождения резерва требуется подтвердить остановку обеих групп. При восстановлении проверяется их отсутствие без отправки сигналов и запуска CLI. Эта проверка сама по себе не подтверждает исход основной программы.
+Before the server is allowed to start, the runtime assigns to the attempt the group of the client and a separate group of the guard with the server. When the attempt ends or the driver dies, the guard closes the stdin of the server and waits for it to exit. To release the reservation both groups have to be confirmed as stopped. During a recovery their absence is checked without sending signals or starting the CLI. This check alone does not confirm the outcome of the main program.
 
-Пауза запрещает выдачу и допуск. Отсчёт времени уже допущенной программы продолжается. Отзыв самой попытки при остановке или таймауте прекращает её исполнение. Поздний результат отозванной попытки остаётся в квитанции и не передаётся дальше.
+A pause forbids dispatch and admission. The clock of a program that has already been admitted keeps running. Withdrawing the attempt itself, on a stop or a timeout, ends its execution. A late result of a withdrawn attempt stays in the receipt and is not passed on.
 
-### Эффект и восстановление
+### Effects and recovery
 
-Экспортёр мог записать файл и потерять связь до отправки квитанции. **Повторный запуск может продублировать результат.** Проверяйте сам файл и журнал внешней системы.
+An exporter may have written the file and lost the connection before the receipt was sent. **A second start may duplicate the result.** Check the file itself and the journal of the external system.
 
-1. По индексу SQLite приложение находит запуск и закреплённую сборку CLI с нужным SHA-256. Чтение по ID возможно без проекта. Для управления нужен исходный корень. Право ведения отделено от права чтения.
-2. При открытии приложение воспроизводит план и журнал без внешних действий. После чужой записи хранилище сверяет уже прочитанную часть и возвращает новые записи. Квитанции могут поступить без смены курсора.
-3. `resume` сверяет старую попытку, её папку, материалы и квитанции. При неизвестном исходе нужны [решение владельца и новая сверка](guide.md#после-сбоя). Согласие само по себе ресурс не освобождает.
-4. При конфликте версии устаревшее решение не исполняется. Сохранённая квитанция остаётся для восстановления.
+1. The application finds the run and the pinned CLI build with the right SHA-256 by the SQLite index. Reading by ID is possible without the project. Control needs the original root. The right to drive is separate from the right to read.
+2. On opening, the application replays the plan and the journal without external actions. After someone else's write the storage checks the part already read and returns the new records. Receipts may arrive without a change of the cursor.
+3. `resume` reconciles the old attempt, its directory, materials and receipts. With an unknown outcome [the owner's decision and a new reconciliation](guide.md#after-a-failure) are needed. A consent alone does not release a resource.
+4. On a version conflict a stale decision is not executed. The saved receipt stays for the recovery.
 
-**Автоповтор.** Адаптер сообщает доступные причины при сборке каталога и проверенные факты протокола в квитанции. Компилятор закрепляет правила проекта, каждого вызова и служебных фаз. Движок сверяет факты со стартом, исходом, сессией, выходами и освобождением группы. Срок вычисляется от времени записи последнего подтверждения. Планировщик и объяснение ожидания проверяют один срок. Ведущий ограничивает ожидание ближайшим сроком и возвращает Wake, даже когда нет процессов. Чтение времени для экрана ничего не записывает.
+**Automatic retry.** The adapter reports the available causes when the catalogue is assembled, and the checked facts of the protocol in the receipt. The compiler pins the rules of the project, of each call and of the service phases. The engine compares the facts with the start, the outcome, the session, the outputs and the release of the group. The due time is counted from the time of the last confirmation written. The scheduler and the explanation of waiting check the same due time. The driver limits its waiting to the nearest one and returns Wake even when there are no processes. Reading the time for the screen writes nothing.
 
-У автоматической выдачи в журнале есть ссылка на предыдущую попытку и основание. Расход выводится из выдач текущего хода. Повтор использует тот же путь назначения и допуска, что и после согласия. Восстановление резерва до допуска не расходует лимит повторно. Правила и пример приведены в [руководстве](guide.md#автоматические-повторы).
+An automatic dispatch has a link to the previous attempt and the grounds in the journal. The spending is derived from the dispatches of the current turn. A retry goes the same way of assignment and admission as after a consent. Restoring a reservation before its admission does not spend the limit again. The rules and an example are in the [guide](guide.md#automatic-retries).
 
-**Повтор агента.** Движок проверяет собственный отказ последней выдачи в текущем назначении и ходе, освобождение ресурса, исход, входы и отсутствие отзыва. Приложение связывает предложение с запуском, поколением, режимом, курсором и действием. Просмотр проверяет базу Git без записи. Согласие `Retry` атомарно разрешает одну попытку и при `resume=true` продолжает запуск. Планировщик выбирает работу после пробуждения. Остальные отказы и вопросы сохраняются. При потере ответа клиент сверяет запись по курсору. Если ведущий ушёл до пробуждения, клиент получает ведение и сверяет выдачи. Изменение версии до записи требует нового решения.
+**Retrying an agent.** The engine checks the failure of the last dispatch itself in the current assignment and turn, the release of the resource, the outcome, the inputs and that nothing was withdrawn. The application ties the proposal to the run, the generation, the mode, the cursor and the action. A view checks the Git base without writing. The consent `Retry` permits one attempt atomically and, with `resume=true`, continues the run. The scheduler chooses the work after it wakes up. Other failures and questions are kept. If the reply is lost, the client checks the record by the cursor. If the driver left before it woke up, the client takes over and reconciles the dispatches. If the version changes before the write, a new decision is needed.
 
-Адаптер проверяет завершение хода и принадлежность сессии до разбора итогового ответа. Даже при ошибке ответа подтверждённый адрес отправки сохраняется. OpenCode 2 перед продолжением сверяет его с последним запросом экспорта, ID сессии, каталогом, ответом ассистента и успешным idle без ошибки.
+The adapter checks that the turn has ended and that the session belongs to it before it parses the final reply. Even with an error in the reply the confirmed address of the dispatch is kept. Before it continues, OpenCode 2 compares it with the last request of the export, the session ID, the directory, the reply of the assistant and a successful idle without an error.
 
-**Интерактивный запуск.** Для `run`, `resume` и `retry` в терминале запускающий процесс ждёт завершения дочернего процесса и передаёт ему сигналы остановки. Наблюдатель watch сам удерживает доступ к запуску. Только после подтверждения он восстанавливает терминал и запускает закреплённую команду retry с выбранным шагом и токеном. При принятии ведения дочерний процесс открывает экран ведущего и создаёт отдельную сессию ОС до старта исполнителей. По `q` он восстанавливает терминал, отключает стандартные потоки и сообщает запускающему процессу ID через закрытый канал. Оболочка получает управление. Ведущий сохраняет право ведения и обрабатывает ответы из других клиентов без повторного запуска шагов.
+**Interactive start.** For `run`, `resume` and `retry` in a terminal the starting process waits for its child to exit and passes the stop signals to it. A `watch` observer holds the access to the run itself. Only after a confirmation does it restore the terminal and start the pinned retry command with the chosen step and token. When the child takes over, it opens the driver's screen and creates a separate OS session before the executors start. On `q` it restores the terminal, disconnects the standard streams and passes the ID to the starting process through a private pipe. The shell gets control back. The driver keeps its right to drive and handles answers from other clients without starting steps again.
 
-**Хранилище** проверяет хеши материалов до блокировки SQLite, принадлежность и метки файлов — перед фиксацией. Приложение ждёт программу или человека вне транзакции.
+**Storage** checks the hashes of the materials before it locks SQLite, and the ownership and marks of the files before the commit. The application waits for a program or a person outside the transaction.
 
-**Уведомления** отправляет клиент, который записал событие. Отправка начинается после фиксации. Квитанция доставки не меняет результат графа.
+**Notifications** are sent by the client that wrote the event. Sending begins after the commit. A delivery receipt does not change the result of the graph.
 
-**Очистка.** `app/cleanup.rs` сверяет закрытие и доступ, `git/cleanup.rs` — собственные деревья, маркеры и ссылки. Посторонние файлы сохраняются. После сбоя удаление продолжается по сохранённому свидетельству. [Порядок очистки](guide.md#история-и-очистка).
+**Cleanup.** `app/cleanup.rs` checks the closing and the access, `git/cleanup.rs` checks its own worktrees, markers and references. Foreign files are kept. After a failure the deletion continues by the saved evidence. [How to clean up](guide.md#history-and-cleanup).
 
-## От дерева до результата запуска
+## From a tree to the run result
 
-[generate](../examples/generate/workflows/generate.toml) вызывает `git-delivery`. В `ap plan --graph` раскройте `J1/ship`. В [review](../examples/generate/workflows/review.toml) те же шаги заданы явно.
+[generate](../examples/generate/workflows/generate.toml) calls `git-delivery`. In `ap plan --graph` expand `J1/ship`. In [review](../examples/generate/workflows/review.toml) the same steps are written explicitly.
 
-| Шаг | Что подтверждает |
+| Step | What it confirms |
 | --- | --- |
-| `snapshot` | Снимок после последней правки. В `specs` разрешены только перенос назначенной спеки и добавление её лога |
-| `verify` | Обязательные рецензии и команда проекта прошли на этом снимке. Создан коммит автора |
-| `candidate` | Изменения объединены с предыдущим результатом H. Проверка повторена на коммите B |
-| `deliver` | Аудит и согласования графа пройдены, критерии владельца подтверждены, пара H → B актуальна |
+| `snapshot` | A snapshot after the last edit. In `specs` only moving the assigned spec and adding its log are allowed |
+| `verify` | The required reviews and the project command passed on this snapshot. The author's commit is created |
+| `candidate` | The changes are combined with the previous result H. The check is repeated on commit B |
+| `deliver` | The audit and the approvals of the graph have passed, the owner's criteria are confirmed and the pair H → B is current |
 
-Авторы могут работать параллельно от базы A. Первая интеграция берёт H = A. При `Next::Accept` движок сверяет H и кандидата, записывает `base` и `commit` вместе. Следующая интеграция получает H = B. Сбой последующего экспорта не отменяет приёмку.
+Authors can work in parallel from base A. The first integration takes H = A. On `Next::Accept` the engine compares H and the candidate and writes `base` and `commit` together. The next integration gets H = B. A failure of a later export does not cancel the acceptance.
 
-Git удерживает объекты в `refs/autopilot/`. Какие коммиты приняты, определяет журнал. [Сравнение и применение к своей ветке](guide.md#результат-запуска) выполняет владелец.
+Git holds the objects in `refs/autopilot/`. The journal decides which commits are accepted. [Comparing the result and applying it to a branch](guide.md#run-result) is up to the owner.
 
-## Где вносить изменения
+## Where to make changes
 
-| Задача | Начните здесь | Проверьте |
+| Task | Begin here | Check |
 | --- | --- | --- |
-| Процесс, проверка или аудит | TOML, при необходимости [`external`](guide.md#внешняя-программа) | `plan --graph` или `add --dry-run` |
-| Источник | `src/project/` и `Adapter::ALL` в `main.rs` | `available`, привязки и причины отказа |
-| Провайдер модели | `src/process/provider/` и `providers` в `main.rs` | Программу и сессию в `inspect --attempt` |
-| Канал уведомлений | `src/notify.rs` и `channels` в `main.rs` | Квитанцию в `status` и освобождение ресурсов при отмене |
-| Представление | `src/cli/` на готовых данных приложения | Совпадение фактов с `--json` |
-| Выбор работы | `candidates` и `waits` в `src/core/scheduler.rs` | Доступность и ожидание при занятом ресурсе |
+| A process, a check or an audit | TOML and, if needed, [`external`](guide.md#external-program) | `plan --graph` or `add --dry-run` |
+| A source | `src/project/` and `Adapter::ALL` in `main.rs` | `available`, the bindings and the reasons for refusal |
+| A model provider | `src/process/provider/` and `providers` in `main.rs` | The program and the session in `inspect --attempt` |
+| A notification channel | `src/notify.rs` and `channels` in `main.rs` | The receipt in `status` and the release of resources on a cancellation |
+| A view | `src/cli/` on the ready data of the application | That the facts match `--json` |
+| Wording | The template in the code and its line in `locales/ru/messages.toml` | `cargo run --example locales` |
+| The choice of work | `candidates` and `waits` in `src/core/scheduler.rs` | Availability and waiting while a resource is taken |
 
-Для нового внешнего ресурса определите владельца, доказательство освобождения и сверку по ID попытки. Проверьте обрыв до эффекта, после эффекта и после квитанции до записи.
+For a new external resource define its owner, the proof of its release and the reconciliation by the attempt ID. Check a break before the effect, after the effect, and after the receipt but before the write.
 
-## Проверка модели исполнения
+## Checking the execution model
 
-Начните с [реестра инвариантов](invariants.md). **Simulation** проверяет конкретную историю. **Model Checking** внутри Simulation перебирает порядки событий. **Integration** проверяет реальные границы — Git, файловую SQLite, группы процессов и терминал.
+Begin with the [registry of invariants](invariants.md). **Simulation** checks a concrete history. **Model Checking** inside Simulation goes through the orders of events. **Integration** checks the real boundaries: Git, SQLite on disk, process groups and the terminal.
 
 ```sh
 autopilot simulate --scenario model-check-admission --seed 42 --json
 ```
 
-При обходе в ширину `src/simulation/model_checking.rs` восстанавливает каждый префикс журнала. Каждый запрос и его воспроизведение получают отдельные копии сессии. Только запись даёт продолжение. Одинаковые состояния с разной историей проверяются отдельно.
+During a breadth-first search `src/simulation/model_checking.rs` restores every prefix of the journal. Every request and its replay get separate copies of the session. Only a write gives a continuation. Equal states with different histories are checked separately.
 
-Для новой гарантии задайте начало, набор запросов, глубину и достижимую ветвь. Проверяйте наблюдаемые факты через общий `explore`. Свяжите `SCENARIOS` в `src/simulation/scenarios.rs` с реестром и `tests/simulation.rs`.
+For a new guarantee define the start, the set of requests, the depth and a reachable branch. Check the observable facts through the shared `explore`. Link `SCENARIOS` in `src/simulation/scenarios.rs` with the registry and `tests/simulation.rs`.
 
-Из корня исходников после `cargo fetch --locked` выполните `./tools/check`. В него входят статические проверки, границы импортов и оба набора тестов. Только тесты — `cargo test --locked --offline`.
+From the root of the sources, after `cargo fetch --locked`, run `./tools/check`. It includes the static checks, the import boundaries, the translations and both sets of tests. For the tests alone use `cargo test --locked --offline`.

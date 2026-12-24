@@ -6,6 +6,7 @@ use super::{Effect, Examples, Frontier, begin, original, probe_at, retry_questio
 use crate::app::{
     Action, Answer, Diagnostics, Event, Intent, Mode, Outcome, ProgramStart, Session, Status,
 };
+use crate::message::Message;
 use crate::simulation::{Simulation, site};
 
 use Effect::{Recorded, Redundant, Rejected};
@@ -163,7 +164,7 @@ fn released(
     run: &str,
     id: &str,
     withdraw: Event,
-) -> Result<(String, Session), String> {
+) -> Result<(String, Session), Message> {
     let command = if withdraw == Event::Stop {
         "Stop"
     } else {
@@ -173,7 +174,8 @@ fn released(
     let mut append = |parent: &Session, label: &str, event: &Event| {
         prefix.push_str(" → ");
         prefix.push_str(label);
-        record(parent, run, event).map_err(|e| format!("protocol, {prefix} ({id}): {e}"))
+        record(parent, run, event)
+            .map_err(|e| format!("protocol, {prefix} ({id}): {}", e.english()))
     };
     let stopped = append(root, command, &withdraw)?;
     let held = append(&stopped, "Busy(T1)", &unknown(id, false))?;
@@ -182,7 +184,7 @@ fn released(
     if !retry_question(&released, NODE, id) || released.step(NODE).questions.len() != 1 {
         return Err(format!(
             "protocol, {prefix} ({id}): INV-019: expected Q1 about {id} only after release, got different questions"
-        ));
+        ).into());
     }
     Ok((
         format!("protocol, 9 requests + 3 for T2, depth {RETRY_DEPTH} after {prefix} ({id})"),
@@ -190,7 +192,10 @@ fn released(
     ))
 }
 
-pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Result<Session, String> {
+pub(in crate::simulation) fn run(
+    mut sim: Simulation,
+    initial: Session,
+) -> Result<Session, Message> {
     let run = &sim.run_id;
     let started = begin(&initial, run)?;
     let first = original(&started, NODE)?;
@@ -202,14 +207,16 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     {
         return Err(format!(
             "expected one assignment with 1 s timeout and no retries, got different limits for {id}"
-        ));
+        )
+        .into());
     }
 
     check(&initial, &started.history[0].event, Recorded, &started)
-        .map_err(|e| format!("Begin ({id}): {e}"))?;
+        .map_err(|e| format!("Begin ({id}): {}", e.english()))?;
     let (admit, successes) = protocol_events(&mut sim, &started, first)?;
     let run = &sim.run_id;
-    let root = record(&started, run, &admit).map_err(|e| format!("{ADMITTED} ({id}): {e}"))?;
+    let root =
+        record(&started, run, &admit).map_err(|e| format!("{ADMITTED} ({id}): {}", e.english()))?;
     let admitted = format!("protocol, 8 requests, depth {RACE_DEPTH} after {ADMITTED} ({id})");
     let (timeout, expired) = released(&root, run, id, timer(&root, id))?;
     let (stop, stopped) = released(&root, run, id, Event::Stop)?;
@@ -251,12 +258,12 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
                             } else {
                                 "INV-019"
                             };
-                            format!("{invariant}: {e}")
+                            format!("{invariant}: {}", e.english())
                         })?;
                         Ok(())
                     },
                 )
-                .map_err(|e| format!("{start}: {e}"))?;
+                .map_err(|e| format!("{start}: {}", e.english()))?;
         }
     }
 
@@ -264,7 +271,7 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
         frontier
             .finish()
             .and_then(|()| examples.finish(run))
-            .map_err(|e| format!("{start}: {e}"))
+            .map_err(|e| format!("{start}: {}", e.english()))
     });
     admitted?;
     let report = timed_out?;
@@ -272,13 +279,11 @@ pub(in crate::simulation) fn run(mut sim: Simulation, initial: Session) -> Resul
     Ok(report)
 }
 
-fn record(parent: &Session, run: &str, event: &Event) -> Result<Session, String> {
+fn record(parent: &Session, run: &str, event: &Event) -> Result<Session, Message> {
     let (effect, branch) = probe_at(parent, run, event, parent.history.len() as u64 * TICK)?;
     check(parent, event, effect, &branch)?;
     if effect != Recorded {
-        return Err(format!(
-            "INV-019: expected a recorded event, got {effect:?}"
-        ));
+        return Err(format!("INV-019: expected a recorded event, got {effect:?}").into());
     }
     Ok(branch)
 }
@@ -324,15 +329,13 @@ fn conflict(parent: &Session, event: &Event) -> bool {
             && prior != outcome
 }
 
-fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> Result<(), String> {
+fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> Result<(), Message> {
     if conflict(parent, event) {
         // probe_at also checks the entire parent state and journal on rejection.
         return if effect == Rejected {
             Ok(())
         } else {
-            Err(format!(
-                "INV-020: expected conflicting evidence rejected, got {effect:?}"
-            ))
+            Err(format!("INV-020: expected conflicting evidence rejected, got {effect:?}").into())
         };
     }
 
@@ -353,7 +356,8 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
                     if owner != Some(attempt_id) || !admitted || withdrawal.is_some() {
                         return Err(format!(
                             "INV-019: expected a live admitted attempt, got timer for {attempt_id}"
-                        ));
+                        )
+                        .into());
                     }
                 } else if mode != Mode::Abandon {
                     mode = if record.event == Event::Cancel {
@@ -377,7 +381,8 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
                 {
                     return Err(format!(
                         "INV-019: expected one eligible reservation, got admission of {attempt_id}"
-                    ));
+                    )
+                    .into());
                 }
                 admitted = true;
             }
@@ -388,7 +393,8 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
             if !admitted || assignments.last().is_none_or(|a| a.attempt_id != id) {
                 return Err(format!(
                     "INV-019: expected evidence after admission of its owner, got {id}"
-                ));
+                )
+                .into());
             }
             if evidence.group_stopped == Some(true) {
                 owner = None;
@@ -406,14 +412,15 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
         if !stops.iter().copied().eq(stop) {
             return Err(format!(
                 "INV-019: expected Stop for {stop:?} at record {index}, got {stops:?}"
-            ));
+            )
+            .into());
         }
         for action in starts(record) {
             let id = &action.attempt_id;
             if mode != Mode::Normal || owner.is_some() || action.node_id != NODE {
                 return Err(format!(
                     "INV-019: expected free slot and normal dispatch, got {id} with owner {owner:?}, mode {mode:?}"
-                ));
+                ).into());
             }
             assignments.push(action);
             owner = Some(id);
@@ -443,7 +450,7 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
             state.withdrawn(id),
             state.expired(id),
             state.requests().len()
-        ));
+        ).into());
     }
 
     for action in &assignments {
@@ -454,7 +461,8 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
         return Err(format!(
             "INV-019: expected at most one replacement, got {} assignments",
             assignments.len()
-        ));
+        )
+        .into());
     }
     check_repeat(branch, event, mode)?;
     if effect != Recorded {
@@ -465,7 +473,8 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
         {
             return Err(format!(
                 "INV-019: expected admission of live reservation {id}, got {effect:?}"
-            ));
+            )
+            .into());
         }
         check_omission(
             branch,
@@ -488,13 +497,14 @@ fn check_omission(
     id: &str,
     active: bool,
     revoked: bool,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let targeted = match event {
         Event::AttemptTimeout { attempt_id, .. } => {
             if effect != Redundant {
                 return Err(format!(
                     "INV-019: expected old timer of {attempt_id} redundant, got {effect:?}"
-                ));
+                )
+                .into());
             }
             attempt_id == id
         }
@@ -502,9 +512,9 @@ fn check_omission(
         _ => false,
     };
     if targeted && active && !revoked {
-        return Err(format!(
-            "INV-019: expected first live withdrawal of {id}, got {effect:?}"
-        ));
+        return Err(
+            format!("INV-019: expected first live withdrawal of {id}, got {effect:?}").into(),
+        );
     }
 
     let Some((key, outcome, _)) = fact(event) else {
@@ -514,18 +524,16 @@ fn check_omission(
         return Ok(());
     }
     if active {
-        return Err(format!(
-            "INV-020: expected compatible fact for live {id}, got {effect:?}"
-        ));
+        return Err(
+            format!("INV-020: expected compatible fact for live {id}, got {effect:?}").into(),
+        );
     }
     if matches!(event, Event::Reconciled { .. }) {
         if !revoked
             && matches!(outcome, Outcome::Completed { .. })
             && matches!(branch.state.receipt(id), Some((Outcome::Unknown { .. }, _)))
         {
-            return Err(format!(
-                "INV-009: expected late success of {id}, got {effect:?}"
-            ));
+            return Err(format!("INV-009: expected late success of {id}, got {effect:?}").into());
         }
         if let Some(at) = branch
             .step(NODE)
@@ -536,7 +544,8 @@ fn check_omission(
         {
             return Err(format!(
                 "INV-020: expected verification of {id} after consent, got {effect:?}"
-            ));
+            )
+            .into());
         }
     }
     Ok(())
@@ -550,7 +559,7 @@ fn reconciled(records: &[crate::app::Record], id: &str) -> bool {
 
 // The model has no pre-admission release. One approval can therefore
 // justify exactly one further reservation, even if T2 is never admitted.
-fn check_repeat(branch: &Session, event: &Event, mode: Mode) -> Result<(), String> {
+fn check_repeat(branch: &Session, event: &Event, mode: Mode) -> Result<(), Message> {
     let step = branch.step(NODE);
     let first = step.attempts[0].action;
     let id = &first.attempt_id;
@@ -567,7 +576,7 @@ fn check_repeat(branch: &Session, event: &Event, mode: Mode) -> Result<(), Strin
         if verified && mode == Mode::Normal && *event == Event::Wake {
             return Err(format!(
                 "INV-019: expected T2 on Wake after consent and verification of {id}, got no assignment"
-            ));
+            ).into());
         }
         return Ok(());
     };
@@ -582,7 +591,7 @@ fn check_repeat(branch: &Session, event: &Event, mode: Mode) -> Result<(), Strin
         return Err(format!(
             "INV-019: expected Q1 approval, later reconciliation of {id} and fresh retry on Wake, got {next} at record {} (approval {approved:?})",
             second.issued
-        ));
+        ).into());
     }
 
     if matches!(
@@ -595,12 +604,13 @@ fn check_repeat(branch: &Session, event: &Event, mode: Mode) -> Result<(), Strin
     {
         return Err(format!(
             "INV-019: expected a new retry question for {next}, got different questions"
-        ));
+        )
+        .into());
     }
     Ok(())
 }
 
-fn check_receipt(branch: &Session, id: &str) -> Result<(), String> {
+fn check_receipt(branch: &Session, id: &str) -> Result<(), Message> {
     let mut known = None;
     let mut start = None;
     let mut stopped = None;
@@ -632,16 +642,16 @@ fn check_receipt(branch: &Session, id: &str) -> Result<(), String> {
         {
             return Err(format!(
                 "INV-020: expected {id} result {known:?}, start {start:?}, stopped {stopped:?}, effect {irreversible}, got {receipt:?}"
-            ));
+            ).into());
         }
     } else if stopped.is_some() {
-        return Err(format!("INV-020: expected receipt for {id}, got none"));
+        return Err(format!("INV-020: expected receipt for {id}, got none").into());
     }
 
     Ok(())
 }
 
-fn check_acceptance(branch: &Session, id: &str, revoked: bool) -> Result<(), String> {
+fn check_acceptance(branch: &Session, id: &str, revoked: bool) -> Result<(), Message> {
     let accepted = branch
         .history
         .iter()
@@ -655,7 +665,7 @@ fn check_acceptance(branch: &Session, id: &str, revoked: bool) -> Result<(), Str
             return Err(format!(
                 "INV-020: expected one acceptance of released {id} with {outputs:?}, got {accepted} and {:?}",
                 branch.state.status(NODE)
-            ));
+            ).into());
         }
     } else if accepted != 0
         || matches!(branch.state.status(NODE), Some(Status::Succeeded { .. }))
@@ -663,7 +673,8 @@ fn check_acceptance(branch: &Session, id: &str, revoked: bool) -> Result<(), Str
     {
         return Err(format!(
             "INV-019: expected no acceptance of {id} (revoked {revoked}), got {accepted}"
-        ));
+        )
+        .into());
     }
     Ok(())
 }

@@ -1,10 +1,11 @@
-Выполни задание из request.inputs.spec в request.workspace по правилам проекта. Это внешняя сдача. Индекс, коммиты и приёмку оставь Autopilot. Не создавай выход tree самостоятельно.
-При продолжении сверь историю recovery и найди единственный оригинал по полному ID и имени из исходного пути в каталоге задания или соседнем archive. После переноса работай с той же парой в archive. Заверши прерванный перенос только своей пары. Не создавай копию в исходном каталоге.
-При необходимости решения сохрани прогресс и верни blocked с вопросом в message. При окончательной ошибке верни failed с причиной. Не копируй переписку или ID вопросов в документы. Существенные решения объясни своими словами в логе. Разбери все замечания request.repair, даже если request.previousOutputs пуст.
-Сохрани имя, байты и режим спеки. Не меняй соседние документы, ссылки и черновики. Запиши в свой лог доказательства по критериям, итог общей проверки и предмет приёмки владельцем.
-Перед completed перенеси спеку и лог <основа-имени>-log.md в соседний archive. В начале лога обязательна шапка
+Carry out the task from request.inputs.spec in request.workspace by the rules of the project. This is an external submission. Leave the index, the commits and the acceptance to Autopilot. Do not create the tree output yourself.
+When you continue, check the recovery history and find the only original by the full ID and the name from the original path, in the task directory or in the neighbouring archive. After the move work with the same pair in archive. Finish an interrupted move of your own pair only. Do not create a copy in the original directory.
+If you need a decision, save your progress and return blocked with a question in message. On a final error return failed with the reason. Do not copy the conversation or question IDs into the documents. Explain significant decisions in the log in your own words. Address every remark in request.repair, even if request.previousOutputs is empty.
+Keep the name, the bytes and the mode of the spec. Do not change neighbouring documents, links or drafts. Record in your log the evidence for each criterion, the outcome of the full check and what the owner has to accept.
+Write the log, questions and other text for people in the language of the spec.
+Before completed move the spec and the log <base-name>-log.md to the neighbouring archive. The log has to start with the header
 +++
 format = 1
 state = "completed"
 +++
-Согласие владельца на критерии из ownerCriteria для проверенного кандидата получит Autopilot.
+Autopilot will obtain the owner's consent to the criteria in ownerCriteria for the verified candidate.

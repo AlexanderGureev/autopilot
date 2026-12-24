@@ -24,8 +24,9 @@ Releases = runpy.run_path(str(ROOT / "tests/update.py"))["Releases"]
 def build(source, dest):
     dest.mkdir(parents=True)
     shutil.copytree(source / "src", dest / "src")
-    for path in ["examples", "scenarios", "tools", "tests"]:
-        (dest / path).symlink_to(source / path)
+    for path in ["examples", "locales", "scenarios", "tools", "tests"]:
+        if (source / path).exists():
+            (dest / path).symlink_to(source / path)
     for path in ["Cargo.toml", "Cargo.lock"]:
         shutil.copy(source / path, dest)
 
@@ -34,6 +35,11 @@ def build(source, dest):
         body = path.read_text()
         assert body.count(old) == 1, (file, old)
         path.write_text(body.replace(old, new))
+
+    # The bench also builds earlier sources, where the same line reads differently.
+    def present(file, *lines):
+        body = (dest / "src" / (file + ".rs")).read_text()
+        return next(line for line in lines if line in body)
 
     # Trace the boundaries, including time across exec. No tracing in the measured DB.
     def timer(file, begin, end, name, extra=""):
@@ -44,9 +50,12 @@ def build(source, dest):
     if "fn replay(" in (dest / "src/storage.rs").read_text():
         replace("storage", "verified.version = entry.version;",
                 'eprintln!("# tail 0 {} {}", entry.version - after, entry.version); verified.version = entry.version;')
-    timer("storage", "pub fn load(&self, id: &str) -> Result<Session, String> {",
+    load = [f"pub fn load(&self, id: &str) -> Result<Session, {error}> {{" for error in ("Message", "String")]
+    timer("storage", present("storage", *load),
           "Ok(session)", "restore", ", session.history.len()")
-    timer("storage", "fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, String> {",
+    refresh = [f"fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, {error}> {{"
+               for error in ("Message", "String")]
+    timer("storage", present("storage", *refresh),
           "Ok(active)", "refresh", ", session.history.len()")
     timer("storage", 'let version: u32 = db\n            .pragma_query_value(None, "user_version", |r| r.get(0))\n            .map_err(error)?;',
           "if damaged {", "checks")
@@ -60,21 +69,25 @@ def build(source, dest):
     timer("core/queue", signature, "Ok(Proposal { plan, review })" if "Proposal" in signature else "Ok(plan)", "propose")
     timer("main", "fn pin(&self, request: Selection, previous: Option<String>) -> Error {",
           "let target = Destination::New {", "pin")
-    for marker, label in [('match selected(path, target, handoff) {', 'forward'),
-                          ('serde_json::from_str(data)', 'accept')]:
-        replace("process/transfer", marker, 'eprintln!("# ' + label +
-                ' {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());\n' + marker)
+    # The reader is a part of an expression in earlier sources, so it takes a block.
+    now = "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros()"
+    forward = present("process/transfer", "match selected(path, target, handoff) {",
+                      "match selected(path, target, lease) {")
+    replace("process/transfer", forward, f'eprintln!("# forward {{}}", {now});\n' + forward)
+    accept = "serde_json::from_str(data)"
+    replace("process/transfer", accept, f'{{ eprintln!("# accept {{}}", {now}); {accept} }}')
     timer("git", "fn prepared(&self, commit: &str) -> Outcome {",
           "let series = if base == target {", "jobDiff")
     for action, line in [("add", 'git(self.root, &["worktree", "add", "--detach", dir, base])?;'),
                          ("remove", 'git(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;')]:
         replace("git", line, 'let start = std::time::Instant::now();' + line +
                 'eprintln!("# ' + action + ' {}", start.elapsed().as_micros());')
-    replace("app", "let interactive = observe(self);",
-            'eprintln!("# tick 0"); let interactive = observe(self);')
-    replace("git", "changes(self.root, base, commit)", """let started = std::time::Instant::now();
-        let counts = changes(self.root, base, commit);
-        eprintln!("# seriesDiff {}", started.elapsed().as_micros()); counts""")
+    observe = present("app", "let monitor = observe(self);", "let interactive = observe(self);")
+    replace("app", observe, 'eprintln!("# tick 0"); ' + observe)
+    series = present("git", "stats(base)", "changes(self.root, base, commit)")
+    replace("git", series, f"""let started = std::time::Instant::now();
+        let counts = {series};
+        eprintln!("# seriesDiff {{}}", started.elapsed().as_micros()); counts""")
     target = ROOT / "target/scale"
     for version in ["current", "0.0.1-nightly.1"]:
         if version != "current":

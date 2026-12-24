@@ -10,6 +10,8 @@ use tempfile::TempDir;
 pub struct Sandbox {
     pub root: TempDir,
     pub home: TempDir,
+    // AUTOPILOT_LANG of the CLI. Without it the interface is English.
+    pub language: Option<&'static str>,
 }
 
 pub struct Invocation {
@@ -20,6 +22,13 @@ pub struct Invocation {
     stderr: File,
 }
 
+// Tests name a message by its English text, like the code does.
+pub fn russian(message: &str) -> String {
+    let catalog = include_str!("../../locales/ru/messages.toml");
+    let catalog: toml::Table = toml::from_str(catalog).unwrap();
+    catalog[message].as_str().unwrap().into()
+}
+
 impl Sandbox {
     pub fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -27,6 +36,7 @@ impl Sandbox {
         Self {
             root,
             home: tempfile::tempdir().unwrap(),
+            language: None,
         }
     }
 
@@ -63,6 +73,7 @@ impl Sandbox {
             .env("USER", "autopilot-fixture")
             .env("TEST_SECRET", "never-record-901487")
             .env("OPENCODE_PASSWORD", "never-record-901487")
+            .envs(self.language.map(|name| ("AUTOPILOT_LANG", name)))
             .current_dir(self.root.path())
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().unwrap())

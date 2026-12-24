@@ -1,4 +1,5 @@
 use super::{Action, Counts, Fact, Map, Names, Outcome, Phase, Resolved, Session, Status};
+use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +69,7 @@ pub(crate) struct GitResult {
     pub apply: Option<String>,
     pub observed_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch_warning: Option<String>,
+    pub branch_warning: Option<Message>,
 }
 
 impl Session {
@@ -293,8 +294,8 @@ impl Session {
     // commit. Only the owning build can identify that attempt from its log.
     pub(crate) fn retained(
         &self,
-        mut check: impl FnMut(&str, usize, &str, &str) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut check: impl FnMut(&str, usize, &str, &str) -> Result<(), Message>,
+    ) -> Result<(), Message> {
         let Some(q) = &self.plan.queue else {
             return Ok(());
         };
@@ -352,13 +353,14 @@ impl Session {
             .find_map(|r| r.diagnostics.source_head.as_ref());
         let observed_head = observation.and_then(|o| o.as_ref().ok()).cloned();
         let branch_warning = match observation {
-            Some(Ok(head)) if head != &target.base => Some(format!(
-                "При последней сверке исходная ветка указывала на {head}. Проверена серия от {}",
-                target.base
+            Some(Ok(head)) if head != &target.base => Some(msg!(
+                "At the last check the source branch pointed to {head}. The series was verified from {base}",
+                head,
+                base = &target.base
             )),
-            Some(Err(_)) => Some(format!(
-                "При последней сверке ветка недоступна. Проверена серия от {}",
-                target.base
+            Some(Err(_)) => Some(msg!(
+                "At the last check the branch was unavailable. The series was verified from {base}",
+                base = &target.base
             )),
             _ => None,
         };
@@ -378,7 +380,7 @@ impl Session {
             result_sha: sha.map(String::from),
             complete,
             partial,
-            save: sha.map(|s| format!("git branch ИМЯ {s}")),
+            save: sha.map(|s| format!("git branch NAME {s}")),
             apply: sha.map(|s| format!("git merge --ff-only {s}")),
             observed_head,
             branch_warning,

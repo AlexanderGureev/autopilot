@@ -6,17 +6,20 @@ use super::{
     Status,
 };
 use crate::core::{Notice, NoticeKind, Record};
+use crate::locale::Locale;
+use crate::message::{Message, msg};
 
 const SEND_LIMIT: Duration = Duration::from_secs(2);
 
 impl super::Catalog {
-    pub(crate) fn check_channels(&self, registered: &Map<Channel>) -> Result<(), String> {
+    pub(crate) fn check_channels(&self, registered: &Map<Channel>) -> Result<(), Message> {
         for channel in &self.notifications.channels {
             if !registered.contains_key(channel) {
                 return Err(format!(
                     "autopilot.toml notifications: unavailable channel {channel}, choose {:?}",
                     registered.keys()
-                ));
+                )
+                .into());
             }
         }
         Ok(())
@@ -171,7 +174,7 @@ impl Session {
         run: &str,
         seq: usize,
         slots: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         if !matches!(
             seq.checked_sub(1)
                 .and_then(|i| self.history.get(i))
@@ -211,7 +214,10 @@ impl Session {
     fn send_notices(&mut self, journal: &mut Journal, run: &str, seq: usize) {
         let record = &self.history[seq - 1];
         for (index, notice) in record.notifications.iter().enumerate() {
-            let message = self.plan.signal(notice);
+            let message = journal
+                .locale
+                .text(&self.plan.signal(notice))
+                .replace(char::is_control, " ");
             for name in &self.plan.notifications.channels {
                 let key = delivery_key(seq, index, name);
                 let asynchronous = matches!(journal.channels.get(name), Some(Channel::Async(_)));
@@ -303,7 +309,7 @@ impl Session {
             })
     }
 
-    pub(crate) fn check_deliveries(&self, receipts: &Map<Delivery>) -> Result<(), String> {
+    pub(crate) fn check_deliveries(&self, receipts: &Map<Delivery>) -> Result<(), Message> {
         if self
             .receipts
             .iter()
@@ -323,7 +329,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn restore_deliveries(&mut self, receipts: Map<Delivery>) -> Result<(), String> {
+    pub(crate) fn restore_deliveries(&mut self, receipts: Map<Delivery>) -> Result<(), Message> {
         self.check_deliveries(&receipts)?;
         self.receipts = receipts;
         Ok(())
@@ -353,46 +359,50 @@ impl super::Plan {
     // People read a notification away from the run, often on a locked screen.
     // Name the event, the task and the project. Questions, answers and results
     // may be private and stay out, exact facts are in the journal.
-    pub(crate) fn signal(&self, notice: &Notice) -> String {
+    pub(crate) fn signal(&self, notice: &Notice) -> Message {
         let step = notice.node_id.as_deref().map(|id| self.step_name(id));
         let step = step.unwrap_or_default();
         let what = match notice.kind {
-            NoticeKind::Decision { .. } => "Нужен ответ".into(),
-            NoticeKind::Obstacle => format!("Шаг {step} заблокирован"),
-            NoticeKind::LongRunning { threshold_ms } => {
-                format!("Шаг {step} работает дольше {}", threshold(threshold_ms))
-            }
-            NoticeKind::Failed if step.is_empty() => "Ошибка".into(),
-            NoticeKind::Failed => format!("Ошибка в шаге {step}"),
-            NoticeKind::Completed => "Завершено".into(),
-            NoticeKind::Cancelled => "Отменено".into(),
+            NoticeKind::Decision { .. } => msg!("An answer is needed"),
+            NoticeKind::Obstacle => msg!("Step {step} is blocked", step),
+            NoticeKind::LongRunning { threshold_ms } => msg!(
+                "Step {step} has been running longer than {time}",
+                step,
+                time = threshold(threshold_ms)
+            ),
+            NoticeKind::Failed if step.is_empty() => msg!("Error"),
+            NoticeKind::Failed => msg!("Error in step {step}", step),
+            NoticeKind::Completed => msg!("Completed"),
+            NoticeKind::Cancelled => msg!("Cancelled"),
         };
 
         let mut parts = vec![what];
         parts.extend(notice.job_id.as_deref().map(|job| {
             match (self.task_key(job), self.task_title(job)) {
-                (key, title) if self.queue.is_some() && key != title => format!("{key} {title}"),
+                (key, title) if self.queue.is_some() && key != title => {
+                    format!("{key} {title}").into()
+                }
                 (_, title) => title.into(),
             }
         }));
         parts.push(self.project().into());
-        parts.join(" · ").replace(char::is_control, " ")
+        Message::joined(" · ", parts)
     }
 }
 
 // The setting is a whole number of seconds, minutes or hours.
-fn threshold(ms: u64) -> String {
+fn threshold(ms: u64) -> Message {
     match ms / 1000 {
-        s if s % 3600 == 0 => format!("{} ч", s / 3600),
-        s if s % 60 == 0 => format!("{} мин", s / 60),
-        s => format!("{s} с"),
+        s if s % 3600 == 0 => msg!("{n} h", n = s / 3600),
+        s if s % 60 == 0 => msg!("{n} min", n = s / 60),
+        s => msg!("{n} s", n = s),
     }
 }
 
 impl<'a> Journal<'a> {
     const MAX_IN_FLIGHT: usize = 8;
 
-    pub(crate) fn reserve(used: usize, requested: usize) -> Result<usize, String> {
+    pub(crate) fn reserve(used: usize, requested: usize) -> Result<usize, Message> {
         let slots = Self::MAX_IN_FLIGHT.saturating_sub(used).min(requested);
         if slots == 0 {
             return Err("channel busy".into());
@@ -400,10 +410,15 @@ impl<'a> Journal<'a> {
         Ok(slots)
     }
 
-    pub fn new(storage: &'a mut dyn super::Storage, channels: Map<Channel>) -> Self {
+    pub fn new(
+        storage: &'a mut dyn super::Storage,
+        channels: Map<Channel>,
+        locale: Locale,
+    ) -> Self {
         Self {
             storage,
             channels,
+            locale,
             dispatch: Dispatch::Wait,
             pending: Outbox::default(),
         }
@@ -462,7 +477,10 @@ impl<'a> Journal<'a> {
             Ok(()) => {
                 receipts.insert(key, delivery);
             }
-            Err(e) => super::diagnostic(format_args!("notification {key}: delivery unknown ({e})")),
+            Err(e) => super::diagnostic(format_args!(
+                "notification {key}: delivery unknown ({})",
+                e.english()
+            )),
         }
     }
 }

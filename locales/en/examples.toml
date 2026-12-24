@@ -1,0 +1,155 @@
+# Purpose and instructions of the built-in examples.
+
+[checks]
+purpose = "Two commands in order, without Git or models"
+instructions = "In an empty directory create workflows and save both TOML files. Check the plan. The run needs /bin/echo. When asked, run ap run --workflow checks and look at ap status --workflow checks."
+
+[developer]
+purpose = "One graph for a manual prompt and texts, a review and a submission by spec"
+instructions = """
+You need Git with user.name and user.email set, /bin/sh, /usr/bin/cmp, /usr/bin/env and Python 3. Save the files with their paths in an empty directory.
+  chmod +x bin/check bin/describe bin/review
+  git init -b main
+  git add .
+  git commit -m Example
+  ap add --workflow developer --input prompt=Manual
+  ap add --source prompts label.txt
+  ap plan
+  ap run
+  ap inspect J1 --json
+  ap inspect J2 --json
+result.outputs.title.value should be Manual and Prepare a label. An empty prompt is refused, see ap get workflows developer. For a delivery by a script without an agent follow ap get examples generate in a separate directory.
+The rest only when asked and with a configured Codex CLI. Start each experiment on the original branch without applying the result of the previous one.
+  ap add --workflow develop --input 'prompt=Create label.txt with one line Ready and LF'
+  ap run
+In reviewed the same author and delivery get a separate check before verify. Ask for a draft first. The check returns feedback and then accepts Ready after one repair.
+  ap add --workflow reviewed --input 'prompt=First write Draft and LF to label.txt. On repair follow the reviewer.'
+  ap plan --graph
+  ap run
+  ap inspect J1/review
+For implement check that the unchanged task and a completed log have moved to spec/archive. The question concerns item 1 and a particular version.
+  ap add --source tasks 010
+  ap run
+  ap inbox
+  ap show Q
+After the check choose ap answer Q --approve or --reject with the identifier in place of Q. If necessary run ap resume. ap status shows the SHA. Before clean save the commits you need as described in generate."""
+
+[research]
+purpose = "Two analyses of one document, approval of a version and an export without Git"
+instructions = """
+To look around save the two TOML files with their paths. Open ap get workflows research --json, then from data.nodes.words ask for ap get operations words@1 --json.
+  ap plan --workflow research --input text=Notes
+  ap simulate --workflow research --input text=Notes --json
+The simulation waits for the answer of a program with code 3. If you mistype words.coutn, see error.diagnostic in plan --json, restore words.count and repeat the plan.
+To run it when asked you need /usr/bin/env and Python 3. Save bin and inbox too.
+  chmod +x bin/analyse
+  ap available
+  ap add monday.txt --dry-run
+  ap add monday.txt
+  ap plan --graph
+  ap run
+  ap inbox
+  ap show Q
+Q is the requestId from inbox. The independent words and lines read the same text. combine waits for both numbers. Check the version of the report with the owner. Words: 6 and Lines: 2 are expected. A rejection with ap answer Q --reject holds the export. To reconsider run ap resume and check the question again.
+  ap answer Q --approve
+  ap resume
+  ap inspect J1
+Copy the report file from the path in inspect before clean. The export reads only approve.subject. Repeat with tuesday.txt in a new queue, 3 words and 1 line are expected. add refuses an empty file, correct the text and repeat the preview."""
+
+[drawings]
+purpose = "A register of SVG and PDF files with separate reports, without Git"
+instructions = """
+You need /usr/bin/env, Python 3 and cp. Save the files with their paths in an empty directory.
+  chmod +x bin/inventory
+  ap available
+  ap add plan.svg
+  ap add plan.pdf
+  ap add section.pdf --after J1
+  ap plan
+  ap run
+  ap inspect J1
+  ap inspect J2
+  ap inspect J3/inventory
+In J1 and J2 the program writes the same name report.json to different working directories. The files contain the name, the type, the size in bytes and the SHA-256 of the original. Save each one before clean with cp PATH CHOSEN_NAME, for example plan-svg.json and plan-pdf.json. Open the copies in a text editor. --after sets the order without passing a result.
+J3 refuses the damaged section.pdf even with exit 0. The script checks the extension and the first and last marks. It does not fully validate the PDF or analyse the drawing.
+  ap stop --run ID
+  ap status --run ID
+  cp repair/section.pdf inbox/section.pdf
+  ap add section.pdf --replace --dry-run
+  ap add section.pdf --replace
+  ap inbox --run ID
+  ap show Q --run ID
+Put in the runId and the requestId. Make sure that the executor has stopped, check the effects and the previous revision. If the outcome is unknown, reconcile it first. For the replace-assignment withdrawal, with the owner's approval, run
+  ap answer Q --run ID --approve
+  ap add section.pdf --replace
+  ap plan
+  ap resume --run ID
+  ap inspect J3 --run ID
+The generation of J3 changes, its workflow and its dependency on J1 stay. Copy the third report. Permission to retry the earlier action is another question. Calling resume before the replacement is written drops the withdrawal."""
+
+[documents]
+purpose = "Files from inbox and a saved output document, without Git or models"
+instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean."
+
+[report]
+purpose = "Two studies, a nested author, a check and the export of an article"
+instructions = """
+Save all files in a separate directory with workflows and bin. Even ap get operations needs workflows/submission.toml from this example. The plan is available without Git or models. The same directory has the article workflow with one author and without the two studies.
+The run needs the configured CLIs codex and claude, /usr/bin/perl with JSON::PP and Fcntl. Check the script and set up the environment in this directory
+  chmod +x bin/export-report
+  export PATH="$PWD/bin:$PATH"
+When asked, run ap run --workflow report. The branches left and right pass notes to the nested author. facts and review check the same version of article/write.draft. After both checks the author gets all the feedback and the previous result. One return is allowed. Both reviewers check the new version independently, without earlier sessions.
+With two positive verdicts look at ap inbox and ap show Q. Only the owner's approval of this version opens the approve.subject output for the export. Pass the decision with ap answer and, on needsResume, continue with ap resume. After a rejection in approval the run stays in attention without an export. Reconsidering it takes a resume. The script creates report.md and refuses to overwrite it.
+Compare with ap plan --workflow report-recheck. The copy adds a recheck before approve. After a repair it receives the refusals of review and facts through inputs.issues. If there were none, when.nonEmpty skips the call without a verdict or outputs. A new session limits the context it is given. A trusted program still has access to the files."""
+
+[generate]
+purpose = "A verified commit of a run without models or skills"
+instructions = """
+You need Git with user.name and user.email set, /bin/sh and /usr/bin/cmp. Save the files with their paths in a separate directory.
+  chmod +x tools/check tools/generate
+  git init -b main
+  git add .
+  git commit -m Example
+  ap add --workflow generate
+  ap plan
+  ap run
+  ap status
+  ap inspect J1
+A new result.txt with the line Generated by the project is expected. If the check refuses the text, open ap inspect J1/ship/verify and check the script permissions. In status compare A with the result, in inspect see the contribution of the job. Run the diff command shown there in the project directory.
+The second variant unfolds git-delivery into explicit steps and adds an approval. Save the first version as a separate branch before clean. In place of SHA use the full resultSha.
+  git branch saved SHA
+  ap add --workflow review
+  ap plan --graph
+  ap run
+  ap inbox
+  ap show Q
+Check baseSha, candidateSha and the statistics. The owner chooses ap answer Q --approve or --reject. Put in the requestId from inbox. If necessary run ap resume. After the acceptance take the new SHA from ap status.
+  git branch --show-current
+  git rev-parse HEAD
+  git status --short
+Only on a clean chosen branch and after the check run git merge --ff-only SHA. If they have diverged, save the commit as a separate branch and check the merge separately."""
+
+[implement]
+purpose = "Development by spec with the built-in implement workflow"
+instructions = """
+In an empty directory with jq save the clean TOML
+  ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]' > autopilot.toml
+Work in the Git root on a local branch. When asked, commit a finished spec in spec/actual. Replace SPEC with an ID from ap available. The preview needs no agent. Before adding a job replace verify with the command that fully checks your project. The run needs Codex CLI. Skills are optional. You define the author's task and the project rules. For an example of a quality check see ap get examples page. The commit stays in the result of the run. See ap get add."""
+
+[publish]
+purpose = "External submission of a spec with a program and nested git-delivery, without a model"
+instructions = "Save all files in a separate Git project. You need /usr/bin/perl with JSON::PP and /usr/bin/grep. Commit them when the owner asks. To read in the working tree check ap add 010 --workflow read --dry-run. For a delivery run ap add 010 and ap plan, and start ap run when asked. After the move bin/label finds the original in archive by the full ID and the name from inputs.spec. Open ap inbox and ap show Q. Criterion 2 needs the owner's decision on the pair of commits shown. Pass that decision with ap answer and continue with ap resume."
+
+[page]
+purpose = "Development without skills, with a local check of the language of index.html"
+instructions = """
+Save all four files from data.files with their paths in the root of an empty Git repository. You need Git on a local branch, /usr/bin/perl with JSON::PP and Cwd, /bin/test and, for the run, a trusted codex in PATH. The script runs through Perl, chmod is not needed.
+When asked, commit the files to Git. Check ap available and the preview. To write and check the plan run ap add 010 --workflow page and ap plan. Start ap run when asked separately. The language check reads a copy of snapshot.tree. After accepted = false the author has one repair. Only true opens verify. The verify command also checks the candidate. The owner decides on approve by the pair of SHAs with ap inbox, ap show and ap answer. On needsResume run ap resume."""
+
+[implement-heavy]
+purpose = "Development with two extra reviews and an audit"
+instructions = "For a preview save the files on a separate local Git branch, commit them when asked and check both specs with ap available. No models are needed for that. The reviewers check snapshot.tree, one shared return comes before git.verify. The audit reads candidate.commit. git.deliver records the result in the journal. For an approval add one as in the page example. Before adding jobs set up Codex CLI, Claude Code and the project commands prepare (npm ci) and verify (vp run verify). These commands need their own project and dependencies, replace them with ones that suit your repository. See ap get add."
+
+[conditions]
+purpose = "A when condition, a guarded read of an output and the after order"
+instructions = "Save the files in a separate directory. TOML is enough for the plan. The run needs the programs probe and join-findings with the external protocol (ap get run --json) and check-project in PATH. They are not supplied. The condition on gate.text guards both A and the read of A.text in B. Node C waits for B through after without passing data."

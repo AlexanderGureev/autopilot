@@ -254,7 +254,7 @@ pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, St
     {
         let hint = match old.as_integer() {
             Some(n) if n > 0 => format!("retry = {{ limit = {n}, on = [\"unstarted\"] }}"),
-            _ => "удалите поле".into(),
+            _ => "remove the field".into(),
         };
         return Err(format!("{file} execution.maxRetries: {hint}"));
     }

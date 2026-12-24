@@ -1,26 +1,26 @@
-# Выпуск Autopilot
+# Releasing Autopilot
 
-Для установки CLI откройте [руководство](guide.md#установка-и-первый-запуск). Ниже команды для владельца репозитория. Выполняйте их в корне исходников.
+To install the CLI open the [guide](guide.md#installation-and-first-run). The commands below are for the owner of the repository. Run them in the root of the sources.
 
-| Действие | Результат |
+| Action | Result |
 | --- | --- |
-| `./tools/check` | Статика, Simulation и Integration офлайн |
-| `./tools/release` | Архив текущей платформы в `target/release/` |
-| Push в `main`, включая правки документации | Публикация `vX.Y.Z-nightly.N` по конечному SHA. N — номер запуска Release |
-| Push тега `vX.Y.Z` | Новая сборка stable по проверенному коммиту nightly |
+| `./tools/check` | Static checks, Simulation and Integration offline |
+| `./tools/release` | An archive of the current platform in `target/release/` |
+| A push to `main`, documentation changes included | `vX.Y.Z-nightly.N` is published for the final SHA. N is the number of the Release run |
+| A push of the tag `vX.Y.Z` | A new stable build of a checked nightly commit |
 
-## Локальная подготовка альфы
+## Preparing an alpha locally
 
-Нужны Git, Bash, Rust stable с rustfmt и Clippy, Python 3, Perl с JSON::PP, tar, file и shasum. Подготовьте кеш через `cargo fetch --locked`. Для полностью автономной проверки задайте `export CARGO_NET_OFFLINE=true`.
+You need Git, Bash, stable Rust with rustfmt and Clippy, Python 3, Perl with JSON::PP, tar, file and shasum. Prepare the cache with `cargo fetch --locked`. For a fully autonomous check set `export CARGO_NET_OFFLINE=true`.
 
-1. Сверьте `git status --short --untracked-files=all`, `git diff` и `git diff --cached`. Копируются **текущие байты** отслеживаемых входов. Новые пути перечислите после `set --`. Исключите частные данные и посторонние правки.
-2. Выполните блок ниже. Он создаст отдельные исходники, HOME, кеш и каталог результатов. Установка проверяется через локальную замену curl. Без офлайн-режима сеть нужна только для `cargo fetch`.
-3. В каталоге результатов повторите `shasum -a 256 -c inputs.sha256 files.sha256`. Сохраните HEAD, список входов с правами и хешами, `candidate` и журналы. Передавайте только три файла из `dist/` после успешной проверки.
+1. Check `git status --short --untracked-files=all`, `git diff` and `git diff --cached`. The **current bytes** of the tracked inputs are copied. List new paths after `set --`. Leave out private data and unrelated changes.
+2. Run the block below. It creates separate sources, HOME, cache and a results directory. The installation is checked with a local replacement for curl. Without the offline mode the network is needed only for `cargo fetch`.
+3. In the results directory repeat `shasum -a 256 -c inputs.sha256 files.sha256`. Keep HEAD, the list of inputs with permissions and hashes, `candidate` and the logs. After a successful check share only the three files from `dist/`.
 
 <details>
-<summary>Собрать и проверить одну платформу в изолированной копии (Bash)</summary>
+<summary>Build and check one platform in an isolated copy (Bash)</summary>
 
-Каталог результатов создаётся в HOME. Можно задать `RESULTS_ROOT` вне проекта и временного дерева.
+The results directory is created in HOME. You can set `RESULTS_ROOT` outside the project and the temporary tree.
 
 ```bash
 (
@@ -30,11 +30,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ap-build.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
 out=$(mktemp -d "${RESULTS_ROOT:-$HOME}/ap-result.XXXXXXXX")
 out=$(cd "$out" && pwd -P)
-echo "Рабочая копия $work, результаты $out"
+echo "Working copy $work, results $out"
 mkdir "$work/src" "$work/home" "$work/tmp" "$work/cargo" "$out/dist"
 git rev-parse HEAD > "$out/HEAD"
-git ls-files -z -- Cargo.toml Cargo.lock LICENSE README.md AGENTS.md \
-  .github/workflows docs examples scenarios skills/autopilot src tests tools > "$work/tracked"
+git ls-files -z -- Cargo.toml Cargo.lock LICENSE README.md README.ru.md AGENTS.md \
+  .github/workflows docs examples locales scenarios skills/autopilot src tests tools > "$work/tracked"
 python3 -I - "$work" "$out" "$@" <<'PY'
 from pathlib import Path
 import hashlib, shutil, stat, sys
@@ -90,11 +90,11 @@ BUILD
 
 </details>
 
-## Публикация выпуска
+## Publishing a release
 
-Включите Actions и выберите GitHub Actions в Settings → Pages. Для защиты тегов и файлов включите неизменяемые выпуски. Публикуйте только по решению владельца.
+Turn on Actions and choose GitHub Actions in Settings → Pages. To protect tags and files turn on immutable releases. Publish only when the owner decides so.
 
-**1. Выберите свободную версию.** Укажите следующий номер вместо примера. Обе команды должны завершиться успешно с пустым выводом.
+**1. Choose a free version.** Put the next number in place of the example. Both commands have to succeed with an empty output.
 
 ```sh
 tag=v1.4.0
@@ -102,9 +102,9 @@ git tag --list "$tag" &&
 git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}"
 ```
 
-Укажите одинаковую версию без `v` у пакета `autopilot` в `Cargo.toml` и `Cargo.lock`. При несовместимости опишите изменения форматов и [переход](guide.md#переход-на-формат-6). Проверьте сборку, включите оба файла в коммит. Push в `main` публикует nightly.
+Set the same version without `v` for the package `autopilot` in `Cargo.toml` and `Cargo.lock`. If it is incompatible, describe the changes of the formats and the [move](guide.md#moving-to-format-6). Check the build and include both files in the commit. A push to `main` publishes a nightly.
 
-**2. Выберите испытанную nightly.** Подставьте настоящий тег Pre-release с четырьмя архивами, `SHA256SUMS` и `install.sh`. Сверьте полный SHA с описанием выпуска.
+**2. Choose a tested nightly.** Put in the real Pre-release tag with three archives, `SHA256SUMS` and `install.sh`. Compare the full SHA with the description of the release.
 
 ```sh
 nightly=v1.4.0-nightly.142
@@ -114,7 +114,7 @@ sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}') &&
 git show --no-patch --format='%H %s' "$sha"
 ```
 
-**3. Выпустите stable.** В том же терминале повторите проверку свободного тега из шага 1 для полученного `$tag`. Ставьте тег на проверенный SHA, даже если `main` уже ушла вперёд.
+**3. Publish stable.** In the same terminal repeat the check for a free tag from step 1 for the resulting `$tag`. Put the tag on the checked SHA even if `main` has already moved on.
 
 ```sh
 git tag -a "$tag" "$sha" -m "Autopilot ${tag#v}" &&
@@ -122,11 +122,12 @@ test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$sha" &&
 git push origin "refs/tags/$tag"
 ```
 
-Если локальный тег уже существует, сверьте SHA и отправьте только отсутствующий на сервере тег. При несовпадении начните новый цикл. Опубликованные теги и файлы не заменяйте.
+If the local tag already exists, compare the SHA and push only a tag that is missing on the server. If they differ, begin a new cycle. Do not replace published tags and files.
 
-## Проверка и повтор
+## Checking and repeating
 
-- **Release.** macOS и Linux на arm64 и x86_64 проходят `stamp`, `fetch`, `check`, упаковку и `check-install`. Для общего установщика нужна ещё одна проверка на Linux x86_64. Пять подтверждений в `verified/` связывают тег, SHA коммита и суммы файлов. Только `publish` публикует шесть файлов. Latest получает наибольшая версия stable.
-- **Сбой.** Проверьте Actions, черновик и публичный выпуск. Через **Re-run failed jobs** в том же запуске используйте сохранённый `release-candidate`. Догрузятся недостающие файлы черновика. При конфликте или потере проверенного комплекта начните новый цикл.
-- **Pages.** После завершения Release или изменения сайта workflow сверяет выпуски и показывает в примере вывода и подвале последнюю стабильную версию. Быстрый старт скачивает установщик через GitHub Latest и выбирает архив примера по выводу `autopilot --version`. Файл `nightly.sh` служит для явного выбора канала nightly. При ошибке остаётся прежний сайт. После исправления запустите Deploy landing page на `main`.
-- **После публикации.** Сравните через `cmp` установщик Latest с `install.sh` тега stable, а `nightly.sh` с установщиком опубликованной nightly с наибольшим N. В чистом HOME проверьте быстрый старт с сайта. Версии в подвале, установщике и архиве примера должны совпадать. Для `checks` ожидается `format → test` и `✓ Completed`.
+- **Release.** macOS on arm64 and Linux on arm64 and x86_64 go through `stamp`, `fetch`, `check`, packaging and `check-install`. The common installer needs one more check on Linux x86_64. Four confirmations in `verified/` tie together the tag, the SHA of the commit and the checksums of the files. Only `publish` publishes the five files. Builds for Intel Macs are off, the last one is in 1.4.0. Latest goes to the highest stable version.
+- **No runner.** GitHub cancels a job that waited 15 minutes for a hosted runner. The workflow Retry release repeats only such jobs, up to 10 attempts, and then updates the site. It doesn't repeat failed checks.
+- **Failure.** Check Actions, the draft and the public release. With **Re-run failed jobs** in the same run use the saved `release-candidate`. The missing files of the draft are uploaded. On a conflict or if the checked set is lost, begin a new cycle.
+- **Pages.** After a Release has finished or the site has changed, the workflow checks the releases and shows the latest stable version in the sample output and the footer. The quick start downloads the installer through GitHub Latest and chooses the example archive by the output of `autopilot --version`. The file `nightly.sh` is for choosing the nightly channel explicitly. On an error the earlier site stays. After a fix start Deploy landing page on `main`.
+- **After publishing.** With `cmp` compare the Latest installer with `install.sh` of the stable tag, and `nightly.sh` with the installer of the published nightly with the highest N. In a clean HOME check the quick start from the site. The versions in the footer, the installer and the example archive have to match. For `checks` expect `format → test` and `✓ Completed`.

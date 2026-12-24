@@ -5,7 +5,7 @@ pub(crate) fn terminal(message: &str) -> Result<(), String> {
     let output = rustix::fs::fstat(std::io::stderr()).map_err(|e| e.to_string())?;
     let null = rustix::fs::stat("/dev/null").map_err(|e| e.to_string())?;
     if (output.st_dev, output.st_ino) == (null.st_dev, null.st_ino) {
-        return Err("Терминал отключён".into());
+        return Err("the terminal is disconnected".into());
     }
     write(&format!("\x07Autopilot · {message}\n"))
 }

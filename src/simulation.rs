@@ -1,4 +1,6 @@
 use crate::app::WriteCheck;
+use crate::locale::Locale;
+use crate::message::{Message, msg};
 mod agents;
 mod answers;
 pub(crate) use answers::schema as answers_schema;
@@ -25,7 +27,7 @@ fn accepted<'a>(
     session: &'a Session,
     action: &crate::app::Action,
     port: &str,
-) -> Result<&'a crate::app::Material, String> {
+) -> Result<&'a crate::app::Material, Message> {
     let id = &action.attempt_id;
     let source = format!("{}.{port}", action.node_id);
     for (i, record) in session.history.iter().enumerate() {
@@ -50,10 +52,11 @@ fn accepted<'a>(
     }
     Err(format!(
         "INV-022: expected {source} from Finished({id}), got missing or inconsistent material"
-    ))
+    )
+    .into())
 }
 
-fn checks() -> Result<crate::app::Catalog, String> {
+fn checks() -> Result<crate::app::Catalog, Message> {
     crate::app::Catalog::read(
         include_str!("../examples/checks/autopilot.toml"),
         &Map::from([(
@@ -61,7 +64,7 @@ fn checks() -> Result<crate::app::Catalog, String> {
             include_str!("../examples/checks/workflows/checks.toml").into(),
         )]),
     )
-    .map_err(String::from)
+    .map_err(Message::from)
 }
 
 #[derive(Default, Deserialize)]
@@ -117,7 +120,7 @@ impl Runtime for Simulation {
             + std::time::Duration::from_millis(self.now)
     }
 
-    fn now(&self) -> Result<u64, String> {
+    fn now(&self) -> Result<u64, Message> {
         Ok(self.now)
     }
 
@@ -126,7 +129,7 @@ impl Runtime for Simulation {
         plan: &Plan,
         action: &crate::app::Action,
         _: Option<&str>,
-    ) -> Result<Option<crate::app::Site>, String> {
+    ) -> Result<Option<crate::app::Site>, Message> {
         let mut place = site(plan, action);
         if let crate::app::Launch::Program { program, .. } = &mut place.launch
             && let Some(path) = self.programs.get(program)
@@ -136,11 +139,11 @@ impl Runtime for Simulation {
         Ok(Some(place))
     }
 
-    fn release(&mut self, _: &str) -> Result<(), String> {
+    fn release(&mut self, _: &str) -> Result<(), Message> {
         Err("unexpected process gate in simulation".into())
     }
 
-    fn stop(&mut self, attempt_id: &str) -> Result<(), String> {
+    fn stop(&mut self, attempt_id: &str) -> Result<(), Message> {
         self.pending.retain(|(_, id), _| id != attempt_id);
         self.pending
             .insert((self.now, attempt_id.into()), cancelled(attempt_id));
@@ -154,7 +157,7 @@ impl Runtime for Simulation {
         site: &crate::app::Site,
         _admitted: std::time::Instant,
         _: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         self.submitted.push(action.attempt_id.clone());
         if self.answers.is_some() && self.missing.is_some() {
             return Ok(());
@@ -203,7 +206,7 @@ impl Runtime for Simulation {
         Ok(())
     }
 
-    fn next(&mut self, can_wait: bool) -> Result<Poll, String> {
+    fn next(&mut self, can_wait: bool) -> Result<Poll, Message> {
         if !can_wait {
             return Ok(Poll::Pending);
         }
@@ -222,7 +225,7 @@ impl Runtime for Simulation {
         Ok(Poll::Pending)
     }
 
-    fn wait(&mut self, limit: std::time::Duration, _: crate::app::Monitor) -> Result<(), String> {
+    fn wait(&mut self, limit: std::time::Duration, _: crate::app::Monitor) -> Result<(), Message> {
         let event = self.pending.first_key_value().map(|((time, _), _)| *time);
         let elapsed = u64::try_from(limit.as_millis()).ok();
         let deadline = elapsed.map(|ms| self.now.saturating_add(ms));
@@ -232,10 +235,7 @@ impl Runtime for Simulation {
             .min()
             .ok_or("expected an event, got deadlock")?;
         if self.now > 60_000 {
-            return Err(format!(
-                "expected result by virtual 60000 ms, got {}",
-                self.now
-            ));
+            return Err(format!("expected result by virtual 60000 ms, got {}", self.now).into());
         }
         Ok(())
     }
@@ -286,6 +286,7 @@ struct Expected {
 }
 
 pub(crate) fn preview(
+    locale: &Locale,
     plan: Plan,
     run_id: String,
     machine: bool,
@@ -294,7 +295,7 @@ pub(crate) fn preview(
     let entries = answers
         .map(|text| answers::parse(text, &plan))
         .transpose()
-        .map_err(|e| crate::app::Error::Request(format!("--answers: {e}")))?;
+        .map_err(|e| crate::app::Error::Request(format!("--answers: {}", e.english()).into()))?;
     let mut simulation = Simulation {
         answers: entries,
         run_id,
@@ -309,48 +310,56 @@ pub(crate) fn preview(
         session.exit_code()
     };
     if !machine {
-        let mut text = format!(
-            "Симуляция {}  ·  программы не запускались",
-            session.plan.workflow
-        );
+        let label = session.state.result().label();
+        let mut lines = vec![msg!(
+            "Simulation of {workflow}  ·  no programs were started",
+            workflow = &session.plan.workflow
+        )];
         if answers.is_some() {
-            text.push_str(&format!(
-                "\nИтог графа — {}",
-                session.state.result().label()
-            ));
+            lines.push(msg!("Outcome of the graph — {label}", label));
         }
         if let Some(waiting) = simulation.missing {
             let hint = match waiting.expected {
                 Value::String(text) => text,
                 entry => entry.to_string(),
             };
-            text.push_str(&format!(
-                "\nШаг {} ждёт результата программы ({hint})",
-                waiting.action.node_id
+            lines.push(msg!(
+                "Step {step} waits for the result of a program ({hint})",
+                step = &waiting.action.node_id,
+                hint
             ));
         } else if answers.is_none() {
-            text.push_str(&format!("\n{}", session.state.result().label()));
+            lines.push(label.into());
         } else if let Some(q) = answers::question(&session) {
             let hint = match q.kind {
-                crate::app::RequestKind::Question => {
-                    r#"добавьте {"answer":{"text":"Ваш ответ"}} и следующий результат"#
-                }
-                crate::app::RequestKind::Approval { retry: false, .. } => {
-                    r#"добавьте {"answer":"approve"} или {"answer":"reject"}"#
-                }
+                crate::app::RequestKind::Question => msg!(
+                    "add {answer} and the next result",
+                    answer = r#"{"answer":{"text":"..."}}"#
+                ),
+                crate::app::RequestKind::Approval { retry: false, .. } => msg!(
+                    "add {approve} or {reject}",
+                    approve = r#"{"answer":"approve"}"#,
+                    reject = r#"{"answer":"reject"}"#
+                ),
                 crate::app::RequestKind::Approval { retry: true, .. } => {
-                    "истёк срок попытки. Измените delayMs и начните симуляцию заново"
+                    msg!("the attempt has timed out. Change delayMs and start the simulation again")
                 }
             };
-            text.push_str(&format!(
-                "\nШаг {}, вопрос {} — {hint}",
-                q.node_id, q.request_id
+            lines.push(msg!(
+                "Step {step}, question {question} — {hint}",
+                step = &q.node_id,
+                question = &q.request_id,
+                hint
             ));
         } else {
             if matches!(session.state.result(), crate::app::Status::Failed { .. }) {
                 for (port, source) in &session.plan.outputs {
                     if session.state.material(&session.plan, source).is_err() {
-                        text.push_str(&format!("\nНедоступен выход {port} из {source}"));
+                        lines.push(msg!(
+                            "Output {port} of {source} is unavailable",
+                            port,
+                            source
+                        ));
                     }
                 }
             }
@@ -358,15 +367,16 @@ pub(crate) fn preview(
             for (id, status) in session.state.nodes() {
                 match status {
                     crate::app::Status::Failed { .. } => {
-                        text.push_str(&format!("\nОшибка шага {id}"))
+                        lines.push(msg!("Error in step {step}", step = id))
                     }
                     crate::app::Status::Blocked { .. } => {
-                        text.push_str(&format!("\nШаг {id} остановлен без согласия"))
+                        lines.push(msg!("Step {id} stopped without an approval", id))
                     }
                     _ => (),
                 }
             }
         }
+        let text = locale.text(&Message::joined("\n", lines));
         return Ok((code, Value::String(text)));
     }
     let mut report = session.report();
@@ -402,7 +412,7 @@ impl Recovery for Simulation {
         action: &crate::app::Action,
         _site: &crate::app::Site,
         _retry: bool,
-    ) -> Result<Option<Event>, String> {
+    ) -> Result<Option<Event>, Message> {
         Ok(self.receipts.get(&action.attempt_id).cloned())
     }
 }
@@ -446,7 +456,7 @@ impl Memory {
     }
 
     fn journal(&mut self) -> Journal<'_> {
-        Journal::new(self, Self::channels())
+        Journal::new(self, Self::channels(), Locale::ENGLISH)
     }
 
     fn snapshot(session: &Session) -> Self {
@@ -464,13 +474,13 @@ impl Memory {
 }
 
 impl Storage for Memory {
-    fn read(&self, _: &str) -> Result<Session, String> {
+    fn read(&self, _: &str) -> Result<Session, Message> {
         let mut s = Session::restore(self.plan.clone(), self.records.clone())?;
         s.receipts = self.receipts.clone();
         Ok(s)
     }
 
-    fn sync(&self, _: &str, session: &mut Session) -> Result<(), String> {
+    fn sync(&self, _: &str, session: &mut Session) -> Result<(), Message> {
         let records = self
             .records
             .get(session.history.len()..)
@@ -479,7 +489,7 @@ impl Storage for Memory {
         session.restore_deliveries(self.receipts.clone())
     }
 
-    fn receipt(&mut self, id: &str, key: &str, delivery: &Delivery) -> Result<(), String> {
+    fn receipt(&mut self, id: &str, key: &str, delivery: &Delivery) -> Result<(), Message> {
         if let Some(text) = self.answer_during_notification.take() {
             let mut other = self.read(id)?;
             let request_id = other
@@ -530,7 +540,7 @@ impl Storage for Memory {
                     let mut client = self.read("simulation")?;
                     client
                         .apply(&mut self.journal(), "simulation", event, r.time)
-                        .map_err(String::from)?;
+                        .map_err(Message::from)?;
                 }
             }
         }
@@ -541,7 +551,7 @@ impl Storage for Memory {
         if commit.before.history.len() != self.records.len() {
             self.conflicts += 1;
             return Err(WriteError::Conflict(
-                "Курсор изменён другим клиентом".into(),
+                "another client moved the cursor".into(),
             ));
         }
         if let WriteCheck::Scope(validate) = &check {
@@ -564,12 +574,12 @@ fn missing_output() -> crate::app::events::Timeline<'static> {
     crate::app::events::Timeline {
         run: "run",
         live: false,
-        open: |_, _, _| Err("нет материалов".into()),
+        open: |_, _, _| Err("no materials".into()),
     }
 }
 
 // Exercise the schema shipped by get, including the same outer envelope as the CLI.
-fn public(command: &str, data: impl serde::Serialize) -> Result<Value, String> {
+fn public(command: &str, data: impl serde::Serialize) -> Result<Value, Message> {
     let schema = crate::app::schema::result(command).ok_or("missing result schema")?;
     let mut result =
         json!({"version":crate::app::JSON_VERSION,"command":command,"runId":"run","data":data});

@@ -2,6 +2,7 @@ use super::events;
 use crate::app::{
     Action, Answer, Diagnostics, Event, Outcome, ProgramStart, Question, Session, Status, Values,
 };
+use crate::message::Message;
 use crate::simulation::{Reply, Simulation};
 
 pub(super) const NODE: &str = "one";
@@ -18,7 +19,7 @@ pub(super) fn protocol_events(
     sim: &mut Simulation,
     started: &Session,
     first: &Action,
-) -> Result<(Event, [(Outcome, Diagnostics); 2]), String> {
+) -> Result<(Event, [(Outcome, Diagnostics); 2]), Message> {
     let (admit, second) = events(sim, started, first)?;
     sim.replies.insert(
         NODE.into(),

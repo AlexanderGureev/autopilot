@@ -24,39 +24,39 @@ resolve = "project.resolve@1"
 [operations."project.resolve@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Устрани несовместимость в дереве интеграции. Защищённые решения передай владельцу."
+instruction = "Resolve the incompatibility in the integration tree. Leave protected decisions to the owner."
 
 [operations."project.arch-review@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Проверь архитектуру и границы модулей без правок. Верни outputs.accepted и замечания в message."
+instruction = "Review the architecture and module boundaries without editing. Return outputs.accepted and the issues in message."
 inputs.subject = { type = "string" }
 outputs.accepted = { type = "boolean" }
 
 [operations."project.perf-review@1"]
 kind = "agent"
 executor = "claude"
-instruction = "Проверь производительность и расход памяти без правок. Верни outputs.accepted и замечания в message."
+instruction = "Review performance and memory use without editing. Return outputs.accepted and the issues in message."
 inputs.subject = { type = "string" }
 outputs.accepted = { type = "boolean" }
 
 [operations."project.audit@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Проверь архитектуру указанного коммита без правок. При блокере верни вопрос владельцу."
+instruction = "Review the architecture of the given commit without editing. If something blocks you, return a question for the owner."
 inputs.commit = { type = "string" }
 
 [operations."project.range-review@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Проверь изменения от base до commit. Работай без правок. Критические замечания передай владельцу."
+instruction = "Review the changes from base to commit without editing. Pass critical issues to the owner."
 inputs.base = { type = "string" }
 inputs.commit = { type = "string" }
 
 [operations."project.report@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Подготовь отчёт по переданной теме без изменения файлов."
+instruction = "Write a report on the given topic without changing files."
 inputs.topic = { type = "string" }
 
 [resources]

@@ -23,7 +23,7 @@ check = true
 id = "approve"
 uses = "project.approve@1"
 inputs.subject = { from = "write.draft" }
-inputs.question = { value = "Разрешить экспорт этой редакции?" }
+inputs.question = { value = "Allow this version to be exported?" }
 after = ["review", "facts"]
 
 [[nodes]]

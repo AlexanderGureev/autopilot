@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::source::Execution;
 pub(crate) use super::source::{Condition, RetryCause};
+use crate::message::{Message, msg};
 
 pub(crate) use super::source::{Map, Values};
 pub(crate) type Names = BTreeSet<String>;
@@ -537,16 +538,16 @@ pub(crate) enum Status<M = Material> {
         attempt_id: String,
     },
     Skipped {
-        reason: String,
+        reason: Message,
     },
     Failed {
-        reason: String,
+        reason: Message,
     },
     Held {
-        reason: String,
+        reason: Message,
     },
     Blocked {
-        reason: String,
+        reason: Message,
     },
     Cancelled,
     Succeeded {
@@ -569,14 +570,14 @@ impl<M> Status<M> {
         }
     }
 
-    pub(super) fn cause(&self, id: &str) -> String {
+    pub(super) fn cause(&self, id: &str) -> Message {
         match self {
             Self::Failed { reason }
             | Self::Held { reason }
             | Self::Blocked { reason }
-            | Self::Skipped { reason } => format!("{id} → {reason}"),
-            Self::Cancelled => format!("{id} cancelled"),
-            _ => format!("{id} has no accepted result"),
+            | Self::Skipped { reason } => Message::joined(" → ", [id.into(), reason.clone()]),
+            Self::Cancelled => format!("{id} cancelled").into(),
+            _ => format!("{id} has no accepted result").into(),
         }
     }
 }
@@ -607,7 +608,7 @@ pub(crate) struct Request {
     pub node_id: String,
     pub operation: String,
     pub attempt_id: Option<String>,
-    pub message: String,
+    pub message: Message,
     pub inputs: Map<Material>,
     pub workspace: String,
     pub session: Option<String>,
@@ -721,11 +722,11 @@ pub(crate) enum Next {
         commit: String,
         message: String,
     },
-    Wait(String),
+    Wait(Message),
     Approval {
         subject: String,
         revision: String,
-        message: String,
+        message: Message,
         approved: Work,
     },
     Resolve(Work, String),
@@ -833,18 +834,18 @@ pub(crate) enum NoticeKind {
 
 #[derive(Debug)]
 pub(crate) enum Rejection {
-    Request(String),
-    Project(String),
+    Request(Message),
+    Project(Message),
     Stale,
     Conflict,
 }
 
-impl From<Rejection> for String {
+impl From<Rejection> for Message {
     fn from(error: Rejection) -> Self {
         match error {
             Rejection::Request(message) | Rejection::Project(message) => message,
-            Rejection::Conflict => "Изменилась версия запуска".into(),
-            Rejection::Stale => "Устаревший запрос".into(),
+            Rejection::Conflict => msg!("The run version has changed"),
+            Rejection::Stale => msg!("Stale request"),
         }
     }
 }
