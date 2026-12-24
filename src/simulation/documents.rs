@@ -25,6 +25,11 @@ adapter="files"
 directory="other"
 workflow="read"
 inputs.prompt={from="text"}
+[sources.jira]
+adapter="external"
+argv=["./issues"]
+workflow="read"
+inputs.prompt={from="text"}
 [operations.'read@1']
 kind="external"
 argv=["read"]
@@ -88,45 +93,240 @@ fn import(s: &mut Session, c: &Catalog, items: &Inventory, a: Add) -> Result<(),
     change(s, c, s.select(c, &mut items.clone(), a)?.edit)
 }
 
-fn limits(c: &Catalog) -> Result<(), Message> {
-    let text = "\u{44f}".repeat(65536);
-    for count in [1, 64] {
-        let mut items = Inventory {
-            provenance: "project:inbox".into(),
+// A reply of a program instead of a directory. It gives no file and no path.
+fn program(records: &[(&str, &str)]) -> Inventory {
+    let items = records.iter().enumerate().map(|(place, (key, text))| {
+        let record = Record {
+            place,
+            revision: receipt::digest(text.as_bytes()),
+            fields: Map::from([
+                ("key".into(), (*key).into()),
+                ("text".into(), (*text).into()),
+            ]),
             ..Default::default()
         };
-        for i in 0..count {
-            let key = format!("{i:02}");
-            items.items.insert(key.clone(), record(&text, &key));
-        }
+        ((*key).into(), record)
+    });
+    Inventory {
+        provenance: "external:jira".into(),
+        items: items.collect(),
+        ..Default::default()
+    }
+}
+
+fn choose(source: &str, keys: &[&str]) -> Add {
+    Add {
+        source: Some(source.into()),
+        keys: keys.iter().map(|key| (*key).into()).collect(),
+        all: keys.is_empty(),
+        ..Default::default()
+    }
+}
+
+fn keys(s: &Session) -> Vec<&str> {
+    let jobs = &s.plan.queue.as_ref().unwrap().jobs;
+    jobs.iter()
+        .filter_map(|j| Some(j.source.as_ref()?.key.as_str()))
+        .collect()
+}
+
+// The bound of one value belongs to its record, the bound of the plan to the
+// whole batch. Both are the same for a file and for a program.
+fn limits(c: &Catalog) -> Result<(), Message> {
+    let text = "\u{44f}".repeat(65536);
+    let large = format!("{text}x");
+    let files = |records: &[(&str, &str)]| Inventory {
+        provenance: "project:inbox".into(),
+        items: records
+            .iter()
+            .map(|(key, text)| ((*key).into(), record(text, key)))
+            .collect(),
+        ..Default::default()
+    };
+    let numbers: Vec<_> = (0..64).map(|i| format!("{i:02}")).collect();
+    let full: Vec<_> = numbers.iter().map(|key| (key.as_str(), &*text)).collect();
+
+    type Build<'a> = &'a dyn Fn(&[(&str, &str)]) -> Inventory;
+    let sources: [(&str, Build, bool); 2] = [("first", &files, true), ("jira", &program, false)];
+    for (source, build, file) in sources {
         let mut s = local(c);
-        import(&mut s, c, &items, all())?;
+        import(&mut s, c, &build(&full), choose(source, &[]))?;
         ensure(
-            s.history.len() == 1 && s.plan.inputs.len() == count,
-            "exact byte limit",
+            s.history.len() == 1 && s.plan.inputs.len() == 64,
+            "exact byte limits",
         )?;
-        drop(s);
-        let (key, limit) = if count == 1 {
-            items
-                .items
-                .insert("01".into(), record(&format!("{text}x"), "01"));
-            ("J2", "131072")
-        } else {
-            items.items.insert("64".into(), record("x", "64"));
-            ("J65", "8388608")
-        };
-        let mut empty = local(c);
-        let reason = import(&mut empty, c, &items, all()).unwrap_err();
+        // The queue is full already. The new record is refused, not an old one.
+        let mut more = full.clone();
+        more.push(("64", "x"));
+        for add in [choose(source, &[]), choose(source, &["64"])] {
+            let reason = import(&mut s, c, &build(&more), add).unwrap_err().english();
+            ensure(
+                reason.contains(&format!("{source}:64 input.prompt: limit 8388608 bytes"))
+                    && reason.contains("artifact") == file
+                    && s.history.len() == 1,
+                &reason,
+            )?;
+        }
+
+        let mixed = build(&[("00", &text), ("01", &large), ("02", "x")]);
+        let mut s = local(c);
+        let q = s.plan.queue.as_ref().unwrap();
+        let mut listed = mixed.clone();
+        listed.diagnose(q, source, c, "read")?;
+        let listed = super::public("available", listed.summary(source, q))?;
+        let problem = listed["items"][1]["problem"].as_str().unwrap_or_default();
         ensure(
-            reason.english().contains(key)
-                && reason.english().contains(limit)
-                && reason.english().contains("prompt")
-                && empty.history.is_empty()
-                && empty.plan.inputs.is_empty(),
-            &reason.english(),
+            problem.contains("input.prompt: limit 131072 bytes")
+                && problem.contains("artifact") == file
+                && listed["items"][0].get("problem").is_none()
+                && listed["items"][2].get("problem").is_none(),
+            &listed.to_string(),
+        )?;
+        let reason = import(&mut s, c, &mixed, choose(source, &["00", "01"]))
+            .unwrap_err()
+            .english();
+        ensure(
+            reason.contains(&format!("{source}:01: {problem}")) && s.history.is_empty(),
+            &reason,
+        )?;
+        import(&mut s, c, &mixed, manual("first"))?;
+        let added = clients::add(&mut s, &mixed, choose(source, &[]), false)?;
+        ensure(
+            added["change"]["excluded"] == serde_json::json!({"01":problem})
+                && keys(&s) == ["00", "02"],
+            "a large record has to be left out alone, for the listed reason",
         )?;
     }
     Ok(())
+}
+
+fn manual(prompt: &str) -> Add {
+    Add {
+        workflow: Some("read".into()),
+        input: vec![format!("prompt={prompt}")],
+        ..Default::default()
+    }
+}
+
+// The order of a reply sets the priority of new jobs and nothing else.
+fn ranked(c: &Catalog) -> Result<(), Message> {
+    let reply = program(&[("Z-101", "Fix checkout"), ("A-20", "Fix search")]);
+    let mut s = local(c);
+    import(&mut s, c, &program(&[]), choose("jira", &[]))?;
+    ensure(s.history.is_empty(), "an empty reply created a run")?;
+    let mut chosen = s.clone();
+    import(&mut chosen, c, &reply, choose("jira", &["A-20", "Z-101"]))?;
+    ensure(
+        keys(&chosen) == ["A-20", "Z-101"],
+        "an explicit choice lost the order of the owner",
+    )?;
+
+    let q = s.plan.queue.as_ref().unwrap();
+    let mut listed = reply.clone();
+    listed.diagnose(q, "jira", c, "read")?;
+    let listed = super::public("available", listed.summary("jira", q))?;
+    let row = |key: &str, text: &str| {
+        serde_json::json!({"key":key,"revision":receipt::digest(text.as_bytes()),
+            "references":[],"changed":false})
+    };
+    ensure(
+        listed["provenance"] == "external:jira"
+            && listed["items"]
+                == serde_json::json!([row("Z-101", "Fix checkout"), row("A-20", "Fix search")]),
+        &listed.to_string(),
+    )?;
+    import(&mut s, c, &reply, choose("jira", &[]))?;
+    let origin = s.plan.queue.as_ref().unwrap().jobs[0]
+        .source
+        .clone()
+        .unwrap();
+    ensure(
+        keys(&s) == ["Z-101", "A-20"]
+            && s.plan.inputs["J1/prompt"] == "Fix checkout"
+            && origin.provenance == "external:jira"
+            && origin.document.is_none(),
+        "--all lost the order or the provenance of the reply",
+    )?;
+
+    // Another rank is not another version. New records go to the end.
+    let next = program(&[
+        ("B-7", "Fix menu"),
+        ("A-20", "Fix search"),
+        ("Z-101", "Fix checkout"),
+        ("C-1", "Fix title"),
+    ]);
+    let q = s.plan.queue.as_ref().unwrap();
+    let rows = super::public("available", next.summary("jira", q))?["items"].take();
+    ensure(
+        rows[1]["key"] == "A-20" && rows[1]["jobId"] == "J2" && rows[1]["changed"] == false,
+        "a new rank reads as a change",
+    )?;
+    let mut ranked = s.clone();
+    import(&mut ranked, c, &next, choose("jira", &["A-20", "Z-101"]))?;
+    ensure(ranked.history == s.history, "a new rank changed the queue")?;
+    import(&mut s, c, &next, choose("jira", &[]))?;
+    ensure(
+        keys(&s) == ["Z-101", "A-20", "B-7", "C-1"],
+        "the saved jobs were reordered",
+    )?;
+
+    // A record that is gone withdraws nothing, a new text needs --replace.
+    let edited = program(&[("A-20", "Fix the search page")]);
+    let q = s.plan.queue.as_ref().unwrap();
+    ensure(
+        super::public("available", edited.summary("jira", q))?["items"][0]["changed"] == true,
+        "a changed text is hidden",
+    )?;
+    let before = s.history.len();
+    import(&mut s, c, &edited, choose("jira", &[]))?;
+    ensure(
+        s.history.len() == before && keys(&s).len() == 4,
+        "a missing record withdrew its job",
+    )?;
+    let replace = |key| Add {
+        replace: true,
+        ..choose("jira", &[key])
+    };
+    ensure(
+        import(&mut s, c, &edited, choose("jira", &["A-20"])).is_err(),
+        "a changed text was accepted without --replace",
+    )?;
+    import(&mut s, c, &edited, replace("A-20"))?;
+    let job = &s.plan.queue.as_ref().unwrap().jobs[1];
+    ensure(
+        job.generation == 1 && s.plan.inputs["J2/prompt"] == "Fix the search page",
+        "a replacement before the start kept the old text",
+    )?;
+
+    // Once dispatched, the saved input is the only one a retry can get.
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    let late = program(&[("D-3", "Fix footer")]);
+    clients::meanwhile(&s, &late, &choose("jira", &[]), "J4")?;
+    finish(
+        &mut s,
+        "J1/step",
+        Outcome::Failed {
+            message: "exit 1".into(),
+        },
+    )?;
+    send(&mut s, Event::Stop)?;
+    let changed = program(&[("Z-101", "Something else")]);
+    let before = s.history.len();
+    ensure(
+        import(&mut s, c, &changed, replace("Z-101")).is_err() && s.history.len() == before,
+        "a dispatched record was replaced",
+    )?;
+    let restored = Session::restore(Plan::empty("/virtual".into(), None, c), s.history.clone())?;
+    let action = restored.state.latest("J1/step").ok_or("missing attempt")?;
+    ensure(
+        action.inputs["prompt"].value == "Fix checkout" && restored.plan.inputs == s.plan.inputs,
+        "recovery lost the original input",
+    )
 }
 
 fn selection(c: &Catalog) -> Result<(), Message> {
@@ -203,12 +403,7 @@ fn selection(c: &Catalog) -> Result<(), Message> {
 
     let mut s = local(c);
     let mut items = inventory("## D\u{e9}pendances\n- 123: data\r\n");
-    let manual = Add {
-        workflow: Some("read".into()),
-        input: vec!["prompt=manual".into()],
-        ..Default::default()
-    };
-    import(&mut s, c, &items, manual)?;
+    import(&mut s, c, &items, manual("manual"))?;
     let mut checked = items.clone();
     checked.items.insert(
         "excluded".into(),
@@ -1145,6 +1340,7 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
         limits(&c)?;
     }
     selection(&c)?;
+    ranked(&c)?;
     completed_dependencies()?;
     multiple(&c)?;
     later_evidence(&c, seed)?;

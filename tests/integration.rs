@@ -464,6 +464,7 @@ fn terminals() {
     observation::flags(&Sandbox::new());
     observation::streams(&Sandbox::new());
     terminal::interactive(&Sandbox::new());
+    terminal::source();
     terminal::language(Sandbox::new());
     terminal::background(&Sandbox::new());
     terminal::backpressure(&Sandbox::new());

@@ -214,7 +214,7 @@ pub(crate) enum Command {
     InternalGuard {
         #[arg(long, allow_hyphen_values = true)]
         server_socket: Option<std::path::PathBuf>,
-        group: i32,
+        group: Option<i32>,
         #[arg(last = true, allow_hyphen_values = true)]
         server: Vec<std::ffi::OsString>,
     },

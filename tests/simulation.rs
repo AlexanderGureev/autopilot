@@ -766,6 +766,138 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
     );
 }
 
+// The guide shows this example. Its settings, reply and listing have to be real.
+fn issues(dir: &Sandbox) {
+    let guide = include_str!("../docs/guide.md");
+    let (_, guide) = guide.split_once("### A program as a source").unwrap();
+    let block = |kind: &str| {
+        let (_, text) = guide.split_once(&format!("```{kind}\n")).unwrap();
+        text.split_once("```").unwrap().0
+    };
+    let config = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
+    let script = fs::read_to_string(dir.root.path().join("bin/read-issues")).unwrap();
+    assert!(config.contains(block("toml")) && script.contains(block("json").trim()));
+    for name in ["bin/read-issues", "bin/write-note"] {
+        let path = dir.root.path().join(name);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let listing = dir.cli(&["available"], 0);
+    let text = dir.start(&["available"]).wait(0);
+    let shown = block("text").strip_prefix("$ ap available\n").unwrap();
+    assert!(text.starts_with(shown), "{text}");
+    let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
+    let schema = |name: &str| dir.cli(&["get", name], 0)["data"].clone();
+    validate(&schema("available")["resultSchema"], &listing);
+    validate(&schema("add")["resultSchema"], &preview);
+    let help = schema("plan");
+    let project: serde_json::Value = toml::from_str(&config).unwrap();
+    validate(&help["schemas"]["project"], &project);
+    assert_eq!(
+        help["sourceAdapters"]["external"],
+        json!({"fields":{"key":"string","text":"string"},"requires":"argv","requiresGit":false})
+    );
+
+    let reply: serde_json::Value = serde_json::from_str(block("json")).unwrap();
+    let plan = &preview["data"]["plan"];
+    let rows = listing["data"]["items"].as_array().unwrap();
+    let jobs = plan["queue"]["jobs"].as_array().unwrap();
+    assert_eq!(listing["data"]["provenance"], "external:jira");
+    assert_eq!((rows.len(), jobs.len()), (2, 2));
+    for (i, item) in reply["items"].as_array().unwrap().iter().enumerate() {
+        use sha2::{Digest, Sha256};
+        let text = item["text"].as_str().unwrap();
+        let revision: String = Sha256::digest(text)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            rows[i],
+            json!({"key":item["key"],"revision":revision,"references":[],"changed":false})
+        );
+        let source = &jobs[i]["source"];
+        assert_eq!(source["key"], item["key"]);
+        assert_eq!(source["revision"], revision);
+        assert_eq!(source["provenance"], "external:jira");
+        assert_eq!(plan["inputs"][format!("J{}/prompt", i + 1)], text);
+    }
+    assert!(!listing.to_string().contains("Fix checkout"));
+    let text = dir.start(&["add", "--all", "--dry-run"]).wait(0);
+    assert!(
+        text.find("jira/Z-101").unwrap() < text.find("jira/A-20").unwrap(),
+        "{text}"
+    );
+
+    // Wrong settings are refused with the field, before the program can run.
+    let started = "[ -e started ] && exit 9\n: > started\n";
+    dir.write("bin/read-issues", &format!("#!/bin/sh\n{started}"));
+    let argv = r#"argv = ["./bin/read-issues", "ready"]"#;
+    for (from, to, field) in [
+        (argv, "", "argv"),
+        (argv, "directory = \"inbox\"", "argv"),
+        (argv, "directory = \"inbox\"\nargv = [\"x\"]", "directory"),
+        (argv, "argv = []", "argv"),
+        (argv, "argv = [\"\"]", "argv"),
+        (argv, r#"argv = ["x", "a\u0000b"]"#, "argv"),
+        (argv, "argv = \"./bin/read-issues\"", "argv"),
+        (argv, "argv = [\"x\", 1]", "argv[1]"),
+        (argv, "argv = [\"x\"]\nshell = true", "shell"),
+        ("adapter = \"external\"", "adapter = \"files\"", "directory"),
+        ("adapter = \"external\"", "adapter = \"specs\"", "directory"),
+        ("from = \"key\"", "from = \"path\"", "input.issue"),
+        ("from = \"text\"", "from = \"file\"", "input.prompt"),
+        ("{ from = \"key\" }", "{ value = 1 }", "input.issue"),
+        ("inputs.issue = { from = \"key\" }\n", "", "issue"),
+    ] {
+        let source = config.replacen(from, to, 1);
+        dir.write("autopilot.toml", &source);
+        let error = dir.cli(&["available"], 2);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert_eq!(error["error"]["code"], "invalid_project", "{to}: {message}");
+        assert!(
+            message.contains("sources.jira") && message.contains(field),
+            "{to}: {message}"
+        );
+        // Only the graph knows the ports and the types of its inputs.
+        let known = matches!(
+            from,
+            "{ from = \"key\" }" | "inputs.issue = { from = \"key\" }\n"
+        );
+        let value: serde_json::Value = toml::from_str(&source).unwrap();
+        assert_eq!(
+            jsonschema::is_valid(&help["schemas"]["project"], &value),
+            known,
+            "{to}"
+        );
+    }
+    dir.write("autopilot.toml", &config);
+    dir.write(
+        "workflows/other.toml",
+        "version=1\ninputs=['subject']\n[[nodes]]\nid='note'\nuses='note@1'\ninputs.issue={from='input.subject'}\ninputs.prompt={from='input.subject'}",
+    );
+    for args in [
+        &["available", "--source", "other"][..],
+        &["add", "--all", "--source", "other", "--dry-run"],
+        &["add", "--all", "--workflow", "other", "--dry-run"],
+        &["add", "Z-101", "A-20", "--replace", "--dry-run"],
+        &["add", "--all", "--input", "issue=x", "--dry-run"],
+    ] {
+        let error = dir.cli(args, 2);
+        assert_eq!(error["error"]["code"], "invalid_request", "{error}");
+    }
+    assert!(!dir.root.path().join("started").exists());
+    dir.write("autopilot.toml", &config.replace("read-issues", "missing"));
+    let missing = dir.cli(&["available"], 1);
+    assert_eq!(missing["error"]["code"], "missing_tool");
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("jira")
+    );
+    assert!(!dir.home.path().join(".local").exists());
+}
+
 fn examples() {
     let dir = Sandbox::new();
     let article = dir.cli(&["get", "examples", "article"], 2);
@@ -799,13 +931,14 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 12);
+    assert_eq!(list["data"].as_array().unwrap().len(), 13);
     for name in [
         "checks",
         "developer",
         "research",
         "drawings",
         "documents",
+        "issues",
         "report",
         "implement",
         "publish",
@@ -847,6 +980,10 @@ fn examples() {
         }
 
         match name {
+            "issues" => {
+                issues(&dir);
+                continue;
+            }
             "research" => research(files),
             "checks" => workflow_answers(&dir, "checks"),
             "report" => workflow_answers(&dir, "report-recheck"),

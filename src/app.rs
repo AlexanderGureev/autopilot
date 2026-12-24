@@ -113,8 +113,8 @@ pub(crate) enum Delivery {
 pub(crate) use crate::core::{
     Action, AgentFact, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Counts,
     Diagnostics, Document, Edit, Edition, Event, Fact, Import, InputSchema, Intent, Job, Launch,
-    Map, Material, Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart, Project, Proof,
-    Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source, Sources,
+    Location, Map, Material, Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart, Project,
+    Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source, Sources,
     Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
 };
 

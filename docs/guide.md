@@ -8,7 +8,7 @@
 | --- | --- |
 | Try it without Git or models | [Installation](#installation-and-first-run) · [First run](#first-run) · [Examples](#three-working-examples) |
 | Build my own workflow | [Graph](#building-a-graph) · [Program](#external-program) · [Agents and checks](#agents-and-required-checks) |
-| Process several jobs | [Queue](#local-queue-and-inputs) · [Files](#sources-and-documents) · [Replacement](#snapshot-and-replacement) |
+| Process several jobs | [Queue](#local-queue-and-inputs) · [Files](#sources-and-documents) · [Tracker](#a-program-as-a-source) · [Replacement](#snapshot-and-replacement) |
 | Keep changes in Git | [Setup](#local-branch-queue) · [Specs](#accepting-a-result) · [Saving the commit](#run-result) |
 | Find out what a run is doing | [State and answers](#watching-and-continuing) · [Failure](#after-a-failure) · [Cleanup](#history-and-cleanup) |
 | Update the CLI | [Moving to format 6](#moving-to-format-6) · [Restoring a build](#restoring-a-build) |
@@ -481,7 +481,64 @@ inputs.label = { from = "path" }
 
 `files` reads only regular files directly in a directory under the root, without links or `..`. Even a preview reads the bytes for SHA-256. A write reads the files again, including uncommitted ones. After that the run uses the saved version.
 
+A `text` over 128 KiB makes only its own record unavailable. For such files use `file` with an `artifact` port.
+
 With several sources give `--source`. `add` needs a key of the source, while `move`, `remove` and `--after` need a job ID from `queue`. Source inputs and manual `--input` cannot be combined. See `problem` in `available --json`. `--all` skips unavailable records and explains why in `data.change.excluded`. Choosing an unavailable key explicitly rejects the whole batch.
+
+</details>
+
+### A program as a source
+
+A program can list assignments from Jira or any other service. It chooses the records and their order. Autopilot keeps the text and works without the service from then on. In [issues](../examples/issues) a script stands in for the tracker, no network is needed.
+
+```toml
+[sources.jira]
+adapter = "external"
+argv = ["./bin/read-issues", "ready"]
+workflow = "fix"
+inputs.issue = { from = "key" }
+inputs.prompt = { from = "text" }
+```
+
+The program prints one JSON document and exits with 0.
+
+```json
+{"version":1,"items":[{"key":"Z-101","text":"Fix checkout"},{"key":"A-20","text":"Fix search"}]}
+```
+
+```text
+$ ap available
+Source jira · local · records 2
+Available 2 · assigned 0 · obstacles or changes 0
+
+Key    State
+Z-101  Available
+A-20   Available
+```
+
+Check the batch with `ap add --all --dry-run`. `Z-101` becomes J1 and `A-20` becomes J2, as in the reply. With explicit keys your order is kept. Jobs that are already in the queue never move when the program changes the order later. A changed text shows as `changed`, a record that is gone withdraws nothing. After dispatch a record cannot be replaced.
+
+**When it starts.** Every `available` and `add` starts the program of the chosen source once. So do a preview and the confirmation of `:add` in `watch`. `plan`, `run`, `resume` and other commands never do. A preview may therefore use the network. The program must only read.
+
+**How it starts.** From the project root, without a shell and with literal arguments. Its stdin is empty and it gets only `PATH` and `HOME`. The queue pins the command, but the script itself may change. Keep secrets out of the TOML, the arguments and the records. The program sets the timeouts of its own requests. Its helpers have to stay in its process group, all of them are stopped with it. `Esc` in `watch` and Ctrl+C in a separate command stop it, and nothing is written.
+
+<details>
+<summary>The reply and its errors</summary>
+
+- **Fields.** Exactly `version` with the number 1 and `items`, in each record exactly `key` and `text`. The list may be empty. A key is a string that is not empty, compared as a whole and with its case. The text is saved as it is.
+- **Bounds.** Up to 8 MiB of UTF-8 for the whole reply. A text over 128 KiB makes only its own record unavailable, `--all` adds the others.
+- **An invalid reply is refused as a whole.** A repeated field or key, extra data, another type or another exit code add nothing. An error is never read as an empty list.
+
+| `error.code` | Reason |
+| --- | --- |
+| `invalid_project` | The settings in the TOML or the bindings of the source |
+| `invalid_request` | The choice of a source, a key or `--workflow` |
+| `missing_tool` | There is no such program or no permission to run it |
+| `runtime` | The program failed or its reply is invalid. The message gives the exit code or the place in the reply |
+| `io` | The exchange with the program broke |
+| `version_conflict` | The queue, the source or its base changed while the program worked. Repeat the preview |
+
+Autopilot does not show stderr of the program, it may contain secrets. Run the program by hand from the project root.
 
 </details>
 
@@ -722,7 +779,7 @@ Press `Enter` in the session of an agent to see single calls, their IDs, the res
 | --- | --- | --- |
 | View | `↑↓` | Select a job or a step, scroll the text |
 | View | `Enter` | Open the graph of a job, then the session of a step. On a group, collapse or expand it. Also → |
-| View | `Esc` | Go one level up, cancel the input. Also ← |
+| View | `Esc` | Go one level up, cancel the input or the reading of a source. Also ← |
 | View | `g` | Go to the active step and follow it |
 | View | `?` | Open the question, again for the next one |
 | View | `Enter` | In an agent session show or hide single calls |

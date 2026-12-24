@@ -20,13 +20,18 @@ Write
 Drop --dry-run to write. The first saving add pins the build, the definitions and the working environment. A non-empty queue needs ap run before the start. For a manual job give --workflow and one --input name=value per input. If the reply is lost, check ap queue. Repeating a manual add creates one more job."""
 replacement = """
 Replacement
-ap add KEY --replace --dry-run shows a new generation of the same jobId. After dispatch only a failed local file can be replaced, after stop and reconciliation. When data.request is present, open ap show Q --run ID. requestCreated tells a new question from one that is already open. The approval covers only the withdrawal of the old generation. Repeat add --replace after the approval and before resume. The new inputs are checked again."""
+ap add KEY --replace --dry-run shows a new generation of the same jobId. After dispatch only a failed local file can be replaced, after stop and reconciliation. A record of a program cannot. When data.request is present, open ap show Q --run ID. requestCreated tells a new question from one that is already open. The approval covers only the withdrawal of the old generation. Repeat add --replace after the approval and before resume. The new inputs are checked again."""
 result = """
 Check
 In --json compare data.change.before and data.queue by jobId and generation. The position in jobs, counted from one, sets the priority. order lists only the accepted jobs of the series in the order of acceptance. Equal revisions mean the same contents. change.reused lists explicit repeated assignments, change.excluded lists what --all skipped and why. change.replacement means a withdrawal is needed."""
 source = """
 Source settings
-In [sources.NAME] set adapter, directory, workflow and inputs. The fields of files and specs are text (UTF-8), file (artifact) and path. For files the path equals the key, for specs it is the path from the project root. In local use text or file to reach the contents. For a delivery in Git pass path from the pinned base to a required preparation step. See ap get plan --json and ap get examples documents."""
+In [sources.NAME] set adapter, workflow, inputs and either directory (files, specs) or argv (external). The fields of files and specs are text (UTF-8), file (artifact) and path. For files the path equals the key, for specs it is the path from the project root. In local use text or file to reach the contents. For a delivery in Git pass path from the pinned base to a required preparation step. See ap get plan --json and ap get examples documents."""
+program = """
+A program as a source
+external runs argv from the project root without a shell, with an empty stdin and only PATH and HOME. Every available and add starts it once, a preview and the confirmation in watch too. It may use the network. It must only read. On success it exits with 0 and prints one JSON document up to 8 MiB
+  {"version":1,"items":[{"key":"Z-101","text":"Fix checkout"},{"key":"A-20","text":"Fix search"}]}
+The fields are key and text. --all keeps the order of items. The queue pins the command, but a local script may change later. The program sets the timeouts of its own requests. Its helpers have to stay in its process group. Do not put secrets in the TOML, argv or records. See ap get examples issues."""
 specs = """
 Specs
 Between +++ lines set format = 1, depends = [] (full IDs) and ownerCriteria = [] (numbers of the owner's checks). The log needs format = 1 and state. For an external submission move the unchanged spec and a log with state = "completed" to the neighbouring archive. See ap get examples publish. Name the skill the author needs in the instructions. ap get examples page shows a separate check."""
@@ -49,7 +54,7 @@ Revisions
 ap available --json shows source, target, provenance and items without the document body. A record has key and references. When something is wrong, see problem. If the hash is unknown, there is no revision, and an assigned record has no changed. Otherwise changed marks a difference. For an assignment see jobId, workflow and generation."""
 selection = """
 Choosing a record
-ap available --source NAME reads the records to compute SHA-256. Check obstacles and changes first, then assignments. add takes the key from the first column. move, remove and --after take a jobId from ap queue."""
+ap available --source NAME reads the records to compute SHA-256. For external it starts the program, which may use the network. Check obstacles and changes first, then assignments. add takes the key from the first column. move, remove and --after take a jobId from ap queue."""
 
 [commands.clean]
 preview = "Start with autopilot history and autopilot clean --dry-run from the project root. The plan covers only this workspace. The artifacts list shows which outputs will be lost. The size of the materials in bytes does not promise the same gain in free space."

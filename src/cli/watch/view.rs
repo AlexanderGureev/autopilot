@@ -956,7 +956,7 @@ impl Browser {
         let scroll = (BOLD, SELECT.0, tr!(locale, "Scroll"));
         let asked = frame.status.counts.requests > 0;
         let mut keys = Vec::new();
-        if asked && !matches!(self.page, Page::Question(_)) {
+        if asked && !matches!(self.page, Page::Question(_) | Page::Reading { .. }) {
             keys.push((GOLD, QUESTION.0, QUESTION.label(locale)));
         }
 
@@ -1011,6 +1011,7 @@ impl Browser {
                 }
                 keys.extend([hint(BACK), scroll]);
             }
+            Page::Reading { .. } => keys.push((BOLD, BACK.0, tr!(locale, "Cancel"))),
             _ => keys.extend([hint(BACK), scroll]),
         }
         if matches!(self.page, Page::Queue | Page::Graph) {
@@ -1053,6 +1054,32 @@ impl Browser {
                 )),
             ),
             Page::Preview(text, ..) => (tr!(locale, "Preview"), confirm(CONFIRM.0), lines(text)),
+            Page::Reading { intake, .. } => {
+                let (work, note) = if intake.preview {
+                    (
+                        tr!(locale, "Reading the records"),
+                        tr!(locale, "The run goes on. You will see the proposal first."),
+                    )
+                } else {
+                    (
+                        tr!(locale, "Reading the records once more"),
+                        tr!(
+                            locale,
+                            "The run goes on. The jobs are added if the proposal is still the same."
+                        ),
+                    )
+                };
+                let source = intake.source().to_owned();
+                (
+                    tr!(locale, "Source {name}", name = source),
+                    String::new(),
+                    vec![
+                        Item::Text(PLAIN, format!("{} {work}", spinner(frame.tick))),
+                        Item::Gap,
+                        Item::Text(MUTED, note),
+                    ],
+                )
+            }
             Page::Error(e) => (
                 tr!(locale, "Error"),
                 String::new(),

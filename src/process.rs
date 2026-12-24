@@ -1,11 +1,14 @@
+pub(crate) mod capture;
 mod command;
 pub(crate) mod foreground;
+mod group;
 pub(crate) mod output;
 pub(crate) mod server;
 mod signals;
 mod socket;
 pub(crate) mod transfer;
 use command::isolate;
+use group::{Group, Limit, alive};
 mod files;
 mod marks;
 pub(crate) mod provider;
@@ -19,13 +22,10 @@ use nix::poll::{PollFd, PollFlags, poll};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread::{self, JoinHandle};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 
 use crate::app::{
     Action, Diagnostics, Event, Launch, Map, Operation, Outcome, Poll, ProgramStart, Site,
@@ -35,32 +35,26 @@ use crate::app::{
 const PREVIEW: usize = 32 * 1024;
 use protocol::RESPONSE;
 
-type Pipe = JoinHandle<io::Result<()>>;
-
 enum Stage {
     Opening,
     Probing,
     Ready(Vec<String>),
-    Running(Child),
+    Running,
     Refused(Outcome),
 }
 
 struct Running {
-    anchor: Child,
+    group: Group,
     stage: Stage,
     program: String,
     identity: String,
     request: Option<Vec<u8>>,
-    errors: Vec<String>,
     revoked: bool,
-    group_to_kill: Option<Pid>,
-    guard: Option<Child>,
     _server_socket: Option<tempfile::TempDir>,
     password: Option<(&'static str, String)>,
     admitted: Instant,
     timeout_ms: Option<u64>,
     directory: PathBuf,
-    pipes: Vec<Pipe>,
     stdout: File,
     stderr: File,
     external: bool,
@@ -74,83 +68,12 @@ struct Running {
     tools: Option<PreparedTools>,
 }
 
-fn drain(
-    mut pipe: impl Read + Send + 'static,
-    mut file: File,
-    marks: marks::Shared,
-    stream: usize,
-    protocol: bool,
-    lines: bool,
-    password: Option<String>,
-) -> io::Result<Pipe> {
-    thread::Builder::new().spawn(move || {
-        let mut bytes = [0; 16384];
-        let mut length = 0;
-        let mut pending = 0;
-        loop {
-            let read = match pipe.read(&mut bytes[pending..]) {
-                Ok(0) if pending == 0 => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            let end = pending + read;
-            pending = 0;
-            if let Some(password) = &password {
-                if bytes[..end]
-                    .windows(password.len())
-                    .any(|w| w == password.as_bytes())
-                {
-                    return Err(io::Error::other("server password in provider output"));
-                }
-                if read != 0 {
-                    // A literal password can straddle two reads. Keep just
-                    // the possible prefix until the next chunk or EOF.
-                    pending = bytes[..end]
-                        .iter()
-                        .rev()
-                        .take(password.len() - 1)
-                        .take_while(|byte| byte.is_ascii_hexdigit())
-                        .count();
-                }
-            }
-            let n = end - pending;
-            if n == 0 {
-                continue;
-            }
-            file.write_all(&bytes[..n])?;
-            marks::received(&marks, stream, n);
-            if protocol {
-                for &byte in &bytes[..n] {
-                    length += 1;
-                    if length > RESPONSE {
-                        return Err(io::Error::other(format!(
-                            "response exceeds {RESPONSE} bytes"
-                        )));
-                    }
-                    if lines && byte == b'\n' {
-                        length = 0;
-                    }
-                }
-            }
-            if pending != 0 {
-                bytes.copy_within(n..end, 0);
-            }
-        }
-        Ok(())
-    })
-}
-
 fn read(file: &File, limit: usize, strict: bool) -> io::Result<String> {
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
 
+    // The pipe of a response has been limited already.
     if strict {
-        if bytes.len() > limit {
-            return Err(io::Error::other(format!(
-                "external response exceeds {limit} bytes"
-            )));
-        }
-
         return String::from_utf8(bytes).map_err(io::Error::other);
     }
 
@@ -269,12 +192,7 @@ impl Running {
             .stderr(Stdio::null())
             .env("AUTOPILOT_OUTPUT_DIR", &directory);
 
-        let mut guard = Command::new(executable);
-        isolate(&mut guard);
-        guard
-            .arg(server::GUARD)
-            .process_group(0)
-            .stdin(Stdio::piped());
+        let mut guard = group::guardian(executable);
         let password = if let Some(spec) = &server {
             let mut random = [0; 32];
             File::open("/dev/urandom")?.read_exact(&mut random)?;
@@ -293,20 +211,16 @@ impl Running {
             None
         };
 
-        let child = gate.spawn()?;
-        drop(gate);
-        let group = Pid::from_raw(child.id() as i32);
+        let group = Group::new(gate)?;
+        let id = group.id();
         let mut running = Self {
-            anchor: child,
+            group,
             stage: Stage::Opening,
             program: program.clone(),
             identity: identity.clone(),
             external: request.is_some(),
             request,
-            errors: Vec::new(),
             revoked: false,
-            group_to_kill: Some(group),
-            guard: None,
             _server_socket: socket_dir,
             password,
             admitted,
@@ -329,20 +243,17 @@ impl Running {
             expected: action.session.clone(),
             _copies: copies,
             tools,
-            pipes: Vec::new(),
             stdout,
             stderr,
         };
 
-        // A pipe owned only by this driver closes even on SIGKILL. The
-        // guardian can then stop its own attempt without trusting a saved PID.
-        guard.arg(group.to_string());
+        guard.arg(id.to_string());
         if let Some(spec) = &server {
             guard.arg("--").arg(program).args(spec.args);
         }
         let mut guard_child = guard.spawn()?;
         let ready_pipe = guard_child.stdout.take();
-        running.guard = Some(guard_child);
+        running.group.guard = Some(guard_child);
         drop(guard);
         if let Some(mut pipe) = ready_pipe {
             let mut ready = [0u8; 1];
@@ -358,18 +269,10 @@ impl Running {
 
         let path = running.directory.join("pid");
         if server.is_some() {
-            let guardian = running.guard.as_ref().unwrap().id();
-            receipt::publish(
-                &path,
-                &(
-                    &runtime.run_id,
-                    &action.attempt_id,
-                    group.as_raw(),
-                    guardian,
-                ),
-            )?;
+            let guardian = running.group.guard.as_ref().unwrap().id();
+            receipt::publish(&path, &(&runtime.run_id, &action.attempt_id, id, guardian))?;
         } else {
-            receipt::publish_file(&path, |file| writeln!(file, "{group}"))?;
+            receipt::publish_file(&path, |file| writeln!(file, "{id}"))?;
         }
 
         Ok(running)
@@ -386,9 +289,9 @@ impl Running {
 
     fn remaining(&self) -> Duration {
         let draining =
-            self.password.is_some() && !self.revoked && matches!(self.stage, Stage::Running(_));
+            self.password.is_some() && !self.revoked && matches!(self.stage, Stage::Running);
         match self.timeout_ms {
-            Some(limit) if self.group_to_kill.is_some() || draining => {
+            Some(limit) if self.group.open() || draining => {
                 Duration::from_millis(limit).saturating_sub(self.admitted.elapsed())
             }
             _ => Duration::MAX,
@@ -404,7 +307,8 @@ impl Running {
             return Ok(());
         }
         if matches!(self.stage, Stage::Opening) {
-            self.anchor.stdin.as_mut().unwrap().write_all(b"\n")?;
+            let leader = &mut self.group.leader;
+            leader.stdin.as_mut().unwrap().write_all(b"\n")?;
             self.stage = Stage::Probing;
             return Ok(());
         }
@@ -418,7 +322,6 @@ impl Running {
         }
         cmd.args(args)
             .current_dir(&self.workspace)
-            .process_group(self.anchor.id() as i32)
             .env("AUTOPILOT_OUTPUT_DIR", &self.directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -437,56 +340,53 @@ impl Running {
             self.mark("released", "pending")?;
             return Ok(());
         }
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                self.mark("released", "pending")?;
-                self.stage = Stage::Refused(unstarted(io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", self.program),
-                )));
-                return Ok(());
-            }
-        };
-        self.stage = Stage::Running(child);
+        if let Err(e) = self.group.start(cmd) {
+            self.mark("released", "pending")?;
+            self.stage = Stage::Refused(unstarted(io::Error::new(
+                e.kind(),
+                format!("{}: {e}", self.program),
+            )));
+            return Ok(());
+        }
+        self.stage = Stage::Running;
         self.mark("released", "started")?;
 
-        let Stage::Running(child) = &mut self.stage else {
-            unreachable!()
-        };
         let marks = marks::create(&self.directory);
-        self.pipes.push(drain(
-            child.stdout.take().unwrap(),
-            self.stdout.try_clone()?,
-            marks.clone(),
-            0,
-            self.external,
-            self.provider.is_some(),
-            self.password.as_ref().map(|(_, secret)| secret.clone()),
-        )?);
-        if let Some(stderr) = child.stderr.take() {
-            self.pipes.push(drain(
-                stderr,
-                self.stderr.try_clone()?,
-                marks,
-                1,
-                false,
-                false,
-                None,
-            )?);
+        let copy = |file: &File, stream| -> io::Result<_> {
+            let mut file = file.try_clone()?;
+            let marks = marks.clone();
+            Ok(move |bytes: &[u8]| {
+                file.write_all(bytes)?;
+                marks::received(&marks, stream, bytes.len());
+                Ok(())
+            })
+        };
+        let program = self.group.program.as_mut().unwrap();
+        let mut stdin = program.stdin.take().unwrap();
+        let stdout = program.stdout.take().unwrap();
+        let stderr = program.stderr.take();
+        let limit = match (self.external, self.provider) {
+            (false, _) => Limit::None,
+            (true, None) => Limit::Response,
+            (true, Some(_)) => Limit::Line,
+        };
+        let secret = self.password.as_ref().map(|(_, secret)| secret.clone());
+        self.group
+            .drain(stdout, limit, secret, copy(&self.stdout, 0)?)?;
+        if let Some(stderr) = stderr {
+            self.group
+                .drain(stderr, Limit::None, None, copy(&self.stderr, 1)?)?;
         }
-
-        let mut stdin = child.stdin.take().unwrap();
         if let Some(bytes) = self.request.take() {
-            self.pipes
-                .push(thread::Builder::new().spawn(move || stdin.write_all(&bytes))?);
+            self.group.work(move || stdin.write_all(&bytes))?;
         }
 
         Ok(())
     }
 
     fn server_lost(&self) -> io::Result<bool> {
-        let Some(pipe) = self.guard.as_ref().and_then(|guard| guard.stderr.as_ref()) else {
+        let guard = self.group.guard.as_ref();
+        let Some(pipe) = guard.and_then(|guard| guard.stderr.as_ref()) else {
             return Ok(false);
         };
         let mut fd = [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)];
@@ -499,56 +399,52 @@ impl Running {
     }
 
     fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.password.is_some() && self.group_to_kill.is_some() && self.server_lost()? {
-            if matches!(self.stage, Stage::Running(_)) {
-                self.errors.push("server exited during run".into());
+        if self.password.is_some() && self.group.open() && self.server_lost()? {
+            if matches!(self.stage, Stage::Running) {
+                self.error("server exited during run");
             } else {
                 self.stage = Stage::Refused(unstarted(io::Error::other(format!(
                     "{}: server unavailable",
                     self.program
                 ))));
             }
-            self.kill_group()?;
+            self.group.kill()?;
         }
 
         let Some(status) = self.poll_client()? else {
             return Ok(None);
         };
         if self.password.is_some() {
-            self.kill_group()?;
-            let guard = self.guard.as_mut().unwrap();
+            self.group.kill()?;
+            let guard = self.group.guard.as_mut().unwrap();
             if let Some(mut input) = guard.stdin.take()
                 && let Err(e) = input.write_all(b"done\n")
             {
-                self.errors.push(format!("server guardian: {e}"));
+                self.group
+                    .errors
+                    .push(io::Error::other(format!("server guardian: {e}")));
             }
             // Reap the client leader independently of a draining server.
-            let leader = self.anchor.try_wait()?;
+            let leader = self.group.leader.try_wait()?;
             let Some(exit) = guard.try_wait()? else {
                 return Ok(None);
             };
-            if leader.is_none() || alive(self.anchor.id() as i32)? || alive(guard.id() as i32)? {
+            let guardian = guard.id() as i32;
+            if leader.is_none() || alive(self.group.id())? || alive(guardian)? {
                 return Ok(None);
             }
-            if !exit.success() && matches!(self.stage, Stage::Running(_)) {
-                self.errors.push("server failed".into());
+            if !exit.success() && matches!(self.stage, Stage::Running) {
+                self.error("server failed");
             }
-            self.guard.take();
+            self.group.guard.take();
         }
         Ok(Some(status))
     }
 
     fn poll_client(&mut self) -> io::Result<Option<ExitStatus>> {
-        // Do not wait for a blocked writer after its consumer has failed.
-        while let Some(i) = self.pipes.iter().position(JoinHandle::is_finished) {
-            if let Err(e) = join(self.pipes.swap_remove(i)) {
-                self.errors.push(e);
-                self.kill_group()?;
-            }
-        }
-
-        if let Stage::Running(child) = &mut self.stage {
-            return child.try_wait();
+        self.group.collect()?;
+        if matches!(self.stage, Stage::Running) {
+            return self.group.status();
         }
         if matches!(self.stage, Stage::Probing)
             && let Some(result) =
@@ -560,55 +456,24 @@ impl Running {
             };
         }
         if matches!(self.stage, Stage::Refused(_)) {
-            self.kill_group()?;
+            self.group.kill()?;
         }
-        self.anchor.try_wait()
+        self.group.leader.try_wait()
     }
 
-    fn finish_guard(&mut self) -> io::Result<()> {
-        if let Some(mut guard) = self.guard.take() {
-            let result = guard
-                .stdin
-                .take()
-                .map_or(Ok(()), |mut input| input.write_all(b"done\n"));
-            let status = guard.wait()?;
-            result?;
-            if !status.success() {
-                return Err(io::Error::other(format!("guardian {status}")));
-            }
-        }
-        Ok(())
-    }
-
-    fn kill_group(&mut self) -> io::Result<()> {
-        // Stop, finish and drop share one cleanup obligation. On macOS a
-        // second SIGKILL can fail with EPERM when only zombies remain.
-        let Some(group) = self.group_to_kill else {
-            return Ok(());
-        };
-
-        match killpg(group, Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => {
-                self.group_to_kill = None;
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
+    fn error(&mut self, message: &str) {
+        self.group.errors.push(io::Error::other(message));
     }
 
     fn finish(mut self, attempt: String, status: ExitStatus) -> io::Result<Event> {
-        // A helper retaining a pipe after its parent exits must not stall join.
-        self.kill_group()?;
-        self.anchor.wait()?;
-        self.finish_guard()?;
-        let mut errors = std::mem::take(&mut self.errors);
-        for pipe in self.pipes.drain(..) {
-            if let Err(e) = join(pipe) {
-                errors.push(e);
-            }
-        }
+        let mut errors: Vec<_> = self
+            .group
+            .close()?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
-        let started = matches!(self.stage, Stage::Running(_));
+        let started = matches!(self.stage, Stage::Running);
         self.stdout.rewind()?;
         self.stderr.rewind()?;
 
@@ -764,14 +629,6 @@ impl Running {
     }
 }
 
-fn alive(group: i32) -> io::Result<bool> {
-    match killpg(Pid::from_raw(group), None) {
-        Ok(()) => Ok(true),
-        Err(Errno::ESRCH) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn unstarted(e: io::Error) -> Outcome {
     Outcome::Unstarted {
         message: format!("start: {e}"),
@@ -779,36 +636,6 @@ fn unstarted(e: io::Error) -> Outcome {
             e.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
         ),
-    }
-}
-
-fn join(pipe: Pipe) -> Result<(), String> {
-    pipe.join()
-        .map_err(|_| "pipe worker panicked")?
-        .map_err(|e| e.to_string())
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Err(e) = self.kill_group() {
-            crate::app::diagnostic(format_args!("stop process group: {e}"));
-        }
-        if let Stage::Running(child) = &mut self.stage
-            && let Err(e) = child.wait()
-        {
-            crate::app::diagnostic(format_args!("wait for program: {e}"));
-        }
-        if let Err(e) = self.anchor.wait() {
-            crate::app::diagnostic(format_args!("wait for group leader: {e}"));
-        }
-        if let Err(e) = self.finish_guard() {
-            crate::app::diagnostic(format_args!("process guardian: {e}"));
-        }
-        for worker in self.pipes.drain(..) {
-            if let Err(e) = join(worker) {
-                crate::app::diagnostic(format_args!("pipe worker: {e}"));
-            }
-        }
     }
 }
 
@@ -866,9 +693,7 @@ impl<'a> Processes<'a> {
                     elapsed_ms: process.elapsed_ms(),
                 })));
             }
-            if matches!(process.stage, Stage::Opening | Stage::Ready(_))
-                && process.group_to_kill.is_some()
-            {
+            if matches!(process.stage, Stage::Opening | Stage::Ready(_)) && process.group.open() {
                 gate.get_or_insert_with(|| id.clone());
             }
         }
@@ -929,7 +754,8 @@ impl Programs for Processes<'_> {
         if let Some(process) = self.running.get_mut(attempt_id) {
             process.revoked = true;
             process
-                .kill_group()
+                .group
+                .kill()
                 .map_err(|e| format!("stop {attempt_id}: {e}"))?;
         }
         Ok(())

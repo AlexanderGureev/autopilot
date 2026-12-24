@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
 import sys
+import time
 
 prompt = json.load(sys.stdin)["inputs"]["prompt"]
+time.sleep(5)  # Stands in for real work, so that the step can be seen running.
 print(json.dumps(dict(status="completed", message="First line", outputs={"title": prompt.splitlines()[0]})))

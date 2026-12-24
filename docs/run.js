@@ -694,7 +694,7 @@ function runScreen(root) {
     const keys = [
       ['↑↓', tr('Select a job or a step, scroll the text')],
       ['Enter', tr('Open the graph of a job, then the session of a step. On a group, collapse or expand it. Also →')],
-      ['Esc', tr('Go one level up, cancel the input. Also ←')],
+      ['Esc', tr('Go one level up, cancel the input or the reading of a source. Also ←')],
       ['g', tr('Go to the active step and follow it')],
       ['?', tr('Open the question, again for the next one')],
       ['p', tr('Suspend or continue the dispatch of new steps')],

@@ -621,7 +621,12 @@ impl Plan {
             );
         }
         let mut total = 0;
-        for j in &q.jobs {
+        // The saved inputs fit together. A refusal has to name a new one.
+        let (new, saved): (Vec<_>, Vec<_>) = q
+            .jobs
+            .iter()
+            .partition(|j| new_values.contains_key(&j.job_id));
+        for j in saved.into_iter().chain(new) {
             let id = &j.job_id;
             let graph = &catalog.graphs[&j.workflow];
             let values = new_values.remove(id).unwrap_or_else(|| {
@@ -636,7 +641,7 @@ impl Plan {
                     })
                     .collect()
             });
-            let inputs = graph.assign(&mut plan, id, values, &mut total)?;
+            let inputs = graph.assign(&mut plan, id, j.source.as_ref(), values, &mut total)?;
             if let Some(origin) = &j.source {
                 for name in &j.inputs {
                     if graph.contract.inputs[name].artifact() {

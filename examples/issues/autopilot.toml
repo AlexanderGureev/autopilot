@@ -1,0 +1,15 @@
+version = 2
+
+[sources.jira]
+adapter = "external"
+argv = ["./bin/read-issues", "ready"]
+workflow = "fix"
+inputs.issue = { from = "key" }
+inputs.prompt = { from = "text" }
+
+[operations."note@1"]
+kind = "external"
+argv = ["./bin/write-note"]
+inputs.issue = { type = "string", minLength = 1 }
+inputs.prompt = { type = "string", minLength = 1 }
+outputs.note = { type = "string", format = "artifact" }

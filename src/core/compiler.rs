@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::model::*;
 use super::ports::{segment, validate_schema, validate_value};
 use super::source::{
-    Binding, Declaration, Execution, NodeInput, Project, RetryConfig, Workflow, parse,
+    Binding, Declaration, Execution, NodeInput, Project, RetryConfig, Workflow, check_argv, parse,
 };
 use crate::message::{Message, msg};
 
@@ -149,6 +149,27 @@ pub(crate) struct Graph {
 const INPUT_LIMIT: usize = 128 * 1024;
 const PLAN_LIMIT: usize = 8 * 1024 * 1024;
 
+fn limit(bound: String, file: bool) -> String {
+    let advice = if file {
+        ", use an explicit artifact port"
+    } else {
+        ""
+    };
+    format!("limit {bound}{advice}")
+}
+
+// The bytes a value takes in the plan. Only a file has another way in.
+pub(crate) fn input_size(value: &Value, file: bool) -> Result<usize, String> {
+    let size = match value {
+        Value::String(text) => text.len(),
+        _ => value.to_string().len(),
+    };
+    if size > INPUT_LIMIT {
+        return Err(limit(format!("{INPUT_LIMIT} bytes"), file));
+    }
+    Ok(size)
+}
+
 impl Graph {
     pub(super) fn bind(&self, job: &str, args: &[String]) -> Result<Values, String> {
         let expected = &self.contract.inputs;
@@ -197,6 +218,7 @@ impl Graph {
         &self,
         plan: &mut Plan,
         job: &str,
+        source: Option<&Origin>,
         values: Values,
         total: &mut usize,
     ) -> Result<Map<Resolved>, Rejection> {
@@ -208,25 +230,15 @@ impl Graph {
                 name.clone()
             };
             if !self.contract.inputs[&name].artifact() {
-                let size = match &value {
-                    Value::String(text) => text.len(),
-                    _ => value.to_string().len(),
-                };
-                *total += size;
-                let limit = if size > INPUT_LIMIT {
-                    Some(INPUT_LIMIT)
-                } else if *total > PLAN_LIMIT {
-                    Some(PLAN_LIMIT)
-                } else {
-                    None
-                };
-                if let Some(limit) = limit {
-                    return Err(Rejection::Request(
-                        format!(
-                            "{job} input.{name}: limit {limit} bytes, use an explicit artifact port"
-                        )
-                        .into(),
-                    ));
+                let file = source.is_none_or(|s| s.document.is_some());
+                let place =
+                    || source.map_or_else(|| job.to_owned(), |s| format!("{}:{}", s.name, s.key));
+                let refused =
+                    |e| Rejection::Request(format!("{} input.{name}: {e}", place()).into());
+                *total += input_size(&value, file).map_err(refused)?;
+                if *total > PLAN_LIMIT {
+                    let bound = format!("{PLAN_LIMIT} bytes for all inputs of the plan");
+                    return Err(refused(limit(bound, file)));
                 }
             }
 
@@ -851,7 +863,7 @@ impl Catalog {
             reviews: Map::new(),
         };
 
-        let bindings = graph.assign(&mut plan, "1", values, &mut 0)?;
+        let bindings = graph.assign(&mut plan, "1", None, values, &mut 0)?;
         plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
         approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
         reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
@@ -1050,11 +1062,7 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
         ),
     };
 
-    if let Some(argv) = operation.argv()
-        && (argv.first().is_none_or(String::is_empty) || argv.iter().any(|arg| arg.contains('\0')))
-    {
-        return Err("expected nonempty argv without NUL".into());
-    }
+    operation.argv().map_or(Ok(()), check_argv)?;
 
     Ok(Definition {
         role: None,

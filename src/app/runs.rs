@@ -273,7 +273,7 @@ impl super::Catalog {
     }
 }
 
-fn executable(workspace: &str, uses: &str, program: &str) -> Result<String, String> {
+pub(crate) fn executable(workspace: &str, uses: &str, program: &str) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 

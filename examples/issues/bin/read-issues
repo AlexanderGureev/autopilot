@@ -1,0 +1,8 @@
+#!/bin/sh
+# A stand-in for a tracker. Ask your own service here, choose and rank the
+# records, then print one JSON document. The first record goes first.
+if [ "$1" != ready ]; then
+    echo "expected ready, got $1" >&2
+    exit 2
+fi
+echo '{"version":1,"items":[{"key":"Z-101","text":"Fix checkout"},{"key":"A-20","text":"Fix search"}]}'

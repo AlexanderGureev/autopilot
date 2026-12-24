@@ -13,7 +13,7 @@ use std::thread;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use nix::unistd::{Pid, getpgrp};
 
 use super::provider::{Invocation, Server};
 
@@ -202,16 +202,18 @@ fn serve(
     (result, Some(relay))
 }
 
+// Without a group the guardian leads the one it watches and ends with it.
 pub(crate) fn guard(
-    group: i32,
+    group: Option<i32>,
     server_socket: Option<PathBuf>,
     server: Vec<OsString>,
 ) -> std::process::ExitCode {
     let run = || -> io::Result<()> {
-        if group <= 1 {
-            return Err(io::Error::other("missing group"));
-        }
-        let group = Pid::from_raw(group);
+        let group = match group {
+            Some(id) if id > 1 => Pid::from_raw(id),
+            None if getpgrp() == Pid::this() => Pid::this(),
+            _ => return Err(io::Error::other("missing group")),
+        };
 
         let Some(socket_path) = server_socket else {
             if !server.is_empty() {

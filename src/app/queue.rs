@@ -1,6 +1,6 @@
 use super::{
-    Binding, Catalog, Edit, Event, Import, Journal, Map, Names, Origin, Session, Status, Values,
-    sources::Inventory,
+    Binding, Catalog, Edit, Event, Import, Journal, Map, Names, Origin, Session, Source, Status,
+    Values, sources::Inventory,
 };
 use crate::message::{Message, msg};
 
@@ -17,9 +17,35 @@ pub(crate) struct Add {
     pub confirmation: Option<String>,
 }
 
+impl Add {
+    pub fn manual(&self) -> bool {
+        self.keys.is_empty() && !self.all
+    }
+}
+
 pub(crate) struct Selected {
     pub edit: Edit,
     pub assigned: Vec<String>,
+}
+
+impl Catalog {
+    // The source and the workflow of an addition. Everything that does not
+    // depend on the records is refused here, before anything is read.
+    pub fn selection<'a>(
+        &'a self,
+        add: &'a Add,
+    ) -> Result<(&'a str, &'a Source, &'a str), Message> {
+        if !add.input.is_empty() {
+            return Err("source excludes --input".into());
+        }
+        let (name, source) = self.source(add.source.as_deref())?;
+        let workflow = add.workflow.as_deref().unwrap_or(&source.workflow);
+        if workflow != source.workflow {
+            self.check_bindings(source, workflow)
+                .map_err(|e| e.within(format!("{name}: {} → {workflow}", source.workflow)))?;
+        }
+        Ok((name, source, workflow))
+    }
 }
 
 impl Session {
@@ -31,7 +57,7 @@ impl Session {
     ) -> Result<Selected, Message> {
         let q = self.plan.queue.as_ref().ok_or("not a queue")?;
         let mut assigned = Vec::new();
-        if add.keys.is_empty() && !add.all {
+        if add.manual() {
             if add.source.is_some() {
                 return Err("--source requires keys or --all".into());
             }
@@ -46,11 +72,7 @@ impl Session {
                 },
             });
         }
-        if !add.input.is_empty() {
-            return Err("source excludes --input".into());
-        }
-        let (name, source) = catalog.source(add.source.as_deref())?;
-        let workflow = add.workflow.as_ref().unwrap_or(&source.workflow);
+        let (name, source, workflow) = catalog.selection(&add)?;
         items
             .diagnose(q, name, catalog, workflow)
             .map_err(|e| e.within(format!("{name} {:?}", add.keys)))?;
@@ -58,13 +80,14 @@ impl Session {
 
         let keys = if add.all {
             items
-                .items
-                .keys()
+                .ordered()
+                .into_iter()
+                .map(|(key, _)| key)
                 .filter(|k| items.excluded(q, name, k).is_none())
                 .cloned()
                 .collect()
         } else {
-            add.keys
+            add.keys.clone()
         };
         let mut pending = Vec::new();
         let mut selected = Names::new();
@@ -78,7 +101,7 @@ impl Session {
                     Some(Status::Succeeded { .. })
                 )
                 && !add.replace
-                && workflow == &job.workflow
+                && workflow == job.workflow
                 && (add.after.is_empty() || add.after == job.after)
                 && job.source.as_ref().unwrap().revision == proof.revision
             {
@@ -168,7 +191,7 @@ impl Session {
                     document: item.document.clone(),
                 },
                 values,
-                workflow: workflow.clone(),
+                workflow: workflow.into(),
                 edition,
             });
         }
@@ -177,7 +200,7 @@ impl Session {
             assigned,
             edit: Edit::Import {
                 records,
-                after: add.after,
+                after: add.after.clone(),
                 replace: add.replace,
             },
         })

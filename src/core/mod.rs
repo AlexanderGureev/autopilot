@@ -6,7 +6,9 @@ mod queue;
 mod scheduler;
 mod source;
 
-pub(crate) use compiler::{Catalog, ProjectError, ReferenceError, ReferenceKind, duration_ms};
+pub(crate) use compiler::{
+    Catalog, ProjectError, ReferenceError, ReferenceKind, duration_ms, input_size,
+};
 pub(crate) use engine::{Mode, RepairLimit, RepairScope, State, decide};
 pub(crate) use model::*;
 pub(crate) use ports::{json_located, json_value, json_with_envelope};
@@ -14,4 +16,4 @@ pub(crate) use queue::{Edit, Import, Proposal};
 pub(crate) use scheduler::{WaitKind, WaitReason, waits};
 pub(crate) use source::parse;
 
-pub(crate) use source::{Binding, Project, QueueWorkspace, Source, Workflow};
+pub(crate) use source::{Binding, Location, Project, QueueWorkspace, Source, Workflow};

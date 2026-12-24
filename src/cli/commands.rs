@@ -225,6 +225,8 @@ pub(crate) fn execute(
             Value::String(super::changes::available(locale, &data))
         }
         Reply::Available(data) => json!(data),
+        // A command of its own waits for the source itself.
+        Reply::Reading(_) => unreachable!(),
     };
     Ok((0, data))
 }

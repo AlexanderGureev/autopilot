@@ -10,11 +10,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-pub(crate) fn read(source: &Source, store: &Path) -> Result<Inventory, Error> {
+pub(crate) fn read(folder: &str, source: &Source, store: &Path) -> Result<Inventory, Error> {
     let root = std::env::current_dir().map_err(Error::io)?;
-    let folder = &source.directory;
     let dir = materials::source_directory(&root, folder, Some(store))
-        .map_err(|e| Error::Request(Message::from(e).within(folder.as_str())))?
+        .map_err(|e| Error::Request(Message::from(e).within(folder)))?
         .ok_or_else(|| Error::Request(format!("{folder}: source directory not found").into()))?;
     let text = source
         .inputs

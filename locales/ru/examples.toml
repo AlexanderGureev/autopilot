@@ -91,6 +91,20 @@ J3 отклонит повреждённый section.pdf даже при exit 0.
 purpose = "Файлы из inbox и сохраняемый выход document без Git и моделей"
 instructions = "Сохраните файлы с их путями. Нужен /usr/bin/perl с JSON::PP и File::Copy. Проверьте ap available и предпросмотр, затем выполните ap add --all и ap run. Путь к принятому файлу и его SHA-256 покажет ap inspect J1. Скопируйте результат до clean."
 
+[issues]
+purpose = "Задания от программы, которая читает трекер, без промежуточных файлов"
+instructions = """
+Сохраните файлы с их путями в пустой папке. Нужен /bin/sh, для запуска ещё Python 3.
+  chmod +x bin/read-issues bin/write-note
+  ./bin/read-issues ready
+  ap available
+  ap add --all --dry-run
+Программа печатает записи в порядке их важности. Z-101 станет J1, A-20 станет J2. available и каждый add запускают программу заново, предпросмотр тоже.
+  ap add --all
+  ap run
+  ap inspect J1
+Дальше задания используют сохранённый текст, трекер не нужен. Чтобы подключить свой сервис, измените только bin/read-issues. Не храните пароли в TOML, аргументах и записях."""
+
 [report]
 purpose = "Два исследования, вложенный автор, проверка и экспорт статьи"
 instructions = """

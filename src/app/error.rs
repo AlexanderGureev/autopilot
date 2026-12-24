@@ -67,6 +67,16 @@ impl Error {
     pub fn build(error: std::io::Error) -> Self {
         Self::Build(error.into())
     }
+
+    // Reading a source ends in one of these two ways.
+    pub fn within(self, source: &str) -> Self {
+        let place = msg!("Source {name}", name = source);
+        match self {
+            Self::Io(message) => Self::Io(message.within(place)),
+            Self::Runtime(message) => Self::Runtime(message.within(place)),
+            other => other,
+        }
+    }
 }
 
 impl From<Rejection> for Error {

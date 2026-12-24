@@ -97,6 +97,7 @@ Execution, only when asked
   ap add --workflow checks          add one manual job
   ap run                            start the queue
 With several sources give --source. In local each job has its own directory.
+Assignments from a tracker or another service: ap get examples issues.
 For Git worktrees set queueWorkspace = "git" in [execution].
 A separate add checks the proposal again. The first write pins the
 definitions. Repeating a manual add creates a new job. A working driver may

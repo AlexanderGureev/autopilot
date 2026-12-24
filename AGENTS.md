@@ -20,11 +20,11 @@ Autopilot — локальный CLI на Rust для запуска коман�
 - **Точка входа, CLI и TUI** — `src/main.rs`, `src/cli.rs`, `src/cli/`.
 - **Сообщения и язык** — `src/message.rs`, `src/locale.rs`, `src/cli/manual.rs`, `locales/`. Проверка переводов — `tools/locales.rs`, сборка страниц сайта — `tools/pages.py`.
 - **Управление, чтение и ошибки** — `src/app/control.rs`, `src/app/reading.rs`, `src/app/error.rs`. Сводка и детали — `src/app/view.rs`, `src/app/inspection.rs`, `src/app/delivery.rs`, схемы — `src/app/schema.rs`. [Путь команды и границы расширения](docs/architecture.md).
-- **Источники и импорт** — `src/app/sources.rs`, `src/project/files.rs`, `src/app/specs.rs`, `src/app/queue.rs`. Регистрация в `src/main.rs`, отзыв назначения в `src/core/engine/replacement.rs`.
+- **Источники и импорт** — `src/app/sources.rs`, `src/project/files.rs`, `src/project/external.rs`, `src/app/specs.rs`, `src/app/queue.rs`. Регистрация в `src/main.rs`, отзыв назначения в `src/core/engine/replacement.rs`.
 - **Область запуска, исполнение и восстановление** — `src/app.rs`, `src/app/runs.rs`, `src/app/work.rs`. Уведомления — `src/app/notifications.rs`, `src/notify.rs`, подключение каналов в `src/main.rs`.
 - **Компиляция графа и очереди** — `src/core/compiler.rs`, `src/core/queue.rs`. Выбор работы — `src/core/scheduler.rs`.
 - **Переходы и состояние запуска** — `src/core/engine.rs`, `src/core/engine/state.rs`. Правила разработки и поставляемые графы — `src/development.rs`, `src/development/`. Контракты — `src/contract.rs`, подключение в `src/main.rs`.
-- **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Регистрация в `src/main.rs`.
+- **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Группа процессов с потоками и пределом ответа — `src/process/group.rs`, ответ программы источника — `src/process/capture.rs`. Регистрация в `src/main.rs`.
 - **Материалы, каталоги local, квитанции и очистка** — `src/app/materials.rs`, `src/app/receipt.rs`, `src/app/cleanup.rs`. Деревья, объекты и служебные ссылки запуска — `src/git.rs`, `src/git/cleanup.rs`. SQLite и сохранность материалов — `src/storage.rs`, `src/storage/`.
 - **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`. [Реестр инвариантов](docs/invariants.md) и проверка модели — `src/simulation/model_checking.rs`, `src/simulation/model_checking/`.
 - **Примеры и руководство** — `examples/`, `docs/`, `src/cli/examples.rs`, `src/cli/help.rs`, `src/cli/keys.rs`.

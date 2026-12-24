@@ -16,6 +16,7 @@ Write to the owner in their language. `AUTOPILOT_LANG=ru` switches the interface
 ## Specs and decisions
 
 - Open `ap get add` and `ap get examples publish`. Check `format = 1`, the full IDs in `depends` and the items in `ownerCriteria`. Check `ap available` and `ap add ID --with-deps --dry-run`.
+- A source with `adapter = "external"` is a program, see `ap get examples issues`. `available` and `add --dry-run` already start it, and it may use the network. Check the script first.
 - To read in local pass `text` or `file`. To deliver from Git pass the original `path` to the required author. Keep the assignment, the neighbouring documents and the drafts. After the move look for the same pair in `archive`.
 - `completed` in a candidate means that the author is done. For `accept-criteria` show the owner both documents from the given commit, all the item numbers and both SHAs. A new pair needs a new decision.
 - Open `inbox` and `show`. Pass to `answer` only the owner's exact words or their explicit decision. The executor sees the answer. Do not pass secrets and do not copy the conversation into documents.

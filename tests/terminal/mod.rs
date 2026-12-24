@@ -364,6 +364,202 @@ pub(super) fn outside(dir: &Sandbox, id: &str) {
     screen.finish(0);
 }
 
+// A slow source must not hold the driver, and a reply that comes after a
+// cancellation must not reach the queue. Only a live screen has such a reply.
+pub(super) fn source() {
+    use serde_json::json;
+    let dir = Sandbox::new();
+    std::fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    super::install_provider(
+        &dir,
+        "issues",
+        r#"#!/usr/bin/perl
+sub touch { open my $f, '>>', shift or die; print $f "$$\n"; close $f }
+touch('reads');
+if (-e 'hold') { touch('reader'); select undef, undef, undef, 0.01 until -e 'release' }
+open my $reply, '<', 'reply' or die; print <$reply>;
+"#,
+    );
+    super::install_provider(
+        &dir,
+        "work",
+        r#"#!/usr/bin/perl
+use JSON::PP;
+my $issue = decode_json(do {local $/; <STDIN>})->{inputs}{issue};
+select undef, undef, undef, 0.01 until -e "$ENV{HOME}/done-$issue";
+print encode_json({status=>"completed", message=>"ok", outputs=>{}});
+"#,
+    );
+    dir.write(
+        "autopilot.toml",
+        r#"version=2
+[execution]
+maxParallel=2
+[sources.jira]
+adapter="external"
+argv=["issues"]
+workflow="work"
+inputs.issue={from="key"}
+[operations."work@1"]
+kind="external"
+argv=["work"]
+inputs.issue={type="string"}
+"#,
+    );
+    dir.write(
+        "workflows/work.toml",
+        "version=1\ninputs=['issue']\n[[nodes]]\nid='work'\nuses='work@1'\ninputs.issue={from='input.issue'}",
+    );
+    let path = |name: &str| dir.root.path().join(name);
+    let lines = |name: &str| match std::fs::read_to_string(path(name)) {
+        Ok(text) => text.lines().map(str::to_owned).collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    let reply = |keys: &[&str]| {
+        let items: Vec<_> = keys.iter().map(|k| json!({"key":k,"text":k})).collect();
+        dir.write("reply", &json!({"version":1,"items":items}).to_string());
+    };
+    let hold = || {
+        for name in ["release", "reader"] {
+            let _ = std::fs::remove_file(path(name));
+        }
+        dir.write("hold", "");
+    };
+    let proceed = || {
+        std::fs::remove_file(path("hold")).unwrap();
+        dir.write("release", "");
+    };
+    // The program is there. Returns its PID.
+    let started = || {
+        until(|| !lines("reader").is_empty());
+        super::Pid::from_raw(lines("reader")[0].parse().unwrap())
+    };
+    let stopped = |pid| until(|| super::kill(pid, None).is_err());
+    let keys = || {
+        let queue = dir.cli(&["queue"], 0)["data"].take();
+        let jobs = queue["jobs"].as_array().unwrap().clone();
+        jobs.iter()
+            .filter_map(|j| Some(j["source"]["key"].as_str()?.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let live = || dir.cli(&["status"], 0)["data"]["live"] == true;
+
+    for issue in ["M1", "M2"] {
+        let input = format!("issue={issue}");
+        dir.cli(&["add", "--workflow", "work", "--input", &input], 0);
+    }
+    let mut driver = Terminal::open(&dir, &["run"]);
+    driver.expect("Detach");
+    until(|| {
+        dir.cli(&["status"], 0)["data"]["running"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 2
+    });
+    let mut observer = Terminal::open(&dir, &["watch"]);
+    observer.expect("Quit");
+
+    let add = b":add --source=jira --all\r";
+    let mut saved = Vec::new();
+    for (screen, pair) in [
+        (&mut driver, ["Z-101", "A-20"]),
+        (&mut observer, ["Y-1", "B-2"]),
+    ] {
+        // Esc in a preview. The driver takes a result meanwhile.
+        reply(&pair);
+        hold();
+        screen.input.write_all(add).unwrap();
+        let page = screen.expect("Reading the records");
+        assert!(page.contains("Source jira"), "{page}");
+        let pid = started();
+        if saved.is_empty() {
+            std::fs::write(dir.home.path().join("done-M1"), "").unwrap();
+            until(|| {
+                let jobs = dir.cli(&["queue"], 0)["data"]["jobs"].take();
+                jobs[0]["progress"]["kind"] == "completed"
+            });
+            super::kill(pid, None).unwrap();
+        }
+        screen.input.write_all(b"\x1b").unwrap();
+        screen.expect("Select");
+        stopped(pid);
+        proceed();
+        assert!(live() && keys() == saved);
+
+        // A preview reads once, whatever the screen redraws afterwards.
+        screen.input.write_all(add).unwrap();
+        let page = screen.expect("y confirm");
+        let page = if page.contains(pair[1]) {
+            page
+        } else {
+            page + &screen.expect(pair[1])
+        };
+        assert!(page.find(pair[0]).unwrap() < page.find(pair[1]).unwrap());
+        let reads = lines("reads").len();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(lines("reads").len(), reads);
+
+        // Another order of the new records is another proposal.
+        reply(&[pair[1], pair[0]]);
+        screen.input.write_all(b"y").unwrap();
+        screen.expect("version_conflict");
+        assert_eq!(lines("reads").len(), reads + 1);
+        assert_eq!(keys(), saved);
+
+        // Esc in a confirmation keeps the proposal on the screen.
+        screen.input.write_all(b"\x1b").unwrap();
+        screen.expect("Select");
+        screen.input.write_all(add).unwrap();
+        screen.expect("y confirm");
+        hold();
+        screen.input.write_all(b"y").unwrap();
+        screen.expect("once more");
+        let pid = started();
+        screen.input.write_all(b"\x1b").unwrap();
+        screen.expect("y confirm");
+        stopped(pid);
+        proceed();
+        assert!(live() && keys() == saved);
+        screen.input.write_all(b"y").unwrap();
+        screen.expect("The queue is updated");
+        saved.extend([pair[1].to_owned(), pair[0].to_owned()]);
+        assert_eq!(keys(), saved);
+    }
+
+    // Ctrl+C keeps its meaning in both roles. Neither takes the late reply.
+    reply(&["LATE"]);
+    hold();
+    observer.input.write_all(add).unwrap();
+    observer.expect("Reading the records");
+    let pid = started();
+    observer.input.write_all(b"\x03").unwrap();
+    observer.finish(0);
+    stopped(pid);
+    assert!(live());
+    for stop in [false, true] {
+        hold();
+        let reads = lines("reads").len();
+        driver.input.write_all(add).unwrap();
+        driver.expect("Reading the records");
+        let pid = started();
+        if stop {
+            dir.cli(&["stop"], 0);
+        } else {
+            driver.input.write_all(b"\x03").unwrap();
+        }
+        driver.finish(3);
+        stopped(pid);
+        proceed();
+        assert!(!live() && keys() == saved);
+        if !stop {
+            driver = Terminal::open(&dir, &["resume"]);
+            driver.expect("Detach");
+        }
+        assert_eq!(lines("reads").len(), reads + 1);
+    }
+}
+
 // Only a PTY exercises a live replacement while an approval is being edited.
 fn approval_invalidation() {
     let dir = Sandbox::new();

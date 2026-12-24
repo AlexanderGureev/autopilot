@@ -33,7 +33,17 @@ export PATH="$HOME/.local/bin:$PATH" &&
 autopilot --version
 ```
 
-Перейдите в [examples/checks](examples/checks). Если установлен только CLI, [создайте два файла в пустой папке](docs/guide.ru.md#первый-запуск).
+Скачайте примеры и запустите [developer](examples/developer). Нужны Git и Python 3, модель не нужна.
+
+```sh
+git clone --depth 1 https://github.com/AlexanderGureev/autopilot.git
+cd autopilot/examples/developer
+autopilot run --workflow developer --input prompt=Hello
+```
+
+Откроется экран с ходом работы. Шаг `describe` выполняется около пяти секунд, затем экран закроется, а в терминале останется `title = "Hello"`.
+
+Теперь запустите две команды по порядку. Перейдите в [examples/checks](examples/checks) командой `cd ../checks`. Если установлен только CLI, [создайте два файла в пустой папке](docs/guide.ru.md#первый-запуск).
 
 ```sh
 autopilot plan --workflow checks
@@ -49,6 +59,7 @@ autopilot status --workflow checks
 | --- | --- |
 | Собрать свой процесс | [Связи, условия и проверки](docs/guide.ru.md#составление-графа) |
 | Обработать папку файлов | [Очередь и результаты](docs/guide.ru.md#источники-и-документы) |
+| Взять задачи из Jira или другого сервиса | [Программа как источник](docs/guide.ru.md#программа-как-источник) |
 | Получить проверенный коммит | [Пример без модели](examples/generate) или [разработка по спеке](docs/guide.ru.md#приёмка-результата) |
 | Ответить на вопрос или продолжить после сбоя | [Управление запуском](docs/guide.ru.md#наблюдение-и-продолжение) |
 

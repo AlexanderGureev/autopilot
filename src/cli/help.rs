@@ -285,9 +285,9 @@ pub(crate) fn get(
             project["$defs"]["Source"]["allOf"] = json!(adapters.iter().map(|a| {
                 let fields=a.fields.iter().map(|(key,_)|*key).collect::<Vec<_>>();
                 json!({"if":{"properties":{"adapter":{"const":a.name}}},
-                    "then":{"properties":{"inputs":{"additionalProperties":{"properties":{"from":{"enum":fields}}}}}}})
+                    "then":{"required":[a.location()],"properties":{"inputs":{"additionalProperties":{"properties":{"from":{"enum":fields}}}}}}})
             }).collect::<Vec<_>>());
-            data["sourceAdapters"]=json!(adapters.iter().map(|a| (a.name,json!({"fields":a.fields.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),"requiresGit":false}))).collect::<std::collections::BTreeMap<_,_>>());
+            data["sourceAdapters"]=json!(adapters.iter().map(|a| (a.name,json!({"fields":a.fields.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),"requires":a.location(),"requiresGit":false}))).collect::<std::collections::BTreeMap<_,_>>());
             data["schemas"] = json!({"version":crate::app::JSON_VERSION,"project":project,"workflow":schema_for!(Workflow),"plan":schema_for!(Plan)})
         }
         "status" => data["storageVersion"] = json!(crate::app::FORMAT),
@@ -491,7 +491,7 @@ fn workflows(locale: &Locale, catalog: &Catalog, name: Option<&str>) -> Result<V
                 String::new()
             };
             let item = if crate::app::sources::Adapter::get(&src.adapter)?
-                .protected
+                .protected()
                 .is_some()
             {
                 "SPEC"

@@ -1,0 +1,11 @@
+version = 1
+inputs = ["issue", "prompt"]
+
+[[nodes]]
+id = "note"
+uses = "note@1"
+inputs.issue = { from = "input.issue" }
+inputs.prompt = { from = "input.prompt" }
+
+[outputs]
+note = { from = "note.note" }

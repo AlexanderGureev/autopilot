@@ -22,7 +22,7 @@ use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Command, Control, Failure};
-use crate::app::control::{Change, Host, Operator, Reader, Reply, Request, RetryProposal};
+use crate::app::control::{Change, Host, Intake, Operator, Reader, Reply, Request, RetryProposal};
 use crate::app::{Monitor, Names, Session, activity::Open};
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
@@ -129,6 +129,13 @@ pub(super) fn launch<'a>(
                     id,
                     s.answer_result(true, request),
                     true,
+                ));
+            }
+            if let Page::Reading { intake, .. } = &view.ui.page {
+                rows.push(tr!(
+                    locale,
+                    "The queue was closed before source {name} was read. Nothing was added.",
+                    name = intake.source()
                 ));
             }
 
@@ -255,11 +262,13 @@ struct Screen {
     receipts: usize,
     last: Option<(usize, usize, bool)>,
     color: bool,
+    signals: Signals,
 }
 
 impl Screen {
     fn open(locale: &Locale, role: Mode, open: Open) -> Result<Self, Failure> {
         let driver = role != Mode::Watch;
+        let signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
         let terminal = terminal().map_err(io_error)?;
         let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
         let mut mode = saved.clone();
@@ -310,6 +319,7 @@ impl Screen {
             receipts: 0,
             last: None,
             color: std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
+            signals,
         };
         Ok(screen)
     }
@@ -391,7 +401,9 @@ impl Screen {
         // The intro plays once per screen. Later frames only matter while a
         // driver works: the clock, spinners and the signal in the logo move.
         let tick = (self.start.elapsed().as_millis() / paint::FRAME_MS) as usize;
-        let moving = live || tick < paint::INTRO || matches!(self.ui.page, Page::Session(_));
+        let moving = live
+            || tick < paint::INTRO
+            || matches!(self.ui.page, Page::Session(_) | Page::Reading { .. });
         let stamp = (
             s.history.len(),
             if moving { tick } else { paint::INTRO },
@@ -488,6 +500,21 @@ impl Screen {
                 );
             }
         }
+
+        // The keys go first. A reply that comes after Esc or a stop is late.
+        if matches!(self.ui.page, Page::Reading { .. }) && self.ui.escape == Escape::None {
+            let stopped = self.ui.role != Mode::Watch
+                && matches!(
+                    s.state.mode(),
+                    crate::app::Mode::Stopped | crate::app::Mode::Abandon
+                );
+            if stopped || self.signals.pending().next().is_some() {
+                self.ui.back();
+                self.last = None;
+            } else if self.ui.receive(apply) {
+                self.last = None;
+            }
+        }
         Ok(true)
     }
 }
@@ -521,7 +548,29 @@ enum Page {
     Question(Option<String>),
     Error(String),
     Preview(String, Box<crate::app::queue::Add>, usize),
+    Reading {
+        intake: Box<Intake>,
+        revision: usize,
+        back: Box<Page>,
+    },
     Retry(Box<RetryProposal>),
+}
+
+impl Page {
+    // The page under a reading, which Esc returns to.
+    fn shown(&self) -> &Self {
+        match self {
+            Self::Reading { back, .. } => back,
+            page => page,
+        }
+    }
+
+    fn shown_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Reading { back, .. } => back,
+            page => page,
+        }
+    }
 }
 
 enum Prompt {
@@ -587,7 +636,7 @@ impl Browser {
             graphs.iter().position(|next| {
                 next.id == g.id
                     && next.generation == g.generation
-                    && (!matches!(self.page, Page::Session(_))
+                    && (!matches!(self.page.shown(), Page::Session(_))
                         || next.steps.contains(&self.selected))
             })
         });
@@ -606,7 +655,7 @@ impl Browser {
             self.message = None;
             self.select_task(self.task.min(graphs.len().saturating_sub(1)));
             if revision.is_some() && (!first || graphs.len() != 1) {
-                self.page = Page::Queue;
+                *self.page.shown_mut() = Page::Queue;
             }
         }
 
@@ -640,7 +689,8 @@ impl Browser {
         if self.prompt.take().is_some() {
             self.line.clear();
         } else {
-            self.page = match self.page {
+            self.page = match &mut self.page {
+                Page::Reading { back, .. } => std::mem::take(&mut **back),
                 Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
                 Page::Session(_) => Page::Graph,
                 _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
@@ -704,6 +754,10 @@ impl Browser {
             Escape::None => {}
         }
 
+        if matches!(self.page, Page::Reading { .. }) {
+            return key != b'q';
+        }
+
         let answering = matches!(key, b'\r' | b'\n') && matches!(self.page, Page::Question(_));
         if !self.writable && (answering || matches!(key, b'R' | b'p' | b':' | b'a' | b'r')) {
             let note = tr!(self.locale, "Read only outside the project directory");
@@ -726,35 +780,12 @@ impl Browser {
                     let bytes = std::mem::take(&mut self.line);
                     let result = std::str::from_utf8(&bytes)
                         .map_err(|e| Failure::request(e.to_string()))
-                        .and_then(|line| self.parse(prompt, line, s, id))
-                        .and_then(|(command, revision)| {
-                            if let Change::Add { mut add, .. } = command {
-                                let Reply::Edited(change) = apply(
-                                    Change::Add {
-                                        add: add.clone(),
-                                        preview: true,
-                                    },
-                                    revision,
-                                )?
-                                else {
-                                    return Err(Failure::request(msg!("The queue has no preview")));
-                                };
-                                add.confirmation = change.confirmation().map(str::to_owned);
-                                self.page = Page::Preview(
-                                    super::changes::revision(&self.locale, &change),
-                                    Box::new(add),
-                                    revision,
-                                );
-                                self.scroll = 0;
-                                self.message = None;
-                                Ok(None)
-                            } else {
-                                apply(command, revision).map(Some)
-                            }
-                        });
+                        .and_then(|line| self.parse(prompt, line, s, id));
                     match result {
-                        Ok(None) => (),
-                        Ok(Some(reply)) => self.result(Ok(reply)),
+                        Ok((Change::Add { add, .. }, revision)) => {
+                            self.add(add, true, revision, apply);
+                        }
+                        Ok((command, revision)) => self.result(apply(command, revision)),
                         Err(e) => self.result(Err(e)),
                     }
                 }
@@ -797,19 +828,9 @@ impl Browser {
                     self.result(apply(cmd, 0));
                 }
             }
-            b'y' if matches!(self.page, Page::Preview(..)) => {
-                let Page::Preview(_, add, revision) =
-                    std::mem::replace(&mut self.page, Page::Queue)
-                else {
-                    unreachable!()
-                };
-                self.result(apply(
-                    Change::Add {
-                        add: *add,
-                        preview: false,
-                    },
-                    revision,
-                ));
+            b'y' if let Page::Preview(_, add, revision) = &self.page => {
+                let (add, revision) = (*add.clone(), *revision);
+                self.add(add, false, revision, apply);
             }
             b'q' => return false,
             b'j' | b'k' if matches!(self.page, Page::Queue) => self.adjacent_task(key == b'j'),
@@ -923,6 +944,74 @@ impl Browser {
             }
         }
         true
+    }
+
+    fn add(
+        &mut self,
+        add: crate::app::queue::Add,
+        preview: bool,
+        revision: usize,
+        apply: &mut impl FnMut(Change, usize) -> Result<Reply, Failure>,
+    ) {
+        let change = Change::Add {
+            add: add.clone(),
+            preview,
+        };
+        match apply(change, revision) {
+            Ok(Reply::Reading(intake)) => {
+                self.page = Page::Reading {
+                    intake,
+                    revision,
+                    back: Box::new(std::mem::take(&mut self.page)),
+                };
+                self.scroll = 0;
+                self.message = None;
+            }
+            result => self.added(add, revision, result),
+        }
+    }
+
+    // True when the source has answered and the page has changed.
+    fn receive(&mut self, apply: &mut impl FnMut(Change, usize) -> Result<Reply, Failure>) -> bool {
+        let Page::Reading { intake, .. } = &mut self.page else {
+            return false;
+        };
+        match intake.poll() {
+            Ok(false) => return false,
+            Err(e) => self.result(Err(e.into())),
+            Ok(true) => {
+                let Page::Reading {
+                    intake, revision, ..
+                } = std::mem::replace(&mut self.page, Page::Queue)
+                else {
+                    unreachable!()
+                };
+                let add = intake.add.clone();
+                let result = apply(Change::Import(intake), revision);
+                self.added(add, revision, result);
+            }
+        }
+        true
+    }
+
+    fn added(
+        &mut self,
+        mut add: crate::app::queue::Add,
+        revision: usize,
+        result: Result<Reply, Failure>,
+    ) {
+        if let Ok(Reply::Edited(change)) = &result
+            && let Some(token) = change.confirmation()
+        {
+            add.confirmation = Some(token.into());
+            let text = super::changes::revision(&self.locale, change);
+            self.page = Page::Preview(text, Box::new(add), revision);
+            self.scroll = 0;
+            self.message = None;
+            return;
+        }
+        self.page = Page::Queue;
+        self.result(result);
     }
 
     fn result(&mut self, result: Result<Reply, Failure>) {

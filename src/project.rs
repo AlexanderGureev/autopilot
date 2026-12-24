@@ -1,3 +1,4 @@
+pub(crate) mod external;
 pub(crate) mod files;
 
 use std::fs;

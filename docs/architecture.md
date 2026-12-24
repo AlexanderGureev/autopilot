@@ -58,7 +58,7 @@ CLI/TUI             → locale → message
 | Interfaces | Arguments, keys, confirmations, output | `cli.rs`, `cli/commands.rs`, `cli/watch.rs` |
 | Messages and language | Text for people in English, its wording in another language | `message.rs`, `locale.rs`, `cli/manual.rs`, `../locales/` |
 | Application | The address of a run, the driver process, commands, reading | `app/control.rs`, `app/runs.rs`, `app/reading.rs` |
-| Sources | Files, headers of specs, bindings and the batch of changes | `project/files.rs`, `app/specs.rs`, `app/sources.rs`, `app/queue.rs` |
+| Sources | Files, headers of specs, replies of programs, bindings and the batch of changes | `project/files.rs`, `project/external.rs`, `app/specs.rs`, `app/sources.rs`, `app/queue.rs` |
 | Compiler | Expansion, ports, cycles, the full plan of the queue | `core/compiler.rs`, `core/ports.rs`, `core/queue.rs` |
 | Scheduler | Ready steps and reasons for waiting | `core/scheduler.rs` |
 | Engine | All transitions, reservations, attempts and questions | `core/engine.rs`, `core/engine/` |
@@ -85,6 +85,8 @@ A rule or an adapter returns a `Message`: an English template with named argumen
 | `local` | The canonical root | The directory of the job generation |
 | `git` | The common Git directory and the full name of the local branch | A worktree with a detached HEAD |
 
+An addition goes in three steps, the same for every source, the CLI and the screen. The operator checks the choice and notes the queue, the source and the base. The adapter reads the records while nothing of the queue is open. The import takes the finished snapshot and refuses it if the queue, the source or the base has changed since. A driver polls a slow program between its other work.
+
 The first `add` that writes pins the definitions. A preview and a write use one proposal of the change. Before it is applied the Engine checks the facts again. The position of a job is its priority, for the preparation and for the choice of the next integration. The order of acceptance is not stored. It follows from the journal versions of the accepted outputs.
 
 ### Owners and lifetimes of facts
@@ -106,6 +108,8 @@ The boundary of an external action is the `admit` record. An early approval in p
 `actions` holds the executor, the version of the inputs, the instruction, the outputs and the session. `admit.site` fixes the place of execution and the chosen program. The runtime owns the process groups and the pipes. The evidence that the main program started, the outcome and the stop of the groups are written separately.
 
 If an executor needs a private server, the adapter gives the command, checks the address and prepares the connection. The help, the server and the check of the session count towards the preparation time. When the adapter asks, the application passes the address of the last confirmed turn of the current job generation. The journal stays with the application.
+
+`process/group.rs` alone starts, limits and stops a process group. An attempt adds its directory, marks and receipt. A program of a source needs none of them, `process/capture.rs` only collects its reply, and the guard leads its group.
 
 Before the server is allowed to start, the runtime assigns to the attempt the group of the client and a separate group of the guard with the server. When the attempt ends or the driver dies, the guard closes the stdin of the server and waits for it to exit. To release the reservation both groups have to be confirmed as stopped. During a recovery their absence is checked without sending signals or starting the CLI. This check alone does not confirm the outcome of the main program.
 

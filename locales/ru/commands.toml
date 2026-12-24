@@ -20,13 +20,18 @@ record = """
 Уберите --dry-run для записи. Первый сохраняющий add закрепляет сборку, определения и рабочую среду. Для непустой очереди до старта нужен ap run. Для ручной задачи укажите --workflow и по одному --input name=value на вход. При потере ответа сверьте ap queue. Повтор ручного add создаст ещё одно задание."""
 replacement = """
 Замена
-ap add KEY --replace --dry-run показывает новое поколение того же jobId. После выдачи можно заменить только отказавший файл local после stop и сверки. При data.request откройте ap show Q --run ID. requestCreated отличает новый вопрос от уже открытого. Согласие касается только отзыва старого поколения. Повторите add --replace после согласия до resume. Новые входы проверятся заново."""
+ap add KEY --replace --dry-run показывает новое поколение того же jobId. После выдачи можно заменить только отказавший файл local после stop и сверки. Запись программы заменить нельзя. При data.request откройте ap show Q --run ID. requestCreated отличает новый вопрос от уже открытого. Согласие касается только отзыва старого поколения. Повторите add --replace после согласия до resume. Новые входы проверятся заново."""
 result = """
 Сверка
 В --json сравните data.change.before и data.queue по jobId и generation. Позиция в jobs с единицы задаёт приоритет. В order стоят только принятые задания серии в порядке приёмки. Равные revision означают прежний состав. В change.reused перечислены явные повторные назначения, в change.excluded — пропуски --all с причинами. При change.replacement требуется отзыв."""
 source = """
 Настройка источника
-В [sources.NAME] задайте adapter, directory, workflow и inputs. Поля files и specs — text (UTF-8), file (artifact) и path. Для files path совпадает с ключом, для specs это путь от корня проекта. В local используйте text или file для доступа к содержимому. Для поставки в Git передайте path из закреплённой базы в обязательный шаг подготовки. См. ap get plan --json и ap get examples documents."""
+В [sources.NAME] задайте adapter, workflow, inputs и что-то одно — directory (files, specs) или argv (external). Поля files и specs — text (UTF-8), file (artifact) и path. Для files path совпадает с ключом, для specs это путь от корня проекта. В local используйте text или file для доступа к содержимому. Для поставки в Git передайте path из закреплённой базы в обязательный шаг подготовки. См. ap get plan --json и ap get examples documents."""
+program = """
+Программа как источник
+external запускает argv из корня проекта без оболочки, с пустым stdin и только с PATH и HOME. Каждый available и add запускает её один раз, предпросмотр и подтверждение в watch тоже. Она может обращаться к сети. Она обязана только читать. При успехе программа завершается с кодом 0 и печатает один документ JSON до 8 МиБ
+  {"version":1,"items":[{"key":"Z-101","text":"Fix checkout"},{"key":"A-20","text":"Fix search"}]}
+Поля — key и text. --all сохраняет порядок items. Очередь закрепляет команду, но сам локальный скрипт может измениться. Сроки своих запросов задаёт программа. Её помощники должны оставаться в группе процессов. Не помещайте секреты в TOML, argv и записи. См. ap get examples issues."""
 specs = """
 Спеки
 Между строками +++ задайте format = 1, depends = [] (полные ID) и ownerCriteria = [] (номера проверок владельца). В логе нужны format = 1 и state. При внешней сдаче перенесите неизменную спеку и лог со state = "completed" в соседний archive. См. ap get examples publish. Нужный автору навык укажите в инструкциях. Пример отдельной проверки — ap get examples page."""
@@ -49,7 +54,7 @@ result = """
 ap available --json показывает source, target, provenance и items без тела документа. У записи есть key и references. При проблеме смотрите problem. Если хеш неизвестен, нет revision и для назначенной записи нет changed. Иначе changed отмечает расхождение. Смотрите jobId, workflow и generation при назначении."""
 selection = """
 Выбор записи
-ap available --source NAME читает записи для вычисления SHA-256. Сначала проверьте препятствия и изменения, затем назначения. Для add нужен ключ первого столбца. Для move, remove и --after возьмите jobId из ap queue."""
+ap available --source NAME читает записи для вычисления SHA-256. Для external он запускает программу, она может обращаться к сети. Сначала проверьте препятствия и изменения, затем назначения. Для add нужен ключ первого столбца. Для move, remove и --after возьмите jobId из ap queue."""
 
 [commands.clean]
 preview = "Начните с autopilot history и autopilot clean --dry-run из корня проекта. План охватывает только эту рабочую папку. Список artifacts покажет, какие выходы будут утрачены. Размер материалов в байтах не гарантирует прироста свободного места."

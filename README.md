@@ -33,7 +33,17 @@ export PATH="$HOME/.local/bin:$PATH" &&
 autopilot --version
 ```
 
-Go to [examples/checks](examples/checks). If you only have the CLI, [create the two files in an empty directory](docs/guide.md#first-run).
+Download the examples and run [developer](examples/developer). You need Git and Python 3, but no model.
+
+```sh
+git clone --depth 1 https://github.com/AlexanderGureev/autopilot.git
+cd autopilot/examples/developer
+autopilot run --workflow developer --input prompt=Hello
+```
+
+A screen with the progress opens. The `describe` step works for about five seconds, then the screen closes and `title = "Hello"` stays in the terminal.
+
+Now run two commands in order. Go to [examples/checks](examples/checks) with `cd ../checks`. If you only have the CLI, [create the two files in an empty directory](docs/guide.md#first-run).
 
 ```sh
 autopilot plan --workflow checks
@@ -49,6 +59,7 @@ autopilot status --workflow checks
 | --- | --- |
 | Build your own workflow | [Links, conditions and checks](docs/guide.md#building-a-graph) |
 | Process a directory of files | [Queue and results](docs/guide.md#sources-and-documents) |
+| Take assignments from Jira or another service | [A program as a source](docs/guide.md#a-program-as-a-source) |
 | Get a checked commit | [An example without a model](examples/generate) or [development by spec](docs/guide.md#accepting-a-result) |
 | Answer a question or continue after a failure | [Controlling a run](docs/guide.md#watching-and-continuing) |
 

@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Stand in for the program or the agent that does the work."""
+import json
+import sys
+
+inputs = json.load(sys.stdin)["inputs"]
+with open("note.txt", "w", encoding="utf-8") as note:
+    note.write(f"{inputs['issue']}: {inputs['prompt']}\n")
+
+print(json.dumps({
+    "status": "completed",
+    "message": f"The note for {inputs['issue']} is ready",
+    "outputs": {"note": "note.txt"},
+}))

@@ -30,7 +30,7 @@ pub(super) const OPEN: Key = Key(
 pub(super) const BACK: Key = Key(
     "Esc",
     msg!("Back"),
-    msg!("Go one level up, cancel the input. Also ←"),
+    msg!("Go one level up, cancel the input or the reading of a source. Also ←"),
 );
 pub(super) const LOCATE: Key = Key(
     "g",

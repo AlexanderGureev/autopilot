@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use app::Error;
 use app::control::{self, Host, Registry, workspace};
 use app::runs::{Destination, Entry, Selection, Use};
+use app::sources::{Adapter, Basis, Reader, Reading};
 use cli::{Args, Command, Failure};
 use installation::Invocation;
 
@@ -706,56 +707,73 @@ impl Host for Client {
         ))
     }
 
-    fn inventory(
-        &self,
-        source: &app::Source,
-        target: Option<&app::Target>,
-        first: bool,
-    ) -> Result<app::sources::Inventory, Error> {
-        let adapter =
-            app::sources::Adapter::get(&source.adapter).map_err(|e| Error::project(e.into()))?;
-        (adapter.read)(source, target, first)
+    fn read_source(&self, basis: &Basis) -> Result<Reading, Error> {
+        let adapter = Adapter::get(&basis.source.adapter).map_err(|e| Error::project(e.into()))?;
+        match (&adapter.reader, &basis.source.location) {
+            (Reader::Directory { read, .. }, app::Location::Directory(dir)) => {
+                read(dir, basis).map(Reading::Ready)
+            }
+            (Reader::Program(read), app::Location::Argv(argv)) => {
+                read(&basis.name, argv, &|program, args| {
+                    // The guardian of the program is this very build.
+                    let own = match &self.invocation {
+                        Invocation::Managed(binary) => binary.executable()?.to_owned(),
+                        Invocation::Local(_) => std::env::current_exe()?,
+                    };
+                    let capture = process::capture::Capture::start(&own, program, args)?;
+                    Ok(Box::new(capture))
+                })
+            }
+            (_, location) => Err(Error::project(
+                format!("unexpected {}", location.field()).into(),
+            )),
+        }
     }
 }
 
-impl app::sources::Adapter {
+impl Adapter {
     pub const ALL: &[Self] = &[
         Self {
             name: "files",
-            protected: None,
             fields: &[("text", "string"), ("file", "artifact"), ("path", "string")],
-            read: |source, _, _| {
-                project::files::read(source, &storage::directory().map_err(Error::Storage)?)
+            reader: Reader::Directory {
+                protected: None,
+                read: |dir, basis| {
+                    let store = storage::directory().map_err(Error::Storage)?;
+                    project::files::read(dir, &basis.source, &store)
+                },
             },
         },
         Self {
             name: "specs",
-            protected: Some(app::specs::folders),
             fields: &[("text", "string"), ("file", "artifact"), ("path", "string")],
-            read: |source, target, first| {
-                let dir = &source.directory;
-                let [_, archive, _] = app::specs::folders(dir);
-                let dirs = [dir.as_str(), archive.as_str()];
-                let root = std::path::Path::new(".");
-                let mut dirty = app::Names::new();
-                let docs = if let Some(target) = target {
-                    let docs = git::documents(root, &target.base, &dirs).map_err(Error::Git)?;
-                    if first {
-                        dirty = git::uncommitted(root, &docs, &dirs).map_err(Error::Git)?;
-                    }
-                    docs.content
-                } else {
-                    let store = storage::directory().map_err(Error::Storage)?;
-                    app::materials::documents(root, &dirs, Some(&store), |_| true)
-                        .map_err(|e| Error::Request(e.into()))?
-                };
-                Ok(app::specs::read(
-                    dir,
-                    &docs,
-                    &dirty,
-                    target.map(|t| t.base.as_str()),
-                ))
+            reader: Reader::Directory {
+                protected: Some(app::specs::folders),
+                read: |dir, basis| {
+                    let [_, archive, _] = app::specs::folders(dir);
+                    let dirs = [dir, archive.as_str()];
+                    let root = std::path::Path::new(".");
+                    let mut dirty = app::Names::new();
+                    let docs = if let Some(target) = &basis.target {
+                        let docs = git::documents(root, &target.base, &dirs).map_err(Error::Git)?;
+                        if basis.queue.is_none() {
+                            dirty = git::uncommitted(root, &docs, &dirs).map_err(Error::Git)?;
+                        }
+                        docs.content
+                    } else {
+                        let store = storage::directory().map_err(Error::Storage)?;
+                        app::materials::documents(root, &dirs, Some(&store), |_| true)
+                            .map_err(|e| Error::Request(e.into()))?
+                    };
+                    let base = basis.target.as_ref().map(|t| t.base.as_str());
+                    Ok(app::specs::read(dir, &docs, &dirty, base))
+                },
             },
+        },
+        Self {
+            name: "external",
+            fields: &[("key", "string"), ("text", "string")],
+            reader: Reader::Program(project::external::read),
         },
     ];
 }

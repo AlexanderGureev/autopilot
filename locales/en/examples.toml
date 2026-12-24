@@ -91,6 +91,20 @@ The generation of J3 changes, its workflow and its dependency on J1 stay. Copy t
 purpose = "Files from inbox and a saved output document, without Git or models"
 instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean."
 
+[issues]
+purpose = "Assignments from a program that reads a tracker, without files in between"
+instructions = """
+Save the files with their paths in an empty directory. You need /bin/sh, and for the run Python 3.
+  chmod +x bin/read-issues bin/write-note
+  ./bin/read-issues ready
+  ap available
+  ap add --all --dry-run
+The program prints its records in the order of their priority. Z-101 becomes J1 and A-20 becomes J2. available and every add start the program again, a preview too.
+  ap add --all
+  ap run
+  ap inspect J1
+From here on the jobs use the saved text, the tracker is not needed. To connect your own service change only bin/read-issues. Keep passwords out of the TOML, the arguments and the records."""
+
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"
 instructions = """

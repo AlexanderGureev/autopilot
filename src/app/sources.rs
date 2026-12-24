@@ -1,6 +1,7 @@
 use super::{
-    Binding, Catalog, Document, Edition, Error, Map, Names, Proof, Source, Target, Values,
+    Binding, Catalog, Document, Edition, Error, Location, Map, Names, Proof, Source, Target, Values,
 };
+use crate::core::input_size;
 use crate::message::{Message, msg};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -16,11 +17,102 @@ pub(crate) struct Documents {
 pub(crate) struct Adapter {
     pub name: &'static str,
     pub fields: &'static [(&'static str, &'static str)],
-    pub protected: Option<fn(&str) -> [String; 3]>,
-    pub read: fn(&Source, Option<&Target>, bool) -> Result<Inventory, Error>,
+    pub reader: Reader,
+}
+
+// The two kinds of sources. Each one takes its own location in the project.
+pub(crate) enum Reader {
+    Directory {
+        protected: Option<fn(&str) -> [String; 3]>,
+        read: fn(&str, &Basis) -> Result<Inventory, Error>,
+    },
+    Program(fn(&str, &[String], Start<'_>) -> Result<Reading, Error>),
+}
+
+pub(crate) type Start<'a> = &'a dyn Fn(&str, &[String]) -> std::io::Result<Box<dyn Program>>;
+
+// A program that writes one reply. Dropping it stops everything it started.
+pub(crate) trait Program {
+    // The complete output of a successful program. Never waits.
+    fn poll(&mut self) -> Result<Option<Vec<u8>>, Error>;
+    // Sleep until another poll makes sense. A stop signal is an error.
+    fn wait(&mut self) -> Result<(), Error>;
+}
+
+// What a source is read for. The import refuses a queue that has moved on.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Basis {
+    pub name: String,
+    pub source: Source,
+    pub target: Option<Target>,
+    // The ID and the revision of an open queue, nothing for a new one.
+    pub queue: Option<(String, usize)>,
+}
+
+pub(crate) enum Reading {
+    Running {
+        name: String,
+        program: Box<dyn Program>,
+        parse: fn(&str, &[u8]) -> Result<Inventory, String>,
+    },
+    Ready(Inventory),
+}
+
+impl Reading {
+    // True once the records are here. Never waits.
+    pub fn poll(&mut self) -> Result<bool, Error> {
+        if let Self::Running {
+            name,
+            program,
+            parse,
+        } = self
+        {
+            let Some(reply) = program.poll().map_err(|e| e.within(name))? else {
+                return Ok(false);
+            };
+            let items = parse(name, &reply).map_err(|reason| {
+                Error::Runtime(msg!("Invalid reply of the program: {reason}", reason)).within(name)
+            })?;
+            *self = Self::Ready(items);
+        }
+        Ok(true)
+    }
+
+    pub fn finish(mut self) -> Result<Inventory, Error> {
+        loop {
+            self.poll()?;
+            match &mut self {
+                Self::Running { name, program, .. } => {
+                    program.wait().map_err(|e| e.within(name))?;
+                }
+                Self::Ready(items) => return Ok(std::mem::take(items)),
+            }
+        }
+    }
+}
+
+// Complete records and the state they belong to.
+pub(crate) struct Snapshot {
+    pub basis: Basis,
+    pub items: Inventory,
 }
 
 impl Adapter {
+    pub fn protected(&self) -> Option<fn(&str) -> [String; 3]> {
+        match self.reader {
+            Reader::Directory { protected, .. } => protected,
+            Reader::Program(_) => None,
+        }
+    }
+
+    // The field of [sources.NAME] that only this kind of source has.
+    pub fn location(&self) -> &'static str {
+        match self.reader {
+            Reader::Directory { .. } => "directory",
+            Reader::Program(_) => "argv",
+        }
+    }
+
     pub fn get(name: &str) -> Result<&'static Self, String> {
         Self::ALL
             .iter()
@@ -31,6 +123,8 @@ impl Adapter {
 
 #[derive(Default, Clone)]
 pub(crate) struct Record {
+    // The place in the reply of the source. Equal places go by key.
+    pub place: usize,
     pub revision: String,
     pub fields: Values,
     pub references: Names,
@@ -114,12 +208,22 @@ impl Source {
 }
 
 impl Inventory {
-    fn validate(&self, source: &Source, target: Option<&Target>) -> Result<(), String> {
+    // Every view and every choice goes through the records in this order.
+    pub fn ordered(&self) -> Vec<(&String, &Record)> {
+        let mut items: Vec<_> = self.items.iter().collect();
+        items.sort_by_key(|(_, item)| item.place);
+        items
+    }
+
+    fn validate(&self, name: &str, source: &Source, target: Option<&Target>) -> Result<(), String> {
         let adapter = Adapter::get(&source.adapter)?;
-        let managed = adapter.protected.is_some();
-        let provenance = match target {
-            Some(t) if managed => format!("git:{}", t.base),
-            _ => format!("project:{}", source.directory),
+        let managed = adapter.protected().is_some();
+        let (provenance, directory) = match (&source.location, target) {
+            (Location::Argv(_), _) => (format!("external:{name}"), None),
+            (Location::Directory(dir), Some(t)) if managed => {
+                (format!("git:{}", t.base), Some(dir))
+            }
+            (Location::Directory(dir), _) => (format!("project:{dir}"), Some(dir)),
         };
         if self.provenance != provenance {
             return Err(format!("expected source {provenance}"));
@@ -131,11 +235,17 @@ impl Inventory {
             if managed != item.edition.is_some() {
                 return Err(format!("{key}: missing or unexpected assignment"));
             }
+            let Some(directory) = directory else {
+                if item.document.is_some() {
+                    return Err(format!("{key}: unexpected document"));
+                }
+                continue;
+            };
             if let Some(file) = &item.document
                 && (key.contains('/')
                     || matches!(key.as_str(), "." | "..")
                     || !managed
-                        && (file.path != format!("{}/{key}", source.directory)
+                        && (file.path != format!("{directory}/{key}")
                             || item.fields.get("path").is_some_and(|v| v != key))
                     || item.fields.get("file").is_some_and(|v| v != &file.path)
                     || item.fields.get("text").is_some_and(|v| {
@@ -154,7 +264,7 @@ impl Inventory {
                     || edition
                         .path
                         .rsplit_once('/')
-                        .is_none_or(|(dir, _)| dir != source.directory)
+                        .is_none_or(|(dir, _)| dir != directory)
                     || item.document.as_ref().is_none_or(|d| {
                         d.path != edition.path || d.size != edition.text.len() as u64
                     })
@@ -204,12 +314,7 @@ impl Inventory {
         workflow: &str,
     ) -> Result<(), Message> {
         let source = &catalog.config.sources[name];
-        self.validate(source, queue.target.as_ref())?;
-        if workflow != source.workflow {
-            catalog
-                .check_bindings(source, workflow)
-                .map_err(|e| e.within(format!("{} → {workflow}", source.workflow)))?;
-        }
+        self.validate(name, source, queue.target.as_ref())?;
 
         let fields = source.fields();
         let inputs = &catalog.workflow(workflow)?.contract.inputs;
@@ -226,7 +331,12 @@ impl Inventory {
                 if schema.artifact() && item.document.as_ref().is_none_or(|d| value != &d.path) {
                     return Some(format!("input.{port} requires verified bytes"));
                 }
-                schema.validate(value).err().map(|e| {
+                let mut check = schema.validate(value);
+                if !schema.artifact() {
+                    let file = item.document.is_some();
+                    check = check.and_then(|()| input_size(value, file).map(|_| ()));
+                }
+                check.err().map(|e| {
                     let route = if workflow == source.workflow {
                         workflow.to_owned()
                     } else {
@@ -313,8 +423,8 @@ impl Inventory {
 
     pub fn summary(&self, name: &str, queue: &super::Queue) -> Available {
         let items = self
-            .items
-            .iter()
+            .ordered()
+            .into_iter()
             .map(|(key, item)| {
                 let job = queue.producer(name, key);
                 let revision = (!item.revision.is_empty()).then_some(&item.revision);
@@ -361,19 +471,32 @@ impl Catalog {
         for (name, source) in &self.config.sources {
             let context = |e| format!("autopilot.toml sources.{name}: {e}");
             let adapter = Adapter::get(&source.adapter).map_err(context)?;
-            if name.is_empty()
-                || source.directory.split('/').any(|s| {
+            if name.is_empty() {
+                return Err(context("expected source name".into()));
+            }
+            if source.location.field() != adapter.location() {
+                return Err(context(format!(
+                    "{}: adapter {} requires {}",
+                    source.location.field(),
+                    adapter.name,
+                    adapter.location()
+                )));
+            }
+            if let Location::Directory(dir) = &source.location
+                && dir.split('/').any(|s| {
                     matches!(s, "" | ".." | ".")
                         || s.eq_ignore_ascii_case(".git")
                         || s.contains('\0')
                 })
             {
                 return Err(context(
-                    "expected name and relative directory under project root".into(),
+                    "directory: expected relative directory under project root".into(),
                 ));
             }
-            if let Some(protected) = adapter.protected {
-                for dir in protected(&source.directory) {
+            if let (Some(protected), Location::Directory(dir)) =
+                (adapter.protected(), &source.location)
+            {
+                for dir in protected(dir) {
                     if let Some(other) = self.protected.iter().find(|other| {
                         std::path::Path::new(&dir).starts_with(other)
                             || std::path::Path::new(other).starts_with(&dir)
@@ -436,7 +559,9 @@ impl Catalog {
                 Binding::Literal { .. } if schema.artifact() => {
                     Err("artifact requires a verified file field".into())
                 }
-                Binding::Literal { value } => schema.validate(value),
+                Binding::Literal { value } => schema
+                    .validate(value)
+                    .and_then(|()| input_size(value, false).map(|_| ())),
             };
             check.map_err(|e| format!("{workflow} input.{name}: {e}"))?;
         }

@@ -313,13 +313,75 @@ fn check_json(value: &toml::Value, path: &str) -> Result<(), String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(try_from = "SourceFields")]
 pub(crate) struct Source {
     pub adapter: String,
-    pub directory: String,
+    #[serde(flatten)]
+    pub location: Location,
     pub workflow: String,
-    #[serde(default)]
     pub inputs: Map<Binding>,
+}
+
+// Where the records come from. The adapter decides which of the two it reads.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Location {
+    Directory(String),
+    Argv(Vec<String>),
+}
+
+impl Location {
+    pub fn field(&self) -> &'static str {
+        match self {
+            Self::Directory(_) => "directory",
+            Self::Argv(_) => "argv",
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Source", extend("oneOf" = [{"required":["directory"]},{"required":["argv"]}]))]
+struct SourceFields {
+    adapter: String,
+    #[schemars(extend("type" = "string"))]
+    directory: Option<String>,
+    #[schemars(length(min = 1), extend("type" = "array",
+        "items" = {"type":"string","pattern":r"^[^\x00]*$"},
+        "prefixItems" = [{"type":"string","pattern":r"^[^\x00]+$"}]))]
+    argv: Option<Vec<String>>,
+    workflow: String,
+    #[serde(default)]
+    inputs: Map<Binding>,
+}
+
+impl TryFrom<SourceFields> for Source {
+    type Error = String;
+
+    fn try_from(fields: SourceFields) -> Result<Self, String> {
+        let location = match (fields.directory, fields.argv) {
+            (Some(directory), None) => Location::Directory(directory),
+            (None, Some(argv)) => {
+                check_argv(&argv).map_err(|e| format!("argv: {e}"))?;
+                Location::Argv(argv)
+            }
+            (Some(_), Some(_)) => return Err("directory excludes argv".into()),
+            (None, None) => return Err("expected directory or argv".into()),
+        };
+        Ok(Self {
+            adapter: fields.adapter,
+            location,
+            workflow: fields.workflow,
+            inputs: fields.inputs,
+        })
+    }
+}
+
+pub(super) fn check_argv(argv: &[String]) -> Result<(), String> {
+    if argv.first().is_none_or(String::is_empty) || argv.iter().any(|arg| arg.contains('\0')) {
+        return Err("expected nonempty argv without NUL".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

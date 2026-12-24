@@ -9,7 +9,10 @@ use serde::Serialize;
 use super::runs::{self, Destination, Entry, Route, Selection, Use};
 use super::{
     Answer, Build, Catalog, Edit, Error, Event, Journal, Map, Monitor, Plan, Queue, Recovery,
-    Runtime, Session, Storage, Target, activity::Open, queue::Add, sources::Inventory,
+    Runtime, Session, Storage, Target,
+    activity::Open,
+    queue::Add,
+    sources::{Basis, Inventory, Reading, Snapshot},
     view::AnswerResult,
 };
 
@@ -102,12 +105,8 @@ pub(crate) trait Host {
 
     fn scope(&self, root: &str) -> Result<Target, Error>;
 
-    fn inventory(
-        &self,
-        source: &super::Source,
-        target: Option<&Target>,
-        first: bool,
-    ) -> Result<Inventory, Error>;
+    // Begin to read a source. Nothing of the queue is open meanwhile.
+    fn read_source(&self, basis: &Basis) -> Result<Reading, Error>;
 }
 
 pub(crate) fn authorize(executor: bool) -> Result<(), Error> {
@@ -152,6 +151,8 @@ pub(crate) enum Change {
         add: Add,
         preview: bool,
     },
+    // The same addition with its records on the way or already here.
+    Import(Box<Intake>),
     Move {
         key: String,
         before: Option<String>,
@@ -160,6 +161,26 @@ pub(crate) enum Change {
         key: String,
         abandon: bool,
     },
+}
+
+// An addition between the choice of its source and the change of the queue.
+// Dropping it cancels the reading. Nothing has been written by then.
+pub(crate) struct Intake {
+    pub add: Add,
+    pub preview: bool,
+    source: Option<(Basis, Reading)>,
+}
+
+impl Intake {
+    pub fn source(&self) -> &str {
+        self.source.as_ref().map_or("", |(basis, _)| &basis.name)
+    }
+
+    pub fn poll(&mut self) -> Result<bool, Error> {
+        self.source
+            .as_mut()
+            .map_or(Ok(true), |(_, reading)| reading.poll())
+    }
 }
 
 pub(crate) enum Request {
@@ -183,8 +204,12 @@ enum Task {
     Plan,
     Run,
     Queue,
-    Available(Option<String>),
-    Change(Change),
+    Add {
+        add: Add,
+        preview: bool,
+        snapshot: Option<Box<Snapshot>>,
+    },
+    Edit(Change),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -288,6 +313,8 @@ pub(crate) enum Reply {
     Question(Box<super::view::QuestionView>),
     Queue(Box<super::view::QueueView>),
     Available(super::sources::Available),
+    // Only for a control inside a driver or an observer, which has to poll.
+    Reading(Box<Intake>),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -428,6 +455,49 @@ struct Selected {
     previous: Option<String>,
 }
 
+// An open queue or the draft of a new one, with the definitions it uses.
+struct Place<D> {
+    db: D,
+    id: String,
+    session: Session,
+    catalog: Catalog,
+    previous: Option<String>,
+    root: String,
+    target: Option<Target>,
+}
+
+impl<D> Place<D> {
+    fn basis(&self, name: &str) -> Option<Basis> {
+        let q = self.session.plan.queue.as_ref()?;
+        let saved = !self.session.history.is_empty();
+        Some(Basis {
+            name: name.into(),
+            source: self.catalog.config.sources.get(name)?.clone(),
+            target: q.target.clone(),
+            queue: saved.then(|| (self.id.clone(), q.revision)),
+        })
+    }
+}
+
+fn moved() -> Error {
+    Error::Conflict(msg!(
+        "The queue, the source or its base has changed during the reading"
+    ))
+}
+
+fn refused(error: Error, confirming: bool) -> Error {
+    match error {
+        Error::Request(_) | Error::Project(_) | Error::Io(_) if confirming => Error::Conflict(
+            msg!("The inputs have changed. Check the queue and repeat the preview."),
+        ),
+        Error::Conflict(reason) => Error::Conflict(msg!(
+            "{reason}. Check the queue and the proposed change again.",
+            reason
+        )),
+        other => other,
+    }
+}
+
 pub(crate) struct Reader<D> {
     pub(super) db: D,
     pub id: String,
@@ -498,6 +568,7 @@ impl<H: Host> Operator<'_, H> {
         incoming: Option<Destination>,
         request: Selection,
         usage: Use,
+        read: Option<&Basis>,
     ) -> Result<Selected, Error> {
         let transferred = incoming.is_some();
         let by_id = matches!(request, Selection::Id(_));
@@ -536,6 +607,11 @@ impl<H: Host> Operator<'_, H> {
         if self.observed.is_some_and(|(id, _)| id != a.id) {
             return Err(Error::Conflict(msg!("The selected run has changed")));
         }
+        // A finished reading belongs to one queue. Never look for another
+        // owner now, it would start the program of the source again.
+        if read.is_some_and(|b| b.queue.as_ref().is_none_or(|(id, _)| id != &a.id)) {
+            return Err(moved());
+        }
         *self.run_id = Some(a.id.clone());
         if !matches!(usage, Use::Read | Use::Preview) {
             self.check_workspace(&a.workspace)?;
@@ -564,7 +640,10 @@ impl<H: Host> Operator<'_, H> {
                 .retained(&a.id, &session)
                 .map_err(Error::Storage)?;
         }
-        if !by_id && let Some(q) = &session.plan.queue {
+        if !by_id
+            && read.is_none()
+            && let Some(q) = &session.plan.queue
+        {
             let changed = match self.host.sources() {
                 Ok(current) => current != q.catalog,
                 Err(e) => {
@@ -649,7 +728,7 @@ impl<H: Host> Operator<'_, H> {
                 Selection::Project(root, git)
             }
         };
-        let selected = self.route(&mut db, incoming, request, usage)?;
+        let selected = self.route(&mut db, incoming, request, usage, None)?;
         Ok(selected
             .current
             .map(|(id, session)| Reader { db, id, session }))
@@ -765,22 +844,19 @@ impl<H: Host> Operator<'_, H> {
                 let result = session.answer_result(live, &request);
                 return Ok(Reply::Answer(request, result));
             }
-            edit => {
-                let confirming = matches!(&edit, Change::Add{add,..} if add.confirmation.is_some());
+            Change::Add { add, preview } => {
+                let mut intake = self.begin(add, preview)?;
+                // An embedded control returns to the driver's own loop.
+                if self.observed.is_some() && !intake.poll()? {
+                    return Ok(Reply::Reading(Box::new(intake)));
+                }
+                return self.import(intake, notify);
+            }
+            Change::Import(intake) => return self.import(*intake, notify),
+            edit @ (Change::Move { .. } | Change::Remove { .. }) => {
                 return self
-                    .queue(Task::Change(edit), |_, _| Monitor::Batch, notify)
-                    .map_err(|e| match e {
-                        Error::Request(_) | Error::Project(_) | Error::Io(_) if confirming => {
-                            Error::Conflict(msg!(
-                                "The inputs have changed. Check the queue and repeat the preview."
-                            ))
-                        }
-                        Error::Conflict(reason) => Error::Conflict(msg!(
-                            "{reason}. Check the queue and the proposed change again.",
-                            reason
-                        )),
-                        other => other,
-                    });
+                    .queue(Task::Edit(edit), |_, _| Monitor::Batch, notify)
+                    .map_err(|e| refused(e, false));
             }
         };
 
@@ -967,7 +1043,12 @@ impl<H: Host> Operator<'_, H> {
             Request::Change { run, change } => return self.change(run, change, observe, notify),
             Request::Queue => return self.queue(Task::Queue, observe, notify),
             Request::Available(source) => {
-                return self.queue(Task::Available(source), observe, notify);
+                let every = Add {
+                    source,
+                    all: true,
+                    ..Default::default()
+                };
+                return self.available(&every);
             }
             Request::Run { workflow: None, .. } => return self.queue(Task::Run, observe, notify),
             Request::Plan { workflow: None, .. } => return self.queue(Task::Plan, observe, notify),
@@ -998,6 +1079,7 @@ impl<H: Host> Operator<'_, H> {
             incoming,
             Selection::Direct(root.clone(), name.clone()),
             Use::Create,
+            None,
         )?;
         let plan = compile(root)?;
         if let Some((id, mut session)) = selected.current {
@@ -1016,39 +1098,84 @@ impl<H: Host> Operator<'_, H> {
         self.start(&mut db, &id, session, observe)
     }
 
-    fn queue(
-        &mut self,
-        task: Task,
-        observe: impl FnMut(&str, &Session) -> Monitor,
-        notify: impl FnOnce(),
-    ) -> Result<Reply, Error> {
-        if let Task::Change(Change::Add { add, .. }) = &task
-            && add.replace
-            && add.keys.len() != 1
-        {
+    // Everything that needs no records is checked here. The access to the
+    // queue ends before the source is read, so a slow one blocks nobody.
+    fn basis(&mut self, add: &Add, usage: Use) -> Result<(Basis, Session, Catalog), Error> {
+        let place = self.enter(usage, None)?;
+        let (name, ..) = place.catalog.selection(add).map_err(Error::Request)?;
+        let basis = place.basis(name).expect("selected source");
+        Ok((basis, place.session, place.catalog))
+    }
+
+    // A listing writes nothing. It compares the records with the queue as it
+    // was when the reading began, a later edit is no reason to refuse it.
+    fn available(&mut self, every: &Add) -> Result<Reply, Error> {
+        let (basis, session, catalog) = self.basis(every, Use::Preview)?;
+        let mut items = self.host.read_source(&basis)?.finish()?;
+        let q = session.plan.queue.as_ref().unwrap();
+        items
+            .diagnose(q, &basis.name, &catalog, &basis.source.workflow)
+            .map_err(Error::Request)?;
+        Ok(Reply::Available(items.summary(&basis.name, q)))
+    }
+
+    fn begin(&mut self, add: Add, preview: bool) -> Result<Intake, Error> {
+        if add.replace && add.keys.len() != 1 {
             return Err(Error::Request(msg!(
                 "--replace takes exactly one key. Use ap add KEY --replace"
             )));
         }
-        let usage = match task {
-            Task::Run => Use::Start,
-            Task::Change(Change::Add { preview: true, .. }) | Task::Plan | Task::Available(_) => {
-                Use::Preview
-            }
-            Task::Change(Change::Add { .. }) => Use::Create,
-            Task::Change(_) => Use::Edit,
-            Task::Queue => Use::Read,
+        let confirming = add.confirmation.is_some();
+        let source = if add.manual() {
+            None
+        } else {
+            let usage = if preview { Use::Preview } else { Use::Create };
+            let (basis, ..) = self
+                .basis(&add, usage)
+                .map_err(|e| refused(e, confirming))?;
+            let reading = self.host.read_source(&basis).map_err(|e| match e {
+                Error::Request(_) => refused(e, confirming),
+                other => other,
+            })?;
+            Some((basis, reading))
         };
+        Ok(Intake {
+            add,
+            preview,
+            source,
+        })
+    }
+
+    fn import(&mut self, intake: Intake, notify: impl FnOnce()) -> Result<Reply, Error> {
+        let Intake {
+            add,
+            preview,
+            source,
+        } = intake;
+        let confirming = add.confirmation.is_some();
+        let snapshot = match source {
+            Some((basis, reading)) => Some(Box::new(Snapshot {
+                basis,
+                items: reading.finish()?,
+            })),
+            None => None,
+        };
+        let task = Task::Add {
+            add,
+            preview,
+            snapshot,
+        };
+        self.queue(task, |_, _| Monitor::Batch, notify)
+            .map_err(|e| refused(e, confirming))
+    }
+
+    fn enter(&mut self, usage: Use, read: Option<&Basis>) -> Result<Place<H::Database>, Error> {
         let root = self.host.workspace()?;
         let (mut db, incoming) = self.open(usage)?;
         let target = self.target(&root)?;
-        let selected = self.route(
-            &mut db,
-            incoming,
-            Selection::Queue(root.clone(), target.clone()),
-            usage,
-        )?;
-        let (id, mut session, catalog) = if let Some((id, s)) = selected.current {
+        let request = Selection::Queue(root.clone(), target.clone());
+        let selected = self.route(&mut db, incoming, request, usage, read)?;
+        let (id, session, catalog) = if let Some((id, s)) = selected.current {
             let frozen = &s.plan.queue.as_ref().unwrap().catalog;
             let catalog = Catalog::read(&frozen.project, &frozen.workflows)
                 .map_err(|e| Error::Storage(e.into()))?;
@@ -1058,23 +1185,56 @@ impl<H: Host> Operator<'_, H> {
             let s = Session::new(Plan::empty(root.clone(), target.clone(), &current));
             (new_id()?, s, current)
         };
+        let place = Place {
+            db,
+            id,
+            session,
+            catalog,
+            previous: selected.previous,
+            root,
+            target,
+        };
+        if let Some(basis) = read
+            && place.basis(&basis.name).as_ref() != Some(basis)
+        {
+            return Err(moved());
+        }
+        Ok(place)
+    }
+
+    fn queue(
+        &mut self,
+        task: Task,
+        observe: impl FnMut(&str, &Session) -> Monitor,
+        notify: impl FnOnce(),
+    ) -> Result<Reply, Error> {
+        let usage = match task {
+            Task::Run => Use::Start,
+            Task::Add { preview: true, .. } | Task::Plan => Use::Preview,
+            Task::Add { .. } => Use::Create,
+            Task::Edit(_) => Use::Edit,
+            Task::Queue => Use::Read,
+        };
+        let read = match &task {
+            Task::Add { snapshot, .. } => snapshot.as_ref().map(|s| &s.basis),
+            _ => None,
+        };
+        let Place {
+            mut db,
+            id,
+            mut session,
+            catalog,
+            previous,
+            root,
+            target,
+        } = self.enter(usage, read)?;
 
         let q = session.plan.queue.as_ref().unwrap();
-        let inventory = |name: Option<&str>| {
-            let (name, source) = catalog.source(name).map_err(|e| Error::Request(e.into()))?;
-            let items =
-                self.host
-                    .inventory(source, q.target.as_ref(), session.history.is_empty())?;
-            Ok::<_, Error>((name, items))
-        };
-        let change = match task {
-            Task::Available(source) => {
-                let (name, mut items) = inventory(source.as_deref())?;
-                items
-                    .diagnose(q, name, &catalog, &catalog.config.sources[name].workflow)
-                    .map_err(Error::Request)?;
-                return Ok(Reply::Available(items.summary(name, q)));
-            }
+        let adding = matches!(task, Task::Add { .. });
+        let mut excluded = Map::new();
+        let mut confirmation = None;
+        let mut inventory_version = None;
+        let (edit, mut selection) = match task {
             Task::Queue => {
                 let live = !session.history.is_empty()
                     && db.refresh(&id, &mut session).map_err(Error::Storage)?;
@@ -1089,28 +1249,25 @@ impl<H: Host> Operator<'_, H> {
                 }
                 return self.start(&mut db, &id, session, observe);
             }
-            Task::Change(change) => change,
-        };
-
-        let adding = matches!(change, Change::Add { .. });
-        let mut excluded = Map::new();
-        let mut confirmation = None;
-        let mut inventory_version = None;
-        let (edit, mut selection) = match change {
-            Change::Add { mut add, .. } => {
+            Task::Add {
+                mut add, snapshot, ..
+            } => {
                 confirmation = add.confirmation.take();
-                let (listing, mut items) = if add.keys.is_empty() && !add.all {
-                    (None, Inventory::default())
-                } else {
-                    let (name, items) = inventory(add.source.as_deref())?;
-                    (add.all.then_some(name), items)
-                };
+                let (name, mut items) = snapshot.map_or_else(
+                    || (String::new(), Inventory::default()),
+                    |s| (s.basis.name, s.items),
+                );
+                let listing = add.all.then_some(name.as_str());
                 let selected = session
                     .select(&catalog, &mut items, add)
                     .map_err(Error::Request)?;
                 if let Some(name) = listing {
                     if usage == Use::Preview || confirmation.is_some() {
-                        inventory_version = Some(items.summary(name, q));
+                        // The plan holds the order of the new records. That of
+                        // the others is not a part of the proposal.
+                        let mut version = items.summary(name, q);
+                        version.items.sort_by(|a, b| a.key.cmp(&b.key));
+                        inventory_version = Some(version);
                     }
                     excluded = items
                         .items
@@ -1127,21 +1284,21 @@ impl<H: Host> Operator<'_, H> {
                     },
                 )
             }
-            Change::Move { key, before } => (
+            Task::Edit(Change::Move { key, before }) => (
                 Edit::Move {
                     key: key.clone(),
                     before,
                 },
                 Subject::Job { job_id: key },
             ),
-            Change::Remove { key, abandon } => (
+            Task::Edit(Change::Remove { key, abandon }) => (
                 Edit::Remove {
                     key: key.clone(),
                     abandon,
                 },
                 Subject::Job { job_id: key },
             ),
-            _ => unreachable!(),
+            Task::Edit(_) => unreachable!(),
         };
         let mut proposal = session
             .plan
@@ -1226,7 +1383,7 @@ impl<H: Host> Operator<'_, H> {
         }
         if changed {
             if session.history.is_empty() {
-                self.create(&mut db, &id, &mut session, selected.previous)?;
+                self.create(&mut db, &id, &mut session, previous)?;
             }
 
             // Keep the version used to compile the proposal until the CAS.

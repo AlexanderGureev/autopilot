@@ -13,7 +13,7 @@ use crate::app::{
     activity::Open,
     control::{Change, Host, Operator, Registry, Reply, Request},
     runs::{Address, Destination, Entry, Selection, Use},
-    sources::Inventory,
+    sources::{Basis, Inventory, Reading},
 };
 
 const ID: &str = "simulation";
@@ -27,6 +27,8 @@ struct Client<'a> {
     executor: bool,
     live: bool,
     inventory: Option<&'a Inventory>,
+    // What another client does while this one reads its source.
+    meanwhile: Option<&'a dyn Fn() -> Change>,
 }
 
 impl<'a> Client<'a> {
@@ -39,6 +41,7 @@ impl<'a> Client<'a> {
             executor: false,
             live: false,
             inventory: None,
+            meanwhile: None,
         }
     }
 
@@ -651,16 +654,70 @@ impl Host for Client<'_> {
         Ok(())
     }
 
-    fn inventory(
-        &self,
-        _: &crate::app::Source,
-        _: Option<&Target>,
-        _: bool,
-    ) -> Result<Inventory, Error> {
+    fn read_source(&self, _: &Basis) -> Result<Reading, Error> {
+        if let Some(change) = self.meanwhile {
+            let peer = Self {
+                meanwhile: None,
+                ..*self
+            };
+            peer.change(None, change())?;
+        }
         self.inventory
             .cloned()
+            .map(Reading::Ready)
             .ok_or_else(|| Error::Request("unexpected inventory".into()))
     }
+}
+
+// The run may go on while a source is read. The queue may not change.
+pub(super) fn meanwhile(
+    session: &Session,
+    items: &Inventory,
+    add: &crate::app::queue::Add,
+    waiting: &str,
+) -> Result<(), Message> {
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let edits: [(&dyn Fn() -> Change, bool); 2] = [
+        (&|| Change::Pause, true),
+        (
+            &|| Change::Remove {
+                key: waiting.into(),
+                abandon: false,
+            },
+            false,
+        ),
+    ];
+    for (edit, accepted) in edits {
+        let store = RefCell::new(Memory::snapshot(session));
+        let client = Client {
+            inventory: Some(items),
+            live: true,
+            meanwhile: Some(edit),
+            ..Client::new(&store, &build, &session.plan)
+        };
+        let result = client.change(
+            None,
+            Change::Add {
+                add: add.clone(),
+                // A write to a started queue looks for its programs in PATH.
+                preview: accepted,
+            },
+        );
+        let written = store.borrow().records.len() - session.history.len();
+        let expected = match &result {
+            Ok(Reply::Edited(_)) => accepted,
+            Err(Error::Conflict(_)) => !accepted,
+            _ => false,
+        };
+        if !expected || written != 1 {
+            let reason = result.err().map(Message::from).unwrap_or_default();
+            return Err(reason.within(format!("{written} records after a slow reading")));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn confirm(
