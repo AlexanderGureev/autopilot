@@ -148,6 +148,28 @@ pub(super) fn retry(locale: &Locale, policy: &crate::app::RetryPolicy) -> String
     format!("{limit} · {delay} · {causes} · {risk}")
 }
 
+// How deliveries enter the result and where audits stop the next ones.
+pub(super) fn acceptance(locale: &Locale, q: &Queue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !q.chains.is_empty() {
+        let accepted = tr!(locale, "Acceptance into the run result");
+        let rule = tr!(locale, "one job at a time, the first ready by priority");
+        let jobs = q.jobs.iter().map(|j| j.job_id.as_str());
+        let jobs: Vec<_> = jobs.filter(|id| q.chains.contains_key(*id)).collect();
+        lines.push(format!("{accepted}  ·  {rule}  ·  {}", jobs.join(", ")));
+    }
+    for (id, audit) in &q.audits {
+        lines.push(tr!(
+            locale,
+            "Audit barrier {id}  ·  {workflow} after {group}",
+            id,
+            workflow = &audit.workflow,
+            group = names(&audit.group)
+        ));
+    }
+    lines
+}
+
 fn header(locale: &Locale, plan: &Plan) -> String {
     let mut text = match &plan.queue {
         Some(q) => tr!(
@@ -218,19 +240,8 @@ fn header(locale: &Locale, plan: &Plan) -> String {
                 writeln!(text, "    specs  ·  {check}").unwrap();
             }
         }
-        if !q.order.is_empty() {
-            let accepted = tr!(locale, "Acceptance into the run result");
-            writeln!(text, "{accepted}  ·  {}", q.order.join(" → ")).unwrap();
-        }
-        for (id, audit) in &q.audits {
-            let barrier = tr!(
-                locale,
-                "Audit barrier {id}  ·  {workflow} after {group}",
-                id,
-                workflow = &audit.workflow,
-                group = audit.group.join(", ")
-            );
-            writeln!(text, "{barrier}").unwrap();
+        for line in acceptance(locale, q) {
+            writeln!(text, "{line}").unwrap();
         }
         if let Some(config) = q.settings.as_ref().map(|s| &s.git) {
             if let Some(argv) = &config.prepare {

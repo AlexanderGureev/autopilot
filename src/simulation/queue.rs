@@ -219,11 +219,20 @@ fn composition(c: &Catalog) -> Result<Session, Message> {
         },
     )?;
     let q = s.plan.queue.as_ref().unwrap();
+    let own = |id: &String| {
+        let needs = &s.plan.nodes[&q.chains[id].candidate].needs;
+        needs.iter().all(|other| s.plan.job(other) == id)
+    };
     ensure(
         q.jobs.len() == 3
             && q.jobs[0].workflow == "implement-heavy"
-            && q.order == ["J1", "J3", "J2"],
-        "dependency order",
+            && ["J1", "J3"]
+                .iter()
+                .all(|job| s.plan.nodes["J2/@base"].needs.contains(*job))
+            && own(&"J1".into())
+            && own(&"J3".into())
+            && json!(s.summary("run", false, 0))["order"] == json!([]),
+        "explicit dependency lost or neighbours linked before a start",
     )?;
     for abandon in [false, true] {
         ensure(
@@ -247,7 +256,16 @@ fn composition(c: &Catalog) -> Result<Session, Message> {
             before: None,
         },
     )?;
-    ensure(s.plan.queue.as_ref().unwrap().order[0] == "J3", "move")?;
+    ensure(
+        s.plan.queue.as_ref().unwrap().jobs[0].job_id == "J3",
+        "move",
+    )?;
+    let order = json!(s.summary("run", false, 0))["waitOrder"].clone();
+    let place = |id: &str| order.as_array().unwrap().iter().position(|n| n == id);
+    ensure(
+        place("J3/@base") < place("J1/@base") && place("J3/deliver") < place("J1/impl"),
+        &format!("independent jobs are not shown by priority: {order}"),
+    )?;
     ensure(
         select(
             &mut s,
@@ -365,7 +383,77 @@ pub(super) fn reserved(name: &str, seed: u64) -> Result<Session, Message> {
     Ok(job)
 }
 
+// J2 overtakes J1, which is still being prepared. While J2 is integrated, J3
+// becomes ready before J1, but the priority belongs to J1.
+fn readiness(c: &Catalog) -> Result<(), Message> {
+    let mut s = begin(c, add(&["009a", "010", "abcd0001", "012", "abcd0002"]))?;
+    let reason = |s: &Session, node: &str| {
+        let wait = wait(s, node);
+        let kind = wait[0]["kind"].as_str().unwrap_or_default().to_owned();
+        let on = wait[0]["nodeId"].as_str().unwrap_or_default().to_owned();
+        (kind, on)
+    };
+    let expect = |s: &Session, node: &str, kind: &str, on: &str| {
+        let actual = reason(s, node);
+        ensure(
+            actual == (kind.to_owned(), on.to_owned()),
+            &format!("expected {node} to wait for {kind} {on}, got {actual:?}"),
+        )
+    };
+    expect(&s, "J3/@base", "maxParallel", "")?;
+    expect(&s, "J4/@base", "dependency", "J1")?;
+    expect(&s, "J5/@base", "barrier", "M1-1")?;
+
+    prepare(&mut s, "J2", Some(Integrate))?;
+    ensure(
+        integrations(&s)? == ["J2"] && s.state.latest("J1/verify").is_none(),
+        "INV-028: a ready job waited for the preparation of J1",
+    )?;
+    // Only a ready candidate waits for the integration.
+    expect(&s, "J1/candidate", "dependency", "J1/verify")?;
+    expect(&s, "M1-1/audit", "call", "M1-1")?;
+    // One slot belongs to the integration. J1 releases the other one on a question.
+    let action = s.state.latest("J1/@base").unwrap().clone();
+    let outcome = automatic(&s, &action);
+    finish(&mut s, &action, outcome)?;
+    prepare(&mut s, "J1", Some(Author))?;
+    let author = s.state.latest("J1/impl").unwrap().clone();
+    finish(&mut s, &author, blocked("which one?"))?;
+    prepare(&mut s, "J3", None)?;
+    expect(&s, "J3/candidate", "barrier", "J2/deliver")?;
+    reply(&mut s, "J1", Answer::Text("this one".into()))?;
+    prepare(&mut s, "J1", None)?;
+    expect(&s, "J1/candidate", "barrier", "J2/deliver")?;
+    let status = json!(s.summary("run", true, s.time()));
+    ensure(
+        integrations(&s)? == ["J2"]
+            && status["order"] == json!([])
+            && status["nodes"].is_null()
+            && ["J1/candidate", "J3/candidate"]
+                .iter()
+                .all(|id| s.state.status(id) == Some(&Status::Waiting)),
+        "INV-028: a second integration started or a progressing one held the queue",
+    )?;
+
+    prepare(&mut s, "J2", None)?;
+    deliveries(&s, &["J2"])?;
+    ensure(
+        integrations(&s)? == ["J2", "J1"],
+        "INV-028: readiness order displaced the priority",
+    )?;
+    expect(&s, "J3/candidate", "barrier", "J1/deliver")?;
+    settle(&mut s, 0)?;
+    let order = integrations(&s)?;
+    ensure(
+        s.closed() && order == ["J2", "J1", "J3", "J4", "J5"],
+        &format!("INV-028: unexpected order {order:?}"),
+    )?;
+    deliveries(&s, &["J2", "J1", "J3", "J4", "J5"])?;
+    s.replay()
+}
+
 pub(super) fn parallel(seed: u64) -> Result<Session, Message> {
+    readiness(&catalog()?)?;
     let mut s = composition(&catalog()?)?;
     s.replay()?;
     s.apply(
@@ -473,9 +561,63 @@ fn actions(s: &Session, p: Phase) -> Vec<&Action> {
         .collect()
 }
 
+// Follow the integration through the journal without asking the scheduler.
+// Acceptance, a revoked source or removal of the job gives it back. A return
+// and the next selection may share one decision.
+pub(super) fn integrations(s: &Session) -> Result<Vec<String>, Message> {
+    let mut selected = Vec::<String>::new();
+    let mut holder = None::<String>;
+    let mut head = s.plan.queue.as_ref().unwrap().git().base.clone();
+    for (index, record) in s.history.iter().enumerate() {
+        if let Some(job) = &holder {
+            let revoked = match &record.event {
+                Event::Revise { plan, .. } => !plan.nodes.contains_key(job),
+                _ => false,
+            };
+            let changes = |role: &str| {
+                record
+                    .changes
+                    .iter()
+                    .filter(|(id, _)| s.plan.job(id) == job)
+                    .find(|(id, _)| id.ends_with(role))
+                    .map(|(_, status)| status)
+            };
+            let accepted = match changes("/deliver") {
+                Some(Status::Succeeded { outputs }) => outputs.get("commit"),
+                _ => None,
+            };
+            if let Some(commit) = accepted {
+                head = commit.value.as_str().unwrap().into();
+            }
+            if revoked || accepted.is_some() || changes("/verify").is_some() {
+                holder = None;
+            }
+        }
+        for a in record.actions.iter().filter_map(|i| match i {
+            Intent::Start(a) if a.node_id.ends_with("/candidate") => Some(a),
+            _ => None,
+        }) {
+            let target = &a.work.as_ref().unwrap().target;
+            if holder.as_ref().is_some_and(|job| job != &a.job_id) || *target != head {
+                return Err(format!(
+                    "INV-028: record {index} dispatched {} to {target}, expected the only integration on {head}, holder {holder:?}",
+                    a.attempt_id
+                )
+                .into());
+            }
+            if holder.is_none() {
+                holder = Some(a.job_id.clone());
+                selected.push(a.job_id.clone());
+            }
+        }
+    }
+    Ok(selected)
+}
+
 // Read acceptance records in journal order, independently of the result
 // projection. A delivery and the next assignment may share one decision.
 pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> {
+    integrations(s)?;
     let q = s.plan.queue.as_ref().unwrap();
     let mut head = None;
     let mut count = 0;
@@ -540,19 +682,9 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> 
             head = Some(work.candidate.as_str());
         }
     }
-    let view = s
-        .summary("run", false, s.time())
-        .git_result
-        .ok_or("INV-028: missing gitResult")?;
-    if count != expected.len()
-        || !q
-            .order
-            .iter()
-            .map(String::as_str)
-            .take(count)
-            .eq(expected.iter().copied())
-        || view.result_sha.as_deref() != head
-    {
+    let summary = s.summary("run", false, s.time());
+    let view = summary.git_result.ok_or("INV-028: missing gitResult")?;
+    if count != expected.len() || summary.order != expected || view.result_sha.as_deref() != head {
         return Err(format!(
             "INV-028: expected {expected:?} with head {head:?}, got {count} and {:?}",
             view.result_sha
@@ -697,6 +829,25 @@ fn drive(
 
 fn settle(s: &mut Session, seed: u64) -> Result<(), Message> {
     drive(s, seed, |s, a, _| Some(automatic(s, a)))
+}
+
+// Finish the actions of one job until it reaches a phase or has to wait.
+fn prepare(s: &mut Session, job: &str, until: Option<Phase>) -> Result<(), Message> {
+    loop {
+        let running = s
+            .state
+            .nodes()
+            .find(|(id, status)| s.plan.job(id) == job && matches!(status, Status::Running { .. }));
+        let Some((node, _)) = running else {
+            return ensure(until.is_none(), &format!("{job} did not reach {until:?}"));
+        };
+        let action = s.state.latest(node).unwrap().clone();
+        if until == Some(action.work.as_ref().unwrap().phase) {
+            return Ok(());
+        }
+        let outcome = automatic(s, &action);
+        finish(s, &action, outcome)?;
+    }
 }
 
 pub(super) fn direct_delivery(seed: u64) -> Result<Session, Message> {
@@ -1137,151 +1288,314 @@ fn audit_range(s: &Session, audit: &Action, first: &str, last: &str) -> Result<(
     Ok(())
 }
 
-fn fixed_order(seed: u64) -> Result<(), Message> {
-    let project = PROJECT.replace("every = 4", "every = 2");
-    let c = Catalog::read(&project, &workflows())?;
-    let remove = |key: &str| Edit::Remove {
+fn blocked(message: &str) -> Outcome {
+    Outcome::Blocked {
+        message: message.into(),
+    }
+}
+
+fn develop(prompt: &str) -> Add {
+    Add {
+        workflow: Some("develop".into()),
+        input: vec![format!("prompt={prompt}")],
+        ..Default::default()
+    }
+}
+
+fn remove(key: &str) -> Edit {
+    Edit::Remove {
         key: key.into(),
         abandon: true,
-    };
-    for issued in [false, true] {
-        let mut s = begin(&c, report("same"))?;
-        drive(&mut s, seed, |s, a, p| {
-            Some(if p == Execute {
-                Outcome::Blocked {
-                    message: "Hold".into(),
-                }
-            } else {
-                automatic(s, a)
-            })
-        })?;
-        ensure(s.state.requests().len() == 1, "expected blocked J1")?;
-        select(
-            &mut s,
-            &c,
-            Add {
-                after: Names::from(["J1".into()]),
-                ..add(&["010"])
-            },
-        )?;
-        ensure(
-            s.plan.queue.as_ref().unwrap().audits.is_empty(),
-            "audit of partial group",
-        )?;
+    }
+}
 
-        select(&mut s, &c, add(&["009a"]))?;
-        if issued {
-            send(&mut s, Event::Wake)?;
+fn first(key: &str) -> Edit {
+    Edit::Move {
+        key: key.into(),
+        before: None,
+    }
+}
+
+fn reply(s: &mut Session, job: &str, answer: Answer) -> Result<(), Message> {
+    let request = s.state.requests().values().find(|q| q.job_id == job);
+    let request_id = request
+        .ok_or_else(|| format!("missing question of {job}"))?
+        .request_id
+        .clone();
+    send(s, Event::Answer { request_id, answer })?;
+    send(s, Event::Wake)
+}
+
+fn wait(s: &Session, node: &str) -> Value {
+    json!(s.summary("run", true, s.time()))["waits"][node].clone()
+}
+
+fn group(s: &Session, audit: &str, jobs: &[&str]) -> Result<(), Message> {
+    let expected: Names = jobs.iter().map(|j| j.to_string()).collect();
+    let actual = &s.plan.queue.as_ref().unwrap().audits[audit].group;
+    let status = json!(s.summary("run", true, s.time()));
+    if *actual != expected || status["audits"][0]["group"] != json!(expected) {
+        return Err(format!("expected {audit} after {expected:?}, got {actual:?}").into());
+    }
+    let prepare = &s.plan.nodes[&format!("{audit}/@base")];
+    ensure(
+        prepare.needs == jobs.iter().map(|j| format!("{j}/deliver")).collect(),
+        "the bounds of a group are available before all of its deliveries",
+    )
+}
+
+// J1 and J2 are issued, J3 stands between them. Raising J5 moves it into the
+// current group in place of J3.
+fn regrouping(seed: u64) -> Result<(), Message> {
+    let c = Catalog::read(&PROJECT.replace("every = 4", "every = 3"), &workflows())?;
+    let mut s = begin(&c, add(&["009a", "010"]))?;
+    ensure(
+        s.state.issued("J1")
+            && s.state.issued("J2")
+            && s.plan.queue.as_ref().unwrap().audits.is_empty(),
+        "audit of a partial group",
+    )?;
+    select(&mut s, &c, add(&["abcd0001"]))?;
+    change(
+        &mut s,
+        &c,
+        Edit::Move {
+            key: "J3".into(),
+            before: Some("J2".into()),
+        },
+    )?;
+    select(&mut s, &c, add(&["abcd0002"]))?;
+    select(&mut s, &c, develop("extra"))?;
+    group(&s, "M1-1", &["J1", "J2", "J3"])?;
+
+    // The references are checked before a start and name no neighbour.
+    let plan = super::public("plan", &s.plan)?;
+    let outputs = &plan["definitions"]["@group"]["outputs"];
+    for node in ["M1-1", "M1-1/audit"] {
+        let inputs = &plan["nodes"][node]["inputs"];
+        ensure(
+            inputs["base"] == json!({"from": "M1-1/@base.base"})
+                && inputs[if node == "M1-1" { "head" } else { "commit" }]
+                    == json!({"from": "M1-1/@base.head"}),
+            &format!("unexpected audit range {inputs}"),
+        )?;
+    }
+    ensure(
+        plan["version"] == 3
+            && plan["queue"].get("order").is_none()
+            && plan["nodes"]["M1-1/@base"]["uses"] == "@group"
+            && outputs["base"]["type"] == "string"
+            && outputs["head"]["type"] == "string",
+        "undeclared bounds of the group",
+    )?;
+
+    for key in ["J1", "J2"] {
+        ensure(
+            change(&mut s, &c, first(key)).is_err_and(|e| e.english().contains("already issued")),
+            "moved an issued job",
+        )?;
+    }
+    let preview = s.plan.propose(&s.state, &c, first("J5"))?;
+    let before = s.clone();
+    change(&mut s, &c, first("J5"))?;
+    ensure(
+        s.plan == preview.plan && before.plan != s.plan && before.state.statuses().len() > 1,
+        "the preview differs from the write",
+    )?;
+    let regrouped = |s: &Session| {
+        group(s, "M1-1", &["J1", "J2", "J5"])?;
+        for job in ["J3", "J4"] {
+            let node = format!("{job}/@base");
+            if s.plan.nodes.contains_key(&node) {
+                let reason = wait(s, &node);
+                ensure(
+                    reason[0]["kind"] == "barrier" && reason[0]["nodeId"] == "M1-1",
+                    &format!("{job} does not wait for the audit: {reason}"),
+                )?;
+            }
         }
         ensure(
-            s.state.issued("J3") == issued && !s.state.issued("J2"),
-            "unexpected checkout",
-        )?;
-        select(
-            &mut s,
-            &c,
-            Add {
-                after: Names::from(["J1".into()]),
-                ..report("same")
-            },
-        )?;
-        select(&mut s, &c, add(&["abcd0001", "abcd0002"]))?;
-        let first = || Edit::Move {
-            key: "J6".into(),
-            before: None,
-        };
-        let preview = s.plan.propose(&s.state, &c, first())?;
-        change(&mut s, &c, first())?;
-        let q = s.plan.queue.as_ref().unwrap();
-        ensure(
-            s.plan == preview.plan
-                && q.jobs[0].job_id == "J6"
-                && q.order == ["J2", "J3", "J5", "J6"]
-                && q.audits["M1-1"].group == ["J2", "J3"],
-            "priority moved delivery",
-        )?;
+            s.plan.nodes["J5/@base"].needs.is_empty(),
+            "the raised job still waits for the audit",
+        )
+    };
+    regrouped(&s)?;
+    change(&mut s, &c, remove("J3"))?;
+    regrouped(&s)?;
+    s = Session::restore(s.plan.clone(), s.history.clone())?;
+    restart(&mut s)?;
+    regrouped(&s)?;
 
-        let invalid = || Add {
-            replace: true,
-            after: Names::from(["J5".into()]),
-            ..add(&["010"])
-        };
-        let edit = s.select(&c, &mut inventory(), invalid())?.edit;
-        let cursor = s.history.len();
+    // J1 asks before its integration, so both neighbours are accepted first.
+    let respond = |s: &Session, a: &Action, p: Phase| {
+        Some(match p {
+            Author if a.job_id == "J1" && s.step("J1/impl").questions.is_empty() => {
+                blocked("which one?")
+            }
+            Execute if a.job_id == "M1-1" && s.step("M1-1/audit").questions.is_empty() => {
+                blocked("critical")
+            }
+            _ => automatic(s, a),
+        })
+    };
+    drive(&mut s, seed, respond)?;
+    let order = json!(s.summary("run", true, s.time()))["order"].clone();
+    let order: Vec<_> = order
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let (early, late) = (order[0].to_owned(), order[1].to_owned());
+    ensure(
+        order.len() == 2 && !order.contains(&"J1") && !s.state.issued("M1-1"),
+        "a question before the integration held the neighbours",
+    )?;
+    reply(&mut s, "J1", Answer::Text("this one".into()))?;
+    drive(&mut s, seed, respond)?;
+    deliveries(&s, &[&early, &late, "J1"])?;
+    let audit = s.state.latest("M1-1/audit").ok_or("missing audit")?.clone();
+    audit_range(&s, &audit, &early, "J1")?;
+    let head = audit.inputs["commit"].value.as_str().unwrap();
+    let opened = actions(&s, Checkout)
+        .into_iter()
+        .find(|a| a.job_id == "M1-1")
+        .ok_or("missing audit worktree")?;
+    let view = json!(s.summary("run", true, s.time()));
+    ensure(
+        opened.work.as_ref().unwrap().base == head
+            && audit.work.as_ref().unwrap().base == head
+            && audit.inputs["base"].value == "initial"
+            && view["audits"][0]["base"]["outputs"]["head"]["source"] == "J1/deliver.commit",
+        "the audit worktree does not match its head",
+    )?;
+
+    // The plan still lists the group by its members, not by the acceptance.
+    select(&mut s, &c, develop("later"))?;
+    group(&s, "M1-1", &["J1", "J2", "J5"])?;
+    ensure(
+        change(&mut s, &c, remove("J2")).is_err_and(|e| e.english().contains("already delivered")),
+        "removed accepted delivery",
+    )?;
+    send(&mut s, Event::Wake)?;
+    ensure(
+        !s.state.issued("J4") && !s.state.issued("J6"),
+        "INV-028: the next group started during the audit",
+    )?;
+    reply(&mut s, "M1-1", Answer::Text("fine".into()))?;
+    settle(&mut s, seed)?;
+    let order = json!(s.summary("run", true, s.time()))["order"].clone();
+    ensure(
+        s.closed()
+            && s.exit_code() == 0
+            && order.as_array().is_some_and(|o| o.len() == 5)
+            && actions(&s, Checkout)
+                .iter()
+                .filter(|a| a.job_id == "M1-1")
+                .count()
+                == 1,
+        "the rest of the queue did not follow the audit",
+    )?;
+    s.replay()
+}
+
+fn shared_boundary(seed: u64) -> Result<(), Message> {
+    let project = PROJECT.replace(
+        "every = 4",
+        "every = 2\nworkflow = \"audit\"\n[[milestones]]\nevery = 2",
+    );
+    let c = Catalog::read(&project, &workflows())?;
+    let mut s = begin(&c, add(&["009a", "010", "abcd0001"]))?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == Execute {
+            blocked("check")
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(
+        s.plan.nodes["J3/@base"].needs == Names::from(["M1-1".into(), "M2-1".into()])
+            && s.state.requests().len() == 2,
+        "expected two audits on one boundary",
+    )?;
+    for (done, open) in [("M1-1", "M2-1"), ("M2-1", "")] {
         ensure(
-            s.plan.propose(&s.state, &c, edit).is_err()
-                && select(&mut s, &c, invalid()).is_err()
-                && s.history.len() == cursor,
-            "inserted dependency before barrier",
+            !s.state.issued("J3"),
+            "INV-028: one of two audits opened the next group",
         )?;
-        select(
-            &mut s,
-            &c,
+        reply(&mut s, done, Answer::Text("fine".into()))?;
+        drive(&mut s, seed, |s, a, _| {
+            (a.job_id == done).then(|| automatic(s, a))
+        })?;
+        ensure(
+            open.is_empty() || wait(&s, "J3/@base")[0]["nodeId"] == open,
+            "the remaining audit is not the reason to wait",
+        )?;
+    }
+    ensure(s.state.issued("J3"), "the next group did not start")?;
+    settle(&mut s, seed)?;
+    ensure(s.closed(), "the last delivery did not finish")
+}
+
+// Another kind of job neither takes a place in a group nor waits for an audit.
+fn assignments(seed: u64) -> Result<(), Message> {
+    let c = Catalog::read(&PROJECT.replace("every = 4", "every = 2"), &workflows())?;
+    let mut s = begin(&c, report("same"))?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == Execute {
+            blocked("Hold")
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    ensure(s.state.requests().len() == 1, "expected blocked J1")?;
+    let after = |key: &str, job: Add| Add {
+        after: Names::from([key.into()]),
+        ..job
+    };
+    select(&mut s, &c, after("J1", add(&["010"])))?;
+    select(&mut s, &c, add(&["009a"]))?;
+    select(&mut s, &c, after("J1", report("same")))?;
+    select(&mut s, &c, add(&["abcd0001", "abcd0002"]))?;
+    group(&s, "M1-1", &["J2", "J3"])?;
+
+    // A new dependency of an unissued job moves it to the group behind.
+    select(
+        &mut s,
+        &c,
+        after(
+            "J5",
             Add {
                 replace: true,
                 ..add(&["010"])
             },
-        )?;
-        ensure(
-            s.plan.queue.as_ref().unwrap().order == ["J2", "J3", "J5", "J6"],
-            "replacement reordered group",
-        )?;
-
-        restart(&mut s)?;
-        settle(&mut s, seed)?;
-        ensure(
-            !s.state.issued("J2")
-                && s.state.latest("J3/impl").is_some()
-                && actions(&s, CheckTarget).is_empty()
-                && !s.state.issued("J6"),
-            "preparation reordered integration",
-        )?;
-        answer(&mut s, Answer::Text("continue".into()))?;
-        drive(&mut s, seed, |s, a, p| {
-            Some(if p == Execute && a.job_id == "M1-1" {
-                Outcome::Blocked {
-                    message: "Audit".into(),
-                }
-            } else {
-                automatic(s, a)
-            })
-        })?;
-        let audit = s.state.latest("M1-1/audit").ok_or("missing first group")?;
-        deliveries(&s, &["J2", "J3"])?;
-        audit_range(&s, audit, "J2", "J3")?;
-        ensure(
-            !s.state.issued("J5")
-                && !s.state.issued("J6")
-                && actions(&s, CheckTarget)
-                    .iter()
-                    .map(|a| a.job_id.as_str())
-                    .eq(["J2", "J3"]),
-            "wrong audit range or missing barrier",
-        )?;
-        ensure(
-            change(&mut s, &c, remove("J2")).is_err(),
-            "removed accepted delivery",
-        )?;
-        restart(&mut s)?;
-        answer(&mut s, Answer::Text("approved".into()))?;
-        settle(&mut s, seed)?;
-        ensure(
-            s.closed()
-                && actions(&s, CheckTarget)
-                    .iter()
-                    .map(|a| a.job_id.as_str())
-                    .eq(["J2", "J3", "J5", "J6"]),
-            "recovery reordered deliveries",
-        )?;
-        deliveries(&s, &["J2", "J3", "J5", "J6"])?;
-        audit_range(
-            &s,
-            s.state.latest("M1-2/audit").ok_or("missing second audit")?,
-            "J5",
-            "J6",
-        )?;
-        s.replay()?;
-    }
+        ),
+    )?;
+    group(&s, "M1-1", &["J3", "J5"])?;
+    ensure(
+        s.plan.nodes["J2/@base"].needs == Names::from(["J5".into(), "M1-1".into()]),
+        "an explicit dependency was lost in the new group",
+    )?;
+    send(&mut s, Event::Wake)?;
+    settle(&mut s, seed)?;
+    let accepted: Vec<_> = integrations(&s)?;
+    let members =
+        |range: std::ops::Range<usize>| accepted[range].iter().cloned().collect::<Names>();
+    ensure(
+        accepted.len() == 4
+            && members(0..2) == Names::from(["J3".into(), "J5".into()])
+            && members(2..4) == Names::from(["J2".into(), "J6".into()])
+            && !s.state.issued("J4")
+            && s.state.requests().len() == 1,
+        "INV-028: a group waited for an unrelated question or for its priority",
+    )?;
+    // J2 has a higher priority than the members of the group before it.
+    select(&mut s, &c, develop("tail"))?;
+    group(&s, "M1-1", &["J3", "J5"])?;
+    reply(&mut s, "J1", Answer::Text("continue".into()))?;
+    settle(&mut s, seed)?;
+    ensure(s.closed(), "the job without a delivery did not finish")?;
+    s.replay()?;
 
     let mut s = empty(&c);
     select(&mut s, &c, add(&["010"]))?;
@@ -1315,8 +1629,7 @@ fn fixed_order(seed: u64) -> Result<(), Message> {
     change(&mut s, &c, remove("J2"))?;
     let mut s = Session::restore(s.plan.clone(), s.history.clone())?;
     ensure(
-        !s.closed()
-            && select(&mut s, &c, add(&["010"])).is_err()
+        select(&mut s, &c, add(&["010"])).is_err()
             && actions(&s, Checkout).iter().any(|a| a.job_id == "J2"),
         "removed key reimported or history lost",
     )
@@ -1391,7 +1704,9 @@ after=["{author}1"]
 
 pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
     audit_cycles()?;
-    fixed_order(seed)?;
+    regrouping(seed)?;
+    shared_boundary(seed)?;
+    assignments(seed)?;
     let c = Catalog::read(PROJECT, &workflows())?;
     for question in [true, false] {
         let mut s = begin(&c, add(&["009a", "010", "012", "abcd0001"]))?;
@@ -1424,17 +1739,18 @@ pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
                 automatic(s, a)
             })
         })?;
+        // J3 depends on J1 and J2. The other pairs may finish in any order.
+        let order = integrations(&s)?;
+        let mut order: Vec<_> = order.iter().map(String::as_str).collect();
+        let place = |job: &str| order.iter().position(|id| *id == job);
         ensure(
-            actions(&s, CheckTarget)
-                .iter()
-                .map(|a| s.plan.job(&a.node_id))
-                .eq(["J1", "J2", "J3", "J4"]),
-            "delivery order",
+            order.len() == 4 && place("J3") > place("J1") && place("J3") > place("J2"),
+            "INV-028: an explicit dependency was overtaken",
         )?;
         let events = actions(&s, Execute);
         let audit = events.first().ok_or("missing audit")?;
-        deliveries(&s, &["J1", "J2", "J3", "J4"])?;
-        audit_range(&s, audit, "J1", "J4")?;
+        deliveries(&s, &order)?;
+        audit_range(&s, audit, order[0], order[3])?;
         ensure(
             events.len() == 1 && !s.closed() && !s.state.issued("J5"),
             "INV-028: next group started before successful audit",
@@ -1469,9 +1785,10 @@ pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
                 moved["started"] == true
                     && moved["change"]["jobId"] == "J5"
                     && moved["queue"]["jobs"][0]["jobId"] == "J5"
-                    && moved["queue"]["order"] == moved["change"]["before"]["order"]
+                    && moved["queue"]["order"] == json!(order)
+                    && moved["change"]["before"]["order"] == json!(order)
                     && !copy.state.issued("J5"),
-                "move reordered integration during audit",
+                "move changed the accepted history during audit",
             )?;
             let waits = serde_json::json!(s.summary("run", true, s.time()));
             ensure(
@@ -1499,7 +1816,8 @@ pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
                 s.closed() && actions(&s, CheckTarget).len() == 5,
                 "post audit",
             )?;
-            deliveries(&s, &["J1", "J2", "J3", "J4", "J5"])?;
+            order.push("J5");
+            deliveries(&s, &order)?;
         } else {
             select(&mut s, &c, add(&["abcd0002"]))?;
             send(&mut s, Event::Wake)?;
@@ -1524,14 +1842,238 @@ pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
                     && cancelled["gitResult"]["complete"] == false,
                 "partial result lost after cancellation",
             )?;
-            deliveries(&s, &["J1", "J2", "J3", "J4"])?;
+            deliveries(&s, &order)?;
             return Ok(s);
         }
     }
     unreachable!()
 }
 
+// J1 is taken into the integration and stops there. J2 is ready and waits.
+fn stopped_integration(seed: u64) -> Result<(), Message> {
+    for mode in ["conflict", "failure", "question", "unknown"] {
+        let mut project = PROJECT.to_owned();
+        let mut files = workflows();
+        if mode == "conflict" {
+            project = project.replace("[integration]\nresolve = \"project.resolve@1\"", "");
+        }
+        if mode == "question" {
+            files.insert("implement-heavy".into(), with_approval(HEAVY));
+        }
+        let c = Catalog::read(&project, &files)?;
+        let mut s = begin(&c, heavy())?;
+        prepare(&mut s, "J1", Some(Integrate))?;
+        select(&mut s, &c, add(&["009a"]))?;
+        send(&mut s, Event::Wake)?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(match (mode, p) {
+                ("conflict", Integrate) => fact(Fact::MergeConflict {
+                    paths: vec!["file".into()],
+                    message: "file".into(),
+                    dependency: false,
+                }),
+                ("failure", Prepare) if a.node_id == "J1/candidate" => failed(),
+                ("unknown", Recheck) => Outcome::Unknown {
+                    message: "interrupted".into(),
+                },
+                _ => automatic(s, a),
+            })
+        })?;
+        let stopped = wait(&s, "J2/candidate");
+        let row = json!(s.summary("run", true, s.time()))["jobs"][1].clone();
+        ensure(
+            integrations(&s)? == ["J1"]
+                && row["progress"]["nodeId"] == "J2/candidate"
+                && row["waitingFor"] == stopped[0]["reason"]
+                && matches!(s.state.status("J2/verify"), Some(Status::Succeeded { .. }))
+                && matches!(s.state.status("J2/candidate"), Some(Status::Held { .. }))
+                && stopped[0]["kind"] == "barrier"
+                && stopped[0]["nodeId"] == "J1/deliver"
+                && stopped[0]["reason"] == "the integration of J1 has stopped",
+            &format!("{mode}: a stopped integration let J2 through or hid it: {stopped}"),
+        )?;
+
+        // The waiting job can leave without a stop, and J1 keeps its place.
+        let mut copy = s.clone();
+        change(&mut copy, &c, remove("J2"))?;
+        ensure(
+            !copy.state.paused()
+                && copy.state.integration(&copy.plan) == Some("J1/deliver")
+                && copy.state.requests() == s.state.requests(),
+            "removal of the waiting job changed the integration",
+        )?;
+
+        if mode == "unknown" {
+            let effect = s.state.latest("J1/candidate").unwrap().clone();
+            ensure(
+                change(&mut s, &c, remove("J1"))
+                    .is_err_and(|e| e.english().contains("already issued")),
+                "removed a job with an unknown outcome",
+            )?;
+            let Event::Finished {
+                attempt_id,
+                outcome,
+                diagnostics,
+            } = finished(
+                &effect,
+                Outcome::Unstarted {
+                    message: "not started".into(),
+                    temporary: false,
+                },
+            )
+            else {
+                unreachable!()
+            };
+            send(
+                &mut s,
+                Event::Reconciled {
+                    attempt_id,
+                    outcome,
+                    diagnostics,
+                },
+            )?;
+            send(&mut s, Event::Wake)?;
+        }
+        change(&mut s, &c, remove("J1"))?;
+        send(&mut s, Event::Wake)?;
+        settle(&mut s, seed)?;
+        deliveries(&s, &["J2"])?;
+        ensure(
+            s.closed() && integrations(&s)? == ["J1", "J2"],
+            "INV-028: removal did not give the integration back",
+        )?;
+        s.replay()?;
+    }
+    Ok(())
+}
+
+// The repeated check rejects J1 itself. Its version is withdrawn, J2 goes
+// first and the repaired J1 is integrated on the result of J2.
+fn returned_integration(seed: u64) -> Result<(), Message> {
+    let mut s = begin(&catalog()?, add(&["010", "009a"]))?;
+    prepare(&mut s, "J1", Some(Recheck))?;
+    prepare(&mut s, "J2", None)?;
+    ensure(
+        integrations(&s)? == ["J1"],
+        "J2 overtook a current integration",
+    )?;
+    let check = s.state.latest("J1/candidate").unwrap().clone();
+    finish(&mut s, &check, failed())?;
+    let old = s
+        .inspect("J1", "run", false)?
+        .delivery
+        .ok_or("missing withdrawn version")?;
+    ensure(
+        old.stage == crate::app::delivery::Stage::Historical
+            && old.candidate_sha.is_some()
+            && integrations(&s)? == ["J1", "J2"]
+            && actions(&s, Author)
+                .iter()
+                .filter(|a| a.job_id == "J1")
+                .count()
+                == 2,
+        "INV-028: a withdrawn version stayed current or held the integration",
+    )?;
+    settle(&mut s, seed)?;
+    deliveries(&s, &["J2", "J1"])?;
+    let targets: Vec<_> = actions(&s, Integrate)
+        .into_iter()
+        .map(|a| (a.job_id.as_str(), a.work.as_ref().unwrap().target.clone()))
+        .collect();
+    let accepted = actions(&s, CheckTarget)[0].work.as_ref().unwrap();
+    ensure(
+        s.closed()
+            && targets
+                == [
+                    ("J1", "initial".into()),
+                    ("J2", "initial".into()),
+                    ("J1", accepted.candidate.clone()),
+                ],
+        &format!("INV-028: the repaired job missed the new base: {targets:?}"),
+    )?;
+    s.replay()
+}
+
+// A return after the consent withdraws a reservation that relied on it. The
+// next integration starts only once that reservation settles.
+fn withdrawn_reservation() -> Result<(), Message> {
+    let mut files = workflows();
+    files.insert(
+        "implement-heavy".into(),
+        with_approval(HEAVY).replace(
+            "[outputs]",
+            "[[nodes]]\nid='notify'\nuses='project.report@1'\ninputs.topic={value='approved'}\nafter=['approve']\n[outputs]",
+        ),
+    );
+    // The third slot stays free for the integration of J2.
+    let project = PROJECT.replace("maxParallel = 2", "maxParallel = 3");
+    let c = Catalog::read(&project, &files)?;
+    let mut s = begin(&c, heavy())?;
+    prepare(&mut s, "J1", Some(Integrate))?;
+    select(&mut s, &c, add(&["009a"]))?;
+    settle(&mut s, 0)?;
+    ensure(
+        integrations(&s)? == ["J1"] && s.state.requests().len() == 1,
+        "missing consent to the candidate",
+    )?;
+    let request_id = s.state.requests().keys().next().unwrap().clone();
+    send(
+        &mut s,
+        Event::Answer {
+            request_id,
+            answer: Answer::Approve,
+        },
+    )?;
+
+    let apply =
+        |s: &mut Session, event| s.apply(&mut Memory::snapshot(s).journal(), "run", event, 1);
+    apply(&mut s, Event::Wake)?;
+    let deliver = s.state.latest("J1/deliver").ok_or("missing check")?.clone();
+    let notify = s.state.latest("J1/notify").ok_or("missing notice")?.clone();
+    let site = super::site(&s.plan, &deliver);
+    apply(
+        &mut s,
+        Event::Admit {
+            attempt_id: deliver.attempt_id.clone(),
+            site,
+        },
+    )?;
+    apply(
+        &mut s,
+        finished(&deliver, fact(Fact::Defect("missing evidence".into()))),
+    )?;
+    apply(&mut s, Event::Wake)?;
+    ensure(
+        s.state.withdrawn(&notify.attempt_id)
+            && s.state.issued("J1")
+            && !s.state.integrating("J1/candidate")
+            && s.state.running().count() == 2
+            && s.state.latest("J2/candidate").is_none()
+            && wait(&s, "J2/candidate")[0]["nodeId"] == "J1/deliver",
+        "INV-028: the next integration ignored a withdrawn reservation",
+    )?;
+    apply(
+        &mut s,
+        Event::Reconciled {
+            attempt_id: notify.attempt_id,
+            outcome: Outcome::Unstarted {
+                message: "withdrawn".into(),
+                temporary: false,
+            },
+            diagnostics: super::stopped(),
+        },
+    )?;
+    apply(&mut s, Event::Wake)?;
+    ensure(
+        integrations(&s)? == ["J1", "J2"],
+        "INV-028: a settled return kept the integration",
+    )
+}
+
 pub(super) fn candidates(seed: u64) -> Result<Session, Message> {
+    stopped_integration(seed)?;
+    returned_integration(seed)?;
+    withdrawn_reservation()?;
     let mut last = None;
     let project = PROJECT
         .replace(
@@ -2177,7 +2719,43 @@ pub(super) fn delivery_queue(run: &str) -> Result<Session, Message> {
     Ok(s)
 }
 
+// The question about a pair of commits holds an independent ready job.
+fn criteria_hold(c: &Catalog, seed: u64) -> Result<(), Message> {
+    let mut s = empty(c);
+    let edit = s.select(c, &mut criteria(), add(&["010"]))?.edit;
+    change(&mut s, c, edit)?;
+    select(&mut s, c, add(&["009a"]))?;
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "run".into(),
+        },
+    )?;
+    prepare(&mut s, "J1", Some(Integrate))?;
+    settle(&mut s, seed)?;
+    let held = |s: &Session| {
+        ensure(
+            integrations(s)? == ["J1"]
+                && matches!(s.state.status("J2/candidate"), Some(Status::Held { .. }))
+                && wait(s, "J2/candidate")[0]["nodeId"] == "J1/deliver",
+            "INV-027: J2 changed the base while its owner decided on J1",
+        )
+    };
+    held(&s)?;
+    answer(&mut s, Answer::Reject)?;
+    held(&s)?;
+    restart(&mut s)?;
+    settle(&mut s, seed)?;
+    held(&s)?;
+    answer(&mut s, Answer::Approve)?;
+    settle(&mut s, seed)?;
+    deliveries(&s, &["J1", "J2"])?;
+    ensure(s.closed(), "J2 did not follow the accepted J1")?;
+    s.replay()
+}
+
 pub(super) fn owner_criteria(c: &Catalog, seed: u64) -> Result<Session, Message> {
+    criteria_hold(c, seed)?;
     let mut session = empty(c);
     let edit = session.select(c, &mut criteria(), add(&["010"]))?.edit;
     change(&mut session, c, edit)?;
@@ -2535,7 +3113,7 @@ fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(),
     ensure(
         saved["change"]["reused"] == json!([])
             && saved["queue"]["jobs"] == preview["plan"]["queue"]["jobs"]
-            && saved["queue"]["order"] == json!(["J1", "J3", "J2"])
+            && saved["queue"]["order"] == json!([])
             && saved["queue"]["jobs"][2]["source"]["key"] == "009a",
         "automatic dependency confused with explicit reuse",
     )?;
@@ -2571,11 +3149,11 @@ fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(),
     ensure(
         moved["change"]["jobId"] == "J4"
             && moved["queue"]["jobs"][0]["jobId"] == "J4"
-            && moved["queue"]["order"][0] == "J4"
+            && moved["queue"]["order"] == json!([])
             && same["change"]["jobId"] == "J4"
             && same["queue"] == moved["queue"]
             && same["queue"] == same["change"]["before"],
-        "changed priority lost selected job or integration order",
+        "changed priority lost selected job or reported an unaccepted one",
     )?;
     clients::edit(&mut queued, &items, remove("J2"))?;
     let empty = clients::edit(&mut queued, &items, remove("J1"))?;
@@ -2704,7 +3282,7 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, Message> {
         .edit;
     change(&mut changed, c, edit)?;
     ensure(
-        changed.plan.queue.as_ref().unwrap().order == ["J2", "J1"],
+        changed.plan.nodes["J1/@base"].needs == Names::from(["J2".into()]),
         "new dependency before start",
     )?;
     let mut s = begin(c, add(&["009a", "010"]))?;
@@ -2737,26 +3315,46 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, Message> {
         "INV-025: two clients and pinned attempts",
     )?;
     super::clients::continuation(&db, "run", stale, Event::Pause)?;
-    drive(&mut s, seed, |s, a, p| {
-        Some(if p == Author && a.node_id == "J1/impl" {
-            failed()
+    // J1 fails before its integration. J2 is taken into the result meanwhile.
+    let until_target = |s: &Session, a: &Action, p: Phase| {
+        if a.node_id == "J1/impl" {
+            Some(failed())
+        } else if p == CheckTarget {
+            None
         } else {
-            automatic(s, a)
-        })
-    })?;
+            Some(automatic(s, a))
+        }
+    };
+    drive(&mut s, 0, until_target)?;
     ensure(
-        actions(&s, Integrate).is_empty() && actions(&s, CheckTarget).is_empty(),
-        "INV-028: bypass delivery order",
+        integrations(&s)? == ["J2"] && s.state.running().count() == 1,
+        "INV-028: a failed preparation held the integration",
     )?;
+    prepare(&mut s, "J3", None)?;
+
+    // Edits leave the current integration alone.
+    let items = inventory();
+    select(&mut s, c, add(&["abcd0002"]))?;
+    let raise = || Change::Move {
+        key: "J4".into(),
+        before: None,
+    };
+    let moved = clients::edit(&mut s, &items, raise())?;
+    send(&mut s, Event::Wake)?;
+    prepare(&mut s, "J4", None)?;
+    let held = wait(&s, "J4/candidate");
+    ensure(
+        moved["queue"]["jobs"][0]["jobId"] == "J4"
+            && moved["queue"]["order"] == json!([])
+            && integrations(&s)? == ["J2"]
+            && held[0]["kind"] == "barrier"
+            && held[0]["nodeId"] == "J2/deliver"
+            && s.state.status("J4/candidate") == Some(&Status::Waiting),
+        "INV-028: a change of priority displaced the current integration",
+    )?;
+
     let removed = s.state.latest("J1/impl").unwrap().clone();
-    change(
-        &mut s,
-        c,
-        Edit::Remove {
-            key: "J1".into(),
-            abandon: true,
-        },
-    )?;
+    change(&mut s, c, remove("J1"))?;
     let cursor = s.history.len();
     ensure(
         !s.closed()
@@ -2764,15 +3362,41 @@ pub(super) fn edits(c: &Catalog, seed: u64) -> Result<Session, Message> {
             && s.history.len() == cursor,
         "INV-026: reimported retired key before closure",
     )?;
+    let target = s.state.latest("J2/deliver").unwrap().clone();
+    finish(&mut s, &target, ok())?;
+    deliveries(&s, &["J2"])?;
+    select(&mut s, c, develop("last"))?;
+    let raised = clients::edit(
+        &mut s,
+        &items,
+        Change::Move {
+            key: "J5".into(),
+            before: None,
+        },
+    )?;
+    let back = clients::edit(
+        &mut s,
+        &items,
+        Change::Remove {
+            key: "J5".into(),
+            abandon: false,
+        },
+    )?;
+    ensure(
+        [&raised, &back].iter().all(|r| {
+            r["queue"]["order"] == json!(["J2"]) && r["change"]["before"]["order"] == json!(["J2"])
+        }),
+        "an edit reported an order other than the acceptances",
+    )?;
     send(&mut s, Event::Wake)?;
     settle(&mut s, 1)?;
     ensure(
         s.closed()
-            && actions(&s, CheckTarget).len() == 2
+            && actions(&s, CheckTarget).len() == 3
             && select(&mut s, c, add(&["009a"])).is_err(),
         "abandon failed or reopened closed run",
     )?;
-    deliveries(&s, &["J2", "J3"])?;
+    deliveries(&s, &["J2", "J4", "J3"])?;
     s.replay()?;
     let restored = Session::restore(s.plan.clone(), s.history.clone())?;
     for scope in ["J1", "J1/impl", "queue"] {
@@ -2865,7 +3489,51 @@ pub(super) fn artifact(seed: u64) -> Result<Session, Message> {
     Ok(s)
 }
 
+// The author of J1 asks before its integration. J2 is accepted meanwhile.
+fn overtaking(c: &Catalog, seed: u64) -> Result<(), Message> {
+    let mut s = begin(c, add(&["009a", "010"]))?;
+    let asked = |s: &Session, a: &Action, p: Phase| {
+        let first = a.job_id == "J1" && s.step("J1/impl").questions.is_empty();
+        Some(if p == Author && first {
+            blocked("which one?")
+        } else {
+            automatic(s, a)
+        })
+    };
+    drive(&mut s, seed, asked)?;
+    deliveries(&s, &["J2"])?;
+    let status = super::public("status", s.summary("run", true, s.time()))?;
+    let accepted = &status["jobs"][1]["accepted"]["candidateSha"];
+    ensure(
+        status["order"] == json!(["J2"])
+            && status["gitResult"]["resultSha"] == *accepted
+            && status["gitResult"]["complete"] == false
+            && status["jobs"][0]["progress"]["kind"] == "needsAttention"
+            && s.state.requests().len() == 1,
+        "INV-028: the question of J1 held an independent delivery",
+    )?;
+    let prepared = actions(&s, Checkout).len();
+    answer(&mut s, Answer::Text("this one".into()))?;
+    drive(&mut s, seed, asked)?;
+    deliveries(&s, &["J2", "J1"])?;
+    let merge = actions(&s, Integrate).pop().ok_or("missing integration")?;
+    let work = merge.work.as_ref().unwrap();
+    ensure(
+        s.closed()
+            && merge.job_id == "J1"
+            && work.base == "initial"
+            && work.target == *accepted
+            && actions(&s, Checkout).len() == prepared
+            && actions(&s, Recheck).iter().any(|a| a.job_id == "J1"),
+        "INV-028: J1 was prepared again or skipped the check on the accepted base",
+    )?;
+    s.replay()
+}
+
 pub(super) fn question(c: &Catalog, seed: u64, dependent: bool) -> Result<Session, Message> {
+    if !dependent {
+        overtaking(c, seed)?;
+    }
     let mut s = begin(c, heavy())?;
     select(
         &mut s,
@@ -3076,28 +3744,18 @@ fn emptied(seed: u64) -> Result<(), Message> {
 pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
     emptied(seed)?;
 
-    // The second author finishes first. Its candidate is waiting for the
-    // first delivery, even though its cleanup is also waiting for the call.
+    // The first job is being integrated. The candidate of the second one waits
+    // for it, even though its cleanup is also waiting for the call.
     let mut delivery = begin(c, add(&["010", "009a"]))?;
-    let next = |s: &Session| {
-        s.state
-            .nodes()
-            .find(|(id, status)| s.plan.job(id) == "J2" && matches!(status, Status::Running { .. }))
-            .map(|(node, _)| s.state.latest(node).unwrap().clone())
-    };
-
-    while let Some(action) = next(&delivery) {
-        let outcome = automatic(&delivery, &action);
-
-        finish(&mut delivery, &action, outcome)?;
-    }
+    prepare(&mut delivery, "J1", Some(Integrate))?;
+    prepare(&mut delivery, "J2", None)?;
 
     let waiting = serde_json::json!(delivery.summary("run", true, delivery.time()));
     let progress = &waiting["jobs"][1]["progress"];
     ensure(
         progress["nodeId"] == "J2/candidate"
-            && progress["reason"] == "dependency J1/deliver"
-            && actions(&delivery, Integrate).is_empty(),
+            && progress["reason"] == "the integration of J1 is in progress"
+            && integrations(&delivery)? == ["J1"],
         &format!("delivery wait hidden by a local dependency: {progress}"),
     )?;
 

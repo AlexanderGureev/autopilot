@@ -38,17 +38,21 @@ impl Plan {
             }
         }
 
-        // Candidate steps cross job boundaries. Present their enclosing groups
-        // in delivery order without adding dependencies to the graph.
-        if let Some(queue) = &self.queue {
-            for pair in queue.order.windows(2) {
-                *blocked.entry(pair[1].clone()).or_default() += 1;
-                dependents
-                    .entry(pair[0].clone())
-                    .or_default()
-                    .push(&pair[1]);
-            }
-        }
+        // Jobs that do not depend on each other follow the priority.
+        let jobs = self.queue.as_ref().map_or(&[][..], |q| &q.jobs);
+        let priority: Map<_> = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, j)| (j.job_id.clone(), i))
+            .collect();
+        let rank: Map<_> = pending
+            .iter()
+            .map(|&id| {
+                let job = priority.get(self.job(id)).copied().unwrap_or(usize::MAX);
+                let depth = std::cmp::Reverse(depths[id]);
+                (id.clone(), (depth, ancestors[id].len(), job))
+            })
+            .collect();
 
         let mut order = Vec::with_capacity(pending.len());
         while !pending.is_empty() {
@@ -56,7 +60,7 @@ impl Plan {
                 .iter()
                 .enumerate()
                 .filter(|(_, id)| blocked.get(**id).is_none_or(|n| *n == 0))
-                .min_by_key(|(_, id)| (std::cmp::Reverse(depths[**id]), ancestors[**id].len()))
+                .min_by_key(|(_, id)| rank[**id])
                 .expect("acyclic plan")
                 .0;
 
@@ -287,7 +291,7 @@ pub(crate) struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted: Option<Candidate>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<Vec<String>>,
+    pub group: Option<Names>,
     pub progress: Progress,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<Message>,
@@ -826,6 +830,7 @@ impl Session {
         let waits = crate::core::waits(
             &self.plan,
             &self.state.statuses(),
+            self.state.integration(&self.plan),
             |id, time| self.state.delay(id, time),
             now.max(self.time()),
             &ancestors,
@@ -1033,7 +1038,13 @@ impl Session {
                     }
                 };
             }
-            if let Some(node) = order.iter().copied().find(|id| belongs(id)) {
+            // A call that has been entered is held by its steps. They know why.
+            let explained = |id: &&String| {
+                !self.plan.is_call(id)
+                    || !matches!(waits[*id][0].kind, WaitKind::Held | WaitKind::Call)
+            };
+            let steps = || order.iter().copied().filter(|id| belongs(id));
+            if let Some(node) = steps().find(explained).or_else(|| steps().next()) {
                 return Progress {
                     node_id: Some(node.clone()),
                     job_id: Some(self.plan.job(node).into()),
@@ -1191,7 +1202,7 @@ impl Session {
             jobs,
             audits,
             revision: queue.map(|q| q.revision),
-            order: queue.map(|q| q.order.clone()).unwrap_or_default(),
+            order: self.accepted(),
             git_result: self.git_result(),
             advice,
             attention,

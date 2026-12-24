@@ -657,6 +657,15 @@ pub(super) fn missing_tool(dir: &Sandbox) {
     watch.finish(0);
 }
 
+// The question belongs to the acceptance step itself, so its own state differs
+// from the one of a step held by an earlier question.
+pub(super) fn stopped_integration(dir: &Sandbox) {
+    let mut watch = Terminal::open(dir, &["watch"]);
+    watch.expect("Waits for 010, it has stopped");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+}
+
 // On a closed run no new event can mask a missed redraw after Esc.
 pub(super) fn completed_queue(dir: &Sandbox) {
     let mut watch = Terminal::open(dir, &["watch"]);

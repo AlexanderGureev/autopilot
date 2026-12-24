@@ -130,7 +130,7 @@ pub(crate) enum Command {
         dry_run: bool,
     },
 
-    /// Change the priority of a waiting job and keep its dependencies and barriers
+    /// Change the priority of a waiting job and keep its dependencies
     #[command(after_help = "ap move J2 --first")]
     Move {
         /// A jobId from ap queue

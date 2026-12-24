@@ -124,7 +124,7 @@ pub(super) const QUEUE: &[Key] = &[
     Key(
         ":move J2 --first",
         msg!("Raise"),
-        msg!("Raise the preparation priority"),
+        msg!("Raise the priority"),
     ),
     Key(
         ":remove J2",

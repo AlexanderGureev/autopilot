@@ -513,7 +513,7 @@ fn workflows(locale: &Locale, catalog: &Catalog, name: Option<&str>) -> Result<V
     if catalog.config.milestones.iter().any(|m| m.workflow == name) {
         entry["assignment"] = json!(tr!(
             locale,
-            "base is the SHA before the first delivery, head after the last one. Check the full milestones group in the queue plan."
+            "base is the SHA before the first acceptance in the group, head after the last one. Check the full milestones group in the queue plan."
         ));
     }
 

@@ -308,10 +308,11 @@ pub(crate) enum RevisionResult {
         #[serde(skip)]
         confirmation: String,
     },
+    // A committed edit returns only the listing. The text needs the queue.
     Applied {
-        #[serde(serialize_with = "serialize_listing")]
-        #[schemars(with = "Listing")]
-        queue: Box<Queue>,
+        queue: Box<Listing>,
+        #[serde(skip)]
+        after: Box<Queue>,
         #[serde(flatten)]
         withdrawal: Option<Box<Withdrawal>>,
     },
@@ -324,16 +325,11 @@ pub(crate) struct Withdrawal {
     pub request_created: bool,
 }
 
-// Only the preview includes the full plan. A committed edit returns metadata.
-fn serialize_listing<S: serde::Serializer>(q: &Queue, serializer: S) -> Result<S::Ok, S::Error> {
-    Listing::new(q).serialize(serializer)
-}
-
 impl Revision {
     pub fn after(&self) -> &Queue {
         match &self.result {
             RevisionResult::Preview { plan, .. } => plan.queue.as_ref().expect("queue preview"),
-            RevisionResult::Applied { queue, .. } => queue,
+            RevisionResult::Applied { after, .. } => after,
         }
     }
 
@@ -405,10 +401,10 @@ pub(crate) struct Report {
 }
 
 impl Listing {
-    fn new(q: &Queue) -> Self {
+    fn new(q: &Queue, order: Vec<String>) -> Self {
         Self {
             jobs: q.jobs.clone(),
-            order: q.order.clone(),
+            order,
             revision: q.revision,
             target: q.target.clone(),
             queue_workspace: if q.target.is_some() {
@@ -1185,7 +1181,7 @@ impl<H: Host> Operator<'_, H> {
         let delta = Delta {
             replacement: review.clone(),
             excluded,
-            before: Listing::new(q),
+            before: Listing::new(q, session.accepted()),
             selection,
             executable_change,
         };
@@ -1263,13 +1259,15 @@ impl<H: Host> Operator<'_, H> {
                 .values()
                 .find(|q| q.replacement.as_ref() == Some(r))
         });
+        let order = session.accepted();
         let applied = session.plan.queue.unwrap();
         Ok(Reply::Edited(Box::new(Revision {
             started,
             paused,
             change: delta,
             result: RevisionResult::Applied {
-                queue: Box::new(applied),
+                queue: Box::new(Listing::new(&applied, order)),
+                after: Box::new(applied),
                 withdrawal: request.map(|request| {
                     Box::new(Withdrawal {
                         request: request.clone(),

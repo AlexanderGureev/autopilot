@@ -706,7 +706,7 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
     assert!(
         added.contains("The changes are written")
             && added.contains("notes/-day")
-            && !added.contains("Integration")
+            && !added.contains("Acceptance into the run result")
     );
     let removed = dir.start(&["remove", "J1"]).wait(0);
     assert!(
@@ -2341,6 +2341,10 @@ fn invariants(scenarios: &[serde_json::Value]) {
             28,
             Some(DELIVERY),
             &[
+                "queue",
+                "queue-parallel-question",
+                "queue-candidate",
+                "queue-owner-criteria",
                 "queue-delivery",
                 "queue-audit",
                 "queue-edits",
@@ -3801,6 +3805,11 @@ id="audit""#)
                 .any(|line| line.contains("manual") && line.ends_with("J1")),
         "{report}"
     );
+    assert!(
+        report.contains("one job at a time, the first ready by priority  ·  J1, J2, J3, J4")
+            && report.contains("Audit barrier M1-1  ·  audit after J1, J2, J3, J4"),
+        "{report}"
+    );
     assert!(!report.contains("widen the agent's permissions"));
     assert_eq!(dir.cli(&["queue"], 0), before);
     let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);
@@ -3860,6 +3869,9 @@ id="audit""#)
             .unwrap()
             .contains(&json!("recheck"))
     );
+    assert_eq!(plan["data"]["version"], 3);
+    assert!(plan["data"]["queue"]["order"].is_null());
+    assert_eq!(status["data"]["order"], json!([]));
     assert_eq!(
         plan["data"]["queue"]["audits"]["M1-1"]["group"],
         json!(["J1", "J2", "J3", "J4"])
@@ -3871,7 +3883,7 @@ id="audit""#)
             "M1-1/audit",
             "Audit barrier M1-1",
             "priority 4",
-            "J1 → J2 → J3 → J4",
+            "one job at a time, the first ready by priority  ·  J1, J2, J3, J4",
             "npm ci",
             "vp run verify",
             "Verify again on the candidate commit",

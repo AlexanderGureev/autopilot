@@ -102,6 +102,10 @@ case " $* " in
        /bin/mkdir "$location" || exit 1
        /bin/rm "$HOME/deny-commit"
      fi
+     if [ -f "$HOME/crash-merge" ] && [ "$(/usr/bin/git cat-file -p "$8" | /usr/bin/grep -c '^parent ')" = 2 ]; then
+       /bin/rm "$HOME/crash-merge"
+       kill -KILL "$PPID"
+     fi
      if [ -f "$HOME/crash-commit" ] && [ "$(/usr/bin/git cat-file -t "$8")" = commit ]; then
        /bin/rm "$HOME/crash-commit"
        kill -KILL "$PPID"
@@ -337,9 +341,12 @@ pub(super) fn route(s: &Sandbox) {
     let head = status["gitResult"]["resultSha"].as_str().unwrap();
     assert_eq!(status["gitResult"]["baseSha"], base);
     assert_eq!(status["gitResult"]["complete"], true);
+    // Either of the first two can be ready first. The third needs both.
+    assert_eq!(status["order"][2], "J3");
+    let second = usize::from(status["order"][1] == "J2");
     assert_eq!(
         status["jobs"][2]["base"]["outputs"]["base"]["value"],
-        status["jobs"][1]["accepted"]["candidateSha"]
+        status["jobs"][second]["accepted"]["candidateSha"]
     );
     for i in 1..=3 {
         assert_eq!(
@@ -409,6 +416,114 @@ pub(super) fn route(s: &Sandbox) {
 
     assert_eq!(s.cli(&["status"], 0)["data"]["state"], "succeeded");
     super::terminal::completed_queue(s);
+}
+
+// Only real objects show the parents of a merge made in the reverse order.
+// The driver dies between the ref of that merge and its record in SQLite.
+pub(super) fn reversed(s: &Sandbox) {
+    setup(s);
+    for (file, criteria) in [("010-one", "1"), ("030-three", "")] {
+        s.write(
+            &format!("spec/actual/{file}.md"),
+            &format!("+++\nformat=1\ndepends=[]\nownerCriteria=[{criteria}]\n+++\n# {file}\n## Acceptance criteria\n1. Code\n"),
+        );
+    }
+    git(s, &["add", "spec"]);
+    git(s, &["commit", "--amend", "--no-edit"]);
+    let home = s.home.path();
+    let a = git(s, &["rev-parse", "HEAD"]);
+    let added = s.cli(&["add", "one", "two"], 0);
+    let id = added["runId"].as_str().unwrap();
+    assert_eq!(added["data"]["queue"]["order"], serde_json::json!([]));
+    let status = || s.cli(&["status", "--run", id], 0)["data"].take();
+    let mut run = s.start(&["run", "--json"]);
+    run.wait_until(|child| {
+        assert!(child.try_wait().unwrap().is_none());
+        home.join("J1").exists() && home.join("J2").exists()
+    });
+
+    fs::write(home.join("go-J2"), "").unwrap();
+    until(|| status()["order"] == serde_json::json!(["J2"]));
+    let early = status();
+    let b = early["gitResult"]["resultSha"].as_str().unwrap();
+    assert_eq!(early["jobs"][0]["progress"]["nodeId"], "J1/impl");
+    assert_eq!(early["jobs"][1]["accepted"]["candidateSha"], b);
+    assert!(
+        s.start(&["queue"])
+            .wait(0)
+            .contains("Accepted in order  J2")
+    );
+
+    fs::write(home.join("crash-merge"), "").unwrap();
+    fs::write(home.join("go-J1"), "").unwrap();
+    assert!(run.wait_for_exit().code().is_none());
+    assert!(!home.join("crash-merge").exists());
+    let lost = status();
+    assert_eq!(lost["gitResult"]["resultSha"], b);
+    assert_eq!(lost["order"], serde_json::json!(["J2"]));
+
+    // The recovered integration stops at its owner. A ready neighbour waits and
+    // can leave while the run goes on.
+    s.cli(&["resume", "--run", id], 3);
+    s.cli(&["add", "three"], 0);
+    fs::write(home.join("go-J3"), "").unwrap();
+    s.cli(&["resume", "--run", id], 3);
+    let held = status();
+    let wait = &held["waits"]["J3/candidate"][0];
+    assert_eq!(wait["kind"], "barrier");
+    assert_eq!(wait["nodeId"], "J1/deliver");
+    assert_eq!(wait["state"], "blocked");
+    assert_eq!(held["gitResult"]["resultSha"], b);
+    super::terminal::stopped_integration(s);
+    s.cli(&["remove", "J3", "--abandon"], 0);
+    assert_eq!(status()["mode"], "normal");
+    let question = s.cli(&["inbox"], 0);
+    let key = question["data"][0]["requestId"].as_str().unwrap();
+    s.cli(&["answer", key, "--approve"], 0);
+
+    let done = s.cli(&["resume", "--run", id], 0);
+    let last = &done["data"]["status"];
+    let c = last["gitResult"]["resultSha"].as_str().unwrap();
+    assert_eq!(last["order"], serde_json::json!(["J2", "J1"]));
+    assert_eq!(last["gitResult"]["baseSha"], a);
+    assert_eq!(last["jobs"][0]["base"]["outputs"]["base"]["value"], a);
+    assert_eq!(last["jobs"][0]["accepted"]["baseSha"], b);
+    let source = &done["data"]["state"]["nodes"]["J1/verify"]["outputs"]["commit"]["value"];
+    let parents = git(s, &["rev-list", "--parents", "--max-count=1", c]);
+    assert_eq!(parents, format!("{c} {b} {}", source.as_str().unwrap()));
+    for side in [b, source.as_str().unwrap()] {
+        assert_eq!(git(s, &["rev-parse", &format!("{side}^")]), a);
+    }
+    for job in ["J1", "J2"] {
+        assert_eq!(
+            git(s, &["show", &format!("{c}:{job}.txt")]),
+            format!("session-{job}/impl")
+        );
+        assert_eq!(done["data"]["state"]["attempts"][format!("{job}/impl")], 1);
+        let node = format!("{job}/deliver");
+        let accepted = done["data"]["history"].as_array().unwrap().iter();
+        let accepted = accepted.filter(|r| r["changes"][&node]["status"] == "succeeded");
+        assert_eq!(accepted.count(), 1);
+    }
+
+    // The accepted commits survive a collection, the working branch is intact.
+    git(s, &["gc", "--prune=now"]);
+    let refs = git(
+        s,
+        &["for-each-ref", "--format=%(objectname)", "refs/autopilot"],
+    );
+    assert!([b, c].iter().all(|sha| refs.lines().any(|oid| oid == *sha)));
+    assert_eq!(git(s, &["rev-parse", "HEAD"]), a);
+    assert_eq!(git(s, &["branch", "--show-current"]), "main");
+    assert!(git(s, &["status", "--porcelain"]).is_empty());
+    // Only the removed job keeps its worktree until clean.
+    let trees = git(s, &["worktree", "list"]);
+    assert!(
+        trees.lines().skip(1).all(|line| line.contains("/J3-0/")),
+        "{trees}"
+    );
+    let row = &s.cli(&["history"], 0)["data"]["runs"][0];
+    assert_eq!(row["state"], "succeeded", "{row}");
 }
 
 // Only the actual executable search path can expose a missing program.
@@ -1441,7 +1556,7 @@ set -eu
 case "$PWD" in */J1-*/author) edit=one;; *) edit=two;; esac
 echo "$edit" > result.txt
 echo "$PWD" > "$HOME/$edit"
-while ! test -f "$HOME/go"; do /bin/sleep 0.05; done
+while ! test -f "$HOME/go-$edit"; do /bin/sleep 0.05; done
 "#,
         );
         s.write(
@@ -1471,7 +1586,9 @@ fi
             fs::read_to_string(home.join("one")).unwrap(),
             fs::read_to_string(home.join("two")).unwrap()
         );
-        fs::write(home.join("go"), "").unwrap();
+        fs::write(home.join("go-one"), "").unwrap();
+        until(|| s.cli(&["status", "--run", id], 0)["data"]["order"][0] == "J1");
+        fs::write(home.join("go-two"), "").unwrap();
         let result: Value =
             serde_json::from_str(&run.wait(if automatic && !mixed { 0 } else { 3 })).unwrap();
         let done = if mixed {

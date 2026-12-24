@@ -62,10 +62,10 @@ fn compilation(seed: u64) -> Result<(), Message> {
     )?;
     let mut s = begin(&catalog(PROJECT_EDIT, GENERATE, &[])?, manual())?;
     settle(&mut s, seed)?;
+    super::deliveries(&s, &["J1"])?;
     let q = s.plan.queue.as_ref().unwrap();
     ensure(
-        q.order == ["J1"]
-            && s.exit_code() == 0
+        s.exit_code() == 0
             && q.chains["J1"].writers == Names::from(["J1/edit".into()])
             && actions(&s, Recheck).len() == 1,
         "nested delivery",
@@ -562,22 +562,16 @@ inputs.question = { value = "Confirm?" }"#,
     )?;
 
     let c = catalog(PROJECT_EDIT, GENERATE, &[("review", REVIEW)])?;
-    let mut held = empty(&c);
-    select(
-        &mut held,
+    let mut held = begin(
         &c,
         Add {
             workflow: Some("review".into()),
             ..Default::default()
         },
     )?;
+    settle(&mut held, seed)?;
     select(&mut held, &c, manual())?;
-    send(
-        &mut held,
-        Event::Begin {
-            run_id: "run".into(),
-        },
-    )?;
+    send(&mut held, Event::Wake)?;
     settle(&mut held, seed)?;
     let question = held
         .state
@@ -592,6 +586,14 @@ inputs.question = { value = "Confirm?" }"#,
                 .to_string()
                 .contains(&question.message.english()),
         "dependent wait disclosed owner question",
+    )?;
+    // The nested call around the candidate is held as well, but only the
+    // candidate can name the job which holds the integration.
+    let progress = &summary["jobs"][1]["progress"];
+    ensure(
+        progress["nodeId"] == "J2/ship/candidate"
+            && progress["reason"] == "the integration of J1 has stopped",
+        &format!("a nested call hid the reason to wait: {progress}"),
     )?;
 
     let project=format!("{PROJECT_EDIT}\n[integration]\nresolve='fix@1'\n[operations.'fix@1']\nkind='agent'\nexecutor='codex'\ninstruction='fix'\n[operations.'audit@1']\nkind='external'\nargv=['audit']\ninputs.subject={{type='string'}}\noutputs.accepted={{type='boolean'}}").replace("[git]","[git]\nmaxRepairs=1");
@@ -631,7 +633,7 @@ inputs.question = { value = "Confirm?" }"#,
         if mode == "negative" {
             select(&mut s, &c, manual())?;
             ensure(
-                s.plan.queue.as_ref().unwrap().order == ["J1", "J2"]
+                s.plan.queue.as_ref().unwrap().chains.len() == 2
                     && s.show(&first.request_id).is_some(),
                 "addition changed decision",
             )?;
@@ -828,6 +830,23 @@ fn after_acceptance(seed: u64) -> Result<(), Message> {
         "{GENERATE}\n[[nodes]]\nid='publish'\nuses='publish@1'\ninputs.subject={{from='ship.commit'}}"
     );
     let c = catalog(&project, &graph, &[])?;
+    let mut s = begin(&c, manual())?;
+    select(&mut s, &c, manual())?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == Execute && a.job_id == "J1" {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    super::deliveries(&s, &["J1", "J2"])?;
+    ensure(
+        s.exit_code() == 1
+            && matches!(s.state.status("J1"), Some(Status::Failed { .. }))
+            && matches!(s.state.status("J2"), Some(Status::Succeeded { .. })),
+        "INV-028: a failed export held an independent integration",
+    )?;
+
     let mut s = empty(&c);
     select(&mut s, &c, manual())?;
     select(

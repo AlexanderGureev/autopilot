@@ -85,7 +85,7 @@ A rule or an adapter returns a `Message`: an English template with named argumen
 | `local` | The canonical root | The directory of the job generation |
 | `git` | The common Git directory and the full name of the local branch | A worktree with a detached HEAD |
 
-The first `add` that writes pins the definitions. A preview and a write use one proposal of the change. Before it is applied the Engine checks the facts again. `Begin` fixes the order of integrations. The position of a job changes the priority of its preparation.
+The first `add` that writes pins the definitions. A preview and a write use one proposal of the change. Before it is applied the Engine checks the facts again. The position of a job is its priority, for the preparation and for the choice of the next integration. The order of acceptance is not stored. It follows from the journal versions of the accepted outputs.
 
 ### Owners and lifetimes of facts
 
@@ -144,10 +144,10 @@ The adapter checks that the turn has ended and that the session belongs to it be
 | --- | --- |
 | `snapshot` | A snapshot after the last edit. In `specs` only moving the assigned spec and adding its log are allowed |
 | `verify` | The required reviews and the project command passed on this snapshot. The author's commit is created |
-| `candidate` | The changes are combined with the previous result H. The check is repeated on commit B |
+| `candidate` | The changes are combined with the last accepted result H. The check is repeated on commit B |
 | `deliver` | The audit and the approvals of the graph have passed, the owner's criteria are confirmed and the pair H → B is current |
 
-Authors can work in parallel from base A. The first integration takes H = A. On `Next::Accept` the engine compares H and the candidate and writes `base` and `commit` together. The next integration gets H = B. A failure of a later export does not cancel the acceptance.
+Authors can work in parallel from base A. Only one job is integrated at a time. The Scheduler gives a free integration to the first ready job by priority. The Engine derives who holds it from the state of the candidate, so a conflict, a question or a recovery cannot let another job through. It becomes free on acceptance, on removal of the job, or once the job goes back to its author and the withdrawn actions settle. The first integration takes H = A. On `Next::Accept` the engine compares H and the candidate and writes `base` and `commit` together. The next integration gets H = B. A failure of a later export does not cancel the acceptance.
 
 Git holds the objects in `refs/autopilot/`. The journal decides which commits are accepted. [Comparing the result and applying it to a branch](guide.md#run-result) is up to the owner.
 
@@ -161,7 +161,7 @@ Git holds the objects in `refs/autopilot/`. The journal decides which commits ar
 | A notification channel | `src/notify.rs` and `channels` in `main.rs` | The receipt in `status` and the release of resources on a cancellation |
 | A view | `src/cli/` on the ready data of the application | That the facts match `--json` |
 | Wording | The template in the code and its line in `locales/ru/messages.toml` | `cargo run --example locales` |
-| The choice of work | `candidates` and `waits` in `src/core/scheduler.rs` | Availability and waiting while a resource is taken |
+| The choice of work | `candidates` and `waits` in `src/core/scheduler.rs` | Availability and waiting while a resource or the integration is taken |
 
 For a new external resource define its owner, the proof of its release and the reconciliation by the attempt ID. Check a break before the effect, after the effect, and after the receipt but before the write.
 

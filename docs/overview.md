@@ -153,7 +153,7 @@ Through `from` the nodes `audit` and `deliver` get the same commit SHA. The `aft
 
 ### How parallel changes are combined
 
-In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/development/spec/actual/009a-equipment.md) (J1) and [010](../examples/development/spec/actual/010-inventory.md) (J2) begin from commit A in different worktrees. `run` fixes the integration order **J1 → J2**. After the start `move` changes only the preparation priority.
+In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/development/spec/actual/009a-equipment.md) (J1) and [010](../examples/development/spec/actual/010-inventory.md) (J2) begin from commit A in different worktrees. The integration takes one job at a time. The job that is ready first goes first, and of two ready jobs the one with the higher priority. If J1 is waiting for an answer before its integration, J2 is accepted without it. In the diagram J1 was ready first.
 
 ```text
                         A · source commit
@@ -165,14 +165,14 @@ In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/devel
              Reviews                         Reviews
                 ▼                               ▼
    ┌─────── J1/verify ───────┐     ┌─────── J2/verify ───────┐
-   │      The J1 commit      │     │ The J2 commit is first  │
+   │      The J1 commit      │     │      The J2 commit      │
    └────────────┬────────────┘     └────────────┬────────────┘
                 ▼                               │
    ┌───── J1/candidate ──────┐                  │
    │       B = A + J1        │                  │
    │  Repeat the check on B  │                  │
    └────────────┬────────────┘                  │
-                ▼                      Waits for J1/deliver
+                ▼                    Waits for the integration
    ┌─────── J1/audit ────────┐                  │
    │     Codex checks B      │                  │
    └────────────┬────────────┘                  │
@@ -209,7 +209,7 @@ Autopilot keeps the [final commit](guide.md#run-result) until `clean`. The owner
 In this project `[[milestones]]` with `every = 4` starts a [separate graph](../examples/development/workflows/audit.toml) after every four accepted tasks. In the example with two tasks it does not start.
 
 ```text
-         J1/deliver.base                J4/deliver.commit
+      base of the first accepted      commit of the last accepted
                 └───────────────┬───────────────┘
                                 ▼
                ┌────────── M1-1/audit ───────────┐
@@ -218,6 +218,8 @@ In this project `[[milestones]]` with `every = 4` starts a [separate graph](../e
                                 ▼
                           J5 may begin
 ```
+
+Inside a group the jobs are accepted as they become ready. In the plan both inputs refer to the step `M1-1/@base`, which opens the worktree of the audit after all four acceptances. If J2 was accepted first and J1 last, the audit gets the base of J2 and the commit of J1.
 
 ## How a step starts
 

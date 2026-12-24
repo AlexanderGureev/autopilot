@@ -73,6 +73,15 @@ pub(crate) struct GitResult {
 }
 
 impl Session {
+    pub(super) fn accepted(&self) -> Vec<String> {
+        self.plan.queue.as_ref().map_or_else(Vec::new, |q| {
+            q.accepted(|id| self.state.status(id))
+                .iter()
+                .map(|a| a.job.clone())
+                .collect()
+        })
+    }
+
     fn comparison(
         &self,
         base: &str,
@@ -207,13 +216,13 @@ impl Session {
         } else {
             resolver
         };
-        let current = self.state.latest(&c.candidate).is_some_and(|latest| {
-            latest.attempt_id == action.attempt_id
-                || latest
-                    .work
-                    .as_ref()
-                    .is_some_and(|v| candidate.is_some() && Some(v.candidate.as_str()) == candidate)
-        });
+        let current = self.state.integrating(&c.candidate)
+            && self.state.latest(&c.candidate).is_some_and(|latest| {
+                latest.attempt_id == action.attempt_id
+                    || latest.work.as_ref().is_some_and(|v| {
+                        candidate.is_some() && Some(v.candidate.as_str()) == candidate
+                    })
+            });
         let included = matches!(
             self.state.status(&c.deliver),
             Some(Status::Succeeded { .. })
@@ -338,7 +347,7 @@ impl Session {
         let sha = q
             .accepted(|id| self.state.status(id))
             .last()
-            .map(|(_, commit)| commit);
+            .map(|a| a.sha());
         let stats = sha.and_then(|sha| {
             self.completions().rev().find_map(|r| match r.outcome {
                 Outcome::Fact {

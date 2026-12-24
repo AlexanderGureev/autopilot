@@ -57,12 +57,39 @@ fn blockers<'a, 's>(
     }))
 }
 
+// Only one candidate is integrated at a time. The holder is named by its
+// acceptance step. Preparation of the other jobs does not depend on it.
+fn integration<'a, 's>(
+    plan: &'a Plan,
+    id: &str,
+    holder: Option<&'a str>,
+    status: impl Fn(&str) -> &'s Status,
+) -> Option<(WaitKind, &'a str, Readiness)> {
+    let deliver = holder?;
+    let job = plan.job(id);
+    let candidate = &plan.queue.as_ref()?.chains.get(job)?.candidate;
+    let owner = plan.job(deliver);
+    if candidate != id || owner == job {
+        return None;
+    }
+    let reason = match status(deliver) {
+        Status::Waiting | Status::Running { .. } | Status::Active => {
+            Readiness::Waiting(msg!("the integration of {job} is in progress", job = owner))
+        }
+        other => Readiness::Held(other.cause(deliver)),
+    };
+    Some((WaitKind::Barrier, deliver, reason))
+}
+
 pub(super) fn dependencies<'a>(
-    step: &Step,
+    plan: &Plan,
+    id: &str,
+    holder: Option<&str>,
     status: impl Fn(&str) -> &'a Status + Copy,
 ) -> Readiness {
-    blockers(step, status)
+    blockers(&plan.nodes[id], status)
         .next()
+        .or_else(|| integration(plan, id, holder, status))
         .map_or(Readiness::Ready, |(_, _, r)| r)
 }
 
@@ -102,9 +129,10 @@ impl Capacity {
     }
 }
 
-pub(super) fn candidates(
+pub(super) fn candidates<'a>(
     nodes: &Map<&Status>,
-    plan: &Plan,
+    plan: &'a Plan,
+    mut holder: Option<&'a str>,
     delayed: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     let mut ready = Vec::new();
@@ -121,11 +149,19 @@ pub(super) fn candidates(
         }
 
         let step = &plan.nodes[id];
-        if matches!(dependencies(step, |id| nodes[id]), Readiness::Ready)
-            && capacity.exhausted(step).next().is_none()
+        if matches!(
+            dependencies(plan, id, holder, |id| nodes[id]),
+            Readiness::Ready
+        ) && capacity.exhausted(step).next().is_none()
         {
             capacity.reserve(step);
             ready.push(id.clone());
+            if let Some(q) = &plan.queue
+                && let Some(chain) = q.chains.get(plan.job(id))
+                && chain.candidate == *id
+            {
+                holder = Some(&chain.deliver);
+            }
         }
     }
 
@@ -171,6 +207,7 @@ impl WaitReason {
 pub(crate) fn waits<'a>(
     plan: &Plan,
     nodes: &Map<&Status>,
+    holder: Option<&str>,
     delay: impl Fn(&str, u64) -> Option<(&'a str, super::model::Automatic)>,
     now: u64,
     ancestors: &Map<Names>,
@@ -184,7 +221,15 @@ pub(crate) fn waits<'a>(
 
         let step = &plan.nodes[id];
         let mut reasons = Vec::new();
-        let blocked = blockers(step, |id| nodes[id]).collect::<Vec<_>>();
+        let mut blocked = blockers(step, |id| nodes[id]).collect::<Vec<_>>();
+        // A held candidate also holds the calls around it. Once they have been
+        // entered, only the integration explains the wait.
+        let mut path = std::iter::successors(Some(step), |s| Some(&plan.nodes[s.parent.as_ref()?]));
+        if let Some(barrier) = integration(plan, id, holder, |id| nodes[id])
+            && path.all(|s| blockers(s, |id| nodes[id]).all(|(kind, ..)| kind == WaitKind::Call))
+        {
+            blocked = vec![barrier];
+        }
         let mut indirect = Names::new();
         for (_, other, _) in &blocked {
             indirect.extend(ancestors[*other].iter().cloned());
@@ -195,6 +240,12 @@ pub(crate) fn waits<'a>(
             }
             let reason = match cause {
                 Readiness::Waiting(reason) => reason,
+                Readiness::Held(_) if kind == WaitKind::Barrier => {
+                    msg!(
+                        "the integration of {job} has stopped",
+                        job = plan.job(other)
+                    )
+                }
                 Readiness::Held(_) | Readiness::Skipped(_) => format!(
                     "{} {other}",
                     if kind == WaitKind::Call {
@@ -212,12 +263,13 @@ pub(crate) fn waits<'a>(
             if let Status::Running { attempt_id } = &nodes[other] {
                 wait.attempt_id = Some(attempt_id.clone());
             }
-            if plan
-                .queue
-                .as_ref()
-                .is_some_and(|q| q.audits.contains_key(other))
+            // The steps of an audit wait for its call, the next group for its success.
+            if let Some(q) = &plan.queue
+                && q.audits.contains_key(other)
+                && plan.job(id) != other
             {
                 wait.kind = WaitKind::Barrier;
+                wait.reason = msg!("audit {id} has to succeed first", id = other);
             }
             reasons.push(wait);
         }

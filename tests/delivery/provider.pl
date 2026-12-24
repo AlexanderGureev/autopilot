@@ -28,8 +28,8 @@ if ($q->{nodeId}=~m{/candidate$}) {
     my $spec=$q->{inputs}->{spec};
 
     write_file("$ENV{HOME}/$id",getcwd());
-    until (-f "$ENV{HOME}/go"){select undef,undef,undef,0.01}
-    if ($id eq "J3"){die unless -f 'J1.txt' && -f 'J2.txt'}
+    until (-f "$ENV{HOME}/go" || -f "$ENV{HOME}/go-$id"){select undef,undef,undef,0.01}
+    if ($id eq "J3" && -f "$ENV{HOME}/go"){die unless -f 'J1.txt' && -f 'J2.txt'}
     mkdir "spec/archive" unless -d "spec/archive";
     my $archive=$spec;
     $archive=~s/actual/archive/;

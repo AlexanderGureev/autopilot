@@ -52,7 +52,7 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
             Role::Candidate,
             &["source"],
             &["commit"],
-            msg!("Integrate with the previous result and repeat verify on the candidate SHA"),
+            msg!("Integrate with the last accepted result and repeat verify on the candidate SHA"),
         ),
         (
             "git.deliver@1",
@@ -148,7 +148,13 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
                 .as_ref()
                 .map(|i| i.resolve.clone()),
         });
-    if q.order.is_empty() {
+    let jobs: Vec<_> = q
+        .jobs
+        .iter()
+        .filter(|j| catalog.requires_assignment(&j.workflow))
+        .map(|j| j.job_id.clone())
+        .collect();
+    if jobs.is_empty() {
         return Ok(());
     }
 
@@ -157,7 +163,7 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
         plan.definitions
             .insert(resolve.into(), catalog.definitions[resolve].clone());
     }
-    for job in &q.order {
+    for job in &jobs {
         let chain = delivery_chain(plan, q, job, &before)?;
         // Reopening a parent call does not evaluate its dependencies again.
         let mut inherited = Names::new();
@@ -525,18 +531,18 @@ pub(crate) fn initial<'a>(
     };
     // Only journaled acceptance changes the frontier. Include its object
     // witnesses even for a program about to open a dependent workspace.
-    let mut head = q.git().base.as_str();
-    for (delivered, commit) in q.accepted(|id| Some(status(id))) {
-        let accepted = workspace(delivered).unwrap();
-        head = commit;
+    for accepted in q.accepted(|id| Some(status(id))) {
+        let sha = accepted.sha();
         w.pins.extend(
-            accepted
+            workspace(accepted.deliver)
+                .unwrap()
                 .pins
                 .iter()
-                .filter(|(_, oid)| **oid == head)
+                .filter(|(_, oid)| *oid == sha)
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
     }
+    let head = q.head(|id| Some(status(id)));
     if let Some(source) = q
         .jobs
         .iter()
@@ -554,11 +560,8 @@ pub(crate) fn initial<'a>(
         }
     }
     if phase == Checkout {
-        w.base = if let Some(audit) = q.audits.get(job) {
-            workspace(&q.chains[audit.group.last().unwrap()].deliver)
-                .unwrap()
-                .candidate
-                .clone()
+        w.base = if let Some(bounds) = q.bounds(id, |id| Some(status(id))) {
+            bounds["head"].value.as_str().unwrap().into()
         } else if q.chains.contains_key(job) {
             head.into()
         } else {
@@ -602,7 +605,12 @@ pub(crate) fn initial<'a>(
     }
 
     if let Status::Succeeded { outputs } = status(&format!("{job}/@base")) {
-        w.base = outputs["base"].value.as_str().unwrap().into();
+        let checkout = if q.audits.contains_key(job) {
+            "head"
+        } else {
+            "base"
+        };
+        w.base = outputs[checkout].value.as_str().unwrap().into();
     }
     if let Some(c) = q.chains.get(job) {
         for (producer, port) in [(&c.snapshot, "tree"), (&c.verify, "commit")] {
@@ -895,9 +903,8 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
             uses: step.uses.clone(),
             operation: Operation::Local,
             outputs: match phase {
-                Checkout | Capture | Commit => {
-                    plan.definitions[&step.uses].contract.outputs.clone()
-                }
+                Capture | Commit => plan.definitions[&step.uses].contract.outputs.clone(),
+                Checkout => Map::from([("base".into(), json!({"type":"string","minLength":1}))]),
                 Integrate | Seal => {
                     Map::from([("commit".into(), json!({"type":"string","minLength":1}))])
                 }

@@ -34,7 +34,7 @@ Choose a guarantee in the table. The link in the "Check" column leads to its bou
 | `INV-025` | A program starts only after its admission is written on the current version | [Writing](#commit) | Simulation |
 | `INV-026` | A retry of the earlier assignment and its replacement rule each other out | [Replacement](#replacement) | Model Checked + Simulation |
 | `INV-027` | The checks, the consents and the successful check of the target belong to one pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
-| `INV-028` | Each accepted pair continues the result in the order of deliveries | [Order](#order) | Model Checked + Simulation |
+| `INV-028` | One job is integrated at a time, and each accepted pair continues the last accepted one | [Integration](#order) | Model Checked + Simulation |
 
 Only a write moves the search forward. The plan changes only on `Revise`. A conflict, a refusal, a stale answer and a redundant command leave the plan, the journal and the state as they were. Repeated requests and closed IDs are checked too.
 
@@ -343,13 +343,14 @@ autopilot simulate --scenario queue-edits --seed 42 --json
 
 ## INV-027. When acceptance is allowed
 
-**Git · two slots.** J2 is ready first. For J1 the snapshot, both reviews, the candidate B and its audit are checked. H is the accepted commit, at first the base A. INV-027 and INV-028 use three starts.
+**Git · two slots.** J1 and J2 are independent, J1 has the priority. J1 is ready first, and J2 becomes ready while J1 is integrated. For J1 the snapshot, both reviews, the candidate B and its audit are checked. H is the accepted commit, at first the base A. INV-027 and INV-028 use three starts for J1 and the third one again for J2 accepted before J1.
 
 | Start | Probes in order | Depth |
 | --- | --- | --- |
 | The question of the graph G about H → B is open | A consent and a refusal for G, Wake, Cancel. Once CheckCriteria is dispatched, also Admit and a successful Finished with the documents of B | 4 |
 | G is approved, K about items 3 and 7 is open | A consent and a refusal for G, a consent, a refusal and a text for K, Wake, Pause, Resume, Cancel | 3 |
 | Both consents are written, CheckTarget is admitted | Finished, a reconciled success, a reconciled Unknown with a release, Stop, Cancel, Wake | 3 |
+| J2 was ready first, J1 waits, CheckTarget of J2 is admitted | The same six for J2 | 3 |
 
 A refusal for G blocks the check of the documents. A refusal for K holds the check of the target. In `Cancel → Finished` the result is not accepted. In the reverse order both outputs are kept. A success of an attempt already released after Unknown and Stop is accepted without a new dispatch.
 
@@ -371,9 +372,18 @@ autopilot simulate --scenario queue-direct-delivery --seed 42 --json
 
 <a name="order"></a>
 
-## INV-028. Continuity of the result
+## INV-028. The choice and continuity of integration
 
-In the [delivery model](#delivery) the same depths 4, 3 and 3 are checked. In `Unknown → Success → Wake` only the second reconciliation accepts `base = A` and `commit = B` together. The integration of J2 gets the author's base A and the target B. A repeated receipt does not duplicate the acceptance or the dispatch. The completion of J2 is outside the search.
+The [delivery model](#delivery) has two more starts for the choice of the candidate. A job is ready once its own commit is recorded.
+
+| Start | Probes in order | Depth |
+| --- | --- | --- |
+| Both slots hold the commits of J1 and J2 | Pause, Resume, Wake, Cancel, a successful commit of J1, the same for J2 | 4 |
+| Both commits are recorded during a pause | Pause, Resume, Wake, Cancel, Stop | 3 |
+
+The next permitted Finished or Wake dispatches exactly one candidate. If one job is ready, it is that job. If both are ready, it is J1. After that no event dispatches the second candidate. It stays `waiting` with a barrier on the acceptance of the first. Both first candidates are reachable.
+
+After the choice the same depths 4, 3, 3 and 3 are checked. In `Unknown → Success → Wake` only the second reconciliation accepts `base = A` and `commit = B` together. The integration of the other job gets the author's base A and the target B, in both orders of the jobs. A pair on another base is not accepted. A repeated receipt does not duplicate the acceptance or the dispatch. The completion of the second job is outside the search.
 
 ```sh
 autopilot simulate --scenario model-check-delivery --seed 42 --json
@@ -381,9 +391,17 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 
 **Simulation**
 
-A failed export keeps the accepted pair, and a dependent job waits until the export is repeated successfully. After a change of priority and an addition the groups follow the order J2, J3, J5, J6. An audit gets the outer commits of its group and holds the next one until it succeeds. Removing the failed J1 keeps the order J2 → J3.
+- J2 is accepted while J1 is being prepared or its author waits for an answer. Then J1 is integrated on the commit of J2 without a new preparation. A change of priority, an addition and a removal do not displace the current integration.
+- A conflict, a failure, an unknown outcome and a question about the pair keep the integration. The next ready job is `held` and can be removed without a stop. Once the stopped job is removed after a reconciliation, the integration is free.
+- If a repeated check rejects J1 itself, its version is withdrawn, J2 is accepted first and the repaired J1 is integrated on J2. When a return withdraws a reservation, the next integration waits until it settles.
+- A failed export keeps the accepted pair and does not hold an independent job. A dependent job waits until the export is repeated successfully.
+- A raised job replaces an undispatched one in the current group. The accepted and the dispatched jobs keep their places, also after a recovery. An audit gets the base of the first acceptance and the commit of the last one, in whatever order they came. Two audits on one border both have to succeed.
 
 ```sh
+autopilot simulate --scenario queue --seed 42 --json
+autopilot simulate --scenario queue-parallel-question --seed 42 --json
+autopilot simulate --scenario queue-candidate --seed 42 --json
+autopilot simulate --scenario queue-owner-criteria --seed 42 --json
 autopilot simulate --scenario queue-delivery --seed 42 --json
 autopilot simulate --scenario queue-audit --seed 42 --json
 autopilot simulate --scenario queue-edits --seed 42 --json

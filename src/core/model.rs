@@ -61,7 +61,7 @@ pub(crate) struct ServiceRetry {
     pub retry: RetryPolicy,
 }
 
-pub(super) const PLAN_VERSION: u8 = 2;
+pub(super) const PLAN_VERSION: u8 = 3;
 
 fn plan_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u8, D::Error> {
     let version: u8 = Deserialize::deserialize(input)?;
@@ -692,7 +692,7 @@ pub(crate) struct Job {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Audit {
     pub workflow: String,
-    pub group: Vec<String>,
+    pub group: Names,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -706,7 +706,6 @@ pub(crate) struct Queue {
     pub jobs: Vec<Job>,
     pub revision: usize,
     pub next_id: usize,
-    pub order: Vec<String>,
     pub chains: Map<Chain>,
     pub routes: Map<Vec<Phase>>,
     pub audits: Map<Audit>,

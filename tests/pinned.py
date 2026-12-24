@@ -43,7 +43,15 @@ def variant(root, cli, version):
     text = model.read_text()
     for name in ("Begin", "Revise"):
         text = text.replace(f"    {name} {{", f'    #[serde(rename="other{name}")]\n    {name} {{')
-    model.write_text(text)
+    # Its plans have the former version, and its summaries name the planned
+    # order, which includes jobs that are not accepted yet.
+    assert text.count("PLAN_VERSION: u8 = 3;") == 1
+    model.write_text(text.replace("PLAN_VERSION: u8 = 3;", "PLAN_VERSION: u8 = 2;"))
+    view = source / "src/app/view.rs"
+    text = view.read_text()
+    assert text.count("order: self.accepted(),") == 1
+    view.write_text(text.replace("order: self.accepted(),",
+        "order: queue.map_or_else(Vec::new, |q| q.jobs.iter().map(|j| j.job_id.clone()).collect()),"))
     # Replace the absolute macOS receiver only in the alternate build.
     notify = source / "src/notify.rs"
     text = notify.read_text()
@@ -326,16 +334,16 @@ inputs.seq={value=[]}
             text, = db.execute(f"SELECT {column} FROM {table} WHERE {predicate}", (run_id,)).fetchone()
             record = json.loads(text)
             plan = record["data"] if table == "runs" else record["data"]["event"]["plan"]
-            assert plan["version"] == 2
-            plan["version"] = 1
+            assert plan["version"] == 3
+            plan["version"] = 2
             changed = json.dumps(record, separators=(",", ":"))
             update = f"UPDATE {table} SET {column}=?, digest=? WHERE {predicate}"
             db.execute(update, (changed, hashlib.sha256(changed.encode()).digest(), run_id))
         error = local("status", "--run", run_id, code=1)["error"]
-        assert error["code"] == "storage" and "plan version 1" in error["message"]
+        assert error["code"] == "storage" and "plan version 2" in error["message"]
         with sqlite3.connect(site.database) as db:
             db.execute(update, (text, hashlib.sha256(text.encode()).digest(), run_id))
-        assert local("status", "--run", run_id)["data"]["planVersion"] == 2
+        assert local("status", "--run", run_id)["data"]["planVersion"] == 3
 
     # A rejected edit may not publish its large text as an unreferenced input.
     with sqlite3.connect(site.database) as db:
@@ -351,7 +359,7 @@ inputs.seq={value=[]}
     local("add", *args)
     local("add", *args)
     saved = local("plan")["data"]
-    assert saved["version"] == 2 and saved["queue"]["revision"] == 4
+    assert saved["version"] == 3 and saved["queue"]["revision"] == 4
     assert saved["definitions"]["inspect@1"]["argv"][0] == "./tool"
     assert [j["jobId"] for j in saved["queue"]["jobs"]] == ["J2", "J3"]
     assert saved["inputs"]["J2/text"] == "a"*8192
@@ -1560,10 +1568,16 @@ def history():
         rid = row["runId"]
         summary = run(path, "status", "--run", rid)["data"]
         assert row["state"] == summary["state"] and row["build"] == summary["build"]
+        assert summary["planVersion"] == (2 if row["build"]["version"] == old else 3)
         assert row["sizeBytes"] == sum(p.stat().st_size for p in (site.state / rid).rglob("*") if p.is_file())
     lines = subprocess.check_output([site.cli, "history"], cwd=path, env=site.env).decode().splitlines()
     assert [line.split()[0] for line in lines] == ids
     assert old in lines[-1] and new in lines[0] and "checks" in lines[-1]
+
+    row, = run(linked, "history")["data"]["runs"]
+    planned = run(linked, "status", "--run", foreign)["data"]
+    assert row["runId"] == foreign and row["state"] == "queued" and "reason" not in row
+    assert planned["order"] == ["J1"] and planned["planVersion"] == 2
 
     role = dict(site.env, AUTOPILOT_ROLE="executor")
     before = snapshot()

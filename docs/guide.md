@@ -411,14 +411,14 @@ ap inspect J2
 
 A separate `add` checks the queue, the contents and the record revisions again. They may change between the calls. The CLI has no preview token. In `watch` a confirmation belongs to the proposal on the screen, including the records that `--all` left out. The first `add` that writes pins the definitions and the build until the run is closed.
 
-**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one, and `order` gives the integration order. For required dependencies see `ap queue`.
+**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one. `order` lists only the accepted jobs in the order of acceptance and starts as `[]`. For required dependencies see `ap queue`.
 
 | Command | Contents in JSON | What to check |
 | --- | --- | --- |
 | `add --dry-run` | `data.plan.queue` | The proposed revision, the inputs of the plan and `data.plan.execution.queueWorkspace`. Nothing is written |
 | `add` | `data.queue` | New IDs, and on a replacement a new `generation` of the same job. `change.reused` lists the earlier assignments in the order you chose them, including those confirmed by the archive. Automatic dependencies are not listed there |
 | `add --replace` with `data.request` | `data.queue` | The generation and the revision stay the same. `data.requestCreated` is `true` when the question is written and `false` when it is shown again. Compare `request.replacement` with `change.replacement` |
-| `move` | `data.queue` | Find `data.change.jobId` in both lists. The positions may be equal. After the start a change of priority keeps the integration order |
+| `move` | `data.queue` | Find `data.change.jobId` in both lists. The positions may be equal. `order` stays the same, an edit accepts nothing |
 | `remove` | `data.queue` | Find the removed `data.change.jobId` in the earlier list. The history and external effects remain |
 
 Equal `revision` values mean that the contents did not change. To check again use `ap queue` and `ap plan`, and allow for a new version. On `version_conflict` check the queue and the proposal once more. If the reply to a manual `add` was lost, look for the job in the queue first. A repeat creates one more job.
@@ -440,7 +440,7 @@ Equal `revision` values mean that the contents did not change. To check again us
 
 | Action | Command |
 | --- | --- |
-| Raise the preparation priority | `ap move J2 --first` |
+| Raise the priority | `ap move J2 --first` |
 | Remove a waiting job without consumers | `ap remove J2` |
 | Remove a dispatched job after a stop and a check | `ap remove J2 --abandon` |
 
@@ -549,7 +549,9 @@ snapshot → snapshot checks → verify → candidate → approvals → deliver
 - [page](../examples/page/workflows/page.toml) checks the language of the HTML on a copy of `snapshot.tree`. [implement-heavy](../examples/development/workflows/implement-heavy.toml) has two reviews of the snapshot and an audit of the candidate. First replace the preparation and check commands with your own.
 - For automatic repairs set `maxRepairs` on the last unconditional `agent` or `external` author before the snapshot. A repair by the author spends its own limit and the shared `git.maxRepairs`, resolving a conflict spends only the shared one. The shared limit is zero by default.
 - If there is a conflict and no `integration.resolve`, fix the files in the given integration tree without a commit. Then consider `recheck-integration`. A new pair of commits needs new checks and approvals.
-- After the start `move` changes the preparation priority. The integration order is already pinned, and new deliveries go to the end. `[[milestones]]` with `every = 4` and `workflow = "audit"` holds the next group until the audit succeeds. A dispatched Git job cannot be replaced.
+- One job is integrated at a time, from the first dispatch of `candidate` to the acceptance. When the integration is free, the first ready job by priority takes it. A job that is still being prepared, or has failed or asked a question before its integration, holds nobody back. Set a required order with `depends` or `--after`.
+- A started integration keeps its place through a conflict, a failed check, a question about the version, a pause and a stop. While it moves, the next ready job is `waiting`. When it waits for the owner or has failed, that job is `held` and can be removed without a stop. If the job goes back to its author, its version is withdrawn and the integration is free. The repaired job continues from the last accepted commit.
+- `[[milestones]]` with `every = 4` and `workflow = "audit"` holds the next group until the audit succeeds. A group takes the accepted jobs first, then the dispatched ones, then the rest by priority. After the start `move` works for a job that is not dispatched yet. It can bring that job into the current group in place of another one, see `plan` and `status`. A dispatched Git job cannot be replaced.
 
 </details>
 
@@ -708,7 +710,7 @@ Press `Enter` in the session of an agent to see single calls, their IDs, the res
 | Control from the project | `:` | Enter a queue command or an answer from a file |
 | Commands | `:add 010` | Preview an addition, jobs may be dispatched at once |
 | Commands | `y` | Write the addition after the preview |
-| Commands | `:move J2 --first` | Raise the preparation priority |
+| Commands | `:move J2 --first` | Raise the priority |
 | Commands | `:remove J2` | Remove a job without consumers |
 | Commands | `:answer ID --file PATH` | Answer an open question from a file |
 | Driver | `Ctrl+C` | Stop with a chance to resume |
@@ -860,7 +862,7 @@ With `--json` stdout gets a document of version 2 with `command`, `runId` when a
 
 - **Success.** In `status` look for `data.state = "succeeded"` and `active = false`. In the full report of `run` the summary is in `data.status` and the engine result in `data.state.result.status`. `mode` is the dispatch mode, `live` shows whether there is a driver.
 - **Progress.** In `counts.steps` `succeeded + skipped` out of `total` are done. Each step of a nested workflow is counted once, the call itself is not. Even with all steps done a required output may be an error. `counts.nodes` and `counts.succeeded` count the calls as well.
-- **Waiting.** For every path in `waitOrder` see all the reasons in `waits`, including a pause and a missing driver. `counts.waiting` is the number of these paths. `counts.active` counts the current dispatches. `counts.attempts` counts all dispatches, including service ones. The actual start is in `diagnostics.programStart`.
+- **Waiting.** For every path in `waitOrder` see all the reasons in `waits`, including a pause and a missing driver. With `kind = "barrier"` look at `nodeId`: the acceptance step of a job means that its integration is taken, the ID of an audit means the border of a group. `counts.waiting` is the number of these paths. `counts.active` counts the current dispatches. `counts.attempts` counts all dispatches, including service ones. The actual start is in `diagnostics.programStart`.
 - **Journal.** To continue reading pass the last `data.cursor` to `ap events --run ID --since N --json`. `watch` may skip intermediate states. `--timeline` gives a one-time view from the beginning. Before you publish it, check the commands, answers, inputs and diagnostics for secrets.
 - **Schemas.** `ap get COMMAND --json` shows `data.resultSchema` for the commands that support it. `ap get plan --json` has the schemas of the project, the workflow and the plan.
 

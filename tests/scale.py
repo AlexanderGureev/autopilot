@@ -581,7 +581,9 @@ def git_series(site, n, shared):
     trees = site.git("worktree","list","--porcelain").count("worktree ")-1
     checks = len((home/"checks").read_text().splitlines())
     result = doc["gitResult"]["resultSha"]
-    assert checks == 2*n and trees == 0 and commits == [f"J{i+1}" for i in range(n)], (checks,trees,commits,elapsed)
+    # Independent jobs are accepted as they become ready. Earlier builds report their planned order.
+    assert checks == 2*n and trees == 0 and len(commits) == n, (checks,trees,commits,elapsed)
+    assert set(commits) == {f"J{i+1}" for i in range(n)} and commits == doc["status"]["order"], commits
     if shared:
         assert all(f"edit{i+1}\n" in site.git("show", result+":common") for i in range(n))
     else:

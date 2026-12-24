@@ -453,6 +453,40 @@ impl State {
             })
     }
 
+    // A dispatched candidate stays in force until its materials are revoked.
+    pub fn integrating(&self, candidate: &str) -> bool {
+        self.nodes
+            .get(candidate)
+            .is_some_and(|n| n.revision.operation.is_some())
+    }
+
+    // Name the current integration by its acceptance step. The first dispatch
+    // of a candidate takes it. Acceptance, removal of the job or a return to
+    // preparation gives it back. Such a return also withdraws reservations
+    // that relied on the candidate, so the next integration waits for them.
+    pub fn integration<'a>(&self, plan: &'a Plan) -> Option<&'a str> {
+        let chains = &plan.queue.as_ref()?.chains;
+        let open =
+            |chain: &&Chain| !matches!(self.status(&chain.deliver), Some(Status::Succeeded { .. }));
+        let selected = chains
+            .values()
+            .filter(open)
+            .find(|chain| self.integrating(&chain.candidate));
+        let withdrawn = || {
+            self.nodes()
+                .filter(|(id, status)| {
+                    matches!(status, Status::Running { .. })
+                        && self.last(id).is_some_and(|a| a.withdrawal.is_some())
+                })
+                .find_map(|(id, _)| {
+                    let chain = chains.get(plan.job(id)).filter(open)?;
+                    let before = plan.predecessors().expect("checked plan");
+                    before[id].contains(&chain.candidate).then_some(chain)
+                })
+        };
+        selected.or_else(withdrawn).map(|c| c.deliver.as_str())
+    }
+
     pub fn running(&self) -> impl Iterator<Item = &String> {
         self.nodes().filter_map(|(_, s)| match s {
             Status::Running { attempt_id } => Some(attempt_id),
@@ -983,10 +1017,15 @@ impl State {
         }
     }
 
-    fn select(&mut self, plan: &Plan, id: &str) -> Result<Option<Status>, Message> {
+    fn select(
+        &mut self,
+        plan: &Plan,
+        id: &str,
+        holder: Option<&str>,
+    ) -> Result<Option<Status>, Message> {
         let node = &plan.nodes[id];
 
-        match dependencies(node, |id| &self.nodes[id].revision.status) {
+        match dependencies(plan, id, holder, |id| &self.nodes[id].revision.status) {
             Readiness::Waiting(_) => return Ok(None),
             Readiness::Held(reason) => return Ok(Some(Status::Held { reason })),
             Readiness::Skipped(reason) => return Ok(Some(Status::Skipped { reason })),
@@ -1078,10 +1117,11 @@ impl State {
     ) -> Result<(), Message> {
         loop {
             let mut changed = false;
+            let holder = self.integration(plan);
 
             for (id, node) in &plan.nodes {
                 let next = match &self.nodes[id].revision.status {
-                    Status::Waiting => match self.select(plan, id) {
+                    Status::Waiting => match self.select(plan, id, holder) {
                         Ok(Some(status)) => status,
                         Err(reason) => Status::Failed { reason },
                         Ok(None) => continue,
@@ -1106,7 +1146,7 @@ impl State {
                 continue;
             }
 
-            let ready = candidates(&self.statuses(), plan, |id| {
+            let ready = candidates(&self.statuses(), plan, holder, |id| {
                 self.delay(id, self.run.time).is_some()
             });
             if ready.is_empty() {
@@ -1351,15 +1391,7 @@ impl State {
             } => {
                 let q = plan.queue.as_ref().unwrap();
                 let chain = &q.chains[&action.job_id];
-                let mut accepted = q.accepted(|id| self.status(id));
-                let mut head = q.git().base.as_str();
-                for job in &q.order {
-                    if job == &action.job_id {
-                        break;
-                    }
-                    let (_, commit) = accepted.next().ok_or("previous result missing")?;
-                    head = commit;
-                }
+                let head = q.head(|id| self.status(id));
                 let Status::Succeeded { outputs } = &self.nodes[&chain.candidate].revision.status
                 else {
                     return Err("missing candidate".into());
@@ -1420,12 +1452,17 @@ impl State {
             }
             Outcome::Blocked { .. } if self.mode != Mode::Abandon => {
                 self.revision(&id).gate = Gate::Dialogue(attempt.into());
-                self.select(plan, &id)?.unwrap_or(Status::Waiting)
+                let holder = self.integration(plan);
+                self.select(plan, &id, holder)?.unwrap_or(Status::Waiting)
             }
             Outcome::Cancelled | Outcome::Unknown { .. } | Outcome::Blocked { .. } => {
                 Status::Cancelled
             }
             Outcome::Completed { outputs, message } => {
+                let bounds = plan
+                    .queue
+                    .as_ref()
+                    .and_then(|q| q.bounds(&id, |id| self.status(id)));
                 let revision = &mut self.nodes.get_mut(&id).unwrap().revision;
                 revision.gate = Gate::Open;
                 revision.message = message.clone();
@@ -1444,11 +1481,14 @@ impl State {
                 } else {
                     Ok(())
                 };
-                match check {
-                    Err(error) => Status::Failed {
+                match (bounds, check) {
+                    // The action only prepares the worktree of the group. Its
+                    // bounds were checked when each of them was accepted.
+                    (Some(outputs), _) => Status::Succeeded { outputs },
+                    (None, Err(error)) => Status::Failed {
                         reason: error.reason().into(),
                     },
-                    Ok(()) => Status::Succeeded {
+                    (None, Ok(())) => Status::Succeeded {
                         outputs: outputs
                             .iter()
                             .map(|(name, value)| {

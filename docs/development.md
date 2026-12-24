@@ -17,7 +17,7 @@ autopilot available
 autopilot add 040 041 042 --with-deps --dry-run
 ```
 
-For one task give only its ID. For example, `autopilot add 041 --with-deps --dry-run` includes the missing 040. In the full series 041 and 042 can be prepared in parallel once 040 is accepted. The integration order is 040 → 041 → 042.
+For one task give only its ID. For example, `autopilot add 041 --with-deps --dry-run` includes the missing 040. In the full series 041 and 042 can be prepared in parallel once 040 is accepted. The one that is ready first is integrated first.
 
 In Codex you can ask [`$autopilot`](../skills/autopilot/SKILL.md) for the same preview. For example, "`$autopilot` show the plan of 041 with its dependencies without writing to the queue".
 

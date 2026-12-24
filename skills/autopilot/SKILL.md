@@ -11,7 +11,7 @@ Write to the owner in their language. `AUTOPILOT_LANG=ru` switches the interface
 
 - Work only with trusted projects and providers. Executors have the user's rights. Give colleagues the TOML, scripts and permitted inputs. Keep the history and keys in private storage.
 - Begin with `ap get examples`. For an example take `data.files` from the JSON and the `chmod` command from its card. `workflows` and `operations` need the whole project, nested graphs included. A skill for the author is optional. Declare quality checks as separate nodes, as in `page`.
-- Check `plan` or `add --dry-run`. Show the dependencies, the priority and the integration order. To start work, get the owner's instruction. A driver may dispatch an added job at once. After the start `move` keeps the integration order.
+- Check `plan` or `add --dry-run`. Show the dependencies, the priority and the audit groups. Git jobs are integrated one at a time, the first ready by priority. For a required order use `depends` or `--after`. To start work, get the owner's instruction. A driver may dispatch an added job at once. After the start `move` works for jobs that are not dispatched yet and can change the current audit group.
 
 ## Specs and decisions
 

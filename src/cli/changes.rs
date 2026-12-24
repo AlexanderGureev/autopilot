@@ -1,6 +1,6 @@
 use super::{
     observation::{detailed_table, display_control, escaped, table},
-    plan::{args_warning, jobs_with_args, names},
+    plan::{acceptance, args_warning, jobs_with_args, names},
 };
 use crate::app::{
     Job, Origin, Target,
@@ -397,13 +397,6 @@ pub(super) fn revision(locale: &Locale, edit: &Revision) -> String {
             }
         }
     }
-    let sequence = |ids: &[String]| {
-        if ids.is_empty() {
-            "—".into()
-        } else {
-            ids.join(" → ")
-        }
-    };
     if !after.jobs.is_empty() {
         let priority = after
             .jobs
@@ -418,23 +411,14 @@ pub(super) fn revision(locale: &Locale, edit: &Revision) -> String {
         )
         .unwrap();
     }
-    if before.order != after.order {
-        let old = tr!(
-            locale,
-            "Integration before  {order}",
-            order = sequence(&before.order)
-        );
-        let new = tr!(
-            locale,
-            "Integration after   {order}",
-            order = sequence(&after.order)
-        );
-        write!(text, "\n{old}\n{new}").unwrap();
-    } else if !after.order.is_empty() {
+    for line in acceptance(locale, after) {
+        write!(text, "\n{line}").unwrap();
+    }
+    if !before.order.is_empty() {
         let line = tr!(
             locale,
-            "Integration unchanged  {order}",
-            order = sequence(&after.order)
+            "Accepted in order  {order}",
+            order = before.order.join(" → ")
         );
         write!(text, "\n{line}").unwrap();
     }

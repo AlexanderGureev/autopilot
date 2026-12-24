@@ -479,11 +479,7 @@ fn activity(locale: &Locale, text: &mut String, data: &Summary) {
             .iter()
             .filter_map(|w| match w.kind {
                 app::WaitKind::Pause | app::WaitKind::NoDriver => None,
-                app::WaitKind::Barrier => Some(tr!(
-                    locale,
-                    "barrier {reason}",
-                    reason = wait_line(locale, w)
-                )),
+                app::WaitKind::Barrier => Some(locale.text(&w.reason)),
                 app::WaitKind::Dependency => w
                     .node_id
                     .as_ref()
@@ -594,7 +590,12 @@ pub(super) fn queue(locale: &Locale, data: &app::view::QueueView) -> String {
                 [
                     a.job_id.clone(),
                     a.workflow.clone(),
-                    a.group.as_ref().unwrap().join(", "),
+                    a.group
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     state(a),
                 ]
             })
@@ -605,7 +606,7 @@ pub(super) fn queue(locale: &Locale, data: &app::view::QueueView) -> String {
         write!(
             text,
             "\n\n{}",
-            tr!(locale, "Integration order  {order}", order)
+            tr!(locale, "Accepted in order  {order}", order)
         )
         .unwrap();
     }

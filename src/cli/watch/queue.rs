@@ -91,6 +91,25 @@ impl Frame<'_> {
             };
             return tr!(self.locale, "Waits for {name}", name);
         }
+        if wait.kind == WaitKind::Barrier
+            && let Some(node) = &wait.node_id
+        {
+            let task = plan.job(node);
+            if task == node {
+                let name = plan.task_title(task);
+                return tr!(self.locale, "Waits for the audit: {name}", name);
+            }
+            let name = plan.task_key(task);
+            let moving = matches!(
+                wait.state.as_deref(),
+                Some("waiting" | "running" | "active")
+            );
+            return if moving {
+                tr!(self.locale, "Waits for the integration of {name}", name)
+            } else {
+                tr!(self.locale, "Waits for {name}, it has stopped", name)
+            };
+        }
         if let Some(resource) = &wait.name {
             return tr!(self.locale, "Waits for resource {resource}", resource);
         }

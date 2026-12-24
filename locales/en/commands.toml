@@ -23,7 +23,7 @@ Replacement
 ap add KEY --replace --dry-run shows a new generation of the same jobId. After dispatch only a failed local file can be replaced, after stop and reconciliation. When data.request is present, open ap show Q --run ID. requestCreated tells a new question from one that is already open. The approval covers only the withdrawal of the old generation. Repeat add --replace after the approval and before resume. The new inputs are checked again."""
 result = """
 Check
-In --json compare data.change.before and data.queue by jobId and generation. The position in jobs, counted from one, sets the priority, order sets the integration. Equal revisions mean the same contents. change.reused lists explicit repeated assignments, change.excluded lists what --all skipped and why. change.replacement means a withdrawal is needed."""
+In --json compare data.change.before and data.queue by jobId and generation. The position in jobs, counted from one, sets the priority. order lists only the accepted jobs in the order of acceptance. Equal revisions mean the same contents. change.reused lists explicit repeated assignments, change.excluded lists what --all skipped and why. change.replacement means a withdrawal is needed."""
 source = """
 Source settings
 In [sources.NAME] set adapter, directory, workflow and inputs. The fields of files and specs are text (UTF-8), file (artifact) and path. For files the path equals the key, for specs it is the path from the project root. In local use text or file to reach the contents. For a delivery in Git pass path from the pinned base to a required preparation step. See ap get plan --json and ap get examples documents."""
@@ -127,10 +127,10 @@ storage = "If the files are lost, part of the diagnostics is still available wit
 [commands.move]
 options = """
 Priority
-Take a jobId from ap queue. ap move J2 --first or ap move J2 --before J1 changes the preparation priority. Dependencies and barriers stay. After the start the integration order is fixed. New deliveries go to the end."""
+Take a jobId from ap queue. ap move J2 --first or ap move J2 --before J1 changes the priority. Of two ready Git jobs the first one by priority is integrated. Dependencies stay, and a started integration keeps its place. After the start only a job that is not dispatched yet can move. It may enter the current audit group in place of another one, see ap plan and ap status."""
 result = """
 Check
-In --json find data.change.jobId in data.change.before.jobs and in data.queue.jobs. Positions are counted from one. Compare order separately. Equal revisions mean nothing moved."""
+In --json find data.change.jobId in data.change.before.jobs and in data.queue.jobs. Positions are counted from one. order holds the accepted jobs and does not change. Equal revisions mean nothing moved."""
 warning = "{{edit}}"
 
 [commands.pause]
@@ -139,7 +139,7 @@ result = "Suspends dispatch and admission until resume or an explicit continuati
 [commands.plan]
 checks = "With check = true an array input with inputs.issues = { rejections = [\"review\", \"facts\"] } receives earlier refusals of the named checks of the same output. The condition when = { nonEmpty = \"issues\" } skips the comparison when the list is empty. A skipped step has no outputs. See report-recheck in ap get examples report."
 errors = "If a reference is unknown, see error.diagnostic in --json. Find file, node and field (indexes from zero) and compare received with available. For words.coutn choose words.count and repeat plan. If the operation name is unknown, check [operations] in autopilot.toml or the saved list of built-in operations. Add --graph for Markdown."
-result = "Checks a project of version 2 and shows a plan of version 2 without starting programs. local does not need Git. For agent arguments (args) and their limits see ap get. With --workflow pass one --input name=value per port. A [[nodes]] entry with a program accepts timeout = \"10m\". In the plan timeoutMs limits each phase in timedPhases separately. longRunningAfter only notifies. wait --timeout limits the observer. For automatic retries see data.retry in --json. After the start effects and costs may repeat. invalid_request concerns the request and --input, invalid_project concerns the TOML, the schema and the links."
+result = "Checks a project of version 2 and shows a plan of version 3 without starting programs. In a Git queue queue.jobs sets the priority, queue.chains the steps of each integration, queue.audits the groups. local does not need Git. For agent arguments (args) and their limits see ap get. With --workflow pass one --input name=value per port. A [[nodes]] entry with a program accepts timeout = \"10m\". In the plan timeoutMs limits each phase in timedPhases separately. longRunningAfter only notifies. wait --timeout limits the observer. For automatic retries see data.retry in --json. After the start effects and costs may repeat. invalid_request concerns the request and --input, invalid_project concerns the TOML, the schema and the links."
 
 [commands.plan.retry]
 invalidResponse = "Any agent: a finished turn with code 0 and a missing or wrong response or outputs. A denied access or a damaged stream rules a retry out."
@@ -151,7 +151,7 @@ unstarted = "A temporary refusal before the program starts. Only with this cause
 
 [commands.queue]
 read = "For general diagnostics use status --run ID from nextRead. There is no ID before the first write. A started queue without jobs waits for add or stop --abandon --run ID."
-result = "The contents of the current queue by preparation priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order the Git integration order. progress of each row has an address and the explanation that is available."
+result = "The contents of the current queue by priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order the accepted Git jobs in the order of acceptance. progress of each row has an address and the explanation that is available."
 
 [commands.remove]
 options = """
@@ -159,7 +159,7 @@ Removal
 Take a jobId from ap queue. ap remove J2 takes out a waiting job without consumers. A dispatched job needs a stop, a check of its effects and --abandon. Removal keeps the history and does not undo external effects."""
 result = """
 Check
-In --json find data.change.jobId in data.change.before.jobs. Compare revision and order with data.queue. Removing the last job keeps the queue and the build. Fill it with add. Before the start the state is queued, after the start attention, on a pause or after stop paused. After you fill a started queue that has no driver, run resume --run ID."""
+In --json find data.change.jobId in data.change.before.jobs. Compare revision with data.queue. Removing the last job keeps the queue and the build. Fill it with add. Before the start the state is queued, after the start attention, on a pause or after stop paused. After you fill a started queue that has no driver, run resume --run ID."""
 warning = "{{edit}}"
 
 [commands.resume]

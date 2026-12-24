@@ -41,29 +41,71 @@ pub(crate) struct Import {
     pub edition: Option<Edition>,
 }
 
+// An accepted pair keeps the provenance of its acceptance.
+pub(crate) struct Accepted<'a> {
+    pub job: &'a String,
+    pub deliver: &'a String,
+    base: &'a Material,
+    commit: &'a Material,
+}
+
+impl<'a> Accepted<'a> {
+    pub fn sha(&self) -> &'a str {
+        self.commit.value.as_str().expect("checked delivery output")
+    }
+}
+
 impl Queue {
     pub fn resolver(&self) -> Option<&str> {
         self.settings.as_ref()?.resolve.as_deref()
     }
 
-    // The first gap is the acceptance boundary, including during replay.
-    pub fn accepted<'a, 's>(
+    // One decision accepts at most one job, so the journal version of the
+    // outputs gives the order of acceptance, including during replay.
+    pub fn accepted<'a>(
         &'a self,
-        status: impl Fn(&str) -> Option<&'s Status> + 'a,
-    ) -> impl Iterator<Item = (&'a str, &'s str)> {
-        self.order.iter().map_while(move |job| {
-            let id = &self.chains[job].deliver;
-            let Status::Succeeded { outputs } = status(id)? else {
-                return None;
-            };
-            Some((
-                id.as_str(),
-                outputs["commit"]
-                    .value
-                    .as_str()
-                    .expect("checked delivery output"),
-            ))
-        })
+        status: impl Fn(&str) -> Option<&'a Status>,
+    ) -> Vec<Accepted<'a>> {
+        let mut accepted: Vec<_> = self
+            .chains
+            .iter()
+            .filter_map(|(job, chain)| {
+                let Status::Succeeded { outputs } = status(&chain.deliver)? else {
+                    return None;
+                };
+                Some(Accepted {
+                    job,
+                    deliver: &chain.deliver,
+                    base: &outputs["base"],
+                    commit: &outputs["commit"],
+                })
+            })
+            .collect();
+        accepted.sort_by_key(|a| a.commit.version);
+        accepted
+    }
+
+    // The next integration and every new delivery worktree start here.
+    pub fn head<'a>(&'a self, status: impl Fn(&str) -> Option<&'a Status>) -> &'a str {
+        self.accepted(status)
+            .last()
+            .map_or(self.git().base.as_str(), Accepted::sha)
+    }
+
+    // The outputs of the step that opens an audit worktree. They pass on the
+    // materials of the first and the last acceptance in the group.
+    pub fn bounds<'a>(
+        &'a self,
+        node: &str,
+        status: impl Fn(&str) -> Option<&'a Status>,
+    ) -> Option<Map<Material>> {
+        let group = &self.audits.get(node.strip_suffix("/@base")?)?.group;
+        let mut members = self.accepted(status);
+        members.retain(|a| group.contains(a.job));
+        Some(Map::from([
+            ("base".into(), members.first()?.base.clone()),
+            ("head".into(), members.last()?.commit.clone()),
+        ]))
     }
 
     pub fn label(&self) -> &str {
@@ -375,13 +417,16 @@ impl Queue {
         Ok(())
     }
 
+    // Divide deliveries into groups and return the sequence that forms them.
+    // Accepted jobs come first in the order of acceptance, then the issued
+    // ones. The rest follows the priority, each job after its dependencies.
     fn arrange(
         &mut self,
         state: &State,
         catalog: &Catalog,
         paths: &Map<String>,
         assigned: &Map<Edition>,
-    ) -> Result<(), Message> {
+    ) -> Result<Vec<String>, Message> {
         let mut pending = self
             .jobs
             .iter()
@@ -401,21 +446,27 @@ impl Queue {
         if !deliveries.is_empty() && self.target.is_none() {
             return Err("delivery requires execution.queueWorkspace = git".into());
         }
-        let frozen: Vec<_> = self
-            .order
-            .iter()
-            .filter(|id| state.begun() && deliveries.contains(*id))
-            .cloned()
-            .collect();
-        self.order.clear();
+        let accepted = self.accepted(|id| state.status(id));
+        pending.sort_by_key(|(job, _)| {
+            let id = &job.job_id;
+            match accepted.iter().position(|a| a.job == id) {
+                Some(position) => (0, position),
+                None if deliveries.contains(id) && state.issued(id) => (1, 0),
+                None => (2, 0),
+            }
+        });
+        for (job, deps) in &mut pending {
+            // The predecessors of an issued delivery have already succeeded.
+            if deliveries.contains(&job.job_id) && state.issued(&job.job_id) {
+                deps.clear();
+            }
+        }
+
+        let mut sequence = Vec::new();
         while !pending.is_empty() {
-            let next = frozen.get(self.order.len());
-            let Some(i) = pending.iter().position(|(j, deps)| {
-                deps.is_empty()
-                    && (!deliveries.contains(&j.job_id) || next.is_none_or(|id| id == &j.job_id))
-            }) else {
+            let Some(i) = pending.iter().position(|(_, deps)| deps.is_empty()) else {
                 return Err(format!(
-                    "cycle or fixed delivery order conflict: {:?}",
+                    "dependency cycle: {:?}",
                     pending
                         .iter()
                         .map(|(j, d)| (&j.job_id, d))
@@ -428,22 +479,22 @@ impl Queue {
                 deps.remove(&job.job_id);
             }
             if deliveries.contains(&job.job_id) {
-                self.order.push(job.job_id.clone());
+                sequence.push(job.job_id.clone());
             }
         }
         self.audits.clear();
         for (index, m) in catalog.config.milestones.iter().enumerate() {
-            for (group, ids) in self.order.chunks_exact(m.every).enumerate() {
+            for (group, ids) in sequence.chunks_exact(m.every).enumerate() {
                 self.audits.insert(
                     format!("M{}-{}", index + 1, group + 1),
                     Audit {
                         workflow: m.workflow.clone(),
-                        group: ids.to_vec(),
+                        group: ids.iter().cloned().collect(),
                     },
                 );
             }
         }
-        Ok(())
+        Ok(sequence)
     }
 }
 
@@ -460,7 +511,6 @@ impl Plan {
             jobs: vec![],
             chains: Map::new(),
             routes: Map::new(),
-            order: vec![],
             audits: Map::new(),
             settings: None,
             target,
@@ -517,7 +567,8 @@ impl Plan {
         q.revision += 1;
         // Existing source references pin the original file as well as its
         // byte revision. Recheck both before publishing a replacement.
-        q.arrange(state, catalog, &paths, &old.editions)
+        let sequence = q
+            .arrange(state, catalog, &paths, &old.editions)
             .map_err(Rejection::Request)?;
         q.chains.clear();
         q.routes.clear();
@@ -529,6 +580,19 @@ impl Plan {
                     &[],
                     &["base"],
                     msg!("Pin the accepted base, create a separate worktree"),
+                    None,
+                ),
+            );
+        }
+        if !q.audits.is_empty() {
+            plan.definitions.insert(
+                "@group".into(),
+                Definition::local(
+                    &[],
+                    &["base", "head"],
+                    msg!(
+                        "Take the bounds of the accepted group, create a worktree at its last commit"
+                    ),
                     None,
                 ),
             );
@@ -563,18 +627,13 @@ impl Plan {
                 id,
                 &j.workflow,
                 inputs,
+                "@base",
                 q.dependencies(j).map_err(Rejection::Request)?,
             )
             .map_err(Rejection::Project)?;
         }
         (catalog.configure)(catalog, &mut plan, &mut q)
             .map_err(|e| Rejection::Project(e.into()))?;
-        for pair in q.order.windows(2) {
-            let prev = &q.chains[&pair[0]].deliver;
-            let next = &q.chains[&pair[1]].candidate;
-            plan.nodes.get_mut(next).unwrap().needs.insert(prev.clone());
-        }
-
         for (id, audit) in &q.audits {
             catalog
                 .workflow(&audit.workflow)
@@ -584,23 +643,23 @@ impl Plan {
                     format!("{id}: audit cannot deliver").into(),
                 ));
             }
-            let first = &q.chains[&audit.group[0]].deliver;
-            let last = audit.group.last().unwrap();
-            let head = &q.chains[last].deliver;
-            let inputs = Map::from([
-                ("base".into(), reference(format!("{first}.base"))),
-                ("head".into(), reference(format!("{head}.commit"))),
-            ]);
+            // Any member can turn out to be the first or the last one accepted.
+            let bound = |port: &str| (port.into(), reference(format!("{id}/@base.{port}")));
+            let accepted = |job| q.chains[job].deliver.clone();
             plan.instance(
                 catalog,
                 id,
                 &audit.workflow,
-                inputs,
-                Names::from([head.clone()]),
+                Map::from([bound("base"), bound("head")]),
+                "@group",
+                audit.group.iter().map(accepted).collect(),
             )
             .map_err(Rejection::Project)?;
-            let index = q.order.iter().position(|j| j == last).unwrap();
-            for j in &q.order[index + 1..] {
+            let end = sequence
+                .iter()
+                .rposition(|job| audit.group.contains(job))
+                .unwrap();
+            for j in &sequence[end + 1..] {
                 plan.nodes
                     .get_mut(&format!("{j}/@base"))
                     .unwrap()
@@ -644,6 +703,7 @@ impl Plan {
         id: &str,
         workflow: &str,
         inputs: Map<Resolved>,
+        checkout: &str,
         deps: Names,
     ) -> Result<(), Message> {
         let graph = catalog
@@ -686,7 +746,7 @@ impl Plan {
             self.nodes.insert(
                 base.clone(),
                 Step {
-                    uses: "@base".into(),
+                    uses: checkout.into(),
                     internal_to: Some(id.into()),
                     needs: deps,
                     ..Default::default()

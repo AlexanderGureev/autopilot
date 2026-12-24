@@ -66,7 +66,7 @@ function runScreen(root) {
     { id: 'architecture', who: 'codex', rails: '  │', after: '│ │', about: tr('Review the architecture of the change') },
     { id: 'review', who: 'claude', lane: 1, rails: '│  ', after: '│ │', about: tr('Review the code and the tests') },
     { id: 'verify', who: 'Git', command: 'npm test', before: '├─╯', after: '│', about: tr('Verify the snapshot and create the author commit') },
-    { id: 'candidate', who: 'Git', after: '│', about: tr('Integrate with the previous result and repeat verify') },
+    { id: 'candidate', who: 'Git', after: '│', about: tr('Integrate with the last accepted result and repeat verify') },
     { id: 'deliver', who: 'Git', after: '│', about: tr('Accept into the run journal. The user branch stays as it was.') },
     { id: 'cleanup', label: tr('Clean up'), who: 'Git', about: tr('Release the worktrees after acceptance') }
   ]
@@ -115,17 +115,19 @@ function runScreen(root) {
   const running = () => sim.tasks.reduce((sum, task) => sum + STEPS.filter(step => task.steps[step.id].status === 'running').length, 0)
   const doneSteps = task => STEPS.filter(step => task.steps[step.id].status === 'done').length
 
-  // What a waiting step waits for: a step of its task, the delivery of the
-  // previous task, or nothing but a free executor.
+  // One task is integrated at a time, from its candidate to the acceptance.
+  const integrating = task => task.steps.candidate.status !== 'waiting' && task.steps.deliver.status !== 'done'
+
+  // What a waiting step waits for: a step of its task, the integration of
+  // another task, or nothing but a free executor.
   function blockedBy(task, id) {
     if (task.steps[id].status !== 'waiting') return 'state'
 
     const missing = NEEDS[id].find(need => task.steps[need].status !== 'done')
     if (missing) return label(missing)
 
-    const previous = sim.tasks[task.index - 1]
-    if (id === 'candidate' && previous && previous.steps.deliver.status !== 'done') return previous.key
-    return null
+    const holder = id === 'candidate' && sim.tasks.find(other => other !== task && integrating(other))
+    return holder ? tr('the integration of {name}', { name: holder.key }) : null
   }
 
   function kindOf(task) {
