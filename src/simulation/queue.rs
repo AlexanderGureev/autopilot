@@ -1,5 +1,6 @@
 pub(super) mod delivery;
 pub(super) mod format;
+pub(super) mod independent;
 use crate::app::sources::Documents;
 use crate::locale::Locale;
 use crate::message::Message;
@@ -220,7 +221,7 @@ fn composition(c: &Catalog) -> Result<Session, Message> {
     )?;
     let q = s.plan.queue.as_ref().unwrap();
     let own = |id: &String| {
-        let needs = &s.plan.nodes[&q.chains[id].candidate].needs;
+        let needs = &s.plan.nodes[q.chains[id].version()].needs;
         needs.iter().all(|other| s.plan.job(other) == id)
     };
     ensure(
@@ -562,8 +563,8 @@ fn actions(s: &Session, p: Phase) -> Vec<&Action> {
 }
 
 // Follow the integration through the journal without asking the scheduler.
-// Acceptance, a revoked source or removal of the job gives it back. A return
-// and the next selection may share one decision.
+// Acceptance or removal of the job gives it back. An integrated job never
+// returns to its author.
 pub(super) fn integrations(s: &Session) -> Result<Vec<String>, Message> {
     let mut selected = Vec::<String>::new();
     let mut holder = None::<String>;
@@ -589,7 +590,12 @@ pub(super) fn integrations(s: &Session) -> Result<Vec<String>, Message> {
             if let Some(commit) = accepted {
                 head = commit.value.as_str().unwrap().into();
             }
-            if revoked || accepted.is_some() || changes("/verify").is_some() {
+            if changes("/verify").is_some() {
+                return Err(
+                    format!("INV-028: record {index} took {job} back to its author").into(),
+                );
+            }
+            if revoked || accepted.is_some() {
                 holder = None;
             }
         }
@@ -614,13 +620,84 @@ pub(super) fn integrations(s: &Session) -> Result<Vec<String>, Message> {
     Ok(selected)
 }
 
+// The last confirmed outcome of an attempt and the record that brought it.
+fn result<'a>(s: &'a Session, id: &str) -> Option<(usize, &'a Outcome)> {
+    s.history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, r)| match &r.event {
+            Event::Finished {
+                attempt_id,
+                outcome,
+                ..
+            }
+            | Event::Reconciled {
+                attempt_id,
+                outcome,
+                ..
+            } if attempt_id == id && !matches!(outcome, Outcome::Unknown { .. }) => {
+                Some((index, outcome))
+            }
+            _ => None,
+        })
+}
+
+// The successful project checks of one commit. Each ran in a worktree opened
+// for this very commit, never in the worktree of the author.
+pub(super) fn project_checks<'a>(s: &'a Session, job: &str, commit: &str) -> Vec<&'a Action> {
+    let made = |a: &Action| match (a.work.as_ref().unwrap().phase, result(s, &a.attempt_id)) {
+        (Copy, Some((_, Outcome::Completed { .. }))) => a.work.as_ref().unwrap().base == commit,
+        (
+            Integrate | Seal,
+            Some((
+                _,
+                Outcome::Fact {
+                    fact: Fact::Candidate { commit: sha, .. },
+                },
+            )),
+        ) => sha == commit,
+        _ => false,
+    };
+    let opened: Vec<_> = [Copy, Integrate, Seal]
+        .into_iter()
+        .flat_map(|p| actions(s, p))
+        .filter(|a| a.job_id == job && made(a))
+        .collect();
+    [Verify, Recheck]
+        .into_iter()
+        .flat_map(|p| actions(s, p))
+        .filter(|a| {
+            let w = a.work.as_ref().unwrap();
+            let at = result(s, &a.attempt_id);
+            a.job_id == job
+                && a.assignment.uses == "git.verify"
+                && w.candidate == commit
+                && matches!(at, Some((_, Outcome::Completed { .. })))
+                && opened.iter().any(|o| {
+                    o.node_id == a.node_id
+                        && o.work.as_ref().unwrap().slot == w.slot
+                        && result(s, &o.attempt_id).map(|r| r.0) < at.map(|r| r.0)
+                })
+        })
+        .collect()
+}
+
+pub(super) struct Acceptance<'a> {
+    pub job: &'a str,
+    pub base: &'a str,
+    pub commit: &'a str,
+    pub series: bool,
+}
+
 // Read acceptance records in journal order, independently of the result
-// projection. A delivery and the next assignment may share one decision.
-pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> {
+// projection. A delivery and the next assignment may share one decision. Only
+// the series moves its base.
+pub(super) fn acceptances(s: &Session) -> Result<Vec<Acceptance<'_>>, Message> {
     integrations(s)?;
     let q = s.plan.queue.as_ref().unwrap();
-    let mut head = None;
-    let mut count = 0;
+    let mut head = q.git().base.as_str();
+    let mut accepted = Vec::new();
     for (index, record) in s.history.iter().enumerate() {
         for (job, chain) in &q.chains {
             let Some(Status::Succeeded { outputs }) = record.changes.get(&chain.deliver) else {
@@ -648,7 +725,8 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> 
                 .assigned(id)
                 .ok_or("INV-027: missing acceptance assignment")?;
             let work = a.work.as_ref().unwrap();
-            let base = head.unwrap_or(q.git().base.as_str());
+            let series = chain.candidate.is_some();
+            let base = if series { head } else { &q.git().base };
             let port = |key: &str, value: &str| {
                 outputs.get(key).is_some_and(|m| {
                     m.source == format!("{}.{key}", chain.deliver)
@@ -672,26 +750,81 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> 
                 )
                 .into());
             }
-            if expected.get(count).copied() != Some(job) {
+            let commit = work.candidate.as_str();
+            let checks = project_checks(s, job, commit);
+            if !checks
+                .iter()
+                .any(|a| result(s, &a.attempt_id).is_some_and(|r| r.0 < index))
+            {
                 return Err(format!(
-                    "INV-028: expected {expected:?}, got {job} at position {count}"
+                    "INV-027: {job} accepted {commit} without a check of a clean copy"
                 )
                 .into());
             }
-            count += 1;
-            head = Some(work.candidate.as_str());
+            if accepted.iter().any(|a: &Acceptance| a.job == job) {
+                return Err(format!("INV-027: {job} was accepted twice").into());
+            }
+            if series {
+                head = commit;
+            }
+            accepted.push(Acceptance {
+                job,
+                base,
+                commit,
+                series,
+            });
         }
     }
+    Ok(accepted)
+}
+
+// The series in the order of acceptance. The result of the run and its order
+// describe nothing else, while every accepted job keeps its own pair.
+pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> {
+    let accepted = acceptances(s)?;
+    let series: Vec<_> = accepted.iter().filter(|a| a.series).collect();
     let summary = s.summary("run", false, s.time());
-    let view = summary.git_result.ok_or("INV-028: missing gitResult")?;
-    if count != expected.len() || summary.order != expected || view.result_sha.as_deref() != head {
+    let mut chains = s.plan.queue.as_ref().unwrap().chains.values();
+    let integrated = chains.any(|c| c.candidate.is_some());
+    let head = series.last().map(|a| a.commit);
+    let view = summary.git_result.as_ref();
+    if !series.iter().map(|a| a.job).eq(expected.iter().copied())
+        || summary.order != expected
+        || view.is_some() != integrated
+        || view.and_then(|r| r.result_sha.as_deref()) != head
+    {
         return Err(format!(
-            "INV-028: expected {expected:?} with head {head:?}, got {count} and {:?}",
-            view.result_sha
+            "INV-028: expected {expected:?} with head {head:?}, got {:?} and {:?}",
+            summary.order,
+            view.map(|r| &r.result_sha)
         )
         .into());
     }
+    for row in &summary.jobs {
+        let pair = accepted.iter().find(|a| a.job == row.job_id);
+        let shown = row.accepted.as_ref();
+        ensure(
+            shown.map(|v| (v.comparison.base_sha.as_str(), v.candidate_sha.as_deref()))
+                == pair.map(|a| (a.base, Some(a.commit)))
+                && shown.is_none_or(|v| v.stage == crate::app::delivery::Stage::Included),
+            &format!("INV-028: {} shows another accepted pair", row.job_id),
+        )?;
+    }
     Ok(())
+}
+
+// The accepted jobs outside the series.
+pub(super) fn separately(s: &Session, expected: &[&str]) -> Result<(), Message> {
+    let accepted = acceptances(s)?;
+    let jobs: Vec<_> = accepted
+        .iter()
+        .filter(|a| !a.series)
+        .map(|a| a.job)
+        .collect();
+    ensure(
+        jobs == expected,
+        &format!("INV-028: expected independent {expected:?}, got {jobs:?}"),
+    )
 }
 
 fn prepared(commit: String) -> Outcome {
@@ -721,10 +854,7 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
             "tree",
             json!(format!("T{job}-{}", actions(s, Capture).len())),
         ),
-        Commit => out(
-            "commit",
-            json!(format!("S{job}-{}", actions(s, Commit).len())),
-        ),
+        Commit => prepared(format!("S{job}-{}", actions(s, Commit).len())),
         Integrate if w.base == w.target => prepared(w.source.clone()),
         Integrate => fact(Fact::ReadyToSeal),
         Seal => prepared(format!("C{}", actions(s, Seal).len())),
@@ -740,7 +870,7 @@ fn finish(s: &mut Session, a: &Action, outcome: Outcome) -> Result<(), Message> 
     } = &outcome
     {
         ensure(
-            matches!(phase, Integrate | Seal) && !commit.is_empty(),
+            matches!(phase, Commit | Integrate | Seal) && !commit.is_empty(),
             "candidate evidence violates its contract",
         )?;
     }
@@ -876,24 +1006,21 @@ pub(super) fn direct_delivery(seed: u64) -> Result<Session, Message> {
         &format!("direct delivery counts {counts}"),
     )?;
 
-    let rechecks = actions(&s, Recheck);
-    let [recheck] = rechecks.as_slice() else {
-        return Err("INV-027: expected exactly one direct Recheck".into());
+    let checks = actions(&s, Verify);
+    let [check] = checks.as_slice() else {
+        return Err("INV-027: expected exactly one check of a direct commit".into());
     };
-    let w = recheck.work.as_ref().unwrap();
+    let w = check.work.as_ref().unwrap();
     ensure(
-        w.source == w.candidate
-            && recheck.inputs["source"].value == w.candidate
-            && matches!(
-                s.state.receipt(&recheck.attempt_id),
-                Some((Outcome::Completed { .. }, _))
-            )
+        actions(&s, Recheck).is_empty()
+            && project_checks(&s, "J1", &w.candidate).len() == 1
+            && actions(&s, Integrate)[0].inputs["source"].value == w.candidate
             && actions(&s, CheckCriteria).is_empty()
             && s.step("J1/deliver").questions.is_empty()
             && actions(&s, CheckTarget)
                 .first()
                 .is_some_and(|a| a.inputs["candidate"].value == w.candidate),
-        "INV-027: expected automatic acceptance of the rechecked direct commit",
+        "INV-027: expected automatic acceptance of the commit checked once",
     )?;
     deliveries(&s, &["J1"])?;
 
@@ -1215,7 +1342,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, Message> {
     ensure(
         reviewers.len() == 6
             && commands.len() == 2
-            && actions(&s, Commit).len() == 1
+            && actions(&s, Commit).len() == 2
             && s.state.repairs()["J1/impl"] == 2,
         "versioned checks",
     )?;
@@ -1872,6 +1999,8 @@ fn stopped_integration(seed: u64) -> Result<(), Message> {
                     message: "file".into(),
                     dependency: false,
                 }),
+                // Only a new commit is prepared and checked again.
+                ("failure" | "unknown", Integrate) => fact(Fact::ReadyToSeal),
                 ("failure", Prepare) if a.node_id == "J1/candidate" => failed(),
                 ("unknown", Recheck) => Outcome::Unknown {
                     message: "interrupted".into(),
@@ -1947,133 +2076,58 @@ fn stopped_integration(seed: u64) -> Result<(), Message> {
     Ok(())
 }
 
-// The repeated check rejects J1 itself. Its version is withdrawn, J2 goes
+// The check of the author commit rejects J1 before its integration. J2 goes
 // first and the repaired J1 is integrated on the result of J2.
-fn returned_integration(seed: u64) -> Result<(), Message> {
+fn rejected_commit(seed: u64) -> Result<(), Message> {
     let mut s = begin(&catalog()?, add(&["010", "009a"]))?;
-    prepare(&mut s, "J1", Some(Recheck))?;
-    prepare(&mut s, "J2", None)?;
-    ensure(
-        integrations(&s)? == ["J1"],
-        "J2 overtook a current integration",
-    )?;
-    let check = s.state.latest("J1/candidate").unwrap().clone();
+    prepare(&mut s, "J1", Some(Verify))?;
+    let check = s.state.latest("J1/verify").unwrap().clone();
+    let old = check.work.as_ref().unwrap().candidate.clone();
     finish(&mut s, &check, failed())?;
-    let old = s
-        .inspect("J1", "run", false)?
-        .delivery
-        .ok_or("missing withdrawn version")?;
     ensure(
-        old.stage == crate::app::delivery::Stage::Historical
-            && old.candidate_sha.is_some()
-            && integrations(&s)? == ["J1", "J2"]
+        integrations(&s)?.is_empty()
+            && s.state.integration(&s.plan).is_none()
             && actions(&s, Author)
                 .iter()
                 .filter(|a| a.job_id == "J1")
                 .count()
                 == 2,
-        "INV-028: a withdrawn version stayed current or held the integration",
+        "INV-028: a rejected commit took the integration",
     )?;
+    prepare(&mut s, "J2", None)?;
+    deliveries(&s, &["J2"])?;
     settle(&mut s, seed)?;
     deliveries(&s, &["J2", "J1"])?;
+
     let targets: Vec<_> = actions(&s, Integrate)
         .into_iter()
         .map(|a| (a.job_id.as_str(), a.work.as_ref().unwrap().target.clone()))
         .collect();
-    let accepted = actions(&s, CheckTarget)[0].work.as_ref().unwrap();
+    let [second, first] =
+        <[_; 2]>::try_from(acceptances(&s)?).map_err(|_| "expected both deliveries".to_owned())?;
+    let merge = actions(&s, Integrate).pop().unwrap().work.as_ref().unwrap();
+    let copies: std::collections::BTreeSet<_> = actions(&s, Verify)
+        .into_iter()
+        .filter(|a| a.job_id == "J1")
+        .map(|a| &a.work.as_ref().unwrap().slot)
+        .collect();
     ensure(
         s.closed()
-            && targets
-                == [
-                    ("J1", "initial".into()),
-                    ("J2", "initial".into()),
-                    ("J1", accepted.candidate.clone()),
-                ],
+            && targets == [("J2", "initial".into()), ("J1", second.commit.into())]
+            && copies.len() == 2
+            && merge.source != old
+            && first.base == second.commit
+            && project_checks(&s, "J1", &old).is_empty()
+            && project_checks(&s, "J1", &merge.source).len() == 1
+            && project_checks(&s, "J1", first.commit).len() == 1,
         &format!("INV-028: the repaired job missed the new base: {targets:?}"),
     )?;
     s.replay()
 }
 
-// A return after the consent withdraws a reservation that relied on it. The
-// next integration starts only once that reservation settles.
-fn withdrawn_reservation() -> Result<(), Message> {
-    let mut files = workflows();
-    files.insert(
-        "implement-heavy".into(),
-        with_approval(HEAVY).replace(
-            "[outputs]",
-            "[[nodes]]\nid='notify'\nuses='project.report@1'\ninputs.topic={value='approved'}\nafter=['approve']\n[outputs]",
-        ),
-    );
-    // The third slot stays free for the integration of J2.
-    let project = PROJECT.replace("maxParallel = 2", "maxParallel = 3");
-    let c = Catalog::read(&project, &files)?;
-    let mut s = begin(&c, heavy())?;
-    prepare(&mut s, "J1", Some(Integrate))?;
-    select(&mut s, &c, add(&["009a"]))?;
-    settle(&mut s, 0)?;
-    ensure(
-        integrations(&s)? == ["J1"] && s.state.requests().len() == 1,
-        "missing consent to the candidate",
-    )?;
-    let request_id = s.state.requests().keys().next().unwrap().clone();
-    send(
-        &mut s,
-        Event::Answer {
-            request_id,
-            answer: Answer::Approve,
-        },
-    )?;
-
-    let apply =
-        |s: &mut Session, event| s.apply(&mut Memory::snapshot(s).journal(), "run", event, 1);
-    apply(&mut s, Event::Wake)?;
-    let deliver = s.state.latest("J1/deliver").ok_or("missing check")?.clone();
-    let notify = s.state.latest("J1/notify").ok_or("missing notice")?.clone();
-    let site = super::site(&s.plan, &deliver);
-    apply(
-        &mut s,
-        Event::Admit {
-            attempt_id: deliver.attempt_id.clone(),
-            site,
-        },
-    )?;
-    apply(
-        &mut s,
-        finished(&deliver, fact(Fact::Defect("missing evidence".into()))),
-    )?;
-    apply(&mut s, Event::Wake)?;
-    ensure(
-        s.state.withdrawn(&notify.attempt_id)
-            && s.state.issued("J1")
-            && !s.state.integrating("J1/candidate")
-            && s.state.running().count() == 2
-            && s.state.latest("J2/candidate").is_none()
-            && wait(&s, "J2/candidate")[0]["nodeId"] == "J1/deliver",
-        "INV-028: the next integration ignored a withdrawn reservation",
-    )?;
-    apply(
-        &mut s,
-        Event::Reconciled {
-            attempt_id: notify.attempt_id,
-            outcome: Outcome::Unstarted {
-                message: "withdrawn".into(),
-                temporary: false,
-            },
-            diagnostics: super::stopped(),
-        },
-    )?;
-    apply(&mut s, Event::Wake)?;
-    ensure(
-        integrations(&s)? == ["J1", "J2"],
-        "INV-028: a settled return kept the integration",
-    )
-}
-
 pub(super) fn candidates(seed: u64) -> Result<Session, Message> {
     stopped_integration(seed)?;
-    returned_integration(seed)?;
-    withdrawn_reservation()?;
+    rejected_commit(seed)?;
     let mut last = None;
     let project = PROJECT
         .replace(
@@ -2132,7 +2186,9 @@ pub(super) fn candidates(seed: u64) -> Result<Session, Message> {
         }
         drive(&mut s, seed, |s, a, p| {
             Some(match p {
-                Recheck if mode == "reject" && actions(s, Recheck).len() == 1 => failed(),
+                Verify if mode == "reject" && actions(s, Verify).len() == 1 => failed(),
+                // A merge without a conflict makes a new commit.
+                Integrate if mode == "install" => fact(Fact::ReadyToSeal),
                 Recheck
                     if mode == "exhaust"
                         || mode == "conflict" && actions(s, Recheck).len() == 1 =>
@@ -2221,10 +2277,11 @@ pub(super) fn candidates(seed: u64) -> Result<Session, Message> {
         }
         match mode {
             "direct" => ensure(
-                actions(&s, Recheck).len() == 1
+                actions(&s, Verify).len() == 1
+                    && actions(&s, Recheck).is_empty()
                     && actions(&s, Resolve).is_empty()
                     && s.exit_code() == 0,
-                "direct commit must be verified",
+                "a direct commit must be verified once",
             )?,
             "reject" | "defect" => ensure(
                 actions(&s, Author).len() == 2
@@ -2931,7 +2988,8 @@ pub(super) fn project_check(seed: u64) -> Result<Session, Message> {
     )?;
     ensure(
         actions(&s, Verify)[0].inputs["subject"] == revision
-            && actions(&s, Recheck).len() == 1
+            && actions(&s, Verify).len() == 1
+            && actions(&s, Recheck).is_empty()
             && actions(&s, CheckTarget).is_empty(),
         "unverified delivery",
     )?;
@@ -4945,15 +5003,18 @@ fn protected_stop(seed: u64) -> Result<(), Message> {
         &mut s,
         Event::Reconciled {
             attempt_id: key,
-            outcome: out("commit", json!("confirmed")),
+            outcome: prepared("confirmed".into()),
             diagnostics: Diagnostics::default(),
         },
     )?;
     restart(&mut s)?;
     settle(&mut s, seed)?;
     ensure(
-        s.closed() && s.show(&request_id).is_none() && actions(&s, Commit).len() == 1,
-        "protected commit repeated after success",
+        s.closed()
+            && s.show(&request_id).is_none()
+            && actions(&s, Commit).len() == 1
+            && project_checks(&s, "J1", "confirmed").len() == 1,
+        "protected commit repeated after success or accepted without its check",
     )?;
     s.replay()
 }

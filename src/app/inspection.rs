@@ -458,7 +458,7 @@ impl Session {
                 let mut pending = Vec::new();
                 let queue = self.plan.queue.as_ref();
                 let chain = queue.and_then(|q| q.chains.get(self.plan.job(author)));
-                let integration = chain.filter(|c| &c.candidate == author);
+                let integration = chain.filter(|c| c.candidate.as_ref() == Some(author));
                 let used = integration.map_or_else(
                     || self.state.author_repairs(owner),
                     |c| {
@@ -560,7 +560,7 @@ impl Session {
             .queue
             .as_ref()
             .and_then(|q| q.chains.get(&job))
-            .filter(|c| name == job || ids.contains(&c.candidate) || ids.contains(&c.deliver))
+            .filter(|c| name == job || ids.contains(c.version()) || ids.contains(&c.deliver))
             .and_then(|_| self.delivery(&job));
         let mut advice = self.advise(run, live, issue, Some(selected));
         if node_id.is_none() && ids.contains(&job) && self.state.retryable(&self.plan, &job).is_ok()

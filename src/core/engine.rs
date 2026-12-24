@@ -453,38 +453,25 @@ impl State {
             })
     }
 
-    // A dispatched candidate stays in force until its materials are revoked.
-    pub fn integrating(&self, candidate: &str) -> bool {
+    // A dispatched step stays in force until its materials are revoked.
+    pub fn in_force(&self, id: &str) -> bool {
         self.nodes
-            .get(candidate)
+            .get(id)
             .is_some_and(|n| n.revision.operation.is_some())
     }
 
     // Name the current integration by its acceptance step. The first dispatch
-    // of a candidate takes it. Acceptance, removal of the job or a return to
-    // preparation gives it back. Such a return also withdraws reservations
-    // that relied on the candidate, so the next integration waits for them.
+    // of a candidate takes it, acceptance or removal of the job gives it back.
     pub fn integration<'a>(&self, plan: &'a Plan) -> Option<&'a str> {
-        let chains = &plan.queue.as_ref()?.chains;
-        let open =
-            |chain: &&Chain| !matches!(self.status(&chain.deliver), Some(Status::Succeeded { .. }));
-        let selected = chains
-            .values()
-            .filter(open)
-            .find(|chain| self.integrating(&chain.candidate));
-        let withdrawn = || {
-            self.nodes()
-                .filter(|(id, status)| {
-                    matches!(status, Status::Running { .. })
-                        && self.last(id).is_some_and(|a| a.withdrawal.is_some())
-                })
-                .find_map(|(id, _)| {
-                    let chain = chains.get(plan.job(id)).filter(open)?;
-                    let before = plan.predecessors().expect("checked plan");
-                    before[id].contains(&chain.candidate).then_some(chain)
-                })
-        };
-        selected.or_else(withdrawn).map(|c| c.deliver.as_str())
+        let mut chains = plan.queue.as_ref()?.chains.values();
+        let chain = chains.find(|chain| {
+            chain
+                .candidate
+                .as_deref()
+                .is_some_and(|id| self.in_force(id))
+                && !matches!(self.status(&chain.deliver), Some(Status::Succeeded { .. }))
+        })?;
+        Some(&chain.deliver)
     }
 
     pub fn running(&self) -> impl Iterator<Item = &String> {
@@ -1384,6 +1371,12 @@ impl State {
 
         let next = (rule.transition)(plan, action, outcome, diagnostics);
         let next = match next {
+            // A final cancellation keeps what is accepted and accepts nothing
+            // more, even if a success of an unknown check arrives late.
+            Next::Accept { .. } if self.mode == Mode::Abandon => {
+                self.revision(&id).status = Status::Cancelled;
+                return Ok(());
+            }
             Next::Accept {
                 base,
                 commit,
@@ -1391,13 +1384,13 @@ impl State {
             } => {
                 let q = plan.queue.as_ref().unwrap();
                 let chain = &q.chains[&action.job_id];
-                let head = q.head(|id| self.status(id));
-                let Status::Succeeded { outputs } = &self.nodes[&chain.candidate].revision.status
+                let current = q.base(&action.job_id, |id| self.status(id));
+                let Status::Succeeded { outputs } = &self.nodes[chain.version()].revision.status
                 else {
-                    return Err("missing candidate".into());
+                    return Err(format!("{id}: missing verified commit").into());
                 };
                 if chain.deliver != id
-                    || head != base
+                    || current != base
                     || outputs["commit"] != action.inputs["candidate"]
                     || outputs["commit"].value != commit
                 {

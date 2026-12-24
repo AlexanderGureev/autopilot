@@ -275,7 +275,8 @@ exec /usr/bin/git "$@"
     text = git("show", b + ":" + report)
     assert "Revised" in text and "private" not in text
     targets = (home / "checks").read_text().splitlines()
-    assert len(targets) == (3 if case == "interrupt" else 2)
+    # Without a merge the author commit is checked once.
+    assert len(targets) == (2 if case == "interrupt" else 1)
     assert all(not Path(target).exists() for target in targets), targets
 
 

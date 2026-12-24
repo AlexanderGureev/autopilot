@@ -90,10 +90,13 @@ const EXAMPLES: &[Example] = &[
         "generate",
         "examples/generate",
         "ap add --workflow generate --dry-run",
+        ".gitignore",
         "autopilot.toml",
         "workflows/generate.toml",
+        "workflows/independent.toml",
         "workflows/review.toml",
         "tools/check",
+        "tools/export",
         "tools/generate",
     ),
     example!(

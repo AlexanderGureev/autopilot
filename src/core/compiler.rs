@@ -788,13 +788,34 @@ impl Catalog {
         })
     }
 
-    pub fn requires_assignment(&self, name: &str) -> bool {
+    fn performs(&self, name: &str, wanted: fn(Role) -> bool) -> bool {
         self.graphs[name].source.nodes.iter().any(|node| {
             match &self.definitions[&node.uses].operation {
-                Operation::Workflow { workflow } => self.requires_assignment(workflow),
-                _ => self.definitions[&node.uses].role.is_some(),
+                Operation::Workflow { workflow } => self.performs(workflow, wanted),
+                _ => self.definitions[&node.uses].role.is_some_and(wanted),
             }
         })
+    }
+
+    pub fn requires_assignment(&self, name: &str) -> bool {
+        self.performs(name, |_| true)
+    }
+
+    // The links of the graph choose the way of delivery. Only an integration
+    // puts the commit into the common series.
+    pub fn integrates(&self, name: &str) -> bool {
+        self.performs(name, |role| role == Role::Candidate)
+    }
+
+    // A commit made from the base of the queue never contains the result of
+    // another job, so such a dependency needs both jobs in the series.
+    pub fn separate<'a>(&self, workflows: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let apart = workflows
+            .into_iter()
+            .find(|name| self.requires_assignment(name) && !self.integrates(name))?;
+        Some(format!(
+            "{apart} delivers independent commits from the queue base, the dependency needs a workflow with git.candidate@1 for both jobs"
+        ))
     }
 
     pub fn workflow(&self, name: &str) -> Result<&Graph, Message> {

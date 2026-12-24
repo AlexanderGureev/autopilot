@@ -128,8 +128,9 @@ terminal. Come back with ap watch --run ID. Once you take over the run,
 WATCH changes to RESUME. Ctrl+C performs stop for the driver and closes
 only the view for an observer. ap stop --abandon --run ID cancels for good.
 Before clean copy the files and save gitResult.resultSha as your own branch
-with git branch NAME SHA. The owner decides whether to apply it to a
-working branch.
+with git branch NAME SHA. Do the same with every independent commit, see
+ap clean --dry-run. The owner decides whether to apply it to a working
+branch.
 
 Language
 The terminal speaks English. AUTOPILOT_LANG=ru switches it to Russian.

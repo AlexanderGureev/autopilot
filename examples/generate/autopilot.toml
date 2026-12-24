@@ -10,6 +10,12 @@ verify = ["./tools/check"]
 kind = "command"
 argv = ["./tools/generate"]
 
+[operations."project.export@1"]
+kind = "external"
+argv = ["./tools/export"]
+inputs.commit = { type = "string" }
+outputs.patch = { type = "string", format = "artifact" }
+
 [operations."project.ship@1"]
 kind = "workflow"
 workflow = "git-delivery"

@@ -398,7 +398,10 @@ impl PreparedTools {
                     add(uses, argv);
                 }
                 let chain = queue.chains.get(job)?;
-                if [&chain.verify, &chain.candidate].contains(&&action.node_id) {
+                if std::iter::once(&chain.verify)
+                    .chain(&chain.candidate)
+                    .any(|id| *id == action.node_id)
+                {
                     add("git.verify", &queue.settings.as_ref()?.git.verify);
                 }
             }

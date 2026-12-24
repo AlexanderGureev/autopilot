@@ -45,14 +45,16 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
             Role::Verify,
             &["subject"],
             &["commit"],
-            msg!("Verify the snapshot and create the author commit"),
+            msg!("Commit the snapshot and verify a clean copy of the author commit"),
         ),
         (
             "git.candidate@1",
             Role::Candidate,
             &["source"],
             &["commit"],
-            msg!("Integrate with the last accepted result and repeat verify on the candidate SHA"),
+            msg!(
+                "Integrate with the last accepted result and verify the commit again if it is new"
+            ),
         ),
         (
             "git.deliver@1",
@@ -159,10 +161,6 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
     }
 
     let before = plan.predecessors()?;
-    if let Some(resolve) = q.resolver() {
-        plan.definitions
-            .insert(resolve.into(), catalog.definitions[resolve].clone());
-    }
     for job in &jobs {
         let chain = delivery_chain(plan, q, job, &before)?;
         // Reopening a parent call does not evaluate its dependencies again.
@@ -189,7 +187,7 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
         if !conditional.is_empty() {
             let affected = plan.affected(chain.owner());
             for id in conditional.iter().filter(|id| affected.contains(*id)) {
-                for gate in [&chain.candidate, &chain.verify] {
+                for gate in chain.candidate.iter().chain([&chain.verify]) {
                     if !before[gate].contains(id)
                         && !before[id].contains(gate)
                         && !gate.starts_with(&format!("{id}/"))
@@ -204,8 +202,14 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
             .get_mut(&format!("@cleanup/{job}"))
             .unwrap()
             .revoke_with
-            .insert(chain.candidate.clone());
+            .insert(chain.version().into());
         q.chains.insert(job.clone(), chain);
+    }
+    if q.chains.values().any(|chain| chain.candidate.is_some())
+        && let Some(resolve) = q.resolver()
+    {
+        plan.definitions
+            .insert(resolve.into(), catalog.definitions[resolve].clone());
     }
     Ok(())
 }
@@ -235,13 +239,21 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
     };
     let snapshot = unique(Role::Snapshot)?;
     let verify = unique(Role::Verify)?;
-    let candidate = unique(Role::Candidate)?;
+    let candidate = if members().any(|(_, n)| role(n) == Some(Role::Candidate)) {
+        Some(unique(Role::Candidate)?)
+    } else {
+        None
+    };
     let deliver = unique(Role::Deliver)?;
-    for (id, port, expected) in [
-        (&verify, "subject", format!("{snapshot}.tree")),
-        (&candidate, "source", format!("{verify}.commit")),
-        (&deliver, "candidate", format!("{candidate}.commit")),
-    ] {
+    let version = candidate.as_ref().unwrap_or(&verify);
+    let integration = candidate
+        .iter()
+        .map(|id| (id, "source", format!("{verify}.commit")));
+    for (id, port, expected) in [(&verify, "subject", format!("{snapshot}.tree"))]
+        .into_iter()
+        .chain(integration)
+        .chain([(&deliver, "candidate", format!("{version}.commit"))])
+    {
         if !matches!(&plan.nodes[id].inputs[port],Resolved::From{from} if *from==expected) {
             return Err(format!("{id}.{port}: expected from {expected}"));
         }
@@ -287,7 +299,7 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
                     }
                 }
             }
-            if ![&snapshot, &verify, &candidate, &deliver]
+            if ![&snapshot, &verify, version, &deliver]
                 .iter()
                 .any(|x| x.as_str() == producer)
             {
@@ -296,14 +308,14 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
             versions.insert(port.clone(), source);
             let required = if producer == snapshot && n.check && port == "subject" {
                 Some(&verify)
-            } else if producer == candidate || approval && producer != deliver {
+            } else if producer == version || approval && producer != deliver {
                 Some(&deliver)
             } else {
                 None
             };
             if let Some(gate) = required {
-                // Snapshot checks may skip an empty history. Candidate consumers
-                // and approvals still have to run on every delivery.
+                // Snapshot checks may skip an empty history. Consumers of the
+                // commit to accept and approvals have to run on every delivery.
                 if gate == &deliver {
                     unconditional(plan, id)?;
                 }
@@ -356,7 +368,7 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
     if let Some(a) = &author {
         affected.extend(plan.affected(a));
     }
-    let mut gates = vec![&verify, &candidate];
+    let mut gates: Vec<_> = std::iter::once(&verify).chain(&candidate).collect();
     if !q.protected.is_empty() {
         gates.push(&snapshot);
     }
@@ -429,7 +441,9 @@ pub(crate) fn routes(plan: &mut Plan) {
     let q = plan.queue.as_ref().unwrap();
     let prepare = q.settings.as_ref().is_some_and(|s| s.git.prepare.is_some());
     for c in q.chains.values() {
-        if let Some(review) = plan.reviews.get_mut(&c.candidate) {
+        if let Some(candidate) = &c.candidate
+            && let Some(review) = plan.reviews.get_mut(candidate)
+        {
             review.max_repairs = if q.resolver().is_some() { c.budget } else { 0 };
         }
     }
@@ -445,7 +459,7 @@ pub(crate) fn routes(plan: &mut Plan) {
         let job = plan.job(id);
         let mut route = match def.role {
             Some(Role::Snapshot) => vec![Capture],
-            Some(Role::Verify) => vec![Prepare, Inspect, Verify, Commit],
+            Some(Role::Verify) => vec![Commit, Copy, Prepare, Inspect, Verify, AcceptCopy],
             Some(Role::Candidate) => vec![
                 Integrate,
                 PrepareResolve,
@@ -470,7 +484,7 @@ pub(crate) fn routes(plan: &mut Plan) {
                 .editions
                 .get(job)
                 .is_some_and(|s| !s.owner_criteria.is_empty()),
-            Prepare | PrepareBase => prepare,
+            Prepare | PrepareBase | Inspect => prepare,
             PrepareResolve => prepare && q.resolver().is_some(),
             Resolve => q.resolver().is_some(),
             _ => true,
@@ -529,20 +543,21 @@ pub(crate) fn initial<'a>(
         detail: String::new(),
         conflicts: vec![],
     };
+    let chain = q.chains.get(job);
+    // The references that keep the commit of a finished step.
+    let refs = |id: &str, sha: &str| -> Vec<_> {
+        let pins = &workspace(id).unwrap().pins;
+        let own = pins.iter().filter(|(_, oid)| *oid == sha);
+        own.map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
     // Only journaled acceptance changes the frontier. Include its object
-    // witnesses even for a program about to open a dependent workspace.
-    for accepted in q.accepted(|id| Some(status(id))) {
-        let sha = accepted.sha();
-        w.pins.extend(
-            workspace(accepted.deliver)
-                .unwrap()
-                .pins
-                .iter()
-                .filter(|(_, oid)| *oid == sha)
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
+    // witnesses even for a program about to open a dependent workspace. An
+    // independent delivery does not rely on the series.
+    if chain.is_none_or(|c| c.candidate.is_some()) {
+        for accepted in q.accepted(|id| Some(status(id))) {
+            w.pins.extend(refs(accepted.deliver, accepted.sha()));
+        }
     }
-    let head = q.head(|id| Some(status(id)));
     if let Some(source) = q
         .jobs
         .iter()
@@ -562,10 +577,8 @@ pub(crate) fn initial<'a>(
     if phase == Checkout {
         w.base = if let Some(bounds) = q.bounds(id, |id| Some(status(id))) {
             bounds["head"].value.as_str().unwrap().into()
-        } else if q.chains.contains_key(job) {
-            head.into()
         } else {
-            q.git().base.clone()
+            q.base(job, |id| Some(status(id))).into()
         };
         return Some(w);
     }
@@ -612,48 +625,42 @@ pub(crate) fn initial<'a>(
         };
         w.base = outputs[checkout].value.as_str().unwrap().into();
     }
-    if let Some(c) = q.chains.get(job) {
-        for (producer, port) in [(&c.snapshot, "tree"), (&c.verify, "commit")] {
-            if let Status::Succeeded { outputs } = status(producer) {
-                let m = &outputs[port];
-                w.pins.insert(
-                    m.attempt_id.clone().unwrap(),
-                    m.value.as_str().unwrap().into(),
-                );
-            }
-        }
-        if let Some(candidate) = workspace(&c.candidate)
-            && matches!(status(&c.candidate), Status::Succeeded { .. })
-        {
-            w.pins.extend(
-                candidate
-                    .pins
-                    .iter()
-                    .filter(|(_, oid)| **oid == candidate.candidate)
-                    .map(|(k, v)| (k.clone(), v.clone())),
+    if let Some(c) = chain {
+        if let Status::Succeeded { outputs } = status(&c.snapshot) {
+            let tree = &outputs["tree"];
+            w.pins.insert(
+                tree.attempt_id.clone().unwrap(),
+                tree.value.as_str().unwrap().into(),
             );
         }
-        if id == c.candidate {
-            w.target = head.into();
+        // A later attempt than the one which made the commit confirms it.
+        for step in std::iter::once(&c.verify).chain(&c.candidate) {
+            if let Status::Succeeded { outputs } = status(step) {
+                let sha = outputs["commit"].value.as_str().unwrap();
+                w.pins.extend(refs(step, sha));
+            }
+        }
+        if c.candidate.as_deref() == Some(id) {
+            w.target = q.base(job, |id| Some(status(id))).into();
             w.source = inputs["source"].value.as_str().unwrap().into();
             w.slot = format!("integration-{attempt}");
         } else if id == c.deliver || phase == Cleanup {
-            let candidate = workspace(&c.candidate).unwrap();
-            w.target = candidate.target.clone();
-            w.candidate = candidate.candidate.clone();
-            w.source = candidate.source.clone();
-            w.tree = workspace(&c.verify).unwrap().tree.clone();
+            let version = workspace(c.version()).unwrap();
+            w.target = version.target.clone();
+            w.candidate = version.candidate.clone();
+            w.source = version.source.clone();
         } else if id == c.verify {
+            w.target = w.base.clone();
             w.tree = inputs["subject"].value.as_str().unwrap().into();
         } else if phase == Copy {
-            w.slot = format!("copy-{id}-{attempt}").replace('/', "+");
+            w.slot = copy(id, &attempt.to_string());
             for (port, m) in inputs {
                 if plan.nodes[id].check && port != "subject" {
                     continue;
                 }
                 if m.source == format!("{}.tree", c.snapshot) {
                     w.tree = m.value.as_str().unwrap().into();
-                } else if [&c.candidate, &c.verify, &c.deliver]
+                } else if [c.version(), &c.verify, &c.deliver]
                     .iter()
                     .any(|p| m.source == format!("{p}.commit"))
                     || m.source == format!("{}.base", c.deliver)
@@ -664,6 +671,10 @@ pub(crate) fn initial<'a>(
         }
     }
     Some(w)
+}
+
+fn copy(id: &str, attempt: &str) -> String {
+    format!("copy-{id}-{attempt}").replace('/', "+")
 }
 
 fn resolve(q: &Queue, job: &str, mut w: Work, why: String) -> Next {
@@ -689,15 +700,16 @@ fn resolve(q: &Queue, job: &str, mut w: Work, why: String) -> Next {
 pub(crate) fn reject(plan: &Plan, id: &str, work: &Work, message: String) -> Next {
     let q = plan.queue.as_ref().unwrap();
     let job = plan.job(id);
-    if id == q.chains[job].candidate {
+    if q.chains[job].candidate.as_deref() == Some(id) {
         return resolve(q, job, work.clone(), message);
     }
     Next::Approval {
         subject: "recheck-snapshot".into(),
         revision: format!("{id} {}", work.base),
         message: msg!(
-            "{message}. Fix the files in the job worktree without a commit and confirm a new snapshot.",
-            message
+            "{message}. Fix the files in the author's worktree ({slot}), not in a copy, without a commit and confirm a new snapshot.",
+            message,
+            slot = &work.slot
         ),
         approved: work.clone(),
     }
@@ -725,6 +737,18 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
     let (outputs, message) = match outcome {
         Outcome::Fact { fact } => {
             return match fact {
+                Fact::Candidate { commit, .. } if phase == Commit && !commit.is_empty() => {
+                    // From here on the step works on a clean copy of the commit.
+                    // The author's worktree stays available for a repair.
+                    let (_, attempt) = action.attempt_id.rsplit_once(':').unwrap();
+                    w.pins.insert(action.attempt_id.clone(), commit.clone());
+                    w.slot = copy(id, attempt);
+                    w.base.clone_from(commit);
+                    w.source.clone_from(commit);
+                    w.candidate.clone_from(commit);
+                    w.tree.clear();
+                    next(&w, Copy)
+                }
                 Fact::Candidate { commit, .. }
                     if matches!(phase, Integrate | Seal) && !commit.is_empty() =>
                 {
@@ -759,7 +783,17 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                     message
                 )),
                 Fact::Obstacle(reason) => Next::Wait(reason.as_str().into()),
-                Fact::Defect(reason) => repair(reason.clone()),
+                // The author repairs only what has not been integrated yet.
+                Fact::Defect(reason)
+                    if q.chains
+                        .get(job)
+                        .is_some_and(|c| [&c.snapshot, &c.verify].contains(&id)) =>
+                {
+                    repair(reason.clone())
+                }
+                Fact::Defect(reason) => Next::Finish(Outcome::Failed {
+                    message: format!("unexpected defect during {phase:?}: {reason}"),
+                }),
                 Fact::Conflict(why)
                     if phase == Integrate && q.routes[id].contains(&PrepareResolve) =>
                 {
@@ -772,17 +806,23 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
         Outcome::Failed { message }
             if matches!(phase, Verify | Recheck) && d.exit_code.is_some_and(|n| n != 0) =>
         {
+            // Verify leaves a copy that nobody reads again, Recheck a worktree
+            // where the integration is fixed.
+            let place = if phase == Verify {
+                "checked copy"
+            } else {
+                "workspace"
+            };
             let reason = format!(
-                "{phase:?} {} {}{}: {message}, exit {}\nstdout: {}\nstderr: {}\nworkspace: {}",
+                "{phase:?} {} {}: {message}, exit {}\nstdout: {}\nstderr: {}\n{place}: {}",
                 action.attempt_id,
-                w.tree,
                 w.candidate,
                 d.exit_code.unwrap(),
                 d.stdout,
                 d.stderr,
                 d.workspace.as_deref().unwrap_or("")
             );
-            return if phase == Recheck && w.source != w.candidate {
+            return if phase == Recheck {
                 resolve(w, reason)
             } else {
                 repair(reason)
@@ -809,12 +849,14 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
             });
             next(&w, AcceptCopy)
         }
-        AcceptCopy => {
-            let Submission {
+        AcceptCopy => match w.report {
+            Some(Submission {
                 message, outputs, ..
-            } = w.report.unwrap();
-            Next::Finish(Outcome::Completed { message, outputs })
-        }
+            }) => Next::Finish(Outcome::Completed { message, outputs }),
+            None => completed("commit", &w.candidate, message),
+        },
+        // Without a merge the candidate is the commit checked by verify.
+        InspectCandidate if w.source == w.candidate => next(&w, Confirm),
         Prepare | Copy | Inspect | InspectCandidate | Verify | Resolve | Recheck => {
             let route = &q.routes[id];
             next(
@@ -822,7 +864,8 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
                 route[route.iter().position(|p| *p == phase).unwrap() + 1],
             )
         }
-        Integrate | Seal => Next::Finish(Outcome::Failed {
+        // A commit without its evidence has not been checked by anyone.
+        Commit | Integrate | Seal => Next::Finish(Outcome::Failed {
             message: "Missing candidate evidence".into(),
         }),
         Confirm => completed("commit", &w.candidate, message),

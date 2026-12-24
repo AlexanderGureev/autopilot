@@ -1,4 +1,4 @@
-use super::{Effect, Examples, Frontier, begin, probe, starts};
+use super::{Effect, Examples, Frontier, begin, explore, probe, starts};
 use crate::app::{
     Action, Answer, Event, Fact, Material, Mode, Operation, Outcome, Phase, Phase::*, RequestKind,
     Session, Status, WaitKind, steps::Attempt,
@@ -35,9 +35,12 @@ fn record(s: &Session, run: &str, event: Event) -> Result<Session, Message> {
     Ok(branch)
 }
 
-// Admit and finish the reservations of one job in turn. The given phase stays
-// admitted. The other job keeps its slot and its reservation.
-fn work(mut s: Session, run: &str, job: &str, until: Option<Phase>) -> Result<Session, Message> {
+type Last<'a> = Option<(&'a str, Phase)>;
+
+// Admit and finish the reservations of one job in turn. The given phase of a
+// step stays admitted. The other job keeps its slot and its reservation.
+fn work(mut s: Session, run: &str, job: &str, until: Last) -> Result<Session, Message> {
+    let order = |s: &Session| s.summary(run, true, s.time()).order;
     let mut completed = Vec::new();
     loop {
         let Some(a) = s.state.reservations().find(|a| a.job_id == job).cloned() else {
@@ -52,12 +55,18 @@ fn work(mut s: Session, run: &str, job: &str, until: Option<Phase>) -> Result<Se
         }
         completed.push(step);
         let live = record(&s, run, admit(&s, &a)).map_err(context)?;
-        if until == Some(phase) {
+        if until.is_some_and(|(node, last)| last == phase && a.node_id == format!("{job}/{node}")) {
             return Ok(live);
         }
+        let before = order(&s);
         s = record(&live, run, queue::success(&live, &a)).map_err(context)?;
         for prefix in [&live, &s] {
-            queue::deliveries(prefix, &[]).map_err(context)?;
+            let accepted = order(prefix);
+            if accepted != before && phase != CheckTarget {
+                return Err(context("unexpected acceptance during preparation".into()));
+            }
+            let accepted: Vec<_> = accepted.iter().map(String::as_str).collect();
+            queue::deliveries(prefix, &accepted).map_err(context)?;
             if let Some(q) = prefix
                 .state
                 .requests()
@@ -71,7 +80,7 @@ fn work(mut s: Session, run: &str, job: &str, until: Option<Phase>) -> Result<Se
     }
 }
 
-// Both slots hold the commits that make their jobs ready.
+// Both slots confirm the checked copies that make their jobs ready.
 fn prepare(run: &str) -> Result<Session, Message> {
     let mut s = begin(&queue::delivery_queue(run)?, run)?;
     let q = s.plan.queue.as_ref().unwrap();
@@ -90,11 +99,11 @@ fn prepare(run: &str) -> Result<Session, Message> {
         "expected two independent assignments at generation 0, J1 has the priority",
     )?;
     for job in JOBS {
-        s = work(s, run, job, Some(Commit))?;
+        s = work(s, run, job, Some(("verify", AcceptCopy)))?;
     }
     ensure(
         s.state.running().count() == 2 && queue::integrations(&s)?.is_empty(),
-        "expected both commits in progress and a free integration",
+        "expected both checked commits in progress and a free integration",
     )?;
     Ok(s)
 }
@@ -103,6 +112,33 @@ fn commit<'a>(s: &'a Session, job: &str) -> &'a Action {
     s.state
         .latest(&format!("{job}/verify"))
         .expect("prepared commit")
+}
+
+// The step makes a commit first and confirms its checked copy last. The
+// material belongs to the confirmation.
+fn checked<'a>(s: &'a Session, job: &str) -> Result<&'a Material, Message> {
+    let action = commit(s, job);
+    let node = &action.node_id;
+    let material = match s.state.status(node) {
+        Some(Status::Succeeded { outputs }) => outputs.get("commit"),
+        _ => None,
+    };
+    let recorded = |m: &Material| {
+        let record = &s.history[m.version as usize - 1];
+        matches!(&record.event, Event::Finished { attempt_id, outcome: Outcome::Completed { .. }, .. }
+            if attempt_id == &action.attempt_id)
+            && record.changes.get(node) == s.state.status(node)
+    };
+    material
+        .filter(|m| {
+            let w = action.work.as_ref().unwrap();
+            w.phase == AcceptCopy
+                && m.value == w.candidate
+                && m.source == format!("{node}.commit")
+                && m.attempt_id.as_ref() == Some(&action.attempt_id)
+                && recorded(m)
+        })
+        .ok_or_else(|| format!("INV-022: {node}.commit without its confirmation").into())
 }
 
 // The two jobs in the order in which their integrations begin.
@@ -122,7 +158,7 @@ impl Order {
         Ok(Self {
             jobs,
             candidate,
-            neighbor: accepted(s, commit(s, second), "commit")?.clone(),
+            neighbor: checked(s, second)?.clone(),
         })
     }
 
@@ -215,16 +251,18 @@ fn evidence(s: &Session) -> Result<Evidence, Message> {
     let attempts = s.attempts();
     let snapshot = completed(&attempts, "J1/snapshot", Capture)?;
     let tree = accepted(s, snapshot.action, "tree")?;
-    let verify = completed(&attempts, "J1/verify", Verify)?;
+    let commit = completed(&attempts, "J1/verify", Commit)?;
     for node in ["J1/architecture", "J1/performance"] {
         ensure(
-            copy_check(s, &attempts, node, tree, "subject")? <= verify.start,
-            "Verify issued before confirmed review",
+            copy_check(s, &attempts, node, tree, "subject")? <= commit.start,
+            "Commit issued before confirmed review",
         )?;
     }
 
-    let commit = completed(&attempts, "J1/verify", Commit)?;
-    let source = accepted(s, commit.action, "commit")?;
+    let copy = completed(&attempts, "J1/verify", Copy)?;
+    let verify = completed(&attempts, "J1/verify", Verify)?;
+    let clean = completed(&attempts, "J1/verify", AcceptCopy)?;
+    let source = checked(s, "J1")?;
     let integration = completed(&attempts, "J1/candidate", Integrate)?;
     let Outcome::Fact {
         fact: Fact::Candidate { commit: sha, .. },
@@ -235,8 +273,6 @@ fn evidence(s: &Session) -> Result<Evidence, Message> {
     let confirm = completed(&attempts, "J1/candidate", Confirm)?;
     let id = &confirm.action.attempt_id;
     let pair = format!("J1/candidate {BASE} → {sha} {id}");
-    let recheck = completed(&attempts, "J1/candidate", Recheck)
-        .map_err(|e| format!("{pair}: {}", e.english()))?;
     let candidate = s
         .state
         .status("J1/candidate")
@@ -248,26 +284,39 @@ fn evidence(s: &Session) -> Result<Evidence, Message> {
     let confirmation = confirm.result.unwrap().record;
     let queue = s.plan.queue.as_ref().unwrap();
     let argv = &queue.settings.as_ref().unwrap().git.verify;
-    for (check, origin) in [(verify, snapshot), (recheck, integration)] {
-        let action = check.action;
-        if !matches!(&action.assignment.operation, Operation::Command { argv: actual } if actual == argv)
-            || check.site.unwrap().workspace != origin.site.unwrap().workspace
-        {
-            return Err(format!(
-                "{pair}: expected git.verify in workspace of {}, got different command or workspace for {}",
-                origin.action.attempt_id, action.attempt_id
-            ).into());
-        }
+    let place = |a: &Attempt| a.site.unwrap().workspace.clone();
+    let action = verify.action;
+    if !matches!(&action.assignment.operation, Operation::Command { argv: actual } if actual == argv)
+        || place(commit) != place(snapshot)
+        || place(copy) == place(commit)
+        || [verify, clean].iter().any(|a| place(a) != place(copy))
+        || attempts.iter().any(|a| {
+            a.action.node_id == "J1/candidate"
+                && a.action.work.as_ref().is_some_and(|w| w.phase == Recheck)
+        })
+    {
+        return Err(format!(
+            "{pair}: expected the only git.verify in the clean copy of {}, got {} in {}",
+            copy.action.attempt_id,
+            action.attempt_id,
+            place(verify)
+        )
+        .into());
     }
     if confirm.site.unwrap().workspace != integration.site.unwrap().workspace
         || verify.action.inputs.get("subject") != Some(tree)
-        || verify.action.work.as_ref().unwrap().tree != tree.value
-        || verify.end() > Some(commit.start)
-        || commit.end() > Some(integration.start)
+        || commit.action.work.as_ref().unwrap().tree != tree.value
+        || commit.end() > Some(copy.start)
+        || copy.end() > Some(verify.start)
+        || verify.end() > Some(clean.start)
+        || clean.end() > Some(integration.start)
+        || [copy, verify, clean].iter().any(|a| {
+            let w = a.action.work.as_ref().unwrap();
+            w.base != *sha || w.candidate != *sha || w.target != BASE
+        })
         || source.value != *sha
-        || integration.end() > Some(recheck.start)
-        || recheck.end() > Some(confirm.start)
-        || [integration, recheck, confirm].iter().any(|a| {
+        || integration.end() > Some(confirm.start)
+        || [integration, confirm].iter().any(|a| {
             let w = a.action.work.as_ref().unwrap();
             a.action.job_id != "J1"
                 || a.action.inputs.get("source") != Some(source)
@@ -282,7 +331,7 @@ fn evidence(s: &Session) -> Result<Evidence, Message> {
         || confirmation.changes.get("J1/candidate") != s.state.status("J1/candidate")
     {
         return Err(format!(
-            "{pair}: expected verified snapshot and rechecked candidate, got inconsistent evidence"
+            "{pair}: expected a verified commit taken without a merge, got inconsistent evidence"
         )
         .into());
     }
@@ -302,13 +351,13 @@ fn evidence(s: &Session) -> Result<Evidence, Message> {
             g.request_id
         ),
     )?;
-    let neighbor = completed(&attempts, "J2/verify", Commit)?;
+    let neighbor = completed(&attempts, "J2/verify", AcceptCopy)?;
     let other = completed(&attempts, "J2/verify", Verify)?;
     ensure(
         other.end() <= Some(neighbor.start)
-            && neighbor.end() > commit.end()
+            && neighbor.end() > clean.end()
             && neighbor.end() < confirm.end()
-            && neighbor.action.work.as_ref().unwrap().base == BASE
+            && neighbor.action.work.as_ref().unwrap().target == BASE
             && queue::integrations(s)? == ["J1"],
         "expected J2 verified on A while J1 is integrated",
     )?;
@@ -487,13 +536,20 @@ fn check_request(
 }
 
 // Unknown already confirms release. A later Stop cannot withdraw that attempt.
-fn revoked(parent: &Session) -> bool {
+fn revoked(parent: &Session, id: &str) -> bool {
     parent.history.iter().any(|r| r.event == Event::Cancel)
         || parent
             .history
             .iter()
-            .take_while(|r| !matches!(r.event, Event::Reconciled { .. }))
+            .take_while(
+                |r| !matches!(&r.event, Event::Reconciled { attempt_id, .. } if attempt_id == id),
+            )
             .any(|r| r.event == Event::Stop)
+}
+
+// The attempt of the target check, once it is dispatched.
+fn target(s: &Session, node: &str) -> String {
+    assigned(s, node, CheckTarget).map_or_else(String::new, |a| a.attempt_id.clone())
 }
 
 fn suspended(s: &Session) -> bool {
@@ -508,7 +564,7 @@ fn suspended(s: &Session) -> bool {
         .unwrap_or(false)
 }
 
-// A job is ready once its own commit is recorded. The next permitted dispatch
+// A job is ready once its checked commit is recorded. The next permitted dispatch
 // takes the ready job with the higher priority, and nobody displaces it.
 fn selection(parent: &Session, event: &Event, effect: Effect, s: &Session) -> Result<(), Message> {
     check_request(parent, event, effect, false, DELIVERY)?;
@@ -556,7 +612,8 @@ fn check(
     s: &Session,
     proof: &Evidence,
 ) -> Result<(), Message> {
-    check_request(parent, event, effect, revoked(parent), DELIVERY)?;
+    let withdrawn = revoked(parent, &target(parent, DELIVERY));
+    check_request(parent, event, effect, withdrawn, DELIVERY)?;
     if effect != Recorded {
         return Ok(());
     }
@@ -587,7 +644,12 @@ fn check(
         )
         .into());
     }
-    acceptance(parent, event, s, &proof.order, consent)
+    acceptance(parent, event, s, &proof.order.delivery(), consent)?;
+    continuity(parent, s, &proof.order)
+}
+
+fn accepts(s: &Session, node: &str) -> bool {
+    matches!(s.state.status(node), Some(Status::Succeeded { .. }))
 }
 
 // Only a live successful check of the target accepts the pair.
@@ -595,10 +657,9 @@ fn acceptance(
     parent: &Session,
     event: &Event,
     s: &Session,
-    order: &Order,
+    node: &str,
     consent: bool,
 ) -> Result<(), Message> {
-    let node = &order.delivery();
     let success = match event {
         Event::Finished {
             attempt_id,
@@ -612,26 +673,26 @@ fn acceptance(
         } => Some(attempt_id),
         _ => None,
     };
-    let accepted = |s: &Session| matches!(s.state.status(node), Some(Status::Succeeded { .. }));
-    let accept = !accepted(parent)
-        && !revoked(parent)
+    let accept = !accepts(parent, node)
+        && !revoked(parent, &target(parent, node))
         && consent
         && assigned(parent, node, CheckTarget)
             .is_some_and(|a| success == Some(&a.attempt_id) && admitted(parent, &a.attempt_id));
     let changes = &s.history.last().unwrap().changes;
     if matches!(changes.get(node), Some(Status::Succeeded { .. })) != accept
-        || accepted(s) != (accepted(parent) || accept)
+        || accepts(s, node) != (accepts(parent, node) || accept)
     {
         return Err(format!(
-            "INV-027: expected acceptance={accept}, got inconsistent decision on {success:?}"
+            "INV-027: expected acceptance={accept} of {node}, got inconsistent decision on {success:?}"
         )
         .into());
     }
-    continuity(parent, s, order, accepted(s))
+    Ok(())
 }
 
-fn continuity(parent: &Session, s: &Session, order: &Order, accepted: bool) -> Result<(), Message> {
+fn continuity(parent: &Session, s: &Session, order: &Order) -> Result<(), Message> {
     let [_, second] = order.jobs;
+    let accepted = accepts(s, &order.delivery());
     queue::deliveries(s, &order.jobs[..usize::from(accepted)])?;
     ensure(
         !s.closed() || s.history.iter().any(|r| r.event == Event::Cancel),
@@ -870,8 +931,223 @@ impl Start {
     }
 }
 
+// Two jobs whose target checks are admitted together. At least one of them is
+// independent, so the checks may finish in any order.
+struct Pair {
+    label: &'static str,
+    root: Session,
+    jobs: [&'static str; 2],
+}
+
+const PAIR_DEPTH: usize = 3;
+
+impl Pair {
+    fn open(run: &str, label: &'static str, workflows: &[&str]) -> Result<Self, Message> {
+        let mut root = begin(&queue::independent::neighbors(run, workflows)?, run)?;
+        let mut jobs = ["J1", "J2"];
+        if workflows.len() == 3 {
+            // The first integration moves the head, so the second one merges.
+            root = work(root, run, "J1", None)?;
+            jobs = ["J2", "J3"];
+        }
+        for job in jobs {
+            root = work(root, run, job, Some(("deliver", CheckTarget)))?;
+        }
+        let pair = Self { label, root, jobs };
+        ensure(
+            pair.root.state.running().count() == 2
+                && pair
+                    .targets()
+                    .iter()
+                    .all(|a| admitted(&pair.root, &a.attempt_id)),
+            "expected two admitted target checks",
+        )?;
+        Ok(pair)
+    }
+
+    fn targets(&self) -> [&Action; 2] {
+        self.jobs
+            .map(|job| assigned(&self.root, &format!("{job}/deliver"), CheckTarget).unwrap())
+    }
+
+    // The step that checked the commit which waits for its acceptance.
+    fn checked_by(&self, index: usize) -> Result<(&str, bool), Message> {
+        let work = self.targets()[index].work.as_ref().unwrap();
+        let checks = queue::project_checks(&self.root, self.jobs[index], &work.candidate);
+        let [check] = checks.as_slice() else {
+            return Err(format!("expected one check of {}", work.candidate).into());
+        };
+        let step = check.node_id.rsplit('/').next().unwrap();
+        Ok((step, work.source != work.candidate))
+    }
+
+    fn requests(&self) -> (usize, Vec<(String, Event)>) {
+        let mut requests: Vec<_> = [
+            ("Stop", Event::Stop),
+            ("Cancel", Event::Cancel),
+            ("Wake", Event::Wake),
+        ]
+        .map(|(name, event)| (name.to_owned(), event))
+        .into();
+        for (name, a) in ["A", "B"].into_iter().zip(self.targets()) {
+            let finished = queue::success(&self.root, a);
+            let Event::Finished {
+                attempt_id,
+                outcome,
+                diagnostics,
+            } = &finished
+            else {
+                unreachable!()
+            };
+            let reconcile = |outcome| Event::Reconciled {
+                attempt_id: attempt_id.clone(),
+                outcome,
+                diagnostics: diagnostics.clone(),
+            };
+            let success = reconcile(outcome.clone());
+            let unknown = reconcile(Outcome::Unknown {
+                message: "result missing".into(),
+            });
+            requests.extend([
+                (format!("Finished({name})"), finished),
+                (format!("Success({name})"), success),
+                (format!("Unknown({name})"), unknown),
+            ]);
+        }
+        (9, requests)
+    }
+
+    fn check(
+        &self,
+        parent: &Session,
+        event: &Event,
+        effect: Effect,
+        s: &Session,
+    ) -> Result<(), Message> {
+        let targets = self.targets();
+        let own = |a: &&&Action| match event {
+            Event::Finished { attempt_id, .. } | Event::Reconciled { attempt_id, .. } => {
+                *attempt_id == a.attempt_id
+            }
+            _ => false,
+        };
+        let subject = targets.iter().find(own).unwrap_or(&targets[0]);
+        let withdrawn = revoked(parent, &subject.attempt_id);
+        check_request(parent, event, effect, withdrawn, &subject.node_id)?;
+        if effect != Recorded {
+            return Ok(());
+        }
+
+        for a in targets {
+            acceptance(parent, event, s, &a.node_id, true)?;
+        }
+        let q = s.plan.queue.as_ref().unwrap();
+        let fresh = targets
+            .iter()
+            .find(|a| accepts(s, &a.node_id) && !accepts(parent, &a.node_id));
+        let accepted = queue::acceptances(parent)?;
+        let mut series: Vec<_> = accepted
+            .iter()
+            .filter(|a| a.series)
+            .map(|a| a.job)
+            .collect();
+        if let Some(a) = fresh {
+            if q.chains[&a.job_id].candidate.is_some() {
+                series.push(&a.job_id);
+            } else {
+                // The commit, its range and its statistics stay the same.
+                let result = |s: &Session| {
+                    let result = s.summary("run", true, s.time()).git_result;
+                    result.map(|r| (r.result_sha, r.comparison))
+                };
+                ensure(
+                    result(parent) == result(s),
+                    "INV-028: an independent acceptance changed the common result",
+                )?;
+            }
+        }
+        queue::deliveries(s, &series)?;
+        let again = starts(s.history.last().unwrap())
+            .any(|a| a.work.as_ref().is_some_and(|w| w.phase == CheckTarget));
+        ensure(!again, "INV-027: a target check was dispatched again")
+    }
+
+    fn explore(&self, run: &str) -> Result<(), Message> {
+        let mut examples = Examples {
+            required: vec![
+                (&["Finished(A)", "Finished(B)"][..], Recorded),
+                (&["Finished(B)", "Finished(A)"], Recorded),
+                (&["Finished(A)", "Finished(A)"], Rejected),
+                (&["Finished(B)", "Success(B)", "Finished(A)"], Recorded),
+                (&["Unknown(A)", "Finished(B)", "Success(A)"], Recorded),
+                (&["Unknown(B)", "Stop", "Success(B)"], Recorded),
+                (&["Stop", "Finished(B)", "Finished(A)"], Recorded),
+                (&["Finished(B)", "Cancel", "Finished(A)"], Recorded),
+                (&["Unknown(A)", "Cancel", "Success(A)"], Recorded),
+            ],
+            report: &["Finished(B)", "Finished(A)"],
+            saved: None,
+        };
+        let both = |s: &Session| self.targets().iter().all(|a| accepts(s, &a.node_id));
+        let mut reached = false;
+        explore(
+            self.root.clone(),
+            run,
+            PAIR_DEPTH,
+            |_| self.requests(),
+            |path, parent, event, effect, branch| {
+                self.check(parent, event, effect, branch)?;
+                reached |= both(branch);
+                examples.observe(path, effect, branch).map(|_| ())
+            },
+        )?;
+        ensure(reached, "expected both jobs accepted in one history")?;
+        examples.finish(run).map(|_| ())
+    }
+}
+
+fn pairs(run: &str) -> Result<(), Message> {
+    let open = |label, workflows: &[&str]| {
+        Pair::open(run, label, workflows).map_err(|e| e.within(format!("INV-027 setup of {label}")))
+    };
+    let starts = [
+        open("two independent jobs", &["fix", "fix"])?,
+        open(
+            "an integration without a merge and an independent job",
+            &["implement", "fix"],
+        )?,
+        open(
+            "a merge and an independent job",
+            &["implement", "implement", "fix"],
+        )?,
+    ];
+    for (pair, expected) in starts.iter().zip([
+        [("verify", false), ("verify", false)],
+        [("verify", false), ("verify", false)],
+        [("candidate", true), ("verify", false)],
+    ]) {
+        ensure(
+            [pair.checked_by(0)?, pair.checked_by(1)?] == expected,
+            &format!(
+                "INV-027 setup of {}: another step checked the commit",
+                pair.label
+            ),
+        )?;
+    }
+    for pair in &starts {
+        pair.explore(run).map_err(|e| {
+            e.within(format!(
+                "INV-027/INV-028: {}, depth {PAIR_DEPTH}",
+                pair.label
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     let run = &format!("{NAME}-{seed}");
+    pairs(run)?;
     let checks = prepare(run).map_err(|e| format!("INV-028 setup: {}", e.english()))?;
     let finish = |s: &Session, job: &str| record(s, run, queue::success(s, commit(s, job)));
     let explore = |start: Start, s: &Session, depth| -> Result<(), Message> {
@@ -902,7 +1178,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
 
     // J2 becomes ready first and is accepted before J1.
     let reverse = finish(&finish(&checks, "J2")?, "J1")
-        .and_then(|s| work(s, run, "J2", Some(CheckTarget)))
+        .and_then(|s| work(s, run, "J2", Some(("deliver", CheckTarget))))
         .map_err(|e| format!("INV-028 setup of J2 before J1: {}", e.english()))?;
     let reverse_order = Order::read(&reverse, ["J2", "J1"])?;
 
@@ -969,15 +1245,12 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
                     |s| phase.requests(s, &proof),
                     |path, parent, event, effect, branch| {
                         if matches!(phase, Start::Reverse) {
-                            check_request(
-                                parent,
-                                event,
-                                effect,
-                                revoked(parent),
-                                &reverse_order.delivery(),
-                            )?;
+                            let node = &reverse_order.delivery();
+                            let withdrawn = revoked(parent, &target(parent, node));
+                            check_request(parent, event, effect, withdrawn, node)?;
                             if effect == Recorded {
-                                acceptance(parent, event, branch, &reverse_order, true)?;
+                                acceptance(parent, event, branch, node, true)?;
+                                continuity(parent, branch, &reverse_order)?;
                             }
                         } else {
                             check(parent, event, effect, branch, &proof)?;

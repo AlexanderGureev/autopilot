@@ -3,7 +3,8 @@ use serde_json::{Value, json};
 use super::model_checking::{
     admission, cancel, delivery, replacement, resources, retry, review, timeout,
 };
-use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs, queue};
+use super::queue::{self, independent};
+use super::{Event, Map, Reply, Session, Simulation, agents, documents, jobs};
 use crate::app::{Catalog, Intent, Status};
 use crate::message::Message;
 
@@ -25,17 +26,35 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         Check(|seed| queue::reserved("cleanup", seed)),
     ),
     ("queue-artifact", Check(queue::artifact)),
-    ("queue-invalid-graphs", Check(|_| queue::invalid_graphs())),
+    (
+        "queue-invalid-graphs",
+        Check(|_| {
+            independent::graphs()?;
+            queue::invalid_graphs()
+        }),
+    ),
     ("queue-review-budget", Check(queue::review_budget)),
-    ("queue-direct-delivery", Check(queue::direct_delivery)),
+    (
+        "queue-direct-delivery",
+        Check(|seed| {
+            independent::direct(seed)?;
+            queue::direct_delivery(seed)
+        }),
+    ),
     ("queue-project-check", Check(queue::project_check)),
     (
         "queue-owner-criteria",
-        Check(|seed| queue::owner_criteria(&queue::catalog()?, seed)),
+        Check(|seed| {
+            independent::decisions(seed)?;
+            queue::owner_criteria(&queue::catalog()?, seed)
+        }),
     ),
     (
         "queue-edits",
-        Check(|seed| queue::edits(&queue::catalog()?, seed)),
+        Check(|seed| {
+            independent::dependencies(seed)?;
+            queue::edits(&queue::catalog()?, seed)
+        }),
     ),
     (
         "queue-blocking-question",
@@ -58,8 +77,21 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("queue-delivery", Check(queue::delivery::run)),
     ("queue-specs", Check(queue::format::run)),
     ("queue-editions", Check(queue::nested_editions)),
-    ("queue-audit", Check(queue::barriers)),
-    ("queue-candidate", Check(queue::candidates)),
+    (
+        "queue-audit",
+        Check(|seed| {
+            independent::interleaved(seed)?;
+            queue::barriers(seed)
+        }),
+    ),
+    (
+        "queue-candidate",
+        Check(|seed| {
+            independent::repaired(seed)?;
+            independent::recovered(seed)?;
+            queue::candidates(seed)
+        }),
+    ),
     ("queue-jobs", Check(|_| jobs::run())),
     ("documents", Check(documents::run)),
     (

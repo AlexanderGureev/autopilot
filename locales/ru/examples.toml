@@ -106,7 +106,7 @@ instructions = """
 purpose = "Проверенный коммит запуска без моделей и навыков"
 instructions = """
 Нужны Git с настроенными user.name и user.email, /bin/sh и /usr/bin/cmp. В отдельной папке сохраните файлы с их путями.
-  chmod +x tools/check tools/generate
+  chmod +x tools/check tools/export tools/generate
   git init -b main
   git add .
   git commit -m Example
@@ -127,7 +127,12 @@ instructions = """
   git branch --show-current
   git rev-parse HEAD
   git status --short
-Только для чистой выбранной ветки после сверки выполните git merge --ff-only SHA. При расхождении сохраните коммит отдельной веткой и проверьте совмещение отдельно."""
+Только для чистой выбранной ветки после сверки выполните git merge --ff-only SHA. При расхождении сохраните коммит отдельной веткой и проверьте совмещение отдельно.
+В варианте independent нет git.candidate@1. Каждая задача даёт свой коммит от исходного коммита очереди, а внешний шаг export превращает deliver.commit в патч.
+  ap add --workflow independent
+  ap run
+  ap inspect J1 --json
+В data.delivery возьмите candidateSha, в data.artifacts — путь к патчу. Без серии поля gitResult нет. До clean сохраните коммит через git branch NAME SHA."""
 
 [implement]
 purpose = "Разработка по спеке со встроенным процессом implement"
@@ -144,7 +149,7 @@ instructions = "Сохраните все файлы в отдельном пр�
 purpose = "Разработка без навыков с локальной проверкой языка index.html"
 instructions = """
 Сохраните все четыре файла из data.files в корне пустого Git с их путями. Нужны Git на локальной ветке, /usr/bin/perl с JSON::PP и Cwd, /bin/test и для запуска доверенный codex в PATH. Скрипт запускается через Perl, chmod не нужен.
-По поручению зафиксируйте файлы в Git. Сверьте ap available и предпросмотр. Для записи и проверки плана выполните ap add 010 --workflow page и ap plan. По отдельному поручению начните ap run. Проверка language читает копию snapshot.tree. После accepted = false автору доступна одна доработка. Только true открывает verify. Команда verify также проверит кандидата. Решение approve принимает владелец по паре SHA через ap inbox, ap show и ap answer. При needsResume выполните ap resume."""
+По поручению зафиксируйте файлы в Git. Сверьте ap available и предпросмотр. Для записи и проверки плана выполните ap add 010 --workflow page и ap plan. По отдельному поручению начните ap run. Проверка language читает копию snapshot.tree. После accepted = false автору доступна одна доработка. Только true открывает verify. Команда verify проверяет чистую копию коммита и повторяется только для нового коммита после слияния или исправления. Решение approve принимает владелец по паре SHA через ap inbox, ap show и ap answer. При needsResume выполните ap resume."""
 
 [implement-heavy]
 purpose = "Разработка с двумя дополнительными рецензиями и аудитом"

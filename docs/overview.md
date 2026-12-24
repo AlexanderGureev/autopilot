@@ -107,13 +107,13 @@ Each job has its own directory. **The export gets only the approved version.** A
                           │ yes                               │
                           ▼                                   │
             ┌───────── verify ──────────┐                     │
-            │ Check and author's commit │── error ────────────┘
+            │ Author's commit, checked  │── error ────────────┘
             └─────────────┬─────────────┘
                           │ verify.commit
                           ▼
            ┌───────── candidate ─────────┐
            │  Integrate the changes      │
-           │  Repeat the project check   │
+           │  Check a new commit again   │
            └──────────────┬──────────────┘
                           │ candidate.commit
                           ├───────────────────────────┐
@@ -134,7 +134,7 @@ A refusal by a reviewer or an error in `verify` can return the code to author #A
 
 ### Audit of the commit
 
-`candidate` combines the changes and repeats the project command `vp run verify`. Then, in a **separate node `audit`**, Codex checks the architecture of the resulting commit. If there is a blocking problem, it asks the owner a question. The [built-in graph `implement`](../src/development/implement.toml) has no audit.
+`verify` commits the snapshot and runs the project command `vp run verify` on a clean copy of this commit. `candidate` combines the changes. If a merge makes a new commit, the command runs on it again. Then, in a **separate node `audit`**, Codex checks the architecture of the resulting commit. If there is a blocking problem, it asks the owner a question. The [built-in graph `implement`](../src/development/implement.toml) has no audit.
 
 ```toml
 [[nodes]]
@@ -169,8 +169,8 @@ In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/devel
    └────────────┬────────────┘     └────────────┬────────────┘
                 ▼                               │
    ┌───── J1/candidate ──────┐                  │
-   │       B = A + J1        │                  │
-   │  Repeat the check on B  │                  │
+   │   B is the J1 commit    │                  │
+   │   No merge is needed    │                  │
    └────────────┬────────────┘                  │
                 ▼                    Waits for the integration
    ┌─────── J1/audit ────────┐                  │
@@ -185,7 +185,7 @@ In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/devel
             ┌──────────── J2/candidate ─────────────┐
             │     Merge B with the J2 commit        │
             │   Resolve the modules.txt conflict    │
-            │     Repeat the check on C = B + J2    │
+            │     Check the new C = B + J2 again    │
             └───────────────────┬───────────────────┘
                                 ▼
                 ┌────────── J2/audit ───────────┐
@@ -200,13 +200,15 @@ In a [Git queue](guide.md#local-branch-queue) the tasks [009a](../examples/devel
 
 Both tasks add a line at the top of `modules.txt`. In [this project](../examples/development/autopilot.toml) Autopilot asks a Codex agent to resolve the conflict through `integration.resolve`. Without this setting the owner deals with the conflict.
 
-**Why check twice?** Two changes may pass the check separately and break the build together. Until J2 is accepted, the result is still B.
+**Why check C again?** Two changes may pass the check separately and break the build together. B was already checked as the commit of J1. Until J2 is accepted, the result is still B.
 
 Autopilot keeps the [final commit](guide.md#run-result) until `clean`. The owner decides whether to apply it to the working branch.
 
+A separate fix does not have to join this series. In a graph without `candidate` the job gives [an independent commit](guide.md#independent-commits) made from A. It does not wait for the integration.
+
 ### Audit of a group of tasks
 
-In this project `[[milestones]]` with `every = 4` starts a [separate graph](../examples/development/workflows/audit.toml) after every four accepted tasks. In the example with two tasks it does not start.
+In this project `[[milestones]]` with `every = 4` starts a [separate graph](../examples/development/workflows/audit.toml) after every four integrated tasks. In the example with two tasks it does not start.
 
 ```text
       base of the first accepted      commit of the last accepted

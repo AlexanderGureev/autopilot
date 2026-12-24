@@ -58,7 +58,8 @@ fn blockers<'a, 's>(
 }
 
 // Only one candidate is integrated at a time. The holder is named by its
-// acceptance step. Preparation of the other jobs does not depend on it.
+// acceptance step. Preparation of the other jobs and independent deliveries
+// do not depend on it.
 fn integration<'a, 's>(
     plan: &'a Plan,
     id: &str,
@@ -67,7 +68,7 @@ fn integration<'a, 's>(
 ) -> Option<(WaitKind, &'a str, Readiness)> {
     let deliver = holder?;
     let job = plan.job(id);
-    let candidate = &plan.queue.as_ref()?.chains.get(job)?.candidate;
+    let candidate = plan.queue.as_ref()?.chains.get(job)?.candidate.as_deref()?;
     let owner = plan.job(deliver);
     if candidate != id || owner == job {
         return None;
@@ -158,7 +159,7 @@ pub(super) fn candidates<'a>(
             ready.push(id.clone());
             if let Some(q) = &plan.queue
                 && let Some(chain) = q.chains.get(plan.job(id))
-                && chain.candidate == *id
+                && chain.candidate.as_ref() == Some(id)
             {
                 holder = Some(&chain.deliver);
             }

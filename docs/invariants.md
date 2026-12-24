@@ -33,8 +33,8 @@ Choose a guarantee in the table. The link in the "Check" column leads to its bou
 | `INV-024` | All verdicts belong to one version. Refusals make up one round | [Reviews](#review) | Model Checked + Simulation |
 | `INV-025` | A program starts only after its admission is written on the current version | [Writing](#commit) | Simulation |
 | `INV-026` | A retry of the earlier assignment and its replacement rule each other out | [Replacement](#replacement) | Model Checked + Simulation |
-| `INV-027` | The checks, the consents and the successful check of the target belong to one pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
-| `INV-028` | One job is integrated at a time, and each accepted pair continues the last accepted one | [Integration](#order) | Model Checked + Simulation |
+| `INV-027` | A job is accepted at most once. The check on a clean copy, the consents and the check of the target belong to exactly this pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
+| `INV-028` | One job is integrated at a time, and each accepted pair continues the last accepted one. An independent acceptance does not change the series | [Integration](#order) | Model Checked + Simulation |
 
 Only a write moves the search forward. The plan changes only on `Revise`. A conflict, a refusal, a stale answer and a redundant command leave the plan, the journal and the state as they were. Repeated requests and closed IDs are checked too.
 
@@ -343,7 +343,7 @@ autopilot simulate --scenario queue-edits --seed 42 --json
 
 ## INV-027. When acceptance is allowed
 
-**Git · two slots.** J1 and J2 are independent, J1 has the priority. J1 is ready first, and J2 becomes ready while J1 is integrated. For J1 the snapshot, both reviews, the candidate B and its audit are checked. H is the accepted commit, at first the base A. INV-027 and INV-028 use three starts for J1 and the third one again for J2 accepted before J1.
+**Git · two slots.** J1 and J2 are independent, J1 has the priority. J1 is ready first, and J2 becomes ready while J1 is integrated. For J1 the snapshot, both reviews, the candidate B and its audit are checked. H is the accepted commit, at first the base A. The commit of J1 is checked once, on its clean copy, because its integration needs no merge. INV-027 and INV-028 use three starts for J1 and the third one again for J2 accepted before J1. Three more starts hold two target checks at once.
 
 | Start | Probes in order | Depth |
 | --- | --- | --- |
@@ -351,8 +351,13 @@ autopilot simulate --scenario queue-edits --seed 42 --json
 | G is approved, K about items 3 and 7 is open | A consent and a refusal for G, a consent, a refusal and a text for K, Wake, Pause, Resume, Cancel | 3 |
 | Both consents are written, CheckTarget is admitted | Finished, a reconciled success, a reconciled Unknown with a release, Stop, Cancel, Wake | 3 |
 | J2 was ready first, J1 waits, CheckTarget of J2 is admitted | The same six for J2 | 3 |
+| Two independent jobs, CheckTarget of both is admitted | Stop, Cancel, Wake, then for each job Finished, a reconciled success and a reconciled Unknown | 3 |
+| An integration without a merge and an independent job, the same | The same nine | 3 |
+| An integration with a merge after an accepted neighbour and an independent job, the same | The same nine | 3 |
 
-A refusal for G blocks the check of the documents. A refusal for K holds the check of the target. In `Cancel → Finished` the result is not accepted. In the reverse order both outputs are kept. A success of an attempt already released after Unknown and Stop is accepted without a new dispatch.
+A refusal for G blocks the check of the documents. A refusal for K holds the check of the target. In `Cancel → Finished` the result is not accepted. In the reverse order both outputs are kept. A success of an attempt already released after Unknown and Stop is accepted without a new dispatch. After Cancel it is not accepted, even while another job is still running.
+
+With two target checks both orders of completion are reached, and every job is accepted at most once. For every acceptance the journal has a successful project check of exactly this commit in a worktree opened for it. In the first two starts `verify` made it, in the last one `candidate` checked the merge. An independent acceptance keeps `gitResult.resultSha`, its range, its statistics and `order`.
 
 ```sh
 autopilot simulate --scenario model-check-delivery --seed 42 --json
@@ -360,7 +365,7 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 
 **Simulation**
 
-A conflict and a negative audit need a check of the new pair. Reconsidering a refusal needs a new question ID. Without an approval in the graph and with empty criteria an automatic acceptance is possible after the candidate is checked.
+A refusal of `verify` gives a new commit with a new check, and a consent to the earlier snapshot does not pass on. Without a merge the commit is checked once. A merge, a fixed conflict and a negative audit need a check of the new commit. An independent commit is checked and approved by the same rules. After a stop its step continues from the confirmed stage, and a created commit alone is not taken for a checked one. Reconsidering a refusal needs a new question ID. Without an approval in the graph and with empty criteria an automatic acceptance is possible after the candidate is checked.
 
 ```sh
 autopilot simulate --scenario queue-candidate --seed 42 --json
@@ -374,12 +379,12 @@ autopilot simulate --scenario queue-direct-delivery --seed 42 --json
 
 ## INV-028. The choice and continuity of integration
 
-The [delivery model](#delivery) has two more starts for the choice of the candidate. A job is ready once its own commit is recorded.
+The [delivery model](#delivery) has two more starts for the choice of the candidate. A job is ready once its own checked commit is recorded.
 
 | Start | Probes in order | Depth |
 | --- | --- | --- |
-| Both slots hold the commits of J1 and J2 | Pause, Resume, Wake, Cancel, a successful commit of J1, the same for J2 | 4 |
-| Both commits are recorded during a pause | Pause, Resume, Wake, Cancel, Stop | 3 |
+| Both slots confirm the checked copies of J1 and J2 | Pause, Resume, Wake, Cancel, a successful confirmation of J1, the same for J2 | 4 |
+| Both checked commits are recorded during a pause | Pause, Resume, Wake, Cancel, Stop | 3 |
 
 The next permitted Finished or Wake dispatches exactly one candidate. If one job is ready, it is that job. If both are ready, it is J1. After that no event dispatches the second candidate. It stays `waiting` with a barrier on the acceptance of the first. Both first candidates are reachable.
 
@@ -393,7 +398,9 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 
 - J2 is accepted while J1 is being prepared or its author waits for an answer. Then J1 is integrated on the commit of J2 without a new preparation. A change of priority, an addition and a removal do not displace the current integration.
 - A conflict, a failure, an unknown outcome and a question about the pair keep the integration. The next ready job is `held` and can be removed without a stop. Once the stopped job is removed after a reconciliation, the integration is free.
-- If a repeated check rejects J1 itself, its version is withdrawn, J2 is accepted first and the repaired J1 is integrated on J2. When a return withdraws a reservation, the next integration waits until it settles.
+- If `verify` rejects the commit of J1, the integration stays free, J2 is accepted first and the repaired J1 is integrated on J2. A started integration never goes back to the author.
+- Independent jobs are accepted during a conflict of the series and behind a closed barrier of an audit. They always start from the source commit, also when they are added late, and leave the groups, the bounds of an audit and the head of the series as they were.
+- `--after` waits without bringing the code. A dependency on a result of this queue is refused for an independent job, a proof from the source commit is accepted.
 - A failed export keeps the accepted pair and does not hold an independent job. A dependent job waits until the export is repeated successfully.
 - A raised job replaces an undispatched one in the current group. The accepted and the dispatched jobs keep their places, also after a recovery. An audit gets the base of the first acceptance and the commit of the last one, in whatever order they came. Two audits on one border both have to succeed.
 

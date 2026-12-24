@@ -143,11 +143,13 @@ The adapter checks that the turn has ended and that the session belongs to it be
 | Step | What it confirms |
 | --- | --- |
 | `snapshot` | A snapshot after the last edit. In `specs` only moving the assigned spec and adding its log are allowed |
-| `verify` | The required reviews and the project command passed on this snapshot. The author's commit is created |
-| `candidate` | The changes are combined with the last accepted result H. The check is repeated on commit B |
+| `verify` | The required reviews passed on this snapshot. The author's commit is created, and the project command passed on a clean copy of it |
+| `candidate` | The changes are combined with the last accepted result H. If this makes a new commit B, the check is repeated on it |
 | `deliver` | The audit and the approvals of the graph have passed, the owner's criteria are confirmed and the pair H → B is current |
 
-Authors can work in parallel from base A. Only one job is integrated at a time. The Scheduler gives a free integration to the first ready job by priority. The Engine derives who holds it from the state of the candidate, so a conflict, a question or a recovery cannot let another job through. It becomes free on acceptance, on removal of the job, or once the job goes back to its author and the withdrawn actions settle. The first integration takes H = A. On `Next::Accept` the engine compares H and the candidate and writes `base` and `commit` together. The next integration gets H = B. A failure of a later export does not cancel the acceptance.
+Authors can work in parallel from base A. Only one job is integrated at a time. The Scheduler gives a free integration to the first ready job by priority. The Engine derives who holds it from the state of the candidate, so a conflict, a question or a recovery cannot let another job through. It becomes free on acceptance or on removal of the job. A commit that fails `verify` goes back to its author before the integration starts, so nothing returns from there. The first integration takes H = A. On `Next::Accept` the engine compares H and the candidate and writes `base` and `commit` together. The next integration gets H = B. A failure of a later export does not cancel the acceptance.
+
+**Independent delivery.** The compiler looks at the source of `deliver.inputs.candidate`. Without a `candidate` step it is `verify.commit`, and the chain of the job in the plan has no `candidate` field. `Queue::base` keeps A for such a job, and `Queue::accepted` leaves it out. So it moves neither H nor the groups of audits, never takes the integration and is not compared with the last accepted pair. The rules for consumers of the commit, the criteria, the check of the target and the recovery are the same. The adapter also checks that A is the only parent of the commit. Its service ref is the only thing that holds it, so the receipt of a cleanup lists every accepted commit before the history is deleted.
 
 Git holds the objects in `refs/autopilot/`. The journal decides which commits are accepted. [Comparing the result and applying it to a branch](guide.md#run-result) is up to the owner.
 

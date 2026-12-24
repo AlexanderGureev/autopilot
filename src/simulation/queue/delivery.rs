@@ -67,7 +67,8 @@ fn compilation(seed: u64) -> Result<(), Message> {
     ensure(
         s.exit_code() == 0
             && q.chains["J1"].writers == Names::from(["J1/edit".into()])
-            && actions(&s, Recheck).len() == 1,
+            && actions(&s, Verify).len() == 1
+            && actions(&s, Recheck).is_empty(),
         "nested delivery",
     )?;
     let explicit = REVIEW.replace("after = [\"approve\"]", "").replace(
@@ -380,6 +381,7 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     returns(seed)?;
     verdicts(seed)?;
     after_acceptance(seed)?;
+    super::independent::nested(seed)?;
     let mut s = begin(&catalog(PROJECT_EDIT, GENERATE, &[])?, manual())?;
     settle(&mut s, seed)?;
     Ok(s)
@@ -678,7 +680,7 @@ inputs.question = { value = "Confirm?" }"#,
                 .find(|q| q.job_id == "J1")
                 .unwrap();
             let before = s.inspect_attempt(
-                &s.attempt(&actions(&s, Recheck)[0].attempt_id)?,
+                &s.attempt(&actions(&s, InspectCandidate)[0].attempt_id)?,
                 "run",
                 false,
                 s.time(),
@@ -700,13 +702,10 @@ inputs.question = { value = "Confirm?" }"#,
                     && actions(&s, CheckTarget).is_empty()
                     && actions(&s, Integrate).len() == 1
                     && actions(&s, Resolve).len() == 1
-                    && actions(&s, Recheck)
-                        .iter()
-                        .map(|a| &a.work.as_ref().unwrap().candidate)
-                        .eq([
-                            old.value.as_str().unwrap(),
-                            new.inputs["subject"].value.as_str().unwrap(),
-                        ])
+                    && [&old, &new.inputs["subject"]].into_iter().all(|m| {
+                        super::project_checks(&s, "J1", m.value.as_str().unwrap()).len() == 1
+                    })
+                    && actions(&s, Verify).len() + actions(&s, Recheck).len() == 2
                     && s.step("J1/treeApproval").questions.len() == 1
                     && matches!(s.state.status("J1/treeApproval"), Some(Status::Succeeded { outputs })
                         if outputs.get("subject") == tree.inputs.get("subject")),
@@ -816,7 +815,8 @@ inputs.question = { value = "Confirm?" }"#,
     ensure(
         first.node_id == again.node_id
             && first.inputs["subject"] != again.inputs["subject"]
-            && actions(&s, Commit).is_empty(),
+            && actions(&s, Commit).len() == 1
+            && s.state.latest("J1/candidate").is_none(),
         "old snapshot decision reused",
     )?;
     s.replay()

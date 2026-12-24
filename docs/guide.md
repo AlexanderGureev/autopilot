@@ -216,7 +216,7 @@ In the `approve` node replace the old `after` with `after = ["recheck"]`. The `r
 - Give one or several different check IDs from the same graph call. All of them have to check one source output, including the path of the producer and the port. An `agent` or `external` step may have several such inputs with different names and lists.
 - `request.inputs.issues` holds all earlier refusals of the chosen checks for this generation of the job, in the order of the returns and by full path inside a round. Repeats are kept. Each record has the path of the check `nodeId`, the author's attempt `attemptId`, the port `output` and the full `message`. For a Git snapshot the full address of the tree output is given, and for a manual fix without an author, the snapshot attempt. A new reviewer session limits the context that is passed. A trusted program can still read the files it has access to.
 - Without a condition the check also gets an empty array. With `when.nonEmpty` an empty list gives `skipped` before the program starts and before the input schema is checked. `inspect` shows the reason for the skip and `accepted = "skipped"` in `review.verdicts`. There are no outputs. For a dispatched attempt `inspect --attempt` shows the inputs and the condition that was met. The `maxItems` limit applies to the whole array, and exceeding it stops the check.
-- In Git put a recheck of the snapshot before `git.verify` and add it to the dependencies of that step. Required consumers of `candidate.commit` before `deliver` have to stay unconditional.
+- In Git put a recheck of the snapshot before `git.verify` and add it to the dependencies of that step. Required consumers of `candidate.commit` before `deliver` have to stay unconditional. In a graph without an integration the same holds for consumers of `verify.commit`.
 
 #### Model and reasoning effort
 
@@ -411,7 +411,7 @@ ap inspect J2
 
 A separate `add` checks the queue, the contents and the record revisions again. They may change between the calls. The CLI has no preview token. In `watch` a confirmation belongs to the proposal on the screen, including the records that `--all` left out. The first `add` that writes pins the definitions and the build until the run is closed.
 
-**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one. `order` lists only the accepted jobs in the order of acceptance and starts as `[]`. For required dependencies see `ap queue`.
+**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one. `order` lists only the accepted jobs of the series in the order of acceptance and starts as `[]`. For required dependencies see `ap queue`.
 
 | Command | Contents in JSON | What to check |
 | --- | --- | --- |
@@ -503,7 +503,7 @@ Before a job is first dispatched, update its input from the source with `add KEY
 
 In the root of a Git project on a local branch set `queueWorkspace = "git"` in `[execution]` and the full check command `verify` in `[git]`. Commit the project files and the execute permissions of the scripts. The first `add` that writes pins the source commit. Switching the branch selects another queue.
 
-To try it without models, create a separate repository as described in [`ap get examples generate`](../examples/generate). Make `tools/generate` and `tools/check` executable before the commit.
+To try it without models, create a separate repository as described in [`ap get examples generate`](../examples/generate). Make the scripts in `tools/` executable before the commit.
 
 ```sh
 ap add --workflow generate --dry-run
@@ -513,7 +513,7 @@ ap run
 ap status --json
 ```
 
-The accepted commit has a `result.txt`. The [review variant](../examples/generate/workflows/review.toml) asks for your consent before acceptance.
+The accepted commit has a `result.txt`. The [review variant](../examples/generate/workflows/review.toml) asks for your consent before acceptance. In the [independent variant](../examples/generate/workflows/independent.toml) every job gives [a commit of its own](#independent-commits).
 
 ### Run result
 
@@ -521,10 +521,10 @@ The accepted commit has a `result.txt`. The [review variant](../examples/generat
 
 | What to compare | Command | Field |
 | --- | --- | --- |
-| The contribution of a job | `ap inspect J1 --run ID --json` | `data.delivery` |
+| The contribution of a job or its independent commit | `ap inspect J1 --run ID --json` | `data.delivery` |
 | The whole series from its base | `ap status --run ID --json` | `data.gitResult` |
 
-Until the first acceptance `resultSha` is empty. After a failure or a cancellation the accepted changes remain. Check `complete` and `partial`. **Before a cleanup save the `resultSha` you need as a branch of your own.**
+Until the first acceptance `resultSha` is empty. After a failure or a cancellation the accepted changes remain. Check `complete` and `partial`. **Before a cleanup save the `resultSha` you need as a branch of your own.** `gitResult` tells only about the series. A queue without a series has no such field. Save every independent commit separately, `ap clean --run ID --dry-run` names them all.
 
 ```sh
 git branch NAME FINAL_SHA
@@ -536,7 +536,7 @@ If an export failed after the acceptance, save the SHA, check the consequences w
 
 ### Connecting to a graph
 
-After the last edit call `git-delivery` or write its [four steps explicitly](../examples/generate/workflows/review.toml). Give an order to the steps that change the same tree. Finish the checks that return work to the author before the next edit of the tree.
+After the last edit call `git-delivery` or write its [four steps explicitly](../examples/generate/workflows/review.toml). The commit joins the common series of the queue. Give an order to the steps that change the same tree. Finish the checks that return work to the author before the next edit of the tree.
 
 ```text
 snapshot → snapshot checks → verify → candidate → approvals → deliver
@@ -545,15 +545,42 @@ snapshot → snapshot checks → verify → candidate → approvals → deliver
 <details>
 <summary>Project checks, repair limits, conflicts and audits</summary>
 
-- The author changes files and leaves HEAD and the index alone. In `git.prepare` create only ignored results. `git.verify` is required and runs again on the candidate commit.
+- The author changes files and leaves HEAD and the index alone. In `git.prepare` create only ignored results.
+- `git.verify` is required. It commits the snapshot, then prepares and checks a clean copy of this commit. A file that Git ignores in the author's worktree is not there. On a refusal the commit goes back to the author, and the integration has not started yet. `git.candidate` repeats the check only for a new commit, made by a merge or a fix.
 - [page](../examples/page/workflows/page.toml) checks the language of the HTML on a copy of `snapshot.tree`. [implement-heavy](../examples/development/workflows/implement-heavy.toml) has two reviews of the snapshot and an audit of the candidate. First replace the preparation and check commands with your own.
 - For automatic repairs set `maxRepairs` on the last unconditional `agent` or `external` author before the snapshot. A repair by the author spends its own limit and the shared `git.maxRepairs`, resolving a conflict spends only the shared one. The shared limit is zero by default.
 - If there is a conflict and no `integration.resolve`, fix the files in the given integration tree without a commit. Then consider `recheck-integration`. A new pair of commits needs new checks and approvals.
 - One job is integrated at a time, from the first dispatch of `candidate` to the acceptance. When the integration is free, the first ready job by priority takes it. A job that is still being prepared, or has failed or asked a question before its integration, holds nobody back. Set a required order with `depends` or `--after`.
-- A started integration keeps its place through a conflict, a failed check, a question about the version, a pause and a stop. While it moves, the next ready job is `waiting`. When it waits for the owner or has failed, that job is `held` and can be removed without a stop. If the job goes back to its author, its version is withdrawn and the integration is free. The repaired job continues from the last accepted commit.
-- `[[milestones]]` with `every = 4` and `workflow = "audit"` holds the next group until the audit succeeds. A group takes the accepted jobs first, then the dispatched ones, then the rest by priority. After the start `move` works for a job that is not dispatched yet. It can bring that job into the current group in place of another one, see `plan` and `status`. A dispatched Git job cannot be replaced.
+- A started integration keeps its place through a conflict, a failed check, a question about the version, a pause and a stop. While it moves, the next ready job is `waiting`. When it waits for the owner or has failed, that job is `held` and can be removed without a stop. A rejected candidate is fixed in the integration tree and does not go back to its author.
+- `[[milestones]]` with `every = 4` and `workflow = "audit"` holds the next group until the audit succeeds. Only jobs of the series count, an independent one does not. A group takes the accepted jobs first, then the dispatched ones, then the rest by priority. After the start `move` works for a job that is not dispatched yet. It can bring that job into the current group in place of another one, see `plan` and `status`. A dispatched Git job cannot be replaced.
 
 </details>
+
+### Independent commits
+
+One queue can hold a long series and separate fixes for publishing. Leave `git.candidate@1` out of the graph and pass `verify.commit` to the acceptance. While the owner resolves a conflict in the series, such a job can finish and hand its commit to the next step.
+
+```toml
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "verify.commit" }
+
+[[nodes]]
+id = "export"
+uses = "project.export@1"
+inputs.commit = { from = "deliver.commit" }
+```
+
+The [complete example](../examples/generate/workflows/independent.toml) turns the accepted SHA into a patch without a model or a network.
+
+- The links of the graph choose the way. The same assignment can go to either graph with `--workflow`. After the start a replacement cannot change the way of delivery.
+- The only parent of the commit is the source commit of the queue. It contains no changes of the series, and the series does not get this commit by itself.
+- The job waits neither for the integration nor for an audit of `[[milestones]]` and needs no `integration.resolve`. The limits of executors, a pause, a stop and `--after` still apply.
+- Every step that reads `verify.commit`, in a nested graph too, has to be unconditional and finish before `deliver`. Only a check of the snapshot can return work to the author. The steps after the acceptance read `deliver.commit`.
+- `--after` waits for the whole job, including its export, but brings none of its code. If `depends` of a spec needs the result of a job in this queue, both jobs need a graph with an integration. A finished pair from the source commit counts as before.
+
+**The base does not move.** A fix added late to a long queue starts from the old code. To get a new base, finish this queue and create a new one, or open a queue from another local branch.
 
 ### Accepting a result
 
@@ -584,7 +611,7 @@ ap plan
 ap run
 ```
 
-`--with-deps` includes the missing predecessors. A delivery needs their jobs to succeed with accepted commits. If there is no assignment, a finished pair from the pinned base counts. Check `available` before the write.
+`--with-deps` includes the missing predecessors. A delivery needs their jobs to succeed with commits accepted into the series. If there is no assignment, a finished pair from the pinned base counts. Check `available` before the write.
 
 **For an external handover** move only the assigned spec to `spec/archive/`. Keep its name, bytes and mode. In the archive create `010-label-log.md` with `format = 1`, `state = "completed"`, evidence for each item and the result of the overall check.
 
@@ -887,7 +914,7 @@ ap clean --run ID --dry-run
 ```
 
 - `ap clean --run ID` deletes the chosen free closed run **without asking**, including the history, the private materials and the confirmed service references of Git.
-- `ap clean` needs `yes` for the common plan. Check `runs`, `artifacts` and `skipped`. Open runs are protected. The size of the materials is not the space you get back.
+- `ap clean` needs `yes` for the common plan. Check `runs`, `artifacts` and `skipped`. In `preserve` see how to save the result of the series and every independent commit. Open runs are protected. The size of the materials is not the space you get back.
 
 <details>
 <summary>If a cleanup was interrupted or a Git worktree is left</summary>

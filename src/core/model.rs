@@ -640,7 +640,9 @@ pub(crate) struct Chain {
     pub author: Option<String>,
     pub budget: usize,
     pub verify: String,
-    pub candidate: String,
+    // An independent delivery accepts the commit of its own verify step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
     pub deliver: String,
 }
 
@@ -751,6 +753,11 @@ pub(crate) struct ProcessRule {
 impl Chain {
     pub fn owner(&self) -> &str {
         self.author.as_deref().unwrap_or(&self.snapshot)
+    }
+
+    // The step whose commit is accepted.
+    pub fn version(&self) -> &str {
+        self.candidate.as_deref().unwrap_or(&self.verify)
     }
 }
 

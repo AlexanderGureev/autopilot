@@ -952,7 +952,7 @@ fn examples() {
                 prepare["data"]["permissions"]
                     .as_str()
                     .unwrap()
-                    .contains("repeat verify")
+                    .contains("verify the commit again if it is new")
             );
             assert!(
                 delivery["data"]["permissions"]
@@ -1099,13 +1099,18 @@ fn queue_guide() {
             .unwrap()
             .contains("snapshot.tree")
     );
-    for op in ["git.candidate@1", "git.deliver@1"] {
-        assert!(
-            get("operations", op)["permissions"]
-                .as_str()
-                .unwrap()
-                .contains("SHA")
-        );
+    let permissions = |op: &str| get("operations", op)["permissions"].clone();
+    for (op, rule) in [
+        ("git.verify@1", "clean copy of the author commit"),
+        ("git.candidate@1", "if it is new"),
+        ("git.deliver@1", "pair of SHAs"),
+    ] {
+        assert!(permissions(op).as_str().unwrap().contains(rule), "{op}");
+    }
+    // Both ways to deliver start from the card of one operation.
+    let usage = get("operations", "git.deliver@1")["usage"].clone();
+    for port in ["candidate.commit", "verify.commit"] {
+        assert!(usage.as_str().unwrap().contains(port));
     }
     let help = dir.cli(&["get", "plan"], 0);
     let project: toml::Value = toml::from_str(&project).unwrap();
@@ -3514,6 +3519,28 @@ elsif($args!~/diff|ls-files/){die $args}
     }
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
+    dir.write(
+        "workflows/fix.toml",
+        r#"version = 1
+inputs = ["prompt"]
+[[nodes]]
+id = "impl"
+uses = "prompt.author@1"
+inputs.prompt = { from = "input.prompt" }
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "verify.commit" }
+"#,
+    );
     // The same virtual checkout also covers the optional Resolve phase.
     let opencode = project
         .replacen("executor = \"codex\"", "executor = \"opencode2\"", 2)
@@ -3811,6 +3838,28 @@ id="audit""#)
         "{report}"
     );
     assert!(!report.contains("widen the agent's permissions"));
+
+    // The same job without an integration stays out of the series and of the
+    // group before an audit. Every view tells the way of delivery.
+    let apart = [
+        "add",
+        "--workflow",
+        "fix",
+        "--input",
+        "prompt=x",
+        "--dry-run",
+    ];
+    let text = dir.start(&apart).wait(0);
+    assert!(
+        text.contains("one job at a time, the first ready by priority  ·  J1, J2, J3, J4")
+            && text.contains("without waiting for the series  ·  J5")
+            && text.contains("Audit barrier M1-1  ·  audit after J1, J2, J3, J4"),
+        "{text}"
+    );
+    let separate = dir.cli(&apart, 0)["data"]["plan"].take();
+    let chain = &separate["queue"]["chains"]["J5"];
+    assert!(chain.get("candidate").is_none() && chain["deliver"] == "J5/deliver");
+    assert_eq!(separate["nodes"]["J5/@base"]["needs"], json!([]));
     assert_eq!(dir.cli(&["queue"], 0), before);
     let err = dir.cli(&["add", "001", "--workflow", "missing"], 2);
     assert_eq!(err["error"]["code"], "invalid_request");
@@ -3886,7 +3935,8 @@ id="audit""#)
             "one job at a time, the first ready by priority  ·  J1, J2, J3, J4",
             "npm ci",
             "vp run verify",
-            "Verify again on the candidate commit",
+            "Verify a clean copy of the author commit",
+            "Verify again only if a merge or a fix made a new commit",
             "Acceptance into the run result",
         ] {
             assert!(view.contains(fact), "{fact}");

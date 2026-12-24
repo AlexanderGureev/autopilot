@@ -406,6 +406,8 @@ fn deliveries() {
     delivery::protected_checkout(&Sandbox::new());
     delivery::route(&Sandbox::new());
     delivery::reversed(&Sandbox::new());
+    delivery::clean_copy(&Sandbox::new());
+    delivery::independent(&Sandbox::new());
     delivery::retry_preview(&Sandbox::new());
 }
 

@@ -11,7 +11,7 @@ Write to the owner in their language. `AUTOPILOT_LANG=ru` switches the interface
 
 - Work only with trusted projects and providers. Executors have the user's rights. Give colleagues the TOML, scripts and permitted inputs. Keep the history and keys in private storage.
 - Begin with `ap get examples`. For an example take `data.files` from the JSON and the `chmod` command from its card. `workflows` and `operations` need the whole project, nested graphs included. A skill for the author is optional. Declare quality checks as separate nodes, as in `page`.
-- Check `plan` or `add --dry-run`. Show the dependencies, the priority and the audit groups. Git jobs are integrated one at a time, the first ready by priority. For a required order use `depends` or `--after`. To start work, get the owner's instruction. A driver may dispatch an added job at once. After the start `move` works for jobs that are not dispatched yet and can change the current audit group.
+- Check `plan` or `add --dry-run`. Show the dependencies, the priority and the audit groups. Git jobs are integrated one at a time, the first ready by priority. A graph without `git.candidate@1` gives an independent commit from the source commit of the queue and does not wait for the series. Say which way each job goes, and that a late fix still starts from the old base. For a required order use `depends` or `--after`. To start work, get the owner's instruction. A driver may dispatch an added job at once. After the start `move` works for jobs that are not dispatched yet and can change the current audit group.
 
 ## Specs and decisions
 
@@ -24,6 +24,6 @@ Write to the owner in their language. `AUTOPILOT_LANG=ru` switches the interface
 
 - Check `status --run ID --json`, above all `build`, `live`, `attention` and `nextRead`. Compare `outcome` and `decision` with `inspect --attempt`. If the outcome is unknown, check the consequences before a retry. Closing `watch` does not stop the work, and `wait` does not resume it.
 - A dispatched Git assignment cannot be replaced. For a failed local file, request a withdrawal after `stop` and a check. Once `replace-assignment` is approved, repeat `add --replace` before `resume`.
-- Show the contribution from `data.delivery`, the checks, the conflicts, the diff commands and the overall `gitResult`. If an export fails after acceptance, save the SHA and explain how to repeat the exporter.
-- Before `clean` warn that the history and materials will be deleted. Show `git branch NAME FINAL_SHA` to keep the result. The owner applies it with `git merge --ff-only FINAL_SHA` after checking the branch, HEAD and that the directory is clean.
+- Show the contribution from `data.delivery`, the checks, the conflicts, the diff commands and the overall `gitResult`. An independent commit is not in `gitResult`, take it from `jobs[].accepted`. If an export fails after acceptance, save the SHA and explain how to repeat the exporter.
+- Before `clean` warn that the history and materials will be deleted. Show `git branch NAME SHA` for the result of the series and for every independent commit, all of them are in `preserve` of `clean --dry-run`. The owner applies the result of the series with `git merge --ff-only FINAL_SHA` after checking the branch, HEAD and that the directory is clean.
 - Before an incompatible update save the installation, the builds, the state and the trees. For a clean HOME follow `docs/guide.md`.

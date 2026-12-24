@@ -297,6 +297,14 @@ pub(crate) struct Job {
     pub waiting_for: Option<Message>,
 }
 
+// Accepted commits outside the series, by job. Nothing else points at them.
+pub(crate) fn independent(jobs: &[Job]) -> impl Iterator<Item = (&str, &Candidate)> {
+    jobs.iter().filter_map(|job| {
+        let accepted = job.accepted.as_ref().filter(|v| v.independent)?;
+        Some((job.job_id.as_str(), accepted))
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
@@ -648,7 +656,7 @@ impl Session {
             .requests()
             .get(key)
             .filter(|_| self.answerable())?;
-        let delivery = if self.concerns_candidate(&request.job_id, &request.node_id) {
+        let delivery = if self.concerns_version(&request.job_id, &request.node_id) {
             self.delivery(&request.job_id)
         } else {
             None

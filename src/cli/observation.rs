@@ -4,7 +4,7 @@ use crate::app::{
     delivery::{Candidate, Comparison, Resolution, Stage},
     events::{Entry, PublicEvent},
     inspection::{Executor, Inspection},
-    view::{Advice, Kind, QuestionView, Summary},
+    view::{Advice, Kind, QuestionView, Summary, independent},
 };
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
@@ -316,28 +316,30 @@ fn comparison(locale: &Locale, c: &Comparison, sha: &str) -> String {
 pub(super) fn candidate(locale: &Locale, v: &Candidate, limit: usize, details: bool) -> String {
     let state = match v.stage {
         Stage::Preparing => tr!(locale, "In preparation"),
+        Stage::Prepared if v.independent => tr!(locale, "The commit is checked"),
         Stage::Prepared => tr!(locale, "Candidate is ready"),
         Stage::Waiting => tr!(locale, "Waiting for a decision"),
         Stage::Rejected => tr!(locale, "Refused"),
+        Stage::Included if v.independent => tr!(locale, "Accepted as an independent commit"),
         Stage::Included => tr!(locale, "Included in the run result"),
         Stage::Historical => tr!(locale, "Historical version"),
     };
     let c = &v.comparison;
     let base = format!("{:.8}", c.base_sha);
-    let mut text = format!(
-        "{state} · {}\n{}",
-        c.source_branch,
+    let from = if v.independent {
+        tr!(locale, "Queue base {base}", base)
+    } else {
         tr!(locale, "Accepted base {base}", base)
-    );
+    };
+    let mut text = format!("{state} · {}\n{from}", c.source_branch);
     if let Some(sha) = &v.candidate_sha {
         let sha = format!("{sha:.8}");
-        write!(
-            text,
-            " → {}\n{}",
-            tr!(locale, "candidate {sha}", sha),
-            stats(locale, c)
-        )
-        .unwrap();
+        let version = if v.independent {
+            tr!(locale, "commit {sha}", sha)
+        } else {
+            tr!(locale, "candidate {sha}", sha)
+        };
+        write!(text, " → {version}\n{}", stats(locale, c)).unwrap();
     }
     for (name, state) in &v.checks {
         write!(text, "\n{name} · {state}").unwrap();
@@ -361,8 +363,39 @@ pub(super) fn candidate(locale: &Locale, v: &Candidate, limit: usize, details: b
     }
     if details && let Some(sha) = &v.candidate_sha {
         write!(text, "\n{}", comparison(locale, c, sha)).unwrap();
+        if v.independent && v.stage == Stage::Included {
+            write!(
+                text,
+                "\n{}",
+                save(locale, &format!("git branch NAME {sha}"))
+            )
+            .unwrap();
+        }
     }
     text
+}
+
+fn save(locale: &Locale, command: &str) -> String {
+    tr!(
+        locale,
+        "Save it before clean, or the result may be lost · {command}",
+        command
+    )
+}
+
+// Each independent job has a result of its own. The series says nothing of it.
+fn separate(locale: &Locale, data: &Summary) -> String {
+    let rows = independent(&data.jobs).filter_map(|(job, v)| {
+        let sha = v.candidate_sha.as_ref()?;
+        Some(format!(
+            "{job} · {} · {:.8} → {sha:.8}\n{}\n{}",
+            tr!(locale, "Independent commit"),
+            v.comparison.base_sha,
+            stats(locale, &v.comparison),
+            save(locale, &format!("git branch NAME {sha}"))
+        ))
+    });
+    rows.collect::<Vec<_>>().join("\n\n")
 }
 pub(super) fn series(locale: &Locale, data: &Summary) -> String {
     let Some(result) = &data.git_result else {
@@ -372,7 +405,7 @@ pub(super) fn series(locale: &Locale, data: &Summary) -> String {
     let Some(sha) = &result.result_sha else {
         return tr!(
             locale,
-            "{branch} · base {base} · no accepted commits yet",
+            "Series · {branch} · base {base} · nothing accepted yet",
             branch = &c.source_branch,
             base = &c.base_sha
         );
@@ -396,11 +429,7 @@ pub(super) fn series(locale: &Locale, data: &Summary) -> String {
     }
     if let (Some(save), Some(apply)) = (&result.save, &result.apply) {
         for line in [
-            tr!(
-                locale,
-                "Save it before clean, or the result may be lost · {command}",
-                command = save
-            ),
+            self::save(locale, save),
             tr!(
                 locale,
                 "Check again · {command}",
@@ -610,6 +639,15 @@ pub(super) fn queue(locale: &Locale, data: &app::view::QueueView) -> String {
         )
         .unwrap();
     }
+    let jobs: Vec<_> = independent(&data.jobs).map(|(job, _)| job).collect();
+    if !jobs.is_empty() {
+        let jobs = tr!(
+            locale,
+            "Accepted independently  {jobs}",
+            jobs = jobs.join(", ")
+        );
+        write!(text, "\n\n{jobs}").unwrap();
+    }
     guidance(
         locale,
         &mut text,
@@ -793,6 +831,10 @@ pub(super) fn summary(locale: &Locale, data: &Summary, full: bool) -> String {
     if data.git_result.is_some() {
         write!(text, "\n\n{}", series(locale, data)).unwrap();
     }
+    let separate = separate(locale, data);
+    if !separate.is_empty() {
+        write!(text, "\n\n{separate}").unwrap();
+    }
     if full {
         if data.advice.next_step.is_none() {
             let dir = escaped(&data.advice.workspace);
@@ -827,6 +869,7 @@ pub(super) fn summary(locale: &Locale, data: &Summary, full: bool) -> String {
         && data.state == app::view::RunState::Succeeded
         && data.artifacts.is_empty()
         && data.git_result.is_none()
+        && separate.is_empty()
         && data.notifications.is_empty()
     {
         " · "

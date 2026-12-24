@@ -101,9 +101,15 @@ impl Frame<'_> {
     // A closed queue leaves its size in Git, an open one its unfinished tasks.
     fn outcome(&self, graphs: &[Graph]) -> Vec<(&'static str, String)> {
         let result = self.status.git_result.as_ref();
-        if let Some(r) = result.filter(|r| self.s.closed() && r.result_sha.is_some()) {
+        let result = result.filter(|r| self.s.closed() && r.result_sha.is_some());
+        let apart = if self.s.closed() {
+            crate::app::view::independent(&self.status.jobs).count()
+        } else {
+            0
+        };
+        let mut facts = Vec::new();
+        if let Some(r) = result {
             let v = &r.comparison;
-            let mut facts = Vec::new();
             if let (Some(files), Some(added), Some(removed)) =
                 (v.files_changed, v.additions, v.deletions)
             {
@@ -114,6 +120,16 @@ impl Frame<'_> {
             if r.partial {
                 facts.push((GOLD, tr!(self.locale, "Partial result")));
             }
+        }
+        if apart > 0 {
+            let text = tr!(
+                self.locale,
+                "{n} independent commit" | "{n} independent commits",
+                n = apart
+            );
+            facts.push((MUTED, text));
+        }
+        if !facts.is_empty() {
             return facts;
         }
         if graphs.len() > 1 {

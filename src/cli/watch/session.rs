@@ -8,7 +8,7 @@ use super::paint::*;
 use super::preview as brief;
 use crate::app::activity::{Activity, CallId, Entry, Feed, Open, record_text as preview};
 use crate::app::steps::{Attempt, Completion, Source, Step};
-use crate::app::{Event, Fact, Outcome, Question, Session, Status, Turn};
+use crate::app::{Event, Fact, Outcome, Phase, Question, Session, Status, Turn};
 use crate::cli::command_line;
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
@@ -300,7 +300,7 @@ fn verdict<'a>(
     }
 }
 
-fn git_fact(locale: &Locale, fact: &Fact) -> String {
+fn git_fact(locale: &Locale, phase: Option<Phase>, fact: &Fact) -> String {
     let (kind, text) = match fact {
         Fact::ReadyToSeal => {
             return format!("Git · {}", tr!(locale, "clean merge, a commit is needed"));
@@ -310,6 +310,15 @@ fn git_fact(locale: &Locale, fact: &Fact) -> String {
         Fact::Defect(text) => (tr!(locale, "defect"), text),
         Fact::Conflict(text) => (tr!(locale, "conflict"), text),
         Fact::MergeConflict { message, .. } => (tr!(locale, "merge conflict"), message),
+        // The author's commit is made before its check.
+        Fact::Candidate { commit, .. } if phase == Some(Phase::Commit) => {
+            let created = tr!(
+                locale,
+                "commit {commit} is created, not checked yet",
+                commit
+            );
+            return format!("Git · {created}");
+        }
         Fact::Candidate { commit, .. } => {
             let ready = tr!(locale, "candidate {commit} is ready", commit);
             return format!("Git · {ready}");
@@ -363,7 +372,10 @@ fn conclusion(
             let label = tr!(locale, "outcome unknown");
             (GOLD, format!("{label} · {}", preview(message)))
         }
-        Outcome::Fact { fact } => (BLUE, git_fact(locale, fact)),
+        Outcome::Fact { fact } => (
+            BLUE,
+            git_fact(locale, attempt.action.work.as_ref().map(|w| w.phase), fact),
+        ),
         Outcome::Cancelled => (RED, tr!(locale, "cancelled")),
     };
     let label = if matches!(result.record.event, Event::Reconciled { .. }) {

@@ -106,7 +106,7 @@ Compare with ap plan --workflow report-recheck. The copy adds a recheck before a
 purpose = "A verified commit of a run without models or skills"
 instructions = """
 You need Git with user.name and user.email set, /bin/sh and /usr/bin/cmp. Save the files with their paths in a separate directory.
-  chmod +x tools/check tools/generate
+  chmod +x tools/check tools/export tools/generate
   git init -b main
   git add .
   git commit -m Example
@@ -127,7 +127,12 @@ Check baseSha, candidateSha and the statistics. The owner chooses ap answer Q --
   git branch --show-current
   git rev-parse HEAD
   git status --short
-Only on a clean chosen branch and after the check run git merge --ff-only SHA. If they have diverged, save the commit as a separate branch and check the merge separately."""
+Only on a clean chosen branch and after the check run git merge --ff-only SHA. If they have diverged, save the commit as a separate branch and check the merge separately.
+The independent variant has no git.candidate@1. Each job gives a commit of its own from the queue base, and the external step export turns deliver.commit into a patch.
+  ap add --workflow independent
+  ap run
+  ap inspect J1 --json
+In data.delivery take candidateSha, in data.artifacts the path to the patch. There is no gitResult without a series. Save the commit with git branch NAME SHA before clean."""
 
 [implement]
 purpose = "Development by spec with the built-in implement workflow"
@@ -144,7 +149,7 @@ instructions = "Save all files in a separate Git project. You need /usr/bin/perl
 purpose = "Development without skills, with a local check of the language of index.html"
 instructions = """
 Save all four files from data.files with their paths in the root of an empty Git repository. You need Git on a local branch, /usr/bin/perl with JSON::PP and Cwd, /bin/test and, for the run, a trusted codex in PATH. The script runs through Perl, chmod is not needed.
-When asked, commit the files to Git. Check ap available and the preview. To write and check the plan run ap add 010 --workflow page and ap plan. Start ap run when asked separately. The language check reads a copy of snapshot.tree. After accepted = false the author has one repair. Only true opens verify. The verify command also checks the candidate. The owner decides on approve by the pair of SHAs with ap inbox, ap show and ap answer. On needsResume run ap resume."""
+When asked, commit the files to Git. Check ap available and the preview. To write and check the plan run ap add 010 --workflow page and ap plan. Start ap run when asked separately. The language check reads a copy of snapshot.tree. After accepted = false the author has one repair. Only true opens verify. The verify command checks a clean copy of the commit and runs again only for a new commit after a merge or a fix. The owner decides on approve by the pair of SHAs with ap inbox, ap show and ap answer. On needsResume run ap resume."""
 
 [implement-heavy]
 purpose = "Development with two extra reviews and an audit"

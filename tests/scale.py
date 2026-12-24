@@ -574,7 +574,8 @@ def git_series(site, n, shared):
                 waits.append(t-ready[job])
         else:
             elapsed.setdefault(phase, []).append(t-start[key])
-            if phase == "commit":
+            # The checked copy of the author commit makes the job ready.
+            if phase == "acceptCopy":
                 ready[job] = t
             if phase == "checkTarget":
                 commits.append(job)
@@ -582,13 +583,15 @@ def git_series(site, n, shared):
     checks = len((home/"checks").read_text().splitlines())
     result = doc["gitResult"]["resultSha"]
     # Independent jobs are accepted as they become ready. Earlier builds report their planned order.
-    assert checks == 2*n and trees == 0 and len(commits) == n, (checks,trees,commits,elapsed)
+    # Only the first accepted commit needs no merge and no second check.
+    assert checks == 2*n-1 and trees == 0 and len(commits) == n, (checks,trees,commits,elapsed)
     assert set(commits) == {f"J{i+1}" for i in range(n)} and commits == doc["status"]["order"], commits
     if shared:
         assert all(f"edit{i+1}\n" in site.git("show", result+":common") for i in range(n))
     else:
         assert all(site.git("show",result+f":changed{i+1}") == f"edit{i+1}" for i in range(n))
-    assert len(trace["add"]) == len(trace["remove"]) == n * 2
+    # The author, the clean copy of the commit and the integration.
+    assert len(trace["add"]) == len(trace["remove"]) == n * 3
     record(f"git-{n}-"+("shared" if shared else "independent"), checks=checks, delivered=len(commits),
            worktreeAdd=trace["add"], worktreeRemove=trace["remove"],
            remaining=trees, diskAtBarrier=peak-initial, diskAfter=disk()-initial, integrationWait=waits,

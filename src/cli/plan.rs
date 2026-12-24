@@ -148,15 +148,35 @@ pub(super) fn retry(locale: &Locale, policy: &crate::app::RetryPolicy) -> String
     format!("{limit} · {delay} · {causes} · {risk}")
 }
 
-// How deliveries enter the result and where audits stop the next ones.
+// How deliveries are accepted and where audits stop the next ones.
 pub(super) fn acceptance(locale: &Locale, q: &Queue) -> Vec<String> {
     let mut lines = Vec::new();
-    if !q.chains.is_empty() {
-        let accepted = tr!(locale, "Acceptance into the run result");
-        let rule = tr!(locale, "one job at a time, the first ready by priority");
+    for (integrated, accepted, rule) in [
+        (
+            true,
+            tr!(locale, "Acceptance into the run result"),
+            tr!(locale, "one job at a time, the first ready by priority"),
+        ),
+        (
+            false,
+            tr!(locale, "Independent acceptance"),
+            tr!(
+                locale,
+                "a commit of its own from the queue base, without waiting for the series"
+            ),
+        ),
+    ] {
         let jobs = q.jobs.iter().map(|j| j.job_id.as_str());
-        let jobs: Vec<_> = jobs.filter(|id| q.chains.contains_key(*id)).collect();
-        lines.push(format!("{accepted}  ·  {rule}  ·  {}", jobs.join(", ")));
+        let jobs: Vec<_> = jobs
+            .filter(|id| {
+                q.chains
+                    .get(*id)
+                    .is_some_and(|c| c.candidate.is_some() == integrated)
+            })
+            .collect();
+        if !jobs.is_empty() {
+            lines.push(format!("{accepted}  ·  {rule}  ·  {}", jobs.join(", ")));
+        }
     }
     for (id, audit) in &q.audits {
         lines.push(tr!(
@@ -414,22 +434,40 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
     }
 
     if let Some(route) = plan.queue.as_ref().and_then(|q| q.routes.get(id)) {
+        if route.contains(&Phase::Verify) {
+            lines.push((
+                tr!(locale, "Verification"),
+                tr!(
+                    locale,
+                    "Verify a clean copy of the author commit and compare the files"
+                ),
+            ));
+        }
         if route.contains(&Phase::Recheck) {
             lines.push((
                 tr!(locale, "Verification"),
                 tr!(
                     locale,
-                    "Verify again on the candidate commit and compare the files"
+                    "Verify again only if a merge or a fix made a new commit"
                 ),
             ));
         }
         if route.contains(&Phase::CheckTarget) {
+            let q = plan.queue.as_ref().unwrap();
+            let integrated = q.chains[plan.job(id)].candidate.is_some();
             lines.push((
                 tr!(locale, "Acceptance"),
-                tr!(
-                    locale,
-                    "Check the object and accept the pair of SHAs into the run journal"
-                ),
+                if integrated {
+                    tr!(
+                        locale,
+                        "Check the object and accept the pair of SHAs into the run journal"
+                    )
+                } else {
+                    tr!(
+                        locale,
+                        "Check the object and accept the commit of this job alone, outside the series"
+                    )
+                },
             ));
         }
         if route.contains(&Phase::Cleanup) {
@@ -469,7 +507,7 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
         ));
         let q = plan.queue.as_ref();
         if let Some(chain) = q.and_then(|q| q.chains.get(plan.job(id)))
-            && chain.candidate == id
+            && chain.candidate.as_deref() == Some(id)
         {
             if let Some(resolver) = q.unwrap().resolver() {
                 lines.push((

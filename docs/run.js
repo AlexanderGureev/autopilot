@@ -65,8 +65,8 @@ function runScreen(root) {
     { id: 'snapshot', who: 'Git', after: '├─╮', about: tr('Take a snapshot of the worktree') },
     { id: 'architecture', who: 'codex', rails: '  │', after: '│ │', about: tr('Review the architecture of the change') },
     { id: 'review', who: 'claude', lane: 1, rails: '│  ', after: '│ │', about: tr('Review the code and the tests') },
-    { id: 'verify', who: 'Git', command: 'npm test', before: '├─╯', after: '│', about: tr('Verify the snapshot and create the author commit') },
-    { id: 'candidate', who: 'Git', after: '│', about: tr('Integrate with the last accepted result and repeat verify') },
+    { id: 'verify', who: 'Git', command: 'npm test', before: '├─╯', after: '│', about: tr('Commit the snapshot and verify a clean copy of the author commit') },
+    { id: 'candidate', who: 'Git', after: '│', about: tr('Integrate with the last accepted result and verify the commit again if it is new') },
     { id: 'deliver', who: 'Git', after: '│', about: tr('Accept into the run journal. The user branch stays as it was.') },
     { id: 'cleanup', label: tr('Clean up'), who: 'Git', about: tr('Release the worktrees after acceptance') }
   ]

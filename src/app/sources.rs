@@ -249,16 +249,21 @@ impl Inventory {
                 }
                 for dep in &item.references {
                     let record = self.items.get(dep);
-                    let problem = if let Some(job) = queue.producer(name, dep) {
-                        queue
-                            .incompatibility(job, workflow, &fields, item.edition.is_some())
-                            .or_else(|| Some(record?.assignment_problem(queue, job)?.english()))
-                            .map(|why| {
-                                format!(
-                                    "{why}, requires {workflow}, {} assigned {}",
-                                    job.job_id, job.workflow
-                                )
-                            })
+                    let producer = queue.producer(name, dep);
+                    let assigned = producer.map(|job| job.workflow.as_str());
+                    let separate = catalog.separate(std::iter::once(workflow).chain(assigned));
+                    let problem = if let Some(job) = producer {
+                        separate.or_else(|| {
+                            queue
+                                .incompatibility(job, workflow, &fields, item.edition.is_some())
+                                .or_else(|| Some(record?.assignment_problem(queue, job)?.english()))
+                                .map(|why| {
+                                    format!(
+                                        "{why}, requires {workflow}, {} assigned {}",
+                                        job.job_id, job.workflow
+                                    )
+                                })
+                        })
                     } else if queue
                         .retired
                         .get(name)
@@ -272,7 +277,7 @@ impl Inventory {
                         problems.insert(key.clone(), format!("{key} → {chain}"));
                         break;
                     } else if let Some(record) = record {
-                        record.problem.clone()
+                        record.problem.clone().or(separate)
                     } else {
                         Some("missing".into())
                     };

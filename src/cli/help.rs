@@ -643,10 +643,19 @@ fn operations(
             toml::to_string(node).map_err(|e| e.to_string())?
         );
         entry["permissions"] = json!(described(locale, &def.description));
-        entry["usage"] = json!(tr!(
+        let usage = tr!(
             locale,
             "example is a node from git-delivery. For your own queue see the links, outputs and return limits in ap plan."
-        ));
+        );
+        entry["usage"] = json!(if uses == "git.deliver@1" {
+            let way = tr!(
+                locale,
+                "Take inputs.candidate from candidate.commit to join the series. In a graph without git.candidate@1 take it from verify.commit, then the job delivers an independent commit from the queue base."
+            );
+            format!("{usage} {way}")
+        } else {
+            usage
+        });
         entry["example"] = json!(bindings);
         return Ok(entry);
     }

@@ -44,6 +44,9 @@ pub(crate) struct Candidate {
     #[serde(flatten)]
     pub comparison: Comparison,
     pub candidate_sha: Option<String>,
+    // The commit of the author itself, outside the common series.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent: bool,
     pub conflicted_files: usize,
     pub conflict_paths: Names,
     pub resolution: Resolution,
@@ -109,26 +112,26 @@ impl Session {
 
     // Use the same expanded provenance as the delivery rule. A regular
     // audit can name its input freely and receive it through an approval.
-    pub(super) fn concerns_candidate(&self, job: &str, node: &str) -> bool {
+    pub(super) fn concerns_version(&self, job: &str, node: &str) -> bool {
         let Some(c) = self.plan.queue.as_ref().and_then(|q| q.chains.get(job)) else {
             return false;
         };
-        if node == c.candidate || node == c.deliver {
+        if node == c.version() || node == c.deliver {
             return true;
         }
         if self.plan.job(node) != job {
             return false;
         }
-        let candidate = format!("{}.commit", c.candidate);
+        let commit = format!("{}.commit", c.version());
         self.plan.nodes[node].inputs.values().any(|input| {
             matches!(input, Resolved::From { from }
-                if self.plan.origin(from).is_ok_and(|source| source == candidate))
+                if self.plan.origin(from).is_ok_and(|source| source == commit))
         })
     }
 
     pub(super) fn delivery(&self, job: &str) -> Option<Candidate> {
         let c = self.plan.queue.as_ref()?.chains.get(job)?;
-        let action = self.state.latest(&c.candidate)?;
+        let action = self.state.latest(c.version())?;
         self.version(&self.plan, action)
     }
 
@@ -139,7 +142,7 @@ impl Session {
         let job = &action.job_id;
         let c = q.chains.get(job)?;
         let w = action.work.as_ref()?;
-        if c.candidate != action.node_id && c.deliver != action.node_id {
+        if c.version() != action.node_id && c.deliver != action.node_id {
             return None;
         }
         let candidate = match self.state.receipt(&action.attempt_id) {
@@ -157,7 +160,7 @@ impl Session {
         let mut handled = false;
         let mut stats = None;
         let mut confirmed = false;
-        for (_, _, a) in self.issues().filter(|(_, _, a)| a.node_id == c.candidate) {
+        for (_, _, a) in self.issues().filter(|(_, _, a)| a.node_id == c.version()) {
             let Some(work) = &a.work else { continue };
             let Some((outcome, diagnostics)) = self.state.receipt(&a.attempt_id) else {
                 continue;
@@ -198,7 +201,7 @@ impl Session {
                     }
                 }
                 Outcome::Completed { .. }
-                    if work.phase == Phase::Confirm
+                    if matches!(work.phase, Phase::Confirm | Phase::AcceptCopy)
                         && Some(work.candidate.as_str()) == candidate =>
                 {
                     confirmed = true
@@ -216,8 +219,8 @@ impl Session {
         } else {
             resolver
         };
-        let current = self.state.integrating(&c.candidate)
-            && self.state.latest(&c.candidate).is_some_and(|latest| {
+        let current = self.state.in_force(c.version())
+            && self.state.latest(c.version()).is_some_and(|latest| {
                 latest.attempt_id == action.attempt_id
                     || latest.work.as_ref().is_some_and(|v| {
                         candidate.is_some() && Some(v.candidate.as_str()) == candidate
@@ -227,7 +230,7 @@ impl Session {
             self.state.status(&c.deliver),
             Some(Status::Succeeded { .. })
         );
-        let relevant = |id: &str| self.concerns_candidate(job, id);
+        let relevant = |id: &str| self.concerns_version(job, id);
         let mut checks = Map::new();
         if current {
             let prefix = format!("{job}/");
@@ -246,8 +249,8 @@ impl Session {
                 .get(&c.snapshot)
                 .into_iter()
                 .flat_map(|r| r.groups.iter().flat_map(|g| g.keys()));
-            for id in [&c.verify, &c.candidate]
-                .into_iter()
+            for id in std::iter::once(&c.verify)
+                .chain(&c.candidate)
                 .chain(snapshot_checks)
                 .chain(audits)
             {
@@ -280,7 +283,7 @@ impl Session {
             Stage::Preparing
         };
         let material = if current
-            && let Some(Status::Succeeded { outputs }) = self.state.status(&c.candidate)
+            && let Some(Status::Succeeded { outputs }) = self.state.status(c.version())
         {
             outputs.get("commit")
         } else {
@@ -289,6 +292,7 @@ impl Session {
         Some(Candidate {
             comparison: self.comparison(&w.target, candidate, stats),
             candidate_sha: candidate.map(String::from),
+            independent: c.candidate.is_none(),
             conflicted_files: paths.len(),
             conflict_paths: paths,
             resolution,
@@ -340,7 +344,7 @@ impl Session {
 
     pub(super) fn git_result(&self) -> Option<GitResult> {
         let q = self.plan.queue.as_ref()?;
-        if q.chains.is_empty() {
+        if q.chains.values().all(|c| c.candidate.is_none()) {
             return None;
         }
         let target = q.git();

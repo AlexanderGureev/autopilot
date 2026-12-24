@@ -805,8 +805,7 @@ impl Workspace for Git {
         // Repeat the check for each admission. A previous program can leave
         // a changed tree behind when interrupted or awaiting an answer.
         match w.phase {
-            Phase::Recheck => ctx.check_copy(&w.candidate),
-            Phase::Verify => ctx.check_copy(&w.base),
+            Phase::Verify | Phase::Recheck => ctx.check_copy(&w.candidate),
             Phase::Execute if queue.chains.contains_key(&action.job_id) => ctx.check_copy(&w.base),
             _ => Ok(()),
         }
@@ -848,7 +847,7 @@ impl Workspace for Git {
             if let Outcome::Fact {
                 fact: Fact::Candidate { commit, .. },
             } = &result
-                && phase == Phase::Seal
+                && ctx.scope.work.protected()
                 && ctx.recover()? != Some(output("commit", commit))
             {
                 return Err("receipt does not match retained candidate".into());
@@ -865,9 +864,13 @@ impl Workspace for Git {
         }
 
         match ctx.recover()? {
-            Some(Outcome::Completed { outputs, .. }) if ctx.scope.work.phase == Phase::Seal => Ok(
-                Some(ctx.prepared(outputs["commit"].as_str().ok_or("missing candidate")?)),
-            ),
+            Some(Outcome::Completed { outputs, .. })
+                if matches!(ctx.scope.work.phase, Phase::Commit | Phase::Seal) =>
+            {
+                Ok(Some(ctx.prepared(
+                    outputs["commit"].as_str().ok_or("missing commit")?,
+                )))
+            }
             recovered => Ok(recovered),
         }
     }
@@ -1062,6 +1065,13 @@ impl Attempt<'_> {
     }
 
     fn check_copy(&self, base: &str) -> Result<(), Message> {
+        match self.copy_change(base)? {
+            Some(change) => Err(change.into()),
+            None => Ok(()),
+        }
+    }
+
+    fn copy_change(&self, base: &str) -> Result<Option<String>, Message> {
         let w = self.scope.work;
         // An uncommitted snapshot keeps the base index. Other copies
         // should still have both the index and the files of their commit.
@@ -1090,10 +1100,7 @@ impl Attempt<'_> {
                 base
             ));
         }
-        if let Some(change) = worktree_change(&self.dir, expected, &exclude)? {
-            return Err(change.into());
-        }
-        Ok(())
+        worktree_change(&self.dir, expected, &exclude)
     }
 
     fn perform(&self) -> Result<Outcome, Message> {
@@ -1118,6 +1125,17 @@ impl Attempt<'_> {
                 Ok(output("base", base))
             }
             Copy => {
+                // A stop may have withdrawn a finished copy. Nothing has used
+                // it yet, so only an intact one can be taken again.
+                if self
+                    .dir
+                    .with_extension("owned")
+                    .try_exists()
+                    .map_err(error)?
+                {
+                    self.check_copy(&w.base)?;
+                    return Ok(completed("isolated material"));
+                }
                 self.create(&w.base)?;
                 if !w.tree.is_empty() {
                     git(
@@ -1131,15 +1149,23 @@ impl Attempt<'_> {
                 }
                 Ok(completed("isolated material"))
             }
+            // The author answers for a project whose check changes its files.
+            Inspect | AcceptCopy if w.report.is_none() => {
+                Ok(match self.copy_change(&w.candidate)? {
+                    Some(change) => fact(Fact::Defect(change)),
+                    None if w.phase == Inspect => completed("the copy is prepared"),
+                    None => completed("verified on a clean copy of the commit"),
+                })
+            }
             AcceptCopy => {
                 self.check_copy(&w.base)?;
                 Ok(completed("material confirmed"))
             }
             Confirm => {
                 self.check_copy(&w.candidate)?;
-                Ok(completed("verified on candidate commit"))
+                Ok(completed("verified candidate confirmed"))
             }
-            Capture | Inspect | Commit => {
+            Capture | Commit => {
                 let actual = self.author()?;
                 if w.phase == Capture {
                     git(
@@ -1156,18 +1182,25 @@ impl Attempt<'_> {
                         w.tree
                     ))));
                 }
-                if w.phase == Inspect {
-                    return Ok(completed(&format!("verify {actual}")));
-                }
-                Ok(output("commit", &self.commit(&actual, &[&w.base])?))
+                Ok(self.prepared(&self.commit(&actual, &[&w.base])?))
             }
             Integrate | Seal => self.candidate(),
             InspectCandidate => Ok(completed(&format!("inspect {}", w.candidate))),
             CheckCriteria | CheckTarget => {
-                if !w.pins.values().any(|oid| oid == &w.candidate)
-                    || !ancestor(self.root, &w.target, &w.candidate)?
-                    || !ancestor(self.root, &w.source, &w.candidate)?
-                {
+                let job = self.scope.job;
+                let own = |attempt: &str| attempt.split_once(':').is_some_and(|(j, _)| j == job);
+                let mut pins = w.pins.iter();
+                if !pins.any(|(attempt, oid)| oid == &w.candidate && own(attempt)) {
+                    return Err("unconfirmed commit reference".into());
+                }
+                // An independent commit has the queue base as its only parent.
+                let confirmed = if self.scope.queue.chains[job].candidate.is_none() {
+                    git(self.root, &["log", "-1", "--format=%P", &w.candidate])? == w.target
+                } else {
+                    ancestor(self.root, &w.target, &w.candidate)?
+                        && ancestor(self.root, &w.source, &w.candidate)?
+                };
+                if !confirmed {
                     return Err("unconfirmed candidate or parent".into());
                 }
                 Ok(completed(&format!(

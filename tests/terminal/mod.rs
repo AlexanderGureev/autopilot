@@ -667,6 +667,22 @@ pub(super) fn stopped_integration(dir: &Sandbox) {
 }
 
 // On a closed run no new event can mask a missed redraw after Esc.
+// The author's commit exists before its check, so it is not a candidate yet.
+pub(super) fn commit(dir: &Sandbox, run: &str) {
+    let mut watch = Terminal::open(dir, &["watch", "--run", run]);
+    watch.expect("Open");
+    watch.input.write_all(b"\r").unwrap();
+    // The cursor waits on the snapshot that asks the owner.
+    watch.expect("candidate");
+    watch.input.write_all(b"j\r").unwrap();
+    watch.expect("exit 1");
+    watch.input.write_all(b"[[").unwrap();
+    let screen = watch.expect("not checked yet");
+    assert!(!screen.contains("is ready"), "{screen}");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+}
+
 pub(super) fn completed_queue(dir: &Sandbox) {
     let mut watch = Terminal::open(dir, &["watch"]);
     let screen = watch.expect("Open");

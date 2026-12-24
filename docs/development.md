@@ -37,7 +37,7 @@ In a queue that is already working `add` may dispatch a new job at once. To watc
 
 1. Codex with GPT-6.3-Astra runs `$impl` in a separate worktree, checks the result and moves the spec with its log to the archive of the candidate.
 2. Two independent sessions check copies of one snapshot. Astra goes through the criteria and looks for defects. Gemini 4 Neon checks the architecture and complexity through `agy`. All three executors have the effort `xhigh`. On a refusal the author gets the issues of the finished round together. After the fixes both reviews are repeated. The limit is two automatic repairs per task.
-3. After both approvals `./tools/check` checks the snapshot and then runs again on the candidate commit after the integration. If `ownerCriteria` is not empty, the owner has to decide on this version.
+3. After both approvals the snapshot is committed and `./tools/check` runs on a clean copy of this commit. It runs again only if the integration makes a new commit. If `ownerCriteria` is not empty, the owner has to decide on this version.
 
 If a decision is needed, open `autopilot inbox` and `autopilot show Q` with the ID of the question. [How to answer and continue](guide.md#the-owners-answer). On an integration conflict check the files named in the integration tree and fix them without a commit before you confirm the repeated check.
 

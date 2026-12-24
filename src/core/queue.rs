@@ -41,7 +41,7 @@ pub(crate) struct Import {
     pub edition: Option<Edition>,
 }
 
-// An accepted pair keeps the provenance of its acceptance.
+// An accepted integration keeps the provenance of its acceptance.
 pub(crate) struct Accepted<'a> {
     pub job: &'a String,
     pub deliver: &'a String,
@@ -60,8 +60,9 @@ impl Queue {
         self.settings.as_ref()?.resolve.as_deref()
     }
 
-    // One decision accepts at most one job, so the journal version of the
-    // outputs gives the order of acceptance, including during replay.
+    // The common series. An independent delivery has no place in it. One
+    // decision accepts at most one job, so the journal version of the outputs
+    // gives the order of acceptance, including during replay.
     pub fn accepted<'a>(
         &'a self,
         status: impl Fn(&str) -> Option<&'a Status>,
@@ -69,6 +70,7 @@ impl Queue {
         let mut accepted: Vec<_> = self
             .chains
             .iter()
+            .filter(|(_, chain)| chain.candidate.is_some())
             .filter_map(|(job, chain)| {
                 let Status::Succeeded { outputs } = status(&chain.deliver)? else {
                     return None;
@@ -85,11 +87,15 @@ impl Queue {
         accepted
     }
 
-    // The next integration and every new delivery worktree start here.
-    pub fn head<'a>(&'a self, status: impl Fn(&str) -> Option<&'a Status>) -> &'a str {
-        self.accepted(status)
-            .last()
-            .map_or(self.git().base.as_str(), Accepted::sha)
+    // The commit which the work of a job starts from and its acceptance has
+    // to continue. The series moves it, any other job stays on the base of the
+    // queue.
+    pub fn base<'a>(&'a self, job: &str, status: impl Fn(&str) -> Option<&'a Status>) -> &'a str {
+        let chain = self.chains.get(job);
+        chain
+            .filter(|chain| chain.candidate.is_some())
+            .and_then(|_| self.accepted(status).pop())
+            .map_or(&self.git().base, |last| last.sha())
     }
 
     // The outputs of the step that opens an audit worktree. They pass on the
@@ -250,10 +256,10 @@ impl Queue {
                                 [assigned.into(), hint],
                             )));
                         }
-                        if state.begun()
-                            && catalog.requires_assignment(&job.workflow)
-                                != catalog.requires_assignment(&workflow)
-                        {
+                        let delivery = |name: &str| {
+                            (catalog.requires_assignment(name), catalog.integrates(name))
+                        };
+                        if state.begun() && delivery(&job.workflow) != delivery(&workflow) {
                             return Err(Rejection::Request(
                                 format!("{id}: cannot change delivery after start").into(),
                             ));
@@ -389,6 +395,23 @@ impl Queue {
         Ok(deps)
     }
 
+    // --after only waits. A dependency of the source needs the code itself.
+    fn check_series(&self, catalog: &Catalog, j: &Job, path: Option<&str>) -> Result<(), Message> {
+        let Some(origin) = &j.source else {
+            return Ok(());
+        };
+        for key in origin.requires.keys() {
+            let producer = self.producer(&origin.name, key);
+            let workflows = std::iter::once(j)
+                .chain(producer)
+                .map(|j| j.workflow.as_str());
+            if let Some(why) = catalog.separate(workflows) {
+                return Err(format!("{} → {key}: {why}", path.unwrap_or(&origin.key)).into());
+            }
+        }
+        Ok(())
+    }
+
     // A queued result takes precedence over historical evidence. Once a
     // consumer waits for this job, removal cannot silently restore the proof.
     fn reconcile_proofs(&mut self, state: &State) -> Result<(), Message> {
@@ -417,7 +440,7 @@ impl Queue {
         Ok(())
     }
 
-    // Divide deliveries into groups and return the sequence that forms them.
+    // Divide the series into groups and return the sequence that forms them.
     // Accepted jobs come first in the order of acceptance, then the issued
     // ones. The rest follows the priority, each job after its dependencies.
     fn arrange(
@@ -431,33 +454,33 @@ impl Queue {
             .jobs
             .iter()
             .map(|j| {
-                Ok((
-                    j,
-                    self.dependencies_via(j, paths.get(&j.job_id).map(String::as_str), assigned)?,
-                ))
+                let path = paths.get(&j.job_id).map(String::as_str);
+                self.check_series(catalog, j, path)?;
+                Ok((j, self.dependencies_via(j, path, assigned)?))
             })
             .collect::<Result<Vec<_>, Message>>()?;
-        let deliveries: Names = self
-            .jobs
-            .iter()
-            .filter(|j| catalog.requires_assignment(&j.workflow))
-            .map(|j| j.job_id.clone())
-            .collect();
-        if !deliveries.is_empty() && self.target.is_none() {
+        let mut workflows = self.jobs.iter().map(|j| j.workflow.as_str());
+        if self.target.is_none() && workflows.any(|name| catalog.requires_assignment(name)) {
             return Err("delivery requires execution.queueWorkspace = git".into());
         }
+        let series: Names = self
+            .jobs
+            .iter()
+            .filter(|j| catalog.integrates(&j.workflow))
+            .map(|j| j.job_id.clone())
+            .collect();
         let accepted = self.accepted(|id| state.status(id));
         pending.sort_by_key(|(job, _)| {
             let id = &job.job_id;
             match accepted.iter().position(|a| a.job == id) {
                 Some(position) => (0, position),
-                None if deliveries.contains(id) && state.issued(id) => (1, 0),
+                None if series.contains(id) && state.issued(id) => (1, 0),
                 None => (2, 0),
             }
         });
         for (job, deps) in &mut pending {
             // The predecessors of an issued delivery have already succeeded.
-            if deliveries.contains(&job.job_id) && state.issued(&job.job_id) {
+            if series.contains(&job.job_id) && state.issued(&job.job_id) {
                 deps.clear();
             }
         }
@@ -478,7 +501,7 @@ impl Queue {
             for (_, deps) in &mut pending {
                 deps.remove(&job.job_id);
             }
-            if deliveries.contains(&job.job_id) {
+            if series.contains(&job.job_id) {
                 sequence.push(job.job_id.clone());
             }
         }

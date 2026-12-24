@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use super::view::Artifact;
+use super::view::{Artifact, Summary, independent};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
-    Build, history, materials,
+    Build, Map, history, materials,
     runs::{Entry, Scope},
 };
 use crate::message::{Message, msg};
@@ -13,7 +13,48 @@ use crate::message::{Message, msg};
 pub(crate) struct Target {
     pub entry: Entry,
     pub receipt: Option<Vec<u8>>,
-    pub result: Option<String>,
+    pub results: Results,
+}
+
+// Every accepted commit that loses its service ref. The history that names
+// them is gone before the refs, so the receipt keeps the whole list. A receipt
+// of an earlier build has only the commit of the series.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Results {
+    #[serde(rename = "result")]
+    series: Option<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    independent: Map<String>,
+}
+
+impl Results {
+    fn of(summary: &Summary) -> Self {
+        let result = summary.git_result.as_ref();
+        Self {
+            series: result.and_then(|r| r.result_sha.clone()),
+            independent: independent(&summary.jobs)
+                .filter_map(|(job, v)| Some((job.into(), v.candidate_sha.clone()?)))
+                .collect(),
+        }
+    }
+
+    fn preserve(&self) -> Option<Message> {
+        let series = self.series.iter().map(|sha| {
+            msg!(
+                "The service refs will be removed. The result may become unreachable. Before cleaning run git branch NAME {sha}",
+                sha
+            )
+        });
+        let independent = self.independent.iter().map(|(job, sha)| {
+            msg!(
+                "The independent commit of {job} may become unreachable. Before cleaning run git branch NAME {sha}",
+                job,
+                sha
+            )
+        });
+        let lines: Vec<_> = series.chain(independent).collect();
+        (!lines.is_empty()).then(|| Message::joined("\n", lines))
+    }
 }
 
 #[derive(PartialEq)]
@@ -55,11 +96,7 @@ pub(crate) trait Store {
     fn restore(&self, staged: Self::Staged) -> Result<(), Message>;
 
     fn targets(&self) -> Result<Vec<Target>, Message>;
-    fn lock(
-        &mut self,
-        target: &Target,
-        result: Option<&str>,
-    ) -> Result<Checked<Self::Guard>, Error>;
+    fn lock(&mut self, target: &Target, results: &Results) -> Result<Checked<Self::Guard>, Error>;
     fn commit(&mut self, guard: &Self::Guard) -> Result<PathBuf, Message>;
     fn finish(&mut self, guard: &Self::Guard) -> Result<(), Message>;
 }
@@ -143,26 +180,20 @@ pub(crate) struct Skipped {
 struct Candidate {
     target: Target,
     artifacts: Vec<Artifact>,
-    result: Option<String>,
+    results: Results,
     snapshot: Snapshot,
 }
 
 impl Candidate {
     fn row(&self) -> Row {
         let a = &self.target.entry.address;
-        let preserve = self.result.as_ref().map(|sha| {
-            msg!(
-                "The service refs will be removed. The result may become unreachable. Before cleaning run git branch NAME {sha}",
-                sha
-            )
-        });
         Row {
             run_id: a.id.clone(),
             build: a.build.clone(),
             artifacts: self.artifacts.clone(),
             size_bytes: self.snapshot.bytes,
             recovery: self.target.receipt.is_some(),
-            preserve,
+            preserve: self.results.preserve(),
         }
     }
 }
@@ -170,7 +201,7 @@ impl Candidate {
 pub(crate) fn clean<S: Store>(
     store: &mut S,
     request: Request<'_>,
-    status: impl Fn(&mut S, &Entry) -> Result<super::view::Summary, Message>,
+    status: impl Fn(&mut S, &Entry) -> Result<Summary, Message>,
     git: CheckGit,
     release: fn(&Path, &str, &super::Target, &Path) -> Result<(), Message>,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
@@ -184,25 +215,22 @@ pub(crate) fn clean<S: Store>(
     let check = |store: &mut S, target: &Target| {
         let entry = &target.entry;
         let summary;
-        let (artifacts, result, phase) = if target.receipt.is_none() {
+        let (artifacts, results, phase) = if target.receipt.is_none() {
             if !entry.closed {
                 return Err(Error::Request(msg!("The run is not closed")));
             }
 
             summary = status(store, entry)?;
             history::state(entry, &summary)?;
-            (
-                summary.artifacts,
-                summary.git_result.and_then(|r| r.result_sha),
-                Check::Saved(&summary.jobs),
-            )
+            let results = Results::of(&summary);
+            (summary.artifacts, results, Check::Saved(&summary.jobs))
         } else {
-            (Vec::new(), target.result.clone(), Check::Recovery)
+            (Vec::new(), target.results.clone(), Check::Recovery)
         };
 
-        let checked = store.lock(target, result.as_deref())?;
+        let checked = store.lock(target, &results)?;
         check_materials(entry, &checked.path, phase, git).map_err(Error::Request)?;
-        Ok((checked, artifacts, result))
+        Ok((checked, artifacts, results))
     };
 
     let mut plan = Vec::new();
@@ -214,9 +242,9 @@ pub(crate) fn clean<S: Store>(
         }
 
         match check(store, &target) {
-            Ok((checked, artifacts, result)) => plan.push(Candidate {
+            Ok((checked, artifacts, results)) => plan.push(Candidate {
                 artifacts,
-                result,
+                results,
                 target,
                 snapshot: checked.snapshot,
             }),
@@ -267,10 +295,10 @@ pub(crate) fn clean<S: Store>(
         let entry = &target.entry;
         let id = &entry.address.id;
         let checked = match check(store, target) {
-            Ok((c, artifacts, result))
+            Ok((c, artifacts, results))
                 if c.snapshot == candidate.snapshot
                     && artifacts == candidate.artifacts
-                    && result == candidate.result =>
+                    && results == candidate.results =>
             {
                 c
             }
