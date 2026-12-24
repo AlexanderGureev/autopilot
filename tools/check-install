@@ -81,7 +81,7 @@ reject_update() {
     test -z "$(find "$bin" -name '.autopilot.*')"
 }
 
-python3 -I tests/update.py "$package/autopilot" "$1"
+python3 -B -I tests/update.py "$package/autopilot" "$1"
 reject_update "$dist/$archive" timeout
 reject_update "$dist/$archive" interrupt
 printf 'corrupt' > "$package/bad"
@@ -107,7 +107,7 @@ check_install "$dist/$archive"
 
 # A source build cannot detect a mismatched embedded example or a damaged
 # installed program. Use the installed path and isolated projects for each route.
-python3 -I tests/examples.py "$cli" "$dist/$archive" "$package/home"
+python3 -B -I tests/examples.py "$cli" "$dist/$archive" "$package/home"
 
 cd "$package/examples/checks"
 export HOME="$package/home" PATH="$bin:/usr/bin:/bin"

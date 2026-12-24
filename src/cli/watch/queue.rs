@@ -378,6 +378,13 @@ pub(super) fn clipped(text: &str, style: &'static str, c: Canvas, limit: usize) 
     let mut rows = paint(&[Item::Text(style, text.trim().into())], c);
     rows.retain(|row| !row.trim().is_empty());
     if rows.len() > limit.max(1) {
+        // The mark of the cut needs a column of its own.
+        let narrow = Canvas {
+            width: c.width.saturating_sub(1).max(1),
+            ..c
+        };
+        rows = paint(&[Item::Text(style, text.trim().into())], narrow);
+        rows.retain(|row| !row.trim().is_empty());
         rows.truncate(limit.max(1));
         if let Some(last) = rows.last_mut() {
             last.push('…');

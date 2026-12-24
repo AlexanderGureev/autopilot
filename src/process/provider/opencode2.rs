@@ -79,7 +79,7 @@ impl Adapter for OpenCode {
     }
 
     fn probe(&self, program: &str, call: &Invocation, _: &mut Vec<String>) -> io::Result<()> {
-        let serve = help(self, program, &["serve"])?;
+        let serve = help(program, &["serve"])?;
         supports(
             "opencode2 serve",
             &serve,
@@ -91,10 +91,10 @@ impl Adapter for OpenCode {
         }
         if call.session.is_some() {
             flags.push("--session");
-            let export = help(self, program, &["session", "export"])?;
+            let export = help(program, &["session", "export"])?;
             supports("opencode2 session export", &export, &["--server"])?;
         }
-        let run = help(self, program, &["run"])?;
+        let run = help(program, &["run"])?;
         let declared = supports("opencode2 run", &run, &flags)?;
         if !super::choice(&declared["--format"]["--format".len()..], "json") {
             return Err(io::Error::other(
@@ -164,23 +164,23 @@ fn connect(program: &str, call: &Invocation, line: &str, args: &mut Vec<String>)
     {
         return Err(invalid());
     }
+    let mut own = vec![
+        "--server".into(),
+        url.into(),
+        "--format".into(),
+        "json".into(),
+    ];
     if let Some(id) = &call.session {
         let previous = call
             .previous
             .as_ref()
             .ok_or_else(|| io::Error::other("unconfirmed session"))?;
         history::verify(program, url, id, previous)?;
-        args.extend(["--session".into(), id.clone()]);
+        own.extend(["--session".into(), id.clone()]);
     }
-    args.splice(
-        1..1,
-        [
-            "--server".into(),
-            url.into(),
-            "--format".into(),
-            "json".into(),
-        ],
-    );
+    // The arguments of the project stay last. A flag that takes a value must
+    // not swallow one of ours.
+    args.splice(1..1, own);
     Ok(())
 }
 

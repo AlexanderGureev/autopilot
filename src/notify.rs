@@ -10,47 +10,60 @@ pub(crate) fn terminal(message: &str) -> Result<(), String> {
     write(&format!("\x07Autopilot · {message}\n"))
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn desktop(
     message: &str,
 ) -> Result<impl FnMut() -> Result<bool, String> + use<>, String> {
     use std::process::{Child, Command, Stdio};
+
+    const PROGRAM: &str = if cfg!(target_os = "macos") {
+        "osascript"
+    } else {
+        "notify-send"
+    };
 
     struct Receiver(Child);
 
     impl Drop for Receiver {
         fn drop(&mut self) {
             if let Err(e) = self.0.kill() {
-                crate::app::diagnostic(format_args!("osascript: kill: {e}"));
+                crate::app::diagnostic(format_args!("{PROGRAM}: kill: {e}"));
             }
             if let Err(e) = self.0.wait() {
-                crate::app::diagnostic(format_args!("osascript: wait: {e}"));
+                crate::app::diagnostic(format_args!("{PROGRAM}: wait: {e}"));
             }
         }
     }
 
-    let child = Command::new("/usr/bin/osascript")
-        .args([
+    let mut command;
+    if cfg!(target_os = "macos") {
+        command = Command::new("/usr/bin/osascript");
+        command.env_clear().args([
             "-e",
             "on run argv",
             "-e",
             "display notification (item 1 of argv) with title \"Autopilot\"",
             "-e",
             "end run",
-        ])
+        ]);
+    } else {
+        // It finds the desktop through the session of the user. A machine
+        // without one gets a failed receipt, and the graph goes on.
+        command = Command::new(PROGRAM);
+        command.args(["--app-name=Autopilot", "--", "Autopilot"]);
+    }
+    let child = command
         .arg(message)
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("osascript: {e}"))?;
+        .map_err(|e| format!("{PROGRAM}: {e}"))?;
 
     let mut receiver = Receiver(child);
     Ok(move || match receiver.0.try_wait() {
         Ok(Some(status)) if status.success() => Ok(true),
-        Ok(Some(status)) => Err(format!("osascript: {status}")),
+        Ok(Some(status)) => Err(format!("{PROGRAM}: {status}")),
         Ok(None) => Ok(false),
-        Err(e) => Err(format!("osascript: {e}")),
+        Err(e) => Err(format!("{PROGRAM}: {e}")),
     })
 }

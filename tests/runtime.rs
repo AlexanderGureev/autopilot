@@ -235,9 +235,14 @@ fn after_start(mode: &str) {
 }
 
 pub(super) fn boundaries() {
-    for mode in ["stop", "timeout", "crash"] {
-        private_server(mode);
-    }
+    std::thread::scope(|scope| {
+        // It mostly waits for the limits of the guardian.
+        scope.spawn(stubborn_server);
+        for mode in ["stop", "timeout", "crash"] {
+            private_server(mode);
+        }
+        unrecorded_server();
+    });
     blocked_input();
     closed_gate();
     for mode in ["crash", "timeout", "late", "stop"] {
@@ -276,6 +281,58 @@ inputs.payload={type="string"}
         fs::read_to_string(s.root.path().join("effect")).unwrap(),
         "once"
     );
+}
+
+// A server that ignores both its closed stdin and SIGTERM must not keep the
+// attempt, its resource and the driver forever.
+fn stubborn_server() {
+    let s = super::open_code_project();
+    let path = "workflows/w.toml";
+    let graph = fs::read_to_string(s.root.path().join(path)).unwrap();
+    s.write(path, &format!("{graph}timeout='1s'\n"));
+    s.write("hold-server", "");
+    s.write("mode", "stubborn");
+    let mut driver = s.start(&["run", "--workflow", "w", "--json"]);
+    let start = std::time::Instant::now();
+    while driver.child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(40), "stuck driver");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let run: Value = serde_json::from_str(&driver.wait(3)).unwrap();
+    let id = run["runId"].as_str().unwrap();
+    let server = &super::provider_calls(&s, "serve")[0];
+    let group = Pid::from_raw(server["group"].as_i64().unwrap() as i32);
+    assert_eq!(nix::sys::signal::killpg(group, None), Err(Errno::ESRCH));
+    let view = s.cli(&["inspect", "--run", id, "--attempt", "1:ask:1"], 0)["data"].take();
+    assert_eq!(view["groupStopped"], true);
+    assert_eq!(view["stopReason"], "attempt_timeout");
+    assert!(!s.root.path().join("exited").exists());
+}
+
+// The driver can die between the admission and the record of the two groups.
+// The marks then prove that nothing has started, as for any other executor.
+fn unrecorded_server() {
+    let s = super::open_code_project();
+    s.write("mode", "hangRun");
+    let mut driver = s.start(&["run", "--workflow", "w", "--json"]);
+    until(|| s.root.path().join("ask.calls").exists());
+    let run = s.cli(&["status", "--workflow", "w"], 0)["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    driver.child.kill().unwrap();
+    driver.child.wait().unwrap();
+    until(|| s.root.path().join("exited").exists());
+    let dir = attempt(&s, &run);
+    fs::remove_file(dir.join("pid")).unwrap();
+    fs::rename(dir.join("started"), dir.join("pending")).unwrap();
+    // The owner is asked about a retry instead of an endless reconciliation.
+    let resumed = s.cli(&["resume", "--run", &run], 3);
+    assert_eq!(resumed["data"]["status"]["counts"]["active"], 0);
+    let view = s.cli(&["inspect", "--run", &run, "--attempt", "1:ask:1"], 0)["data"].take();
+    assert_eq!(view["programStart"], "notStarted");
+    assert_eq!(view["groupStopped"], true);
+    assert_eq!(super::provider_calls(&s, "ask").len(), 1);
 }
 
 // Closing the client group (even during preparation) does not release the

@@ -35,7 +35,8 @@ for path in docs/guide.md docs/guide.ru.md docs/architecture.md docs/invariants.
     docs/assets/banner.webp docs/assets/banner.ru.webp docs/assets/demo.gif docs/assets/demo.ru.gif skills/autopilot/SKILL.md \
     docs/measurements/README.md docs/measurements/025-before.jsonl docs/measurements/025-after.jsonl \
     docs/measurements/025-control.jsonl docs/measurements/025-revised.jsonl \
-    scenarios/answers.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml
+    scenarios/answers.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
+    scenarios/approval/autopilot.toml scenarios/approval/workflows/early.toml
 do
     mkdir -p "$stage/$(dirname "$path")"
     cp "$path" "$stage/$path"
@@ -43,9 +44,10 @@ done
 
 # Use the compiled example catalog as the allowlist. This also keeps local
 # files added while trying out an example out of the release archive.
-python3 -I - "$bin" "$stage" <<'PYTHON'
+python3 -B -I - "$bin" "$stage" <<'PYTHON'
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -65,6 +67,18 @@ for name in examples():
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(text.encode())
         shutil.copymode(src, dst)
+
+# The archive is read without the repository, so its documents may only link
+# to files which are in it.
+stage = Path(sys.argv[2]).resolve()
+lost = []
+for page in sorted(stage.glob("**/*.md")):
+    for link in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
+        path = link.partition("#")[0]
+        if path and not re.match(r"[a-z]+:", link) and not (page.parent / path).exists():
+            lost.append(f"{page.relative_to(stage)}: {link}")
+if lost:
+    sys.exit("Links leave the archive\n" + "\n".join(lost))
 PYTHON
 
 COPYFILE_DISABLE=1 tar --format ustar --numeric-owner -czf "$out" -C "$stage" \

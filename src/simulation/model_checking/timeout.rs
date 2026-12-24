@@ -20,6 +20,8 @@ const WEAK: &str = "Weak(T1)";
 const DONE: &str = "Finished(X)";
 const OTHER: &str = "Reconciled(Y)";
 const UNSTARTED: &str = "Unstarted(T1)";
+const PARTIAL: &str = "Partial(T1,S1)";
+const FOREIGN: &str = "Partial(T1,S2)";
 
 fn timer(s: &Session, id: &str) -> Event {
     Event::AttemptTimeout {
@@ -65,8 +67,23 @@ fn race_requests(
             ..Default::default()
         },
     };
+    // The outcome is lost but the output has already named a session.
+    let partial = |session: &str| Event::Finished {
+        attempt_id: id.into(),
+        outcome: Outcome::Unknown {
+            message: "interrupted".into(),
+        },
+        diagnostics: Diagnostics {
+            group_stopped: Some(false),
+            session: Some(session.into()),
+            exit_code: Some(1),
+            directory: Some("/attempt".into()),
+            stderr: "last words".into(),
+            ..Default::default()
+        },
+    };
     (
-        8,
+        10,
         vec![
             (TIMEOUT.into(), timer(s, id)),
             ("Stop".into(), Event::Stop),
@@ -76,6 +93,8 @@ fn race_requests(
             (DONE.into(), finished(true)),
             (OTHER.into(), success(id, &successes[1])),
             (UNSTARTED.into(), unstarted),
+            (PARTIAL.into(), partial("S1")),
+            (FOREIGN.into(), partial("S2")),
         ],
     )
 }
@@ -93,6 +112,9 @@ fn race_examples() -> Examples<'static> {
             (&["Stop", TIMEOUT], Redundant),
             (&["Cancel", DONE], Recorded),
             (&[WEAK, OTHER], Recorded),
+            (&[PARTIAL, WEAK], Recorded),
+            (&[PARTIAL, FOREIGN], Rejected),
+            (&[PARTIAL, UNSTARTED], Recorded),
         ],
         report: &[BUSY, WEAK],
         saved: None,
@@ -217,7 +239,7 @@ pub(in crate::simulation) fn run(
     let run = &sim.run_id;
     let root =
         record(&started, run, &admit).map_err(|e| format!("{ADMITTED} ({id}): {}", e.english()))?;
-    let admitted = format!("protocol, 8 requests, depth {RACE_DEPTH} after {ADMITTED} ({id})");
+    let admitted = format!("protocol, 10 requests, depth {RACE_DEPTH} after {ADMITTED} ({id})");
     let (timeout, expired) = released(&root, run, id, timer(&root, id))?;
     let (stop, stopped) = released(&root, run, id, Event::Stop)?;
     let mut cases = [
@@ -327,6 +349,10 @@ fn conflict(parent: &Session, event: &Event) -> bool {
         || !matches!(prior, Outcome::Unknown { .. })
             && !matches!(outcome, Outcome::Unknown { .. })
             && prior != outcome
+        || matches!(prior, Outcome::Unknown { .. })
+            && evidence.session.is_some()
+            && diagnostics.session.is_some()
+            && evidence.session != diagnostics.session
 }
 
 fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> Result<(), Message> {
@@ -615,14 +641,25 @@ fn check_receipt(branch: &Session, id: &str) -> Result<(), Message> {
     let mut start = None;
     let mut stopped = None;
     let mut irreversible = false;
+    let (mut session, mut exit, mut stderr) = (None, None, "");
     for r in &branch.history {
         if let Some((key, outcome, evidence)) = fact(&r.event)
             && key == id
         {
+            // Until a result is final, a sparser look keeps what was seen.
+            if known.is_none() {
+                session = evidence.session.as_ref().or(session);
+                exit = evidence.exit_code.or(exit);
+                if !evidence.stderr.is_empty() {
+                    stderr = &evidence.stderr;
+                }
+            }
             if !matches!(outcome, Outcome::Unknown { .. }) {
                 known = Some(outcome);
             }
-            if start.is_none() || evidence.program_start != Some(ProgramStart::Unknown) {
+            if evidence.program_start.is_some()
+                && (start.is_none() || evidence.program_start != Some(ProgramStart::Unknown))
+            {
                 start = evidence.program_start;
             }
             stopped = evidence.group_stopped;
@@ -639,9 +676,12 @@ fn check_receipt(branch: &Session, id: &str) -> Result<(), Message> {
             || evidence.program_start != start
             || evidence.group_stopped != stopped
             || evidence.irreversible_effect != irreversible
+            || evidence.session.as_ref() != session
+            || evidence.exit_code != exit
+            || evidence.stderr != stderr
         {
             return Err(format!(
-                "INV-020: expected {id} result {known:?}, start {start:?}, stopped {stopped:?}, effect {irreversible}, got {receipt:?}"
+                "INV-020: expected {id} result {known:?}, start {start:?}, stopped {stopped:?}, effect {irreversible}, session {session:?}, exit {exit:?}, got {receipt:?}"
             ).into());
         }
     } else if stopped.is_some() {

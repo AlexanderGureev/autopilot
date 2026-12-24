@@ -62,6 +62,7 @@ if ($command eq "serve") {
         while (kill 0, -$group) {select undef,undef,undef,.01}
         exit;
     }
+    $SIG{TERM} = "IGNORE" if $mode eq "stubborn";
     die if defined <STDIN>;
     mark("eof",$$);
     gate("release-server") if -e "hold-server";
@@ -72,6 +73,11 @@ my $id = "ses_ask";
 if ($command eq "session") {
     mark("export.calls", encode_json($call));
     sleep 40 if $mode eq "hangExport";
+    if ($mode eq "stuckExport") {
+        # The refused reader closes the pipe, but this writer never looks.
+        print "{]" . (" " x 65536);
+        sleep 40;
+    }
     gate("server-gone") if $mode eq "lostDescendant";
     my @turns = map {decode_json($_)->{task}} split /\n/, read_file("ask.calls");
     pop @turns if $mode eq "stale";
@@ -113,7 +119,7 @@ die unless $q->{version} == 1 && $q->{workspace} eq getcwd() && index($input,$pa
 my $node = $q->{nodeId};
 $id = "ses_$node";
 mark("$node.calls", encode_json({%$call,task=>$task}));
-sleep 40 if $mode eq "hangRun";
+sleep 40 if $mode eq "hangRun" || $mode eq "stubborn";
 $id = "ses_other" if $mode eq "changed";
 my $message = "old";
 sub emit {

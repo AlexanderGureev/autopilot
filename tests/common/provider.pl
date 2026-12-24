@@ -8,15 +8,16 @@ die if exists $ENV{TEST_SECRET};
 die unless $ENV{AUTOPILOT_ROLE} eq "executor";
 
 my $codex = basename($0) eq "codex";
-if ($^O eq "darwin" && basename($0) eq "claude") {
-    die unless ($ENV{USER} // '') eq "autopilot-fixture";
-} else {
-    die if exists $ENV{USER};
-}
+die unless ($ENV{USER} // '') eq "autopilot-fixture";
 if ($ARGV[-1] eq "--help") {
     if (basename($0) eq "agy") {
         die unless @ARGV == 1;
+        # A rule and a list in the first column declare nothing.
         print <<'HELP';
+Usage
+-----
+- run a task
+---
   --no-server
   --input-format    Input format (text, stream-json). Requires --output-format stream-json
   --output-format   Output format (text, json, stream-json)

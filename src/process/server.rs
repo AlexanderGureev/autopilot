@@ -7,18 +7,30 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::{Pid, getpgrp};
 
 use super::provider::{Invocation, Server};
+use super::signals::Signals;
 
 pub(crate) const GUARD: &str = "internal-guard";
 const READY_LIMIT: u64 = 4096;
+
+// The guardian ends its own group last, so its exit status says nothing.
+// It reports the server through the pipe instead.
+pub(super) const STOPPED: &str = "stopped";
+
+// A server flushes its session after its stdin closes. One that ignores this
+// must not hold the attempt, its resources and the driver forever.
+const DRAIN: Duration = Duration::from_secs(10);
+const TERMINATE: Duration = Duration::from_secs(5);
 
 pub(super) fn connect(
     socket_path: &Path,
@@ -133,17 +145,67 @@ fn forward(mut socket: UnixStream, pipe: io::PipeReader) -> io::Result<()> {
         .by_ref()
         .take(READY_LIMIT)
         .read_until(b'\n', &mut first)?;
-    let ready = if first.ends_with(b"\n") {
-        socket.write_all(&first)
-    } else {
-        Ok(())
-    };
-    let closed = socket.shutdown(std::net::Shutdown::Write);
-    // Even a cancelled launcher must not break the server's output pipe.
+    // A cancelled launcher no longer reads its greeting. Its loss must not
+    // break the server's output pipe.
+    if first.ends_with(b"\n") {
+        let _ = socket.write_all(&first);
+    }
+    let _ = socket.shutdown(std::net::Shutdown::Write);
     io::copy(&mut output, &mut io::sink())?;
-    ready?;
-    closed
+    Ok(())
 }
+
+// Closing the pipe of the driver closes the server's stdin first. Only a
+// server that outlives this and SIGTERM is killed.
+fn supervise(child: &mut Child, closing: &io::PipeReader) -> io::Result<(ExitStatus, bool)> {
+    let mut signals = Signals::new()?;
+    let pid = Pid::from_raw(child.id() as i32);
+    let mut limit: Option<(Instant, Signal)> = None;
+    let mut forced = false;
+    loop {
+        // The server is not reaped yet, so its ID cannot belong to another.
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, forced));
+        }
+        if signals.take().into_iter().flatten().next().is_some() && !forced {
+            limit = Some((Instant::now(), Signal::SIGTERM));
+        }
+        if let Some((at, signal)) = limit
+            && at <= Instant::now()
+        {
+            match kill(pid, signal) {
+                // It has just exited by itself. The next look reaps it.
+                Ok(()) | Err(Errno::ESRCH | Errno::EPERM) => {}
+                Err(e) => return Err(e.into()),
+            }
+            forced = true;
+            if signal == Signal::SIGKILL {
+                return Ok((child.wait()?, forced));
+            }
+            limit = Some((Instant::now() + TERMINATE, Signal::SIGKILL));
+        }
+
+        let timeout = limit.map_or(PollTimeout::NONE, |(at, _)| {
+            let left = at.saturating_duration_since(Instant::now());
+            PollTimeout::try_from(left.as_millis() + 1).unwrap_or(PollTimeout::MAX)
+        });
+        let mut fds = [
+            PollFd::new(signals.fd(), PollFlags::POLLIN),
+            PollFd::new(closing.as_fd(), PollFlags::POLLIN),
+        ];
+        // The closed end stays readable. It has to start the clock only once.
+        let watched = if limit.is_some() { 1 } else { 2 };
+        match poll(&mut fds[..watched], timeout) {
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if limit.is_none() && fds[1].any() == Some(true) {
+            limit = Some((Instant::now() + DRAIN, Signal::SIGTERM));
+        }
+    }
+}
+
+type Relay = mpsc::Receiver<io::Result<()>>;
 
 fn serve(
     listener: UnixListener,
@@ -153,7 +215,7 @@ fn serve(
     stdout: io::PipeReader,
     output: io::PipeWriter,
     server: Vec<OsString>,
-) -> (io::Result<()>, Option<thread::JoinHandle<io::Result<()>>>) {
+) -> (io::Result<()>, Option<Relay>) {
     let accepted = match accept_once(&listener, &cancel) {
         Ok(accepted) => accepted,
         Err(e) => {
@@ -175,10 +237,13 @@ fn serve(
         return (Err(e), None);
     }
 
-    let relay = match thread::Builder::new().spawn(move || forward(socket, stdout)) {
-        Ok(handle) => handle,
-        Err(e) => return (Err(e), None),
-    };
+    let (done, relay) = mpsc::channel();
+    let forwarding = thread::Builder::new().spawn(move || {
+        let _ = done.send(forward(socket, stdout));
+    });
+    if let Err(e) = forwarding {
+        return (Err(e), None);
+    }
 
     let mut args = server.into_iter();
     let Some(program) = args.next() else {
@@ -189,17 +254,30 @@ fn serve(
         .args(args)
         .stdin(input)
         .stdout(output)
+        // It may name the password of the attempt. Only the status is reported.
         .stderr(Stdio::null())
         .spawn()
-        .and_then(|mut child| child.wait())
-        .and_then(|status| {
-            if status.success() {
+        .and_then(|mut child| supervise(&mut child, &cancel))
+        .and_then(|(status, forced)| {
+            if forced {
+                Err(io::Error::other("server did not stop and was terminated"))
+            } else if status.success() {
                 Ok(())
             } else {
-                Err(io::Error::other("server exited unsuccessfully"))
+                Err(io::Error::other(format!("server failed, {status}")))
             }
         });
     (result, Some(relay))
+}
+
+// The last report of a guardian whose pipe is readable or already closed.
+pub(super) fn report(guard: &mut Child) -> io::Result<String> {
+    let mut text = [0; 256];
+    let size = match &mut guard.stderr {
+        Some(pipe) => pipe.read(&mut text)?,
+        None => 0,
+    };
+    Ok(String::from_utf8_lossy(&text[..size]).into_owned())
 }
 
 // Without a group the guardian leads the one it watches and ends with it.
@@ -224,6 +302,9 @@ pub(crate) fn guard(
         };
         if server.is_empty() {
             return Err(io::Error::other("missing program"));
+        }
+        if getpgrp() != Pid::this() {
+            return Err(io::Error::other("server guardian needs its own group"));
         }
 
         let listener = UnixListener::bind(&socket_path)?;
@@ -251,7 +332,11 @@ pub(crate) fn guard(
         );
         // A descendant can retain stdout after the server has exited.
         // Notify the driver immediately, then finish draining the group.
-        let notice = io::stderr().write_all(b"!");
+        let report = match &result {
+            Ok(()) => STOPPED.to_owned(),
+            Err(e) => e.to_string(),
+        };
+        let notice = io::stderr().write_all(report.as_bytes());
         let clean = watch
             .join()
             .map_err(|_| io::Error::other("guardian panicked"))??;
@@ -262,11 +347,12 @@ pub(crate) fn guard(
             }
         }
         if let Some(relay) = relay {
-            relay
-                .join()
-                .map_err(|_| io::Error::other("server relay panicked"))??;
+            let _ = relay.recv_timeout(DRAIN);
         }
         notice?;
+        // Helpers of the server share this group. The guardian is its leader,
+        // so the ID is ours and everyone left goes together with it.
+        killpg(getpgrp(), Signal::SIGKILL)?;
         result
     };
     if run().is_ok() {

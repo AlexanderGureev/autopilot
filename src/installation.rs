@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
+use crate::app::receipt::is_digest;
 use crate::app::{Build, FORMAT, materials};
 use crate::message::{Message, msg};
 
@@ -17,6 +18,8 @@ const STABLE: &str =
     "https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh";
 const NIGHTLY: &str = "https://alexandergureev.github.io/autopilot/nightly.sh";
 const HANDOFF_PREFIX: &str = ".pin-";
+const STAGE_PREFIX: &str = ".stage-";
+const RETIRE_PREFIX: &str = ".retire-";
 const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 
 fn version(text: &str) -> io::Result<(&'static str, [u64; 3])> {
@@ -47,13 +50,6 @@ fn version(text: &str) -> io::Result<(&'static str, [u64; 3])> {
     Ok(("stable", triple))
 }
 
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn versions() -> io::Result<PathBuf> {
     crate::app::local("share/autopilot/versions")
 }
@@ -64,7 +60,7 @@ fn destination() -> io::Result<PathBuf> {
 
 fn folder(build: &Build) -> io::Result<PathBuf> {
     version(&build.version)?;
-    if !valid_hash(&build.sha256) {
+    if !is_digest(&build.sha256) {
         return Err(Error::from(msg!("Wrong SHA-256")));
     }
 
@@ -97,8 +93,11 @@ fn regular(path: &Path) -> io::Result<File> {
 pub(crate) struct Binary {
     pub build: Build,
     pub path: PathBuf,
-    _lease: File,
+    lease: File,
     verified: (u64, u64, i64, i64),
+    // Reading the whole file takes longer than a short command. The running
+    // build is confirmed before it first starts itself as a child.
+    confirmed: std::cell::Cell<bool>,
 }
 
 fn identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
@@ -106,18 +105,19 @@ fn identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
 }
 
 impl Binary {
-    fn verify(build: Build, path: PathBuf, file: File) -> io::Result<Self> {
-        let meta = file.metadata()?;
-        if materials::copy(&file, io::sink())? != build.sha256 {
-            return Err(Error::from(msg!("The binary is missing or damaged")));
-        }
-
-        let binary = Self {
+    fn new(build: Build, path: PathBuf, lease: File) -> io::Result<Self> {
+        let verified = identity(&lease.metadata()?);
+        Ok(Self {
             build,
             path,
-            _lease: file,
-            verified: identity(&meta),
-        };
+            lease,
+            verified,
+            confirmed: Default::default(),
+        })
+    }
+
+    fn verify(build: Build, path: PathBuf, file: File) -> io::Result<Self> {
+        let binary = Self::new(build, path, file)?;
         binary.executable()?;
         Ok(binary)
     }
@@ -129,6 +129,12 @@ impl Binary {
             return Err(Error::from(msg!("The executable of the build has changed")));
         }
         rustix::fs::access(&self.path, rustix::fs::Access::EXEC_OK)?;
+        if !self.confirmed.get() {
+            if materials::copy(&self.lease, io::sink())? != self.build.sha256 {
+                return Err(Error::from(msg!("The binary is missing or damaged")));
+            }
+            self.confirmed.set(true);
+        }
         Ok(&self.path)
     }
 }
@@ -151,6 +157,12 @@ fn owner(dir: &Path) -> io::Result<Build> {
 }
 
 pub(crate) fn open(build: &Build) -> io::Result<Binary> {
+    let binary = lease(build)?;
+    binary.executable()?;
+    Ok(binary)
+}
+
+fn lease(build: &Build) -> io::Result<Binary> {
     let dir = folder(build)?;
     if owner(&dir)? != *build {
         return Err(Error::from(msg!("Unknown build")));
@@ -158,7 +170,7 @@ pub(crate) fn open(build: &Build) -> io::Result<Binary> {
     let path = dir.join("autopilot");
     let file = regular(&path)?;
     file.lock_shared()?;
-    Binary::verify(build.clone(), path, file)
+    Binary::new(build.clone(), path, file)
 }
 
 fn prepare(source: &File, release: &str) -> io::Result<(Build, File)> {
@@ -176,7 +188,7 @@ fn save(mut source: &File, build: &Build) -> io::Result<Binary> {
     let dir = folder(build)?;
     if !dir.try_exists()? {
         let stage = tempfile::Builder::new()
-            .prefix(".stage-")
+            .prefix(STAGE_PREFIX)
             .tempdir_in(versions()?)?;
         let path = stage.path().join("autopilot");
         source.rewind()?;
@@ -251,7 +263,7 @@ pub(crate) fn running() -> io::Result<Invocation> {
                 "The version of the executable has changed"
             )));
         }
-        return open(&build).map(Invocation::Managed);
+        return lease(&build).map(Invocation::Managed);
     }
 
     // Keep the original inode even if Cargo or a symlink changes while
@@ -281,7 +293,7 @@ pub(crate) fn managed() -> Result<Binary, Message> {
         let path = if name.components().count() == 1 {
             env::split_paths(&env::var_os("PATH").unwrap_or_default())
                 .map(|d| d.join(&name))
-                .find(|p| p.is_file())
+                .find(|p| p.is_file() && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok())
                 .unwrap_or(name)
         } else {
             std::path::absolute(name)?
@@ -407,6 +419,7 @@ fn platform() -> io::Result<&'static str> {
 fn isolated(program: impl AsRef<OsStr>, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear()
+        .envs(crate::app::environment::network())
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("PATH", env::var_os("PATH").unwrap_or_default());
@@ -474,7 +487,7 @@ fn channel_release(script: &str, channel: &str, archive: &str) -> io::Result<(St
             let mut lines = script.lines().filter(|line| line.ends_with(&item));
             if let Some(line) = lines.next() {
                 let hash = line.strip_suffix(&item).unwrap();
-                if lines.next().is_some() || !valid_hash(hash) {
+                if lines.next().is_some() || !is_digest(hash) {
                     return Err(invalid());
                 }
                 if item == suffix {
@@ -484,8 +497,13 @@ fn channel_release(script: &str, channel: &str, archive: &str) -> io::Result<(St
         }
     }
 
-    let expected =
-        expected.ok_or_else(|| Error::from(msg!("SHA-256 check failed for {archive}", archive)))?;
+    let expected = expected.ok_or_else(|| {
+        Error::from(msg!(
+            "Autopilot {release} has no build for this system ({archive})",
+            release,
+            archive
+        ))
+    })?;
     Ok((release.into(), expected))
 }
 
@@ -645,7 +663,7 @@ fn retire(binary: &Binary, versions: &Path, preview: bool) -> io::Result<()> {
     }
 
     let trash = tempfile::Builder::new()
-        .prefix(".retire-")
+        .prefix(RETIRE_PREFIX)
         .tempdir_in(versions)?;
     fs::rename(dir, trash.path())?;
     let retired = trash.keep();
@@ -654,6 +672,21 @@ fn retire(binary: &Binary, versions: &Path, preview: bool) -> io::Result<()> {
     fs::remove_file(retired.join("autopilot"))?;
     fs::remove_file(retired.join("owner"))?;
     fs::remove_dir(retired)
+}
+
+// The lock of the publication is ours, so nobody is filling or emptying such a
+// directory now. It holds at most the two files of an interrupted command.
+fn discard(dir: &Path) -> io::Result<()> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(Error::from(msg!("The build directory was replaced")));
+    }
+    for name in ["autopilot", "owner"] {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 fn kept(path: &Path, error: Error) -> Message {
@@ -684,11 +717,13 @@ pub(crate) fn collect(
     for item in fs::read_dir(&versions)? {
         let entry = item?;
         let path = entry.path();
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(HANDOFF_PREFIX))
-        {
+        let name = entry.file_name();
+        let begins = |prefix: &str| name.to_str().is_some_and(|name| name.starts_with(prefix));
+        if begins(STAGE_PREFIX) || begins(RETIRE_PREFIX) {
+            if !preview && let Err(e) = discard(&path) {
+                warn(&kept(&path, e));
+            }
+        } else if begins(HANDOFF_PREFIX) {
             match handoff_build(&path, preview) {
                 Ok(Some(build)) => {
                     protected.insert(build);

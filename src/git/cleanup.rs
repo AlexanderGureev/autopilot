@@ -86,7 +86,7 @@ fn verify_marker(root: &Path, assignment: &str, name: &str, oid: &str) -> Result
     use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read;
 
-    if !valid_assignment(assignment) || name.len() != 64 || !object(name) || !object(oid) {
+    if !valid_assignment(assignment) || !receipt::is_digest(name) || !object(oid) {
         return Err("invalid reference marker".into());
     }
     let dir = receipt::FLAGS | OFlags::DIRECTORY;
@@ -113,6 +113,25 @@ fn valid_assignment(assignment: &str) -> bool {
 
 fn object(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// A checkout interrupted between its two marks. It leaves at most the reserved
+// directory, still empty, so nobody can lose anything with it.
+fn unfinished(folder: &Path, reservation: Option<&Reservation>) -> io::Result<bool> {
+    for item in fs::read_dir(folder)? {
+        let path = item?.path();
+        if path == folder.join("author.reserved") {
+            continue;
+        }
+        if path != folder.join("author")
+            || reservation
+                .is_some_and(|r| !receipt::identity(&path).is_ok_and(|id| id == r.identity))
+            || fs::read_dir(&path)?.next().is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn markers(root: &Path, id: &str) -> io::Result<()> {
@@ -143,11 +162,18 @@ fn markers(root: &Path, id: &str) -> io::Result<()> {
 
         // The author checkout is always reserved before its ownership is
         // recorded. Before commit both files must be present and agree.
-        let reservation =
-            receipt::read::<Reservation>(&folder.join("author.reserved"))?.ok_or_else(invalid)?;
-        if !folder.join("author.owned").symlink_metadata()?.is_file() {
-            return Err(invalid());
+        let reservation = receipt::read::<Reservation>(&folder.join("author.reserved"))?;
+        match folder.join("author.owned").symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if unfinished(&folder, reservation.as_ref())? {
+                    continue;
+                }
+                return Err(invalid());
+            }
+            _ => return Err(invalid()),
         }
+        let reservation = reservation.ok_or_else(invalid)?;
 
         for file in fs::read_dir(&folder)? {
             let file = file?;
@@ -160,7 +186,7 @@ fn markers(root: &Path, id: &str) -> io::Result<()> {
                         || !reference
                             .file_name()
                             .to_str()
-                            .is_some_and(|s| s.len() == 64 && object(s))
+                            .is_some_and(receipt::is_digest)
                         || !object(&fs::read_to_string(reference.path())?)
                     {
                         return Err(invalid());

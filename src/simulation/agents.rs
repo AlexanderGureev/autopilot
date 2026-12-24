@@ -814,8 +814,13 @@ fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), Message> {
     send(&mut s, Event::Wake)?;
     restart(&mut s)?;
     require!(s.step("E").attempts.len() == 2);
+    let executed = s.step("E").attempts[1].action.attempt_id.clone();
     if change {
         require!(s.state.dialogue_stop("E").is_some());
+        // The permission to repeat went away with the reply. It must not
+        // hold the job after its question has been closed for good.
+        send(&mut s, Event::Pause)?;
+        require!(s.state.removable(&s.plan.job_id));
     } else {
         decide(&mut s, "E", Answer::Text("new reply".into()))?;
         send(&mut s, Event::Wake)?;
@@ -824,6 +829,8 @@ fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), Message> {
             !json!(a).to_string().contains("stale reply")
                 && matches!(&a.turn,Turn::Answer{answer,..} if answer=="new reply")
         );
+        // A fresh session learns that the program has already run once.
+        require!(json!(a.recovery).to_string().contains(&executed));
     }
     Ok(())
 }
@@ -3487,6 +3494,43 @@ fn delayed_retry() -> Result<(), Message> {
                 && matches!(conflict.state.status("a"), Some(Status::Failed { .. }))
         );
     }
+    // A session or an exit was already seen. A later "not started" must not
+    // open the automatic retry that is meant for a program that never ran.
+    let mut seen = start("")?;
+    let a = action(&seen, "a")?.clone();
+    for (time, outcome, diagnostics) in [
+        (
+            50,
+            Outcome::Unknown {
+                message: "interrupted".into(),
+            },
+            Diagnostics {
+                session: Some("seen".into()),
+                exit_code: Some(1),
+                group_stopped: Some(false),
+                ..Default::default()
+            },
+        ),
+        (100, temporary(), super::stopped()),
+    ] {
+        let event = Event::Reconciled {
+            attempt_id: a.attempt_id.clone(),
+            outcome,
+            diagnostics: Diagnostics {
+                program_start: None,
+                ..diagnostics
+            },
+        };
+        apply(&mut seen, time, event)?;
+    }
+    apply(&mut seen, 2200, Event::Wake)?;
+    let (_, saved) = seen.state.receipt(&a.attempt_id).ok_or("missing receipt")?;
+    require!(
+        saved.session.as_deref() == Some("seen")
+            && saved.exit_code == Some(1)
+            && seen.state.attempts()["a"] == 1
+            && matches!(seen.state.status("a"), Some(Status::Failed { .. }))
+    );
     let mut invalid = start("retry={limit=1,on=['invalidResponse'],delay='2s'}")?;
     for (time, message) in [(100, "first"), (400, "reworded")] {
         apply(

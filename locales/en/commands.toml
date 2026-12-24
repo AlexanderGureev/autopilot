@@ -236,7 +236,7 @@ notifications = """
 In autopilot.toml set [notifications]
 channels = ["terminal"]
 longRunningAfter = "45m"
-The threshold is optional, a whole number of s, m or h. A second channel, desktop, exists only on macOS. The text names the event, the job and the project. Questions, answers and results stay out of it, inbox shows them. In status see delivered, failed or unknown. Nothing is sent twice."""
+The threshold is optional, a whole number of s, m or h. A second channel, desktop, works on macOS and through notify-send on Linux. The text names the event, the job and the project. Questions, answers and results stay out of it, inbox shows them. In status see delivered, failed or unknown. Nothing is sent twice."""
 owner = "On a withdrawal the card keeps the previous version. When a new question of this step appears, press ? and check the version again. On the graph R opens a question or a retry proposal. Once you confirm a retry, you drive the run. From then on q leaves the work in the background and Ctrl+C performs stop. Check the subject, the version and the remaining questions. After the answer is recorded, check whether resume is needed."
 queue = "Put arguments with spaces in quotes. On version_conflict check the updated contents before you repeat. {{active}}"
 screen = "Queue → graph of a job → session of a step. Enter opens, Esc goes back, ? shows a question. The screen shows only the progress of the work. The plan is in ap plan, commits and directories are in ap status and ap inspect."

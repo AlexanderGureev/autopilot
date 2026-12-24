@@ -16,7 +16,7 @@ Autopilot is a local CLI in Rust. It runs commands and AI agents by a graph, pas
           │                       │                       │
   files · directory      implement · spec         command · program
   specs · Markdown        develop · prompt         external · JSON
-                        git-delivery · commit        agent · AI
+ external · program     git-delivery · commit        agent · AI
                           + project graphs                │
                                   │                       ▼
                                   │                codex · claude
@@ -28,7 +28,7 @@ Autopilot is a local CLI in Rust. It runs commands and AI agents by a graph, pas
           ▼                       ▼                       ▼
      Workspace                  State               Notifications
   local · directories     SQLite · journal            terminal
-   git · worktrees        Files · materials        desktop · macOS
+   git · worktrees        Files · materials        desktop
 ```
 
 [Three development graphs](../src/development/) come with the CLI. `research` and `implement-heavy` below are examples of project graphs. [Notifications](guide.md#notifications) are turned on separately.

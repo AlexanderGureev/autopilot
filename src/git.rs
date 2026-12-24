@@ -13,13 +13,26 @@ fn command(dir: &Path) -> Command {
     cmd.process_group(0)
         .current_dir(dir)
         .env_clear()
+        .envs(crate::app::environment::inherited())
+        // Its replies are parsed.
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("AUTOPILOT_ROLE", "executor");
-    for name in ["HOME", "PATH"] {
+    // Where the owner keeps the settings and the name for commits.
+    for name in [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "EMAIL",
+    ] {
         if let Some(v) = std::env::var_os(name) {
             cmd.env(name, v);
         }
@@ -73,8 +86,27 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
         .to_string())
 }
 
+// Older versions refuse "worktree list -z" and would stop a run halfway.
+fn supported(version: &str) -> Result<(), Error> {
+    const LEAST: (u32, u32) = (2, 36);
+    let number = version.split_whitespace().nth(2).unwrap_or_default();
+    let mut parts = number.split('.').map(|part| part.parse::<u32>().ok());
+    if let (Some(Some(major)), Some(Some(minor))) = (parts.next(), parts.next())
+        && (major, minor) < LEAST
+    {
+        return Err(Error::MissingTool(msg!(
+            "A Git queue needs Git {major}.{minor} or later, found {number}",
+            major = LEAST.0,
+            minor = LEAST.1,
+            number
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn scope(root: &str) -> Result<Target, Error> {
     let dir = Path::new(root);
+    supported(&git(dir, &["version"])?)?;
     let top = invoke(dir, &["rev-parse", "--show-toplevel"])?;
     if !top.status.success() && !dir.join(".git").try_exists().map_err(Error::io)? {
         return Err(Error::Request(msg!("A queue needs a Git repository")));
@@ -491,7 +523,8 @@ fn indexed(dir: &Path, index: &Path, args: &[&str]) -> Result<String, Message> {
 
 // Build an index from an explicit commit. In particular the author's real
 // index continues to describe the base while the submission is under review.
-fn snapshot(dir: &Path, base: &str) -> Result<String, Message> {
+// The inner error names a file that must not enter the project.
+fn snapshot(dir: &Path, base: &str, known: &[&str]) -> Result<Result<String, String>, Message> {
     let tmp = tempfile::tempdir().map_err(error)?;
     let index = tmp.path().join("index");
     let run = |args: &[&str]| indexed(dir, &index, args);
@@ -499,39 +532,167 @@ fn snapshot(dir: &Path, base: &str) -> Result<String, Message> {
     let paths = run(&[
         "ls-files",
         "-z",
+        "-t",
         "--modified",
         "--others",
         "--exclude-standard",
     ])?;
-    for path in paths.split_terminator('\0') {
-        let lower = path.to_ascii_lowercase();
-        if lower.split('/').any(|s| {
-            matches!(
-                s,
-                ".autopilot"
-                    | "node_modules"
-                    | "target"
-                    | ".ssh"
-                    | "credentials"
-                    | "credentials.json"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | ".npmrc"
-                    | ".netrc"
-            ) || s.starts_with(".env") && s != ".env.example"
-        }) || [".key", ".pem", ".p12", ".pfx", ".sqlite3", ".o", ".class"]
-            .iter()
-            .any(|s| lower.ends_with(s))
-        {
-            return Err(format!("unapproved artifact or secret {path}").into());
-        }
-        let file = dir.join(path);
-        if file.is_symlink() || file.is_dir() {
-            return Err(format!("ambiguous material {path}").into());
+    for item in paths.split_terminator('\0') {
+        let (kind, path) = item.split_once(' ').ok_or("invalid git ls-files result")?;
+        if let Some(why) = refusal(dir, path, kind == "?", known)? {
+            return Ok(Err(why));
         }
     }
     run(&["add", "-A", "--", "."])?;
-    run(&["write-tree"])
+    run(&["write-tree"]).map(Ok)
+}
+
+// A removal is always allowed, even of a secret. So is any change of a file
+// which the project already keeps. Only the owner may bring in a new kind.
+fn refusal(dir: &Path, path: &str, new: bool, known: &[&str]) -> Result<Option<String>, Message> {
+    let file = dir.join(path);
+    let meta = match file.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e).into()),
+    };
+    let listed = |place: &str| -> Result<Vec<String>, Message> {
+        let mut names = Vec::new();
+        for rev in known {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--name-only",
+                rev,
+                "--",
+            ];
+            // Without a path Git lists the root itself.
+            args.extend((!place.is_empty()).then_some(place));
+            let found = git(dir, &args)?;
+            names.extend(found.split_terminator('\0').map(str::to_owned));
+        }
+        Ok(names)
+    };
+
+    if meta.is_dir() {
+        return Ok(Some(format!(
+            "{path} is a nested repository. Its commits stay only in this worktree. Publish them and update the submodule in the project first"
+        )));
+    }
+    let suspect = if meta.is_symlink() {
+        (!inside(path, &fs::read_link(&file).map_err(error)?)).then(|| {
+            (
+                format!("{path} is a link that leads out of the project"),
+                None,
+            )
+        })
+    } else if new {
+        unexpected(dir, path).map_err(error)?
+    } else {
+        None
+    };
+    let Some((why, kind)) = suspect else {
+        return Ok(None);
+    };
+    if !listed(path)?.is_empty() {
+        return Ok(None);
+    }
+    if let Some(kind) = kind
+        && listed(&kind.place)?
+            .iter()
+            .any(|name| name.ends_with(kind.suffix))
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{why}. Remove it or add it to .gitignore. If the project needs it, its owner commits the first such file"
+    )))
+}
+
+// Where the project would already keep files of the same kind.
+struct Kind {
+    place: String,
+    suffix: &'static str,
+}
+
+fn unexpected(dir: &Path, path: &str) -> std::io::Result<Option<(String, Option<Kind>)>> {
+    use std::io::Read;
+
+    let lower = path.to_ascii_lowercase();
+    let (folder, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    let mut end = 0;
+    for part in folder.split('/').filter(|part| !part.is_empty()) {
+        end += part.len();
+        let place = &path[..end];
+        end += 1;
+        // A cache marks itself, whatever its name is. The name alone would
+        // also refuse a module called target.
+        if matches!(part, ".autopilot" | "node_modules" | ".ssh")
+            || dir.join(place).join("CACHEDIR.TAG").try_exists()?
+        {
+            let kind = Kind {
+                place: format!("{place}/"),
+                suffix: "",
+            };
+            return Ok(Some((
+                format!("{path} belongs to the working files of a tool in {place}"),
+                Some(kind),
+            )));
+        }
+    }
+
+    let template = [".example", ".sample", ".template", ".dist", ".defaults"];
+    let secret = matches!(
+        name,
+        "credentials" | "credentials.json" | "id_rsa" | "id_ed25519" | ".npmrc" | ".netrc"
+    ) || name.starts_with(".env") && !template.iter().any(|s| name.ends_with(s));
+    if secret {
+        return Ok(Some((format!("{path} may hold a secret"), None)));
+    }
+
+    let extensions = [".pem", ".key", ".p12", ".pfx", ".sqlite3", ".o", ".class"];
+    let Some(suffix) = extensions.into_iter().find(|s| lower.ends_with(s)) else {
+        return Ok(None);
+    };
+    let why = match suffix {
+        ".pem" | ".key" => {
+            // A public certificate has the same extension.
+            let mut head = Vec::new();
+            fs::File::open(dir.join(path))?
+                .take(64 * 1024)
+                .read_to_end(&mut head)?;
+            if !head.windows(11).any(|w| w == b"PRIVATE KEY") {
+                return Ok(None);
+            }
+            "holds a private key"
+        }
+        ".p12" | ".pfx" => "holds a private key",
+        _ => "is a product of a build or a run",
+    };
+    let place = match path.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/"),
+        None => String::new(),
+    };
+    Ok(Some((
+        format!("{path} {why}"),
+        Some(Kind { place, suffix }),
+    )))
+}
+
+// The target of a link, resolved by its text only.
+fn inside(path: &str, target: &Path) -> bool {
+    use std::path::Component;
+    let mut depth = path.matches('/').count();
+    for part in target.components() {
+        match part {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return false,
+        }
+    }
+    true
 }
 
 // Compare against the authorized tree without writing objects. A project
@@ -580,24 +741,188 @@ fn worktree_change(
         .args(args)
         .output()
         .map_err(error)?;
-    for item in check(changes, &args)?.split_terminator('\0') {
+    let changes = check(changes, &args)?;
+    let mut converted = Vec::new();
+    let mut changed = None;
+    for item in changes.split_terminator('\0') {
         // Only a new, separately saved output may differ. An artifact must
         // never hide a modification to a tracked input.
         let (kind, path) = item.split_once(' ').ok_or("invalid git ls-files result")?;
         if kind == "?" && artifacts.contains(&dir.join(path)) {
             continue;
         }
-        let hint = if !filters.is_empty() && kind != "?" {
-            " Check .gitattributes. The check runs without external clean and process filters."
-        } else {
-            ""
+        if kind == "?" || filters.is_empty() {
+            changed = Some(path);
+            break;
+        }
+        converted.push(path);
+    }
+    let changed = match changed {
+        Some(path) => Some(path),
+        None => filtered_change(dir, &index, &converted)?,
+    };
+    let Some(path) = changed else {
+        return Ok(None);
+    };
+    let hint = if converted.contains(&path) {
+        " Check .gitattributes. The file is compared with what a checkout writes, without external clean filters."
+    } else {
+        ""
+    };
+    Ok(Some(format!(
+        "File {path:?} in {} does not match version {expected}. Check the worktree and restore the verified version before resume.{hint}",
+        dir.display()
+    )))
+}
+
+// With a filter such as Git LFS the worktree never holds the bytes of the
+// object. Compare it with the result of a checkout, which has already run the
+// same filters here. Unlike a clean filter this cannot hide an edit.
+fn filtered_change<'a>(
+    dir: &Path,
+    index: &Path,
+    paths: &[&'a str],
+) -> Result<Option<&'a str>, Message> {
+    use crate::app::materials;
+    use std::io::{BufRead, BufReader, Read, Seek, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut objects = Map::new();
+    for entry in indexed(dir, index, &["ls-files", "--stage", "-z"])?.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
+        let mut meta = meta.split(' ');
+        let (Some(mode), Some(object)) = (meta.next(), meta.next()) else {
+            return Err("invalid index entry".into());
         };
-        return Ok(Some(format!(
-            "File {path:?} in {} does not match version {expected}. Check the worktree and restore the verified version before resume.{hint}",
-            dir.display()
-        )));
+        objects.insert(path.to_owned(), (mode.to_owned(), object.to_owned()));
+    }
+
+    let mut input = tempfile::tempfile().map_err(error)?;
+    let mut expected = Vec::new();
+    for path in paths {
+        let Some((mode, object)) = objects.get(*path) else {
+            return Ok(Some(path));
+        };
+        let (hash, meta) = match materials::snapshot(dir, path, std::io::sink()) {
+            Ok(file) => file,
+            Err(_) => return Ok(Some(path)),
+        };
+        let executable = meta.permissions().mode() & 0o100 != 0;
+        if *mode != if executable { "100755" } else { "100644" } || path.contains('\n') {
+            return Ok(Some(path));
+        }
+        writeln!(input, "{object} {path}").map_err(error)?;
+        expected.push((*path, object, hash, meta.len()));
+    }
+    input.rewind().map_err(error)?;
+
+    // One process serves the whole list, and with it one process of the filter.
+    let mut child = command(dir)
+        .args(["cat-file", "--batch=%(objectname)", "--filters"])
+        .stdin(input)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(error)?;
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut compare = || -> std::io::Result<Option<&'a str>> {
+        for (path, object, hash, size) in &expected {
+            let mut header = String::new();
+            output.read_line(&mut header)?;
+            let mut end = [0];
+            // The converted size is not announced. Any other length moves the
+            // delimiter, so it cannot be taken for a match.
+            if header.trim_end() != object.as_str()
+                || materials::copy(output.by_ref().take(*size), std::io::sink())? != *hash
+                || output.read(&mut end)? != 1
+                || end != *b"\n"
+            {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    };
+    let changed = compare().map_err(error);
+    drop(output);
+    let status = child.wait().map_err(error)?;
+    match changed? {
+        Some(path) => Ok(Some(path)),
+        None if status.success() => Ok(None),
+        None => Err(format!("git cat-file --filters: {status}").into()),
+    }
+}
+
+fn marker(line: &[u8]) -> Option<usize> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.starts_with(b"<<<<<<<") {
+        Some(0)
+    } else if line == b"=======" {
+        Some(1)
+    } else if line.starts_with(b">>>>>>>") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+// The index still names every conflict, as only the engine records a merge.
+// A line that looks like a marker can be ordinary text, e.g. underline a
+// heading. So count what both sides have added, and refuse only the excess.
+fn unresolved(dir: &Path) -> Result<Option<(String, usize)>, Message> {
+    type Counts = [usize; 3];
+    let mut stages: std::collections::BTreeMap<String, [Counts; 3]> = Default::default();
+    let args = ["ls-files", "--unmerged", "-z"];
+    for entry in check(invoke(dir, &args)?, &args)?.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
+        let meta: Vec<_> = meta.split(' ').collect();
+        let [mode, object, stage @ ("1" | "2" | "3")] = meta.as_slice() else {
+            return Err("invalid unmerged index entry".into());
+        };
+        let counts = stages.entry(path.to_owned()).or_default();
+        // A submodule has no text, and the target of a link is not a file.
+        if !mode.starts_with("100") {
+            continue;
+        }
+        let args = ["cat-file", "blob", object];
+        let blob = checked_bytes(invoke(dir, &args)?, &args)?;
+        let counts = &mut counts[stage.parse::<usize>().unwrap() - 1];
+        for kind in blob.split(|b| *b == b'\n').filter_map(marker) {
+            counts[kind] += 1;
+        }
+    }
+
+    for (path, [base, ours, theirs]) in stages {
+        let file = dir.join(&path);
+        match file.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(error(e).into()),
+        }
+        let text = fs::read(&file).map_err(error)?;
+        let mut found = [0; 3];
+        for (index, line) in text.split(|b| *b == b'\n').enumerate() {
+            let Some(kind) = marker(line) else { continue };
+            found[kind] += 1;
+            if found[kind] + base[kind] > ours[kind] + theirs[kind] {
+                return Ok(Some((path, index + 1)));
+            }
+        }
     }
     Ok(None)
+}
+
+fn registered(root: &Path, dir: &Path) -> Result<bool, Message> {
+    // Git lists physical paths. A removed directory has only its own name.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let listing = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+    Ok(listing
+        .split('\0')
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|path| Path::new(path) == dir))
 }
 
 fn identity(path: &Path) -> Result<String, Message> {
@@ -945,6 +1270,9 @@ impl Attempt<'_> {
         let Some(slot) = receipt::read::<Reservation>(&self.reservation()).map_err(error)? else {
             return Ok(None);
         };
+        if self.unfinished(&slot)? {
+            return Ok(None);
+        }
 
         let obstacle = |reason: &str| {
             Some(fact(Fact::Obstacle(format!(
@@ -1000,12 +1328,14 @@ impl Attempt<'_> {
     fn create(&self, base: &str) -> Result<(), Message> {
         fs::create_dir_all(&self.folder).map_err(error)?;
         let dir = self.dir.to_str().ok_or("invalid path")?;
-        if self.dir.try_exists().map_err(error)? {
+        let reserved = self.scope.work.phase == Phase::Checkout
+            && self.reservation().try_exists().map_err(error)?;
+        if !reserved && self.dir.try_exists().map_err(error)? {
             return Err(format!("worktree collision {dir}").into());
         }
         // Git accepts an existing empty directory. Reserve its inode before
         // worktree add so a crash cannot turn a mere path into proof of ownership.
-        if self.scope.work.phase == Phase::Checkout {
+        if self.scope.work.phase == Phase::Checkout && !reserved {
             fs::create_dir(&self.dir).map_err(error)?;
             let reservation = Reservation {
                 identity: identity(&self.dir)?,
@@ -1031,7 +1361,7 @@ impl Attempt<'_> {
         .map_err(Into::into)
     }
 
-    fn author(&self) -> Result<String, Message> {
+    fn author(&self) -> Result<Result<String, String>, Message> {
         let w = self.scope.work;
         if head(&self.dir, "HEAD")? != w.base
             || !self.registered_slot(&self.dir)?
@@ -1039,7 +1369,23 @@ impl Attempt<'_> {
         {
             return Err("author changed HEAD or index".into());
         }
-        snapshot(&self.dir, &w.base)
+        snapshot(&self.dir, &w.base, &[&w.base])
+    }
+
+    // The author's snapshot and the result of a merge may only contain what
+    // was already accepted into one of the versions they are made of.
+    fn merged(&self) -> Result<Result<String, String>, Message> {
+        let w = self.scope.work;
+        snapshot(&self.dir, &w.target, &[&w.target, &w.source])
+    }
+
+    // An interrupted "git worktree add" leaves the reserved directory empty and
+    // unknown to Git. Nothing in it can belong to anybody else.
+    fn unfinished(&self, slot: &Reservation) -> Result<bool, Message> {
+        Ok(slot.base == self.scope.work.base
+            && identity(&self.dir).as_ref() == Ok(&slot.identity)
+            && fs::read_dir(&self.dir).map_err(error)?.next().is_none()
+            && !registered(self.root, &self.dir)?)
     }
 
     fn commit(&self, tree_id: &str, parents: &[&str]) -> Result<String, Message> {
@@ -1113,7 +1459,10 @@ impl Attempt<'_> {
                     return Ok(result);
                 }
 
-                if self.dir.try_exists().map_err(error)? {
+                // Past the check above a reservation is only an interrupted one.
+                if !self.reservation().try_exists().map_err(error)?
+                    && self.dir.try_exists().map_err(error)?
+                {
                     return Ok(fact(Fact::Obstacle(format!(
                         "worktree collision {}. Inspect git worktree list and {}, preserve foreign files, free the path and resume",
                         self.dir.display(),
@@ -1121,6 +1470,11 @@ impl Attempt<'_> {
                     ))));
                 }
 
+                // Without a name for commits all the work of the author would
+                // end in a refusal. Ask Git before the work begins.
+                for name in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+                    git(self.root, &["var", name])?;
+                }
                 self.create(base)?;
                 Ok(output("base", base))
             }
@@ -1142,7 +1496,7 @@ impl Attempt<'_> {
                         &self.dir,
                         &["restore", "--source", &w.tree, "--worktree", "--", "."],
                     )?;
-                    if snapshot(&self.dir, &w.base)? != w.tree {
+                    if snapshot(&self.dir, &w.base, &[&w.tree])? != Ok(w.tree.clone()) {
                         return Err("review copy changed".into());
                     }
                     self.record(&w.tree)?;
@@ -1166,7 +1520,10 @@ impl Attempt<'_> {
                 Ok(completed("verified candidate confirmed"))
             }
             Capture | Commit => {
-                let actual = self.author()?;
+                let actual = match self.author()? {
+                    Ok(tree) => tree,
+                    Err(why) => return Ok(fact(Fact::Defect(why))),
+                };
                 if w.phase == Capture {
                     git(
                         self.root,
@@ -1279,21 +1636,16 @@ impl Attempt<'_> {
                 if current != target && current != w.candidate {
                     return Err("integration HEAD changed".into());
                 }
-                let unresolved = git(&self.dir, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
-                for path in unresolved.split_terminator('\0') {
-                    let file = self.dir.join(path);
-                    if file.try_exists().map_err(error)?
-                        && fs::read_to_string(file).map_err(error)?.lines().any(|l| {
-                            l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>") || l == "======="
-                        })
-                    {
-                        return Ok(fact(Fact::Conflict(format!(
-                            "unresolved {path} in {}",
-                            self.dir.display()
-                        ))));
-                    }
+                if let Some((path, line)) = unresolved(&self.dir)? {
+                    return Ok(fact(Fact::Conflict(format!(
+                        "unresolved {path} in {}, line {line} is a conflict marker",
+                        self.dir.display()
+                    ))));
                 }
-                let actual = snapshot(&self.dir, &target)?;
+                let actual = match self.merged()? {
+                    Ok(tree) => tree,
+                    Err(why) => return Ok(fact(Fact::Conflict(why))),
+                };
                 let commit = self.commit(&actual, &self.parents())?;
                 self.align(&commit, &current)?;
                 Ok(self.prepared(&commit))
@@ -1353,7 +1705,7 @@ impl Attempt<'_> {
                 }
                 let rev = refs.remove(&reference).ok_or("unconfirmed reference")?;
                 if w.phase == Phase::Capture {
-                    if self.author()? != rev {
+                    if self.author()? != Ok(rev.clone()) {
                         return Err("mismatched recovered snapshot".into());
                     }
                     self.own_reference(&rev)?;
@@ -1362,7 +1714,7 @@ impl Attempt<'_> {
                 let actual = if w.phase == Phase::Commit {
                     w.tree.clone()
                 } else {
-                    snapshot(&self.dir, &w.target)?
+                    self.merged()?.unwrap_or_default()
                 };
                 let message = format!("Autopilot {} {}", self.namespace, self.action.attempt_id);
                 if tree(self.root, &rev)? != actual
@@ -1479,7 +1831,11 @@ impl Attempt<'_> {
                     ],
                 )?;
             }
-            git(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;
+            // Git refuses by itself to remove a worktree with submodules.
+            let removed = invoke(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;
+            if !removed.status.success() && registered(self.root, &dir)? {
+                preserved.push(dir);
+            }
         }
         Ok(completed(&format!(
             "released clean worktrees, retained {preserved:?}"

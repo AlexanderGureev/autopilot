@@ -34,6 +34,18 @@ fn claude_error(value: &Value, exit_code: i32) -> String {
     format!("Claude Code (exit {exit_code}). {reason}")
 }
 
+// A result is a string or a list of blocks. Only text can be shown.
+fn tool_output(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.into();
+    }
+    let texts = content.as_array().into_iter().flatten();
+    texts
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Adapter for Claude {
     fn program(&self) -> &'static str {
         "claude"
@@ -42,16 +54,6 @@ impl Adapter for Claude {
     fn retry_causes(&self) -> &'static [crate::app::RetryCause] {
         use crate::app::RetryCause::*;
         &[Transient, InvalidResponse]
-    }
-
-    fn isolate(&self, cmd: &mut Command) {
-        super::super::command::isolate(cmd);
-        // On macOS the CLI uses USER to locate the signed-in account.
-        if cfg!(target_os = "macos")
-            && let Some(user) = std::env::var_os("USER")
-        {
-            cmd.env("USER", user);
-        }
     }
 
     fn declaration(&self, settings: &AgentSettings) -> Result<(), String> {
@@ -118,7 +120,7 @@ impl Adapter for Claude {
         if call.settings.effort.is_some() {
             flags.push("--effort");
         }
-        supports(program, &help(self, program, &[])?, &flags)?;
+        supports(program, &help(program, &[])?, &flags)?;
         Ok(())
     }
 
@@ -262,7 +264,7 @@ impl Adapter for Claude {
                             .as_str()
                             .map(|id| CallId::Opaque(id.into())),
                         success: block["is_error"].as_bool().map(|error| !error),
-                        output: block["content"].as_str().unwrap_or_default().into(),
+                        output: tool_output(&block["content"]),
                     });
                 }
                 _ => {}

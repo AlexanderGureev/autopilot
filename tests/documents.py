@@ -380,7 +380,8 @@ inputs.prompt={from='input.prompt'}
     call, = called()
     assert call["argv"] == argv[1:] and call["stdin"] == "" and call["cwd"] == str(project)
     assert call["env"]["HOME"] == str(home) and call["env"]["AUTOPILOT_ROLE"] == "executor"
-    assert "TMPDIR" not in call["env"] and "AUTOPILOT_OUTPUT_DIR" not in call["env"]
+    assert call["env"]["TMPDIR"] == str(base) and "AUTOPILOT_OUTPUT_DIR" not in call["env"]
+    assert "TEST_SECRET" not in call["env"]
 
     # Nothing but the chosen source is read, and only after the checks.
     for args in [("add", "--all"), ("add", "--all", "--source", "none"),
@@ -665,15 +666,132 @@ exec /usr/bin/git "$@"
     ap("clean", "--run", rid)
 
 
+def private_materials():
+    """A program may do anything in its own directories. The run must stay removable."""
+    inbox = project_for("private")
+    outside = home / "outside"
+    outside.write_text("preserve")
+    program = project / "process"
+    program.write_text(f"""#!/bin/sh
+set -eu
+cat >/dev/null
+rm -rf ./* ./.[!.]*
+mkdir -p env/bin cache/closed
+ln -s "{outside}" env/bin/python
+ln -s missing env/dangling
+echo shared > one
+ln one two
+mkfifo pipe
+printf x > "$(printf 'raw\\377')" 2>/dev/null || :
+echo kept > cache/closed/file
+chmod 500 cache
+chmod 0 cache/closed
+echo note > "$AUTOPILOT_OUTPUT_DIR/notes"
+test "$PROJECT_TOKEN $LANG $HTTPS_PROXY" = "private-token C.UTF-8 http://proxy.invalid"
+test -z "${{TEST_SECRET-}}${{UNSET_TOKEN-}}"
+ln -s "{outside}" "$AUTOPILOT_OUTPUT_DIR/link"
+printf '{{"status":"completed","message":"ok","outputs":{{}}}}'
+""")
+    program.chmod(0o755)
+    (project / "autopilot.toml").write_text(f"""version=2
+[execution]
+env=['PROJECT_TOKEN','UNSET_TOKEN']
+[sources.tasks]
+adapter='files'
+directory='inbox'
+workflow='read'
+inputs.prompt={{from='text'}}
+[operations.'process@1']
+kind='external'
+argv=['{program}']
+inputs.prompt={{type='string'}}
+""")
+    (project / "workflows/read.toml").write_text("""version=1
+inputs=['prompt']
+[[nodes]]
+id='first'
+uses='process@1'
+inputs.prompt={from='input.prompt'}
+[[nodes]]
+id='second'
+uses='process@1'
+inputs.prompt={from='input.prompt'}
+after=['first']
+""")
+    program.write_text(program.read_text().replace("rm -rf", "chmod -R u+rwx . ; rm -rf", 1))
+    (inbox / "note").write_text("text")
+    rid = ap("add", "--all", "--source", "tasks")["runId"]
+    # The network, the language and what the project names reach a program.
+    env.update(LANG="C.UTF-8", HTTPS_PROXY="http://proxy.invalid", PROJECT_TOKEN="value")
+    try:
+        ap("run", code=1)
+        env["PROJECT_TOKEN"] = "private-token"
+        ap("resume", "--run", rid, code=3)
+        question = ap("inbox")["data"][0]["requestId"]
+        ap("answer", question, "--approve")
+        ap("resume", "--run", rid)
+        for file in [state / "runs.sqlite3", *(state / rid / "attempts").glob("*/std*")]:
+            assert b"private-token" not in file.read_bytes()
+    finally:
+        for name in ["LANG", "HTTPS_PROXY", "PROJECT_TOKEN"]:
+            del env[name]
+    work = state / rid / "work/J1-0"
+    assert (work / "env/bin/python").is_symlink() and not (work / ".autopilot-owner").exists()
+    preview = ap("clean", "--run", rid, "--dry-run")["data"]["runs"][0]
+    assert preview["sizeBytes"] == ap("history")["data"]["runs"][0]["sizeBytes"]
+    # Another directory at the same path is still not ours to delete.
+    saved = base / "job"
+    work.rename(saved)
+    work.mkdir()
+    ap("clean", "--run", rid, code=2)
+    work.rmdir()
+    saved.rename(work)
+    ap("clean", "--run", rid)
+    assert not (state / rid).exists() and not list(state.glob(".clean-*"))
+    assert outside.read_text() == "preserve"
+
+
+def standard_directories():
+    """Dotfiles link ~/.local, and XDG moves it. Earlier runs keep their place."""
+    project_for("linked")
+    shutil.copytree(examples / "checks", project, dirs_exist_ok=True)
+    usual, target = home, base / "dotfiles"
+    owner = base / "owner"
+    target.mkdir()
+    owner.mkdir()
+    (owner / ".local").symlink_to(target)
+    moved = base / "moved"
+    try:
+        env["HOME"] = str(owner)
+        first = ap("run", "--workflow", "checks")["runId"]
+        assert (target / "state/autopilot/runs.sqlite3").is_file() and list(target.glob("share/autopilot/versions/*"))
+        env["XDG_STATE_HOME"] = str(moved)
+        assert ap("history")["data"]["runs"][0]["runId"] == first and not moved.exists()
+        env["HOME"] = str(base / "fresh")
+        (base / "fresh").mkdir()
+        second = ap("run", "--workflow", "checks")["runId"]
+        assert (moved / "autopilot" / second).is_dir() and not (base / "fresh/.local/state").exists()
+        ap("clean", "--run", second)
+        # Our own directory is never a link, wherever its parent is.
+        (moved / "autopilot").rename(base / "real")
+        (moved / "autopilot").symlink_to(base / "real")
+        assert "symlink" in ap("history", code=1)["error"]["message"]
+    finally:
+        env["HOME"] = str(usual)
+        env.pop("XDG_STATE_HOME", None)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp).resolve()
     home = base / 'home'
     home.mkdir()
     state = home / '.local/state/autopilot'
-    env = dict(HOME=str(home), PATH='/usr/bin:/bin', TMPDIR=str(base), GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='')
+    env = dict(HOME=str(home), PATH='/usr/bin:/bin', TMPDIR=str(base), TEST_SECRET='private', GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='')
     for mode in ["unstarted", "inside", "outside"]:
         failed_document(mode)
     binary_documents()
+    private_materials()
+    standard_directories()
     git_documents()
     lost_repair()
     repeated_text()

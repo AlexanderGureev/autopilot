@@ -515,7 +515,7 @@ pub(crate) fn verify(store: &Path, hash: &str) -> io::Result<u64> {
 }
 
 pub(crate) fn verify_file(dir: &File, hash: &str, dest: impl Write) -> io::Result<Metadata> {
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !super::receipt::is_digest(hash) {
         return Err(io::Error::other("invalid artifact digest"));
     }
     let (file, meta) = regular(dir, hash)?;
@@ -531,10 +531,20 @@ fn read_value(store: &Path, hash: &str) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// The program of a job may empty its directory. Its owner is written next to
+// it. Builds up to 1.5.0 wrote it inside.
+fn owner_file(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap().to_owned();
+    name.push(".owner");
+    path.with_file_name(name)
+}
+
 fn owner(path: &Path, run: &str, job: &str) -> io::Result<String> {
     let identity = super::receipt::identity(path)?;
-    let saved: Option<(String, String, String)> =
-        super::receipt::read(&path.join(".autopilot-owner"))?;
+    let mut saved: Option<(String, String, String)> = super::receipt::read(&owner_file(path))?;
+    if saved.is_none() {
+        saved = super::receipt::read(&path.join(".autopilot-owner"))?;
+    }
     if saved != Some((run.into(), job.into(), identity.clone())) {
         return Err(msg!("The job directory was replaced").into());
     }
@@ -547,7 +557,7 @@ pub(super) fn local(
     generation: usize,
     previous: Option<&str>,
 ) -> io::Result<(String, String)> {
-    use rustix::fs::{RenameFlags, renameat_with};
+    use rustix::fs::{RenameFlags, mkdirat, renameat_with};
     let work = root.join("work");
     let dir = open(&work, FLAGS | OFlags::DIRECTORY, Mode::empty())?;
     let name = format!("{job}-{generation}");
@@ -555,20 +565,22 @@ pub(super) fn local(
     let run = root.file_name().unwrap().to_str().unwrap();
 
     if previous.is_none() && !path.try_exists()? {
-        let temp = tempfile::tempdir_in(&work)?;
-        let identity = super::receipt::identity(temp.path())?;
-        super::receipt::publish(
-            &temp.path().join(".autopilot-owner"),
-            &(run, &name, identity),
-        )?;
-        renameat_with(
-            &dir,
-            temp.path().file_name().unwrap(),
-            &dir,
-            &name,
-            RenameFlags::NOREPLACE,
-        )?;
-        drop(temp.keep());
+        // An interrupted creation leaves an empty directory or a mark of one.
+        // No program has seen either of them.
+        let draft = format!(".new-{name}");
+        for stale in [
+            std::fs::remove_dir(work.join(&draft)),
+            std::fs::remove_file(owner_file(&path)),
+        ] {
+            stale.or_else(|e| match e.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })?;
+        }
+        mkdirat(&dir, &draft, Mode::RWXU)?;
+        let identity = super::receipt::identity(&work.join(&draft))?;
+        super::receipt::publish(&owner_file(&path), &(run, &name, identity))?;
+        renameat_with(&dir, &draft, &dir, &name, RenameFlags::NOREPLACE)?;
         File::from(dir).sync_all()?;
     }
 
@@ -606,7 +618,19 @@ pub(super) fn check_local(root: &Path, run: &str, queue: bool) -> io::Result<()>
             .file_name()
             .into_string()
             .map_err(|_| io::Error::other("invalid job name"))?;
-        owner(&item.path(), run, &name)?;
+        let path = item.path();
+        if let Some(draft) = name.strip_prefix(".new-") {
+            if draft.contains('-') && std::fs::read_dir(&path)?.next().is_none() {
+                continue;
+            }
+        } else if let Some(job) = name.strip_suffix(".owner") {
+            // The mark is published before its directory gets a name.
+            let saved: Option<(String, String, String)> = super::receipt::read(&path)?;
+            if saved.is_some_and(|(owner, name, _)| owner == run && name == job) {
+                continue;
+            }
+        }
+        owner(&path, run, &name)?;
     }
     Ok(())
 }

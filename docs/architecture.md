@@ -111,7 +111,7 @@ If an executor needs a private server, the adapter gives the command, checks the
 
 `process/group.rs` alone starts, limits and stops a process group. An attempt adds its directory, marks and receipt. A program of a source needs none of them, `process/capture.rs` only collects its reply, and the guard leads its group.
 
-Before the server is allowed to start, the runtime assigns to the attempt the group of the client and a separate group of the guard with the server. When the attempt ends or the driver dies, the guard closes the stdin of the server and waits for it to exit. To release the reservation both groups have to be confirmed as stopped. During a recovery their absence is checked without sending signals or starting the CLI. This check alone does not confirm the outcome of the main program.
+Before the server is allowed to start, the runtime assigns to the attempt the group of the client and a separate group of the guard with the server. When the attempt ends or the driver dies, the guard closes the stdin of the server and waits for it to exit. After 10 seconds it sends SIGTERM, after 5 more SIGKILL, and the attempt that relied on such a server fails. The helpers of the server share its group and are stopped with it. To release the reservation both groups have to be confirmed as stopped. During a recovery their absence is checked without sending signals or starting the CLI. If the driver died before the groups were recorded, no server has started, and the marks of the start decide as for any other executor. This check alone does not confirm the outcome of the main program.
 
 A pause forbids dispatch and admission. The clock of a program that has already been admitted keeps running. Withdrawing the attempt itself, on a stop or a timeout, ends its execution. A late result of a withdrawn attempt stays in the receipt and is not passed on.
 
@@ -120,7 +120,7 @@ A pause forbids dispatch and admission. The clock of a program that has already 
 An exporter may have written the file and lost the connection before the receipt was sent. **A second start may duplicate the result.** Check the file itself and the journal of the external system.
 
 1. The application finds the run and the pinned CLI build with the right SHA-256 by the SQLite index. Reading by ID is possible without the project. Control needs the original root. The right to drive is separate from the right to read.
-2. On opening, the application replays the plan and the journal without external actions. After someone else's write the storage checks the part already read and returns the new records. Receipts may arrive without a change of the cursor.
+2. On opening, the application replays the plan and the journal without external actions. After someone else's write the storage compares the digests of the part already read and returns the new records. Receipts may arrive without a change of the cursor.
 3. `resume` reconciles the old attempt, its directory, materials and receipts. With an unknown outcome [the owner's decision and a new reconciliation](guide.md#after-a-failure) are needed. A consent alone does not release a resource.
 4. On a version conflict a stale decision is not executed. The saved receipt stays for the recovery.
 
@@ -134,11 +134,11 @@ The adapter checks that the turn has ended and that the session belongs to it be
 
 **Interactive start.** For `run`, `resume` and `retry` in a terminal the starting process waits for its child to exit and passes the stop signals to it. A `watch` observer holds the access to the run itself. Only after a confirmation does it restore the terminal and start the pinned retry command with the chosen step and token. When the child takes over, it opens the driver's screen and creates a separate OS session before the executors start. On `q` it restores the terminal, disconnects the standard streams and passes the ID to the starting process through a private pipe. The shell gets control back. The driver keeps its right to drive and handles answers from other clients without starting steps again.
 
-**Storage** checks the hashes of the materials before it locks SQLite, and the ownership and marks of the files before the commit. The application waits for a program or a person outside the transaction.
+**Storage** checks the hashes of the materials before it locks SQLite, and the ownership and marks of the files before the commit. In one process a file with the same inode, size and time of change is read once. The whole shared database is checked only for a decision about all runs: a new run, a control command, a removal and the collection of builds. The application waits for a program or a person outside the transaction.
 
 **Notifications** are sent by the client that wrote the event. Sending begins after the commit. A delivery receipt does not change the result of the graph.
 
-**Cleanup.** `app/cleanup.rs` checks the closing and the access, `git/cleanup.rs` checks its own worktrees, markers and references. Foreign files are kept. After a failure the deletion continues by the saved evidence. [How to clean up](guide.md#history-and-cleanup).
+**Cleanup.** `app/cleanup.rs` checks the closing and the access, `git/cleanup.rs` checks its own worktrees, markers and references. Foreign files are kept. The directory of a `local` job and of an attempt is removed as a whole once its owner is confirmed. After a failure the deletion continues by the saved evidence. [How to clean up](guide.md#history-and-cleanup).
 
 ## From a tree to the run result
 

@@ -1,8 +1,20 @@
 #!/bin/sh
 set -eu
 
+# Only PATH and the settings of the network reach the program. Its arguments
+# stay literal.
+clean_run() {
+    for name in HTTPS_PROXY https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy \
+        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE
+    do
+        eval "value=\${$name-}"
+        if [ -n "$value" ]; then set -- "$name=$value" "$@"; fi
+    done
+    env -i PATH="$PATH" "$@"
+}
+
 download_autopilot() {
-    effective=$(env -i PATH="$PATH" curl -qfsSL --proto '=https' --proto-redir '=https' \
+    effective=$(clean_run curl -qfsSL --proto '=https' --proto-redir '=https' \
         --connect-timeout 10 --max-time 120 --output "$2" --write-out '%{url_effective}' "$1")
     case "$effective" in
         "$1"|https://release-assets.githubusercontent.com/*|https://objects.githubusercontent.com/*) ;;
@@ -24,9 +36,6 @@ prepare_autopilot() {
     esac
 
     archive="autopilot-$platform.tar.gz"
-    url="https://github.com/@REPOSITORY@/releases/download/@TAG@/$archive"
-    download_autopilot "$url" "$tmp/$archive"
-
     expected=$(awk -v name="$archive" '$2 == name {print $1}' <<'SUMS'
 @SHA256SUMS@
 SUMS
@@ -35,6 +44,9 @@ SUMS
         echo "Autopilot @TAG@ has no build for $host" >&2
         exit 1
     fi
+
+    url="https://github.com/@REPOSITORY@/releases/download/@TAG@/$archive"
+    download_autopilot "$url" "$tmp/$archive"
 
     if command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum < "$tmp/$archive")

@@ -140,16 +140,53 @@ impl From<Error> for Message {
 
 // Diagnostics and terminal notifications share stderr. Never wait for a
 // stopped reader, or let a broken pipe panic in the middle of a transition.
+// The flags of the stream belong to the shell too, so they stay as they are.
 pub(crate) fn write_stderr(text: &str) -> Result<(), String> {
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    use std::io::Write;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
 
-    let mut output = std::io::stderr().lock();
-    let flags = fcntl_getfl(&output).map_err(|e| e.to_string())?;
-    fcntl_setfl(&output, flags | OFlags::NONBLOCK).map_err(|e| e.to_string())?;
-    let result = output.write_all(text.as_bytes());
-    fcntl_setfl(&output, flags).map_err(|e| e.to_string())?;
-    result.map_err(|e| e.to_string())
+    let output = std::io::stderr().lock();
+    let kind = rustix::fs::fstat(&output).map_err(|e| e.to_string())?;
+    // A pipe that is ready has room for this much. A socket promises one byte.
+    let room = match FileType::from_raw_mode(kind.st_mode) {
+        FileType::Socket => 1,
+        _ => 512,
+    };
+    // A separate open description of the same terminal.
+    let terminal = rustix::termios::ttyname(&output, Vec::new())
+        .and_then(|name| {
+            let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+            rustix::fs::open(name, flags, Mode::empty())
+        })
+        .ok();
+
+    let mut rest = text.as_bytes();
+    let mut limit = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    while !rest.is_empty() {
+        match poll(&mut [PollFd::new(&output, PollFlags::OUT)], Some(&limit)) {
+            Ok(0) => return Err("the reader does not take the output".into()),
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+        let portion = &rest[..rest.len().min(room)];
+        let written = match &terminal {
+            Some(terminal) => rustix::io::write(terminal, portion),
+            None => rustix::io::write(&output, portion),
+        };
+        match written {
+            Ok(count) => rest = &rest[count..],
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        // Finish a line which a slow reader has already begun to take.
+        limit.tv_nsec = 50_000_000;
+    }
+    Ok(())
 }
 
 pub(crate) fn diagnostic(message: impl std::fmt::Display) {

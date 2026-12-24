@@ -266,6 +266,22 @@ impl Project {
             ));
         }
 
+        for (index, name) in project.execution.env.iter().enumerate() {
+            let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            // It can be a whole NAME=secret by mistake, so do not repeat it.
+            if !valid {
+                return Err(format!(
+                    "autopilot.toml execution.env[{index}]: expected only the name of a variable, without its value"
+                ));
+            }
+            if name.starts_with("AUTOPILOT_") {
+                return Err(format!(
+                    "autopilot.toml execution.env[{index}]: names beginning with AUTOPILOT_ are reserved"
+                ));
+            }
+        }
+
         Ok(project)
     }
 }
@@ -306,6 +322,7 @@ impl Catalog {
                     .as_ref()
                     .map(|r| r.compile("autopilot.toml execution.retry", |_| true))
                     .transpose()?,
+                env: execution.env.clone(),
             },
             configure,
             routes,

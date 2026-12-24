@@ -368,6 +368,27 @@ fn writers(seed: u64) -> Result<(), Message> {
             break;
         }
         limited.replay()?;
+
+        // The second author has a repair of its own, the job has none left.
+        // The details of the step name the limit which has stopped it.
+        let second = second.replace(
+            "uses='build@1'",
+            "uses='author@1'\nmaxRepairs=1\nafter=['review']",
+        );
+        let last =
+            "\n[[nodes]]\nid='last'\nuses='review@1'\ninputs.subject={from='two.v'}\ncheck=true";
+        let flow = format!("{first}{test}{second}{last}{ship}\nafter=['last']");
+        let mut spent = begin(&catalog(&cfg, &flow, &[("inside", nested)])?, manual())?;
+        drive(&mut spent, seed, |s, a, p| Some(reply(s, a, p)))?;
+        let view = serde_json::json!(spent.inspect("J1/two", "run", false)?);
+        let review = &view["nodes"]["J1/two"]["review"];
+        ensure(
+            spent.exit_code() == 1
+                && spent.state.author_repairs("J1/two") == 0
+                && review["used"] == 1
+                && review["remaining"] == 0,
+            &format!("budget of the job hidden from its author {review}"),
+        )?;
     }
     ensure(
         rejected && exhausted,

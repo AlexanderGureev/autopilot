@@ -236,16 +236,34 @@ pub(super) fn confirm(locale: &Locale, text: &str) -> Result<bool, Failure> {
             if signals.pending().next().is_some() {
                 return Ok(false);
             }
-            let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-            if poll(&mut fds, 100u16).map_err(io::Error::from)? == 0 {
-                continue;
-            }
-            let mut key = [0];
-            io::stdin().read_exact(&mut key)?;
-            match key[0] {
-                3 | 4 | 27 => return Ok(false),
-                b'\r' | b'\n' => return Ok(true),
-                _ => {}
+            let typed = |limit: u16| -> io::Result<Vec<u8>> {
+                let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, limit) {
+                    // Resizing the window interrupts the wait, not the question.
+                    Ok(0) | Err(nix::errno::Errno::EINTR) => return Ok(Vec::new()),
+                    Ok(_) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                // Past the buffer of the standard input. It would hide the rest
+                // of the keys from the next poll.
+                let mut keys = [0; 64];
+                let count = rustix::io::read(&stdin, &mut keys)?;
+                Ok(if count == 0 {
+                    vec![4]
+                } else {
+                    keys[..count].to_vec()
+                })
+            };
+            let keys = typed(100)?;
+            for (at, key) in keys.iter().enumerate() {
+                match key {
+                    3 | 4 => return Ok(false),
+                    b'\r' | b'\n' => return Ok(true),
+                    // An arrow begins like Esc, and its rest can come later.
+                    27 if at + 1 == keys.len() && typed(50)?.is_empty() => return Ok(false),
+                    27 => break,
+                    _ => {}
+                }
             }
         }
     })();
@@ -601,6 +619,9 @@ enum Note {
     Info(String),
 }
 
+// The run, its records and receipts, the driver and the second of the clock.
+type Stamp = (String, usize, usize, bool, u64);
+
 #[derive(Default)]
 struct Browser {
     locale: Locale,
@@ -611,6 +632,7 @@ struct Browser {
     track: bool,
     graphs: Vec<Graph>,
     voices: voice::Voices,
+    summary: Option<(Stamp, crate::app::view::Summary)>,
     revision: Option<usize>,
     task: usize,
     queue_scroll: usize,

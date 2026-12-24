@@ -65,6 +65,15 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+// Names derived from a digest are lowercase everywhere, so a case-insensitive
+// file system cannot give one material two names.
+pub(crate) fn is_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(crate) fn key(value: &str) -> String {
     digest(value.as_bytes())
 }

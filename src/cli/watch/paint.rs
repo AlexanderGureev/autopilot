@@ -22,7 +22,7 @@ pub(super) fn colored() -> bool {
 }
 
 pub(super) fn clean(text: &str) -> String {
-    text.chars()
+    crate::cli::observation::visible(text)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }

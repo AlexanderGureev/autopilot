@@ -903,7 +903,8 @@ impl<H: Host> Operator<'_, H> {
                 super::now().map_err(Error::Runtime)?,
             )?;
             drop(journal);
-            if matches!(event, Event::Stop | Event::Cancel) {
+            // An embedded control is a part of the driver it would wait for.
+            if self.observed.is_none() && matches!(event, Event::Stop | Event::Cancel) {
                 while db.refresh(&id, &mut session).map_err(Error::Storage)?
                     && !session.state.finished()
                 {

@@ -16,6 +16,7 @@ pub(crate) mod provider;
 pub(crate) use provider::Provider;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 
@@ -53,6 +54,10 @@ struct Running {
     revoked: bool,
     _server_socket: Option<tempfile::TempDir>,
     password: Option<(&'static str, String)>,
+    // Variables the project passes on by name.
+    environment: Vec<(OsString, OsString)>,
+    // The guardian reports its server once, on the exit of the server.
+    report: Option<String>,
     admitted: Instant,
     timeout_ms: Option<u64>,
     directory: PathBuf,
@@ -67,6 +72,13 @@ struct Running {
     artifacts: Vec<String>,
     _copies: files::Copies,
     tools: Option<PreparedTools>,
+}
+
+struct Setup {
+    directory: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+    tools: Option<PreparedTools>,
+    admitted: Instant,
 }
 
 fn read(file: &File, limit: usize, strict: bool) -> io::Result<String> {
@@ -101,13 +113,17 @@ fn tail(file: &File) -> io::Result<Option<String>> {
 impl Running {
     fn spawn(
         site: &Site,
-        tools: Option<PreparedTools>,
         action: &Action,
+        setup: Setup,
         runtime: &Processes,
-        directory: PathBuf,
-        admitted: Instant,
         previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> io::Result<Self> {
+        let Setup {
+            directory,
+            environment,
+            tools,
+            admitted,
+        } = setup;
         let store = runtime.root.join("artifacts");
 
         let workspace = PathBuf::from(&site.workspace);
@@ -181,12 +197,9 @@ impl Running {
             .arg("--")
             .arg(command.get_program())
             .args(command.get_args());
-        match provider {
-            Some(provider) => provider.isolate(&mut gate),
-            None => isolate(&mut gate),
-        }
-
-        gate.current_dir(&site.workspace)
+        isolate(&mut gate);
+        gate.envs(environment.iter().map(|(k, v)| (k, v)))
+            .current_dir(&site.workspace)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -203,6 +216,7 @@ impl Running {
                 .arg("--server-socket")
                 .arg(socket_path.as_ref().unwrap())
                 .current_dir(&workspace)
+                .envs(environment.iter().map(|(k, v)| (k, v)))
                 .env(spec.password_env, &password)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -224,6 +238,8 @@ impl Running {
             revoked: false,
             _server_socket: socket_dir,
             password,
+            environment,
+            report: None,
             admitted,
             timeout_ms: action.timeout_ms,
             directory,
@@ -317,11 +333,9 @@ impl Running {
             return Err(io::Error::other("program not ready"));
         };
         let mut cmd = Command::new(&self.program);
-        match self.provider {
-            Some(p) => p.isolate(&mut cmd),
-            None => isolate(&mut cmd),
-        }
+        isolate(&mut cmd);
         cmd.args(args)
+            .envs(self.environment.iter().map(|(k, v)| (k, v)))
             .current_dir(&self.workspace)
             .env("AUTOPILOT_OUTPUT_DIR", &self.directory)
             .stdin(Stdio::piped())
@@ -399,13 +413,28 @@ impl Running {
         }
     }
 
+    fn server_report(&mut self) -> io::Result<String> {
+        if self.report.is_none()
+            && let Some(guard) = &mut self.group.guard
+        {
+            self.report = Some(server::report(guard)?);
+        }
+        let report = self.report.clone().unwrap_or_default();
+        Ok(if report.is_empty() {
+            "server guardian failed".into()
+        } else {
+            report
+        })
+    }
+
     fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.password.is_some() && self.group.open() && self.server_lost()? {
+            let report = self.server_report()?;
             if matches!(self.stage, Stage::Running) {
                 self.error("server exited during run");
             } else {
                 self.stage = Stage::Refused(unstarted(io::Error::other(format!(
-                    "{}: server unavailable",
+                    "{}: server unavailable, {report}",
                     self.program
                 ))));
             }
@@ -427,15 +456,16 @@ impl Running {
             }
             // Reap the client leader independently of a draining server.
             let leader = self.group.leader.try_wait()?;
-            let Some(exit) = guard.try_wait()? else {
+            if guard.try_wait()?.is_none() {
                 return Ok(None);
-            };
+            }
             let guardian = guard.id() as i32;
             if leader.is_none() || alive(self.group.id())? || alive(guardian)? {
                 return Ok(None);
             }
-            if !exit.success() && matches!(self.stage, Stage::Running) {
-                self.error("server failed");
+            let report = self.server_report()?;
+            if report != server::STOPPED && matches!(self.stage, Stage::Running) {
+                self.error(&report);
             }
             self.group.guard.take();
         }
@@ -715,6 +745,7 @@ impl Programs for Processes<'_> {
         &mut self,
         action: &Action,
         site: &Site,
+        env: &[String],
         tools: Option<PreparedTools>,
         admitted: Instant,
         previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
@@ -725,7 +756,13 @@ impl Programs for Processes<'_> {
 
         let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
             .map_err(|e| e.to_string())?;
-        match Running::spawn(site, tools, action, self, directory, admitted, previous) {
+        let setup = Setup {
+            directory,
+            environment: crate::app::environment::selected(env),
+            tools,
+            admitted,
+        };
+        match Running::spawn(site, action, setup, self, previous) {
             Ok(running) => {
                 self.running.insert(action.attempt_id.clone(), running);
             }
@@ -829,17 +866,23 @@ impl Programs for Processes<'_> {
             .and_then(|p| p.server())
             .is_some()
         {
-            let Some((run, id, client, server)) =
+            // The groups are recorded before the launcher may probe the program
+            // or start the server. Without the record nothing has been started,
+            // and the marks below tell the same as for any other executor.
+            if let Some((run, id, client, server)) =
                 receipt::read::<(String, String, i32, i32)>(&pid).map_err(error)?
-            else {
-                return Ok(None);
-            };
-            if run != self.run_id || id != attempt || client <= 1 || server <= 1 || client == server
             {
-                return Err("invalid saved process groups".into());
-            }
-            if alive(client).map_err(error)? || alive(server).map_err(error)? {
-                return Ok(None);
+                if run != self.run_id
+                    || id != attempt
+                    || client <= 1
+                    || server <= 1
+                    || client == server
+                {
+                    return Err("invalid saved process groups".into());
+                }
+                if alive(client).map_err(error)? || alive(server).map_err(error)? {
+                    return Ok(None);
+                }
             }
         } else if pid.try_exists().map_err(error)? {
             let dir = files::attempt(&directory).map_err(error)?;

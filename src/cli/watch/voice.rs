@@ -11,9 +11,14 @@ pub(super) struct Voices {
 
 impl Voices {
     pub(super) fn poll(&mut self, s: &Session, run: &str, live: bool, task: &str, open: Open) {
+        // A finished screen has nobody to listen to. Do not walk its history.
+        if !live {
+            self.feeds.clear();
+            return;
+        }
         let active: Vec<_> = s
             .current_attempts()
-            .filter(|a| live && a.active && s.plan.job(&a.action.node_id) == task)
+            .filter(|a| a.active && s.plan.job(&a.action.node_id) == task)
             .collect();
         self.feeds
             .retain(|id, _| active.iter().any(|a| a.action.attempt_id == *id));

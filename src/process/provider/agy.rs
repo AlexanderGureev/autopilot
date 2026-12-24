@@ -86,7 +86,7 @@ impl Adapter for Agy {
             "--json-schema",
         ];
         flags.extend(options(call).map(|(flag, _)| flag));
-        let text = help(self, program, &[])?;
+        let text = help(program, &[])?;
         let declared = supports(program, &text, &flags)?;
         for flag in ["--input-format", "--output-format"] {
             if !super::choice(&declared[flag][flag.len()..], "stream-json") {

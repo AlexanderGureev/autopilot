@@ -23,7 +23,10 @@ pub(super) fn terminal() -> io::Result<File> {
 
 // After detaching, even a final summary must not wait for a full TTY.
 pub(super) fn report(text: &str) {
-    if let Ok(mut tty) = terminal() {
-        let _ = tty.write_all(text.as_bytes());
+    let written = terminal().and_then(|mut tty| tty.write_all(text.as_bytes()));
+    // The name of the terminal can belong to another user, e.g. after su. The
+    // inherited stream still works, and that write does not wait either.
+    if written.is_err() {
+        let _ = crate::app::write_stderr(text);
     }
 }

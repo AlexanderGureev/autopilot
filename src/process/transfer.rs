@@ -1,5 +1,5 @@
 // exec keeps the terminal, process group, streams, signals and environment.
-use std::io::{self, Error};
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -32,12 +32,9 @@ pub(crate) fn send(path: &Path, target: Destination, handoff: Option<&str>) -> i
 pub(crate) fn notify(path: &Path, entry: Entry, slots: usize) -> io::Result<std::process::Child> {
     use std::process::Stdio;
 
+    // It is this very build, so it also needs the language and the session of
+    // the desktop from the client.
     selected(path, Destination::Notify { entry, slots }, None)?
-        .env_clear()
-        .env(
-            "HOME",
-            std::env::var_os("HOME").ok_or_else(|| Error::other("HOME required"))?,
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -57,7 +54,7 @@ pub(crate) fn status(path: &Path, entry: &Entry) -> Result<crate::app::view::Sum
         .map_err(|e| e.to_string())?
         .args(["--", "status", "--run", id, "--json"])
         .env_clear()
-        .env("HOME", std::env::var_os("HOME").ok_or("HOME required")?)
+        .envs(crate::app::environment::inherited())
         .output()
         .map_err(|e| e.to_string())?;
 

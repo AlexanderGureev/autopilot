@@ -179,6 +179,7 @@ impl Receipt {
     }
 
     pub fn merge(&mut self, outcome: &Outcome, diagnostics: &Diagnostics) -> Result<(), Message> {
+        let uncertain = self.uncertain();
         let before = &self.diagnostics;
         let irreversible = before.irreversible_effect || diagnostics.irreversible_effect;
         if before.group_stopped == Some(true) && diagnostics.group_stopped == Some(false) {
@@ -202,36 +203,44 @@ impl Receipt {
             start = Some(ProgramStart::NotStarted);
         }
 
+        // An uncertain receipt can still learn a fact it lacks. A final one
+        // was complete, so even a new fact speaks against it.
+        let differs = |known: bool, same: bool| !same && (known || !uncertain);
         let conflicting = diagnostics
             .agent_fact
-            .is_some_and(|v| Some(v) != before.agent_fact)
+            .is_some_and(|v| differs(before.agent_fact.is_some(), Some(v) == before.agent_fact))
             || diagnostics
                 .exit_code
-                .is_some_and(|v| Some(v) != before.exit_code)
-            || diagnostics
-                .session
-                .as_ref()
-                .is_some_and(|v| Some(v) != before.session.as_ref());
+                .is_some_and(|v| differs(before.exit_code.is_some(), Some(v) == before.exit_code));
+        let other_session = diagnostics
+            .session
+            .as_ref()
+            .is_some_and(|v| differs(before.session.is_some(), Some(v) == before.session.as_ref()));
+        if uncertain && other_session {
+            return Err("conflicting provider sessions".into());
+        }
         let stopped = diagnostics.group_stopped.or(before.group_stopped);
         // The physical result may precede release. Missing evidence on a
         // later inspection cannot undo a result already recorded.
-        if self.uncertain() {
+        if uncertain {
             if !self.agrees(outcome) {
                 self.outcome.clone_from(outcome);
             }
-            self.diagnostics.clone_from(diagnostics);
+            self.diagnostics = diagnostics.clone().or(&self.diagnostics);
         } else if !matches!(outcome, Outcome::Unknown { .. } | Outcome::Cancelled)
             && !self.agrees(outcome)
         {
             return Err("conflicting attempt results".into());
-        } else {
-            self.conflicting |= conflicting;
         }
 
-        self.conflicting |= matches!(self.outcome, Outcome::Unstarted { .. })
-            && (diagnostics.exit_code.is_some()
-                || diagnostics.session.is_some()
-                || diagnostics.agent_fact.is_some());
+        // An exit, a session or an answer of any receipt disproves "not started".
+        let executed = |d: &Diagnostics| {
+            d.exit_code.is_some() || d.session.is_some() || d.agent_fact.is_some()
+        };
+        self.conflicting |= conflicting
+            || other_session
+            || matches!(self.outcome, Outcome::Unstarted { .. })
+                && (executed(diagnostics) || executed(&self.diagnostics));
         if !diagnostics.pipe_errors.is_empty() && self.diagnostics.pipe_errors.is_empty() {
             self.diagnostics
                 .pipe_errors

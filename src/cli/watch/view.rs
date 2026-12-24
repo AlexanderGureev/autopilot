@@ -549,7 +549,19 @@ impl Browser {
 
         let now = crate::app::now().map_err(crate::app::Error::Runtime)?;
         let time = s.observed_time(live, now);
-        let status = s.summary(id, live, now);
+        // The animation runs many times a second, while a summary walks the
+        // whole history. Only a record, a receipt or the next second changes it.
+        let stamp = (
+            id.to_owned(),
+            s.history.len(),
+            s.receipts.len(),
+            live,
+            time / 1000,
+        );
+        let status = match self.summary.take() {
+            Some((saved, status)) if saved == stamp => status,
+            _ => s.summary(id, live, now),
+        };
         self.focus(s, &status);
 
         let root = matches!(self.page, Page::Queue | Page::Graph);
@@ -602,6 +614,7 @@ impl Browser {
         lines.extend(body);
         lines.extend(footer);
         lines.truncate(c.height);
+        self.summary = Some((stamp, frame.status));
         self.voices = voices;
         Ok(lines)
     }
@@ -748,9 +761,7 @@ impl Browser {
         } else if let Some(words) = frame.voices.latest(id) {
             (PLAIN, Some(words))
         } else if !local && s.state.latest(id).is_some() {
-            let data = s.inspect_at(id, frame.run(), frame.live, frame.now);
-            let message = data.ok().and_then(|d| d.nodes[id].message.clone());
-            (PLAIN, message.as_deref().and_then(super::voice::headline))
+            (PLAIN, s.reported(id).and_then(super::voice::headline))
         } else {
             (PLAIN, None)
         };

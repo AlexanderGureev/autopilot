@@ -896,9 +896,12 @@ fn connected(timeout_ms: u16) -> Result<bool, Failure> {
         out.as_fd(),
         PollFlags::POLLHUP | PollFlags::POLLERR,
     )];
-    poll(&mut fds, timeout_ms)
-        .map(|n| n == 0)
-        .map_err(|e| Failure::execution("output", e.to_string()))
+    match poll(&mut fds, timeout_ms) {
+        Ok(n) => Ok(n == 0),
+        // A resized window ends the pause early and says nothing of the reader.
+        Err(nix::errno::Errno::EINTR) => Ok(true),
+        Err(e) => Err(Failure::execution("output", e.to_string())),
+    }
 }
 
 pub(crate) fn stream<T: serde::Serialize>(

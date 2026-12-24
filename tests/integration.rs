@@ -339,6 +339,10 @@ fn main() {
         open_code_retry();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("materials") {
+        delivery::interrupted_checkout(&Sandbox::new());
+        return delivery::materials(&Sandbox::new());
+    }
     if std::env::args().nth(1).as_deref() == Some("repro") {
         return delivery::repro(&Sandbox::new());
     }
@@ -397,6 +401,8 @@ fn series() {
     delivery::invalid_log(&Sandbox::new());
     delivery::retention();
     delivery::conflicts();
+    delivery::interrupted_checkout(&Sandbox::new());
+    delivery::materials(&Sandbox::new());
 }
 
 fn deliveries() {
@@ -417,7 +423,7 @@ fn deliveries() {
 // path consumer can only be observed in the real assigned worktree.
 fn python(suite: &str) {
     let status = std::process::Command::new("python3")
-        .args(["-I", suite, env!("CARGO_BIN_EXE_autopilot")])
+        .args(["-B", "-I", suite, env!("CARGO_BIN_EXE_autopilot")])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .status()
@@ -431,7 +437,7 @@ fn pinned(dir: &Sandbox) {
     let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut command = std::process::Command::new("python3");
     command
-        .args(["-I"])
+        .args(["-B", "-I"])
         .arg(project.join("tests/pinned.py"))
         .arg(env!("CARGO_BIN_EXE_autopilot"))
         .current_dir(dir.root.path())
@@ -517,7 +523,7 @@ fn managed() {
 fn release(dir: &Sandbox) {
     let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let status = std::process::Command::new("python3")
-        .arg("-I")
+        .args(["-B", "-I"])
         .arg(project.join("tests/release.py"))
         .current_dir(dir.root.path())
         .env_clear()
@@ -1374,17 +1380,12 @@ fn open_code_turns() {
         assert_eq!(port["properties"], task["outputs"]);
         assert_eq!(port["required"], json!(["text"]));
 
-        let mut args = vec![
-            "run",
-            "--server",
-            url,
-            "--format",
-            "json",
-            "--model",
-            "acme/review#high",
-            "--extra",
-            "run only",
-        ];
+        // The arguments of the project come last and cannot take ours as a value.
+        let mut args = vec!["run", "--server", url, "--format", "json"];
+        if i > 0 {
+            args.extend(["--session", "ses_ask"]);
+        }
+        args.extend(["--model", "acme/review#high", "--extra", "run only"]);
         let info = dir.cli(&["inspect", "--run", id, "--attempt", &key], 0)["data"].take();
         assert_eq!(
             info["site"]["program"],
@@ -1407,7 +1408,6 @@ fn open_code_turns() {
             assert_eq!(info["requestedSession"], "ses_ask");
             assert_eq!(request["answer"], "Use A");
             assert!(request["requestId"].is_string());
-            args.extend(["--session", "ses_ask"]);
         }
         assert_eq!(call["argv"], json!(args));
         if i == 2 {
@@ -1457,6 +1457,7 @@ fn open_code_history() {
         "interrupted",
         "idleError",
         "exportError",
+        "stuckExport",
         "twoExports",
         "lostDescendant",
         "asInfo",

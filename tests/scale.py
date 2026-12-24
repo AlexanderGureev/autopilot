@@ -57,7 +57,8 @@ def build(source, dest):
                for error in ("Message", "String")]
     timer("storage", present("storage", *refresh),
           "Ok(active)", "refresh", ", session.history.len()")
-    timer("storage", 'let version: u32 = db\n            .pragma_query_value(None, "user_version", |r| r.get(0))\n            .map_err(error)?;',
+    timer("storage", present("storage", "fn complete(db: &Connection) -> Result<(), Message> {",
+          'let version: u32 = db\n            .pragma_query_value(None, "user_version", |r| r.get(0))\n            .map_err(error)?;'),
           "if damaged {", "checks")
     compiler = (dest / "src/core/compiler.rs").read_text()
     timer("core/compiler", "fn dependencies(&self, transitive: bool) -> Result<Map<Names>, String> {"
@@ -79,7 +80,9 @@ def build(source, dest):
     timer("git", "fn prepared(&self, commit: &str) -> Outcome {",
           "let series = if base == target {", "jobDiff")
     for action, line in [("add", 'git(self.root, &["worktree", "add", "--detach", dir, base])?;'),
-                         ("remove", 'git(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;')]:
+                         ("remove", present("git",
+                             'let removed = invoke(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;',
+                             'git(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;'))]:
         replace("git", line, 'let start = std::time::Instant::now();' + line +
                 'eprintln!("# ' + action + ' {}", start.elapsed().as_micros());')
     observe = present("app", "let monitor = observe(self);", "let interactive = observe(self);")

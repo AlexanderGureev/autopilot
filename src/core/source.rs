@@ -36,6 +36,9 @@ pub(crate) struct Execution<R> {
     pub max_parallel: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<R>,
+    // Names only. No value ever reaches a plan, the history or a reply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -52,6 +55,7 @@ impl<R> Default for Execution<R> {
             queue_workspace: QueueWorkspace::Local,
             max_parallel: 1,
             retry: None,
+            env: Vec::new(),
         }
     }
 }

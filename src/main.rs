@@ -841,7 +841,6 @@ fn providers() -> app::Map<process::Provider> {
 fn channels() -> app::Map<app::Channel> {
     let mut channels = app::Map::<app::Channel>::new();
     channels.insert("terminal".into(), app::Channel::Immediate(notify::terminal));
-    #[cfg(target_os = "macos")]
     channels.insert(
         "desktop".into(),
         app::Channel::Async(|message| {

@@ -18,7 +18,9 @@
 
 ## Installation and first run
 
-macOS, Linux or [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install). Linux needs glibc 2.39 or later on ARM64 and 2.34 or later on x86-64. Version 2.35 may print warnings. `getconf GNU_LIBC_VERSION` shows your version. New releases have no build for Intel Macs, 1.4.0 is the last one with it.
+macOS, Linux or [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install). Linux needs glibc 2.39 or later on ARM64 and 2.34 or later on x86-64. Version 2.35 may print warnings. `getconf GNU_LIBC_VERSION` shows your version. New releases have no build for Intel Macs, 1.4.0 is the last one with it. A Git queue needs Git 2.36 or later.
+
+The command goes to `~/.local/bin`, the builds to `~/.local/share/autopilot` and the runs to `~/.local/state/autopilot`. These standard directories may be links. For a new installation `XDG_DATA_HOME` and `XDG_STATE_HOME` choose other places, an existing directory in `~/.local` stays in use. Below the usual paths are given.
 
 To install the latest stable version for the first time, run this block in Bash or Zsh. **If you already have runs, [check the storage format](#moving-to-format-6).**
 
@@ -182,7 +184,7 @@ Code 0, a non-empty `message` and an exact match with the ports are required. On
 
 - After a question the same inputs come with `requestId` and `answer`. On a repair they come instead with `previousOutputs`, which holds revisions and values, and with `repair`, which holds the author's `attemptId`, the `output`, the reviewer's `nodeId` and the `message`. A new turn has its own ID.
 - For a file declare `{ type = "string", format = "artifact" }` on both ports. Return a relative path inside the working directory without symbolic links. Every reader gets its own copy. A plain string is passed literally.
-- The process gets PATH, HOME and `AUTOPILOT_OUTPUT_DIR`. Stay in the process group so that it can be stopped properly. `AUTOPILOT_ROLE=executor` blocks accidental control commands. A program with an external effect has to recognise a repeat itself.
+- The process gets `AUTOPILOT_OUTPUT_DIR` and [a part of your environment](#environment-of-programs). Stay in the process group so that it can be stopped properly. `AUTOPILOT_ROLE=executor` blocks accidental control commands. A program with an external effect has to recognise a repeat itself.
 
 </details>
 
@@ -438,6 +440,25 @@ Equal `revision` values mean that the contents did not change. To check again us
 
 </details>
 
+<a name="environment-of-programs"></a>
+
+<details>
+<summary>Environment variables of programs and agents</summary>
+
+A stray secret of your shell does not reach a program. It gets only what it needs to work as it does by hand.
+
+- **Always.** `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TZ`, the language (`LANG`, `LC_*`), the `XDG_*` directories, the proxy (`HTTPS_PROXY`, `NO_PROXY` and the like) and the certificates (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and the like).
+- **By name.** Everything else, API keys included, is listed in `autopilot.toml`. The values stay in the environment and never enter the plan, the history or a reply.
+
+```toml
+[execution]
+env = ["ANTHROPIC_API_KEY", "CARGO_HOME"]
+```
+
+The list applies to every step of the project. The values come from the shell that started the driver, so `resume` from another shell may pass others. A variable that is not set is skipped. `ap plan` shows the names.
+
+</details>
+
 **Order.** Repeat `--after` for several dependencies.
 
 | Action | Command |
@@ -522,7 +543,7 @@ Check the batch with `ap add --all --dry-run`. `Z-101` becomes J1 and `A-20` bec
 
 **When it starts.** Every `available` and `add` starts the program of the chosen source once. So do a preview and the confirmation of `:add` in `watch`. `plan`, `run`, `resume` and other commands never do. A preview may therefore use the network. The program must only read.
 
-**How it starts.** From the project root, without a shell and with literal arguments. Its stdin is empty and it gets only `PATH` and `HOME`. The queue pins the command, but the script itself may change. Keep secrets out of the TOML, the arguments and the records. The program sets the timeouts of its own requests. Its helpers have to stay in its process group, all of them are stopped with it. `Esc` in `watch` and Ctrl+C in a separate command stop it, and nothing is written.
+**How it starts.** From the project root, without a shell and with literal arguments. Its stdin is empty. It gets the [usual variables](#environment-of-programs), but not the ones from `execution.env`. The queue pins the command, but the script itself may change. Keep secrets out of the TOML, the arguments and the records. The program sets the timeouts of its own requests. Its helpers have to stay in its process group, all of them are stopped with it. `Esc` in `watch` and Ctrl+C in a separate command stop it, and nothing is written.
 
 <details>
 <summary>The reply and its errors</summary>
@@ -605,6 +626,8 @@ snapshot → snapshot checks → verify → candidate → approvals → deliver
 <summary>Project checks, repair limits, conflicts and audits</summary>
 
 - The author changes files and leaves HEAD and the index alone. In `git.prepare` create only ignored results.
+- The snapshot takes every change of the files which the project already keeps, removals included. It returns to the author a **new** file that looks like a secret (`.env`, a private key), a build product (`.o`, `.sqlite3`) or a cache (`node_modules`, a directory with `CACHEDIR.TAG`), a link out of the project and a changed submodule. Add a stray file to `.gitignore`. If the project needs such files, commit the first one of its kind in that directory yourself.
+- Filters such as Git LFS work. A checked copy is compared with what a checkout writes, so the filter has to give the same bytes every time.
 - `git.verify` is required. It commits the snapshot, then prepares and checks a clean copy of this commit. A file that Git ignores in the author's worktree is not there. On a refusal the commit goes back to the author, and the integration has not started yet. `git.candidate` repeats the check only for a new commit, made by a merge or a fix.
 - [page](../examples/page/workflows/page.toml) checks the language of the HTML on a copy of `snapshot.tree`. [implement-heavy](../examples/development/workflows/implement-heavy.toml) has two reviews of the snapshot and an audit of the candidate. First replace the preparation and check commands with your own.
 - For automatic repairs set `maxRepairs` on the last unconditional `agent` or `external` author before the snapshot. A repair by the author spends its own limit and the shared `git.maxRepairs`, resolving a conflict spends only the shared one. The shared limit is zero by default.
@@ -923,7 +946,7 @@ The limit is spent when each extra dispatch is written. With a limit of 2 the se
 ### Notifications
 
 <details>
-<summary>Turn on a signal in the terminal or on the macOS desktop</summary>
+<summary>Turn on a signal in the terminal or on the desktop</summary>
 
 For new runs add the channels you need to `autopilot.toml`. Notifications are off by default.
 
@@ -935,7 +958,7 @@ longRunningAfter = "45m"
 
 A notification names the event, the job and the project, for example "An answer is needed · 012 import-clients · shop". It is in the language selected when the driver started. The question itself, the answers and the results are never in it. Open `ap watch` in the project directory and press `?`.
 
-`terminal` rings the bell and writes to stderr. Once the driver moves to the background, this channel is off. A delivery to a disconnected terminal is marked `failed`, and the result of the step is kept. On macOS `desktop` is available too. The threshold fires once, by the total active time of a job. Check `notifications` in `status --json`. `delivered` means that the adapter accepted it, `failed` is an error and `unknown` means that there was no confirmation. There is no automatic retry.
+`terminal` rings the bell and writes to stderr. Once the driver moves to the background, this channel is off. A delivery to a disconnected terminal is marked `failed`, and the result of the step is kept. `desktop` shows a notification on macOS and, through `notify-send`, on Linux. Without `notify-send` or a desktop session the delivery is marked `failed`. The threshold fires once, by the total active time of a job. Check `notifications` in `status --json`. `delivered` means that the adapter accepted it, `failed` is an error and `unknown` means that there was no confirmation. There is no automatic retry.
 
 </details>
 
@@ -974,6 +997,7 @@ ap clean --run ID --dry-run
 
 - `ap clean --run ID` deletes the chosen free closed run **without asking**, including the history, the private materials and the confirmed service references of Git.
 - `ap clean` needs `yes` for the common plan. Check `runs`, `artifacts` and `skipped`. In `preserve` see how to save the result of the series and every independent commit. Open runs are protected. The size of the materials is not the space you get back.
+- The contents of a `local` job directory and of `AUTOPILOT_OUTPUT_DIR` do not matter, whatever the programs have left there. Links are removed, their targets stay.
 
 <details>
 <summary>If a cleanup was interrupted or a Git worktree is left</summary>

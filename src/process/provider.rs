@@ -54,10 +54,6 @@ pub(crate) trait Adapter: Sync {
         None
     }
 
-    fn isolate(&self, cmd: &mut Command) {
-        super::command::isolate(cmd);
-    }
-
     fn input(&self, task: Value, _: &Map<Value>) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&task)?)
     }
@@ -113,7 +109,9 @@ pub(crate) enum Reply {
 fn options(help: &str) -> BTreeMap<&str, &str> {
     let rows = help.lines().filter_map(|line| {
         let row = line.trim_start();
-        row.starts_with('-')
+        // A rule of dashes or an item of a list declares no option.
+        let name = row.strip_prefix("--").or_else(|| row.strip_prefix('-'))?;
+        name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '?')
             .then_some((line.len() - row.len(), row))
     });
     let mut names = BTreeMap::new();
@@ -144,9 +142,9 @@ fn options(help: &str) -> BTreeMap<&str, &str> {
     names
 }
 
-fn help(provider: &dyn Adapter, program: &str, args: &[&str]) -> io::Result<String> {
+fn help(program: &str, args: &[&str]) -> io::Result<String> {
     let mut cmd = Command::new(program);
-    provider.isolate(&mut cmd);
+    super::command::isolate(&mut cmd);
     let mut file = tempfile::tempfile()?;
     let status = cmd
         .args(args)

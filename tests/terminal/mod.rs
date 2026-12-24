@@ -55,6 +55,7 @@ impl Terminal {
                 ),
             )
             .env("TERM", "xterm-256color")
+            .env("USER", "autopilot-fixture")
             .envs(dir.language.map(|name| ("AUTOPILOT_LANG", name)))
             .stdin(output.try_clone().unwrap())
             .stdout(output.try_clone().unwrap())
@@ -166,6 +167,12 @@ inputs.question={value="Ship it?"}
 pub(super) fn cancel_retry(dir: &Sandbox, step: &str) {
     let mut terminal = Terminal::open(dir, &["retry", step]);
     terminal.expect("Enter  confirm");
+    // An arrow starts with the same byte as Esc, a resize interrupts the wait.
+    terminal.input.write_all(b"\x1b[A").unwrap();
+    let pid = nix::unistd::Pid::from_raw(terminal.child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGWINCH).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(terminal.child.try_wait().unwrap().is_none());
     terminal.input.write_all(b"\x1b").unwrap();
     terminal.finish(4);
 }

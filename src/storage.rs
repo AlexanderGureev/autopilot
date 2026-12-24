@@ -39,15 +39,22 @@ CREATE TABLE cleanups (
     receipt TEXT NOT NULL, digest BLOB NOT NULL
 ) STRICT;";
 
+const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
 const MATERIALS: [&str; 4] = ["attempts", "artifacts", "git", "work"];
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW);
 
+// One cleanup looks at the same files several times. An unchanged file does
+// not have to be read again to know its hash.
+type Version = (u64, u64, (i64, i64), u64);
+type Hashes = RefCell<std::collections::HashMap<Version, String>>;
+
 pub(crate) struct Database {
     connection: Option<Connection>,
     binding: Option<Binding>,
+    hashes: Hashes,
 }
 
 pub(crate) struct Binding {
@@ -75,10 +82,32 @@ fn data_version(db: &Connection) -> Result<i64, Message> {
         .map_err(error)
 }
 
+// Every event relies on all the inputs saved so far. A file that has the same
+// inode, size and time of change as at its last reading is still the same.
+fn verified_file(dir: &File, hash: &str, hashes: &Hashes) -> std::io::Result<Metadata> {
+    let (_, meta) = crate::app::receipt::regular(dir, hash)?;
+    let known = hashes.borrow().get(&version(&meta)).cloned();
+    if known.as_deref() == Some(hash) {
+        return Ok(meta);
+    }
+    let meta = inputs::verify_file(dir, hash, std::io::sink())?;
+    hashes.borrow_mut().insert(version(&meta), hash.to_owned());
+    Ok(meta)
+}
+
+fn version(meta: &Metadata) -> Version {
+    let changed = (meta.ctime(), meta.ctime_nsec());
+    (meta.dev(), meta.ino(), changed, meta.len())
+}
+
 impl Verified {
-    fn verify_inputs(&self, store: &Path) -> Result<(), Message> {
+    fn verify_inputs(&self, store: &Path, hashes: &Hashes) -> Result<(), Message> {
+        if self.inputs.is_empty() {
+            return Ok(());
+        }
+        let dir = inputs::artifacts(store).map_err(error)?;
         for hash in &self.inputs {
-            crate::app::materials::verify(store, hash).map_err(error)?;
+            verified_file(&dir, hash, hashes).map_err(error)?;
         }
         Ok(())
     }
@@ -111,26 +140,31 @@ impl Verified {
         };
         let mut records: Vec<Stored<Record>> = Vec::new();
         {
+            // The text of the known part has been checked against its digests.
+            // Any commit of another run brings us here, so compare only them.
             let mut query = tx
-                .prepare("SELECT seq,record,digest FROM history WHERE run=?1 ORDER BY seq")
+                .prepare(
+                    "SELECT seq,CASE WHEN seq>?2 THEN record END,digest
+                     FROM history WHERE run=?1 ORDER BY seq",
+                )
                 .map_err(error)?;
-            let mut rows = query.query([id]).map_err(error)?;
+            let mut rows = query.query(params![id, after as i64]).map_err(error)?;
             let mut seq = 0;
             while let Some(row) = rows.next().map_err(error)? {
                 seq += 1;
                 if row.get::<_, i64>(0).map_err(error)? != seq as i64 {
                     return Err(error("history gap"));
                 }
-                let text = row.get_ref(1).map_err(error)?.as_str().map_err(error)?;
                 let saved = row.get_ref(2).map_err(error)?.as_blob().map_err(error)?;
-                if digest(text) != saved {
-                    return Err(error("damaged history"));
-                }
                 checksum.update(saved);
                 if seq == after && checksum.clone().finalize() != self.checksum.clone().finalize() {
                     return Err(error("verified history changed"));
                 }
                 if seq > after {
+                    let text = row.get_ref(1).map_err(error)?.as_str().map_err(error)?;
+                    if digest(text) != saved {
+                        return Err(error("damaged history"));
+                    }
                     records.push(serde_json::from_str(text).map_err(error)?);
                 }
             }
@@ -210,6 +244,33 @@ fn decode<T: serde::de::DeserializeOwned>(text: String, checksum: Vec<u8>) -> Re
     }
 
     serde_json::from_str(&text).map_err(error)
+}
+
+// Read the whole shared database, with the history of every project in it. A
+// single run proves itself by its digests, so only a decision about all of them
+// pays for this: a new run, a removal and the collection of builds.
+fn complete(db: &Connection) -> Result<(), Message> {
+    let check: String = db
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(error)?;
+    if check != "ok" {
+        return Err(error(check));
+    }
+
+    // quick_check does not detect history or receipts whose run was
+    // lost. Such a database cannot prove that any build is unused.
+    let damaged: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+             OR EXISTS(SELECT 1 FROM deliveries WHERE run IS NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    if damaged {
+        return Err(error("damaged run index or incomplete history"));
+    }
+    Ok(())
 }
 
 // Read only the shared contract. Do not even deserialize a foreign plan.
@@ -486,6 +547,7 @@ impl Database {
                 return Ok(Self {
                     connection: None,
                     binding: None,
+                    hashes: Default::default(),
                 });
             }
 
@@ -522,30 +584,10 @@ impl Database {
             return Err(format!("incompatible SQLite format {version}, expected {FORMAT}").into());
         }
 
-        let check: String = db
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(error)?;
-        if check != "ok" {
-            return Err(error(check));
-        }
-
-        // quick_check does not detect history or receipts whose run was
-        // lost. Such a database cannot prove that any build is unused.
-        let damaged: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
-             OR EXISTS(SELECT 1 FROM deliveries WHERE run IS NULL)",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(error)?;
-        if damaged {
-            return Err(error("damaged run index or incomplete history"));
-        }
-
         Ok(Self {
             connection: Some(db),
             binding: None,
+            hashes: Default::default(),
         })
     }
 
@@ -582,6 +624,7 @@ impl crate::app::control::Registry for Database {
     // Creation and collection still require a complete database.
     fn index(&self) -> Result<Vec<Entry>, Message> {
         if let Some(db) = &self.connection {
+            complete(db)?;
             let incomplete: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs r WHERE
@@ -745,7 +788,14 @@ impl Database {
             checksum: Sha256::new().chain_update(checksum),
             inputs: Default::default(),
         };
-        Self::replay(tx, &entry, &mut session, &mut verified, plan.references)?;
+        Self::replay(
+            tx,
+            &entry,
+            &mut session,
+            &mut verified,
+            plan.references,
+            &self.hashes,
+        )?;
         binding.verified.replace(Some(verified));
         Ok(session)
     }
@@ -756,6 +806,7 @@ impl Database {
         session: &mut Session,
         verified: &mut Verified,
         initial: Map<String>,
+        hashes: &Hashes,
     ) -> Result<(), Message> {
         let id = &entry.address.id;
         let after = session.history.len();
@@ -772,7 +823,7 @@ impl Database {
         tx.commit().map_err(error)?;
 
         let store = directory()?.join(id).join("artifacts");
-        verified.verify_inputs(&store)?;
+        verified.verify_inputs(&store, hashes)?;
         if after == 0 {
             verified.inputs.extend(initial.values().cloned());
             session.plan.restore_inputs(&store, initial)?;
@@ -847,7 +898,7 @@ impl Storage for Database {
 
         let tx = db.unchecked_transaction().map_err(error)?;
         let entry = binding.entry(&tx)?;
-        Self::replay(tx, &entry, session, verified, Map::new())
+        Self::replay(tx, &entry, session, verified, Map::new(), &self.hashes)
     }
 
     fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), Message> {
@@ -878,7 +929,7 @@ impl Storage for Database {
         let closed = commit.closed();
         let db = self
             .connection
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| "storage is read only".to_string())?;
         let binding = bound(&self.binding, id)?;
         let a = &binding.address;
@@ -938,7 +989,7 @@ impl Storage for Database {
         if !required.is_empty() {
             let dir = inputs::artifacts(&store).map_err(error)?;
             for hash in required {
-                let meta = inputs::verify_file(&dir, &hash, std::io::sink())
+                let meta = verified_file(&dir, &hash, &self.hashes)
                     .map_err(|e| error(format!("artifact {hash}: {e}")))?;
                 checked.push((store.join(hash), meta));
             }
@@ -951,7 +1002,6 @@ impl Storage for Database {
         let validate_scope = || -> Result<(), WriteError> {
             if let WriteCheck::Scope(validate) = &check {
                 validate()?;
-                db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
             }
             Ok(())
         };
@@ -1008,10 +1058,18 @@ impl Storage for Database {
                 TransactionBehavior::Immediate
             };
 
-        let tx = db.transaction_with_behavior(behavior).map_err(|e| {
-            if matches!(check, WriteCheck::Scope(_))
-                && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-            {
+        // The base was checked a moment ago. Rather refuse than let it grow old
+        // in a queue of writers. Later writes of this client wait as usual.
+        let immediate = matches!(check, WriteCheck::Scope(_));
+        if immediate {
+            db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
+        }
+        let started = rusqlite::Transaction::new_unchecked(db, behavior);
+        if immediate {
+            db.busy_timeout(BUSY).map_err(error)?;
+        }
+        let tx = started.map_err(|e| {
+            if immediate && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
                 WriteError::Conflict(msg!(
                     "The queue is busy with a write, check its contents before a retry"
                 ))
@@ -1020,6 +1078,7 @@ impl Storage for Database {
             }
         })?;
         let change = data_version(&tx)?;
+        let mut current_version = false;
         let mut first = None;
         let created = if version == 0 {
             available(&tx, id)?;
@@ -1062,7 +1121,11 @@ impl Storage for Database {
             // Check our own prefix under the CAS before accepting this write.
             if change != verified.data_version {
                 verified.history(&tx, &current)?;
-                commit.before.check_deliveries(&Self::receipts(&tx, id)?)?;
+                let receipts = Self::receipts(&tx, id)?;
+                commit.before.check_deliveries(&receipts)?;
+                // Our own commit does not move the version of this connection.
+                // Without a receipt to load, the next look has nothing to do.
+                current_version = receipts == commit.before.receipts;
             }
             current.created
         };
@@ -1126,6 +1189,9 @@ impl Storage for Database {
             });
         }
         let verified = proof.as_mut().unwrap();
+        if current_version {
+            verified.data_version = change;
+        }
         verified.version += 1;
         verified.closed = closed;
         verified.checksum.update(record_digest);

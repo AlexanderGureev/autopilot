@@ -2,6 +2,7 @@
 // the two agree and that no other file brings a second language back.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -182,7 +183,26 @@ fn cyrillic(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{400}'..='\u{52f}'))
 }
 
+// A source archive has no repository. There every file belongs to the project
+// except for the results of the build.
+fn walk(dir: &Path, found: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.strip_prefix(".").unwrap().to_str().unwrap();
+        if path.is_symlink() || path.is_file() {
+            found.push(name.to_owned());
+        } else if !matches!(name, "target" | "dist") {
+            walk(&path, found);
+        }
+    }
+}
+
 fn files() -> Vec<String> {
+    if !Path::new(".git").exists() {
+        let mut found = Vec::new();
+        walk(Path::new("."), &mut found);
+        return found;
+    }
     let output = Command::new("git")
         .args(["ls-files", "-z", "-co", "--exclude-standard"])
         .output()

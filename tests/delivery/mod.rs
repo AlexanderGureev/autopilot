@@ -59,6 +59,11 @@ case " $* " in
         fi
     fi;;
   *" worktree add "*)
+    if [ -f "$HOME/deny-checkout" ]; then
+        /bin/rm "$HOME/deny-checkout"
+        echo 'no space' >&2
+        exit 128
+    fi
     case " $* " in
       *"/J2-"*)
         if [ -p "$HOME/hold-second" ] && [ ! -f "$HOME/lookup" ]; then
@@ -1891,6 +1896,192 @@ pub(super) fn retention() {
         assert!(git(s, &["for-each-ref", "refs/autopilot/"]).is_empty());
         assert_eq!(git(s, &["rev-parse", "saved"]), b);
     }
+}
+
+// Git can fail after the directory of the author has been reserved. Nothing has
+// used it yet, so the run stays both repeatable and removable.
+pub(super) fn interrupted_checkout(s: &Sandbox) {
+    setup(s);
+    let deny = s.home.path().join("deny-checkout");
+    for repeat in [false, true] {
+        fs::write(&deny, "").unwrap();
+        let added = s.cli(&["add", "010"], 0);
+        let id = added["runId"].as_str().unwrap();
+        s.cli(&["run"], 1);
+        let work = s.home.path().join(".local/state/autopilot").join(id);
+        let author = work.join("work/J1-0/author");
+        assert!(!deny.exists() && fs::read_dir(&author).unwrap().next().is_none());
+        if repeat {
+            let failed = s.cli(&["resume", "--run", id], 3);
+            let question = failed["data"]["status"]["attention"][0]["requestId"]
+                .as_str()
+                .unwrap();
+            fs::write(s.home.path().join("go"), "").unwrap();
+            s.cli(&["answer", question, "--approve"], 0);
+            s.cli(&["resume", "--run", id], 0);
+        } else {
+            s.cli(&["stop", "--abandon", "--run", id], 4);
+        }
+        s.cli(&["clean", "--run", id], 0);
+        assert!(!work.exists());
+    }
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+}
+
+// Only real Git runs external filters, keeps binary and linked files and
+// leaves its own markers. The snapshot must accept what the project already
+// keeps, and a check must not take a converted file for a foreign edit.
+pub(super) fn materials(s: &Sandbox) {
+    use std::os::unix::fs::symlink;
+    generate(s);
+    let home = s.home.path();
+    let root = s.root.path();
+    s.write(
+        "autopilot.toml",
+        &include_str!("../../examples/generate/autopilot.toml")
+            .replace("[execution]", "[execution]\nmaxParallel=2"),
+    );
+    // A stand-in for Git LFS. The object is a pointer, the worktree has bytes.
+    let filter = home.join("filter");
+    fs::write(
+        &filter,
+        r#"#!/bin/sh
+set -eu
+case $1 in
+    clean) /bin/cat > "$HOME/large.$$"
+        key=$(/usr/bin/cksum < "$HOME/large.$$" | /usr/bin/tr ' ' -)
+        /bin/mv "$HOME/large.$$" "$HOME/large-$key"; echo "pointer $key" ;;
+    smudge) read -r word key; /bin/cat "$HOME/large-$key" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
+    for part in ["clean", "smudge"] {
+        git(
+            s,
+            &[
+                "config",
+                &format!("filter.large.{part}"),
+                &format!("{} {part}", filter.display()),
+            ],
+        );
+    }
+    git(s, &["config", "filter.large.required", "true"]);
+    s.write(".gitattributes", "*.bin filter=large\n");
+    fs::create_dir(root.join("certs")).unwrap();
+    let key = "-----BEGIN PRIVATE KEY-----\nfixture\n";
+    s.write("certs/dev.pem", key);
+    s.write("root.key", key);
+    s.write("old.sqlite3", "stale");
+    s.write("result.txt", "original\n");
+    s.write("notes.md", "Title\n=======\n\ntext\n");
+    fs::write(root.join("asset one.bin"), b"large\0one\n\n").unwrap();
+    fs::write(root.join("asset two.bin"), b"large\0two").unwrap();
+    fs::write(root.join("image.png"), b"\x89PNG\0original").unwrap();
+    symlink("result.txt", root.join("link")).unwrap();
+    s.write(
+        "tools/generate",
+        r#"#!/bin/sh
+set -eu
+case "$PWD" in */J1-*/author) edit=one;; *) edit=two;; esac
+test "$(/bin/cat link)" = original
+echo "$edit" > result.txt
+printf 'Title\n=======\n\n%s\n' "$edit" > notes.md
+printf '\211PNG\0%s\377' "$edit" > image.png
+if test $edit = one; then
+    /bin/rm old.sqlite3
+    /bin/mkdir -p src/target
+    echo module > src/target/mod.rs
+    /bin/cp certs/dev.pem certs/next.pem
+    /bin/cp root.key other.key
+    /bin/ln -s ../result.txt src/link
+    printf 'large\0new' > 'asset one.bin'
+    echo TOKEN=never > .env
+fi
+echo "$PWD" > "$HOME/$edit"
+while ! test -f "$HOME/go-$edit"; do /bin/sleep 0.05; done
+"#,
+    );
+    // The clean copy of a commit has to hold the converted files.
+    s.write(
+        "tools/check",
+        "#!/bin/sh\nset -eu\n/usr/bin/grep -q large 'asset two.bin'\n! /usr/bin/grep -q '<<<' notes.md\n",
+    );
+    git(s, &["add", "-A"]);
+    git(s, &["commit", "-m", "materials"]);
+    assert!(git(s, &["show", "HEAD:asset one.bin"]).starts_with("pointer "));
+
+    let added = s.cli(&["add", "--workflow", "generate"], 0);
+    let id = added["runId"].as_str().unwrap();
+    s.cli(&["add", "--workflow", "generate"], 0);
+    fs::write(home.join("go-one"), "").unwrap();
+    let mut run = s.start(&["run", "--json"]);
+    run.wait_until(|_| home.join("two").exists());
+    until(|| !s.cli(&["inbox"], 0)["data"].as_array().unwrap().is_empty());
+    let secret = s.cli(&["inbox"], 0)["data"][0].take();
+    let key = secret["requestId"].as_str().unwrap();
+    let request = s.cli(&["show", key], 0)["data"].take();
+    assert!(
+        request.to_string().contains(".env may hold a secret"),
+        "{request}"
+    );
+    let author = fs::read_to_string(home.join("one")).unwrap();
+    fs::remove_file(std::path::Path::new(author.trim()).join(".env")).unwrap();
+    s.cli(
+        &["answer", secret["requestId"].as_str().unwrap(), "--approve"],
+        0,
+    );
+    until(|| s.cli(&["status", "--run", id], 0)["data"]["order"][0] == "J1");
+    fs::write(home.join("go-two"), "").unwrap();
+    let mut result: Value = serde_json::from_str(&run.wait(3)).unwrap();
+
+    // Both sides kept the heading. Only what is left of the conflict counts.
+    let merged = "Title\n=======\n\none two\n";
+    for text in ["Title\n=======\n\none\n=======\ntwo\n", merged] {
+        let requests = result["data"]["state"]["requests"].as_object().unwrap();
+        let request = requests.values().next().unwrap();
+        assert_eq!(request["subject"], "recheck-integration", "{request}");
+        let dir = std::path::Path::new(request["workspace"].as_str().unwrap());
+        fs::write(dir.join("result.txt"), "one two\n").unwrap();
+        fs::write(dir.join("image.png"), b"\x89PNG\0merged\xff").unwrap();
+        fs::write(dir.join("notes.md"), text).unwrap();
+        s.cli(
+            &[
+                "answer",
+                request["requestId"].as_str().unwrap(),
+                "--approve",
+            ],
+            0,
+        );
+        result = s.cli(&["resume", "--run", id], if text == merged { 0 } else { 3 });
+        if text != merged {
+            let requests = result["data"]["state"]["requests"].as_object().unwrap();
+            let message = requests.values().next().unwrap()["message"]
+                .as_str()
+                .unwrap();
+            assert!(message.contains("unresolved notes.md") && message.contains("line 5"));
+        }
+    }
+    let status = &result["data"]["status"];
+    let sha = status["gitResult"]["resultSha"].as_str().unwrap();
+    let files = git(s, &["ls-tree", "-r", "--name-only", sha]);
+    for (name, kept) in [
+        ("src/target/mod.rs", true),
+        ("certs/next.pem", true),
+        ("other.key", true),
+        ("src/link", true),
+        ("old.sqlite3", false),
+        (".env", false),
+    ] {
+        assert_eq!(files.lines().any(|line| line == name), kept, "{name}");
+    }
+    assert_eq!(
+        git(s, &["show", &format!("{sha}:notes.md")]),
+        merged.trim_end()
+    );
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+    s.cli(&["clean", "--run", id], 0);
 }
 
 // The Git merge index and the final bytes on the verified SHA are real.

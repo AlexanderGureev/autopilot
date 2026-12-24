@@ -2,6 +2,7 @@ pub(crate) mod activity;
 pub(crate) mod cleanup;
 pub(crate) mod control;
 pub(crate) mod delivery;
+pub(crate) mod environment;
 mod error;
 pub(crate) mod events;
 pub(crate) use error::{Error, WriteError, diagnostic, write_stderr};
@@ -894,18 +895,51 @@ impl Session {
     }
 }
 
-// All persistent paths are below HOME. Never follow a link introduced in
-// the local state or version hierarchy.
+// The owner may link the standard directories elsewhere or move them with XDG
+// variables. Inside our own hierarchy a link is never followed.
 pub(crate) fn local(relative: &str) -> std::io::Result<std::path::PathBuf> {
-    use std::io::Error;
+    use std::io::{Error, ErrorKind};
+    use std::path::PathBuf;
+
     let home = std::env::var_os("HOME").ok_or_else(|| Error::other("HOME required"))?;
-    let home = std::path::PathBuf::from(home);
+    let home = PathBuf::from(home);
     if !home.is_absolute() {
         return Err(Error::other("expected absolute HOME"));
     }
 
-    let mut path = home.canonicalize()?;
-    for name in std::iter::once(".local").chain(relative.split('/')) {
+    let (base, own) = relative.split_once('/').unwrap_or((relative, ""));
+    let usual = home.canonicalize()?.join(".local").join(base);
+    let moved = match base {
+        "state" => std::env::var_os("XDG_STATE_HOME"),
+        "share" => std::env::var_os("XDG_DATA_HOME"),
+        _ => None,
+    };
+    // Runs and builds made before the variable was set stay where they are.
+    let chosen = moved
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| dir.join("autopilot").exists() || !usual.join("autopilot").exists())
+        .unwrap_or(usual);
+
+    // Resolve what exists already. The rest is still to be created.
+    let mut missing = Vec::new();
+    let mut existing = chosen.as_path();
+    let mut path = loop {
+        match existing.canonicalize() {
+            Ok(path) => break path,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(e);
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    path.extend(missing.into_iter().rev());
+
+    for name in own.split('/').filter(|name| !name.is_empty()) {
         path.push(name);
         if path.is_symlink() {
             return Err(Error::other(format!(

@@ -211,6 +211,10 @@ fn header(locale: &Locale, plan: &Plan) -> String {
         let rule = retry(locale, policy);
         writeln!(text, "{}", tr!(locale, "By default  {rule}", rule)).unwrap();
     }
+    if !plan.execution.env.is_empty() {
+        let names = plan.execution.env.join(", ");
+        writeln!(text, "{}", tr!(locale, "Passed variables  {names}", names)).unwrap();
+    }
     let dir = single_line(&plan.workspace);
     writeln!(text, "{}", tr!(locale, "Directory  {dir}", dir)).unwrap();
     if jobs_with_args(plan).next().is_some() {

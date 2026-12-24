@@ -16,6 +16,13 @@ pub(super) fn display_control(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+// Marks that reorder a line can pass one text for another. They have no
+// width, so they are left out. The rest is replaced where it is printed.
+pub(super) fn visible(text: &str) -> impl Iterator<Item = char> {
+    text.chars()
+        .filter(|c| c.is_control() || !display_control(*c))
+}
+
 pub(super) fn escaped(value: &str) -> String {
     let mut text = String::new();
     for c in value.chars() {
@@ -146,12 +153,12 @@ pub(super) fn hint(args: &[String]) -> String {
 }
 
 pub(super) fn single_line(text: &str) -> String {
-    text.chars()
+    visible(text)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 pub(super) fn safe(text: &str) -> String {
-    text.chars()
+    visible(text)
         .filter(|c| *c == '\n' || !c.is_control())
         .collect()
 }

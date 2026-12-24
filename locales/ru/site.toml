@@ -53,7 +53,7 @@
 "Order search" = "Поиск по заказам"
 "5 tasks in the queue" = "5 задач в очереди"
 "up to 3 at a time" = "до 3 одновременно"
-"The example is a shop project. Desktop notifications work on macOS." = "Пример на&nbsp;магазине. Уведомления на&nbsp;рабочем столе работают в&nbsp;macOS."
+"The example is a shop project. Desktop notifications work on macOS and Linux." = "Пример на&nbsp;магазине. Уведомления на&nbsp;рабочем столе работают в&nbsp;macOS и&nbsp;Linux."
 "Building the workflow…" = "Собираю конвейер…"
 "{n} tasks in the queue" = ["{n} задача в очереди", "{n} задачи в очереди", "{n} задач в очереди"]
 

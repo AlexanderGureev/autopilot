@@ -353,7 +353,30 @@ impl Attempt<'_> {
     }
 }
 
+// What the last result of a step says, or the earlier report it confirms.
+fn reported<'a>(attempts: &[Attempt<'a>]) -> Option<&'a super::Outcome> {
+    let result = attempts.last()?.result.as_ref()?;
+    let report = attempts
+        .iter()
+        .rev()
+        .find(|prior| prior.confirmation.is_some_and(|r| r.id == result.id))
+        .and_then(|prior| prior.result.as_ref());
+    Some(report.unwrap_or(result).outcome)
+}
+
 impl Session {
+    // One line of the screen does not need the whole inspection.
+    pub fn reported(&self, node: &str) -> Option<&str> {
+        let attempts: Vec<_> = self
+            .current_attempts()
+            .filter(|a| a.action.node_id == node)
+            .collect();
+        match reported(&attempts)? {
+            super::Outcome::Completed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
     pub fn inspect(&self, name: &str, run: &str, live: bool) -> Result<Details, Message> {
         self.inspect_at(name, run, live, self.time())
     }
@@ -432,11 +455,7 @@ impl Session {
                     if let Some(problem) = a.problem(None).or_else(|| report?.problem(None)) {
                         info.problem = Some(problem);
                     }
-                    let outcome = report
-                        .and_then(|prior| prior.result)
-                        .unwrap_or(result)
-                        .outcome;
-                    if let super::Outcome::Completed { message, .. } = outcome {
+                    if let Some(super::Outcome::Completed { message, .. }) = reported(&attempts) {
                         info.message = Some(message.clone());
                     }
                 }
@@ -459,16 +478,23 @@ impl Session {
                 let queue = self.plan.queue.as_ref();
                 let chain = queue.and_then(|q| q.chains.get(self.plan.job(author)));
                 let integration = chain.filter(|c| c.candidate.as_ref() == Some(author));
-                let used = integration.map_or_else(
-                    || self.state.author_repairs(owner),
-                    |c| {
-                        self.state
-                            .repairs()
-                            .get(c.owner())
-                            .copied()
-                            .unwrap_or_default()
-                    },
-                );
+                // The author of a Git job also spends the budget of the job. The
+                // engine stops at whichever ends first, so show that one.
+                let shared = chain
+                    .filter(|c| integration.is_some() || c.writers.contains(owner))
+                    .map(|c| {
+                        let repairs = self.state.repairs();
+                        (
+                            repairs.get(c.owner()).copied().unwrap_or_default(),
+                            c.budget,
+                        )
+                    });
+                let own = (self.state.author_repairs(owner), review.max_repairs);
+                let left = |(used, limit): (usize, usize)| limit.saturating_sub(used);
+                let (used, max_repairs) = match shared {
+                    Some(job) if integration.is_some() || left(job) < left(own) => job,
+                    _ => own,
+                };
                 let turn = self.state.turn(owner);
                 let (versions, current) = match (planned_status(author), turn) {
                     (Status::Succeeded { outputs }, _) => (Some(outputs), true),
@@ -534,8 +560,8 @@ impl Session {
                     author: owner.clone(),
                     submission: state(planned_status(author), false),
                     used,
-                    remaining: review.max_repairs.saturating_sub(used),
-                    max_repairs: review.max_repairs,
+                    remaining: left((used, max_repairs)),
+                    max_repairs,
                     current,
                     pending,
                     verdicts,

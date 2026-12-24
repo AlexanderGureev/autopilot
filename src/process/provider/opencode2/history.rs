@@ -192,10 +192,19 @@ pub(super) fn verify(
         escaped: false,
     };
     let export = serde_json::from_reader::<_, Object<Export>>(BufReader::new(stream));
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(io::Error::other("session export failed"));
+    // Nobody reads the rest of a refused export. Its writer may ignore the
+    // closed pipe, so do not wait for it to finish by itself.
+    if export.as_ref().is_err_and(|e| !e.is_eof()) {
+        child.kill()?;
     }
-    let Object(export) = export.map_err(|_| io::Error::other("invalid session export"))?;
+    let status = child.wait()?;
+    let invalid = |_| io::Error::other("invalid session export");
+    if !status.success() {
+        return Err(match export {
+            Err(e) if !e.is_eof() => invalid(e),
+            _ => io::Error::other("session export failed"),
+        });
+    }
+    let Object(export) = export.map_err(invalid)?;
     export.verify(id, expected)
 }

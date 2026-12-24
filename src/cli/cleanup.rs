@@ -91,22 +91,27 @@ pub(crate) fn confirm(locale: &Locale, plan: &Removal) -> Result<bool, Error> {
         )?;
         prompt.flush()?;
 
-        let mut events = [
-            PollFd::new(input.as_fd(), PollFlags::POLLIN),
-            PollFd::new(interrupt.as_fd(), PollFlags::POLLIN),
-        ];
-        let ready = poll(&mut events, PollTimeout::NONE);
+        let ready = loop {
+            let mut events = [
+                PollFd::new(input.as_fd(), PollFlags::POLLIN),
+                PollFd::new(interrupt.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut events, PollTimeout::NONE) {
+                // Ctrl+C is in the pipe. Any other signal is not an answer.
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(e) => break Err(e),
+                Ok(_) => break Ok(events[1].any() != Some(true)),
+            }
+        };
         low_level::unregister(signal);
-        if ready == Err(nix::errno::Errno::EINTR)
-            || ready? != 1
-            || !events[0].any().unwrap_or(false)
-        {
+        if !ready? {
             return Ok(false);
         }
 
-        let mut answer = [0; 5];
+        let mut answer = [0; 16];
         let count = input.read(&mut answer)?;
-        Ok(&answer[..count] == b"yes\n")
+        let line = answer[..count].strip_suffix(b"\n");
+        Ok(line.is_some_and(|line| line.trim_ascii_end() == b"yes"))
     }
 
     ask(locale, plan).map_err(|e| Error::Storage(e.into()))

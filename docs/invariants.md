@@ -154,11 +154,11 @@ autopilot simulate --scenario parallel-review --seed 42 --json
 
 | Start | Probes in order | Depth |
 | --- | --- | --- |
-| T1 is admitted | The timer of T1, Stop, Cancel, X with a live group and an effect, a weak reconciliation with a release, X, Y, proof that nothing started | 3 |
+| T1 is admitted | The timer of T1, Stop, Cancel, X with a live group and an effect, a weak reconciliation with a release, X, Y, proof that nothing started, an unknown outcome with session S1, the same with session S2 | 3 |
 | The timer of T1, then Busy, Resume and Unknown with a release | A consent to Q1, Unknown and Success of T1, Wake, Cancel, Stop, the timer of T1, Pause, Resume. Once T2 is dispatched, also Admit, Success and Unknown of T2 | 5 |
 | Stop instead of the timer, then the same sequence | As in the second row | 5 |
 
-A timer after completion is redundant. A timer before the success gives one stop, even with a Stop that follows. The slot is taken until the release. A weak reconciliation keeps X, the start and the effect. The contradicting Y and the absence of a start are rejected.
+A timer after completion is redundant. A timer before the success gives one stop, even with a Stop that follows. The slot is taken until the release. A weak reconciliation keeps X, the start and the effect, and after an unknown outcome also the session, the exit code and stderr. The contradicting Y, the absence of a start and a second session of one attempt are rejected.
 
 After a withdrawal and a consent a new reconciliation of T1 is needed. Its late success stays in the receipt. T2 is possible on Wake, and the old timer does not stop it. `attempt-timeout` checks the edge of the timeout separately.
 
@@ -250,7 +250,7 @@ Both orders of an answer and a return, duplicates, a late answer, both orders of
 
 **Simulation**
 
-`autopilot simulate --scenario parallel-review --seed 42 --json` checks versions and history, including a version without a question, a chain of nested approvals, a skip, a kept receipt and a dialogue before and after a withdrawal. In Integration `cargo test --locked --offline --test integration -- terminal` checks a prepared consent during a repaint, the move to the question of exactly the selected step and a separate answer.
+`autopilot simulate --scenario parallel-review --seed 42 --json` checks versions and history, including a version without a question, a chain of nested approvals, a skip, a kept receipt and a dialogue before and after a withdrawal. A withdrawn reply takes the permission of a retry with it, so a closed dialogue does not hold its job. An attempt that has already run with this reply stays in the evidence without its words. In Integration `cargo test --locked --offline --test integration -- terminal` checks a prepared consent during a repaint, the move to the question of exactly the selected step and a separate answer.
 
 After the candidate changes, an old consent does not open the audit of the new pair. The authors are not started again.
 

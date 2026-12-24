@@ -13,7 +13,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
 use super::command::isolate;
-use super::server::GUARD;
+use super::server::{self, GUARD};
 use crate::app::protocol::RESPONSE;
 
 #[derive(Clone, Copy)]
@@ -248,7 +248,7 @@ impl Group {
                 .map_or(Ok(()), |mut input| input.write_all(b"done\n"));
             let status = guard.wait()?;
             result?;
-            if !status.success() {
+            if !status.success() && server::report(&mut guard)? != server::STOPPED {
                 return Err(io::Error::other(format!("guardian {status}")));
             }
         }

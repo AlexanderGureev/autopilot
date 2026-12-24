@@ -2141,6 +2141,20 @@ verify=["verify"]
         dir.write("autopilot.toml", &project);
         dir.cli(PLAN, 2);
     }
+    // A value written next to the name by mistake must not reach a log.
+    for (name, reason) in [
+        ("TOKEN=never-repeat", "without its value"),
+        ("AUTOPILOT_ROLE", "reserved"),
+    ] {
+        let list = format!("version = 2\n[execution]\nenv = ['HOME', '{name}']");
+        dir.write("autopilot.toml", &PROJECT.replace("version = 2", &list));
+        let error = dir.cli(PLAN, 2)["error"].to_string();
+        assert!(
+            error.contains("execution.env[1]") && error.contains(reason),
+            "{error}"
+        );
+        assert!(!error.contains("never-repeat"), "{error}");
+    }
 
     dir.write("autopilot.toml", PROJECT);
     let direct = GRAPH
@@ -3666,6 +3680,7 @@ elsif($args=~/symbolic-ref/){
         print "$_ blob ",length($text),"\n",$text,"\n";
     }
 }
+elsif($args=~/ version$/){print "git version ",(-f "old-git" ? "2.35.9" : "2.36.0"),"\n"}
 elsif($args!~/diff|ls-files/){die $args}
 "##,
     );
@@ -3714,6 +3729,12 @@ inputs.candidate = { from = "verify.commit" }
     let card = dir.cli(&["get", "operations", "spec.author@1"], 0);
     assert_eq!(card["data"]["executor"], "opencode2");
     let add = ["add", "001", "--workflow", "implement-heavy", "--dry-run"];
+    // An older Git would stop a run halfway, after the work of the author.
+    dir.write("old-git", "");
+    let old = dir.cli(&["queue"], 1);
+    assert_eq!(old["error"]["code"], "missing_tool");
+    assert!(old["error"]["message"].as_str().unwrap().contains("2.35.9"));
+    fs::remove_file(dir.root.path().join("old-git")).unwrap();
     let queue = dir.cli(&["queue"], 0);
     let retry = project.replace(
         "[execution]",

@@ -527,6 +527,55 @@ pub(crate) struct Diagnostics {
     pub artifacts: Map<String>,
 }
 
+impl Diagnostics {
+    // A later inspection often knows only the start and the release. What it
+    // does not mention stays as the earlier receipt recorded it.
+    pub fn or(self, earlier: &Self) -> Self {
+        let text = |now: String, before: &String| if now.is_empty() { before.clone() } else { now };
+        Self {
+            agent_fact: self.agent_fact.or(earlier.agent_fact),
+            missing_tool: self.missing_tool.or_else(|| earlier.missing_tool.clone()),
+            conflict_versions: self
+                .conflict_versions
+                .or_else(|| earlier.conflict_versions.clone()),
+            source_head: self.source_head.or_else(|| earlier.source_head.clone()),
+            irreversible_effect: self.irreversible_effect || earlier.irreversible_effect,
+            program_start: self.program_start.or(earlier.program_start),
+            group_stopped: self.group_stopped.or(earlier.group_stopped),
+            pipe_errors: if self.pipe_errors.is_empty() {
+                earlier.pipe_errors.clone()
+            } else {
+                self.pipe_errors
+            },
+            duration_ms: self.duration_ms.max(earlier.duration_ms),
+            exit_code: self.exit_code.or(earlier.exit_code),
+            // The tail continues the head, so the two come from one receipt.
+            stderr_tail: self.stderr_tail.or_else(|| {
+                earlier
+                    .stderr_tail
+                    .clone()
+                    .filter(|_| self.stderr.is_empty())
+            }),
+            stdout_tail: self.stdout_tail.or_else(|| {
+                earlier
+                    .stdout_tail
+                    .clone()
+                    .filter(|_| self.stdout.is_empty())
+            }),
+            stdout: text(self.stdout, &earlier.stdout),
+            stderr: text(self.stderr, &earlier.stderr),
+            directory: self.directory.or_else(|| earlier.directory.clone()),
+            workspace: self.workspace.or_else(|| earlier.workspace.clone()),
+            session: self.session.or_else(|| earlier.session.clone()),
+            artifacts: if self.artifacts.is_empty() {
+                earlier.artifacts.clone()
+            } else {
+                self.artifacts
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum Status<M = Material> {

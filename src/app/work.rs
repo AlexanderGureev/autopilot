@@ -54,6 +54,7 @@ pub(crate) trait Programs {
         &mut self,
         action: &Action,
         site: &Site,
+        env: &[String],
         tools: Option<runs::PreparedTools>,
         admitted: Instant,
         previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
@@ -235,8 +236,9 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
     ) -> Result<(), Message> {
         if !action.assignment.git() {
             let tools = runs::PreparedTools::for_action(plan, action, site.workspace.clone());
+            let env = &plan.execution.env;
             self.processes
-                .start(action, site, tools, admitted, previous)?;
+                .start(action, site, env, tools, admitted, previous)?;
             return Ok(());
         }
 

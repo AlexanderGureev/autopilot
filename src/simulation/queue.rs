@@ -2733,6 +2733,12 @@ pub(super) fn review_budget(seed: u64) -> Result<Session, Message> {
         if code == 1 {
             let summary = json!(s.summary("run", false, s.time()));
             let issue = &summary["attention"][0];
+            let view = json!(s.inspect("J1/impl", "run", false)?);
+            let review = &view["nodes"]["J1/impl"]["review"];
+            ensure(
+                review["used"] == used && review["remaining"] == 0,
+                &format!("exhausted budget in inspect {review}"),
+            )?;
             ensure(
                 issue["repairLimit"]["scope"] == "author"
                     && issue["repairLimit"]["limit"] == used

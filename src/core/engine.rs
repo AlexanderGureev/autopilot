@@ -1044,13 +1044,27 @@ impl State {
             let original = self.attempt(&attempt).unwrap();
             let turn = original.action.turn.clone();
             let batch = original.batch;
+            // The permission belonged to the withdrawn reply. The next dispatch
+            // needs a new answer, and until then nothing here is unresolved.
+            if let Some(last) = self.run.attempts.get_mut(id).and_then(|a| a.last_mut())
+                && last.retry == Retry::Authorized
+            {
+                last.retry = Retry::None;
+            }
             let node = self.nodes.get_mut(id).unwrap();
             let evidence = &mut node.context.evidence;
             let answer = evidence
                 .iter()
                 .rposition(|e| matches!(e, Evidence::Answer { .. }))
                 .ok_or("missing reply to withdrawn question")?;
-            evidence.truncate(answer);
+            // An executor that already ran with the reply may have left effects.
+            // Keep its attempt and drop only the words it must not see again.
+            evidence.remove(answer);
+            for item in &mut evidence[answer..] {
+                if let Evidence::Attempt { turn: asked, .. } = item {
+                    asked.clone_from(&turn);
+                }
+            }
             node.revision.gate = Gate::Dialogue(attempt);
             node.revision.turn = (turn != Turn::Initial).then_some(turn);
             node.revision.batch = batch;

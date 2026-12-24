@@ -79,10 +79,10 @@ impl Adapter for Codex {
         if call.settings.effort.is_some() {
             flags.push("-c");
         }
-        let text = help(self, program, &["exec"])?;
+        let text = help(program, &["exec"])?;
         let options = supports(&format!("{program} exec"), &text, &exec)?;
         if call.session.is_some() {
-            let usage = help(self, program, &["exec", "resume"])?;
+            let usage = help(program, &["exec", "resume"])?;
             supports(&format!("{program} exec resume"), &usage, &resume)?;
             let session = |word: &str| matches!(word, "[SESSION_ID]" | "<SESSION_ID>");
             if !usage.lines().any(|line| {

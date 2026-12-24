@@ -45,7 +45,7 @@ class Releases:
         self.state = self.home / ".local/state/autopilot"
         self.database = self.state / "runs.sqlite3"
         self.env = dict(HOME=str(self.home), PATH=f"{root}:{self.ap.parent}:/usr/bin:/bin",
-                        TMPDIR=str(root), TEST_SECRET="private", GIT_CONFIG_NOSYSTEM="1",
+                        TMPDIR=str(root), TEST_SECRET="private", HTTPS_PROXY="http://proxy invalid", GIT_CONFIG_NOSYSTEM="1",
                         GIT_ALLOW_PROTOCOL="file")
 
         curl = root / "curl"
@@ -54,6 +54,7 @@ set -eu
 cd "$(dirname "$0")"
 test "$#" = 14
 test -z "${{HOME-}}${{TEST_SECRET-}}"
+test "$HTTPS_PROXY" = 'http://proxy invalid'
 test "$1 $2 $3 $4 $5 $6 $7 $8 $9" = "-qfsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 120"
 if [ -e redirect ]; then echo https://example.org/asset; else printf '%s' "${{14}}"; fi
 case "${{14}}" in
@@ -165,6 +166,18 @@ fi
 
     origin = site.publish(binary)
 
+    # The list of builds is known before anything is downloaded.
+    uname = root / "uname"
+    uname.write_text("#!/bin/sh\ncase $1 in -s) echo Darwin ;; *) echo x86_64 ;; esac\n")
+    uname.chmod(0o755)
+    (root / "timeout").touch()
+    result = subprocess.run(["/bin/sh"], input=(root / f"v{origin}/install.sh").read_bytes(),
+                            env=site.env, cwd=root, capture_output=True)
+    if platform != "macos-x86_64":
+        assert result.returncode == 1 and b"has no build for Darwin-x86_64" in result.stderr, result
+    uname.unlink()
+    (root / "timeout").unlink()
+
     # Only a real installation can replace the one executable still able
     # to open a format-5 database. Preserve both until the user archives it.
     site.cli.parent.mkdir(parents=True)
@@ -251,6 +264,15 @@ fi
     assert check(site.update("nightly"), 1)[0]["error"]["code"] == "update"
     assert site.cli.resolve() == held and held.read_bytes() == binary.read_bytes()
     assert site.database.read_bytes() == saved
+
+    # A command killed in the middle leaves its directory without an owner.
+    for name in [".stage-dead", ".retire-dead"]:
+        (site.versions / name).mkdir()
+        (site.versions / name / "autopilot").write_bytes(b"half")
+    (root / "nightly").unlink()
+    site.channel(origin)
+    assert not check(site.update())[1]
+    assert not list(site.versions.glob(".*-dead"))
 
     # Two independent clients, one delayed after reading the older response.
     if channel == "stable":

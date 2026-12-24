@@ -274,14 +274,12 @@ impl super::Catalog {
 }
 
 pub(crate) fn executable(workspace: &str, uses: &str, program: &str) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let executable = |p: &Path| {
-        p.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    // The bits of the mode may permit somebody else.
+    let executable =
+        |p: &Path| p.is_file() && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok();
 
     let root = Path::new(workspace);
     let found = if program.contains('/') {

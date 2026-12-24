@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::materials::Manifest;
 use super::{
-    Binding, Database, acquire, acquire_at, available, check_materials, decode, digest, directory,
-    entries, error, file, refused, rename, valid_id,
+    Binding, Database, acquire, acquire_at, available, check_materials, complete, decode, digest,
+    directory, entries, error, file, refused, rename, valid_id,
 };
 use crate::app::cleanup::{Checked, Error, Results, Snapshot, Store, Target};
-use crate::app::runs::Entry;
+use crate::app::runs::{Entry, Scope};
 use crate::message::{Message, msg};
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +53,10 @@ fn pending(db: &Connection) -> Result<Vec<Target>, Message> {
 
 fn staged(id: &str) -> String {
     format!(".clean-{id}")
+}
+
+fn jobs(entry: &Entry) -> bool {
+    matches!(entry.address.scope, Scope::Local)
 }
 
 fn exclusive(access: &File) -> Result<(), Error> {
@@ -109,6 +113,7 @@ impl Store for Database {
         let Some(db) = &self.connection else {
             return Ok(Vec::new());
         };
+        complete(db)?;
         // A simultaneous commit must appear exactly once, on one side of
         // the boundary. Release the snapshot before inspecting directories.
         let tx = db.unchecked_transaction().map_err(error)?;
@@ -151,7 +156,8 @@ impl Store for Database {
                 params![id, checksum], |r| r.get(0)).map_err(error)?;
             let saved: Receipt = decode(text, checksum.clone())?;
             let name = staged(id);
-            let files = Manifest::scan(&state, &name, id).map_err(refused)?;
+            let files =
+                Manifest::scan(&state, &name, id, jobs(entry), &self.hashes).map_err(refused)?;
             if saved.entry != *entry || !files.subset(&saved.files) {
                 return Err(Error::Storage(msg!(
                     "The remaining materials were changed or replaced"
@@ -172,7 +178,8 @@ impl Store for Database {
                 }
             }
 
-            let files = Manifest::scan(&state, id, id).map_err(refused)?;
+            let files =
+                Manifest::scan(&state, id, id, jobs(entry), &self.hashes).map_err(refused)?;
             binding.materials.verify()?;
             (Some(binding.access), id.clone(), files)
         };
@@ -210,7 +217,8 @@ impl Store for Database {
         let text = serde_json::to_string(&guard.receipt).map_err(error)?;
         let state = &guard.state;
 
-        if Manifest::scan(state, id, id).map_err(refused)? != guard.receipt.files {
+        let files = Manifest::scan(state, id, id, jobs(entry), &self.hashes).map_err(refused)?;
+        if files != guard.receipt.files {
             return Err(error(msg!("The materials changed before the removal")));
         }
         // Withdraw the name reversibly before committing the evidence.
@@ -253,11 +261,13 @@ impl Store for Database {
     }
 
     fn finish(&mut self, guard: &Guard) -> Result<(), Message> {
-        let id = &guard.receipt.entry.address.id;
+        let entry = &guard.receipt.entry;
+        let id = &entry.address.id;
         let db = self.connection.as_ref().ok_or("no runs")?;
         let name = staged(id);
         let access = format!("{id}.access");
-        let files = Manifest::scan(&guard.state, &name, id).map_err(refused)?;
+        let files =
+            Manifest::scan(&guard.state, &name, id, jobs(entry), &self.hashes).map_err(refused)?;
         if files != guard.receipt.files {
             return Err(error(msg!("The remaining materials have changed")));
         }

@@ -34,7 +34,7 @@ echo "Working copy $work, results $out"
 mkdir "$work/src" "$work/home" "$work/tmp" "$work/cargo" "$out/dist"
 git rev-parse HEAD > "$out/HEAD"
 git ls-files -z -- Cargo.toml Cargo.lock LICENSE README.md README.ru.md AGENTS.md \
-  .github/workflows docs examples locales scenarios skills/autopilot src tests tools > "$work/tracked"
+  .github/workflows art docs examples locales scenarios skills/autopilot src tests tools > "$work/tracked"
 python3 -I - "$work" "$out" "$@" <<'PY'
 from pathlib import Path
 import hashlib, shutil, stat, sys
