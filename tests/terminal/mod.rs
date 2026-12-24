@@ -151,7 +151,7 @@ inputs.question={value="Ship it?"}
         assert!(!screen.contains(english), "{screen}");
     }
     run.input.write_all(b"a\r").unwrap();
-    run.expect("✓ Completed");
+    run.expect(&format!("✓ {}", russian("Completed")));
     run.finish(0);
 
     let status = dir.cli(&["status"], 0);
@@ -1080,20 +1080,29 @@ after=["one"]
     let mut run = Terminal::open(dir, &["run", "--workflow", "flow"]);
     run.expect("Running");
     until(|| dir.root.path().join("first").exists());
-
-    rustix::io::ioctl_fionbio(&run.output, true).unwrap();
-    loop {
-        match run.output.write(&[b' '; 1024]) {
-            Ok(n) => assert!(n > 0),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) => panic!("{e}"),
-        }
-    }
-    rustix::io::ioctl_fionbio(&run.output, false).unwrap();
     let status = || dir.cli(&["status", "--workflow", "flow"], 0)["data"].clone();
-    assert_eq!(status()["executors"][0]["nodeId"], "one");
-    let mut fds = [PollFd::new(run.output.as_fd(), PollFlags::POLLOUT)];
-    assert_eq!(poll(&mut fds, 0u16).unwrap(), 0);
+
+    // The PTY can move queued bytes to the master after EAGAIN. Fill any
+    // new space until output stays blocked across the status read.
+    rustix::io::ioctl_fionbio(&run.output, true).unwrap();
+    until(|| {
+        loop {
+            match run.output.write(&[b' '; 1024]) {
+                Ok(n) => assert!(n > 0),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        assert_eq!(status()["executors"][0]["nodeId"], "one");
+        let mut fds = [PollFd::new(run.output.as_fd(), PollFlags::POLLOUT)];
+        if poll(&mut fds, 0u16).unwrap() == 0 {
+            return true;
+        }
+        assert_eq!(fds[0].revents(), Some(PollFlags::POLLOUT));
+        false
+    });
+    rustix::io::ioctl_fionbio(&run.output, false).unwrap();
 
     dir.write("release", "");
     until(|| dir.root.path().join("second").exists());
@@ -1486,6 +1495,10 @@ if(!exists $req->{answer}){
     script.input.write_all(b"\r").unwrap();
     script.expect("warning-without-newline");
     dir.write("later", "");
+    // The run stays open here, and its outcome has to outlive the screen.
+    let text = script.expect("ap status --run");
+    let (_, outcome) = text.split_once("\x1b[?1049l").unwrap();
+    assert!(outcome.contains("× Error"), "{outcome}");
     script.finish(1);
     let mut failed = Terminal::open(dir, &["watch", "--workflow", "failed"]);
     failed.expect("Open");

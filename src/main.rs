@@ -192,6 +192,31 @@ fn execute(
                 },
             ))
         }
+        Command::Demo => {
+            control::authorize(executor())?;
+            let (directory, key) = (cli::DEMO.directory, cli::DEMO.key);
+            let root = std::path::Path::new(directory);
+            project::create(root, cli::DEMO.files()).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Failure::request(msg!(
+                    "{directory} already exists. To repeat the demo there, run cd {directory}, ap add {key} and ap run",
+                    directory,
+                    key
+                )),
+                _ => Error::io(e).into(),
+            })?;
+
+            let added = process::demo::add(root, key).map_err(Error::io)?;
+            if !added.status.success() {
+                let reason = String::from_utf8_lossy(&added.stderr).into_owned();
+                return Err(Failure::execution("demo", reason));
+            }
+            app::diagnostic(tr!(
+                locale,
+                "The project is in {directory}. A script plays the agents, no model is called.",
+                directory
+            ));
+            Err(Error::io(process::demo::run(root, args.json)).into())
+        }
         Command::Help { command } => {
             let text = cli::help::local(locale, command.as_deref(), scenarios)
                 .map_err(Failure::request)?;

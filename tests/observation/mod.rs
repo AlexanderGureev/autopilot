@@ -108,17 +108,13 @@ if (mkdir "leader") {
     let path = dir.root.path().join("path");
     until(|| fs::read_to_string(&path).is_ok_and(|s| !s.is_empty()));
     let folder = std::path::PathBuf::from(fs::read_to_string(path).unwrap());
-    let marks = folder.join("activity");
-    until(|| marks.metadata().unwrap().len() > 0);
     let run = dir.cli(&["status", "--workflow", "observe"], 0);
     let id = run["runId"].as_str().unwrap();
     let status = || rows(&read(dir, id, "status", &["--json"])).remove(0);
     until(|| {
-        status()["executors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| v["lastOutputAt"].is_number())
+        let current = status();
+        let executors = current["executors"].as_array().unwrap();
+        executors.len() == 2 && executors.iter().all(|v| v["lastOutputAt"].is_number())
     });
     let live = status();
     assert_eq!(live["mode"], "normal");
@@ -212,6 +208,7 @@ if (mkdir "leader") {
 
     // Separate the writer's open file from the published path. Expose
     // first a complete prefix, then half a record and finally a late mark.
+    let marks = folder.join("activity");
     let original = folder.join("saved");
     fs::rename(&marks, &original).unwrap();
     fs::copy(&original, &marks).unwrap();

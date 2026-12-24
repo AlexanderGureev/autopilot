@@ -1,0 +1,32 @@
+version = 1
+description = "Add --json to tasks.py list and preserve plain text output"
+inputs = ["task"]
+
+[[nodes]]
+id = "implement"
+uses = "implement@1"
+inputs.task = { from = "input.task" }
+maxRepairs = 1
+
+[[nodes]]
+id = "review-json"
+uses = "review@1"
+inputs.subject = { from = "implement.script" }
+inputs.mode = { value = "json" }
+check = true
+
+[[nodes]]
+id = "review-text"
+uses = "review@1"
+inputs.subject = { from = "implement.script" }
+inputs.mode = { value = "text" }
+check = true
+
+[[nodes]]
+id = "test"
+uses = "test@1"
+inputs.script = { from = "implement.script" }
+after = ["review-json", "review-text"]
+
+[outputs]
+script = { from = "implement.script" }

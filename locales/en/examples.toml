@@ -4,6 +4,18 @@
 purpose = "Two commands in order, without Git or models"
 instructions = "In an empty directory create workflows and save both TOML files. Check the plan. The run needs /bin/echo. When asked, run ap run --workflow checks and look at ap status --workflow checks."
 
+[feature]
+purpose = "Add --json with mock agents, parallel reviews, a repair and tests"
+instructions = """
+Save the files in an empty directory. You need Python 3 and /usr/bin/env.
+  chmod +x bin/agent
+  ap add 010-json.txt
+  ap plan
+  ap run
+Open ap watch in a second terminal in the same directory. Each turn takes five seconds. The first version breaks plain text output. After the repair both reviewers run again. The tests run once.
+  ap inspect J1
+The script artifact is the checked tasks.py. Save it before clean."""
+
 [developer]
 purpose = "One graph for a manual prompt and texts, a review and a submission by spec"
 instructions = """

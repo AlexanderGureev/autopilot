@@ -17,6 +17,10 @@ pub(super) const RED: &str = "38;5;203";
 pub(super) const BLUE: &str = "38;5;75";
 pub(super) const VIOLET: &str = "38;5;141";
 
+pub(super) fn colored() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
+}
+
 pub(super) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -65,6 +69,21 @@ pub(super) struct Canvas {
 }
 
 impl Canvas {
+    // The terminal outside the screen. Two columns on the right stay free.
+    pub fn terminal() -> Self {
+        let size = rustix::termios::tcgetwinsize(std::io::stdout());
+        let cols = size.map_or(0, |s| usize::from(s.ws_col));
+        Self {
+            width: if cols == 0 {
+                78
+            } else {
+                cols.saturating_sub(2).max(1)
+            },
+            height: 24,
+            color: colored(),
+        }
+    }
+
     pub fn line(self) -> Line {
         Line {
             text: String::new(),

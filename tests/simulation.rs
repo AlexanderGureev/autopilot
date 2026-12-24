@@ -898,6 +898,30 @@ fn issues(dir: &Sandbox) {
     assert!(!dir.home.path().join(".local").exists());
 }
 
+// The README replaces the mocks with these two operations and keeps the graph.
+fn agents(dir: &Sandbox) {
+    let readme = include_str!("../README.md");
+    let (_, block) = readme.split_once("```toml\n").unwrap();
+    let block = block.split_once("```").unwrap().0;
+
+    let mocks = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
+    let start = mocks.find("[operations.\"implement@1\"]").unwrap();
+    let end = mocks.find("[operations.\"test@1\"]").unwrap();
+    let project = format!("{}{block}\n{}", &mocks[..start], &mocks[end..]);
+    dir.write("autopilot.toml", &project);
+    let plan = dir
+        .start(&["plan", "--workflow", "feature", "--input", "task=Test"])
+        .wait(0);
+    for step in [
+        "implement  codex",
+        "review-json  claude",
+        "review-text  claude",
+    ] {
+        assert!(plan.contains(step), "{plan}");
+    }
+    dir.write("autopilot.toml", &mocks);
+}
+
 fn examples() {
     let dir = Sandbox::new();
     let article = dir.cli(&["get", "examples", "article"], 2);
@@ -931,9 +955,10 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 13);
+    assert_eq!(list["data"].as_array().unwrap().len(), 14);
     for name in [
         "checks",
+        "feature",
         "developer",
         "research",
         "drawings",
@@ -985,6 +1010,7 @@ fn examples() {
                 continue;
             }
             "research" => research(files),
+            "feature" => agents(&dir),
             "checks" => workflow_answers(&dir, "checks"),
             "report" => workflow_answers(&dir, "report-recheck"),
             _ => (),
@@ -1013,6 +1039,7 @@ fn examples() {
                     "--input",
                     "name=plan.svg",
                 ]),
+                "feature" => args.extend(["--input", "task=Add --json"]),
                 "developer" => args.extend(["--input", "prompt=Test"]),
                 _ => {}
             }

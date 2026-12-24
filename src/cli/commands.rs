@@ -128,10 +128,12 @@ pub(crate) fn execute(
                 run: Some(id),
                 change: proposal.confirm(),
             },
-            launch,
+            &mut launch,
             || {},
         )?;
     }
+    // An open run leaves its screen up. Whatever is printed over it is lost.
+    drop(launch);
 
     let data = match reply {
         Reply::Retry(p) => {
@@ -199,17 +201,18 @@ pub(crate) fn execute(
             if machine {
                 return Ok((code, json!(data)));
             }
-            let mut text = summary(locale, &data.status, false);
-            text.push('\n');
+            let mut values = String::new();
             if let Some(id) = run_id
                 && let app::Status::Succeeded { outputs } = &data.state.result
             {
-                super::append_outputs(locale, &mut text, outputs, &data.plan.job_id, id);
+                super::append_outputs(locale, &mut values, outputs, &data.plan.job_id, id);
             }
             if driver && super::terminal::interactive(false) {
-                super::terminal::report(&observation::safe(&text));
+                let values = observation::safe(&values);
+                super::terminal::report(&watch::closing(locale, &data.status, &values));
                 return Ok((code, Value::String(String::new())));
             }
+            let text = format!("{}\n{values}", summary(locale, &data.status, false));
             return Ok((code, Value::String(text)));
         }
         Reply::Queue(data) if !machine => Value::String(observation::queue(locale, &data)),

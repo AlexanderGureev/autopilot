@@ -1,6 +1,7 @@
 pub(crate) mod cleanup;
 pub(crate) mod commands;
 mod examples;
+pub(crate) use examples::DEMO;
 pub(crate) mod help;
 pub(crate) use cleanup::confirm;
 
@@ -70,6 +71,10 @@ pub(crate) enum Command {
         #[arg(value_parser = ["stable", "nightly"])]
         channel: Option<String>,
     },
+
+    /// Create a sample project in ./autopilot-demo and run it. Needs Python 3, calls no models
+    #[command(after_help = "ap demo")]
+    Demo,
 
     /// Show the root help or the help of a command
     #[command(after_help = "ap help plan")]

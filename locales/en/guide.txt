@@ -46,6 +46,9 @@ Conditions, files, approval of a report and replacement of a damaged PDF
   ap get examples drawings
 A nested author, reviews and an export
   ap get examples report
+A task, parallel reviews and a repair with local mock agents
+  ap demo
+  ap get examples feature
 Development with a manual and a file input, a commit without a model
   ap get examples developer
   ap get examples generate

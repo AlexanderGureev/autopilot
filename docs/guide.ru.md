@@ -45,7 +45,9 @@ JSON, план и журнал запуска одинаковы на любом
 
 ### Первый запуск
 
-Перейдите в [examples/checks](../examples/checks) или в пустой папке сохраните оба TOML из `autopilot get examples checks` без строк-меток.
+Готовый пример запускает `ap demo`. Он создаёт папку `autopilot-demo`, где скрипт играет разработчика и двух ревьюеров. Нужен Python 3. [Замена скрипта на Codex и Claude](../README.ru.md#подключите-codex-и-claude).
+
+Чтобы собрать граф самостоятельно, перейдите в [examples/checks](../examples/checks) или в пустой папке сохраните оба TOML из `autopilot get examples checks` без строк-меток.
 
 <details>
 <summary>Создать оба файла одной вставкой в пустой папке</summary>
@@ -188,7 +190,7 @@ outputs.count = { type = "integer" }
 
 В [report](../examples/article/workflows/report.toml) два агента передают заметки [вложенному автору](../examples/article/workflows/submission.toml). Два рецензента проверяют одну редакцию. Затем владелец разрешает экспорт.
 
-1. У `agent` укажите `executor` (`codex`, `claude`, `agy` или `opencode2`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны.
+1. У `agent` укажите `executor` (`codex`, `claude`, `agy` или `opencode2`) и одно из `instruction` или `skill`. Настройте соответствующий CLI. Навыки необязательны. Если Codex должен менять файлы, а его настройки этого не разрешают, добавьте `args = ["--sandbox", "workspace-write"]`.
 2. У каждого рецензента задайте `check = true`, общий `inputs.subject` и булев выход `accepted`. Без `check` это обычный выход.
 3. У автора `maxRepairs = 1` разрешает один общий возврат со всеми замечаниями. После исправления все рецензенты проверяют новую версию заново. По умолчанию автоматических доработок нет.
 4. Поставьте шаг `approve` с операцией `approval` после всех проверок. Передайте вопрос через `inputs.question`, редакцию через `inputs.subject`. Для экспорта читайте `approve.subject`. При смене редакции нужно новое согласие.

@@ -1,5 +1,6 @@
 pub(crate) mod capture;
 mod command;
+pub(crate) mod demo;
 pub(crate) mod foreground;
 mod group;
 pub(crate) mod output;

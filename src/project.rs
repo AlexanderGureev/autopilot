@@ -2,13 +2,35 @@ pub(crate) mod external;
 pub(crate) mod files;
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::app::{Error, Map, Project, QueueWorkspace, Sources};
 
 fn read(path: &Path) -> Result<String, Error> {
     fs::read_to_string(path).map_err(|e| Error::Io(format!("{}: {e}", path.display()).into()))
+}
+
+// Only a new directory is filled, so the files of the owner are never replaced.
+pub(crate) fn create(root: &Path, files: &[(&str, &str)]) -> io::Result<()> {
+    fs::create_dir(root)?;
+
+    let written = files.iter().try_for_each(|(name, text)| {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let mode = if text.starts_with("#!") { 0o777 } else { 0o666 };
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)?;
+        file.write_all(text.as_bytes())
+    });
+    if written.is_err() {
+        fs::remove_dir_all(root)?;
+    }
+    written
 }
 
 pub(crate) fn queue_workspace() -> Result<QueueWorkspace, Error> {

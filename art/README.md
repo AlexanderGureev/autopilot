@@ -41,3 +41,13 @@ cwebp -q 95 -m 6 -sharp_yuv target/shaft-0001.png -o docs/assets/shaft.webp
 cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv banner.png -o docs/assets/banner.webp
 cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv banner.ru.png -o docs/assets/banner.ru.webp
 ```
+
+## The recording in the README
+
+[demo.tape](demo.tape) records a real `ap demo` in a temporary HOME with [VHS](https://github.com/charmbracelet/vhs). Record it again when the screen or the example changes. Run this in the root of the project.
+
+```sh
+cargo build --release --locked
+AUTOPILOT_LANG=en vhs -o docs/assets/demo.gif art/demo.tape
+AUTOPILOT_LANG=ru vhs -o docs/assets/demo.ru.gif art/demo.tape
+```

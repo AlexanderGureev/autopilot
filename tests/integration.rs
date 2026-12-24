@@ -454,6 +454,13 @@ fn pinned(dir: &Sandbox) {
             std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup")
         });
     command.env("RUSTUP_HOME", rustup);
+
+    // Cargo runs rustc in each dependency's directory. Keep rustup from
+    // installing components requested by their rust-toolchain.toml files.
+    if let Some(toolchain) = std::env::var_os("RUSTUP_TOOLCHAIN") {
+        command.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+
     let status = command.status().unwrap();
     assert!(status.success(), "pinned runs: {status}");
 }

@@ -154,6 +154,28 @@ def repair_drawing(run):
     ap("resume", "--run", run)
 
 
+def contents(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def feature():
+    global project
+    unpack("feature")
+    if installed_home:
+        return
+    # Only a real run exercises the shipped script, its execute bit and file handoff.
+    shipped, project = project, base / "demo"
+    project.mkdir()
+    reply = ap("demo")
+    attempts = reply["data"]["state"]["attempts"]
+    assert attempts == {"J1/implement": 2, "J1/review-json": 2, "J1/review-text": 2, "J1/test": 1}
+    assert ap("demo", code=2)["error"]["code"] == "invalid_request"
+
+    project /= "autopilot-demo"
+    assert contents(project) == contents(shipped)
+    assert artifact("J1", reply["runId"])
+
+
 def manual_inputs():
     ap("add", "--workflow", "developer", "--input", "prompt=", code=2)
     run = ap("add", "--workflow", "developer", "--input", "prompt=Manual")["runId"]
@@ -329,8 +351,9 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"developer", "research", "drawings", "generate"}:
+        if name not in {"feature", "developer", "research", "drawings", "generate"}:
             unpack(name)
+    feature()
     research()
     drawings()
     developer()

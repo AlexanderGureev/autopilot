@@ -436,6 +436,7 @@ impl Browser {
         };
 
         let durations = s.durations(s.time());
+        let repairs = s.state.repairs();
         let heading = s.plan.queue.as_ref().map(|_| graph.id.as_str());
         let steps: Vec<_> = graph
             .steps
@@ -490,10 +491,11 @@ impl Browser {
             });
             line.spaces(4);
             line.put(MUTED, &step_time(&self.locale, durations.get(*id), false));
+            if let Some(n) = repairs.get(*id).copied().filter(|n| *n > 0) {
+                line.spaces(4);
+                line.put(MUTED, &tr!(self.locale, "repair {n}", n));
+            }
             lines.push(line.finish().trim_end().to_owned());
-        }
-        if !lines.is_empty() {
-            lines.push(String::new());
         }
         lines
     }

@@ -13,6 +13,25 @@ struct Example {
     files: &'static [(&'static str, &'static str)],
 }
 
+pub(crate) struct Demo {
+    example: &'static str,
+    pub directory: &'static str,
+    pub key: &'static str,
+}
+
+pub(crate) const DEMO: Demo = Demo {
+    example: "feature",
+    directory: "autopilot-demo",
+    key: "010-json.txt",
+};
+
+impl Demo {
+    pub fn files(&self) -> &'static [(&'static str, &'static str)] {
+        let example = EXAMPLES.iter().find(|e| e.name == self.example);
+        example.expect("embedded demo").files
+    }
+}
+
 macro_rules! example {
     ($name:literal, $dir:literal, $preview:literal, $($file:literal),+ $(,)?) => {
         Example {
@@ -31,6 +50,15 @@ const EXAMPLES: &[Example] = &[
         "ap plan --workflow checks",
         "autopilot.toml",
         "workflows/checks.toml",
+    ),
+    example!(
+        "feature",
+        "examples/feature",
+        "ap add 010-json.txt --dry-run",
+        "autopilot.toml",
+        "bin/agent",
+        "tasks/010-json.txt",
+        "workflows/feature.toml",
     ),
     example!(
         "developer",

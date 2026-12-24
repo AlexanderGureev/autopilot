@@ -46,6 +46,9 @@ data.uses перечисляет операции, вызывающие сам �
   ap get examples drawings
 Вложенный автор, рецензии и экспорт
   ap get examples report
+Задача, параллельное ревью и доработка с локальными моками агентов
+  ap demo
+  ap get examples feature
 Разработка с ручным и файловым входом, коммит без модели
   ap get examples developer
   ap get examples generate

@@ -1,0 +1,28 @@
+version = 2
+
+[execution]
+maxParallel = 2
+
+[sources.tasks]
+adapter = "files"
+directory = "tasks"
+workflow = "feature"
+inputs.task = { from = "text" }
+
+[operations."implement@1"]
+kind = "external"
+argv = ["./bin/agent", "implement"]
+inputs.task = { type = "string", minLength = 1 }
+outputs.script = { type = "string", format = "artifact" }
+
+[operations."review@1"]
+kind = "external"
+argv = ["./bin/agent", "review"]
+inputs.subject = { type = "string", format = "artifact" }
+inputs.mode = { type = "string", enum = ["json", "text"] }
+outputs.accepted = { type = "boolean" }
+
+[operations."test@1"]
+kind = "external"
+argv = ["./bin/agent", "test"]
+inputs.script = { type = "string", format = "artifact" }

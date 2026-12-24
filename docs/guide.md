@@ -45,7 +45,9 @@ JSON, the plan and the run journal are the same in every language, so scripts an
 
 ### First run
 
-Go to [examples/checks](../examples/checks), or save both TOML files from `autopilot get examples checks` in an empty directory without the marker lines.
+`ap demo` runs a ready example. It creates the directory `autopilot-demo`, where a script plays the developer and two reviewers. You need Python 3. [Replacing the script with Codex and Claude](../README.md#connect-codex-and-claude).
+
+To build a graph yourself, go to [examples/checks](../examples/checks), or save both TOML files from `autopilot get examples checks` in an empty directory without the marker lines.
 
 <details>
 <summary>Create both files with one paste in an empty directory</summary>
@@ -188,7 +190,7 @@ Code 0, a non-empty `message` and an exact match with the ports are required. On
 
 In [report](../examples/article/workflows/report.toml) two agents pass notes to a [nested author](../examples/article/workflows/submission.toml). Two reviewers check the same version. Then the owner permits the export.
 
-1. Give an `agent` an `executor` (`codex`, `claude`, `agy` or `opencode2`) and either `instruction` or `skill`. Set up the matching CLI. Skills are optional.
+1. Give an `agent` an `executor` (`codex`, `claude`, `agy` or `opencode2`) and either `instruction` or `skill`. Set up the matching CLI. Skills are optional. If Codex has to change files and its settings do not allow it, add `args = ["--sandbox", "workspace-write"]`.
 2. Give every reviewer `check = true`, the same `inputs.subject` and a boolean output `accepted`. Without `check` it is an ordinary output.
 3. For the author `maxRepairs = 1` permits one shared return with all the issues. After the fix every reviewer checks the new version again. By default there are no automatic repairs.
 4. Put an `approve` step with an `approval` operation after all checks. Pass the question in `inputs.question` and the version in `inputs.subject`. For the export read `approve.subject`. A changed version needs a new consent.

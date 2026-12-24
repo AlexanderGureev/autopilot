@@ -1,4 +1,5 @@
 mod actions;
+mod closing;
 mod frame;
 mod graph;
 mod marks;
@@ -26,6 +27,7 @@ use crate::app::control::{Change, Host, Intake, Operator, Reader, Reply, Request
 use crate::app::{Monitor, Names, Session, activity::Open};
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
+pub(super) use closing::closing;
 use graph::Graph;
 use paint::Canvas;
 
@@ -118,12 +120,12 @@ pub(super) fn launch<'a>(
             return Monitor::Batch;
         }
         if s.closed() {
-            let mut rows = view.ui.result_rows(s, view.canvas());
+            let mut blocks = vec![view.ui.result_rows(s, view.canvas()).join("\n")];
             // A final answer can close the graph before the next repaint.
             if view.last.is_none()
                 && let Some(Note::Answer(request)) = &view.ui.message
             {
-                rows.push(super::answer(
+                blocks.push(super::answer(
                     locale,
                     request,
                     id,
@@ -132,7 +134,7 @@ pub(super) fn launch<'a>(
                 ));
             }
             if let Page::Reading { intake, .. } = &view.ui.page {
-                rows.push(tr!(
+                blocks.push(tr!(
                     locale,
                     "The queue was closed before source {name} was read. Nothing was added.",
                     name = intake.source()
@@ -140,7 +142,9 @@ pub(super) fn launch<'a>(
             }
 
             drop(screen.take());
-            report(&format!("{}\n", rows.join("\n")));
+            for block in blocks.iter().filter(|text| !text.is_empty()) {
+                report(&format!("\n{}\n", block.trim_end()));
+            }
             return Monitor::Batch;
         }
 
@@ -318,7 +322,7 @@ impl Screen {
             start: Instant::now(),
             receipts: 0,
             last: None,
-            color: std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
+            color: paint::colored(),
             signals,
         };
         Ok(screen)

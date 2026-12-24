@@ -19,7 +19,7 @@ for path in LICENSE Cargo.lock README.md README.ru.md skills/autopilot/SKILL.md 
 do
     cmp "$path" "$package/$path"
 done
-for path in docs/assets/banner.webp docs/assets/banner.ru.webp; do cmp "$path" "$package/$path"; done
+for path in docs/assets/banner.webp docs/assets/banner.ru.webp docs/assets/demo.gif docs/assets/demo.ru.gif; do cmp "$path" "$package/$path"; done
 test -x "$package/examples/article/bin/export-report"
 
 mkdir "$package/bin" "$package/home"

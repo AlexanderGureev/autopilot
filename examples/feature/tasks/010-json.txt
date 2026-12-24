@@ -1,0 +1,2 @@
+Add --json to tasks.py list. Read one task per line from stdin.
+With --json print a JSON array. Without it keep the original plain text.
