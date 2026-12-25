@@ -1201,11 +1201,7 @@ fn queue_guide() {
     let audit = get("workflows", "audit");
     assert_eq!(audit["direct"], true);
     assert!(audit["assignment"].as_str().unwrap().contains("head"));
-    let call = shlex::split(audit["example"].as_str().unwrap()).unwrap();
-    dir.cli(
-        &call.iter().skip(1).map(String::as_str).collect::<Vec<_>>(),
-        0,
-    );
+    assert_eq!(audit["example"], "autopilot plan");
     dir.write(
         "autopilot.toml",
         &format!(
@@ -2509,6 +2505,7 @@ fn invariants(scenarios: &[serde_json::Value]) {
                 "queue-owner-criteria",
                 "queue-review",
                 "queue-direct-delivery",
+                "queue-audit",
             ],
         ),
         (
@@ -4010,7 +4007,7 @@ id="audit""#)
         "{report}"
     );
     assert!(
-        report.contains("one job at a time, the first ready by priority  ·  J1, J2, J3, J4")
+        report.contains("one commit at a time, ready jobs by priority  ·  J1, J2, J3, J4")
             && report.contains("Audit barrier M1-1  ·  audit after J1, J2, J3, J4"),
         "{report}"
     );
@@ -4028,7 +4025,7 @@ id="audit""#)
     ];
     let text = dir.start(&apart).wait(0);
     assert!(
-        text.contains("one job at a time, the first ready by priority  ·  J1, J2, J3, J4")
+        text.contains("one commit at a time, ready jobs by priority  ·  J1, J2, J3, J4")
             && text.contains("without waiting for the series  ·  J5")
             && text.contains("Audit barrier M1-1  ·  audit after J1, J2, J3, J4"),
         "{text}"
@@ -4109,7 +4106,7 @@ id="audit""#)
             "M1-1/audit",
             "Audit barrier M1-1",
             "priority 4",
-            "one job at a time, the first ready by priority  ·  J1, J2, J3, J4",
+            "one commit at a time, ready jobs by priority  ·  J1, J2, J3, J4",
             "npm ci",
             "vp run verify",
             "Verify a clean copy of the author commit",
@@ -4137,6 +4134,51 @@ id="audit""#)
             "refs/heads/main"
         );
     }
+    // Even the first assignment freezes the milestone definitions.
+    dir.write("branch", "milestones");
+    let file = "workflows/audit.toml";
+    let original = fs::read_to_string(dir.root.path().join(file)).unwrap();
+    let independent = fs::read_to_string(dir.root.path().join("workflows/fix.toml"))
+        .unwrap()
+        .replace("prompt", "head")
+        .replace("head.author", "prompt.author")
+        .replace("inputs.head", "inputs.prompt");
+    let valid = include_str!("../src/development/develop.toml")
+        .replace("inputs = [\"prompt\"]", "")
+        .replace("from = \"input.prompt\"", "value = \"report\"");
+    let writers = valid.replace(
+        "after = [\"impl\"]",
+        "after = ['impl','other']\n[[nodes]]\nid='other'\nuses='prompt.author@1'\ninputs.prompt={value='second'}",
+    );
+    let empty = dir.cli(&["queue"], 0);
+    for (body, cause) in [
+        (independent, "git.candidate"),
+        (original.replace("head", "extra"), "extra"),
+        (writers, "unordered writers"),
+    ] {
+        dir.write(file, &body);
+        for args in [&["add", "001", "--dry-run"][..], &["add", "001"]] {
+            let error = dir.cli(args, 2);
+            let why = error["error"]["message"].as_str().unwrap();
+            assert!(why.contains("audit") && why.contains(cause), "{why}");
+            assert_eq!(dir.cli(&["queue"], 0), empty);
+        }
+    }
+    dir.write(file, &valid);
+    let help = dir.cli(&["get", "workflows", "audit"], 0);
+    assert_eq!(help["data"]["example"], "autopilot plan");
+    assert_eq!(help["data"]["direct"], false);
+    dir.cli(&["add", "001", "002", "003"], 0);
+    let partial = dir.cli(&["plan"], 0);
+    assert_eq!(partial["data"]["queue"]["audits"], json!({}));
+    assert!(partial["data"]["nodes"].get("M1-1").is_none());
+    let full = dir.cli(&["add", "004", "--dry-run"], 0);
+    assert_eq!(
+        full["data"]["plan"]["queue"]["chains"]["M1-1"]["candidate"],
+        "M1-1/candidate"
+    );
+    dir.write(file, &original);
+
     dir.write("branch", "priority");
     dir.cli(&["add", "001", "002", "--workflow", "implement-heavy"], 0);
     dir.cli(&["move", "J2", "--first"], 0);

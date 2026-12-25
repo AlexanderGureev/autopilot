@@ -34,9 +34,9 @@ pub(super) fn spans(s: &Session, now: u64) -> Map<(u64, u64)> {
 impl Frame<'_> {
     // A pause holds back new steps only. The issued ones still run, and a task
     // that has not started simply stays in the queue.
-    pub(super) fn task_kind(&self, graph: &Graph, index: usize) -> Kind {
+    pub(super) fn task_kind(&self, graph: &Graph) -> Kind {
         let started = |id: &String| self.s.state.latest(id).is_some();
-        match self.job(index).progress.kind {
+        match graph.job(&self.status).progress.kind {
             Kind::Paused if self.live && !self.active(graph).is_empty() => Kind::Running,
             Kind::Paused if !graph.steps.iter().any(started) => Kind::Waiting,
             kind => kind,
@@ -45,9 +45,7 @@ impl Frame<'_> {
 
     // What the tasks still need. The scale above already counts the done ones.
     pub(super) fn facts(&self, graphs: &[Graph]) -> Vec<(&'static str, String)> {
-        let kinds: Vec<_> = (0..graphs.len())
-            .map(|i| self.task_kind(&graphs[i], i))
-            .collect();
+        let kinds: Vec<_> = graphs.iter().map(|graph| self.task_kind(graph)).collect();
         let mut facts = Vec::new();
         for kind in [
             Kind::NeedsAttention,
@@ -122,24 +120,41 @@ impl Frame<'_> {
 
     // The scheduler names the nearest unfinished step, which can belong to a
     // neighbour. The owner needs the tasks this one was declared to follow.
-    fn waiting(&self, job: &Job) -> String {
-        let done = |id: &str| {
-            let mut tasks = self.status.jobs.iter().chain(&self.status.audits);
-            tasks.any(|j| j.job_id == id && j.progress.kind == Kind::Completed)
-        };
+    fn predecessors(&self, job: &Job) -> Option<String> {
+        let plan = &self.s.plan;
+        let done = |id: &str| matches!(self.s.state.status(id), Some(Status::Succeeded { .. }));
+        // The call succeeds after all its steps, independently of worktree cleanup.
+        let audits = plan
+            .nodes
+            .get(&format!("{}/@base", job.job_id))
+            .into_iter()
+            .flat_map(|checkout| &checkout.needs)
+            .filter(|id| {
+                plan.queue
+                    .as_ref()
+                    .is_some_and(|q| q.audits.contains_key(*id))
+                    && !done(id)
+            });
+
         let ahead: Vec<_> = job
             .dependencies
             .iter()
-            .chain(&job.after)
-            .filter(|id| !done(id))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
+            .filter(|id| !self.queued() && !done(id))
+            .chain(audits)
             .map(|id| self.s.plan.task_key(id))
             .collect();
-        if !self.queued() && !ahead.is_empty() {
-            return tr!(self.locale, "Waits for {name}", name = ahead.join(", "));
-        }
+        (!ahead.is_empty()).then(|| ahead.join(", "))
+    }
 
+    fn waiting(&self, job: &Job, width: usize) -> String {
+        if let Some(name) = self.predecessors(job) {
+            let reason = tr!(self.locale, "Waits for {name}", name);
+            return if reason.width() <= width {
+                reason
+            } else {
+                name
+            };
+        }
         let p = &job.progress;
         p.node_id
             .as_ref()
@@ -192,7 +207,7 @@ impl Frame<'_> {
                     line.put(tone, &name);
                 }
             }
-            (Kind::Waiting, _) => line.put(tone, &self.waiting(job)),
+            (Kind::Waiting, _) => line.put(tone, &self.waiting(job, line.left)),
             _ if p.request_id.is_some() => {
                 line.put(tone, &tr!(self.locale, "An answer is needed"));
             }
@@ -251,9 +266,9 @@ impl Frame<'_> {
     }
 
     // What the selected task is busy with, or what it asks the owner.
-    fn task_panel(&self, graph: &Graph, index: usize, height: usize) -> Vec<String> {
+    fn task_panel(&self, graph: &Graph, height: usize) -> Vec<String> {
         let c = self.canvas;
-        let job = self.job(index);
+        let job = graph.job(&self.status);
         let p = &job.progress;
         let mut lines = Vec::new();
 
@@ -285,6 +300,13 @@ impl Frame<'_> {
                 lines.push(line.finish());
             }
             return lines;
+        }
+
+        if p.kind == Kind::Waiting
+            && let Some(name) = self.predecessors(job)
+        {
+            let reason = tr!(self.locale, "Waits for {name}", name);
+            lines.extend(clipped(&reason, MUTED, c, height));
         }
 
         let active = self.active(graph);
@@ -400,7 +422,7 @@ impl Browser {
         if !self.track || self.graphs.is_empty() {
             return;
         }
-        let kind = |i| job(frame, i).progress.kind;
+        let kind = |i: usize| self.graphs[i].job(frame).progress.kind;
         let busy = |k| matches!(k, Kind::NeedsAttention | Kind::Failed | Kind::Running);
         if !self.selected.is_empty() && busy(kind(self.task)) {
             return;
@@ -450,7 +472,7 @@ impl Browser {
         let spans = spans(frame.s, now);
         let time = |i: usize| {
             let (from, to) = spans.get(&self.graphs[i].id)?;
-            let done = frame.job(i).progress.kind == Kind::Completed;
+            let done = self.graphs[i].job(&frame.status).progress.kind == Kind::Completed;
             Some(elapsed(
                 if done { *to } else { now.max(*to) }.saturating_sub(*from),
             ))
@@ -496,8 +518,8 @@ impl Browser {
         let rows = self.graphs.iter().enumerate();
         for (i, graph) in rows.skip(self.queue_scroll).take(count) {
             let selected = i == self.task;
-            let job = frame.job(i);
-            let kind = frame.task_kind(graph, i);
+            let job = graph.job(&frame.status);
+            let kind = frame.task_kind(graph);
             let started = times[i].is_some();
             let quiet = matches!(kind, Kind::Completed | Kind::Waiting | Kind::Cancelled);
             let (tone, mark) = frame.icon(kind, job.progress.request_id.is_some());
@@ -539,7 +561,7 @@ impl Browser {
         }
 
         if panel > 0 {
-            let body = frame.task_panel(selected, self.task, limit);
+            let body = frame.task_panel(selected, limit);
             if !body.is_empty() {
                 lines.push(String::new());
                 let place = if count < total {

@@ -47,8 +47,7 @@ pub(crate) fn state(entry: &Entry, s: &Summary) -> Result<(), Message> {
     let a = &entry.address;
     let queued = s.state == RunState::Queued;
     let last = s.order.iter().rev().find_map(|id| {
-        s.jobs
-            .iter()
+        s.tasks()
             .find(|j| &j.job_id == id)?
             .accepted
             .as_ref()?

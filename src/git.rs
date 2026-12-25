@@ -990,19 +990,20 @@ struct Attempt<'a> {
 }
 
 impl Git {
-    fn attempt<'a>(&'a self, root: &'a str, queue: &'a Queue, a: &'a Action) -> Attempt<'a> {
+    fn attempt<'a>(
+        &'a self,
+        root: &'a str,
+        queue: &'a Queue,
+        a: &'a Action,
+    ) -> Result<Attempt<'a>, Message> {
         let job = &a.job_id;
         let work = a.work.as_ref().unwrap();
-        let generation = queue
-            .jobs
-            .iter()
-            .find(|j| j.job_id == *job)
-            .map_or(0, |j| j.generation);
+        let generation = queue.generation(job).ok_or("unknown worktree owner")?;
         let assignment = format!("{job}-{generation}");
         let folder = self.root.join("work").join(&assignment);
         let dir = folder.join(&work.slot);
         let namespace = format!("{}/{assignment}", self.run);
-        Attempt {
+        Ok(Attempt {
             root: Path::new(root),
             scope: Inspection { queue, job, work },
             git: self,
@@ -1010,7 +1011,7 @@ impl Git {
             folder,
             dir,
             namespace,
-        }
+        })
     }
 }
 
@@ -1018,7 +1019,7 @@ impl Git {
 // A symbolic ref has a fourth (target) field and cannot prove ownership.
 fn direct_refs(root: &Path, patterns: &[&str]) -> Result<Map<String>, Message> {
     let mut refs = Map::new();
-    // Bound the argv size even for a long history of accepted jobs.
+    // Bound the argv size even for a long history of accepted commits.
     for group in patterns.chunks(256) {
         let mut args = vec![
             "for-each-ref",
@@ -1107,7 +1108,7 @@ impl Workspace for Git {
         if !check_base(Path::new(root), &self.run, queue.git())? {
             return Err(msg!("The ref to the queue base is missing"));
         }
-        let ctx = self.attempt(root, queue, action);
+        let ctx = self.attempt(root, queue, action)?;
         for path in [
             self.root.join("work"),
             self.root.join("git"),
@@ -1124,13 +1125,8 @@ impl Workspace for Git {
         let w = ctx.scope.work;
         let mut pins = Vec::with_capacity(w.pins.len());
         for (attempt, oid) in &w.pins {
-            let job = attempt.split_once(':').unwrap().0;
-            let generation = queue
-                .jobs
-                .iter()
-                .find(|j| j.job_id == job)
-                .ok_or("unknown pin owner")?
-                .generation;
+            let (job, _) = attempt.split_once(':').ok_or("invalid pin attempt")?;
+            let generation = queue.generation(job).ok_or("unknown pin owner")?;
             let r = format!(
                 "refs/autopilot/{}/{job}-{generation}/{}",
                 self.run,
@@ -1169,7 +1165,7 @@ impl Workspace for Git {
     }
 
     fn check_program(&self, root: &str, queue: &Queue, action: &Action) -> Result<(), Message> {
-        let ctx = self.attempt(root, queue, action);
+        let ctx = self.attempt(root, queue, action)?;
         let w = ctx.scope.work;
         // Repeat the check for each admission. A previous program can leave
         // a changed tree behind when interrupted or awaiting an answer.
@@ -1181,7 +1177,7 @@ impl Workspace for Git {
     }
 
     fn perform(&self, root: &str, queue: &Queue, a: &Action) -> Result<Outcome, Message> {
-        let ctx = self.attempt(root, queue, a);
+        let ctx = self.attempt(root, queue, a)?;
         let result = ctx.perform().unwrap_or_else(|e| Outcome::Failed {
             message: e.english(),
         });
@@ -1194,7 +1190,7 @@ impl Workspace for Git {
     }
 
     fn recover(&self, root: &str, queue: &Queue, a: &Action) -> Result<Option<Outcome>, Message> {
-        let ctx = self.attempt(root, queue, a);
+        let ctx = self.attempt(root, queue, a)?;
         if let Some((run, attempt, phase, result)) =
             receipt::read::<(String, String, Phase, Outcome)>(&ctx.receipt()).map_err(error)?
         {

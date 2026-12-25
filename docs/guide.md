@@ -415,7 +415,7 @@ ap inspect J2
 
 A separate `add` checks the queue, the contents and the record revisions again. They may change between the calls. The CLI has no preview token. In `watch` a confirmation belongs to the proposal on the screen, including the records that `--all` left out. The first `add` that writes pins the definitions and the build until the run is closed.
 
-**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one. `order` lists only the accepted jobs of the series in the order of acceptance and starts as `[]`. For required dependencies see `ap queue`.
+**Check the result in one reply.** The first line shows whether it was a write or a preview, the scope and the number of jobs. Then come the revisions and the affected jobs. In JSON compare `data.change.before` with the contents named in the table. Match jobs by `jobId`. The priority is the position in `jobs` counted from one. `order` lists job and audit IDs as their commits enter the series and starts as `[]`. For required dependencies see `ap queue`.
 
 | Command | Contents in JSON | What to check |
 | --- | --- | --- |
@@ -678,11 +678,89 @@ snapshot → snapshot checks → verify → candidate → approvals → deliver
 - [page](../examples/page/workflows/page.toml) checks the language of the HTML on a copy of `snapshot.tree`. [implement-heavy](../examples/development/workflows/implement-heavy.toml) has two reviews of the snapshot and an audit of the candidate. First replace the preparation and check commands with your own.
 - For automatic repairs set `maxRepairs` on the last unconditional `agent` or `external` author before the snapshot. A repair by the author spends its own limit and the shared `git.maxRepairs`, resolving a conflict spends only the shared one. The shared limit is zero by default.
 - If there is a conflict and no `integration.resolve`, fix the files in the given integration tree without a commit. Then consider `recheck-integration`. A new pair of commits needs new checks and approvals.
-- One job is integrated at a time, from the first dispatch of `candidate` to the acceptance. When the integration is free, the first ready job by priority takes it. A job that is still being prepared, or has failed or asked a question before its integration, holds nobody back. Set a required order with `depends` or `--after`.
+- One job or audit is integrated at a time, from the first dispatch of `candidate` to the acceptance. When the integration is free, the first ready job by priority takes it. A job that is still being prepared, or has failed or asked a question before its integration, holds nobody back. Set a required order with `depends` or `--after`.
 - A started integration keeps its place through a conflict, a failed check, a question about the version, a pause and a stop. While it moves, the next ready job is `waiting`. When it waits for the owner or has failed, that job is `held` and can be removed without a stop. A rejected candidate is fixed in the integration tree and does not go back to its author.
 - `[[milestones]]` with `every = 4` and `workflow = "audit"` holds the next group until the audit succeeds. Only jobs of the series count, an independent one does not. A group takes the accepted jobs first, then the dispatched ones, then the rest by priority. After the start `move` works for a job that is not dispatched yet. It can bring that job into the current group in place of another one, see `plan` and `status`. A dispatched Git job cannot be replaced.
 
 </details>
+
+### Audit reports in the series
+
+For two reports after every two accepted jobs, replace the `[[milestones]]` section of [the development project](../examples/development/autopilot.toml) with the following tables. Keep the other settings. Each direction gets a separate worktree and the same `every`, so the authors can work in parallel.
+
+```toml
+[[milestones]]
+every = 2
+workflow = "security"
+
+[[milestones]]
+every = 2
+workflow = "architecture"
+
+[operations."reports.security@1"]
+kind = "agent"
+executor = "codex"
+inputs.base = { type = "string" }
+inputs.head = { type = "string" }
+instruction = "Review security changes in request.inputs.base..request.inputs.head. Write findings to a new reports/security-<head SHA>.md. Never overwrite a report. Leave the index and HEAD unchanged."
+
+[operations."reports.architecture@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Review module boundaries in this checkout. Write findings to a new reports/architecture-<full HEAD SHA>.md. Never overwrite a report. Leave the index and HEAD unchanged."
+
+[operations."reports.ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+```
+
+`workflows/security.toml`
+
+```toml
+version = 1
+inputs = ["base", "head"]
+
+[[nodes]]
+id = "write"
+uses = "reports.security@1"
+inputs.base = { from = "input.base" }
+inputs.head = { from = "input.head" }
+
+[[nodes]]
+id = "ship"
+uses = "reports.ship@1"
+after = ["write"]
+```
+
+`workflows/architecture.toml`
+
+```toml
+version = 1
+
+[[nodes]]
+id = "write"
+uses = "reports.architecture@1"
+
+[[nodes]]
+id = "ship"
+uses = "reports.ship@1"
+after = ["write"]
+```
+
+Keep reports outside the `actual`, `archive` and `draft` directories of the specs source. Audit IDs start again at `M1-1` in a new queue. Include the direction and full SHA in each filename. If the same version can be reviewed twice, append a unique timestamp and always create a new file.
+
+Commit the configuration and workflows with four ready specs. Check the preview before adding them.
+
+```sh
+ap add --all --dry-run
+ap add --all
+ap plan
+ap get workflows security
+```
+
+The first addition checks every audit graph. The count starts at zero in each queue and includes only jobs accepted into the series. A partial group has no audit. The two audits start at the same `head`. Each report goes through the usual checks and joins the series in turn. The next group starts at the last accepted commit once **both graphs succeed**, including any exports. One [fast-forward merge](#run-result) brings in the code and all four reports.
+
+Declare only the inputs you use. `base` is the commit that the first accepted job in the group continued. `head` is the commit of the last accepted job. With periods 2 and 4, the four-job range includes the audit commit after job two and excludes both audits after job four. For a whole-tree audit you can omit both inputs. An audit can also finish without delivery. If it delivers, use `git-delivery` or include `git.candidate@1` in the chain.
 
 ### Independent commits
 
@@ -1017,7 +1095,7 @@ With `--json` stdout gets a document of version 2 with `command`, `runId` when a
 
 - **Success.** In `status` look for `data.state = "succeeded"` and `active = false`. In the full report of `run` the summary is in `data.status` and the engine result in `data.state.result.status`. `mode` is the dispatch mode, `live` shows whether there is a driver.
 - **Progress.** In `counts.steps` `succeeded + skipped` out of `total` are done. Each step of a nested workflow is counted once, the call itself is not. Even with all steps done a required output may be an error. `counts.nodes` and `counts.succeeded` count the calls as well.
-- **Waiting.** For every path in `waitOrder` see all the reasons in `waits`, including a pause and a missing driver. With `kind = "barrier"` look at `nodeId`: the acceptance step of a job means that its integration is taken, the ID of an audit means the border of a group. `counts.waiting` is the number of these paths. `counts.active` counts the current dispatches. `counts.attempts` counts all dispatches, including service ones. The actual start is in `diagnostics.programStart`.
+- **Waiting.** For every path in `waitOrder` see all the reasons in `waits`, including a pause and a missing driver. With `kind = "barrier"` look at `nodeId`: the acceptance step of a job or audit means that its integration is taken, the ID of an audit means the border of a group. `counts.waiting` is the number of these paths. `counts.active` counts the current dispatches. `counts.attempts` counts all dispatches, including service ones. The actual start is in `diagnostics.programStart`.
 - **Journal.** To continue reading pass the last `data.cursor` to `ap events --run ID --since N --json`. `watch` may skip intermediate states. `--timeline` gives a one-time view from the beginning. Before you publish it, check the commands, answers, inputs and diagnostics for secrets.
 - **Schemas.** `ap get COMMAND --json` shows `data.resultSchema` for the commands that support it. `ap get plan --json` has the schemas of the project, the workflow and the plan.
 

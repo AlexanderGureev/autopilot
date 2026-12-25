@@ -151,10 +151,9 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
                 .map(|i| i.resolve.clone()),
         });
     let jobs: Vec<_> = q
-        .jobs
-        .iter()
-        .filter(|j| catalog.requires_assignment(&j.workflow))
-        .map(|j| j.job_id.clone())
+        .owners()
+        .filter(|(_, workflow, _)| catalog.requires_assignment(workflow))
+        .map(|(id, _, _)| id.clone())
         .collect();
     if jobs.is_empty() {
         return Ok(());
@@ -162,7 +161,18 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
 
     let before = plan.predecessors()?;
     for job in &jobs {
-        let chain = delivery_chain(plan, q, job, &before)?;
+        let chain = delivery_chain(plan, q, job, &before).map_err(|e| match q.audits.get(job) {
+            Some(audit) => format!("{}: {e}", audit.workflow),
+            None => e,
+        })?;
+        if let Some(audit) = q.audits.get(job)
+            && chain.candidate.is_none()
+        {
+            return Err(format!(
+                "{}: an audit cannot deliver independently, use git.candidate@1 to join the series",
+                audit.workflow
+            ));
+        }
         // Reopening a parent call does not evaluate its dependencies again.
         let mut inherited = Names::new();
         let mut parent = plan.nodes[&chain.snapshot].parent.as_ref();

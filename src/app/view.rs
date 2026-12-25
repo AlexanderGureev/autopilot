@@ -368,6 +368,10 @@ pub(crate) struct QueueView {
 }
 
 impl Summary {
+    pub fn tasks(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().chain(&self.audits)
+    }
+
     pub fn into_queue(mut self) -> QueueView {
         // Queue rows stand alone, without the summary's attention list.
         for row in self.jobs.iter_mut().chain(&mut self.audits) {
@@ -1076,7 +1080,7 @@ impl Session {
             Job {
                 job_id: key.into(),
                 workflow: workflow.into(),
-                generation: None,
+                generation: queue.and_then(|q| q.generation(key)),
                 priority: None,
                 dependencies: Names::new(),
                 after: Names::new(),
@@ -1103,7 +1107,6 @@ impl Session {
                         let edition = q.editions.get(&j.job_id);
                         Job {
                             priority: Some(i + 1),
-                            generation: Some(j.generation),
                             source: j.source.clone(),
                             spec: edition.map(|s| s.id.clone()),
                             path: edition.map(|s| s.path.clone()),

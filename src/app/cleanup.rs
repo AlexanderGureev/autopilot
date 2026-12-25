@@ -109,7 +109,7 @@ pub(crate) struct Request<'a> {
 
 pub(crate) enum Check<'a> {
     Reopen,
-    Saved(&'a [super::view::Job]),
+    Saved(&'a Summary),
     Recovery,
 }
 
@@ -214,7 +214,7 @@ pub(crate) fn clean<S: Store>(
     } = request;
     let check = |store: &mut S, target: &Target| {
         let entry = &target.entry;
-        let summary;
+        let mut summary;
         let (artifacts, results, phase) = if target.receipt.is_none() {
             if !entry.closed {
                 return Err(Error::Request(msg!("The run is not closed")));
@@ -223,7 +223,11 @@ pub(crate) fn clean<S: Store>(
             summary = status(store, entry)?;
             history::state(entry, &summary)?;
             let results = Results::of(&summary);
-            (summary.artifacts, results, Check::Saved(&summary.jobs))
+            (
+                std::mem::take(&mut summary.artifacts),
+                results,
+                Check::Saved(&summary),
+            )
         } else {
             (Vec::new(), target.results.clone(), Check::Recovery)
         };

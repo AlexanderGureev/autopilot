@@ -113,12 +113,7 @@ impl Question {
 }
 
 pub(crate) fn generation(plan: &Plan, id: &str) -> Option<usize> {
-    plan.queue
-        .as_ref()?
-        .jobs
-        .iter()
-        .find(|job| job.job_id == plan.job(id))
-        .map(|job| job.generation)
+    plan.queue.as_ref()?.generation(plan.job(id))
 }
 
 #[derive(Clone, Copy)]

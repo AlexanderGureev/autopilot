@@ -56,12 +56,26 @@ impl<'a> Accepted<'a> {
 }
 
 impl Queue {
+    // An audit cannot be replaced. Its worktree and pins keep generation zero.
+    pub fn owners(&self) -> impl Iterator<Item = (&String, &String, usize)> {
+        self.jobs
+            .iter()
+            .map(|j| (&j.job_id, &j.workflow, j.generation))
+            .chain(self.audits.iter().map(|(id, a)| (id, &a.workflow, 0)))
+    }
+
+    pub fn generation(&self, id: &str) -> Option<usize> {
+        self.owners()
+            .find(|(key, _, _)| *key == id)
+            .map(|(_, _, generation)| generation)
+    }
+
     pub fn resolver(&self) -> Option<&str> {
         self.settings.as_ref()?.resolve.as_deref()
     }
 
     // The common series. An independent delivery has no place in it. One
-    // decision accepts at most one job, so the journal version of the outputs
+    // decision accepts at most one commit, so the journal version of the outputs
     // gives the order of acceptance, including during replay.
     pub fn accepted<'a>(
         &'a self,
@@ -580,7 +594,8 @@ impl Plan {
         let mut q = old.clone();
         let mut new_values = Map::new();
         let paths = q.edit(catalog, state, edit, &mut new_values)?;
-        if q.jobs == old.jobs {
+        let unchanged = q.jobs == old.jobs;
+        if unchanged && q.target.is_none() {
             return Ok(Proposal {
                 plan: self.clone(),
                 review: None,
@@ -603,19 +618,6 @@ impl Plan {
                     &[],
                     &["base"],
                     msg!("Pin the accepted base, create a separate worktree"),
-                    None,
-                ),
-            );
-        }
-        if !q.audits.is_empty() {
-            plan.definitions.insert(
-                "@group".into(),
-                Definition::local(
-                    &[],
-                    &["base", "head"],
-                    msg!(
-                        "Take the bounds of the accepted group, create a worktree at its last commit"
-                    ),
                     None,
                 ),
             );
@@ -660,41 +662,35 @@ impl Plan {
             )
             .map_err(Rejection::Project)?;
         }
-        (catalog.configure)(catalog, &mut plan, &mut q)
-            .map_err(|e| Rejection::Project(e.into()))?;
-        for (id, audit) in &q.audits {
-            catalog
-                .workflow(&audit.workflow)
-                .map_err(Rejection::Project)?;
-            if catalog.requires_assignment(&audit.workflow) {
-                return Err(Rejection::Project(
-                    format!("{id}: audit cannot deliver").into(),
-                ));
-            }
-            // Any member can turn out to be the first or the last one accepted.
-            let bound = |port: &str| (port.into(), reference(format!("{id}/@base.{port}")));
-            let accepted = |job| q.chains[job].deliver.clone();
-            plan.instance(
-                catalog,
-                id,
-                &audit.workflow,
-                Map::from([bound("base"), bound("head")]),
-                "@group",
-                audit.group.iter().map(accepted).collect(),
-            )
-            .map_err(Rejection::Project)?;
-            let end = sequence
-                .iter()
-                .rposition(|job| audit.group.contains(job))
-                .unwrap();
-            for j in &sequence[end + 1..] {
-                plan.nodes
-                    .get_mut(&format!("{j}/@base"))
-                    .unwrap()
-                    .needs
-                    .insert(id.clone());
+        // Compile workflows that have no complete group yet in a disposable
+        // plan. No calls, definitions or routes from it enter the queue.
+        if q.target.is_some() {
+            for (i, milestone) in catalog.config.milestones.iter().enumerate() {
+                if sequence.len() < milestone.every {
+                    let mut probe = Self::empty(self.workspace.clone(), q.target.clone(), catalog);
+                    let mut sample = probe.queue.as_ref().unwrap().clone();
+                    sample.audits.insert(
+                        format!("M{}-1", i + 1),
+                        Audit {
+                            workflow: milestone.workflow.clone(),
+                            group: Names::new(),
+                        },
+                    );
+                    probe
+                        .compile_queue(catalog, sample, &[])
+                        .map_err(Rejection::Project)?;
+                }
             }
         }
+        plan.compile_queue(catalog, q, &sequence)
+            .map_err(Rejection::Project)?;
+        if unchanged {
+            return Ok(Proposal {
+                plan: self.clone(),
+                review: None,
+            });
+        }
+        let q = plan.queue.as_ref().unwrap();
         for (id, audit) in &old.audits {
             if state.issued(id) && q.audits.get(id) != Some(audit) {
                 return Err(Rejection::Request(
@@ -702,10 +698,6 @@ impl Plan {
                 ));
             }
         }
-
-        plan.queue = Some(q);
-        approvals(&plan).map_err(|e| Rejection::Project(e.into()))?;
-        reviews(&mut plan).map_err(|e| Rejection::Project(e.into()))?;
 
         for (id, step) in &plan.nodes {
             if state.issued(plan.job(id))
@@ -718,11 +710,78 @@ impl Plan {
                 ));
             }
         }
-        if plan.queue.as_ref().unwrap().target.is_some() {
-            (catalog.routes)(&mut plan);
-        }
         let review = state.replacement(self, &plan).map_err(Rejection::Request)?;
         Ok(Proposal { plan, review })
+    }
+
+    fn compile_queue(
+        &mut self,
+        catalog: &Catalog,
+        mut q: Queue,
+        sequence: &[String],
+    ) -> Result<(), Message> {
+        if !q.audits.is_empty() {
+            self.definitions.insert(
+                "@group".into(),
+                Definition::local(
+                    &[],
+                    &["base", "head"],
+                    msg!(
+                        "Take the bounds of the accepted group, create a worktree at its last commit"
+                    ),
+                    None,
+                ),
+            );
+        }
+        for (id, audit) in &q.audits {
+            let workflow = &audit.workflow;
+            let graph = catalog.workflow(workflow)?;
+            let mut inputs = Map::new();
+            for port in graph.contract.inputs.keys() {
+                if !matches!(port.as_str(), "base" | "head") {
+                    return Err(format!("{workflow}: unexpected audit input {port}").into());
+                }
+                inputs.insert(port.clone(), reference(format!("{id}/@base.{port}")));
+            }
+            self.instance(catalog, id, workflow, inputs, "@group", Names::new())?;
+        }
+
+        (catalog.configure)(catalog, self, &mut q)?;
+        for (id, audit) in &q.audits {
+            // Any member can be the first or last accepted in the group.
+            let base = self.nodes.get_mut(&format!("{id}/@base")).unwrap();
+            base.needs = audit
+                .group
+                .iter()
+                .map(|job| q.chains[job].deliver.clone())
+                .collect();
+            if let Some(end) = sequence.iter().rposition(|job| audit.group.contains(job)) {
+                for job in &sequence[end + 1..] {
+                    self.nodes
+                        .get_mut(&format!("{job}/@base"))
+                        .unwrap()
+                        .needs
+                        .insert(id.clone());
+                }
+            }
+        }
+        self.queue = Some(q);
+        approvals(self).and_then(|_| reviews(self)).map_err(|e| {
+            let audits = &self.queue.as_ref().unwrap().audits;
+            if audits.is_empty() {
+                e
+            } else {
+                let names = audits
+                    .iter()
+                    .map(|(id, a)| format!("{id}={}", a.workflow))
+                    .collect::<Vec<_>>();
+                format!("{e} (milestones: {})", names.join(", "))
+            }
+        })?;
+        if self.queue.as_ref().unwrap().target.is_some() {
+            (catalog.routes)(self);
+        }
+        Ok(())
     }
 
     fn instance(

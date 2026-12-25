@@ -173,7 +173,7 @@ impl Plan {
         let graphs = self
             .queue
             .iter()
-            .flat_map(|q| q.jobs.iter().map(|j| &j.job_id).chain(q.audits.keys()))
+            .flat_map(|q| q.owners().map(|(id, _, _)| id))
             .filter_map(|id| Some((id.as_str(), state.status(id)?)));
         let direct = self
             .queue

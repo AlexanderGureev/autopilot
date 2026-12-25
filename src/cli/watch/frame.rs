@@ -1,5 +1,5 @@
 pub(super) use crate::app::view::Kind;
-use crate::app::view::{Job, RunState, Summary};
+use crate::app::view::{RunState, Summary};
 use crate::locale::{Locale, tr};
 use unicode_width::UnicodeWidthStr;
 
@@ -230,9 +230,6 @@ pub(super) struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    pub(super) fn job(&self, index: usize) -> &Job {
-        job(&self.status, index)
-    }
     pub(super) fn kind(&self) -> Kind {
         self.status.progress.kind
     }
@@ -251,11 +248,4 @@ impl Frame<'_> {
             .filter(|ms| running || **ms >= 1000)
             .map_or(String::new(), |ms| elapsed(*ms))
     }
-}
-
-pub(super) fn job(status: &Summary, index: usize) -> &Job {
-    status
-        .jobs
-        .get(index)
-        .unwrap_or_else(|| &status.audits[index - status.jobs.len()])
 }

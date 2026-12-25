@@ -149,7 +149,7 @@ impl Frame<'_> {
                 (self.inks(&graph.steps), done, false)
             }
             _ => {
-                let kinds = (0..graphs.len()).map(|i| self.task_kind(&graphs[i], i));
+                let kinds = graphs.iter().map(|graph| self.task_kind(graph));
                 let done = kinds.clone().filter(|k| *k == Kind::Completed).count();
                 let ink = |kind| match kind {
                     Kind::Waiting => FAINT,
@@ -505,7 +505,8 @@ impl Browser {
         if let Some(graph) = self.graphs.get(self.task) {
             let contains = |id: &str| graph.rows.iter().any(|r| r.id == id);
             if self.follow || !contains(&self.selected) {
-                let focus = super::frame::job(status, self.task)
+                let focus = graph
+                    .job(status)
                     .progress
                     .node_id
                     .as_deref()

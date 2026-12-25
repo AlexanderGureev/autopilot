@@ -631,10 +631,10 @@ impl Session {
         let job = plan.job(node);
         let step = &plan.nodes[node];
         let workflow = plan.queue.as_ref().map_or(&plan.workflow, |q| {
-            q.jobs
-                .iter()
-                .find(|j| j.job_id == job)
-                .map_or_else(|| &q.audits[job].workflow, |j| &j.workflow)
+            q.owners()
+                .find(|(id, _, _)| *id == job)
+                .expect("planned owner")
+                .1
         });
         let needs = step
             .needs

@@ -33,8 +33,8 @@ Choose a guarantee in the table. The link in the "Check" column leads to its bou
 | `INV-024` | All verdicts belong to one version. Refusals make up one round | [Reviews](#review) | Model Checked + Simulation |
 | `INV-025` | A program starts only after its admission is written on the current version | [Writing](#commit) | Simulation |
 | `INV-026` | A retry of the earlier assignment and its replacement rule each other out | [Replacement](#replacement) | Model Checked + Simulation |
-| `INV-027` | A job is accepted at most once. The check on a clean copy, the consents and the check of the target belong to exactly this pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
-| `INV-028` | One job is integrated at a time, and each accepted pair continues the last accepted one. An independent acceptance does not change the series | [Integration](#order) | Model Checked + Simulation |
+| `INV-027` | A job or audit is accepted at most once. The check on a clean copy, the consents and the check of the target belong to exactly this pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
+| `INV-028` | One job or audit is integrated at a time, and each accepted pair continues the last accepted one. An independent acceptance does not change the series | [Integration](#order) | Model Checked + Simulation |
 
 Only a write moves the search forward. The plan changes only on `Revise`. A conflict, a refusal, a stale answer and a redundant command leave the plan, the journal and the state as they were. Repeated requests and closed IDs are checked too.
 
@@ -365,7 +365,7 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 
 **Simulation**
 
-A refusal of `verify` gives a new commit with a new check, and a consent to the earlier snapshot does not pass on. Without a merge the commit is checked once. A merge, a fixed conflict and a negative audit need a check of the new commit. An independent commit is checked and approved by the same rules. After a stop its step continues from the confirmed stage, and a created commit alone is not taken for a checked one. Reconsidering a refusal needs a new question ID. Without an approval in the graph and with empty criteria an automatic acceptance is possible after the candidate is checked.
+For each delivering audit, `queue-audit` checks a single acceptance of a commit verified on a clean copy, including a merge. Recovery and retry of a later export preserve that acceptance. A refusal of `verify` gives a new commit with a new check, and a consent to the earlier snapshot does not pass on. Without a merge the commit is checked once. A merge, a fixed conflict and a negative audit need a check of the new commit. An independent commit is checked and approved by the same rules. After a stop its step continues from the confirmed stage, and a created commit alone is not taken for a checked one. Reconsidering a refusal needs a new question ID. Without an approval in the graph and with empty criteria an automatic acceptance is possible after the candidate is checked.
 
 ```sh
 autopilot simulate --scenario queue-candidate --seed 42 --json
@@ -373,6 +373,7 @@ autopilot simulate --scenario queue-delivery --seed 42 --json
 autopilot simulate --scenario queue-owner-criteria --seed 42 --json
 autopilot simulate --scenario queue-review --seed 42 --json
 autopilot simulate --scenario queue-direct-delivery --seed 42 --json
+autopilot simulate --scenario queue-audit --seed 42 --json
 ```
 
 <a name="order"></a>
@@ -402,7 +403,8 @@ autopilot simulate --scenario model-check-delivery --seed 42 --json
 - Independent jobs are accepted during a conflict of the series and behind a closed barrier of an audit. They always start from the source commit, also when they are added late, and leave the groups, the bounds of an audit and the head of the series as they were.
 - `--after` waits without bringing the code. A dependency on a result of this queue is refused for an independent job, a proof from the source commit is accepted.
 - A failed export keeps the accepted pair and does not hold an independent job. A dependent job waits until the export is repeated successfully.
-- A raised job replaces an undispatched one in the current group. The accepted and the dispatched jobs keep their places, also after a recovery. An audit gets the base of the first acceptance and the commit of the last one, in whatever order they came. Two audits on one border both have to succeed.
+- A raised job replaces an undispatched one in the current group. The accepted and the dispatched jobs keep their places, also after a recovery. An audit gets the base of the first acceptance and the commit of the last one, in whatever order they came. Two audits at one boundary start from the same head. They integrate one at a time in either order of readiness. Only jobs count for the next group. A longer range includes the audit commits between its jobs.
+- After a failed audit export, recovery preserves both accepted commits. The next group waits for that export and starts from the last acceptance without repeating the integration.
 
 ```sh
 autopilot simulate --scenario queue --seed 42 --json

@@ -312,10 +312,7 @@ impl Session {
         let Some(q) = &self.plan.queue else {
             return Ok(());
         };
-        for job in &q.jobs {
-            let Some(chain) = q.chains.get(&job.job_id) else {
-                continue;
-            };
+        for (id, chain) in &q.chains {
             if !matches!(
                 self.state.status(&chain.deliver),
                 Some(Status::Succeeded { .. })
@@ -334,10 +331,15 @@ impl Session {
                     **sha == w.candidate
                         && attempt
                             .split_once(':')
-                            .is_some_and(|(owner, _)| owner == job.job_id)
+                            .is_some_and(|(owner, _)| owner == id)
                 })
                 .ok_or("missing accepted commit owner")?;
-            check(&job.job_id, job.generation, attempt, sha)?;
+            check(
+                id,
+                q.generation(id).ok_or("unknown delivery owner")?,
+                attempt,
+                sha,
+            )?;
         }
         Ok(())
     }

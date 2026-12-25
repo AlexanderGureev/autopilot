@@ -658,14 +658,7 @@ impl Browser {
         let graphs =
             Graph::layout(&s.plan, &self.folded).map_err(|e| Failure::execution("watch", e))?;
         let current = self.graphs.get(self.task);
-        let index = current.and_then(|g| {
-            graphs.iter().position(|next| {
-                next.id == g.id
-                    && next.generation == g.generation
-                    && (!matches!(self.page.shown(), Page::Session(_))
-                        || next.steps.contains(&self.selected))
-            })
-        });
+        let index = current.and_then(|g| graphs.iter().position(|next| next.id == g.id));
 
         if first
             && !self.follow
@@ -673,13 +666,20 @@ impl Browser {
         {
             self.task = index;
             self.page = Page::Graph;
-        } else if let Some(index) = index {
+        } else if let (Some(previous), Some(index)) = (current, index)
+            && previous.generation == graphs[index].generation
+            && (!matches!(self.page.shown(), Page::Session(_))
+                || graphs[index].steps.contains(&self.selected))
+        {
             self.task = index;
         } else {
+            // A replacement invalidates the old details, but keeps the job ID.
             self.prompt = None;
             self.line.clear();
             self.message = None;
-            self.select_task(self.task.min(graphs.len().saturating_sub(1)));
+            self.select_task(
+                index.unwrap_or_else(|| self.task.min(graphs.len().saturating_sub(1))),
+            );
             if revision.is_some() && (!first || graphs.len() != 1) {
                 *self.page.shown_mut() = Page::Queue;
             }

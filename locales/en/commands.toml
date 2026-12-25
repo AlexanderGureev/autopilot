@@ -23,7 +23,7 @@ Replacement
 ap add KEY --replace --dry-run shows a new generation of the same jobId. After dispatch only a failed local file can be replaced, after stop and reconciliation. A record of a program cannot. When data.request is present, open ap show Q --run ID. requestCreated tells a new question from one that is already open. The approval covers only the withdrawal of the old generation. Repeat add --replace after the approval and before resume. The new inputs are checked again."""
 result = """
 Check
-In --json compare data.change.before and data.queue by jobId and generation. The position in jobs, counted from one, sets the priority. order lists only the accepted jobs of the series in the order of acceptance. Equal revisions mean the same contents. change.reused lists explicit repeated assignments, change.excluded lists what --all skipped and why. change.replacement means a withdrawal is needed."""
+In --json compare data.change.before and data.queue by jobId and generation. The position in jobs, counted from one, sets the priority. order lists job and audit IDs as their commits enter the series. Equal revisions mean the same contents. change.reused lists explicit repeated assignments, change.excluded lists what --all skipped and why. change.replacement means a withdrawal is needed."""
 source = """
 Source settings
 In [sources.NAME] set adapter, workflow, inputs and either directory (files, specs) or argv (external). The fields of files and specs are text (UTF-8), file (artifact) and path. For files the path equals the key, for specs it is the path from the project root. In local use text or file to reach the contents. For a delivery in Git pass path from the pinned base to a required preparation step. See ap get plan --json and ap get examples documents."""
@@ -139,7 +139,7 @@ Priority
 Take a jobId from ap queue. ap move J2 --first or ap move J2 --before J1 changes the priority. Of two ready Git jobs the first one by priority is integrated. Dependencies stay, and a started integration keeps its place. After the start only a job that is not dispatched yet can move. It may enter the current audit group in place of another one, see ap plan and ap status."""
 result = """
 Check
-In --json find data.change.jobId in data.change.before.jobs and in data.queue.jobs. Positions are counted from one. order holds the accepted jobs of the series and does not change. Equal revisions mean nothing moved."""
+In --json find data.change.jobId in data.change.before.jobs and in data.queue.jobs. Positions are counted from one. order keeps the IDs of jobs and audits accepted into the series. Equal revisions mean nothing moved."""
 warning = "{{edit}}"
 
 [commands.pause]
@@ -160,7 +160,7 @@ unstarted = "A temporary refusal before the program starts. Only with this cause
 
 [commands.queue]
 read = "For general diagnostics use status --run ID from nextRead. There is no ID before the first write. A started queue without jobs waits for add or stop --abandon --run ID."
-result = "The contents of the current queue by priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order the accepted jobs of the Git series in the order of acceptance. progress of each row has an address and the explanation that is available."
+result = "The contents of the current queue by priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order lists job and audit IDs as their commits enter the Git series. progress of each row has an address and the explanation that is available."
 
 [commands.remove]
 options = """
@@ -214,7 +214,7 @@ For model-check-* code 0 confirms a full walk within the given bounds. The seed 
 build = "For a saved run, version and sha256 of the pinned CLI. Shown after closing too."
 progress = "Until a retry is due, waits has retryDelay and dueAt in Unix ms. counts.retries counts only the automatic dispatches of this turn. Done is counts.steps.succeeded + skipped of total. Workflow calls are excluded. counts.nodes and counts.succeeded cover the whole plan. counts.attempts counts dispatches including service phases, counts.active the current dispatches, counts.waiting the paths in waits. A dispatch does not prove that the program started."
 read = "Look through the whole attention and waits in waitOrder. kind is the state of the step, outcome the answer of the executor, exitCode the process code. If repairLimit has fired, open inspect of the step and check the feedback. rejectedAttemptId belongs to the rejected version. nextRead leads to inspect, show or inbox. Every failure has an inspect address. To retry a single agent open retry from nextRead of the step. Check resolution. Run nextStep only when the owner asks."
-result = "{{mode}} Works from any directory with --run ID. The result is in state, on success state=succeeded and active=false. workspace and target give the place of control. The last message is in inspect --attempt, the summary shows its kind and time. For Git gitResult shows the base and the last accepted commit, complete and the diff command. Every jobs[].accepted has its own pair of SHAs. With independent=true the commit is outside gitResult and order. executors contains the dispatched attempts, live means a driver process is present. Code 0 confirms the read even if the run failed. In the full report of run the summary is in data.status. Copy attemptId for inspect, logs and events --timeline. If the last job is removed after the start, the state is attention, on a pause and after stop paused."
+result = "{{mode}} Works from any directory with --run ID. The result is in state, on success state=succeeded and active=false. workspace and target give the place of control. The last message is in inspect --attempt, the summary shows its kind and time. For Git gitResult shows the base and the last accepted commit, complete and the diff command. See jobs[].accepted and audits[].accepted for individual SHA pairs. With independent=true the commit is outside gitResult and order. executors contains the dispatched attempts, live means a driver process is present. Code 0 confirms the read even if the run failed. In the full report of run the summary is in data.status. Copy attemptId for inspect, logs and events --timeline. If the last job is removed after the start, the state is attention, on a pause and after stop paused."
 
 [commands.stop]
 result = "A plain stop halts the executors and leaves the open run in mode=stopped, state=paused. Only stop --abandon --run ID cancels for good. Before the start even an empty queue can be closed after remove without dispatching jobs. A plain stop allows the queue to be edited. Once a final cancellation is recorded, the contents are fixed, and questions and withdrawal approvals are closed. The history and unknown outcomes are kept. The cancellation code 4 comes after all reservations are released."

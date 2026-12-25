@@ -445,6 +445,36 @@ fn workflows(locale: &Locale, catalog: &Catalog, name: Option<&str>) -> Result<V
         .map(|node| (node.id.clone(), json!(node.uses)))
         .collect();
 
+    let delivery = catalog.requires_assignment(name);
+    entry["direct"] = json!(!delivery);
+    if delivery {
+        entry["permissions"] = json!(tr!(
+            locale,
+            "Only from a Git queue. Acceptance into the run journal without updating a branch."
+        ));
+    }
+    if catalog.config.milestones.iter().any(|m| m.workflow == name) {
+        let mut notes = vec![tr!(
+            locale,
+            "The queue starts this audit automatically after a full milestones group."
+        )];
+        if g.contract.inputs.contains_key("base") {
+            notes.push(tr!(
+                locale,
+                "base is the SHA the first accepted job in the group continued."
+            ));
+        }
+        if g.contract.inputs.contains_key("head") {
+            notes.push(tr!(
+                locale,
+                "head is the SHA of the last job accepted in the group."
+            ));
+        }
+        entry["assignment"] = json!(notes.join(" "));
+        entry["example"] = json!("autopilot plan");
+        return Ok(entry);
+    }
+
     let mut input = String::new();
     for (name, schema) in &g.contract.inputs {
         let value = match sample(schema) {
@@ -469,12 +499,7 @@ fn workflows(locale: &Locale, catalog: &Catalog, name: Option<&str>) -> Result<V
         )
         .unwrap();
     }
-    if catalog.requires_assignment(name) {
-        entry["direct"] = json!(false);
-        entry["permissions"] = json!(tr!(
-            locale,
-            "Only from a Git queue. Acceptance into the run journal without updating a branch."
-        ));
+    if delivery {
         entry["assignment"] = json!(tr!(
             locale,
             "The Git queue provides the base and the working directory."
@@ -510,14 +535,6 @@ fn workflows(locale: &Locale, catalog: &Catalog, name: Option<&str>) -> Result<V
         ));
         return Ok(entry);
     }
-    if catalog.config.milestones.iter().any(|m| m.workflow == name) {
-        entry["assignment"] = json!(tr!(
-            locale,
-            "base is the SHA before the first acceptance in the group, head after the last one. Check the full milestones group in the queue plan."
-        ));
-    }
-
-    entry["direct"] = json!(true);
     let separator = if name.starts_with('-') { "=" } else { " " };
     entry["example"] = json!(format!("autopilot plan --workflow{separator}{name}{input}"));
 

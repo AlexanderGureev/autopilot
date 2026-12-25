@@ -49,7 +49,10 @@ impl app::Catalog {
                 .map(|(key, p)| (key.clone(), p.retry_causes().to_vec()))
                 .collect(),
             development::register,
-            development::configure,
+            |catalog, plan, queue| {
+                development::configure(catalog, plan, queue)?;
+                catalog.check_assignments(plan)
+            },
             development::routes,
         )?;
         catalog.check_sources()?;
@@ -62,7 +65,7 @@ impl app::Catalog {
         Ok(catalog)
     }
 
-    pub(crate) fn check_assignments(&self, plan: &app::Plan) -> Result<(), Error> {
+    pub(crate) fn check_assignments(&self, plan: &app::Plan) -> Result<(), String> {
         let providers = providers();
         self.check_calls(plan, |key, settings| {
             if let Some(provider) = providers.get(key) {
@@ -70,7 +73,6 @@ impl app::Catalog {
             }
             Ok(())
         })
-        .map_err(|e| Error::project(e.into()))
     }
 }
 

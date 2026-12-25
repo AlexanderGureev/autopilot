@@ -155,7 +155,7 @@ pub(super) fn acceptance(locale: &Locale, q: &Queue) -> Vec<String> {
         (
             true,
             tr!(locale, "Acceptance into the run result"),
-            tr!(locale, "one job at a time, the first ready by priority"),
+            tr!(locale, "one commit at a time, ready jobs by priority"),
         ),
         (
             false,
@@ -166,7 +166,7 @@ pub(super) fn acceptance(locale: &Locale, q: &Queue) -> Vec<String> {
             ),
         ),
     ] {
-        let jobs = q.jobs.iter().map(|j| j.job_id.as_str());
+        let jobs = q.owners().map(|(id, _, _)| id.as_str());
         let jobs: Vec<_> = jobs
             .filter(|id| {
                 q.chains
@@ -252,17 +252,15 @@ fn header(locale: &Locale, plan: &Plan) -> String {
         for i in 0..q.jobs.len() {
             let job = tr!(locale, "Job {job}", job = task(locale, q, i));
             writeln!(text, "{job}").unwrap();
-            if let Some(chain) = q.chains.get(&q.jobs[i].job_id)
-                && chain.check_documents
-            {
-                let check = tr!(
-                    locale,
-                    "required check of {output} before {gate}",
-                    output = &chain.output,
-                    gate = &chain.verify
-                );
-                writeln!(text, "    specs  ·  {check}").unwrap();
-            }
+        }
+        for chain in q.chains.values().filter(|c| c.check_documents) {
+            let check = tr!(
+                locale,
+                "required check of {output} before {gate}",
+                output = &chain.output,
+                gate = &chain.verify
+            );
+            writeln!(text, "    specs  ·  {check}").unwrap();
         }
         for line in acceptance(locale, q) {
             writeln!(text, "{line}").unwrap();

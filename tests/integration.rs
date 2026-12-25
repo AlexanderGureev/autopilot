@@ -317,6 +317,10 @@ fn controls() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("audits") {
+        delivery::regroup(&Sandbox::new());
+        return delivery::audits(&Sandbox::new());
+    }
     if std::env::args().nth(1).as_deref() == Some("retry") {
         invalid_provider(&Sandbox::new());
         terminal::retry(&Sandbox::new());
@@ -386,6 +390,8 @@ fn main() {
 }
 
 fn series() {
+    delivery::regroup(&Sandbox::new());
+    delivery::audits(&Sandbox::new());
     delivery::invalid_log(&Sandbox::new());
     delivery::retention();
     delivery::conflicts();

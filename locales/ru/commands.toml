@@ -23,7 +23,7 @@ replacement = """
 ap add KEY --replace --dry-run показывает новое поколение того же jobId. После выдачи можно заменить только отказавший файл local после stop и сверки. Запись программы заменить нельзя. При data.request откройте ap show Q --run ID. requestCreated отличает новый вопрос от уже открытого. Согласие касается только отзыва старого поколения. Повторите add --replace после согласия до resume. Новые входы проверятся заново."""
 result = """
 Сверка
-В --json сравните data.change.before и data.queue по jobId и generation. Позиция в jobs с единицы задаёт приоритет. В order стоят только принятые задания серии в порядке приёмки. Равные revision означают прежний состав. В change.reused перечислены явные повторные назначения, в change.excluded — пропуски --all с причинами. При change.replacement требуется отзыв."""
+В --json сравните data.change.before и data.queue по jobId и generation. Позиция в jobs с единицы задаёт приоритет. В order стоят ID заданий и аудитов в порядке приёмки их коммитов в серию. Равные revision означают прежний состав. В change.reused перечислены явные повторные назначения, в change.excluded — пропуски --all с причинами. При change.replacement требуется отзыв."""
 source = """
 Настройка источника
 В [sources.NAME] задайте adapter, workflow, inputs и что-то одно — directory (files, specs) или argv (external). Поля files и specs — text (UTF-8), file (artifact) и path. Для files path совпадает с ключом, для specs это путь от корня проекта. В local используйте text или file для доступа к содержимому. Для поставки в Git передайте path из закреплённой базы в обязательный шаг подготовки. См. ap get plan --json и ap get examples documents."""
@@ -139,7 +139,7 @@ options = """
 Возьмите jobId из ap queue. ap move J2 --first или ap move J2 --before J1 меняет приоритет. Из двух готовых Git-заданий интегрируется первое по приоритету. Зависимости сохраняются, начатая интеграция остаётся на месте. После старта переместить можно только ещё не выданное задание. Оно может войти в текущую группу аудита вместо другого, см. ap plan и ap status."""
 result = """
 Сверка
-В --json найдите data.change.jobId в data.change.before.jobs и data.queue.jobs. Позиции считаются с единицы. В order стоят принятые задания серии, он не меняется. При равных revision перемещения нет."""
+В --json найдите data.change.jobId в data.change.before.jobs и data.queue.jobs. Позиции считаются с единицы. В order сохраняется порядок приёмки заданий и аудитов в серию. При равных revision перемещения нет."""
 warning = "{{edit}}"
 
 [commands.pause]
@@ -160,7 +160,7 @@ unstarted = "Временный отказ до старта программы.
 
 [commands.queue]
 read = "Для общей диагностики используйте status --run ID из nextRead. До первой записи ID нет. Начатая очередь без задач ждёт add или stop --abandon --run ID."
-result = "Состав текущей очереди по приоритету. revision нумерует изменения очереди, generation — назначения задания. dependencies задаёт обязательные связи, audits показывает группы, order — принятые задания Git-серии в порядке приёмки. В progress каждой строки есть адрес и доступное пояснение."
+result = "Состав текущей очереди по приоритету. revision нумерует изменения очереди, generation — назначения задания. dependencies задаёт обязательные связи, audits показывает группы, order — ID заданий и аудитов в порядке приёмки их коммитов в Git-серию. В progress каждой строки есть адрес и доступное пояснение."
 
 [commands.remove]
 options = """
@@ -214,7 +214,7 @@ result = """
 build = "У сохранённого запуска version и sha256 закреплённого CLI. Показан и после закрытия."
 progress = "До срока повтора в waits указан retryDelay и dueAt в мс Unix. В counts.retries учитываются только автоматические выдачи этого хода. Готово counts.steps.succeeded + skipped из total. Вызовы workflow исключены. counts.nodes и counts.succeeded охватывают весь план. counts.attempts считает выдачи, включая служебные фазы, counts.active — действующие выдачи, counts.waiting — пути в waits. Выдача не подтверждает старт программы."
 read = "Просмотрите весь attention и waits по waitOrder. kind — состояние шага, outcome — ответ исполнителя, exitCode — код процесса. Если сработал repairLimit, откройте inspect шага и проверьте замечания. rejectedAttemptId относится к отклонённой редакции. nextRead ведёт к inspect, show или inbox. У каждого сбоя есть адрес inspect. Для повтора одного агента откройте retry из nextRead шага. Сверьте resolution. Выполняйте nextStep только по поручению владельца."
-result = "{{mode}} Из любого каталога по --run ID. Результат смотрите в state, при успехе state=succeeded и active=false. В workspace и target указана область управления. Последнее сообщение доступно в inspect --attempt, в сводке видны его тип и время. Для Git gitResult показывает базу и последний принятый коммит, complete и команду diff. У каждого jobs[].accepted своя пара SHA. При independent=true коммит не входит в gitResult и order. executors содержит выданные попытки, live означает присутствие ведущего процесса. Код 0 подтверждает чтение даже при ошибке запуска. В полном отчёте run сводка находится в data.status. Скопируйте attemptId для inspect, logs и events --timeline. Если после старта снято последнее задание, состояние attention, на паузе и после stop — paused."
+result = "{{mode}} Из любого каталога по --run ID. Результат смотрите в state, при успехе state=succeeded и active=false. В workspace и target указана область управления. Последнее сообщение доступно в inspect --attempt, в сводке видны его тип и время. Для Git gitResult показывает базу и последний принятый коммит, complete и команду diff. Отдельные пары SHA смотрите в jobs[].accepted и audits[].accepted. При independent=true коммит не входит в gitResult и order. executors содержит выданные попытки, live означает присутствие ведущего процесса. Код 0 подтверждает чтение даже при ошибке запуска. В полном отчёте run сводка находится в data.status. Скопируйте attemptId для inspect, logs и events --timeline. Если после старта снято последнее задание, состояние attention, на паузе и после stop — paused."
 
 [commands.stop]
 result = "Обычный stop останавливает исполнителей и оставляет незакрытый запуск в mode=stopped, state=paused. Окончательная отмена только через stop --abandon --run ID. До старта можно закрыть даже пустую очередь после remove без выдачи задач. Обычный stop допускает правки очереди. С записи окончательной отмены состав зафиксирован, вопросы и согласия на отзыв закрыты. История и неизвестные исходы сохраняются. Код отмены 4 после освобождения всех резервов."

@@ -636,41 +636,12 @@ pub(super) fn independent(s: &Sandbox) {
     };
     spec("030-three", "1");
     let config = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
-    s.write(
-        "autopilot.toml",
-        &format!(
-            "{}\n[operations.'export@1']\nkind='external'\nargv=['export-commit']\ninputs.commit={{type='string'}}\n",
-            config.replace(r#"["/usr/bin/git", "rev-parse", "HEAD"]"#, r#"["log-check"]"#)
+    independent_workflow(
+        s,
+        &config.replace(
+            r#"["/usr/bin/git", "rev-parse", "HEAD"]"#,
+            r#"["log-check"]"#,
         ),
-    );
-    s.write(
-        "workflows/fix.toml",
-        r#"version = 1
-inputs = ["spec"]
-[[nodes]]
-id = "impl"
-uses = "spec.author@1"
-inputs.spec = { from = "input.spec" }
-[[nodes]]
-id = "snapshot"
-uses = "git.snapshot@1"
-after = ["impl"]
-[[nodes]]
-id = "verify"
-uses = "git.verify@1"
-inputs.subject = { from = "snapshot.tree" }
-[[nodes]]
-id = "deliver"
-uses = "git.deliver@1"
-inputs.candidate = { from = "verify.commit" }
-[[nodes]]
-id = "export"
-uses = "export@1"
-inputs.commit = { from = "deliver.commit" }
-[outputs]
-base = { from = "deliver.base" }
-commit = { from = "deliver.commit" }
-"#,
     );
     for (name, text) in [
         (
@@ -1383,6 +1354,244 @@ pub(super) fn protected_checkout(s: &Sandbox) {
         assert_eq!(fs::read_to_string(dir.join("local.txt")).unwrap(), "cache");
     }
     assert_eq!(fs::read_to_string(&filtered).unwrap(), edited);
+}
+
+fn independent_workflow(s: &Sandbox, config: &str) {
+    s.write("autopilot.toml", &format!(
+        "{config}\n[operations.'export@1']\nkind='external'\nargv=['export-commit']\ninputs.commit={{type='string'}}\n"
+    ));
+    s.write(
+        "workflows/fix.toml",
+        r#"version = 1
+inputs = ["spec"]
+[[nodes]]
+id = "impl"
+uses = "spec.author@1"
+inputs.spec = { from = "input.spec" }
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["impl"]
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "verify.commit" }
+[[nodes]]
+id = "export"
+uses = "export@1"
+inputs.commit = { from = "deliver.commit" }
+[outputs]
+base = { from = "deliver.base" }
+commit = { from = "deliver.commit" }
+"#,
+    );
+}
+
+// Keep a live observer across a change of membership in the first group.
+pub(super) fn regroup(s: &Sandbox) {
+    setup(s);
+    let project = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
+    independent_workflow(s, &project.replace("every = 4", "every = 2"));
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "alternate delivery"]);
+    s.cli(&["add", "--all"], 0);
+    s.cli(
+        &[
+            "add",
+            "--workflow",
+            "develop",
+            "--input",
+            "prompt=last",
+            "--after",
+            "J2",
+        ],
+        0,
+    );
+    s.cli(&["move", "J3", "--before", "J2"], 0);
+    super::terminal::regroup(s);
+}
+
+// A killed driver can leave a commit pinned before its receipt exists.
+// Only real refs, worktrees and the saved summary can prove recovery and clean.
+pub(super) fn audits(s: &Sandbox) {
+    setup(s);
+    let home = s.home.path();
+    fs::write(home.join("go"), "").unwrap();
+    for id in ["030", "040"] {
+        s.write(
+            &format!("spec/actual/{id}-task.md"),
+            "+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n",
+        );
+    }
+    // Serialize the fixture to kill the driver at the first audit commit.
+    let mut config = fs::read_to_string(s.root.path().join("autopilot.toml"))
+        .unwrap()
+        .replace("maxParallel = 2", "maxParallel = 1")
+        .replace("every = 4", "every = 2")
+        .replace(
+            "workflow = \"audit\"",
+            "workflow = 'security'\n[[milestones]]\nevery = 2\nworkflow = 'architecture'",
+        );
+    config.push_str("\n[operations.'ship@1']\nkind='workflow'\nworkflow='git-delivery'\n");
+    for name in ["security", "architecture"] {
+        config.push_str(&format!(
+            "\n[operations.'{name}@1']\nkind='command'\nargv=['/bin/sh','report','{name}']\n"
+        ));
+        let workflow = format!(
+            r#"version=1
+[[nodes]]
+id="write"
+uses="{name}@1"
+[[nodes]]
+id="ship"
+uses="ship@1"
+after=["write"]
+"#
+        );
+        s.write(&format!("workflows/{name}.toml"), &workflow);
+    }
+    s.write("autopilot.toml", &config);
+    s.write(
+        "report",
+        r#"set -euC
+head=$(/usr/bin/git rev-parse HEAD)
+echo "$1" > "$1-$head.md"
+echo "$1" >> "$HOME/reports"
+if [ ! -f "$HOME/first" ]; then
+    echo first > "$HOME/first"
+    echo crash > "$HOME/crash-commit"
+fi
+"#,
+    );
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "schedule two audits"]);
+    let base = git(s, &["rev-parse", "HEAD"]);
+    let added = s.cli(&["add", "--all"], 0);
+    let id = added["runId"].as_str().unwrap();
+    assert!(s.start(&["run"]).wait_for_exit().code().is_none());
+    let refs = format!("refs/autopilot/{id}");
+    let interrupted = git(
+        s,
+        &[
+            "for-each-ref",
+            "--format=%(objecttype) %(objectname)",
+            &format!("{refs}/M1-1-0"),
+        ],
+    );
+    let commit = interrupted
+        .lines()
+        .find_map(|line| line.strip_prefix("commit "))
+        .unwrap();
+    s.cli(&["resume", "--run", id], 0);
+    let status = &s.cli(&["status", "--run", id], 0)["data"];
+    let result = &status["gitResult"];
+    let head = result["resultSha"].as_str().unwrap();
+    assert_eq!(status["audits"][0]["accepted"]["candidateSha"], commit);
+    assert_eq!(
+        fs::read_to_string(home.join("reports"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    assert_eq!(
+        s.cli(&["history"], 0)["data"]["runs"][0]["state"],
+        "succeeded"
+    );
+    let history = git(
+        s,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            &format!("{base}..{head}"),
+        ],
+    );
+    let order = status["order"].as_array().unwrap();
+    assert_eq!(order.len(), 8);
+    assert_eq!(history.lines().count(), 8);
+    let mut parent = base.as_str();
+    for (index, (entry, sha)) in order.iter().zip(history.lines()).enumerate() {
+        let key = entry.as_str().unwrap();
+        let table = if index % 4 < 2 { "jobs" } else { "audits" };
+        let row = status[table]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["jobId"] == key)
+            .unwrap();
+        let accepted = &row["accepted"];
+        assert_eq!(accepted["baseSha"], parent);
+        assert_eq!(accepted["candidateSha"], sha);
+        assert_eq!(
+            s.cli(&["inspect", key, "--run", id], 0)["data"]["delivery"],
+            *accepted
+        );
+        parent = sha;
+    }
+    assert_eq!(result["baseSha"], base);
+    assert_eq!(result["save"], format!("git branch NAME {head}"));
+    assert_eq!(result["apply"], format!("git merge --ff-only {head}"));
+    let files = git(s, &["diff", "--no-renames", "--name-only", &base, head]);
+    assert_eq!(result["filesChanged"], files.lines().count());
+    git(s, &["merge", "--ff-only", head]);
+    for n in 1..=4 {
+        assert!(s.root.path().join(format!("J{n}.txt")).is_file());
+    }
+    for name in ["security", "architecture"] {
+        let reports = files
+            .lines()
+            .filter(|path| path.starts_with(&format!("{name}-")))
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 2);
+        for path in reports {
+            assert_eq!(
+                fs::read_to_string(s.root.path().join(path)).unwrap(),
+                format!("{name}\n")
+            );
+        }
+    }
+    let owner = order.last().unwrap().as_str().unwrap();
+    let dir = home
+        .join(".local/state/autopilot")
+        .join(id)
+        .join(format!("work/{owner}-0/refs"));
+    let marker = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| fs::read_to_string(path).unwrap() == head)
+        .unwrap();
+    let name = format!(
+        "{refs}/{owner}-0/{}",
+        marker.file_name().unwrap().to_str().unwrap()
+    );
+    git(s, &["update-ref", "-d", &name, head]);
+    assert!(
+        s.cli(&["clean", "--run", id], 2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&name)
+    );
+    fs::remove_file(&marker).unwrap();
+    let remaining = || git(s, &["for-each-ref", "refs/autopilot/"]);
+    let before = remaining();
+    assert_eq!(
+        s.cli(&["clean", "--run", id], 1)["error"]["code"],
+        "storage"
+    );
+    assert_eq!(remaining(), before);
+    fs::write(marker, head).unwrap();
+    git(s, &["update-ref", &name, head, ""]);
+    assert_eq!(
+        s.cli(&["status", "--run", id], 0)["data"]["order"],
+        status["order"]
+    );
+    s.cli(&["clean", "--run", id], 0);
+    assert!(remaining().is_empty());
 }
 
 // SQLite cannot atomically move Git refs. Kill after the real effect but

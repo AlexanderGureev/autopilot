@@ -41,8 +41,8 @@ pub(crate) fn check(
     }
 
     let refs = references(root, id, materials, recovery)?;
-    if let Check::Saved(jobs) = phase {
-        for job in jobs {
+    if let Check::Saved(summary) = phase {
+        for job in summary.tasks() {
             let Some(delivery) = &job.accepted else {
                 continue;
             };

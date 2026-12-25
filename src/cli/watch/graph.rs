@@ -40,11 +40,44 @@ impl Graph {
         let Some(queue) = &plan.queue else {
             return Ok(vec![build(&plan.job_id)]);
         };
-        let jobs = queue.jobs.iter().map(|job| &job.job_id);
-        Ok(jobs
-            .chain(queue.audits.keys())
-            .map(|id| build(id))
-            .collect())
+        // Every later series job has the audit call as a checkout barrier.
+        // The others form the whole prefix, even when priorities cross groups.
+        let mut rows: Vec<_> = queue
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(i, j)| (i, 0, &j.job_id))
+            .collect();
+        if !queue.audits.is_empty() {
+            let series: Vec<_> = queue
+                .jobs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, j)| {
+                    let chain = queue.chains.get(&j.job_id)?;
+                    chain.candidate.as_ref()?;
+                    Some((i, &plan.nodes[&format!("{}/@base", j.job_id)].needs))
+                })
+                .collect();
+            for id in queue.audits.keys() {
+                let mut prefix = series.iter().filter(|(_, needs)| !needs.contains(id));
+                let count = prefix.clone().count();
+                let (position, _) = prefix.next_back().expect("complete audit group");
+                rows.push((*position, count, id));
+            }
+            rows.sort_unstable();
+        }
+        Ok(rows.into_iter().map(|(_, _, id)| build(id)).collect())
+    }
+
+    pub(super) fn job<'a>(
+        &self,
+        status: &'a crate::app::view::Summary,
+    ) -> &'a crate::app::view::Job {
+        status
+            .tasks()
+            .find(|row| row.job_id == self.id)
+            .expect("task in the current plan")
     }
 
     fn build(

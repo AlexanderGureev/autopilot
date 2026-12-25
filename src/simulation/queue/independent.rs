@@ -2,8 +2,8 @@
 // job is the only thing that tells them apart.
 use super::{
     Acceptance, Add, Catalog, Edit, HEAVY, Map, Memory, Names, PROJECT, Session, acceptances,
-    actions, add, answer, audit_range, automatic, blocked, change, criteria, deliveries, develop,
-    drive, empty, ensure, fact, failed, first, group, integrations, inventory, prepare,
+    actions, add, answer, apart, audit_range, automatic, blocked, change, criteria, deliveries,
+    develop, drive, empty, ensure, fact, failed, first, group, integrations, inventory, prepare,
     project_checks, remove, reply, restart, select, send, separately, settle, wait, with_approval,
     workflows,
 };
@@ -14,15 +14,6 @@ use serde_json::{Value, json};
 
 const IMPLEMENT: &str = include_str!("../../development/implement.toml");
 const DEVELOP: &str = include_str!("../../development/develop.toml");
-
-// The same graph without its integration. Whoever reads the candidate gets
-// the commit of the author.
-pub(in crate::simulation) fn apart(graph: &str) -> String {
-    let start = graph.find("[[nodes]]\nid = \"candidate\"").unwrap();
-    let size = graph[start + 1..].find("[[nodes]]").unwrap() + 1;
-    let rest = &graph[start + size..];
-    format!("{}{rest}", &graph[..start]).replace("candidate.commit", "verify.commit")
-}
 
 // The built-in graphs take the limit of repairs from the project.
 fn separate_workflows() -> Map<String> {

@@ -1067,7 +1067,9 @@ impl<H: Host> Operator<'_, H> {
         let compile = |root| {
             let catalog = self.host.catalog()?;
             let plan = catalog.plan(root, &name, &input)?;
-            catalog.check_assignments(&plan)?;
+            catalog
+                .check_assignments(&plan)
+                .map_err(|e| Error::project(e.into()))?;
             plan.inspect_inputs()
         };
         if !start {
@@ -1311,7 +1313,6 @@ impl<H: Host> Operator<'_, H> {
                 ])),
                 other => other,
             })?;
-        catalog.check_assignments(&proposal.plan)?;
         proposal.plan = proposal.plan.inspect_inputs()?;
         let plan = &proposal.plan;
         let after = plan.queue.as_ref().unwrap();

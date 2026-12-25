@@ -886,6 +886,26 @@ pub(super) fn commit(dir: &Sandbox, run: &str) {
     watch.finish(0);
 }
 
+// Only a PTY can show which task Enter opens after the selected job
+// changes generation and an audit moves into its previous row.
+pub(super) fn regroup(dir: &Sandbox) {
+    let mut watch = Terminal::open(dir, &["watch"]);
+    let queue = watch.expect("Start → ap run");
+    assert!(queue.contains("Waits for M1-1"), "{queue}");
+    watch.input.write_all(b"jj\r").unwrap();
+    let graph = watch.expect("Clean up");
+    assert!(graph.contains("020"), "{graph}");
+
+    dir.cli(&["add", "020", "--replace", "--workflow", "fix"], 0);
+    watch.expect("M1-1");
+    watch.input.write_all(b"\r").unwrap();
+    let graph = watch.expect("Clean up");
+    assert!(graph.contains("020") && graph.contains("export"), "{graph}");
+    watch.input.write_all(b"q").unwrap();
+    watch.expect("\x1b[?1049l");
+    watch.finish(0);
+}
+
 pub(super) fn completed_queue(dir: &Sandbox) {
     let mut watch = Terminal::open(dir, &["watch"]);
     let screen = watch.expect("Open");

@@ -29,6 +29,15 @@ fn workflows() -> Map<String> {
     ])
 }
 
+// The same graph without its integration. Whoever reads the candidate gets
+// the commit of the author.
+fn apart(graph: &str) -> String {
+    let start = graph.find("[[nodes]]\nid = \"candidate\"").unwrap();
+    let size = graph[start + 1..].find("[[nodes]]").unwrap() + 1;
+    let rest = &graph[start + size..];
+    format!("{}{rest}", &graph[..start]).replace("candidate.commit", "verify.commit")
+}
+
 fn task(depends: &str, criteria: &str, body: &str) -> String {
     format!("+++\nformat=1\ndepends=[{depends}]\nownerCriteria=[{criteria}]\n+++\n{body}")
 }
@@ -800,7 +809,7 @@ pub(super) fn deliveries(s: &Session, expected: &[&str]) -> Result<(), Message> 
         )
         .into());
     }
-    for row in &summary.jobs {
+    for row in summary.jobs.iter().chain(&summary.audits) {
         let pair = accepted.iter().find(|a| a.job == row.job_id);
         let shown = row.accepted.as_ref();
         ensure(
@@ -1461,7 +1470,13 @@ fn group(s: &Session, audit: &str, jobs: &[&str]) -> Result<(), Message> {
     let expected: Names = jobs.iter().map(|j| j.to_string()).collect();
     let actual = &s.plan.queue.as_ref().unwrap().audits[audit].group;
     let status = json!(s.summary("run", true, s.time()));
-    if *actual != expected || status["audits"][0]["group"] != json!(expected) {
+    if *actual != expected
+        || !status["audits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["jobId"] == audit && a["group"] == json!(expected))
+    {
         return Err(format!("expected {audit} after {expected:?}, got {actual:?}").into());
     }
     let prepare = &s.plan.nodes[&format!("{audit}/@base")];
@@ -1629,9 +1644,11 @@ fn regrouping(seed: u64) -> Result<(), Message> {
 fn shared_boundary(seed: u64) -> Result<(), Message> {
     let project = PROJECT.replace(
         "every = 4",
-        "every = 2\nworkflow = \"audit\"\n[[milestones]]\nevery = 2",
+        "every = 2\nworkflow = \"whole\"\n[[milestones]]\nevery = 2",
     );
-    let c = Catalog::read(&project, &workflows())?;
+    let mut files = workflows();
+    files.insert("whole".into(), "version=1\n[[nodes]]\nid='read'\nuses='project.report@1'\ninputs.topic={value='whole repository'}".into());
+    let c = Catalog::read(&project, &files)?;
     let mut s = begin(&c, add(&["009a", "010", "abcd0001"]))?;
     drive(&mut s, seed, |s, a, p| {
         Some(if p == Execute {
@@ -1762,6 +1779,157 @@ fn assignments(seed: u64) -> Result<(), Message> {
     )
 }
 
+// Two ready authors on the same head. Keep the first export open across
+// the second acceptance, then fail it and recover from the journal.
+fn audit_delivery(seed: u64, first: &str, last: &str) -> Result<(), Message> {
+    let project = PROJECT
+        .replace("maxParallel = 2", "maxParallel = 4")
+        .replace("every = 4", "every = 2")
+        + "\n[[milestones]]\nevery=2\nworkflow='audit'\n[operations.'ship@1']\nkind='workflow'\nworkflow='git-delivery'";
+    let mut files = workflows();
+    files.get_mut("audit").unwrap().push_str(
+        r#"
+[[nodes]]
+id="ship"
+uses="ship@1"
+after=["audit"]
+[[nodes]]
+id="export"
+uses="project.audit@1"
+inputs.commit={from="ship.commit"}
+"#,
+    );
+    files.insert(
+        "patch".into(),
+        apart(include_str!("../development/develop.toml")),
+    );
+    let c = Catalog::read(&project, &files)?;
+    let mut s = begin(&c, add(&["009a", "010"]))?;
+    for job in ["J1", "J2"] {
+        prepare(&mut s, job, None)?;
+    }
+    for id in [first, last] {
+        prepare(&mut s, id, Some(Author))?;
+    }
+    let running = actions(&s, Author)
+        .into_iter()
+        .filter(|a| a.job_id == first || a.job_id == last)
+        .cloned()
+        .collect::<Vec<_>>();
+    ensure(running.len() == 2, "expected parallel audit authors")?;
+    for a in &running {
+        audit_range(&s, a, "J1", "J2")?;
+        ensure(
+            a.work.as_ref().unwrap().base == a.inputs["commit"].value,
+            "audit started on another head",
+        )?;
+    }
+
+    for addition in [
+        develop("third"),
+        develop("fourth"),
+        Add {
+            workflow: Some("patch".into()),
+            ..develop("apart")
+        },
+    ] {
+        select(&mut s, &c, addition)?;
+    }
+    send(&mut s, Event::Wake)?;
+    prepare(&mut s, "J5", None)?;
+    separately(&s, &["J5"])?;
+    for a in &running {
+        ensure(
+            s.state.latest(&a.node_id) == Some(a),
+            "queue edit replaced an active audit",
+        )?;
+    }
+    prepare(&mut s, first, Some(Integrate))?;
+    prepare(&mut s, last, None)?;
+    deliveries(&s, &["J1", "J2"])?;
+    prepare(&mut s, first, Some(Execute))?;
+    prepare(&mut s, last, None)?;
+    let order = ["J1", "J2", first, last];
+    deliveries(&s, &order)?;
+    let export = format!("{first}/export");
+    let action = s.state.latest(&export).ok_or("missing export")?.clone();
+    finish(&mut s, &action, failed())?;
+    settle(&mut s, seed)?;
+    restart(&mut s)?;
+    deliveries(&s, &order)?;
+    let blockers = wait(&s, "J3/@base");
+    ensure(
+        !s.state.issued("J3")
+            && !s.state.issued("J4")
+            && blockers
+                .as_array()
+                .is_some_and(|w| w.len() == 1 && w[0]["nodeId"] == first)
+            && matches!(s.state.status(last), Some(Status::Succeeded { .. })),
+        &format!("INV-028: expected only {first} to hold the next group, got {blockers}"),
+    )?;
+    answer(&mut s, Answer::Approve)?;
+    prepare(&mut s, first, None)?;
+    deliveries(&s, &order)?;
+    let head = acceptances(&s)?.last().unwrap().commit;
+    for job in ["J3", "J4"] {
+        let checkout = s
+            .state
+            .latest(&format!("{job}/@base"))
+            .ok_or("next group not started")?;
+        ensure(
+            checkout.work.as_ref().unwrap().base == head,
+            "INV-028: next checkout lost the last audit",
+        )?;
+    }
+    for phase in [Integrate, CheckTarget] {
+        ensure(
+            actions(&s, phase)
+                .iter()
+                .filter(|a| a.job_id == first || a.job_id == last)
+                .map(|a| a.job_id.as_str())
+                .eq([first, last]),
+            "INV-028: repeated audit delivery",
+        )?;
+    }
+    prepare(&mut s, "J3", None)?;
+    prepare(&mut s, "J4", None)?;
+    settle(&mut s, seed)?;
+    for id in ["M1-2", "M2-2"] {
+        group(&s, id, &["J3", "J4"])?;
+        audit_range(
+            &s,
+            s.state.latest(&format!("{id}/audit")).unwrap(),
+            "J3",
+            "J4",
+        )?;
+    }
+    ensure(
+        s.exit_code() == 0 && acceptances(&s)?.len() == 9,
+        "audit series incomplete",
+    )
+}
+
+fn overlapping_audits() -> Result<(), Message> {
+    let project = format!(
+        "{PROJECT}\n[[milestones]]\nevery=2\nworkflow='audit'\n[operations.'ship@1']\nkind='workflow'\nworkflow='git-delivery'"
+    );
+    let mut files = workflows();
+    files
+        .get_mut("audit")
+        .unwrap()
+        .push_str("\n[[nodes]]\nid='ship'\nuses='ship@1'\nafter=['audit']");
+    let c = Catalog::read(&project, &files)?;
+    let mut s = begin(&c, add(&["009a", "010", "012", "abcd0001"]))?;
+    for id in ["J1", "J2", "M2-1", "J3", "J4", "M1-1", "M2-2"] {
+        prepare(&mut s, id, None)?;
+    }
+    deliveries(&s, &["J1", "J2", "M2-1", "J3", "J4", "M1-1", "M2-2"])?;
+    group(&s, "M1-1", &["J1", "J2", "J3", "J4"])?;
+    group(&s, "M2-2", &["J3", "J4"])?;
+    audit_range(&s, s.state.latest("M1-1/audit").unwrap(), "J1", "J4")?;
+    audit_range(&s, s.state.latest("M2-2/audit").unwrap(), "J3", "J4")
+}
+
 fn audit_cycles() -> Result<(), Message> {
     let project = format!(
         "{PROJECT}\n[operations.'write@1']\nkind='external'\nargv=['write']\noutputs.text={{type='string'}}"
@@ -1798,11 +1966,10 @@ after=["{author}1"]
     let graph = audit.clone();
     let c = Catalog::read(&project, &files)?;
     let mut s = empty(&c);
-    select(&mut s, &c, add(&["009a", "010", "012"]))?;
     let before = s.history.clone();
     ensure(
-        select(&mut s, &c, add(&["abcd0001"]))
-            .is_err_and(|e| e.english().contains("cyclic") && e.english().contains("M1-1"))
+        select(&mut s, &c, add(&["009a"]))
+            .is_err_and(|e| e.english().contains("cyclic") && e.english().contains("audit"))
             && s.history == before,
         "accepted a cycle through the new audit checks",
     )?;
@@ -1831,6 +1998,9 @@ after=["{author}1"]
 
 pub(super) fn barriers(seed: u64) -> Result<Session, Message> {
     audit_cycles()?;
+    audit_delivery(seed, "M1-1", "M2-1")?;
+    audit_delivery(seed, "M2-1", "M1-1")?;
+    overlapping_audits()?;
     regrouping(seed)?;
     shared_boundary(seed)?;
     assignments(seed)?;
