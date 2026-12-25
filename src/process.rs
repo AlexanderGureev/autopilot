@@ -371,9 +371,8 @@ impl Running {
             let mut file = file.try_clone()?;
             let marks = marks.clone();
             Ok(move |bytes: &[u8]| {
-                file.write_all(bytes)?;
                 marks::received(&marks, stream, bytes.len());
-                Ok(())
+                file.write_all(bytes)
             })
         };
         let program = self.group.program.as_mut().unwrap();

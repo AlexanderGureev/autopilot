@@ -214,7 +214,10 @@ if (mkdir "leader") {
     fs::copy(&original, &marks).unwrap();
     let prefix = fs::read(&marks).unwrap();
     dir.write("grow", "");
-    until(|| original.metadata().unwrap().len() >= prefix.len() as u64 + 32);
+    until(|| {
+        original.metadata().unwrap().len() >= prefix.len() as u64 + 32
+            && fs::read_to_string(folder.join("stdout")).is_ok_and(|s| s.ends_with("partial\n"))
+    });
     let bytes = fs::read(&original).unwrap();
     fs::write(&marks, &bytes[..prefix.len() + 16]).unwrap();
     let unmarked = status();
@@ -242,6 +245,24 @@ if (mkdir "leader") {
         }
         assert_eq!(row["kind"], "gap");
     }
+    // A mark precedes its bytes. While they are on their way, the output ends
+    // before them and nothing is lost or damaged.
+    let last = &bytes[bytes.len() - 32..];
+    let field = |i: usize| u64::from_le_bytes(last[i * 8..][..8].try_into().unwrap());
+    let next = [field(0), field(1) + 7, field(2), 7 << 1].map(u64::to_le_bytes);
+    fs::write(&marks, [&bytes, next.as_flattened()].concat()).unwrap();
+    let coming = status();
+    let row = coming["executors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["attemptId"] == key)
+        .unwrap();
+    assert_eq!(row["lastActivity"]["time"], field(0));
+    assert_eq!(row["lastOutputAt"], field(0));
+    let info = detail_for(row);
+    assert_eq!(info["data"]["lastActivity"]["line"], "partial");
+    assert!(info["data"].get("gap").is_none(), "{info}");
     fs::write(&marks, &bytes).unwrap();
     dir.write("release", "");
     until(|| status()["counts"]["active"] == 1);

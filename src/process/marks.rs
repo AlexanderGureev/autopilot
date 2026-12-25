@@ -1,6 +1,7 @@
 // The two drain workers share only this writer. A record publishes the
-// complete byte ranges available in both files after one read from a pipe.
-// Readers only consume complete records, without locking the writer.
+// complete byte ranges of both files after one read from a pipe. It precedes
+// its bytes, so output without a record has no known time at all. Readers only
+// consume complete records, without locking the writer.
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -47,6 +48,7 @@ impl Writer {
     }
 }
 
+// Call before the bytes themselves are written.
 pub(super) fn received(writer: &Shared, index: usize, n: usize) {
     let mut guard = writer.lock().unwrap();
     if let Some(w) = guard.as_mut()
@@ -97,24 +99,38 @@ impl Snapshot {
         Ok([field(&buf, 0), field(&buf, 8)])
     }
 
-    fn start(&self, range: Range, offsets: [u64; 2]) -> io::Result<u64> {
+    // How many records lie within these bounds. Both ends only grow.
+    fn within(&self, bounds: [u64; 2]) -> io::Result<u64> {
+        let mut low = 0;
         let mut high = self.size / SIZE as u64;
+        while low < high {
+            let i = (low + high) / 2;
+            let ends = self.ends(i)?;
+            if ends[0] <= bounds[0] && ends[1] <= bounds[1] {
+                low = i + 1;
+            } else {
+                high = i;
+            }
+        }
+        Ok(low)
+    }
+
+    // The bytes of the last records may still be on their way. Leave these
+    // records and everything after them to the next snapshot.
+    pub fn settle(&mut self, sizes: &mut [u64; 2]) -> io::Result<()> {
+        let n = self.within(*sizes)?;
+        if n < self.size / SIZE as u64 {
+            *sizes = if n == 0 { [0; 2] } else { self.ends(n - 1)? };
+            self.size = n * SIZE as u64;
+        }
+        Ok(())
+    }
+
+    fn start(&self, range: Range, offsets: [u64; 2]) -> io::Result<u64> {
         match range {
             Range::All => Ok(0),
-            Range::Window => Ok(high.saturating_sub(MARKS_PER_READ)),
-            Range::Tail(_) => {
-                let mut low = 0;
-                while low < high {
-                    let i = (low + high) / 2;
-                    let ends = self.ends(i)?;
-                    if ends[0] <= offsets[0] && ends[1] <= offsets[1] {
-                        low = i + 1;
-                    } else {
-                        high = i;
-                    }
-                }
-                Ok(low.saturating_sub(1))
-            }
+            Range::Window => Ok((self.size / SIZE as u64).saturating_sub(MARKS_PER_READ)),
+            Range::Tail(_) => Ok(self.within(offsets)?.saturating_sub(1)),
         }
     }
 }

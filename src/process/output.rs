@@ -221,7 +221,21 @@ impl Reader {
         batch: &mut Batch,
     ) -> io::Result<Cut> {
         let dir = files::attempt(path)?;
-        let marks = match super::marks::Snapshot::open(&dir) {
+        // A mark precedes its bytes. Marks opened after the files cover
+        // everything that is already there.
+        let opened =
+            ["stdout", "stderr"].map(|name| (name, crate::app::receipt::regular(&dir, name)));
+        let mut sizes = opened
+            .each_ref()
+            .map(|(_, file)| file.as_ref().map_or(0, |(_, meta)| meta.len()));
+        let complete = opened.iter().all(|(_, file)| file.is_ok());
+        let marks = super::marks::Snapshot::open(&dir).and_then(|mut marks| {
+            if complete && !done {
+                marks.settle(&mut sizes)?;
+            }
+            Ok(marks)
+        });
+        let marks = match marks {
             Ok(file) => Some(file),
             Err(e) => {
                 batch.gap = Some(msg!(
@@ -234,12 +248,12 @@ impl Reader {
         let mut cut = Cut {
             done,
             files: [None, None],
-            sizes: [0, 0],
+            sizes,
             marks,
         };
 
-        for (i, name) in ["stdout", "stderr"].into_iter().enumerate() {
-            let (file, meta) = match crate::app::receipt::regular(&dir, name) {
+        for (i, (name, opened)) in opened.into_iter().enumerate() {
+            let (file, meta) = match opened {
                 Ok(pair) => pair,
                 Err(e) => {
                     batch.error = Some(Message::joined(" · ", [name.into(), e.into()]));
@@ -247,11 +261,12 @@ impl Reader {
                     continue;
                 }
             };
-            let size = meta.len();
-            cut.sizes[i] = size;
+            let size = sizes[i];
             let stream = &mut self.streams[i];
             let id = (meta.dev(), meta.ino());
-            if stream.cursor.identity.is_some_and(|old| old != id) || size < stream.cursor.offset {
+            if stream.cursor.identity.is_some_and(|old| old != id)
+                || meta.len() < stream.cursor.offset
+            {
                 batch.gap = Some(if stream.cursor.identity == Some(id) {
                     msg!("{name} was truncated · skipped to byte {size}", name, size)
                 } else {
