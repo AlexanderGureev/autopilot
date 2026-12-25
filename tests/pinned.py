@@ -52,26 +52,8 @@ def variant(root, cli, version):
     assert text.count("order: self.accepted(),") == 1
     view.write_text(text.replace("order: self.accepted(),",
         "order: queue.map_or_else(Vec::new, |q| q.jobs.iter().map(|j| j.job_id.clone()).collect()),"))
-    # Replace the receiver of each system only in the alternate build. Wait for
-    # it longer, so that a slow machine is not taken for a slow receiver.
-    notify = source / "src/notify.rs"
-    text = notify.read_text()
-    for receiver in ('Command::new("/usr/bin/osascript")', "Command::new(PROGRAM)"):
-        assert text.count(receiver) == 1
-        text = text.replace(receiver, 'Command::new(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("receiver"))')
-    notify.write_text(text)
-    limits = source / "src/app/notifications.rs"
-    text = limits.read_text()
-    assert text.count("SEND_LIMIT: Duration = Duration::from_secs(2);") == 1
-    limits.write_text(text.replace("Duration::from_secs(2);", "Duration::from_secs(8);", 1))
-    launcher = source / "src/process.rs"
-    body = launcher.read_text()
-    start = body.index("        let mut go =", body.index("pub(crate) fn launch("))
-    launcher.write_text(body[:start] + """
-        let trace = PathBuf::from(std::env::var_os("HOME").unwrap()).join("launcher");
-        writeln!(File::options().append(true).create(true).open(trace)?, "{}", env!("CARGO_PKG_VERSION"))?;
-""" + body[start:])
-    subprocess.run(["/usr/bin/nice", "-n", "19", os.environ["CARGO"], "build", "--offline", "--locked", "--bin", "ap-fixture",
+    subprocess.run(["/usr/bin/nice", "-n", "19", os.environ["CARGO"], "build", "--offline", "--locked",
+                    "--features", "pinned-fixture", "--bin", "ap-fixture",
                     "--target-dir", cli.parent.parent], cwd=source, check=True)
     return cli.with_name("ap-fixture")
 

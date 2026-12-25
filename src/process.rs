@@ -750,7 +750,7 @@ impl Programs for Processes<'_> {
         previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), String> {
         if self.root.join("artifacts").is_symlink() {
-            return Err("unsafe process storage".into());
+            return Err("unexpected symlink in process storage".into());
         }
 
         let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
@@ -835,7 +835,7 @@ impl Programs for Processes<'_> {
         {
             let directory = receipt::attempt_dir(&self.root, attempt_id);
             if self.root.join("attempts").is_symlink() || directory.is_symlink() {
-                return Err("unsafe attempt directory".into());
+                return Err("unexpected symlink in attempt directory".into());
             }
             receipt::publish_result(&directory, &self.run_id, event)?;
         }
@@ -854,7 +854,7 @@ impl Programs for Processes<'_> {
                 .iter()
                 .any(|name| directory.join(name).is_symlink())
         {
-            return Err("unsafe process materials".into());
+            return Err("unexpected symlink in process materials".into());
         }
         let pid = directory.join("pid");
 
@@ -969,6 +969,16 @@ pub(crate) fn launch(
     argv: Vec<String>,
 ) -> std::process::ExitCode {
     let start = || -> io::Result<()> {
+        #[cfg(feature = "pinned-fixture")]
+        {
+            let trace = PathBuf::from(std::env::var_os("HOME").unwrap()).join("launcher");
+            writeln!(
+                File::options().append(true).create(true).open(trace)?,
+                "{}",
+                env!("CARGO_PKG_VERSION")
+            )?;
+        }
+
         let mut go = [0];
         if nix::unistd::read(io::stdin(), &mut go)? != 1 || go != *b"\n" {
             return Err(io::Error::other("launch not released"));

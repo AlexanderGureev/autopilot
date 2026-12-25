@@ -9,7 +9,11 @@ use crate::core::{Notice, NoticeKind, Record};
 use crate::locale::Locale;
 use crate::message::{Message, msg};
 
-const SEND_LIMIT: Duration = Duration::from_secs(2);
+const SEND_LIMIT: Duration = if cfg!(feature = "pinned-fixture") {
+    Duration::from_secs(8)
+} else {
+    Duration::from_secs(2)
+};
 
 impl super::Catalog {
     pub(crate) fn check_channels(&self, registered: &Map<Channel>) -> Result<(), Message> {

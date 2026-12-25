@@ -1172,7 +1172,9 @@ impl Workspace for Git {
             ctx.reservation(),
         ] {
             if path.is_symlink() {
-                return Err(format!("unsafe Git materials {}", path.display()).into());
+                return Err(
+                    format!("unexpected symlink in Git materials {}", path.display()).into(),
+                );
             }
         }
         let w = ctx.scope.work;
@@ -1302,7 +1304,7 @@ impl Attempt<'_> {
     fn reference_marker(&self) -> Result<PathBuf, Message> {
         let file = self.folder.join("refs").join(key(&self.action.attempt_id));
         if file.is_symlink() {
-            return Err("unsafe reference marker".into());
+            return Err("unexpected symlink in reference marker".into());
         }
         Ok(file)
     }

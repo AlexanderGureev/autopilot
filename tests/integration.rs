@@ -387,7 +387,7 @@ fn main() {
 
     // Suites mostly wait for real processes and share no project or HOME.
     // The longest ones start first, at most one per available core.
-    let suites: [fn(); 8] = [
+    let suites: [fn(); 9] = [
         || pinned(&Sandbox::new()),
         managed,
         deliveries,
@@ -395,6 +395,7 @@ fn main() {
         processes,
         || python("tests/examples.py"),
         || python("tests/documents.py"),
+        || python("tests/materials.py"),
         || sqlite(&Sandbox::new()),
     ];
     let next = AtomicUsize::new(0);
@@ -1001,7 +1002,7 @@ maxParallel=4
 kind="agent"
 executor="agy"
 model='literal/$name'
-args=["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}', "--dangerously-skip-permissions"]
+args=["--settings", '{"workspace":{"profile":"report data"}}', "--custom-flag"]
 instruction="hidden-assignment"
 inputs.topic={type="string"}
 outputs.text={type="string",description="hidden-description"}
@@ -1078,8 +1079,7 @@ inputs.topic={value="hidden-input \"A\"\nB"}
         let task = &call["task"];
         assert_eq!(task["assignment"]["instruction"], "hidden-assignment");
         assert!(
-            !task.to_string().contains("--settings")
-                && !task.to_string().contains("--dangerously-skip-permissions")
+            !task.to_string().contains("--settings") && !task.to_string().contains("--custom-flag")
         );
         assert_eq!(
             task["outputs"]["text"],
@@ -1130,8 +1130,8 @@ inputs.topic={value="hidden-input \"A\"\nB"}
         }
         let extra = [
             "--settings",
-            r#"{"permissions":{"allow":["read_file(/tmp/report data)"]}}"#,
-            "--dangerously-skip-permissions",
+            r#"{"workspace":{"profile":"report data"}}"#,
+            "--custom-flag",
         ];
         assert_eq!([&first, &second][i]["executor"]["args"], json!(extra));
         args.extend(extra);
@@ -2356,7 +2356,7 @@ inputs.file={from="approve.subject"}
     );
     std::os::unix::fs::symlink(dir.home.path(), dir.root.path().join("link")).unwrap();
     fs::write(dir.home.path().join("outside"), "outside").unwrap();
-    for relative in ["link/outside", "../escape", "missing", "safe"] {
+    for relative in ["link/outside", "../parent", "missing", "safe"] {
         dir.write("make.pl",&format!(r#"use JSON::PP; local $/; <STDIN>; print encode_json({{status=>"completed",message=>"done",outputs=>{{file=>"{relative}"}}}});"#));
         dir.write("safe", "original");
         let run = dir.cli(

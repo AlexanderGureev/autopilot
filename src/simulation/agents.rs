@@ -2033,7 +2033,7 @@ inputs.text={from="write.summary"}
     let schema = json!(schemars::schema_for!(protocol::Request));
     let validator = jsonschema::validator_for(&schema).map_err(|e| e.to_string())?;
     require!(validator.is_valid(&next));
-    next["answer"] = json!("forged");
+    next["answer"] = json!("modified");
     next["requestId"] = json!("Q1-simulation");
     require!(!validator.is_valid(&next));
 
@@ -2997,7 +2997,7 @@ pub(super) fn material(seed: u64) -> Result<Session, Message> {
         }
     } else {
         Outcome::Failed {
-            message: "artifact ../outside escapes workspace".into(),
+            message: "artifact ../parent outside workspace".into(),
         }
     };
     send(

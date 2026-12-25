@@ -24,7 +24,7 @@ fn catalog(project: &str, body: &str, extra: &[(&str, &str)]) -> Result<Catalog,
 }
 fn rejects(c: &Catalog, parts: &[&str]) -> Result<(), Message> {
     let mut s = empty(c);
-    let err = select(&mut s, c, manual()).expect_err("unsafe chain accepted");
+    let err = select(&mut s, c, manual()).expect_err("invalid chain accepted");
     ensure(
         s.history.is_empty() && parts.iter().all(|word| err.english().contains(word)),
         &format!("expected {parts:?} in {}", err.english()),

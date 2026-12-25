@@ -35,6 +35,16 @@ pub(crate) fn desktop(
     }
 
     let mut command;
+    #[cfg(feature = "pinned-fixture")]
+    {
+        command = Command::new(
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("receiver"),
+        );
+        if cfg!(target_os = "macos") {
+            command.env_clear();
+        }
+    }
+    #[cfg(not(feature = "pinned-fixture"))]
     if cfg!(target_os = "macos") {
         command = Command::new("/usr/bin/osascript");
         command.env_clear().args([

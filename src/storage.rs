@@ -387,7 +387,10 @@ fn check_materials(db: &Connection, index: &[Entry]) -> Result<(), Message> {
         };
 
         if !item.file_type().map_err(error)?.is_dir() {
-            return Err(error(format!("unsafe materials {}", item.path().display())));
+            return Err(error(format!(
+                "invalid materials directory {}",
+                item.path().display()
+            )));
         }
 
         // Publication or cleanup may have raced the original index snapshot.
@@ -418,7 +421,10 @@ fn file(path: &Path, new: bool) -> Result<File, Message> {
         .map_err(error)?;
     let metadata = f.metadata().map_err(error)?;
     if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(error(format!("unsafe file {}", path.display())));
+        return Err(error(format!(
+            "unexpected link or non-regular file {}",
+            path.display()
+        )));
     }
     Ok(f)
 }
@@ -463,7 +469,10 @@ fn acquire_at(
             }
         })?;
         if !meta.is_dir() {
-            return Err(error(format!("unsafe materials {}", path.display())));
+            return Err(error(format!(
+                "invalid materials directory {}",
+                path.display()
+            )));
         }
         materials.paths.push((path, meta));
     }

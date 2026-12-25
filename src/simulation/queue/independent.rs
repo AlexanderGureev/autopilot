@@ -197,7 +197,7 @@ pub(in crate::simulation) fn graphs() -> Result<(), Message> {
         let c = project(&extra)?;
         let mut s = empty(&c);
         let error = select(&mut s, &c, with("fix-heavy", add(&["010"])))
-            .expect_err("unsafe independent delivery accepted")
+            .expect_err("invalid independent delivery accepted")
             .english();
         ensure(
             s.history.is_empty() && words.iter().all(|w| error.contains(w)),

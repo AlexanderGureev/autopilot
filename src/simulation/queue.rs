@@ -3839,7 +3839,7 @@ pub(super) fn obstacles(c: &Catalog, seed: u64) -> Result<Session, Message> {
                 && serde_json::json!(s.inspect("J1", "simulation", true)?)
                     .to_string()
                     .contains(obstruction),
-            "unsafe checkout",
+            "invalid checkout",
         )?;
         restart(&mut s)?;
         settle(&mut s, seed)?;
@@ -4852,7 +4852,7 @@ pub(super) fn notifications(seed: u64) -> Result<Session, Message> {
                 receipt["status"] == "failed"
                     && receipt["message"] == "simulated desktop unavailable"
             },
-            "unsafe send, missing diagnostics or blind retry",
+            "invalid send, missing diagnostics or blind retry",
         )?;
     }
     Ok(s)

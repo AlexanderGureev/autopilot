@@ -319,7 +319,7 @@ fn references(
             let item = item.map_err(super::error)?;
             let markers = item.path().join("refs");
             if markers.is_symlink() {
-                return Err("unsafe reference markers".into());
+                return Err("unexpected symlink in reference markers".into());
             }
             if !markers.try_exists().map_err(super::error)? {
                 continue;

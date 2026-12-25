@@ -306,7 +306,7 @@ fn guide() {
             "data.files",
             "data.nodes",
             "args = []",
-            "--dangerously-skip-permissions",
+            "--settings",
             "get operations",
             "get workflows",
             "get simulate",

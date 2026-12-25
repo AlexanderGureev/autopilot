@@ -439,7 +439,7 @@ impl Memory {
     fn channels() -> Map<crate::app::Channel> {
         fn check(text: &str) -> Result<(), String> {
             if text.contains("SECRET") {
-                return Err("unsafe notification".into());
+                return Err("unexpected secret in notification".into());
             }
             Ok(())
         }

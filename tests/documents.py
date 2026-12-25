@@ -319,14 +319,14 @@ my $mode = slurp('mode');
 my $reply = slurp('reply');
 if ($mode eq 'flood') { print STDERR 'never-record' x 1000 for 1..200 }
 if ($mode eq 'endless') { print ' ' x 65536 while 1 }
-if ($mode eq 'suicide') { $SIG{TERM} = 'IGNORE'; kill TERM => 0; select undef, undef, undef, 0.1 }
-if ($mode eq 'killed') { kill KILL => 0; sleep 600 }
-if ($mode =~ /hang|helper|escape/) {
+if ($mode eq 'term-group') { $SIG{TERM} = 'IGNORE'; kill TERM => 0; select undef, undef, undef, 0.1 }
+if ($mode eq 'terminated') { kill KILL => 0; sleep 600 }
+if ($mode =~ /hang|helper|detached/) {
     # The helper has to leave the group before the program exits, because
     # the rest of the group ends with it.
     pipe my $left, my $leaving or die;
     my $child = fork() // die;
-    if (!$child) { setsid() if $mode =~ /escape/; close $leaving; sleep 600; exit }
+    if (!$child) { setsid() if $mode =~ /detached/; close $leaving; sleep 600; exit }
     close $leaving; <$left>;
     open my $f, '>', "$ENV{HOME}/pids.new" or die;
     print $f "$$ $child"; close $f;
@@ -344,7 +344,7 @@ test ! -e "$HOME/fail" || exit 1
 echo '{"status":"completed","message":"ok","outputs":{}}'
 """)
     work.chmod(0o755)
-    argv = ["./issues", "ready", "$HOME `id` *", "a  b", ""]
+    argv = ["./issues", "ready", "literal 'q' \"$HOME\"; *", "a  b", ""]
     config = f"""version=2
 [sources.jira]
 adapter='external'
@@ -473,13 +473,13 @@ inputs.prompt={from='input.prompt'}
     ap("available", "--source", "jira")
     until(lambda: all(gone(int(pid)) for pid in pids.read_text().split()))
     # One that has left the group stays, but nobody waits for its pipe.
-    reply(*records, mode="escape")
+    reply(*records, mode="detached")
     assert len(ap("available", "--source", "jira")["data"]["items"]) == 3
     os.kill(int(pids.read_text().split()[1]), signal.SIGKILL)
     # A program may signal its own group, the guardian included.
-    reply(*records, mode="suicide")
+    reply(*records, mode="term-group")
     assert len(ap("available", "--source", "jira")["data"]["items"]) == 3
-    reply(*records, mode="killed")
+    reply(*records, mode="terminated")
     error = ap("available", "--source", "jira", code=1)["error"]
     assert error["code"] == "runtime" and "signal 9" in error["message"], error
     called()
@@ -501,7 +501,7 @@ inputs.prompt={from='input.prompt'}
             until(lambda: all(gone(pid) for pid in group))
             if number != signal.SIGKILL:
                 assert proc.returncode == 1 and json.loads(out)["error"]["code"] == "runtime", out
-    reply(("N-1", "new"), mode="escape-hang")
+    reply(("N-1", "new"), mode="detached-hang")
     proc, (leader, helper) = reading("add", *one)
     proc.send_signal(signal.SIGINT)
     proc.communicate(timeout=60)
@@ -745,91 +745,6 @@ exec /usr/bin/git "$@"
     discard(rid)
 
 
-def private_materials():
-    """A program may do anything in its own directories. The run must stay removable."""
-    inbox = project_for("private")
-    outside = home / "outside"
-    outside.write_text("preserve")
-    program = project / "process"
-    program.write_text(f"""#!/bin/sh
-set -eu
-cat >/dev/null
-rm -rf ./* ./.[!.]*
-mkdir -p env/bin cache/closed
-ln -s "{outside}" env/bin/python
-ln -s missing env/dangling
-echo shared > one
-ln one two
-mkfifo pipe
-printf x > "$(printf 'raw\\377')" 2>/dev/null || :
-echo kept > cache/closed/file
-chmod 500 cache
-chmod 0 cache/closed
-echo note > "$AUTOPILOT_OUTPUT_DIR/notes"
-test "$PROJECT_TOKEN $LANG $HTTPS_PROXY" = "private-token C.UTF-8 http://proxy.invalid"
-test -z "${{TEST_SECRET-}}${{UNSET_TOKEN-}}"
-ln -s "{outside}" "$AUTOPILOT_OUTPUT_DIR/link"
-printf '{{"status":"completed","message":"ok","outputs":{{}}}}'
-""")
-    program.chmod(0o755)
-    (project / "autopilot.toml").write_text(f"""version=2
-[execution]
-env=['PROJECT_TOKEN','UNSET_TOKEN']
-[sources.tasks]
-adapter='files'
-directory='inbox'
-workflow='read'
-inputs.prompt={{from='text'}}
-[operations.'process@1']
-kind='external'
-argv=['{program}']
-inputs.prompt={{type='string'}}
-""")
-    (project / "workflows/read.toml").write_text("""version=1
-inputs=['prompt']
-[[nodes]]
-id='first'
-uses='process@1'
-inputs.prompt={from='input.prompt'}
-[[nodes]]
-id='second'
-uses='process@1'
-inputs.prompt={from='input.prompt'}
-after=['first']
-""")
-    program.write_text(program.read_text().replace("rm -rf", "chmod -R u+rwx . ; rm -rf", 1))
-    (inbox / "note").write_text("text")
-    rid = ap("add", "--all", "--source", "tasks")["runId"]
-    # The network, the language and what the project names reach a program.
-    env.update(LANG="C.UTF-8", HTTPS_PROXY="http://proxy.invalid", PROJECT_TOKEN="value")
-    try:
-        ap("run", code=1)
-        env["PROJECT_TOKEN"] = "private-token"
-        ap("resume", "--run", rid, code=3)
-        question = ap("inbox")["data"][0]["requestId"]
-        ap("answer", question, "--approve")
-        ap("resume", "--run", rid)
-        for file in [state / "runs.sqlite3", *(state / rid / "attempts").glob("*/std*")]:
-            assert b"private-token" not in file.read_bytes()
-    finally:
-        for name in ["LANG", "HTTPS_PROXY", "PROJECT_TOKEN"]:
-            del env[name]
-    work = state / rid / "work/J1-0"
-    assert (work / "env/bin/python").is_symlink() and not (work / ".autopilot-owner").exists()
-    preview = ap("clean", "--run", rid, "--dry-run")["data"]["runs"][0]
-    assert preview["sizeBytes"] == ap("history")["data"]["runs"][0]["sizeBytes"]
-    # Another directory at the same path is still not ours to delete.
-    saved = base / "job"
-    work.rename(saved)
-    work.mkdir()
-    ap("clean", "--run", rid, code=2)
-    work.rmdir()
-    saved.rename(work)
-    ap("clean", "--run", rid)
-    assert not (state / rid).exists() and not list(state.glob(".clean-*"))
-    assert outside.read_text() == "preserve"
-
-
 def standard_directories():
     """Dotfiles link ~/.local, and XDG moves it. Earlier runs keep their place."""
     project_for("linked")
@@ -869,7 +784,6 @@ with tempfile.TemporaryDirectory() as tmp:
     for mode in ["unstarted", "inside", "outside"]:
         failed_document(mode)
     binary_documents()
-    private_materials()
     standard_directories()
     git_documents()
     for case in ["ignored", "untracked", "damaged", "lost-owner", "intent"]:

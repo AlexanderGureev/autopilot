@@ -13,6 +13,9 @@ name = "autopilot"
 path = "src/main.rs"
 test = false
 
+[features]
+pinned-fixture = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "unbounded_depth"] }
