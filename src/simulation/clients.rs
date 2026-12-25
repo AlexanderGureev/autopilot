@@ -46,6 +46,15 @@ impl<'a> Client<'a> {
     }
 
     fn change(&self, observed: Option<(&str, usize)>, change: Change) -> Result<Reply, Error> {
+        self.targeted(Some(ID.into()), observed, change)
+    }
+
+    fn targeted(
+        &self,
+        run: Option<String>,
+        observed: Option<(&str, usize)>,
+        change: Change,
+    ) -> Result<Reply, Error> {
         let mut run_id = None;
         let outbox = matches!(change, Change::Retry { .. }).then(crate::app::Outbox::default);
         let mut operator = Operator {
@@ -55,10 +64,7 @@ impl<'a> Client<'a> {
             outbox: outbox.as_ref(),
         };
         operator.execute(
-            Request::Change {
-                run: Some(ID.into()),
-                change,
-            },
+            Request::Change { run, change },
             |_, _| crate::app::Monitor::Batch,
             || {},
         )
@@ -228,10 +234,21 @@ pub(super) fn answers(session: &Session) -> Result<Memory, Message> {
         return Err("live resume did not return a snapshot".into());
     };
     super::public("resume", snapshot)?;
-    let Reply::Report(4, report) = owner.change(None, Change::Abandon)? else {
+    let Reply::Snapshot(report) = owner.change(None, Change::Cancel { clean: false })? else {
         return Err("abandon did not return the final report".into());
     };
-    super::public("stop", report)?;
+    super::public("cancel", serde_json::json!({"status":report}))?;
+    let cursor = owner.read(ID)?.history.len();
+    owner.change(None, Change::Cancel { clean: false })?;
+    if owner.read(ID)?.history.len() != cursor
+        || !matches!(
+            owner.change(None, Change::Cancel { clean: true }),
+            Err(Error::Request(_))
+        )
+        || owner.change(None, answer("late")).is_ok()
+    {
+        return Err("closed cancellation accepted a stale decision".into());
+    }
 
     let initial = cli.journal.borrow().records.len();
     let observed = Some((ID, 0));
@@ -384,6 +401,74 @@ pub(super) fn edits(session: &Session) -> Result<(), Message> {
         || cli.journal.borrow().records.len() != cursor + 1
     {
         return Err("queue views diverged".into());
+    }
+    Ok(())
+}
+
+pub(super) fn controls(s: &Session) -> Result<(), Message> {
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let store = RefCell::new(Memory::snapshot(s));
+    let peer = Client {
+        live: true,
+        ..Client::new(&store, &build, &s.plan)
+    };
+    let selected = peer.index()?.remove(0);
+    let mut other = selected.clone();
+    other.address.id = "other".into();
+    let request = Selection::Project(
+        peer.root.into(),
+        s.plan.queue.as_ref().unwrap().target.clone(),
+    );
+    let usage = Use::Cancel { clean: false };
+    if !matches!(crate::app::runs::select(&[selected.clone(),other.clone()], &request, usage),
+        Err(e) if e.contains(ID) && e.contains("other") && e.contains("--run"))
+        || Destination::Saved(selected.clone())
+            .confirm(&Selection::Id(other.address.id), usage)
+            .is_ok()
+    {
+        return Err("ambiguous selection or redirected cancellation".into());
+    }
+    for screen in [false, true] {
+        let copy = RefCell::new(Memory::snapshot(s));
+        let client = Client {
+            journal: &copy,
+            live: screen,
+            ..peer
+        };
+        if screen && !s.state.finished() {
+            client.change(Some((ID, 0)), Change::Stop)?;
+            if client.change(Some((ID, 0)), Change::Resume).is_ok() {
+                return Err("late toggle resumed a stopped run".into());
+            }
+        }
+        let cancel = Change::Cancel { clean: false };
+        if screen {
+            client.change(Some((ID, 0)), cancel)?;
+        } else {
+            let result = client.targeted(None, None, cancel);
+            if s.state.finished() {
+                result?;
+            } else if !matches!(result, Err(Error::Runtime(_))) {
+                return Err("lost driver falsely confirmed release".into());
+            }
+        }
+        let after = client.read(ID)?;
+        if after.state.mode() != crate::app::Mode::Abandon
+            || !after.state.requests().is_empty()
+            || screen && !s.state.finished() && after.closed()
+        {
+            return Err("cancellation lost requests or reservations".into());
+        }
+        if after.closed()
+            && client
+                .targeted(None, None, Change::Cancel { clean: false })
+                .is_ok()
+        {
+            return Err("implicit cancellation selected history".into());
+        }
     }
     Ok(())
 }

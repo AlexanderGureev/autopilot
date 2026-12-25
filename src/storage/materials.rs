@@ -69,7 +69,8 @@ fn discard_creation(
     lock.read_to_end(&mut marker).map_err(error)?;
     let (owner, _, saved): (String, Build, Vec<(u64, u64)>) =
         serde_json::from_slice(&marker).map_err(error)?;
-    let manifest = Manifest::scan(root, name, id, false, &Hashes::default()).map_err(refused)?;
+    let manifest =
+        Manifest::scan(root, name, id, false, &Hashes::default(), &[]).map_err(refused)?;
     let meta = lock.metadata().map_err(error)?;
     if owner != id
         || saved.len() != MATERIALS.len() + 2
@@ -396,6 +397,7 @@ impl Manifest {
         id: &str,
         jobs: bool,
         hashes: &Hashes,
+        excluded: &[PathBuf],
     ) -> io::Result<Self> {
         let mut files = Self::default();
         match regular(state, format!("{id}.access").as_ref(), hashes) {
@@ -419,6 +421,11 @@ impl Manifest {
         walk(&root, Path::new(""), &mut |dir, path, kind| {
             let name = path.file_name().unwrap();
             let parent = path.parent().unwrap();
+            // Only Git can release a verified checkout. The commit scan
+            // has no exclusions and must find the checkout gone.
+            if kind == FileType::Directory && excluded.iter().any(|p| p == path) {
+                return Ok(false);
+            }
             let job = jobs && parent == Path::new("work");
             let private = parent.parent() == Some(Path::new("attempts"));
             let record = kind == FileType::RegularFile

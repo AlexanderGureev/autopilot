@@ -27,11 +27,10 @@ impl Frame<'_> {
     pub(super) fn headline(&self) -> (&'static str, &'static str, String) {
         if self.queued() {
             (MUTED, "○", tr!(self.locale, "Queued"))
-        } else if !self.s.closed() && (!self.live || self.status.mode == Mode::Stopped) {
-            // Nothing moves without a driver, whatever else the run waits for.
+        } else if let Some(status) = self.status.control_status() {
+            (GOLD, "Ⅱ", self.locale.text(&status))
+        } else if !self.s.closed() && !self.live {
             (GOLD, "Ⅱ", tr!(self.locale, "Stopped"))
-        } else if self.s.answerable() && self.s.state.paused() {
-            (GOLD, "Ⅱ", tr!(self.locale, "Pause"))
         } else if self.status.counts.requests > 0 {
             (GOLD, "?", tr!(self.locale, "An answer is needed"))
         } else {
@@ -83,8 +82,14 @@ impl Frame<'_> {
         }
         let mut first = c.line();
         first.spaces(2);
-        first.sides(&state, place);
-        rows.push(first.finish());
+        if status.width() + clock.width() + 12 > first.left {
+            place(&mut first);
+            rows.push(first.finish());
+            rows.extend(pages::paint(&[Item::Text(tone, status)], c));
+        } else {
+            first.sides(&state, place);
+            rows.push(first.finish());
+        }
         if root {
             let mut second = c.line();
             second.spaces(2);
@@ -600,6 +605,15 @@ impl Browser {
         };
 
         let mut lines = frame.header(&self.graphs, Size::of(c), root);
+        if root && frame.status.mode == Mode::Paused {
+            let paths = frame.status.admitted().collect::<Vec<_>>();
+            if !paths.is_empty() {
+                let mut line = c.line();
+                line.spaces(2);
+                line.put(GOLD, &paths.join("  "));
+                lines.push(line.finish());
+            }
+        }
         let footer = self.footer(&frame, c.height >= 16);
         let space = c.height.saturating_sub(lines.len() + footer.len());
         let mut body = match &mut self.page {
@@ -809,8 +823,14 @@ impl Browser {
                 tr!(frame.locale, "Read only outside the project directory"),
             ));
         }
+        if frame.status.state == crate::app::view::RunState::Cancelled {
+            return Some((GOLD, format!("ap clean --run {}", frame.run())));
+        }
         if frame.live || s.closed() {
             return None;
+        }
+        if frame.status.mode == Mode::Abandon {
+            return Some((GOLD, format!("ap cancel --run {}", frame.run())));
         }
         let verifying = |id: &String| s.state.verifying(id);
         if frame
@@ -834,7 +854,14 @@ impl Browser {
         } else {
             tr!(frame.locale, "Continue → ap resume")
         };
-        Some((GOLD, text))
+        Some((
+            GOLD,
+            if frame.queued() {
+                text
+            } else {
+                format!("{text} --run {}", frame.run())
+            },
+        ))
     }
 
     fn footer(&self, frame: &Frame, gap: bool) -> Vec<String> {
@@ -952,7 +979,32 @@ impl Browser {
                 line.put(MUTED, &format!(" {}", key.1));
             }
         });
-        if gap {
+        if frame.writable
+            && frame.live
+            && frame.s.answerable()
+            && matches!(self.page, Page::Graph | Page::Queue)
+        {
+            let mut actions = c.line();
+            actions.spaces(2);
+            let locale = frame.locale;
+            if matches!(frame.status.mode, Mode::Normal | Mode::Paused) {
+                let pause = if frame.status.mode == Mode::Normal {
+                    tr!(locale, "Pause new steps")
+                } else {
+                    tr!(locale, "Continue")
+                };
+                actions.put(BOLD, &format!("p {pause}   "));
+                actions.put(PLAIN, &tr!(locale, "s Stop until resume   "));
+            }
+            let cancel = tr!(locale, "c Cancel permanently");
+            if actions.left < cancel.width() {
+                lines.push(actions.finish());
+                actions = c.line();
+                actions.spaces(2);
+            }
+            actions.put(GOLD, &cancel);
+            lines.push(actions.finish());
+        } else if gap {
             lines.push(String::new());
         }
         lines.push(line.finish());
@@ -1029,12 +1081,6 @@ impl Browser {
             _ => keys.extend([hint(BACK), scroll]),
         }
         if matches!(self.page, Page::Queue | Page::Graph) {
-            if frame.writable && frame.live && s.answerable() {
-                keys.push(match s.state.paused() {
-                    true => (BOLD, PAUSE.0, tr!(locale, "Continue")),
-                    false => hint(PAUSE),
-                });
-            }
             keys.push(hint(HELP));
         }
         keys
@@ -1058,6 +1104,14 @@ impl Browser {
         };
         let (title, right, items) = match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
+            Page::Cancel => (
+                tr!(locale, "Cancel run {id}?", id = frame.run()),
+                tr!(locale, "Esc Back"),
+                lines(&tr!(
+                    locale,
+                    "This cannot be resumed. External effects remain.\n1  Cancel\n2  Cancel and clean\nEsc  Back without changes"
+                )),
+            ),
             Page::Retry(p) => (
                 tr!(locale, "Agent retry"),
                 confirm(SUBMIT.0),

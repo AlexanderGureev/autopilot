@@ -56,7 +56,7 @@ pub(crate) enum Command {
     /// Remove the materials of free closed runs in this directory for good
     #[command(after_help = "ap clean --dry-run")]
     Clean {
-        /// One runId from ap history. Without --dry-run it removes without asking
+        /// One runId from ap history. Confirm possible losses in a terminal
         #[arg(long)]
         run: Option<String>,
         /// Only show the plan. Without this flag a common clean needs the answer yes in a terminal
@@ -370,9 +370,17 @@ pub(crate) enum Control {
     /// Stop the executors from the workspace and keep the history and effects
     #[command(after_help = "ap stop --run ID")]
     Stop {
-        /// Cancel the run for good, it cannot be resumed. Requires --run
-        #[arg(long, requires = "run")]
-        abandon: bool,
+        /// A runId from ap history
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Permanently cancel the open run and keep its history by default
+    #[command(after_help = "ap cancel --run ID --clean")]
+    Cancel {
+        /// Clean this run after cancellation, asking before any loss
+        #[arg(long)]
+        clean: bool,
         /// A runId from ap history
         #[arg(long)]
         run: Option<String>,
@@ -457,7 +465,8 @@ impl Control {
             | Self::Show { run, .. }
             | Self::Answer { run, .. }
             | Self::Pause { run }
-            | Self::Stop { run, .. }
+            | Self::Stop { run }
+            | Self::Cancel { run, .. }
             | Self::Retry { run, .. }
             | Self::Resume { run } => run,
         };
@@ -519,7 +528,7 @@ impl Command {
                         step,
                         confirmation: confirm,
                     },
-                    Control::Stop { abandon: true, .. } => Change::Abandon,
+                    Control::Cancel { clean, .. } => Change::Cancel { clean },
                     Control::Stop { .. } => Change::Stop,
                     _ => return Err(Failure::request("expected a control command")),
                 };
@@ -540,6 +549,13 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
+    pub(crate) fn after_cancel(mut self, id: &str) -> Self {
+        self.message = self.message.within(msg!(
+            "Run {id} is already cancelled. Check ap clean --run {id} --dry-run",
+            id
+        ));
+        self
+    }
     pub fn request(message: impl Into<Message>) -> Self {
         Self {
             diagnostic: None,

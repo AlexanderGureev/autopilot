@@ -450,7 +450,7 @@ impl Browser {
                     "The queue is empty  ·  {add} KEY or {add} --workflow NAME",
                     add
                 );
-                let command = format!("ap stop --abandon --run {}", frame.run());
+                let command = format!("ap cancel --run {}", frame.run());
                 let cancel = tr!(frame.locale, "Cancel in a terminal  ·  {command}", command);
                 format!("{fill}\n{cancel}")
             } else {

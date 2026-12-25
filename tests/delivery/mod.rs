@@ -225,21 +225,24 @@ pub(super) fn admission(s: &Sandbox, signal: bool) {
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 2);
     assert!(!home.join("J1").exists() && !home.join("J2").exists());
 
-    let cancel = ["stop", "--abandon", "--run", id, "--json"];
+    let cancel = ["cancel", "--run", id, "--json"];
     let one = s.start(&cancel);
     let two = s.start(&cancel);
     for client in [one, two] {
-        let report: Value = serde_json::from_str(&client.wait(4)).unwrap();
-        assert_eq!(
-            report["data"]["history"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|r| r["event"]["type"] == "cancel")
-                .count(),
-            1
-        );
+        let report: Value = serde_json::from_str(&client.wait(0)).unwrap();
+        assert_eq!(report["data"]["status"]["state"], "cancelled");
+        assert_eq!(report["data"]["status"]["cursor"], history.len() + 1);
     }
+    let plan = s.cli(&["clean", "--run", id], 3);
+    super::validate(&s.cli(&["get", "clean"], 0)["data"]["resultSchema"], &plan);
+    let pending = &plan["data"]["pending"][0];
+    assert_eq!(
+        pending["unknown"],
+        s.cli(&["status", "--run", id], 0)["data"]["unknown"]
+    );
+    assert_eq!(pending["worktrees"][0]["changes"], serde_json::json!([]));
+    super::terminal::clean(s, id, false);
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
 }
 
 // A virtual branch cannot show damage to the live index, an unrelated
@@ -806,8 +809,12 @@ print encode_json({status => "completed", message => "ok", outputs => {}});
     assert_eq!(row["state"], "succeeded", "{row}");
 
     // The receipt names every commit after the history is gone.
-    let preview = || s.cli(&["clean", "--run", id, "--dry-run"], 0)["data"]["runs"][0].take();
-    let before = preview();
+    let preview = |key: &str| s.cli(&["clean", "--run", id, "--dry-run"], 0)["data"][key][0].take();
+    let before = preview("pending");
+    assert_eq!(
+        s.cli(&["clean", "--run", id], 3)["data"]["pending"][0],
+        before
+    );
     let words = before["preserve"].as_str().unwrap();
     for (sha, job) in commits.iter().zip(["", "J2", "J3"]) {
         let line = words.lines().find(|line| line.ends_with(sha)).unwrap();
@@ -821,17 +828,12 @@ print encode_json({status => "completed", message => "ok", outputs => {}});
     assert!(lost["error"]["message"].as_str().unwrap().contains(name));
     git(s, &["update-ref", name, approved, ""]);
     fs::write(home.join("crash-clean"), "").unwrap();
-    assert!(
-        s.start(&["clean", "--run", id])
-            .wait_for_exit()
-            .code()
-            .is_none()
-    );
+    super::terminal::clean(s, id, true);
     assert_eq!(
         s.cli(&["history"], 0)["data"]["runs"],
         serde_json::json!([])
     );
-    let after = preview();
+    let after = preview("runs");
     assert_eq!(after["recovery"], true);
     assert_eq!(after["preserve"], before["preserve"]);
     for (i, sha) in commits.iter().enumerate() {
@@ -890,15 +892,7 @@ after = ["first"]
     assert_eq!(s.cli(&["status"], 0)["data"]["counts"]["attempts"], 0);
 
     let open = s.cli(&["remove", "J1"], 0);
-    s.cli(
-        &[
-            "stop",
-            "--abandon",
-            "--run",
-            open["runId"].as_str().unwrap(),
-        ],
-        4,
-    );
+    s.cli(&["cancel", "--run", open["runId"].as_str().unwrap()], 0);
     let cfg = fs::read_to_string(s.root.path().join("autopilot.toml")).unwrap();
     fs::remove_file(s.root.path().join("no-tools/claude")).unwrap();
     s.write(
@@ -1048,6 +1042,9 @@ pub(super) fn release(s: &Sandbox) {
     s.write(".gitignore", "no-tools/\n.env\nnode_modules/\n");
     let config = fs::read_to_string(s.root.path().join("autopilot.toml"))
         .unwrap()
+        // Kill the driver during release without also interrupting the
+        // audit writer, whose unknown effects would require a decision.
+        .replace("maxParallel = 2", "maxParallel = 1")
         .replace("every = 4", "every = 1")
         .replace(r#"["/usr/bin/true"]"#, r#"["/bin/sh", "prepare"]"#)
         .replace(
@@ -1133,7 +1130,7 @@ echo '{"status":"completed","message":"ok","outputs":{"file":"report.md","link":
     let info = s.cli(&["inspect", "M1-1", "--run", id], 0);
     let clean = s.cli(&["clean", "--dry-run", "--run", id], 0);
     let hash = <sha2::Sha256 as sha2::Digest>::digest(b"reviewed\n");
-    for row in [&status["data"], &info["data"], &clean["data"]["runs"][0]] {
+    for row in [&status["data"], &info["data"], &clean["data"]["pending"][0]] {
         let files = row["artifacts"].as_array().unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0]["jobId"], "M1-1");
@@ -1145,7 +1142,7 @@ echo '{"status":"completed","message":"ok","outputs":{"file":"report.md","link":
     }
     let path = info["data"]["artifacts"][0]["path"].as_str().unwrap();
     assert_eq!(fs::read(path).unwrap(), b"reviewed\n");
-    s.cli(&["clean", "--run", id], 0);
+    super::terminal::clean(s, id, false);
 }
 
 // A directory can become a link between Git listing the files and unlinking.
@@ -1345,7 +1342,14 @@ pub(super) fn protected_checkout(s: &Sandbox) {
         "draft"
     );
     assert!(s.root.path().join("spec/actual/010-one.md").exists());
-    s.cli(&["clean", "--run", run], 2);
+    let pending = s.cli(&["clean", "--run", run], 3);
+    assert!(
+        pending["data"]["pending"][0]["worktrees"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+    );
     assert_eq!(
         fs::read_to_string(candidate.join("draft")).unwrap(),
         "private draft"
@@ -1590,7 +1594,7 @@ fi
         s.cli(&["status", "--run", id], 0)["data"]["order"],
         status["order"]
     );
-    s.cli(&["clean", "--run", id], 0);
+    super::terminal::clean(s, id, false);
     assert!(remaining().is_empty());
 }
 
@@ -2334,12 +2338,7 @@ pub(super) fn retention() {
         }
         if flow == "trees" {
             fs::write(s.home.path().join("crash-clean"), "").unwrap();
-            assert!(
-                s.start(&["clean", "--run", id])
-                    .wait_for_exit()
-                    .code()
-                    .is_none()
-            );
+            super::terminal::clean(s, id, true);
             git(s, &["gc", "--prune=now"]);
             assert_eq!(git(s, &["rev-parse", "saved"]), b);
             assert_eq!(
@@ -2352,7 +2351,11 @@ pub(super) fn retention() {
                 .wait(0)
                 .contains(&format!("git branch NAME {b}"))
         );
-        s.cli(&["clean", "--run", id], 0);
+        if flow == "trees" {
+            s.cli(&["clean", "--run", id], 0);
+        } else {
+            super::terminal::clean(s, id, false);
+        }
         assert!(git(s, &["for-each-ref", "refs/autopilot/"]).is_empty());
         assert_eq!(git(s, &["rev-parse", "saved"]), b);
     }
@@ -2380,9 +2383,13 @@ pub(super) fn interrupted_checkout(s: &Sandbox) {
             s.cli(&["answer", question, "--approve"], 0);
             s.cli(&["resume", "--run", id], 0);
         } else {
-            s.cli(&["stop", "--abandon", "--run", id], 4);
+            s.cli(&["cancel", "--run", id], 0);
         }
-        s.cli(&["clean", "--run", id], 0);
+        if repeat {
+            super::terminal::clean(s, id, false);
+        } else {
+            s.cli(&["clean", "--run", id], 0);
+        }
         assert!(!work.exists());
     }
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
@@ -2541,7 +2548,7 @@ while ! test -f "$HOME/go-$edit"; do /bin/sleep 0.05; done
         merged.trim_end()
     );
     assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
-    s.cli(&["clean", "--run", id], 0);
+    super::terminal::clean(s, id, false);
 }
 
 // The Git merge index and the final bytes on the verified SHA are real.

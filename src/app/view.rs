@@ -368,6 +368,33 @@ pub(crate) struct QueueView {
 }
 
 impl Summary {
+    pub fn admitted(&self) -> impl Iterator<Item = &str> {
+        self.executors
+            .iter()
+            .filter(|a| a.address.site.is_some() && a.address.result_known.is_none())
+            .map(|a| a.address.node_id.as_str())
+    }
+
+    pub fn control_status(&self) -> Option<Message> {
+        if matches!(self.state, RunState::Cancelled | RunState::Succeeded) {
+            return None;
+        }
+        let active = self.counts.active;
+        let n = self.admitted().count();
+        Some(match self.mode {
+            Mode::Abandon if !self.live => msg!("Cancellation incomplete · check the executors"),
+            Mode::Abandon => msg!("Cancelling · awaiting release of {active}", active),
+            _ if !self.live && active > 0 => {
+                msg!("No driver · reconcile {active} dispatches", active)
+            }
+            Mode::Stopped if active > 0 => msg!("Stopping · awaiting release of {active}", active),
+            Mode::Stopped => msg!("Stopped"),
+            Mode::Paused if n == 0 => msg!("Paused · no steps running"),
+            Mode::Paused => msg!("New steps paused · finishing {n}", n),
+            Mode::Normal => return None,
+        })
+    }
+
     pub fn tasks(&self) -> impl Iterator<Item = &Job> {
         self.jobs.iter().chain(&self.audits)
     }
@@ -1269,7 +1296,7 @@ impl Session {
                     "The final cancellation is in progress. Wait until the dispatched actions stop. Answers are unavailable."
                 )
             } else {
-                data.next_step = Some(resume);
+                data.next_step = Some(args(["cancel", "--run", run]));
                 msg!(
                     "The operator has to reconcile the dispatched actions to finish the cancellation. Answers are unavailable."
                 )
@@ -1280,7 +1307,7 @@ impl Session {
             data.next_read = Some(args(["get", "add", "--json"]));
             data.resolution = if self.state.begun() {
                 msg!(
-                    "The queue is empty. Fill it with add or cancel the run with ap stop --abandon --run {run}.",
+                    "The queue is empty. Fill it with add or cancel the run with ap cancel --run {run}.",
                     run
                 )
             } else {

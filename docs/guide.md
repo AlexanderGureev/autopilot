@@ -469,7 +469,7 @@ The list applies to every step of the project. The values come from the shell th
 
 An accepted delivery and a job with consumers cannot be removed. The key of a job removed after its dispatch stays taken until the run is closed.
 
-**An empty queue stays open.** Fill it with `add`. Before the first start it needs `run`, after the start without a driver it needs `resume --run ID`. To cancel for good use `stop --abandon --run ID`.
+**An empty queue stays open.** Fill it with `add`. Before the first start it needs `run`, after the start without a driver it needs `resume --run ID`. To cancel for good use `cancel --run ID`.
 
 ## Sources and documents
 
@@ -893,14 +893,18 @@ If you want to look only once after the table is checked, set `after = ["D"]` fo
 
 In `watch` a closed card stays on the screen. Finish reading the earlier version. When the ID of a new question of this step appears, press `?`, check the version and make a separate decision. For a closed ID `show` returns `stale_request` with code 2. The history of the step is available with Enter on the graph, the whole timeline with `ap events --run ID --timeline`. An answer stays in the history even after it has lost its force.
 
-If a program returned `blocked`, the question appears again once the same inputs are restored. If the dialogue inputs have changed, the dialogue stops. Check both versions in `inspect`, check the consequences and, if needed, run `ap stop --abandon --run ID` and begin a new run. `resume` does not carry an answer over to another version.
+If a program returned `blocked`, the question appears again once the same inputs are restored. If the dialogue inputs have changed, the dialogue stops. Check both versions in `inspect`, check the consequences and, if needed, run `ap cancel --run ID` and begin a new run. `resume` does not carry an answer over to another version.
 
 | Control | Effect |
 | --- | --- |
 | `ap pause --run ID` | New actions wait, admitted ones may finish |
 | `ap stop --run ID` | Stops the executors and keeps the chance to continue |
 | `ap resume --run ID` | Reconciles outcomes, ends the pause, may start work and open a new question after a failure |
-| `ap stop --abandon --run ID` | **Cancels for good.** Changes and questions close at once. Code 4 once the resources are released. The history and external effects remain |
+| `ap cancel [--run ID] [--clean]` | Closes questions, interrupts executors and waits for release. External effects remain. The command returns 0 on success. The cancelled run returns 4 |
+
+**Changing workflows.** A pause blocks new dispatches and admissions. Admitted steps can finish and their timeouts keep running. The header counts those steps, while `counts.active` also includes reservations. With no driver check unfinished attempts before continuing. A stopped run still uses the pinned build and definitions. To start again with the new definitions and keep the history, use `ap cancel && ap add --all && ap run`. A direct workflow can start again with `ap run --workflow NAME`. Cleanup is optional.
+
+To clean as well, run `ap cancel --clean && ap add --all && ap run`. Without an ID, cancellation requires exactly one open run in scope. If a run already succeeded, cancellation returns 2 and keeps it intact. For a previously cancelled ID repeat `ap cancel --run ID` or use `ap clean --run ID` to remove it. Use these controls with builds that support them. Check `data.status` and, with `--clean`, `data.cleanup` in JSON.
 
 When `ap run`, `ap resume` or `ap retry` becomes the driver in an interactive terminal, a screen opens. Press **`q` to work in the background**. The command gives the terminal back with code 0 and suggests `ap watch --run ID`. You can close the window. This code only confirms the move to the background. For the result of the run see `ap status --run ID` or `ap wait --run ID --for completed`.
 
@@ -940,6 +944,8 @@ Press `Enter` in the session of an agent to see single calls, their IDs, the res
 | Control from the project | `a` | Approve the version shown. Enter confirms |
 | Control from the project | `r` | Reject the version shown. Enter confirms |
 | Control from the project | `p` | Suspend or continue the dispatch of new steps |
+| Control from the project | `s` | Interrupt current steps, resume later |
+| Control from the project | `c` | Choose permanent cancellation with or without cleanup |
 | Control from the project | `R` | On the graph retry a failed agent. Enter confirms |
 | Control from the project | `:` | Enter a queue command or an answer from a file |
 | Commands | `:add 010` | Preview an addition, jobs may be dispatched at once |
@@ -1108,7 +1114,7 @@ With `--json` stdout gets a document of version 2 with `command`, `runId` when a
 | 1 | A step failed, `missing_tool`, `wait_timeout`, `scenario_mismatch` or an error of the environment. Check `error.code` and `status` |
 | 2 | `invalid_request` or `invalid_project`. On `stale_request` open the question again, on `version_conflict` read the state again |
 | 3 | A decision, a continuation or an answer for a simulation is needed |
-| 4 | The run was cancelled for good or the cleanup was declined |
+| 4 | The run was cancelled or cleanup was declined. Successful `cancel` returns 0 |
 
 ### History and cleanup
 
@@ -1120,15 +1126,15 @@ ap clean --dry-run
 ap clean --run ID --dry-run
 ```
 
-- `ap clean --run ID` deletes the chosen free closed run **without asking**, including the history, the private materials and the confirmed service references of Git.
-- `ap clean` needs `yes` for the common plan. Check `runs`, `artifacts` and `skipped`. In `preserve` see how to save the result of the series and every independent commit. Open runs are protected. The size of the materials is not the space you get back.
+- `ap clean --run ID` removes the history, materials and Git service refs of a free closed run. A clean owned worktree can be removed without a question. Changes, accepted commits, exports or unknown effects require a choice. Check `preserve`, `artifacts`, `unknown` and `worktrees`. Keep everything by default. To save changes, type `save` and give a free path outside storage and other checkouts for each changed tree. Git moves the whole worktree, including the index. Save other commits and exports separately first. To discard changes, type `delete`. Confirm the final plan with `yes`.
+- `ap clean` asks for `yes` for safe runs only. Preview with `--dry-run`. Check `runs`, `pending` and `skipped`. With `--json` or without a terminal, pending decisions return 3. Run each `nextCommand` with `ap` in a terminal. Refusal returns 4. Close readers before retrying.
 - The contents of a `local` job directory and of `AUTOPILOT_OUTPUT_DIR` do not matter, whatever the programs have left there. Links are removed, their targets stay.
 
 <details>
 <summary>If a cleanup was interrupted or a Git worktree is left</summary>
 
 - After an error repeat the preview. If a record is still there, open `status --run ID`. For leftovers with `recovery=true` repeat the cleanup of that run. Do not delete the directories by hand.
-- If a worktree is left, check `git worktree list` and, in the worktree itself, `git status --porcelain --ignored --untracked-files=all`. A registered worktree blocks `ap clean`.
+- If a worktree is left, check `git worktree list` and, in the worktree itself, `git status --porcelain --ignored --untracked-files=all`.
 - A changed tracked file, a new non-ignored file without a saved output, an output changed after capture outside the checked version, or an initialized submodule keeps the worktree. So can a lock, a registration, HEAD or index mismatch, or a deletion error. The accepted result stands. Unconfirmed ownership or a missing or damaged saved copy keeps the run open.
 
 </details>

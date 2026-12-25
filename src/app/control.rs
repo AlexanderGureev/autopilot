@@ -146,7 +146,9 @@ pub(crate) enum Change {
         confirmation: Option<String>,
     },
     Stop,
-    Abandon,
+    Cancel {
+        clean: bool,
+    },
     Add {
         add: Add,
         preview: bool,
@@ -640,7 +642,24 @@ impl<H: Host> Operator<'_, H> {
                 .retained(&a.id, &session)
                 .map_err(Error::Storage)?;
         }
-        if !by_id
+        if let Use::Cancel { clean } = usage
+            && session.closed()
+        {
+            if session.state.result() != &Status::Cancelled {
+                return Err(Error::Request(msg!(
+                    "Run {id} succeeded. Nothing was cancelled or removed.",
+                    id = &a.id
+                )));
+            }
+            if clean && entry.closed {
+                return Err(Error::Request(msg!(
+                    "Run {id} was already cancelled. Use ap clean --run {id}",
+                    id = &a.id
+                )));
+            }
+        }
+        if (!by_id || usage == Use::Control)
+            && !session.closed()
             && read.is_none()
             && let Some(q) = &session.plan.queue
         {
@@ -653,13 +672,14 @@ impl<H: Host> Operator<'_, H> {
             };
             if changed {
                 self.host.warn(&msg!(
-                    "Queue {id} uses the saved autopilot.toml and workflows. New definitions need a new queue.",
+                    "Queue {id} uses the saved autopilot.toml and workflows. For new definitions use ap cancel --run {id}, then add the jobs again.",
                     id = &a.id
                 ));
             }
         }
 
         if !matches!(usage, Use::Read | Use::Preview)
+            && !(session.closed() && matches!(usage, Use::Cancel { .. }))
             && let runs::Scope::Git(target) = &a.scope
         {
             self.host
@@ -717,6 +737,9 @@ impl<H: Host> Operator<'_, H> {
     ) -> Result<Option<Reader<H::Database>>, Error> {
         self.run_id.clone_from(&run);
         let (mut db, incoming) = self.open(usage)?;
+        if let Some(Destination::Saved(entry)) = &incoming {
+            *self.run_id = Some(entry.address.id.clone());
+        }
         let request = if let Some(id) = run {
             Selection::Id(id)
         } else {
@@ -813,10 +836,7 @@ impl<H: Host> Operator<'_, H> {
                 return self.confirm_retry(reader, proposal.event(), observe);
             }
             Change::Stop => Event::Stop,
-            Change::Abandon if run.is_some() => Event::Cancel,
-            Change::Abandon => {
-                return Err(Error::Request(msg!("stop --abandon requires --run ID")));
-            }
+            Change::Cancel { .. } => Event::Cancel,
             Change::Answer { request, read } => {
                 let Reader {
                     mut db,
@@ -864,7 +884,12 @@ impl<H: Host> Operator<'_, H> {
             mut db,
             id,
             mut session,
-        } = self.control(run)?;
+        } = if let Change::Cancel { clean } = change {
+            self.saved(Use::Cancel { clean }, run, None)?
+                .ok_or_else(|| Error::Request(msg!("No open run in this project")))?
+        } else {
+            self.control(run)?
+        };
         let lease = if self.observed.is_none() {
             db.driver(&id).map_err(Error::Storage)?
         } else if db.live(&id).map_err(Error::Storage)? {
@@ -891,33 +916,55 @@ impl<H: Host> Operator<'_, H> {
             }
             drop(runtime);
             drop(lease);
-            if matches!(event, Event::Resume | Event::Cancel) {
+            if event == Event::Resume {
                 return self.report(session, &id, false);
             }
         } else {
             let mut journal = self.peer_journal(&mut db);
-            session.apply(
+            // A screen toggle is valid only in the displayed mode, including
+            // after a concurrent append forces the journal to resynchronize.
+            let expected = self.observed.and(match event {
+                Event::Resume => Some(Mode::Paused),
+                Event::Pause => Some(Mode::Normal),
+                _ => None,
+            });
+            session.apply_checked(
                 &mut journal,
                 &id,
                 event.clone(),
                 super::now().map_err(Error::Runtime)?,
+                super::WriteCheck::None,
+                expected,
             )?;
             drop(journal);
             // An embedded control is a part of the driver it would wait for.
             if self.observed.is_none() && matches!(event, Event::Stop | Event::Cancel) {
                 while db.refresh(&id, &mut session).map_err(Error::Storage)?
-                    && !session.state.finished()
+                    && (event == Event::Cancel || !session.state.finished())
                 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                if event == Event::Cancel {
-                    let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                    return self.report(session, &id, live);
                 }
             }
         }
 
         let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+        if event == Event::Cancel && (self.observed.is_none() || session.closed()) {
+            match session.state.result() {
+                Status::Cancelled => {}
+                Status::Succeeded { .. } => {
+                    return Err(Error::Request(msg!(
+                        "Run {id} succeeded. Nothing was cancelled or removed.",
+                        id
+                    )));
+                }
+                _ => {
+                    return Err(Error::Runtime(msg!(
+                        "Release is unconfirmed. Check the executors and reconcile with ap cancel --run {id}",
+                        id
+                    )));
+                }
+            }
+        }
         Ok(Reply::Snapshot(Box::new(session.observed_summary(
             &id,
             live,

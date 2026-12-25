@@ -131,47 +131,8 @@ fn execute(
 ) -> Result<(u8, Value), Failure> {
     match args.command {
         Command::Clean { run, dry_run } => {
-            use app::cleanup::{Request, clean};
             run_id.clone_from(&run);
-            if !dry_run {
-                control::authorize(executor())?;
-            }
-            let usage = if dry_run { Use::Read } else { Use::Control };
-            let mut db = storage::Database::open(usage).map_err(Error::Storage)?;
-            let request = Request {
-                workspace: &workspace()?,
-                run: run.as_deref(),
-                dry_run,
-            };
-            clean(
-                &mut db,
-                request,
-                |db, entry| {
-                    let result = host.owner_status(db, entry);
-                    db.release();
-                    result
-                },
-                git::cleanup::check,
-                git::cleanup::release,
-                |preview| collect(&host.locale, preview),
-                |plan| cli::confirm(locale, plan),
-            )
-            .map(|(code, data)| {
-                (
-                    code,
-                    if args.json {
-                        serde_json::json!(data)
-                    } else if code == 4 {
-                        Value::String(tr!(locale, "Cleaning was cancelled."))
-                    } else {
-                        Value::String(cli::cleanup::render(locale, &data, dry_run))
-                    },
-                )
-            })
-            .map_err(|e| match e {
-                app::cleanup::Error::Request(message) => Failure::request(message),
-                app::cleanup::Error::Storage(message) => Error::Storage(message).into(),
-            })
+            clean_run(locale, host, run.as_deref(), dry_run, args.json)
         }
         Command::History => {
             let workspace = workspace()?;
@@ -272,32 +233,112 @@ fn execute(
                 },
             ))
         }
-        command => cli::commands::execute(
-            locale,
-            Args { command, ..args },
-            run_id,
-            host,
-            simulation::preview,
-            |id| {
-                let pipe = host
-                    .foreground
-                    .take()
-                    .ok_or_else(|| msg!("no link to the terminal"))?;
-                process::foreground::detach(pipe, id)
-            },
-            |args| {
-                use process::foreground::Launch;
-                match process::foreground::start(args)? {
-                    Launch::Exited(code) => Ok(Some(code)),
-                    Launch::Detached(id) => {
-                        cli::commands::detached(locale, &id);
-                        Ok(None)
+        command => {
+            let cancel_clean = matches!(
+                command,
+                Command::Saved(cli::Control::Cancel { clean: true, .. })
+            );
+            let mut terminal = cli::commands::Foreground {
+                cleanup: false,
+                detach: &|id| {
+                    let pipe = host
+                        .foreground
+                        .take()
+                        .ok_or_else(|| msg!("no link to the terminal"))?;
+                    process::foreground::detach(pipe, id)
+                },
+                retry: &|args| {
+                    use process::foreground::Launch;
+                    match process::foreground::start(args)? {
+                        Launch::Exited(code) => Ok(Some(code)),
+                        Launch::Detached(id) => {
+                            cli::commands::detached(locale, &id);
+                            Ok(None)
+                        }
+                        Launch::Driver(_) => unreachable!(),
                     }
-                    Launch::Driver(_) => unreachable!(),
-                }
-            },
-        ),
+                },
+            };
+            let (code, mut data) = cli::commands::execute(
+                locale,
+                Args { command, ..args },
+                run_id,
+                host,
+                simulation::preview,
+                &mut terminal,
+            )?;
+            if !cancel_clean && !terminal.cleanup {
+                return Ok((code, data));
+            }
+
+            // Both the driver lease and the screen's reader have gone away.
+            let id = run_id.clone().expect("selected cancellation");
+            let (clean_code, cleanup) = clean_run(locale, host, Some(&id), false, args.json)
+                .map_err(|e| e.after_cancel(&id))?;
+            if args.json {
+                data["cleanup"] = cleanup;
+            } else {
+                data = Value::String(format!(
+                    "{}\n{}",
+                    tr!(locale, "Run {id} cancelled. External effects remain.", id),
+                    cleanup.as_str().unwrap()
+                ));
+            }
+            Ok((if clean_code == 0 { code } else { clean_code }, data))
+        }
     }
+}
+
+fn clean_run(
+    locale: &Locale,
+    host: &Client,
+    run: Option<&str>,
+    dry_run: bool,
+    machine: bool,
+) -> Result<(u8, Value), Failure> {
+    use app::cleanup::{Request, clean};
+    if !dry_run {
+        control::authorize(executor())?;
+    }
+    let usage = if dry_run { Use::Read } else { Use::Control };
+    let mut db = storage::Database::open(usage).map_err(Error::Storage)?;
+    let request = Request {
+        workspace: &workspace()?,
+        run,
+        dry_run,
+    };
+    clean(
+        &mut db,
+        request,
+        |db, entry| {
+            let result = host.owner_status(db, entry);
+            db.release();
+            result
+        },
+        app::cleanup::Git {
+            check: git::cleanup::check,
+            dispose: git::cleanup::dispose,
+            release: git::cleanup::release,
+        },
+        |preview| collect(&host.locale, preview),
+        |plan, trees| cli::confirm(locale, plan, trees, machine),
+    )
+    .map(|(code, data)| {
+        (
+            code,
+            if machine {
+                serde_json::json!(data)
+            } else if code == 4 {
+                Value::String(tr!(locale, "Cleaning was cancelled."))
+            } else {
+                Value::String(cli::cleanup::render(locale, &data, dry_run))
+            },
+        )
+    })
+    .map_err(|e| match e {
+        app::cleanup::Error::Request(message) => Failure::request(message),
+        app::cleanup::Error::Storage(message) => Error::Storage(message).into(),
+    })
 }
 
 fn update(locale: &Locale, channel: Option<String>, machine: bool) -> Result<(u8, Value), Failure> {

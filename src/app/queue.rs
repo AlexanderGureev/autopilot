@@ -233,7 +233,14 @@ impl Session {
                     plan: Box::new(plan),
                 }
             };
-            self.apply_checked(db, id, event, now, super::WriteCheck::Scope(&validate))?;
+            self.apply_checked(
+                db,
+                id,
+                event,
+                now,
+                super::WriteCheck::Scope(&validate),
+                None,
+            )?;
         }
         Ok(())
     }

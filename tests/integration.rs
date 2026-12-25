@@ -248,6 +248,30 @@ sleep 300;
         dir.cli(&["resume", "--run", id], 0)["data"]["status"]["state"],
         "succeeded"
     );
+
+    // A real lease disappears with the driver. Cancellation must reconcile
+    // the lost process, keep its unknown effect and never issue a retry.
+    fs::remove_file(dir.root.path().join("ready")).unwrap();
+    dir.write(
+        "stop.pl",
+        "open(my $f, '>', 'ready') or die; close $f; sleep 300;",
+    );
+    let mut orphan = dir.start(&["run", "--workflow", "stop", "--json"]);
+    orphan.wait_until(|_| dir.root.path().join("ready").exists());
+    orphan.child.kill().unwrap();
+    orphan.child.wait().unwrap();
+    let cancellation = dir.cli(&["cancel", "--clean"], 3);
+    validate(
+        &dir.cli(&["get", "cancel"], 0)["data"]["resultSchema"],
+        &cancellation,
+    );
+    let data = &cancellation["data"];
+    assert_eq!(data["status"]["counts"]["attempts"], 1);
+    assert_eq!(data["cleanup"]["pending"][0]["unknown"]["long"], "1:long:1");
+    assert_eq!(
+        dir.cli(&["status", "--run", id], 0)["data"]["state"],
+        "succeeded"
+    );
 }
 
 fn pending_cancel(dir: &Sandbox) {
@@ -1146,15 +1170,7 @@ inputs.topic={value="hidden-input \"A\"\nB"}
             .unwrap();
         assert!(why.contains("agy") && why.contains(missing), "{why}");
         assert!(!dir.root.path().join("plain.calls").exists());
-        dir.cli(
-            &[
-                "stop",
-                "--abandon",
-                "--run",
-                refusal["runId"].as_str().unwrap(),
-            ],
-            4,
-        );
+        dir.cli(&["cancel", "--run", refusal["runId"].as_str().unwrap()], 0);
     }
     install_provider(
         dir,
@@ -1186,7 +1202,7 @@ effort="high"
         assert!(!dir.root.path().join(format!("{node}.calls")).exists());
     }
     let run = bad["runId"].as_str().unwrap();
-    dir.cli(&["stop", "--abandon", "--run", run], 4);
+    dir.cli(&["cancel", "--run", run], 0);
     install_provider(dir, "agy", &AGY.replace("  --conversation\n", ""));
     dir.cli(&["run", "--workflow", "settings"], 0);
     dir.write(
@@ -1207,7 +1223,7 @@ effort="high"
             .contains("--conversation")
     );
     assert_eq!(provider_calls(dir, "resume").len(), 1);
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
     for (node, flag, value) in [
         ("model", "--model", "literal"),
         ("level", "--effort", "high"),
@@ -1877,7 +1893,7 @@ fn invalid_agy(dir: &Sandbox) {
     let wrong = dir.cli(&["inspect", "--run", id, "--attempt", "1:wrong:1"], 0);
     assert_eq!(wrong["data"]["outcome"]["status"], "completed");
     assert_eq!(wrong["data"]["decision"]["status"], "failed");
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     dir.write(
         "workflows/context.toml",
@@ -1903,7 +1919,7 @@ fn invalid_agy(dir: &Sandbox) {
             "{reason}"
         );
     }
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     dir.write(
         "workflows/deep.toml",
@@ -2278,7 +2294,7 @@ until (-f "finish") {select undef,undef,undef,0.01}
         dir.cli(&["wait", "--run", id], 3)["data"]["nextRead"][0],
         "show"
     );
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
     assert_eq!(
         serde_json::from_str::<Value>(&terminal.wait(4)).unwrap()["data"]["state"],
         "cancelled"
@@ -2356,7 +2372,7 @@ inputs.file={from="approve.subject"}
                     .contains("artifact")
             );
             assert_eq!(dir.cli(&["inbox"], 0)["data"], json!([]));
-            dir.cli(&["stop", "--abandon", "--run", id], 4);
+            dir.cli(&["cancel", "--run", id], 0);
             continue;
         }
 
@@ -2640,7 +2656,7 @@ argv=["/bin/echo","ok"]
         terminal::silent_agent(dir, id);
         assert_eq!(raw(), original);
     }
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     dir.write(
         "workflows/malformed.toml",
@@ -2664,7 +2680,7 @@ argv=["/bin/echo","ok"]
             .all(|r| matches!(r["kind"].as_str(), Some("notice" | "gap")))
     );
     assert_eq!(after.to_string().matches("unknown variant").count(), 1);
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     dir.write(
         "workflows/errors.toml",
@@ -2747,7 +2763,7 @@ retry={limit=1,delay='1s',on=['transient']}
             .to_string()
             .contains("claude auth login")
     );
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     dir.write(
         "workflows/session.toml",
@@ -2769,10 +2785,7 @@ uses="other@1"
         run["data"]["state"]["nodes"]["third"]["status"],
         "succeeded"
     );
-    dir.cli(
-        &["stop", "--abandon", "--run", run["runId"].as_str().unwrap()],
-        4,
-    );
+    dir.cli(&["cancel", "--run", run["runId"].as_str().unwrap()], 0);
     let cases = [
         ("empty", "invalid provider session ID"),
         ("broken", "malformed JSON"),
@@ -2828,10 +2841,7 @@ uses="other@1"
             "{node}: {reason}"
         );
     }
-    dir.cli(
-        &["stop", "--abandon", "--run", bad["runId"].as_str().unwrap()],
-        4,
-    );
+    dir.cli(&["cancel", "--run", bad["runId"].as_str().unwrap()], 0);
     dir.write(
         "workflows/different.toml",
         "version=1\n[[nodes]]\nid='different'\nuses='provider@1'",
@@ -2850,7 +2860,7 @@ uses="other@1"
     let refused = dir.cli(&["inspect", "--run", id, "--attempt", "1:different:2"], 0);
     assert_eq!(refused["data"]["requestedSession"], "previous");
     assert_eq!(refused["data"]["session"]["status"], "unknown");
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     dir.write(
         "workflows/duplicate.toml",
@@ -2858,10 +2868,7 @@ uses="other@1"
     );
     let bad = dir.cli(&["run", "--workflow", "duplicate"], 1);
     assert_eq!(bad["data"]["state"]["nodes"]["bad"]["status"], "failed");
-    dir.cli(
-        &["stop", "--abandon", "--run", bad["runId"].as_str().unwrap()],
-        4,
-    );
+    dir.cli(&["cancel", "--run", bad["runId"].as_str().unwrap()], 0);
     dir.write(
         "no-tools/codex",
         concat!(include_str!("common/provider.pl"), r#"
@@ -2910,10 +2917,7 @@ retry={limit=1,on=['invalidResponse'],delay='1s'}
             "{node}"
         );
     }
-    dir.cli(
-        &["stop", "--abandon", "--run", bad["runId"].as_str().unwrap()],
-        4,
-    );
+    dir.cli(&["cancel", "--run", bad["runId"].as_str().unwrap()], 0);
 
     // Only real provider streams show a session-loss packet contradicting a
     // tool call or a result. Starting a fresh session would repeat the effect.
@@ -3012,7 +3016,7 @@ uses="provider@1"
         let info = dir.cli(&["inspect", "--run", id, "--attempt", &attempt], 0);
         assert_eq!(info["data"]["session"]["status"], "unknown", "{node}");
     }
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
     let blocked = dir.cli(&["run", "--workflow", "lost"], 3);
     let id = blocked["runId"].as_str().unwrap();
     for key in blocked["data"]["state"]["requests"]
@@ -3074,7 +3078,7 @@ if ($ARGV[0] eq "--help") {
     let stopped = if abandon {
         let status = dir.cli(&["status", "--workflow", "w"], 0);
         let id = status["runId"].as_str().unwrap();
-        dir.cli(&["stop", "--abandon", "--run", id], 4)["data"]["status"].take()
+        dir.cli(&["cancel", "--run", id], 0)["data"]["status"].take()
     } else {
         dir.cli(&["stop"], 0)["data"].take()
     };

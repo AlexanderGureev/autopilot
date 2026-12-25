@@ -441,6 +441,7 @@ impl Session {
             },
             now,
             WriteCheck::Interrupt(&mut || runtime.interrupted()),
+            None,
         ) {
             Err(Error::Interrupted) => self.apply(db, id, Event::Stop, now)?,
 
@@ -529,7 +530,7 @@ impl Session {
         event: Event,
         now: u64,
     ) -> Result<(), Error> {
-        self.apply_checked(db, id, event, now, WriteCheck::None)
+        self.apply_checked(db, id, event, now, WriteCheck::None, None)
             .map(|_| ())
     }
 
@@ -540,8 +541,14 @@ impl Session {
         event: Event,
         now: u64,
         mut check: WriteCheck<'_>,
+        expected: Option<Mode>,
     ) -> Result<Instant, Error> {
         loop {
+            if expected.is_some_and(|mode| self.state.mode() != mode || self.closed()) {
+                return Err(Error::Conflict(msg!(
+                    "The run mode has changed. Check the current status."
+                )));
+            }
             if self.state.redundant(&event)?
                 || event == Event::Activity && !self.reminder(now).is_zero()
             {
@@ -744,6 +751,7 @@ impl Session {
                     initial,
                     now,
                     WriteCheck::Interrupt(&mut || runtime.interrupted()),
+                    None,
                 )?;
             } else {
                 self.apply(db, id, initial, now)?;

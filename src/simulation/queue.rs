@@ -3941,7 +3941,7 @@ fn emptied(seed: u64) -> Result<(), Message> {
                         .is_some_and(|n| n.len() == 1 && n[0]["notice"]["kind"] == "failed")
                     && status["nextStep"].is_null()
                     && resolution.contains("add")
-                    && resolution.contains("stop --abandon")
+                    && resolution.contains("cancel")
                     && restored.wait("run", live, false, 3, None).is_none(),
                 "INV-018: empty started queue must wait for add or cancellation",
             )?;
@@ -4007,6 +4007,7 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
             abandon: false,
         },
     )?;
+    super::clients::controls(&retired)?;
     let snapshot = super::public("status", retired.summary("run", false, 0))?;
     ensure(
         snapshot["state"] == "queued"
@@ -4103,6 +4104,23 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
             && queue["state"] == "queued",
         "queued rows",
     )?;
+    let mut reserved = Memory::snapshot(&s).read("run")?;
+    let mut db = Memory::snapshot(&reserved);
+    reserved.apply(
+        &mut db.journal(),
+        "run",
+        Event::Begin {
+            run_id: "run".into(),
+        },
+        1,
+    )?;
+    reserved.apply(&mut db.journal(), "run", Event::Pause, 1)?;
+    let waiting = reserved.summary("run", true, 1);
+    ensure(
+        waiting.counts.active == 2 && waiting.admitted().next().is_none(),
+        "unadmitted reservations counted as running",
+    )?;
+
     let queued = serde_json::json!(s.summary("run", false, s.time()));
     ensure(
         queued["state"] == "queued" && queued["progress"]["kind"] == "waiting",
@@ -4135,7 +4153,12 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
         "pause changed visible attempts",
     )?;
     check_mode(&s, "paused")?;
-    let paused = super::public("pause", s.summary("run", true, 5000))?;
+    let snapshot = s.summary("run", true, 5000);
+    ensure(
+        snapshot.counts.active == 2 && snapshot.admitted().count() == 2,
+        "pause hid admitted steps",
+    )?;
+    let paused = super::public("pause", snapshot)?;
     ensure(
         paused["jobs"][2]["waitingFor"].is_null()
             && paused["waits"]["J3/@base"]
@@ -4168,6 +4191,8 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
     )?;
     let mut stopping = Memory::snapshot(&s).read("run")?;
     send(&mut stopping, Event::Stop)?;
+    super::clients::controls(&s)?;
+    super::clients::controls(&stopping)?;
     check_mode(&stopping, "stopped")?;
     send(&mut stopping, Event::Cancel)?;
     check_mode(&stopping, "abandon")?;

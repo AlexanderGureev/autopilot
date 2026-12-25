@@ -181,7 +181,7 @@ pub(super) fn watch<H: Host>(
     host: &H,
     retry: impl Fn(Vec<String>) -> io::Result<Option<u8>>,
     open: Open,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
     let mut view = Screen::open(locale, Mode::Watch, open)?;
     view.ui.writable = writable;
@@ -190,6 +190,15 @@ pub(super) fn watch<H: Host>(
     while signals.pending().next().is_none() {
         host.collect_answers();
         let live = reader.refresh()?;
+        if view.ui.cleanup && !live {
+            if reader.session.state.result() == &crate::app::Status::Cancelled {
+                return Ok(true);
+            }
+            return Err(Failure::request(msg!(
+                "Cancellation incomplete. Check ap status --run {id}",
+                id
+            )));
+        }
         if !view.update(&reader.session, &id, live, &mut |cmd, rev| {
             observed(host, &id, cmd, rev, None)
         })? {
@@ -214,7 +223,7 @@ pub(super) fn watch<H: Host>(
             view.ui = ui;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn confirm(locale: &Locale, text: &str) -> Result<bool, Failure> {
@@ -502,7 +511,11 @@ impl Screen {
             if !self.ui.key(key, s, id, live, apply) {
                 return Ok(false);
             }
-            if self.ui.takeover.is_some() || matches!(self.ui.page, Page::Retry(_)) && key == b'R' {
+            if matches!(self.ui.page, Page::Cancel)
+                || self.ui.cleanup
+                || self.ui.takeover.is_some()
+                || matches!(self.ui.page, Page::Retry(_)) && key == b'R'
+            {
                 break;
             }
             // An Enter in the same read as g or a task selection must
@@ -567,6 +580,7 @@ enum Page {
     Queue,
     Session(Box<session::Transcript>),
     Help,
+    Cancel,
     Question(Option<String>),
     Error(String),
     Preview(String, Box<crate::app::queue::Add>, usize),
@@ -628,6 +642,7 @@ struct Browser {
     writable: bool,
     role: Mode,
     takeover: Option<Vec<String>>,
+    cleanup: bool,
     follow: bool,
     track: bool,
     graphs: Vec<Graph>,
@@ -785,7 +800,9 @@ impl Browser {
         }
 
         let answering = matches!(key, b'\r' | b'\n') && matches!(self.page, Page::Question(_));
-        if !self.writable && (answering || matches!(key, b'R' | b'p' | b':' | b'a' | b'r')) {
+        if !self.writable
+            && (answering || matches!(key, b'R' | b'p' | b's' | b'c' | b':' | b'a' | b'r'))
+        {
             let note = tr!(self.locale, "Read only outside the project directory");
             self.message = Some(Note::Info(note));
             return true;
@@ -821,10 +838,59 @@ impl Browser {
             return true;
         }
 
+        if matches!(self.page, Page::Cancel) {
+            if matches!(key, b'1' | b'2') {
+                let clean = key == b'2';
+                self.back();
+                let result = apply(Change::Cancel { clean }, 0);
+                self.cleanup = clean && result.is_ok();
+                self.result(result);
+            } else if key == b'q' {
+                self.back();
+            }
+            return true;
+        }
         if matches!(self.page, Page::Queue | Page::Graph) {
             self.return_to_queue = matches!(self.page, Page::Queue);
+            if !live && !s.closed() && matches!(key, b'p' | b's' | b'c') {
+                let command = match key {
+                    b'c' => "cancel",
+                    _ if s.state.mode() == crate::app::Mode::Abandon => "cancel",
+                    b's' => "stop",
+                    b'p' if s.state.mode() == crate::app::Mode::Normal => "pause",
+                    _ => "resume",
+                };
+                self.message = Some(Note::Info(format!("ap {command} --run {id}")));
+                return true;
+            }
+            if live && s.answerable() {
+                use crate::app::Mode as RunMode;
+                let action = match (key, s.state.mode()) {
+                    (b'p', RunMode::Normal) => Change::Pause,
+                    (b'p', RunMode::Paused) => Change::Resume,
+                    (b's', RunMode::Normal | RunMode::Paused) => Change::Stop,
+                    (b'c', _) => {
+                        self.page = Page::Cancel;
+                        self.scroll = 0;
+                        self.message = None;
+                        return true;
+                    }
+                    _ => return self.navigation(key, s, id, apply),
+                };
+                self.result(apply(action, 0));
+                return true;
+            }
         }
+        self.navigation(key, s, id, apply)
+    }
 
+    fn navigation(
+        &mut self,
+        key: u8,
+        s: &Session,
+        id: &str,
+        apply: &mut impl FnMut(Change, usize) -> Result<Reply, Failure>,
+    ) -> bool {
         match key {
             b'R' if matches!(self.page, Page::Graph) && !self.selected.is_empty() => {
                 self.follow = false;
@@ -916,14 +982,6 @@ impl Browser {
                     self.page = Page::Session(Box::default());
                     self.scroll = 0;
                 }
-            }
-            b'p' if live && s.answerable() => {
-                let cmd = if s.state.paused() {
-                    Change::Resume
-                } else {
-                    Change::Pause
-                };
-                self.result(apply(cmd, 0));
             }
             b':' => {
                 self.prompt = Some(Prompt::Command(

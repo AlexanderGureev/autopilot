@@ -685,6 +685,15 @@ pub(super) fn summary(locale: &Locale, data: &Summary, full: bool) -> String {
         tr!(locale, "questions {n}", n = c.requests)
     )
     .unwrap();
+    if let Some(status) = data.control_status() {
+        write!(text, "\n{}", locale.text(&status)).unwrap();
+        for path in data.admitted() {
+            write!(text, "  {}", escaped(path)).unwrap();
+        }
+    }
+    if data.state == app::view::RunState::Cancelled {
+        write!(text, "\nap clean --run {run}").unwrap();
+    }
     let steps = &c.steps;
     if steps.total == 0 {
         write!(text, "\n{}", tr!(locale, "No steps")).unwrap();

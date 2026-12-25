@@ -121,6 +121,7 @@ fn locate(entries: &[Entry], request: &Selection) -> Result<Option<Entry>, Strin
 pub(crate) enum Use {
     Read,
     Control,
+    Cancel { clean: bool },
     Preview,
     RetryPreview,
     Edit,
@@ -155,7 +156,10 @@ impl Destination {
 pub(crate) fn select(entries: &[Entry], request: &Selection, usage: Use) -> Result<Route, String> {
     let entry = locate(entries, request)?;
     if let Some(entry) = entry {
-        if !entry.closed || matches!(usage, Use::Read | Use::Control | Use::RetryPreview) {
+        if !entry.closed
+            || matches!(usage, Use::Read | Use::Control | Use::RetryPreview)
+            || matches!((usage, request), (Use::Cancel { .. }, Selection::Id(_)))
+        {
             return Ok(Route::Saved(entry));
         }
         return Ok(Route::Vacant {

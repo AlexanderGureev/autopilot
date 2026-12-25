@@ -828,7 +828,7 @@ impl State {
                 };
                 return Ok(Status::Blocked {
                     reason: msg!(
-                        "{attempt} · dialogue input {port} changed from {previous} to {current}. Check the external result first. If necessary, end the run with stop --abandon and start a new one.",
+                        "{attempt} · dialogue input {port} changed from {previous} to {current}. Check the external result first. If necessary, end the run with cancel and start a new one.",
                         attempt = &action.attempt_id,
                         port,
                         previous = address(previous),

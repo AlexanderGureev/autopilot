@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pty
 from pathlib import Path
 import shutil
 import signal
@@ -19,6 +20,21 @@ def ap(*args, code=0):
     proc = subprocess.run([cli, *args, "--json"], cwd=project, env=env, capture_output=True, timeout=120)
     assert proc.returncode == code, (args, proc.returncode, proc.stdout[:800], proc.stderr[-400:])
     return json.loads(proc.stdout)
+
+
+def discard(rid):
+    pending, = ap("clean", "--run", rid, code=3)["data"]["pending"]
+    assert pending["artifacts"] and pending["nextCommand"] == ["clean", "--run", rid]
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([cli, "clean", "--run", rid], cwd=project, env=env,
+                                stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+        os.write(master, b"yes\n")
+        out, _ = proc.communicate(timeout=60)
+        assert proc.returncode == 0 and rid.encode() in out
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def project_for(name):
@@ -162,13 +178,13 @@ def binary_documents():
     for row in results:
         assert row["sizeBytes"] == len(raw) and row["sha256"] == digest
         assert Path(row["path"]).read_bytes() == raw
-    preview = ap("clean", "--run", rid, "--dry-run")["data"]["runs"][0]
+    preview = ap("clean", "--run", rid, "--dry-run")["data"]["pending"][0]
     assert len(preview["artifacts"]) == 2
     with (state / (rid + ".access")).open("rb") as reader:
         fcntl.flock(reader, fcntl.LOCK_SH)
         ap("clean", "--run", rid, code=2)
         assert archive.read_bytes() == raw
-    ap("clean", "--run", rid)
+    discard(rid)
     assert not root.exists() and (inbox / "child/no").exists()
 
 
@@ -231,7 +247,7 @@ saved={from="write.saved"}
     assert ap("inspect", "J1", "--run", rid)["data"]["nodes"]["J1/write"]["attemptIds"] == ["J1:J1/write:1"]
     (inbox / names[0]).write_bytes(text)
     assert ap("add", "--all")["runId"] != rid
-    ap("clean", "--run", rid)
+    discard(rid)
 
 
 def lost_repair():
@@ -530,7 +546,7 @@ inputs.prompt={from='input.prompt'}
     assert not called()
     request = json.loads((state / rid / "work/J1-0/request").read_text())
     assert request["inputs"] == dict(issue="Z-101", prompt=first)
-    ap("stop", "--abandon", "--run", rid, code=4)
+    ap("cancel", "--run", rid)
 
     # A new queue takes its settings from the disk. They may change as well.
     shutil.copy(kept, program)
@@ -608,7 +624,7 @@ after=["save"]
         assert ap("run")["data"]["status"]["state"] == "succeeded"
         assert file.read_bytes() == (original if case == "intent" else b"edited\n")
         assert (root / "artifacts" / digest).read_bytes() == original
-        ap("clean", "--run", rid, code=2)
+        ap("clean", "--run", rid, code=3)
     assert len(git("worktree", "list").splitlines()) == 2
 
 
@@ -726,7 +742,7 @@ exec /usr/bin/git "$@"
     ap("run")
     assert len(git("worktree", "list").splitlines()) == 1
     assert ap("inspect", "J1", "--run", rid)["data"]["artifacts"]
-    ap("clean", "--run", rid)
+    discard(rid)
 
 
 def private_materials():

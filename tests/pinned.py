@@ -320,7 +320,7 @@ inputs.seq={value=[]}
     assert "outputs.n" in failed["data"]["state"]["nodes"]["echo"]["reason"]
     assert "again" not in failed["data"]["state"]["attempts"]
     rejected = failed["runId"]
-    local("stop", "--abandon", "--run", rejected, code=4)
+    local("cancel", "--run", rejected)
     local("clean", "--run", rejected)
     reply.unlink()
 
@@ -653,7 +653,7 @@ def journal_changes():
         assert run(path, command, "--run", rid, code=1)["error"]["code"] == "storage"
     with sqlite3.connect(site.database) as db:
         db.execute("INSERT INTO history VALUES(?,?,?,?)", row)
-    run(path, "stop", "--abandon", "--run", rid, code=4)
+    run(path, "cancel", "--run", rid)
     assert (site.home / "effects").read_text() == "ask\n"
     run(path, "clean", "--run", rid)
 
@@ -1079,7 +1079,7 @@ def first_commit():
     assert {p.name for p in site.state.iterdir() if p.is_dir()} == {chosen}
     assert (site.home / "effects").read_text() == "ask\n"
     assert run(path,"status")["runId"] == chosen
-    run(path,"stop","--abandon","--run",chosen,code=4)
+    run(path,"cancel","--run",chosen)
     switch(old)
     (site.home / "launcher").write_text("")
     (site.home / "effects").unlink()
@@ -1102,8 +1102,8 @@ def direct():
     assert build["sha256"] == hashlib.sha256(old_path.read_bytes()).hexdigest()
     b, mb = watch(path, owner, old, keys=b"h")
     assert run(path, "run", "--workflow", "block", code=3)["runId"] == owner
-    assert run(path, "stop", "--abandon", code=2)["error"]["code"] == "invalid_request"
-    os.write(ma,b"p")
+    assert run(root, "cancel", "--run", owner, code=2)["error"]["code"] == "invalid_request"
+    os.write(ma,b"\x1bp")
     wait(lambda: run(path,"status")["data"]["mode"] == "paused")
     assert run(path, "pause")["runId"] == owner
     assert run(root, "resume", "--run", owner, code=2)["error"]["code"] == "invalid_request"
@@ -1147,7 +1147,7 @@ def direct():
     switch(old)
     assert "select --run" in run(path, "status", code=2)["error"]["message"]
     for flow in ["ask", "second"]:
-        run(path, "stop", "--abandon", "--run", run(path, "status", "--workflow", flow)["runId"], code=4)
+        run(path, "cancel", "--run", run(path, "status", "--workflow", flow)["runId"])
 
 
 def queue():
@@ -1157,14 +1157,12 @@ def queue():
     job = run(path, "add", "--workflow", "ask")
     run_id = job["runId"]
     switch(new)
-    run(path, "stop", "--abandon", code=2)
     for args in (["add", "--workflow", "checks", "--dry-run"], ["plan"], ["simulate"]):
         assert run(path, *args, code=(0, 3))["runId"] == run_id
     assert run(path, "status", "--run", run_id)["data"]["cursor"] == 1
     assert run(path, "add", "--workflow", "checks")["runId"] == run_id
     assert run(path, "remove", "J2")["runId"] == run_id
     assert run(path, "run", code=3)["runId"] == run_id
-    run(path, "stop", "--abandon", code=2)
     assert run(path, "pause")["runId"] == run_id
     assert not run(path, "status")["data"]["live"]
     switch(old)
@@ -1199,8 +1197,8 @@ def queue():
     source = config.read_text()
     config.write_text("broken")
     for _ in range(2):
-        cancelled = run(path, "stop", "--abandon", "--run", pending, code=4)
-        assert cancelled["runId"] == pending and len(cancelled["data"]["history"]) == 5
+        cancelled = run(path, "cancel", "--run", pending)
+        assert cancelled["runId"] == pending and cancelled["data"]["status"]["cursor"] == 5
     for cmd in ("queue", "status", "watch"):
         assert run(path, cmd, code=2)["error"]["code"]=="invalid_project"
     assert run(path, "status", "--run", pending)["data"]["state"]=="cancelled"
@@ -1216,8 +1214,8 @@ def queue():
     race = run(path, "add", "--workflow", "ask")["runId"]
     assert race != pending and run(path, "status", "--run", pending)["data"]["build"]["version"] == new
     begin = start(path, "run")
-    cancel = start(path, "stop", "--abandon", "--run", race)
-    assert check(cancel, 4)[0]["runId"] == race
+    cancel = start(path, "cancel", "--run", race)
+    assert check(cancel, 0)[0]["runId"] == race
     check(begin, (1, 2, 3, 4))
     assert run(path, "status", "--run", race)["data"]["state"] == "cancelled"
     with sqlite3.connect(site.database) as db:
@@ -1290,7 +1288,7 @@ exec /usr/bin/git "$@"
 
     report = check(repeat, 3)[0]
     assert report["runId"] == selected and report["data"]["status"]["mode"] == "paused"
-    run(path, "stop", "--abandon", "--run", selected, code=4)
+    run(path, "cancel", "--run", selected)
 
     for target in (new, old):
         for command in (["queue"], ["remove", "J1"], ["run"]):
@@ -1300,7 +1298,7 @@ exec /usr/bin/git "$@"
             inflight = start(path, *command)
             wait(held.exists)
             assert not free(selected)
-            run(path, "stop", "--abandon", "--run", selected, code=4)
+            run(path, "cancel", "--run", selected)
             replacement = run(path, "add", "--workflow", "checks")["runId"]
             held.unlink()
             read = command == ["queue"]
@@ -1311,9 +1309,23 @@ exec /usr/bin/git "$@"
             active = run(path, "queue")["data"]
             assert run(path, "status", "--run", replacement)["data"]["cursor"] == 1 and active["jobs"][0]["jobId"] == "J1"
             assert active["runId"] == replacement and active["state"] == "queued"
-            run(path, "stop", "--abandon", "--run", replacement, code=4)
+            run(path, "cancel", "--run", replacement)
             if command != ["run"]:
                 switch(old if target == new else new)
+    # Success after selection but before the pinned client can append Cancel.
+    selected = run(path, "add", "--workflow", "checks")["runId"]
+    (site.home / "first").touch()
+    inflight = start(path, "cancel", "--clean", cli=cli)
+    wait(held.exists)
+    try:
+        assert run(path, "run")["data"]["status"]["state"] == "succeeded"
+        replacement = run(path, "add", "--workflow", "checks")["runId"]
+    finally:
+        held.unlink()
+    refused = check(inflight, 2)[0]
+    assert refused["runId"] == selected and "succeeded" in refused["error"]["message"]
+    assert run(path, "queue")["runId"] == replacement
+    assert run(path, "status", "--run", selected)["data"]["state"] == "succeeded"
     shim.unlink()
 
 
@@ -1376,7 +1388,7 @@ def safety():
     message = outcome["message"]
     assert rid in message and new in message and "get update" in message
     assert hashlib.sha256(active.read_bytes()).hexdigest() in message
-    run(path, "stop", "--abandon", "--run", rid, code=4)
+    run(path, "cancel", "--run", rid)
 
     # A child has access to its output directory. Completing the attempt
     # must consume the original pipes even if both filenames were replaced.
@@ -1415,7 +1427,7 @@ echo '{"status":"completed","message":"done","outputs":{"file":"safe"}}'
         rid = result["runId"]
         assert (site.state / rid / "artifacts" / digest).read_text() == contents
         if code:
-            run(path, "stop", "--abandon", "--run", rid, code=4)
+            run(path, "cancel", "--run", rid)
 
     foreign = site.versions / "foreign"
     foreign.symlink_to(original)
@@ -1477,14 +1489,13 @@ def snapshot():
     return {p: record(p) for p in (site.home / ".local").rglob("*")}
 
 
-def prompt(path, send, during=lambda: None, code=0):
+def prompt(path, send, during=lambda: None, code=0, rid=None):
     master, slave = pty.openpty()
-    proc = subprocess.Popen([site.ap, "clean", "--json"], cwd=path, env=site.env, stdin=slave,
+    proc = subprocess.Popen([site.ap, "clean"] + (["--run", rid] if rid else []), cwd=path, env=site.env, stdin=slave,
                             stdout=subprocess.PIPE, stderr=slave)
-    os.close(slave)
     try:
         text = b""
-        while b"yes" not in text:
+        while (b"(delete)" if rid else b"yes") not in text:
             assert select.select([master], [], [], 60)[0], text
             text += os.read(master, 16384)
         during()
@@ -1492,10 +1503,19 @@ def prompt(path, send, during=lambda: None, code=0):
             proc.send_signal(signal.SIGINT)
         else:
             os.write(master, send)
-        doc, _ = check(proc, code)
-        assert "runId" not in doc and doc["command"] == "clean"
-        return doc, text.decode()
+        output, _ = proc.communicate(timeout=60)
+        while select.select([master], [], [], 0)[0]:
+            try:
+                block = os.read(master, 16384)
+            except OSError:
+                break
+            if not block:
+                break
+            text += block
+        assert proc.returncode == code, (proc.returncode, text, output)
+        return output.decode(), text.decode()
     finally:
+        os.close(slave)
         os.close(master)
         if proc.poll() is None:
             proc.kill()
@@ -1512,14 +1532,14 @@ def batch(path, candidates, skipped=()):
         args = [site.ap, "clean"] + (["--dry-run"] if dry else [])
         result = subprocess.run(args, cwd=path, env=site.env, stdin=subprocess.DEVNULL, capture_output=True)
         if candidates and not dry:
-            assert result.returncode == 2
-            assert b"--dry-run" in result.stderr and b"--run ID" in result.stderr
+            assert result.returncode == 3 and b"ap clean" in result.stdout
         else:
             assert result.returncode == 0 and str(path).encode() in result.stdout
             assert all(key.encode() in result.stdout for key in [*candidates, *skipped])
-    plain = run(path, "clean", code=2 if candidates else 0)
+    plain = run(path, "clean", code=3 if candidates else 0)
     if candidates:
-        assert plain["error"]["code"] == "invalid_request"
+        assert not plain["data"]["runs"]
+        assert {r["runId"] for r in plain["data"]["pending"] if r["nextCommand"] == ["clean"]} == set(candidates)
     else:
         assert plain["data"]["runs"] == plain["data"]["builds"] == []
     assert before == snapshot()
@@ -1568,7 +1588,7 @@ def history():
     blocked = run(path, "run", "--workflow", "ask", code=3)["runId"]
     assert run(path, "clean", "--run", blocked, code=2)["error"]["code"] == "invalid_request"
     run(path, "pause", "--run", blocked)
-    run(path, "stop", "--abandon", "--run", pending, code=4)
+    run(path, "cancel", "--run", pending)
     git(path, "checkout", "-q", "--detach")
     config = path / "autopilot.toml"
     config.write_text("broken")
@@ -1704,7 +1724,7 @@ def history():
     for response in (b"no\n", b"y\n", b"\x04", None):
         before = snapshot()
         cancelled, text = prompt(path, response, code=4)
-        assert cancelled["data"]["runs"] == cancelled["data"]["builds"] == []
+        assert "cancelled" in cancelled and "Removed" not in cancelled
         assert pending in text and before == snapshot()
 
     a, ma = watch(path, one, old, keys=b"h")
@@ -1735,13 +1755,13 @@ def history():
     assert watcher.wait(timeout=60) == 0
     os.close(terminal)
     assert fresh_id not in text and one in text and queue in text
-    assert {r["runId"] for r in result["data"]["runs"]} == {one, pending}
-    assert {r["runId"] for r in result["data"]["skipped"]} == {queue, blocked}
+    assert all(f"Removed  {rid}" in result for rid in [one, pending])
+    assert all(f"Skipped  {rid}" in result for rid in [queue, blocked])
     assert old_binary.exists()
     for rid in [one, pending]:
         gone(path, rid)
     run(path, "clean", "--run", queue)
-    run(linked, "stop", "--abandon", "--run", foreign, code=4)
+    run(linked, "cancel", "--run", foreign)
     run(linked, "clean", "--run", foreign)
     assert old_binary.exists()
     released = run(other, "clean", "--run", still)["data"]["builds"]
@@ -1749,14 +1769,14 @@ def history():
     run(path, "clean", "--run", fresh_id)
     batch(path, [], [blocked])
     assert run(path, "status", "--run", blocked)["data"]["state"] == "paused"
-    run(path, "stop", "--abandon", "--run", blocked, code=4)
+    run(path, "cancel", "--run", blocked)
     run(path, "clean", "--run", blocked)
 
     (path / "block").write_text("exit 1\n")
     failure = run(path, "run", "--workflow", "block", code=1)["runId"]
     assert not run(path, "history")["data"]["runs"][0]["closed"]
     run(path, "clean", "--run", failure, code=2)
-    run(path, "stop", "--abandon", "--run", failure, code=4)
+    run(path, "cancel", "--run", failure)
     run(path, "clean", "--run", failure)
 
     # Reopening the file index must keep the empty run and its pinned build
@@ -1772,7 +1792,7 @@ def history():
     plan = run(other, "clean", "--dry-run")["data"]
     assert not plan["runs"] and not plan["builds"] and [r["runId"] for r in plan["skipped"]] == [empty]
     # The PTY must show a copyable command, including the entire pinned ID.
-    watcher, terminal = watch(other, empty, f"ap stop --abandon --run {empty}", columns=80)
+    watcher, terminal = watch(other, empty, f"ap cancel --run {empty}", columns=80)
     os.write(terminal, b"q")
     assert watcher.wait(timeout=60) == 0
     os.close(terminal)
@@ -1780,38 +1800,178 @@ def history():
     assert run(other, "resume", "--run", empty)["data"]["status"]["build"] == build
     run(other, "clean", "--run", empty)
 
+def restart():
+    path = root / "restart"
+    shutil.copytree(ROOT / "examples/documents", path)
+    (path / "inbox").mkdir(exist_ok=True)
+    (path / "inbox/item").write_text("content")
+    first = run(path, "add", "--all")["runId"]
+    workflow = path / "workflows/copy.toml"
+    workflow.write_text(workflow.read_text().replace('save', 'publish'))
+    chain = "ap cancel --clean && ap add --all && ap run"
+    with sqlite3.connect(site.database) as db:
+        db.execute("CREATE TRIGGER keep BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+    fail = subprocess.run(chain, shell=True, cwd=path, env=site.env, capture_output=True)
+    assert fail.returncode == 1 and first.encode() in fail.stderr and b"cancelled" in fail.stderr
+    with sqlite3.connect(site.database) as db:
+        db.execute("DROP TRIGGER keep")
+    assert [r["runId"] for r in run(path, "history")["data"]["runs"]] == [first]
+    newer = run(path, "add", "--all")["runId"]
+    assert newer != first
+    workflow.write_text(workflow.read_text().replace('publish', 'export'))
+    done = subprocess.run(chain, shell=True, cwd=path, env=site.env, capture_output=True)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    gone(path, newer)
+    final, previous = run(path, "history")["data"]["runs"]
+    assert previous["runId"] == first and final["state"] == "succeeded"
+    rid = final["runId"]
+    assert "J1/export" in run(path, "inspect", "J1", "--run", rid)["data"]["nodes"]
+    for args in [[], ["--clean"]]:
+        refusal = run(path, "cancel", "--run", rid, *args, code=2)
+        assert "succeeded" in refusal["error"]["message"] and "data" not in refusal
+    assert subprocess.run(chain, shell=True, cwd=path, env=site.env, capture_output=True).returncode == 2
+    assert run(path, "history")["data"]["runs"] == [final, previous]
+
+
 def repositories():
     path = project("retained", True)
+    outside = root / "link-target"
+    outside.write_text("keep")
+    (path / "tracked-link").symlink_to(outside)
+    git(path, "add", "tracked-link")
+    git(path, "commit", "-qm", "tracked link")
     run(path, "add", "--workflow", "ask")
-    rid = run(path, "run", code=3)["runId"]
-    tree, = (site.state / rid / "work").glob("*/author")
-    changed = tree / "ask"
-    changed.write_text("do not lose")
-    run(path, "stop", "--abandon", "--run", rid, code=4)
+    clean = run(path, "run", code=3)["runId"]
+    run(path, "cancel", "--run", clean)
+    folder, = (site.state / clean / "work").glob("*/author/workflows")
+    folder.chmod(0o555)
+    try:
+        assert str(folder) in run(path, "clean", "--run", clean, code=2)["error"]["message"]
+    finally:
+        folder.chmod(0o755)
+    run(path, "clean", "--run", clean, "--dry-run")
+    run(path, "clean", "--run", clean)
+    assert outside.read_text() == "keep"
 
-    def listing():
-        return [subprocess.check_output(["/usr/bin/git", *args], cwd=path, env=site.env)
-                for args in (["worktree", "list", "--porcelain"], ["show-ref"], ["ls-files", "--stage"])]
+    # Releasing one checkout does not invalidate another run's evidence.
+    for _ in range(2):
+        run(path, "add", "--workflow", "ask")
+        run(path, "run", code=3)
+        run(path, "cancel")
+    prompt(path, b"yes\n")
+    assert not run(path, "history")["data"]["runs"]
 
-    prior = listing()
+    def checkout():
+        run(path, "add", "--workflow", "ask")
+        rid = run(path, "run", code=3)["runId"]
+        tree, = (site.state / rid / "work").glob("*/author")
+        (tree / "ask").write_text("index version")
+        git(tree, "add", "ask")
+        (tree / "ask").write_text("working version")
+        (tree / "draft").write_text("private draft")
+        (tree / ".gitignore").write_text("cache\n")
+        (tree / "cache").write_text("secret")
+        return rid, tree
+
+    def read(tree, *args):
+        return subprocess.check_output(["/usr/bin/git", *args], cwd=tree, env=site.env)
+
+    rid, tree = checkout()
+    head = read(tree, "rev-parse", "HEAD")
+    result = run(path, "cancel", "--clean", code=3)
+    assert result["runId"] == rid and result["data"]["status"]["state"] == "cancelled"
+    pending, = result["data"]["cleanup"]["pending"]
+    assert pending["nextCommand"] == ["clean", "--run", rid]
+    row, = pending["worktrees"]
+    assert row["path"] == str(tree) and {"MM ask", "?? draft", "!! cache"} <= set(row["changes"]), row
+    assert "secret" not in str(result) and "private draft" not in str(result)
+    assert run(path, "clean", "--dry-run")["data"]["pending"] == [pending]
+    assert "ap clean --run" in run(path, "cancel", "--run", rid, "--clean", code=2)["error"]["message"]
+    run(path, "cancel", "--clean", code=2)
+    prior = read(path, "worktree", "list", "--porcelain")
     before = snapshot()
-    reason, = run(path, "clean", "--dry-run")["data"]["skipped"]
-    assert "git worktree list" in reason["reason"]
-    run(path, "clean", "--run", rid, code=2)
-    assert changed.read_text() == "do not lose" and listing() == prior and snapshot() == before
+    prompt(path, b"\n", code=4, rid=rid)
+    for forbidden in [path, tree / "free", site.state / "free"]:
+        prompt(path, f"save\n{forbidden}\n".encode(), code=2, rid=rid)
+    assert snapshot() == before and read(path, "worktree", "list", "--porcelain") == prior
 
-    # Even if the whole directory disappears the registration is decisive.
     tree.rename(root / "held-checkout")
     run(path, "clean", "--run", rid, code=2)
+    tree.mkdir()
+    (tree / "foreign").write_text("keep")
+    run(path, "clean", "--run", rid, code=2)
+    assert (tree / "foreign").read_text() == "keep"
+    shutil.rmtree(tree)
     (root / "held-checkout").rename(tree)
-    git(path, "worktree", "remove", "--force", str(tree))
-    prior = listing()
-    reference = f"refs/autopilot/bases/{rid}".encode()
-    pinned, = [line for line in prior[1].splitlines(keepends=True) if reference in line]
-    prior[1] = prior[1].replace(pinned,b"")
+    other = project("other-repository", True)
+    prompt(path, f"save\n{other / 'preserved'}\n".encode(), code=2, rid=rid)
+    nested = tree / "nonowned"
+    git(other, "worktree", "add", "--detach", str(nested))
+    (nested / "private").write_text("foreign")
+    assert "nonowned" in run(path, "clean", "--run", rid, code=2)["error"]["message"]
+    assert (nested / "private").read_text() == "foreign"
+    git(other, "worktree", "remove", "--force", str(nested))
+    for flag in ("assume-unchanged", "skip-worktree"):
+        git(tree, "update-index", "--" + flag, "ask")
+        assert "ask" in run(path, "clean", "--run", rid, code=2)["error"]["message"]
+        git(tree, "update-index", "--no-" + flag, "ask")
+    git(path, "worktree", "lock", str(tree))
+    run(path, "clean", "--run", rid, code=2)
+    git(path, "worktree", "unlock", str(tree))
+    prompt(path, b"delete\nyes\n", lambda: (tree / "ask").write_text("another version"), code=2, rid=rid)
+    assert (tree / "ask").read_text() == "another version"
+
+    # Leave the original history in place after Git has transferred ownership.
+    dest = root / "preserved"
+    with sqlite3.connect(site.database) as db:
+        db.execute("CREATE TRIGGER fail_clean BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+    _, text = prompt(path, f"save\n{dest}\nyes\n".encode(), code=1, rid=rid)
+    assert str(dest) in text and dest.is_dir(), text
+    with sqlite3.connect(site.database) as db:
+        db.execute("DROP TRIGGER fail_clean")
+    retry, = run(path, "clean", "--run", rid, "--dry-run")["data"]["runs"]
+    assert not retry.get("worktrees") and retry["saved"] == [str(dest)]
     run(path, "clean", "--run", rid)
-    assert listing() == prior
     gone(path, rid)
+    assert read(dest, "rev-parse", "HEAD") == head and read(dest, "show", ":ask") == b"index version"
+    assert (dest / "ask").read_text() == "another version" and (dest / "cache").read_text() == "secret"
+    assert (dest / "draft").read_text() == "private draft" and (dest / "tracked-link").is_symlink()
+    assert str(dest).encode() in read(path, "worktree", "list", "--porcelain")
+
+    for code in [3, 4]:
+        rid, tree = checkout()
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen("ap cancel --clean && touch unexpected", shell=True, cwd=path, env=site.env,
+                                    stdin=slave if code == 4 else subprocess.DEVNULL, stderr=slave, stdout=subprocess.PIPE)
+            if code == 4:
+                os.write(master, b"no\n")
+            out, _ = proc.communicate(timeout=60)
+            assert proc.returncode == code and rid.encode() in out and not (path / "unexpected").exists()
+        finally:
+            os.close(master)
+            os.close(slave)
+        assert tree.exists() and run(path, "status", "--run", rid)["data"]["state"] == "cancelled"
+        if code == 3:
+            prompt(path, b"delete\nyes\n", rid=rid)
+    safe = run(path, "run", "--workflow", "checks")["runId"]
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([site.ap, "clean", "--json"], cwd=path, env=site.env, stdin=slave,
+                                stdout=subprocess.PIPE, stderr=slave)
+        mixed = check(proc, 3)[0]["data"]
+        assert mixed["runs"] == [] and not mixed["skipped"]
+        assert {tuple(r["nextCommand"]) for r in mixed["pending"]} == {("clean",), ("clean","--run",rid)}
+    finally:
+        os.close(slave)
+        os.close(master)
+    result, text = prompt(path, b"yes\n", code=3)
+    assert f"only these runs permanently [{safe}]" in text and f"Pending decision  {rid}" in text
+    assert f"Removed  {safe}" in result and f"ap clean --run {rid}" in result and tree.exists()
+    gone(path, safe)
+    prompt(path, b"delete\nyes\n", rid=rid)
+    gone(path, rid)
+    assert outside.read_text() == "keep" and (dest / "ask").read_text() == "another version"
 
 
 def interrupted(previous):
@@ -1883,11 +2043,11 @@ exec /usr/bin/git "$@"
     before = snapshot()
     run(path, "clean", "--run", current, env=dict(site.env, AUTOPILOT_ROLE="executor"), code=2)
     refused, text = prompt(path, b"\n", code=4)
-    assert "leftovers" in text and not refused["data"]["runs"] and snapshot() == before
+    assert "leftovers" in text and "cancelled" in refused and snapshot() == before
     fresh = completed_queue()
     plan = batch(path, [current, fresh])
     result, _ = prompt(path, b"yes\n")
-    assert result["data"] == dict(plan, dryRun=False)
+    assert all(row["runId"] in result for row in plan["runs"]) and "Skipped" not in result
     gone(path, current)
     gone(path, fresh)
 
@@ -1896,7 +2056,7 @@ exec /usr/bin/git "$@"
     changed = completed_queue()
     target_output = next((site.state / changed).glob("attempts/*/stdout"))
     result, _ = prompt(path, b"yes\n", lambda: target_output.write_bytes(b"?" * target_output.stat().st_size))
-    assert result["data"]["runs"] == [] and result["data"]["skipped"][0]["runId"] == changed
+    assert "Removed" not in result and f"Skipped  {changed}" in result
     assert target_output.exists()
 
     completed = completed_queue()
@@ -1905,10 +2065,9 @@ exec /usr/bin/git "$@"
     with sqlite3.connect(site.database) as db:
         db.execute(f"""CREATE TRIGGER reject BEFORE DELETE ON runs WHEN OLD.id='{changed}'
                    BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
-    failed, _ = prompt(path, b"yes\n", lambda: changed_output.write_text("keep"), code=1)
-    assert failed["error"]["code"] == "storage"
-    assert changed in failed["error"]["message"] and completed in failed["error"]["message"]
-    assert stale in failed["error"]["message"] and changed_output.read_text() == "keep"
+    _, failed = prompt(path, b"yes\n", lambda: changed_output.write_text("keep"), code=1)
+    assert "Storage" in failed and changed in failed and completed in failed
+    assert stale in failed and changed_output.read_text() == "keep"
     gone(path, completed)
     assert run(path, "status", "--run", changed)["data"]["state"] == "succeeded" and target_output.exists()
     with sqlite3.connect(site.database) as db:
@@ -1976,7 +2135,7 @@ def older_index():
 
     site.database.write_bytes(saved)
     assert run(path, "queue")["runId"] == rid
-    run(path, "stop", "--abandon", "--run", rid, code=4)
+    run(path, "cancel", "--run", rid)
 
     # A live handoff marker protects an unreferenced build during exec, while
     # an expired marker is preserved by --dry-run and removed by real collect.
@@ -2032,7 +2191,7 @@ exec /usr/bin/git "$@"
     assert before == snapshot()
     assert run(path, "status", "--run", rid)["data"]["state"] == "queued"
     assert not stage.exists() and destination.is_dir()
-    run(path, "stop", "--abandon", "--run", rid, code=4)
+    run(path, "cancel", "--run", rid)
     run(path, "clean", "--run", rid)
 
 
@@ -2053,6 +2212,7 @@ with tempfile.TemporaryDirectory() as tmp:
     repositories()
     interrupted(cli)
     aborted_start()
+    restart()
     print("History and cleanup OK", old, new)
 
 

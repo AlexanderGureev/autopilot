@@ -1,6 +1,8 @@
+use crate::app::cleanup::{Trees, Worktree};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Error};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{Reservation, git, key};
 use crate::app::{Target, cleanup::Check, receipt};
@@ -14,7 +16,7 @@ pub(crate) fn check(
     target: &Target,
     materials: &Path,
     phase: Check<'_>,
-) -> Result<(), Message> {
+) -> Result<Trees, Message> {
     let recovery = matches!(phase, Check::Recovery);
     let problem = || msg!("Check git worktree list, the service refs and the Git materials");
     let read = |args: &[&str]| git(root, args).map_err(|_| problem());
@@ -27,17 +29,68 @@ pub(crate) fn check(
     }
 
     let original = materials.with_file_name(id);
-    let listing = read(&["worktree", "list", "--porcelain", "-z"])?;
-    for path in listing
-        .split('\0')
-        .filter_map(|s| s.strip_prefix("worktree "))
-    {
-        if Path::new(path).starts_with(materials) || Path::new(path).starts_with(&original) {
-            return Err(Message::sentences([
-                msg!("A worktree is still registered."),
-                problem(),
-            ]));
+    let mut trees = Trees::default();
+    let paths = listing(root)?;
+    if !recovery {
+        for name in ["work", "git"] {
+            receipt::identity(&materials.join(name)).map_err(|_| problem())?;
         }
+        let mut missing = std::collections::BTreeSet::new();
+        let slots =
+            markers(materials, id, &mut missing).map_err(|e| Message::from(e).within(problem()))?;
+        // A move can outlive a failed history commit. Its original marker
+        // identifies the surviving registration for display only.
+        if !missing.is_empty() {
+            for path in &paths {
+                if !path.starts_with(materials)
+                    && receipt::identity(path).is_ok_and(|owner| missing.contains(&owner))
+                {
+                    trees.saved.push(path.clone());
+                }
+            }
+        }
+        for dir in slots {
+            if !matches!(phase, Check::Saved(_)) || paths.iter().filter(|p| p == &&dir).count() != 1
+            {
+                return Err(format!(
+                    "{}: check git worktree list and the registration",
+                    dir.display()
+                )
+                .into());
+            }
+            let tree = inspect(&dir, target).map_err(|e| {
+                e.within(format!(
+                    "{}: check git worktree list and status",
+                    dir.display()
+                ))
+            })?;
+            trees
+                .excluded
+                .push(dir.strip_prefix(materials).unwrap().to_owned());
+            trees.worktrees.push(tree);
+        }
+    }
+    for path in &paths {
+        if (path.starts_with(materials) || path.starts_with(&original))
+            && !trees.worktrees.iter().any(|t| t.path == *path)
+        {
+            return Err(format!(
+                "{}: unmatched registration. Check git worktree list",
+                path.display()
+            )
+            .into());
+        }
+    }
+    // Outside registrations constrain move destinations only. Releasing
+    // another run in a common cleanup must not invalidate this one.
+    if trees.worktrees.iter().any(|t| !t.changes.is_empty()) {
+        trees.registered = paths;
+        trees.registered.push(
+            materials
+                .parent()
+                .ok_or("missing state directory")?
+                .canonicalize()?,
+        );
     }
 
     let refs = references(root, id, materials, recovery)?;
@@ -64,12 +117,7 @@ pub(crate) fn check(
         }
     }
 
-    // After commit the exact marker set is covered by the receipt. Some
-    // of those files can already be gone, including the matching pairs.
-    if !recovery {
-        markers(materials, id).map_err(|_| problem())?;
-    }
-    Ok(())
+    Ok(trees)
 }
 
 pub(crate) fn retained(
@@ -134,7 +182,12 @@ fn unfinished(folder: &Path, reservation: Option<&Reservation>) -> io::Result<bo
     Ok(true)
 }
 
-fn markers(root: &Path, id: &str) -> io::Result<()> {
+fn markers(
+    root: &Path,
+    id: &str,
+    missing: &mut std::collections::BTreeSet<String>,
+) -> io::Result<Vec<PathBuf>> {
+    let mut slots = Vec::new();
     let invalid = || Error::other("unconfirmed Git materials");
     for item in fs::read_dir(root.join("git"))? {
         let item = item?;
@@ -194,8 +247,18 @@ fn markers(root: &Path, id: &str) -> io::Result<()> {
                 }
                 continue;
             }
+            if file.file_type()?.is_dir()
+                && path.extension().is_none()
+                && path.with_extension("owned").symlink_metadata()?.is_file()
+            {
+                slots.push(path);
+                continue;
+            }
             if !file.file_type()?.is_file() {
-                return Err(invalid());
+                return Err(Error::other(format!(
+                    "{}: missing ownership marker",
+                    path.display()
+                )));
             }
 
             if name == "author.reserved" {
@@ -224,9 +287,13 @@ fn markers(root: &Path, id: &str) -> io::Result<()> {
             {
                 return Err(invalid());
             }
+            if !folder.join(slot).try_exists()? {
+                missing.insert(owner.to_owned());
+            }
         }
     }
-    Ok(())
+    slots.sort();
+    Ok(slots)
 }
 
 // A stored marker and the exact direct ref must agree. A foreign name
@@ -297,5 +364,219 @@ pub(crate) fn release(
             &target.base,
         ],
     )?;
+    Ok(())
+}
+
+// Git can return success with only a partial listing on stdout.
+fn complete(output: std::process::Output) -> Result<String, Message> {
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err("incomplete Git inspection".into());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "non-UTF-8 Git paths".into())
+}
+
+fn listing(root: &Path) -> Result<Vec<PathBuf>, Message> {
+    let text = complete(super::invoke(
+        root,
+        &["worktree", "list", "--porcelain", "-z"],
+    )?)?;
+    let entries: Vec<_> = text
+        .split('\0')
+        .filter_map(|line| line.strip_prefix("worktree ").map(PathBuf::from))
+        .collect();
+    if entries.is_empty() || !text.ends_with("\0\0") || entries.iter().any(|p| !p.is_absolute()) {
+        return Err("incomplete git worktree list".into());
+    }
+    Ok(entries)
+}
+
+fn writable(path: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, access};
+    access(path, Access::WRITE_OK | Access::EXEC_OK).map_err(|_| {
+        Error::other(format!(
+            "check write and search permissions on {}",
+            path.display()
+        ))
+    })
+}
+
+// Status alone cannot distinguish two edits of a path already marked M.
+// Include the actual index and every file, even ignored ones, without
+// following links. Refuse nested repositories and filesystem boundaries.
+fn fingerprint(path: &Path, root: &Path, device: u64, hash: &mut Sha256) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata()?;
+    if meta.dev() != device {
+        return Err(Error::other("different worktree device"));
+    }
+    hash.update(format!(
+        "{}:{}:{}:{}:{}:",
+        meta.ino(),
+        meta.mode(),
+        meta.len(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    ));
+    if meta.is_symlink() {
+        hash.update(path.read_link()?.as_os_str().as_bytes());
+        return Ok(0);
+    }
+    if meta.is_file() {
+        let input = fs::File::from(rustix::fs::open(
+            path,
+            receipt::FLAGS,
+            rustix::fs::Mode::empty(),
+        )?);
+        if input.metadata()?.ino() != meta.ino() {
+            return Err(Error::other("worktree changed"));
+        }
+        hash.update(crate::app::materials::copy(&input, io::sink())?);
+        return Ok(meta.len());
+    }
+    if !meta.is_dir() {
+        return Err(Error::other("special file in worktree"));
+    }
+    let mut entries = fs::read_dir(path)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    // Git may unregister a checkout even if removing its contents fails.
+    if !entries.is_empty() {
+        writable(path)?;
+    }
+    entries.sort();
+    let mut total = 0;
+    for item in entries {
+        if item
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            && (path != root || !item.symlink_metadata()?.is_file())
+        {
+            return Err(Error::other(format!(
+                "nested repository {}",
+                item.display()
+            )));
+        }
+        let bytes = item.as_os_str().as_bytes();
+        hash.update(bytes.len().to_le_bytes());
+        hash.update(bytes);
+        total += fingerprint(&item, root, device, hash)?;
+    }
+    Ok(total)
+}
+
+fn inspect(dir: &Path, target: &Target) -> Result<Worktree, Message> {
+    use std::os::unix::fs::MetadataExt;
+    let marker = dir.with_extension("owned");
+    if !marker.symlink_metadata()?.is_file() {
+        return Err("missing worktree marker".into());
+    }
+    let data = fs::read_to_string(marker)?;
+    let mut lines = data.lines();
+    if lines.next() != Some(&super::identity(dir)?) || !super::registered_slot(dir, target)? {
+        return Err("unconfirmed worktree ownership or registration".into());
+    }
+    let admin = super::unlocked(dir)?;
+    writable(dir.parent().ok_or("invalid worktree path")?)?;
+    writable(&admin)?;
+    writable(admin.parent().ok_or("invalid Git directory")?)?;
+    let head = super::head(dir, "HEAD")?;
+    if lines.next() != Some(&head) {
+        return Err("unexpected worktree HEAD".into());
+    }
+    let index = admin.join("index");
+    if !index.symlink_metadata()?.is_file() {
+        return Err("missing worktree index".into());
+    }
+    let mut hash = Sha256::new();
+    hash.update(data);
+    hash.update(super::identity(&admin)?);
+    let device = dir.symlink_metadata()?.dev();
+    fingerprint(&index, dir, admin.symlink_metadata()?.dev(), &mut hash)?;
+    let bytes = fingerprint(dir, dir, device, &mut hash)?;
+    let tracked = complete(super::invoke(dir, &["ls-files", "-v", "--stage", "-z"])?)?;
+    for entry in tracked.split_terminator('\0') {
+        let (meta, path) = entry.split_once('\t').ok_or("invalid Git index")?;
+        let (tag, meta) = meta.split_once(' ').ok_or("invalid index tag")?;
+        if tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()) {
+            return Err(format!(
+                "check assume-unchanged or skip-worktree on {path:?} with git ls-files -v"
+            )
+            .into());
+        }
+        super::check_module(dir, meta, path)?;
+    }
+    let (mut cmd, _) = super::unfiltered(dir)?;
+    let status = complete(
+        cmd.args([
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ])
+        .output()?,
+    )?;
+    let changes: Vec<_> = status.lines().map(str::to_owned).collect();
+    if changes.is_empty() {
+        let tmp = tempfile::tempdir()?;
+        if !super::unchanged_index(dir, "HEAD")?
+            || super::worktree_change(dir, &head, &tmp.path().join("index"), |_| false)?.is_some()
+            || !complete(super::invoke(
+                dir,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                ],
+            )?)?
+            .is_empty()
+        {
+            return Err("Git status does not cover the worktree changes".into());
+        }
+    }
+    Ok(Worktree {
+        path: dir.into(),
+        changes,
+        bytes,
+        fingerprint: receipt::hex(&hash.finalize()),
+    })
+}
+
+pub(crate) fn dispose(
+    root: &Path,
+    target: &Target,
+    tree: &Worktree,
+    destination: Option<&Path>,
+) -> Result<(), Message> {
+    let dir = &tree.path;
+    let name = dir.to_str().ok_or("invalid worktree path")?;
+    if !listing(root)?.contains(dir) || inspect(dir, target)? != *tree {
+        return Err(format!("{name}: worktree changed, check git worktree list and status").into());
+    }
+    if let Some(dest) = destination {
+        if !matches!(dest.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+            return Err("destination changed".into());
+        }
+        git(
+            root,
+            &[
+                "worktree",
+                "move",
+                name,
+                dest.to_str().ok_or("invalid destination")?,
+            ],
+        )?;
+        if !super::registered_slot(dest, target)? || !listing(root)?.contains(&dest.to_owned()) {
+            return Err(format!("check moved worktree {}", dest.display()).into());
+        }
+    } else if tree.changes.is_empty() {
+        git(root, &["worktree", "remove", name])?;
+    } else {
+        git(root, &["worktree", "remove", "--force", name])?;
+    }
     Ok(())
 }

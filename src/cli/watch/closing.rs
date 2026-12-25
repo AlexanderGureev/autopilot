@@ -108,6 +108,15 @@ fn short(args: &[String]) -> String {
 // A command is copied as a whole, so it is never cut to the width of the window.
 fn commands(locale: &Locale, data: &Summary, canvas: Canvas) -> Vec<String> {
     let mut rows = Vec::new();
+    if data.state == RunState::Cancelled {
+        rows.push((
+            tr!(locale, "Next"),
+            format!(
+                "ap clean --run {}",
+                data.run_id.as_deref().unwrap_or_default()
+            ),
+        ));
+    }
     let advice = [&data.advice.next_read, &data.advice.next_step];
     if data.state != RunState::Succeeded {
         for args in advice.into_iter().flatten() {

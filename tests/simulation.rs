@@ -292,7 +292,8 @@ fn guide() {
 
     for _ in 0..2 {
         for topic in [
-            "commands", "get", "update", "history", "clean", "plan", "run", "events", "simulate",
+            "commands", "get", "update", "history", "clean", "cancel", "plan", "run", "events",
+            "simulate",
         ] {
             dir.cli(&["get", topic], 0);
         }
@@ -4215,7 +4216,7 @@ id="audit""#)
     assert!(graph.find("J2/deliver  local").unwrap() < graph.find("J1  workflow").unwrap());
     dir.write("branch", "detached");
     dir.cli(&["add", "001"], 2);
-    for command in ["status", "pause", "resume", "stop"] {
+    for command in ["status", "pause", "resume", "stop", "cancel"] {
         let err = dir.cli(&[command], 2);
         assert!(err["error"]["message"].as_str().unwrap().contains("--run"));
     }

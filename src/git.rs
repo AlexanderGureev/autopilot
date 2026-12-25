@@ -708,27 +708,7 @@ fn worktree_change(
 ) -> Result<Option<String>, Message> {
     indexed(dir, index, &["read-tree", expected])?;
 
-    let args = [
-        "config",
-        "--name-only",
-        "-z",
-        "--get-regexp",
-        r"^filter\..*\.(clean|process|required)$",
-    ];
-    let filters = match invoke(dir, &args)? {
-        out if out.status.code() == Some(1) && out.stderr.is_empty() => String::new(),
-        out => check(out, &args)?,
-    };
-    let mut files = command(dir);
-    for name in filters.split_terminator('\0') {
-        let value = if name.ends_with(".required") {
-            "false"
-        } else {
-            ""
-        };
-        files.arg("-c").arg(format!("{name}={value}"));
-    }
-
+    let (mut files, no_filters) = unfiltered(dir)?;
     let args = [
         "ls-files",
         "-z",
@@ -752,7 +732,7 @@ fn worktree_change(
         if kind == "?" && saved(path) {
             continue;
         }
-        if kind == "?" || filters.is_empty() {
+        if kind == "?" || no_filters {
             changed = Some(path);
             break;
         }
@@ -957,6 +937,79 @@ fn discard(parent: &fs::File, path: &Path) -> std::io::Result<()> {
         discard(&dir, Path::new(&child))?;
     }
     Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+}
+
+fn registered_slot(dir: &Path, target: &Target) -> Result<bool, Message> {
+    let pointer = dir.join(".git");
+    if pointer.is_symlink() || !pointer.is_file() {
+        return Ok(false);
+    }
+    let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
+    let backlink = fs::read_to_string(git_dir.join("gitdir")).map_err(error)?;
+    let linked = git_dir.join(backlink.trim_end_matches('\n'));
+    if linked.canonicalize().map_err(error)? != pointer.canonicalize().map_err(error)? {
+        return Ok(false);
+    }
+
+    let args = ["symbolic-ref", "-q", "HEAD"];
+    let out = invoke(dir, &args)?;
+    match out.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )? == target.repository),
+        _ => check(out, &args).map(|_| false),
+    }
+}
+
+fn unlocked(dir: &Path) -> Result<PathBuf, Message> {
+    let admin = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
+    for name in ["locked", "index.lock", "HEAD.lock"] {
+        if !matches!(admin.join(name).symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err("locked worktree".into());
+        }
+    }
+    Ok(admin)
+}
+
+fn check_module(dir: &Path, meta: &str, path: &str) -> Result<(), Message> {
+    use crate::app::materials;
+    if meta.starts_with("160000 ")
+        && let Some(module) = materials::source_directory(dir, path, None)?
+    {
+        for entry in rustix::fs::Dir::read_from(&module).map_err(error)? {
+            if !matches!(entry.map_err(error)?.file_name().to_bytes(), b"." | b"..") {
+                return Err(format!("populated submodule {path}").into());
+            }
+        }
+    }
+    Ok(())
+}
+fn unfiltered(dir: &Path) -> Result<(Command, bool), Message> {
+    let args = [
+        "config",
+        "--name-only",
+        "-z",
+        "--get-regexp",
+        r"^filter\..*\.(clean|process|required)$",
+    ];
+    let filters = match invoke(dir, &args)? {
+        out if out.status.code() == Some(1) && out.stderr.is_empty() => String::new(),
+        out => check(out, &args)?,
+    };
+    let mut files = command(dir);
+    for name in filters.split_terminator('\0') {
+        let value = if name.ends_with(".required") {
+            "false"
+        } else {
+            ""
+        };
+        files.arg("-c").arg(format!("{name}={value}"));
+    }
+
+    Ok((files, filters.is_empty()))
 }
 
 fn registered(root: &Path, dir: &Path) -> Result<bool, Message> {
@@ -1283,27 +1336,7 @@ impl Attempt<'_> {
     }
 
     fn registered_slot(&self, dir: &Path) -> Result<bool, Message> {
-        let pointer = dir.join(".git");
-        if pointer.is_symlink() || !pointer.is_file() {
-            return Ok(false);
-        }
-        let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
-        let backlink = fs::read_to_string(git_dir.join("gitdir")).map_err(error)?;
-        let linked = git_dir.join(backlink.trim_end_matches('\n'));
-        if linked.canonicalize().map_err(error)? != pointer.canonicalize().map_err(error)? {
-            return Ok(false);
-        }
-
-        let args = ["symbolic-ref", "-q", "HEAD"];
-        let out = invoke(dir, &args)?;
-        match out.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(git(
-                dir,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )? == self.scope.queue.git().repository),
-            _ => check(out, &args).map(|_| false),
-        }
+        registered_slot(dir, self.scope.queue.git())
     }
 
     fn recover_checkout(&self) -> Result<Option<Outcome>, Message> {
@@ -1316,7 +1349,7 @@ impl Attempt<'_> {
 
         let obstacle = |reason: &str| {
             Some(fact(Fact::Obstacle(format!(
-                "{reason} at {}. Preserve the checkout, inspect git worktree list and {}. Restore the reserved tree or stop --abandon --run ID and requeue after verifying ownership.",
+                "{reason} at {}. Preserve the checkout, inspect git worktree list and {}. Restore the reserved tree or cancel --run ID and requeue after verifying ownership.",
                 self.dir.display(),
                 self.namespace
             ))))
@@ -1804,10 +1837,7 @@ impl Attempt<'_> {
         if !self.registered_slot(dir)? || !registered(self.root, dir)? {
             return Err("unconfirmed registration".into());
         }
-        let admin = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
-        if admin.join("locked").try_exists()? || admin.join("index.lock").try_exists()? {
-            return Err("locked worktree".into());
-        }
+        unlocked(dir)?;
         if head(dir, "HEAD")? != expected_head || !unchanged_index(dir, "HEAD")? {
             return Err("changed HEAD or index".into());
         }
@@ -1848,15 +1878,7 @@ impl Attempt<'_> {
         for entry in tracked.split_terminator('\0') {
             let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
             saved.remove(path);
-            if meta.starts_with("160000 ")
-                && let Some(module) = materials::source_directory(dir, path, None)?
-            {
-                for entry in rustix::fs::Dir::read_from(&module).map_err(error)? {
-                    if !matches!(entry.map_err(error)?.file_name().to_bytes(), b"." | b"..") {
-                        return Err(format!("populated submodule {path}").into());
-                    }
-                }
-            }
+            check_module(dir, meta, path)?;
         }
         for (path, hash) in saved {
             match materials::snapshot(dir, path, std::io::sink()) {

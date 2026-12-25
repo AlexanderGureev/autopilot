@@ -78,6 +78,16 @@ pub(super) const PAUSE: Key = Key(
     msg!("Pause"),
     msg!("Suspend or continue the dispatch of new steps"),
 );
+pub(super) const INTERRUPT: Key = Key(
+    "s",
+    msg!("Stop"),
+    msg!("Interrupt current steps, resume later"),
+);
+pub(super) const CANCEL: Key = Key(
+    "c",
+    msg!("Cancel"),
+    msg!("Choose permanent cancellation with or without cleanup"),
+);
 pub(super) const RETRY: Key = Key(
     "R",
     msg!("Retry"),
@@ -113,7 +123,9 @@ pub(super) const CLOSE: Key = Key(
 pub(super) const VIEW: &[Key] = &[
     SELECT, OPEN, BACK, LOCATE, QUESTION, TOOLS, PREVIOUS, FOLLOW, HELP,
 ];
-pub(super) const CONTROL: &[Key] = &[REPLY, APPROVE, REJECT, PAUSE, RETRY, COMMAND];
+pub(super) const CONTROL: &[Key] = &[
+    REPLY, APPROVE, REJECT, PAUSE, INTERRUPT, CANCEL, RETRY, COMMAND,
+];
 pub(super) const QUEUE: &[Key] = &[
     Key(
         ":add 010",

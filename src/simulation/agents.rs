@@ -2830,7 +2830,8 @@ argv=["ask"]
             && status["counts"]["active"] == 1
             && status["nextRead"][0] == "wait"
             && status["nextStep"].is_null()
-            && serde_json::json!(cancelling.summary("r", false, 0))["nextStep"][0] == "resume"
+            && serde_json::json!(cancelling.summary("r", false, 0))["nextStep"]
+                == serde_json::json!(["cancel", "--run", "r"])
     );
     let mut rows = Vec::new();
     cancelling.events(Some("1:right:1"), 0, None, |v| {

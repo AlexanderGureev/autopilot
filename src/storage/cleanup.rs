@@ -10,7 +10,7 @@ use super::{
     Binding, Database, acquire, acquire_at, available, check_materials, complete, decode, digest,
     directory, entries, error, file, refused, rename, valid_id,
 };
-use crate::app::cleanup::{Checked, Error, Results, Snapshot, Store, Target};
+use crate::app::cleanup::{Checked, Error, Results, Snapshot, Store, Target, Trees};
 use crate::app::runs::{Entry, Scope};
 use crate::message::{Message, msg};
 
@@ -59,11 +59,12 @@ fn jobs(entry: &Entry) -> bool {
     matches!(entry.address.scope, Scope::Local)
 }
 
-fn exclusive(access: &File) -> Result<(), Error> {
+fn exclusive(access: &File, id: &str) -> Result<(), Error> {
     match access.try_lock() {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(Error::Request(msg!(
-            "The run is in use by a driver or a reader"
+            "The run is in use by a driver or a reader. Wait for release and retry ap clean --run {id}",
+            id
         ))),
         Err(e) => Err(Error::Storage(error(e))),
     }
@@ -134,20 +135,25 @@ impl Store for Database {
         Ok(targets)
     }
 
-    fn lock(&mut self, target: &Target, results: &Results) -> Result<Checked<Guard>, Error> {
+    fn lock(
+        &mut self,
+        target: &Target,
+        results: &Results,
+        inspect: impl FnOnce(&std::path::Path) -> Result<Trees, Message>,
+    ) -> Result<Checked<Guard>, Error> {
         let entry = &target.entry;
         let id = &entry.address.id;
         let dir = directory()?;
         let state = File::open(&dir).map_err(error)?;
         let db = self.connection.as_ref().ok_or_else(|| error("no runs"))?;
         let access_name = format!("{id}.access");
-        let (access, name, files) = if let Some(checksum) = &target.receipt {
+        let (access, name, files, trees) = if let Some(checksum) = &target.receipt {
             let path = dir.join(&access_name);
             let access = match path.symlink_metadata() {
                 Err(e) if e.kind() == ErrorKind::NotFound => None,
                 _ => {
                     let lock = file(&path, false)?;
-                    exclusive(&lock)?;
+                    exclusive(&lock, id)?;
                     Some(lock)
                 }
             };
@@ -156,17 +162,18 @@ impl Store for Database {
                 params![id, checksum], |r| r.get(0)).map_err(error)?;
             let saved: Receipt = decode(text, checksum.clone())?;
             let name = staged(id);
-            let files =
-                Manifest::scan(&state, &name, id, jobs(entry), &self.hashes).map_err(refused)?;
+            let trees = inspect(&dir.join(&name)).map_err(Error::Request)?;
+            let files = Manifest::scan(&state, &name, id, jobs(entry), &self.hashes, &[])
+                .map_err(refused)?;
             if saved.entry != *entry || !files.subset(&saved.files) {
                 return Err(Error::Storage(msg!(
                     "The remaining materials were changed or replaced"
                 )));
             }
-            (access, name, files)
+            (access, name, files, trees)
         } else {
             let binding = acquire(entry.address.clone())?;
-            exclusive(&binding.access)?;
+            exclusive(&binding.access, id)?;
             ensure_saved(db, entry)?;
             match dir.join(staged(id)).symlink_metadata() {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -178,10 +185,11 @@ impl Store for Database {
                 }
             }
 
-            let files =
-                Manifest::scan(&state, id, id, jobs(entry), &self.hashes).map_err(refused)?;
+            let trees = inspect(&dir.join(id)).map_err(Error::Request)?;
+            let files = Manifest::scan(&state, id, id, jobs(entry), &self.hashes, &trees.excluded)
+                .map_err(refused)?;
             binding.materials.verify()?;
-            (Some(binding.access), id.clone(), files)
+            (Some(binding.access), id.clone(), files, trees)
         };
 
         let receipt = Receipt {
@@ -199,6 +207,7 @@ impl Store for Database {
             .unwrap_or_else(|| snapshot.digest.clone());
         Ok(Checked {
             snapshot,
+            trees,
             path: dir.join(name),
             guard: Guard {
                 _access: access,
@@ -217,7 +226,8 @@ impl Store for Database {
         let text = serde_json::to_string(&guard.receipt).map_err(error)?;
         let state = &guard.state;
 
-        let files = Manifest::scan(state, id, id, jobs(entry), &self.hashes).map_err(refused)?;
+        let files =
+            Manifest::scan(state, id, id, jobs(entry), &self.hashes, &[]).map_err(refused)?;
         if files != guard.receipt.files {
             return Err(error(msg!("The materials changed before the removal")));
         }
@@ -266,8 +276,8 @@ impl Store for Database {
         let db = self.connection.as_ref().ok_or("no runs")?;
         let name = staged(id);
         let access = format!("{id}.access");
-        let files =
-            Manifest::scan(&guard.state, &name, id, jobs(entry), &self.hashes).map_err(refused)?;
+        let files = Manifest::scan(&guard.state, &name, id, jobs(entry), &self.hashes, &[])
+            .map_err(refused)?;
         if files != guard.receipt.files {
             return Err(error(msg!("The remaining materials have changed")));
         }

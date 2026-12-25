@@ -45,7 +45,7 @@ pub(crate) fn compact_plans(command: &str, data: &mut Value) {
             }
         }
         "events" => revision(data),
-        "add" | "move" | "remove" | "run" | "resume" | "retry" | "stop" | "simulate" => {
+        "add" | "move" | "remove" | "run" | "resume" | "retry" | "simulate" => {
             if let Some(plan) = data.get_mut("plan") {
                 compact(plan);
             }
@@ -66,14 +66,18 @@ pub(crate) fn result(command: &str) -> Option<Value> {
         "retry" => {
             json!({"anyOf":[generator.subschema_for::<super::control::RetryProposal>(),generator.subschema_for::<QuestionView>(),generator.subschema_for::<Summary>(),generator.subschema_for::<Report>()]})
         }
-        "stop" | "resume" => {
+        "cancel" => json!({"type":"object","required":["status"],"properties":{
+            "status":generator.subschema_for::<Summary>(),
+            "cleanup":generator.subschema_for::<super::cleanup::Removal>()
+        }}),
+        "resume" => {
             json!({"anyOf":[generator.subschema_for::<Summary>(),generator.subschema_for::<Report>()]})
         }
         "logs" => {
             json!({"anyOf":[generator.subschema_for::<Line>(),generator.subschema_for::<Vec<Line>>()] })
         }
         "queue" => json!(generator.subschema_for::<super::view::QueueView>()),
-        "wait" | "watch" | "pause" => json!(generator.subschema_for::<Summary>()),
+        "wait" | "watch" | "pause" | "stop" => json!(generator.subschema_for::<Summary>()),
         "run" => json!(generator.subschema_for::<Report>()),
         "available" => json!(generator.subschema_for::<super::sources::Available>()),
         "plan" => json!(generator.subschema_for::<Plan>()),

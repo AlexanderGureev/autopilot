@@ -354,7 +354,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
         let status = || dir.cli(&["status", "--run", run], 0)["data"].take();
         until(|| status()["live"] == false);
         assert_eq!(status()["mode"], if detach { "normal" } else { "stopped" });
-        dir.cli(&["stop", "--abandon", "--run", run], 4);
+        dir.cli(&["cancel", "--run", run], 0);
     }
 }
 
@@ -365,7 +365,7 @@ pub(super) fn outside(dir: &Sandbox, id: &str) {
         &dir.home.path().join("observer"),
     );
     screen.expect("Open");
-    screen.input.write_all(b"Rp").unwrap();
+    screen.input.write_all(b"Rpsc").unwrap();
     screen.expect("Read only");
     screen.input.write_all(b"q").unwrap();
     screen.finish(0);
@@ -756,7 +756,9 @@ print encode_json($request->{answer} eq "ready"
     run.expect("Scroll");
     run.input.write_all(b"\x1b[D").unwrap();
     run.expect("Open");
-    run.input.write_all(b"?\r\rre\x1b[Cady\r").unwrap();
+    run.input
+        .write_all(b"?\r\rpsc\x7f\x7f\x7fre\x1b[Cady\r")
+        .unwrap();
     run.expect("✓ Completed");
     run.finish(0);
     assert_eq!(dir.cli(&["status"], 0)["data"]["counts"]["attempts"], 5);
@@ -835,7 +837,7 @@ inputs.question={value="Final approval?"}
     let saved = dir.cli(&["status", "--workflow", "feature"], 0);
     assert_eq!(saved["data"]["mode"], "stopped");
     let id = saved["runId"].as_str().unwrap();
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 
     // A killed launcher cannot forward SIGHUP. Its driver must neither
     // consume the shell's input nor treat the crash as an intentional q.
@@ -849,7 +851,7 @@ inputs.question={value="Final approval?"}
     assert_eq!(saved["data"]["mode"], "stopped");
     orphan.assert_restored();
     let id = saved["runId"].as_str().unwrap();
-    dir.cli(&["stop", "--abandon", "--run", id], 4);
+    dir.cli(&["cancel", "--run", id], 0);
 }
 
 // Only a real terminal distinguishes an isolated Esc from an arrow sequence.
@@ -1140,6 +1142,17 @@ after=["one"]
 
 // Only a real PTY can prove that q releases the invoking process, restores
 // the terminal, and leaves the original command running after a hangup.
+pub(super) fn clean(dir: &Sandbox, id: &str, crash: bool) {
+    let mut screen = Terminal::open(dir, &["clean", "--run", id]);
+    screen.expect("Type yes");
+    screen.input.write_all(b"yes\n").unwrap();
+    if crash {
+        assert!(screen.child.wait().unwrap().code().is_none());
+    } else {
+        screen.finish(0);
+    }
+}
+
 pub(super) fn background(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
@@ -1188,6 +1201,12 @@ after=["job"]
     let _stalled = std::os::unix::net::UnixStream::connect(&sock).unwrap();
     let before = dir.cli(&["status", "--workflow", "job"], 0);
     let id = before["runId"].as_str().unwrap();
+    run.input.write_all(b"c").unwrap();
+    run.expect("Cancel and clean");
+    run.input.write_all(b"\x1b").unwrap();
+    run.expect("Running");
+    run.input.write_all(b"p").unwrap();
+    run.expect("New steps paused · finishing 1");
     run.input.write_all(b"q").unwrap();
     run.expect(&format!("ap watch --run {id}"));
     run.finish(0);
@@ -1195,13 +1214,25 @@ after=["job"]
 
     let status = dir.cli(&["status", "--run", id], 0);
     assert_eq!(status["data"]["live"], true);
-    assert_eq!(status["data"]["cursor"], before["data"]["cursor"]);
+    assert_eq!(
+        status["data"]["cursor"],
+        before["data"]["cursor"].as_u64().unwrap() + 1
+    );
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
-    watch.expect("Running");
+    watch.expect("New steps paused · finishing 1");
+    dir.write("finish", "");
+    watch.expect("Paused · no steps running");
+    assert!(
+        dir.start(&["status", "--run", id])
+            .wait(0)
+            .contains("Paused · no steps running")
+    );
+    assert!(!dir.root.path().join("next").exists());
+    watch.input.write_all(b"p").unwrap();
+    watch.expect("Completed");
     watch.input.write_all(b"\x03").unwrap();
     watch.finish(0);
 
-    dir.write("finish", "");
     dir.cli(
         &[
             "wait",
@@ -1214,7 +1245,7 @@ after=["job"]
         ],
         0,
     );
-    assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\n");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
     assert!(dir.root.path().join("next").exists());
     until(|| dir.cli(&["status", "--run", id], 0)["data"]["live"] == false);
     let status = dir.cli(&["status", "--run", id], 0);
@@ -1222,6 +1253,66 @@ after=["job"]
         status["data"]["notifications"][0]["delivery"]["status"],
         "failed"
     );
+    std::fs::remove_file(dir.root.path().join("finish")).unwrap();
+    std::fs::remove_file(dir.root.path().join("next")).unwrap();
+    for observer in [false, true] {
+        std::fs::remove_file(&starts).unwrap();
+        let mut screen = Terminal::open(dir, &["run", "--workflow", "job"]);
+        screen.expect("Running");
+        until(|| starts.exists());
+        let id = dir.cli(&["status"], 0)["runId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if observer {
+            screen.input.write_all(b"q").unwrap();
+            screen.finish(0);
+            screen = Terminal::open(dir, &["watch", "--run", &id]);
+            screen.expect("Running");
+        }
+        screen.input.write_all(b"sp").unwrap();
+        if observer {
+            screen.expect("Stopped");
+            screen.input.write_all(b"q").unwrap();
+            screen.finish(0);
+        } else {
+            screen.finish(3);
+        }
+        until(|| dir.cli(&["status"], 0)["data"]["live"] == false);
+        assert_eq!(dir.cli(&["status"], 0)["data"]["mode"], "stopped");
+        let inbox = dir.cli(&["inbox", "--run", &id], 0);
+        if let Some(key) = inbox["data"][0]["requestId"].as_str() {
+            dir.cli(&["answer", key, "--run", &id, "--approve"], 0);
+        }
+        let mut again = Terminal::open(dir, &["resume", "--run", &id]);
+        again.expect("Running");
+        if observer {
+            again.input.write_all(b"q").unwrap();
+            again.finish(0);
+            again = Terminal::open(dir, &["watch", "--run", &id]);
+            again.expect("Running");
+        }
+        again.input.write_all(b"c").unwrap();
+        again.expect("Cancel and clean");
+        again
+            .input
+            .write_all(if observer { b"2p" } else { b"1p" })
+            .unwrap();
+        if observer {
+            again.expect("Type yes");
+            again.input.write_all(b"yes\n").unwrap();
+            again.expect("Removed");
+            again.finish(0);
+            dir.cli(&["status", "--run", &id], 2);
+        } else {
+            again.finish(4);
+            assert_eq!(
+                dir.cli(&["status", "--run", &id], 0)["data"]["state"],
+                "cancelled"
+            );
+        }
+        assert!(!dir.root.path().join("next").exists());
+    }
 }
 
 // Split UTF-8, marker loss, replacement with a symlink and parallel terminal

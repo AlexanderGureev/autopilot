@@ -56,11 +56,14 @@ selection = """
 Choosing a record
 ap available --source NAME reads the records to compute SHA-256. For external it starts the program, which may use the network. Check obstacles and changes first, then assignments. add takes the key from the first column. move, remove and --after take a jobId from ap queue."""
 
+[commands.cancel]
+result = "Cancel the only open run in the project or select --run ID. Wait for release. The command returns 0, the cancelled run returns 4. External effects remain. Start again without cleaning to keep history, or use ap cancel --clean && ap add --all && ap run. Check data.status and data.cleanup. For a closed run use ap clean --run ID."
+
 [commands.clean]
 preview = "Start with autopilot history and autopilot clean --dry-run from the project root. The plan covers only this workspace. The artifacts list shows which outputs will be lost. The size of the materials in bytes does not promise the same gain in free space."
-protection = "remove takes a job out of the queue. Even an empty open queue is protected from clean. stop --abandon --run ID cancels a run for good and keeps its history. Close watch, check git worktree list and any changes left behind. Cleaning a closed git queue removes the service refs. Before that run git branch NAME SHA for the result of the series and for every independent commit, see preserve in clean --dry-run."
+protection = "remove takes a job out of the queue. Even an empty open queue is protected from clean. cancel --run ID cancels a run for good and keeps its history. Close watch, check git worktree list and any changes left behind. Cleaning a closed git queue removes the service refs. Before that run git branch NAME SHA for the result of the series and for every independent commit, see preserve in clean --dry-run."
 recovery = "After a failure repeat the preview. If the record is still there, check status --run ID. For leftovers with recovery=true repeat clean --run ID. Only free builds without references in any project are released. ap update checks the builds again."
-result = "Removes the history and materials of free closed runs for good. With --run ID it removes without asking. For the common plan type yes in the terminal, the default is no. Outside a terminal use --dry-run or --run ID."
+result = "A single safe run needs no prompt. The common yes covers only safe runs. Check pending and use nextCommand in a terminal for each risky run. Without a terminal or with --json code 3 leaves decisions pending. Refusal returns 4. Preview never asks."
 
 [commands.demo]
 files = "The files are those of ap get examples feature. Edit them to go on with your own task. The command never writes into an existing autopilot-demo."
@@ -159,7 +162,7 @@ transient = "Claude Code only. A numeric api_error_status 429, 502, 503 or 504 i
 unstarted = "A temporary refusal before the program starts. Only with this cause alone can delay be omitted. The only cause for command, external and the service programs of Git (serviceRetry)."
 
 [commands.queue]
-read = "For general diagnostics use status --run ID from nextRead. There is no ID before the first write. A started queue without jobs waits for add or stop --abandon --run ID."
+read = "For general diagnostics use status --run ID from nextRead. There is no ID before the first write. A started queue without jobs waits for add or cancel --run ID."
 result = "The contents of the current queue by priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order lists job and audit IDs as their commits enter the Git series. progress of each row has an address and the explanation that is available."
 
 [commands.remove]
@@ -175,7 +178,7 @@ warning = "{{edit}}"
 approval = "One approval of a retry gives exactly one retry on the same inputs after the stop is reconciled, or one repair with a new check. The effect may repeat. A rejection keeps the run stopped. The operator does not decide for the owner."
 keys = "{{keys}}"
 replacement = "Resuming without a replacement drops the withdrawal requests and approvals. After replace-assignment is approved, first repeat add --replace."
-result = "The pinned build reconciles executors, materials and results. Ctrl+C, SIGHUP and SIGTERM in the driver perform stop. A closed run cannot be resumed. On its own, resume of a started empty queue returns 3. Fill it with add or run stop --abandon --run ID. With several requests check the whole list with ap inbox --run ID and each subject with ap show Q --run ID. If the pinned data of the graph is wrong, study status and correct the plan for a new run. unknown means the effect is not established. Check it, then pass the owner's decision with answer."
+result = "The pinned build reconciles executors, materials and results. Ctrl+C, SIGHUP and SIGTERM in the driver perform stop. A closed run cannot be resumed. On its own, resume of a started empty queue returns 3. Fill it with add or run cancel --run ID. With several requests check the whole list with ap inbox --run ID and each subject with ap show Q --run ID. If the pinned data of the graph is wrong, study status and correct the plan for a new run. unknown means the effect is not established. Check it, then pass the owner's decision with answer."
 
 [commands.retry]
 keys = "{{keys}}"
@@ -184,7 +187,7 @@ result = "In the project root choose the full path from status and inspect. For 
 terminal = "On the graph press R, then Enter to confirm or Esc to cancel (code 4 in the separate command). After a pause or stop the confirmation resumes the run and may dispatch other permitted work. With an open withdrawal finish the replacement first or drop it with a plain resume."
 
 [commands.run]
-errors = "Trusted programs work with the user's rights and have to stay in their own group. Check PATH and the execute permission. The timeout of a node includes the CLI check and a dispatch pause. longRunningAfter only notifies. When the run stops, open the request with show or the cause with inspect. To continue see autopilot get resume. While a driver works, resume returns a summary. After stop --abandon or a resume of its own the result and the summary come in the full report."
+errors = "Trusted programs work with the user's rights and have to stay in their own group. Check PATH and the execute permission. The timeout of a node includes the CLI check and a dispatch pause. longRunningAfter only notifies. When the run stops, open the request with show or the cause with inspect. To continue see autopilot get resume. While a driver works, resume returns a summary. After a resume of its own the result and the summary come in the full report."
 keys = "{{keys}}"
 queue = "Without --workflow starts the queue on the build of the first saving add. A repeated run shows the state of a started queue even after its last job is removed. To continue after filling it without a driver use resume --run ID. A new direct graph uses the current version. To look before the start use autopilot plan."
 result = "In a terminal opens the queue with the progress of all jobs, or the graph of a single job. Outside a TTY prints text. With --json writes the plan to stderr and one final document to stdout. Success is visible in data.status.state=succeeded, active=false and data.state.result.status=succeeded. In both objects mode=normal means normal dispatch. An old run is served by the build pinned to it. See ap get status."
@@ -217,7 +220,7 @@ read = "Look through the whole attention and waits in waitOrder. kind is the sta
 result = "{{mode}} Works from any directory with --run ID. The result is in state, on success state=succeeded and active=false. workspace and target give the place of control. The last message is in inspect --attempt, the summary shows its kind and time. For Git gitResult shows the base and the last accepted commit, complete and the diff command. See jobs[].accepted and audits[].accepted for individual SHA pairs. With independent=true the commit is outside gitResult and order. executors contains the dispatched attempts, live means a driver process is present. Code 0 confirms the read even if the run failed. In the full report of run the summary is in data.status. Copy attemptId for inspect, logs and events --timeline. If the last job is removed after the start, the state is attention, on a pause and after stop paused."
 
 [commands.stop]
-result = "A plain stop halts the executors and leaves the open run in mode=stopped, state=paused. Only stop --abandon --run ID cancels for good. Before the start even an empty queue can be closed after remove without dispatching jobs. A plain stop allows the queue to be edited. Once a final cancellation is recorded, the contents are fixed, and questions and withdrawal approvals are closed. The history and unknown outcomes are kept. The cancellation code 4 comes after all reservations are released."
+result = "Interrupt the current steps and keep the run open. After release use ap resume --run ID to continue."
 
 [commands.update]
 channel = "Without an argument the channel of the installed version is kept. An explicit stable chooses Latest, nightly an experimental build. Both channels belong to the public alpha. Check autopilot --version and SHA-256."

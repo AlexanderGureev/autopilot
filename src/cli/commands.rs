@@ -31,14 +31,19 @@ pub(crate) fn detached(locale: &Locale, id: &str) {
     super::terminal::report(&format!("{note}\n"));
 }
 
+pub(crate) struct Foreground<'a> {
+    pub detach: &'a dyn Fn(&str) -> std::io::Result<()>,
+    pub retry: &'a dyn Fn(Vec<String>) -> std::io::Result<Option<u8>>,
+    pub cleanup: bool,
+}
+
 pub(crate) fn execute(
     locale: &Locale,
     args: super::Args,
     run_id: &mut Option<String>,
     host: &impl Host,
     preview: impl FnOnce(&Locale, app::Plan, String, bool, Option<&str>) -> Result<(u8, Value), Error>,
-    detach: impl Fn(&str) -> std::io::Result<()>,
-    retry: impl Fn(Vec<String>) -> std::io::Result<Option<u8>>,
+    terminal: &mut Foreground<'_>,
 ) -> Result<(u8, Value), Failure> {
     let (command, machine) = (args.command, args.json);
     let driver = driver(&command);
@@ -52,14 +57,20 @@ pub(crate) fn execute(
     let mut launch = watch::launch(
         locale,
         machine,
-        |id, cmd, revision| watch::observed(host, id, cmd, revision, outbox.as_ref()),
+        |id, cmd, revision| {
+            let clean = matches!(cmd, Change::Cancel { clean: true });
+            let reply = watch::observed(host, id, cmd, revision, outbox.as_ref())?;
+            terminal.cleanup |= clean;
+            Ok(reply)
+        },
         host.output(),
-        detach,
+        terminal.detach,
         match &command {
             Command::Saved(Control::Retry { step, .. }) => Some(step.clone()),
             _ => None,
         },
     );
+    let cancel = matches!(command, Command::Saved(Control::Cancel { .. }));
     let graph = matches!(command, Command::Plan { graph: true, .. });
     let mut simulation = None;
 
@@ -83,6 +94,7 @@ pub(crate) fn execute(
             Control::Answer { .. }
             | Control::Pause { .. }
             | Control::Stop { .. }
+            | Control::Cancel { .. }
             | Control::Retry { .. }
             | Control::Resume { .. },
         )
@@ -92,7 +104,10 @@ pub(crate) fn execute(
             let (run, change) = change.change()?;
             Request::Change { run, change }
         }
-        Command::Saved(control) => return read(locale, control, machine, operator, retry),
+        Command::Saved(control) => {
+            drop(launch);
+            return read(locale, control, machine, operator, terminal);
+        }
         _ => unreachable!(),
     };
     let queue_input = matches!(
@@ -198,6 +213,7 @@ pub(crate) fn execute(
         Reply::Edited(r) if !machine => Value::String(super::changes::revision(locale, &r)),
         Reply::Edited(r) => json!(r),
         Reply::Report(code, data) => {
+            terminal.cleanup &= data.state.result == app::Status::Cancelled;
             if machine {
                 return Ok((code, json!(data)));
             }
@@ -217,6 +233,7 @@ pub(crate) fn execute(
         }
         Reply::Queue(data) if !machine => Value::String(observation::queue(locale, &data)),
         Reply::Queue(data) => json!(data),
+        Reply::Snapshot(data) if cancel && machine => json!({"status": data}),
         Reply::Snapshot(data) => {
             if machine {
                 json!(data)
@@ -239,7 +256,7 @@ fn read<H: Host>(
     command: Control,
     machine: bool,
     mut operator: Operator<'_, H>,
-    retry: impl Fn(Vec<String>) -> std::io::Result<Option<u8>>,
+    terminal: &mut Foreground<'_>,
 ) -> Result<(u8, Value), Failure> {
     let (run, workflow) = command.address();
     let Some(mut reader) = operator.read(run.map(str::to_owned), workflow.map(str::to_owned))?
@@ -282,7 +299,14 @@ fn read<H: Host>(
         }
         Control::Watch { .. } => {
             let writable = operator.writable(&reader.session);
-            watch::watch(locale, &mut reader, writable, operator.host, retry, open)?;
+            terminal.cleanup = watch::watch(
+                locale,
+                &mut reader,
+                writable,
+                operator.host,
+                terminal.retry,
+                open,
+            )?;
             Value::Null
         }
         Control::Status { .. } => status(reader.status(open)?),

@@ -140,7 +140,7 @@ The adapter checks that the turn has ended and that the session belongs to it be
 
 **Worktree release.** After a successful job or audit, `git.rs` checks ownership, registration, locks, HEAD, index, submodules and the files against the accepted author version or the version opened for the copy. Each path uses the latest output saved in that checkout. Before restoring HEAD it removes ignored files and verified outputs outside the checked version, keeping the ignore rules until their contents are gone. Git removes the worktree and its registration. Unexpected edits, initialized submodules and removal failures retain the checkout. Unconfirmed ownership or loss of a saved copy stops the run. At successful closure `app/materials.rs` requires the same job and audit exports as `status`, `inspect` and the cleanup preview.
 
-**Run cleanup.** `app/cleanup.rs` checks closure and access. `git/cleanup.rs` checks markers and references and refuses cleanup while a worktree is registered. The directory of a `local` job and of an attempt is removed as a whole once its owner is confirmed. After a failure the deletion continues by the saved evidence. [How to clean up](guide.md#history-and-cleanup).
+**Run cleanup.** `app/cleanup.rs` checks closure and access. `git/cleanup.rs` checks ownership, registrations, contents and refs, then moves or removes the authorized worktrees before Storage commits the removal receipt. The directory of a `local` job and of an attempt is removed as a whole once its owner is confirmed. After a failure the deletion continues by the saved evidence. [How to clean up](guide.md#history-and-cleanup).
 
 ## From a tree to the run result
 
