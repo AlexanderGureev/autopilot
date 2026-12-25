@@ -6,7 +6,7 @@ maxParallel = 2
 [operations."project.write@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Write the article and return the path to the draft file."
+instruction = "Write the article under request.artifactDir and return its relative path in outputs.draft."
 outputs.draft = { type = "string", format = "artifact" }
 
 [operations."project.review@1"]
@@ -42,7 +42,7 @@ outputs.notes = { type = "string" }
 [operations."project.compose@1"]
 kind = "agent"
 executor = "codex"
-instruction = "Write an article from the material in inputs.left and inputs.right. Save the draft and return its path in outputs.draft."
+instruction = "Write an article from the material in inputs.left and inputs.right. Save the draft under request.artifactDir and return its relative path in outputs.draft."
 inputs.left = { type = "string" }
 inputs.right = { type = "string" }
 outputs.draft = { type = "string", format = "artifact" }

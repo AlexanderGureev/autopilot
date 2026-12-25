@@ -128,6 +128,82 @@ inputs.prompt={from='input.prompt'}
     ap("clean", "--run", rid)
 
 
+def parallel_documents(queued):
+    inbox = project_for("parallel-queue" if queued else "parallel-direct")
+    (inbox / "task").write_text("left")
+    owner = project / "result.txt"
+    owner.write_text("owner")
+    (project / "autopilot.toml").write_text("""version=2
+[execution]
+maxParallel=2
+[sources.tasks]
+adapter="files"
+directory="inbox"
+workflow="pair"
+inputs.text={from="text"}
+[operations."write@1"]
+kind="external"
+inputs.text={type="string"}
+outputs.file={type="string",format="artifact"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/;
+my $req = decode_json(<STDIN>);
+my $side = $req->{inputs}{text};
+alarm 15;
+if ($side eq "right") { until (-e "left") { select undef,undef,undef,0.01; } }
+my $dir = $req->{artifactDir};
+opendir my $entries, $dir or die $!;
+die if grep { $_ ne "." && $_ ne ".." } readdir $entries;
+open my $out, ">", "$dir/result.txt" or die $!;
+print $out $side;
+close $out or die;
+open my $ready, ">", $side or die $!;
+close $ready;
+until (-e "right") { select undef,undef,undef,0.01; }
+print encode_json({status=>"completed",message=>"ok",outputs=>{file=>"result.txt"}});
+''']
+""")
+    (project / "workflows/pair.toml").write_text("""version=1
+inputs=["text"]
+[[nodes]]
+id="left"
+uses="write@1"
+inputs.text={from="input.text"}
+[[nodes]]
+id="right"
+uses="write@1"
+inputs.text={value="right"}
+[outputs]
+left={from="left.file"}
+right={from="right.file"}
+""")
+    before = set(project.iterdir())
+    args = ("--workflow", "pair", "--input", "text=left")
+    if queued:
+        ap("add", "--all", "--dry-run")
+        assert set(project.iterdir()) == before
+        ap("add", "--all")
+        args = ()
+    else:
+        ap("plan", *args)
+        ap("simulate", *args, code=3)
+        assert set(project.iterdir()) == before
+    rid = ap("run", *args)["runId"]
+    job = "J1" if queued else "1"
+    rows = ap("inspect", job, "--run", rid)["data"]["artifacts"]
+    actual = {r["name"]: Path(r["path"]).read_text() for r in rows}
+    assert actual == {"left": "left", "right": "right"}, actual
+    assert owner.read_text() == "owner"
+    workspace = state / rid / "work/J1-0" if queued else project
+    assert not list(workspace.glob(".autopilot-*"))
+    if not queued:
+        config = project / "autopilot.toml"
+        config.write_text(config.read_text().replace("$dir/result.txt", "result.txt"))
+        failed = ap("run", *args, code=1)
+        assert not failed["data"]["status"]["artifacts"]
+        assert "capture artifact file" in failed["data"]["state"]["nodes"]["left"]["reason"]
+
+
 def binary_documents():
     inbox = project_for("bytes")
     example = examples / "documents"
@@ -169,8 +245,7 @@ def binary_documents():
     archive.write_bytes(raw)
     doc.unlink()
     ap("run")
-    for path in (root / "work/J1-0").glob("result.bin"):
-        path.unlink()
+    assert not list((root / "work/J1-0").iterdir())
     results = ap("inspect", "J1", "--run", rid)["data"]["artifacts"]
     assert [f["name"] for f in results] == ["document", "second"]
     for row in results:
@@ -206,7 +281,7 @@ argv=["/usr/bin/perl","-MJSON::PP","-e",'''
 local $/;
 my $req = decode_json(<STDIN>);
 exit 17 if $req->{jobId} eq "J2" && ! -f "$ENV{HOME}/ready";
-open my $f, ">", "saved" or die $!;
+open my $f, ">", "$req->{artifactDir}/saved" or die $!;
 print $f $req->{inputs}{prompt};
 close $f or die;
 print encode_json({status=>"completed", message=>"ok", outputs=>{saved=>"saved"}});
@@ -241,7 +316,8 @@ saved={from="write.saved"}
     ap("answer", retry["requestId"], "--approve", "--run", rid)
     (home / "ready").touch()
     ap("resume", "--run", rid)
-    assert (state / rid / "work/J2-0/saved").read_bytes() == text
+    saved, = ap("inspect", "J2", "--run", rid)["data"]["artifacts"]
+    assert Path(saved["path"]).read_bytes() == text
     assert ap("inspect", "J1", "--run", rid)["data"]["nodes"]["J1/write"]["attemptIds"] == ["J1:J1/write:1"]
     (inbox / names[0]).write_bytes(text)
     assert ap("add", "--all")["runId"] != rid
@@ -254,7 +330,7 @@ def lost_repair():
     example = examples / "documents"
     (project / "autopilot.toml").write_text(
         (example / "autopilot.toml").read_text().replace("print encode_json",
-            'open my $v, ">>", "result.bin" or die; print $v "v1"; close $v; print encode_json') +
+            'open my $v, ">>", "$request->{artifactDir}/result.bin" or die; print $v "v1"; close $v; print encode_json') +
         """
 [operations."review@1"]
 kind="external"
@@ -326,6 +402,8 @@ with tempfile.TemporaryDirectory() as tmp:
         GIT_CONFIG_NOSYSTEM="1",
         GIT_ALLOW_PROTOCOL="",
     )
+    parallel_documents(False)
+    parallel_documents(True)
     for mode in ["unstarted", "inside", "outside"]:
         failed_document(mode)
     binary_documents()

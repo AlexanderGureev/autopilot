@@ -4,6 +4,7 @@ use JSON::PP;
 die if exists $ENV{TEST_SECRET};
 my $q = decode_json(do {local $/; <STDIN>});
 my $id = $q->{nodeId};
+die if ($id eq "write") != exists $q->{artifactDir};
 
 sub contents {
     my $path=shift;
@@ -34,7 +35,10 @@ if ($id eq "write") {
         }
         $revision="B";
     }
-    open(my $f,">","draft") or die;
+    open my $requests, ">>", "requests" or die;
+    print $requests encode_json($q), "\n";
+    close $requests or die;
+    open(my $f,">","$q->{artifactDir}/draft") or die;
     print $f $revision;
     close $f;
     $result->{outputs}={draft=>"draft",summary=>{revision=>$revision}};

@@ -27,6 +27,10 @@ pub(crate) struct Request<'a> {
     node_id: &'a str,
     attempt_id: &'a str,
     workspace: &'a str,
+    /// Fresh workspace-relative directory for local artifact outputs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", regex(pattern = r"^\.?[a-zA-Z0-9_-]+$"))]
+    pub artifact_dir: Option<String>,
     inputs: Map<&'a Value>,
     #[serde(flatten)]
     continuation: Continuation<'a>,
@@ -95,6 +99,63 @@ pub(crate) fn object_with_envelope(text: &str, layers: usize) -> Result<Value, S
     Ok(value)
 }
 
+pub(crate) fn artifact_dir(run: &str, action: &Action) -> Option<String> {
+    // Commands have no output ports. Git captures from its worktree.
+    if action.work.is_some() {
+        return None;
+    }
+    artifact_ports(action).next()?;
+    let key = super::receipt::key(&format!("{run}/{}", action.attempt_id));
+    Some(format!(".autopilot-artifacts-{key}"))
+}
+
+pub(crate) fn artifact_ports(action: &Action) -> impl Iterator<Item = &String> {
+    action
+        .assignment
+        .outputs
+        .iter()
+        .filter(|(_, schema)| schema["format"] == "artifact")
+        .map(|(port, _)| port)
+}
+
+// Only publish revisions after every file has been captured. The engine
+// validates the complete set of ports and their JSON types.
+pub(crate) fn capture<'a>(
+    event: &mut Event,
+    ports: impl Iterator<Item = &'a String>,
+    mut save: impl FnMut(&str, &str) -> std::io::Result<String>,
+) {
+    let Event::Finished {
+        attempt_id,
+        outcome,
+        diagnostics,
+    } = event
+    else {
+        return;
+    };
+    let Outcome::Completed { outputs, .. } = outcome else {
+        return;
+    };
+
+    let mut revisions = Map::new();
+    for port in ports {
+        if let Some(path) = outputs.get(port).and_then(Value::as_str) {
+            match save(port, path) {
+                Ok(hash) => {
+                    revisions.insert(port.clone(), hash);
+                }
+                Err(e) => {
+                    *outcome = Outcome::Failed {
+                        message: format!("{attempt_id}: capture artifact {port}: {e}"),
+                    };
+                    return;
+                }
+            }
+        }
+    }
+    diagnostics.artifacts = revisions;
+}
+
 pub(crate) fn request<'a>(
     workspace: &'a str,
     run_id: &'a str,
@@ -116,6 +177,7 @@ pub(crate) fn request<'a>(
         node_id: &action.node_id,
         attempt_id: &action.attempt_id,
         workspace,
+        artifact_dir: artifact_dir(run_id, action),
         continuation: match &action.turn {
             Turn::Answer { request_id, answer } => Continuation::Answer { request_id, answer },
             Turn::Initial => Continuation::Initial {},

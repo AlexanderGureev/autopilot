@@ -27,6 +27,7 @@ my $answer = exists $q->{answer};
 my $restoring = @{$input->{recovery}} > 0;
 my $schema;
 if ($codex) {
+    die if exists $q->{artifactDir};
     die unless join(" ",@ARGV[0..2]) eq "exec --json --output-schema";
     open(my $file,"<",$ARGV[3]) or die;
     $schema = decode_json(do {local $/; <$file>});
@@ -61,6 +62,19 @@ if ($answer) {
 
 my $reply = {response => $answer ? {status=>"completed",message=>"ok",outputs=>{}} :
     {status=>"blocked",message=>"question from $node"}};
+if (!$codex) {
+    my $dir = $q->{artifactDir};
+    die unless defined $dir && -d $dir && $dir !~ m{^/};
+    die unless $input->{protocol} =~ /under the current request\.artifactDir/ &&
+               $input->{protocol} =~ /relative to artifactDir/;
+    open my $calls, ">>", "requests" or die;
+    print $calls encode_json($q), "\n";
+    close $calls or die;
+    open my $note, ">", "$dir/note" or die;
+    print $note "saved";
+    close $note or die;
+    $reply->{response}{outputs}{file} = "note" if $answer;
+}
 alarm 300;
 $| = 1;
 if ($codex) {

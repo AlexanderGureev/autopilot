@@ -315,7 +315,7 @@ outputs.file={{type="string",format="artifact"}}
 argv=["/usr/bin/perl","-MJSON::PP","-e",'''
 local $/;
 my $request=decode_json(<STDIN>);
-open my $file, ">", "result.bin" or die;
+open my $file, ">", "{'result.bin' if git else '$request->{artifactDir}/result.bin'}" or die;
 print $file $request->{{jobId}}, "x"x131072;
 close $file;
 while (-e "$ENV{{HOME}}/hold") {{ select undef,undef,undef,0.02; }}

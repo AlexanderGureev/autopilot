@@ -122,6 +122,8 @@ inputs.label={value="revision"}
     open my $f, ">>", "result.bin" or die $!; print $f "!"; close $f;
 }
 print encode_json''').replace('copy=>"result.bin"', 'copy=>"./result.bin"')
+    config = config.replace('$request->{artifactDir}/result.bin', 'result.bin').replace(
+        'my $data =', 'die if exists $request->{artifactDir}; my $data =')
     assert '"./result.bin"' in config
     (project / "autopilot.toml").write_text(config + """
 [execution]

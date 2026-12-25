@@ -3,8 +3,8 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::app::materials::copy;
-use crate::app::receipt::{key, regular};
+use crate::app::materials::{copy, remove_tree};
+use crate::app::receipt::{self, key, regular};
 use crate::app::{Action, Map, Material};
 
 pub(super) fn new_attempt(root: &Path, attempt: &str) -> io::Result<PathBuf> {
@@ -155,4 +155,58 @@ pub(super) fn recover_copies(dir: &Path, workspace: &Path) -> io::Result<()> {
         copies.paths.push(path);
     }
     Ok(())
+}
+
+// The reservation is a sibling of the program's log directory so that a
+// program managing its own files cannot accidentally replace or erase it.
+pub(super) fn prepare_artifacts(
+    directory: &Path,
+    workspace: &Path,
+    identity: &str,
+    name: &str,
+) -> io::Result<()> {
+    let path = workspace.join(name);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) => return Err(e),
+    }
+
+    let marker = directory.with_extension("artifacts");
+    receipt::publish(&marker, &(name, identity))?;
+    if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
+        fs::remove_file(marker)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+// A failed cleanup leaves the admission open and the result receipt intact.
+// Recovery can finish the removal before handing that result to the engine.
+pub(super) fn cleanup_artifacts(directory: &Path, workspace: &Path, name: &str) -> io::Result<()> {
+    let marker = directory.with_extension("artifacts");
+    let path = workspace.join(name);
+    let Some((reserved, identity)) = receipt::read::<(String, String)>(&marker)? else {
+        // The PID is recorded only after successful preparation. Before
+        // that a collision may have prevented us from ever owning the path.
+        match directory.join("pid").symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        return match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other(format!(
+                "missing reservation for {}",
+                path.display()
+            ))),
+        };
+    };
+    if reserved != name || receipt::identity(workspace)? != identity {
+        return Err(io::Error::other("workspace or reservation changed"));
+    }
+
+    remove_tree(&path)?;
+    fs::remove_file(marker)
 }

@@ -3,7 +3,8 @@ import json
 import sys
 from pathlib import Path
 
-inputs = json.load(sys.stdin)["inputs"]
+request = json.load(sys.stdin)
+inputs = request["inputs"]
 mode = sys.argv[1]
 if mode == "words":
     outputs = {"count": len(inputs["text"].split())}
@@ -12,7 +13,7 @@ elif mode == "lines":
 elif mode == "combine":
     outputs = {"report": f'Words: {inputs["words"]}\nLines: {inputs["lines"]}\n'}
 elif mode == "export":
-    Path("report.txt").write_text(inputs["text"], encoding="utf-8")
+    (Path(request["artifactDir"]) / "report.txt").write_text(inputs["text"], encoding="utf-8")
     outputs = {"file": "report.txt"}
 else:
     sys.exit("Unknown analysis")

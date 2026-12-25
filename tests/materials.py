@@ -41,6 +41,7 @@ echo kept > cache/closed/file
 chmod 500 cache
 chmod 0 cache/closed
 echo note > "$AUTOPILOT_OUTPUT_DIR/notes"
+echo note > "$AUTOPILOT_OUTPUT_DIR/artifact-dir"
 test "$PROJECT_TOKEN $LANG $HTTPS_PROXY" = "private-token C.UTF-8 http://proxy.invalid"
 test -z "${{TEST_SECRET-}}${{UNSET_TOKEN-}}"
 ln -s "{outside}" "$AUTOPILOT_OUTPUT_DIR/link"

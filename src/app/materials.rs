@@ -75,33 +75,38 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-fn resolve_regular(workspace: &Path, relative: &str) -> io::Result<PathBuf> {
-    let invalid = || io::Error::other("expected a regular file relative to project root");
-    if relative.is_empty() || relative.contains('\0') {
-        return Err(invalid());
-    }
-    let mut current = workspace.to_path_buf();
+pub(crate) fn relative_file(relative: &str) -> io::Result<()> {
     let mut seen = false;
+    for part in Path::new(relative).components() {
+        match part {
+            Component::Normal(_) => seen = true,
+            Component::CurDir => {}
+            _ => return Err(io::Error::other("expected relative path without '..'")),
+        }
+    }
+    if !seen || relative.contains('\0') {
+        return Err(io::Error::other("expected a relative file name"));
+    }
+    Ok(())
+}
+
+fn resolve_regular(workspace: &Path, relative: &str) -> io::Result<PathBuf> {
+    relative_file(relative)?;
+    let mut current = workspace.to_path_buf();
     let mut parts = Path::new(relative).components().peekable();
     while let Some(part) = parts.next() {
-        let name = match part {
-            Component::Normal(name) => name,
-            Component::CurDir => continue,
-            _ => return Err(invalid()),
-        };
-        seen = true;
-        current.push(name);
+        if part == Component::CurDir {
+            continue;
+        }
+        current.push(part);
         let meta = current.symlink_metadata()?;
         if parts.peek().is_some() {
             if !meta.is_dir() {
-                return Err(invalid());
+                return Err(io::Error::other("expected a directory without symlinks"));
             }
         } else if !meta.is_file() {
             return Err(msg!("not a regular file").into());
         }
-    }
-    if !seen {
-        return Err(invalid());
     }
     Ok(current)
 }

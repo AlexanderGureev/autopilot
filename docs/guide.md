@@ -183,8 +183,23 @@ Code 0, a non-empty `message` and an exact match with the ports are required. On
 <summary>A repeated turn and files</summary>
 
 - After a question the same inputs come with `requestId` and `answer`. On a repair they come instead with `previousOutputs`, which holds revisions and values, and with `repair`, which holds the author's `attemptId`, the `output`, the reviewer's `nodeId` and the `message`. A new turn has its own ID.
-- For a file declare `{ type = "string", format = "artifact" }` on both ports. Return a relative path inside the working directory without symbolic links. Every reader gets its own copy. A plain string is passed literally.
-- The process gets `AUTOPILOT_OUTPUT_DIR` and [a part of your environment](#environment-of-programs). Stay in the process group so that it can be stopped properly. `AUTOPILOT_ROLE=executor` blocks accidental control commands. A program with an external effect has to recognise a repeat itself.
+- For a file declare `{ type = "string", format = "artifact" }` on both ports. Each reader gets a separate copy. Read paths in `inputs` and `previousOutputs` relative to `workspace`. A plain string is passed literally.
+- In a direct run or a `local` queue an `external` or `agent` request with a file output includes `artifactDir`. It points from `workspace` to an empty directory for this attempt. Use the new path on every retry, answer and repair. Git output paths remain relative to the worktree root.
+- Return a path to a regular file without `..` or symlinks. For `<artifactDir>/preview/result.txt` return `preview/result.txt`. If one file cannot be read, the whole response fails. Autopilot removes the temporary directory after saving the files. Copy the result from the path in `ap inspect` before `clean`.
+- In an existing local script replace `Path("result.txt").write_text(text)` with a write under `artifactDir`. Keep the short name in the response. A file in the workspace root will fail capture.
+
+```python
+import json
+import sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+text = request["inputs"]["text"]
+(Path(request["artifactDir"]) / "result.txt").write_text(text, encoding="utf-8")
+print(json.dumps({"status": "completed", "message": "Saved", "outputs": {"file": "result.txt"}}))
+```
+
+- The process gets `AUTOPILOT_OUTPUT_DIR` for logs and receipts and [a part of your environment](#environment-of-programs). Stay in the process group so that it can be stopped properly. `AUTOPILOT_ROLE=executor` blocks accidental control commands. A program with an external effect has to recognise a repeat itself.
 
 </details>
 
@@ -434,9 +449,9 @@ Equal `revision` values mean that the contents did not change. To check again us
 <details>
 <summary>Limits, the working directory and parallel work</summary>
 
-- **Size.** Up to 128 KiB per value, 8 MiB per plan and 127 nested arrays or objects per port. UTF-8 bytes of the string or of compact JSON are counted. For large data pass an `artifact` by its path from the root.
+- **Size.** Up to 128 KiB per value, 8 MiB per plan and 127 nested arrays or objects per port. UTF-8 bytes of the string or of compact JSON are counted. For large data use an `artifact` port.
 - **Working directory.** In `local` the project is not copied as a whole. In `argv` a program path such as `./bin/analyse` is taken from the project root, the other arguments are passed literally. The steps of one job share a directory.
-- **Parallel work.** `execution.maxParallel` is 1 by default. For a shared file set `resources.report = 1` in the project and `resources = ["report"]` on every node that works with it. The limits are shared only inside one run.
+- **Parallel work.** `execution.maxParallel` is 1 by default. For side effects on a shared file set `resources.report = 1` in the project and `resources = ["report"]` on every node that works with it. The limits are shared only inside one run.
 
 </details>
 

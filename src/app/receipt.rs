@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+use crate::core::{Event, Outcome, Turn};
 use crate::message::msg;
 
 // Reject links and special files before opening them.
@@ -116,18 +117,15 @@ pub(super) fn unpack(value: &mut serde_json::Value) -> Result<(), String> {
 
 pub(super) type Convert = fn(&mut serde_json::Value) -> Result<(), String>;
 
-pub(super) fn convert_outcome(
-    outcome: &mut super::Outcome,
-    convert: Convert,
-) -> Result<(), String> {
-    if let super::Outcome::Completed { outputs, .. } = outcome {
+pub(super) fn convert_outcome(outcome: &mut Outcome, convert: Convert) -> Result<(), String> {
+    if let Outcome::Completed { outputs, .. } = outcome {
         outputs.values_mut().try_for_each(convert)?;
     }
     Ok(())
 }
 
-pub(super) fn convert_turn(turn: &mut super::Turn, convert: Convert) -> Result<(), String> {
-    if let super::Turn::Repair {
+pub(super) fn convert_turn(turn: &mut Turn, convert: Convert) -> Result<(), String> {
+    if let Turn::Repair {
         previous_outputs, ..
     } = turn
     {
@@ -138,7 +136,7 @@ pub(super) fn convert_turn(turn: &mut super::Turn, convert: Convert) -> Result<(
     Ok(())
 }
 
-impl super::Event {
+impl Event {
     pub(super) fn convert_outputs(&mut self, convert: Convert) -> Result<(), String> {
         if let Self::Finished { outcome, .. } | Self::Reconciled { outcome, .. } = self {
             convert_outcome(outcome, convert)?;
@@ -147,7 +145,7 @@ impl super::Event {
     }
 }
 
-pub(crate) fn publish_result(dir: &Path, run: &str, event: &super::Event) -> Result<(), String> {
+pub(crate) fn publish_result(dir: &Path, run: &str, event: &Event) -> Result<(), String> {
     let mut saved = event.clone();
     saved.convert_outputs(pack)?;
     publish(&dir.join("result"), &(run, saved)).map_err(|e| e.to_string())
@@ -157,8 +155,8 @@ pub(crate) fn process_result(
     dir: &Path,
     run: &str,
     attempt: &str,
-) -> Result<Option<super::Event>, String> {
-    let Some((id, result)) = read::<(String, super::Event)>(&dir.join("result"))
+) -> Result<Option<Event>, String> {
+    let Some((id, result)) = read::<(String, Event)>(&dir.join("result"))
         .map_err(|e| format!("reconcile {attempt}: {e}"))?
     else {
         return Ok(None);
@@ -166,7 +164,7 @@ pub(crate) fn process_result(
     if id != run {
         return Err("wrong run in process receipt".into());
     }
-    if let super::Event::Finished {
+    if let Event::Finished {
         attempt_id,
         mut outcome,
         diagnostics,
@@ -174,7 +172,7 @@ pub(crate) fn process_result(
         && attempt_id == attempt
     {
         convert_outcome(&mut outcome, unpack)?;
-        return Ok(Some(super::Event::Reconciled {
+        return Ok(Some(Event::Reconciled {
             attempt_id,
             outcome,
             diagnostics,

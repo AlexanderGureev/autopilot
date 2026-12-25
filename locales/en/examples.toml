@@ -82,7 +82,7 @@ You need /usr/bin/env, Python 3 and cp. Save the files with their paths in an em
   ap inspect J1
   ap inspect J2
   ap inspect J3/inventory
-In J1 and J2 the program writes the same name report.json to different working directories. The files contain the name, the type, the size in bytes and the SHA-256 of the original. Save each one before clean with cp PATH CHOSEN_NAME, for example plan-svg.json and plan-pdf.json. Open the copies in a text editor. --after sets the order without passing a result.
+J1 and J2 write report.json under their own artifactDir. The files contain the name, the type, the size in bytes and the SHA-256 of the original. Save each one before clean with cp PATH CHOSEN_NAME, for example plan-svg.json and plan-pdf.json. Open the copies in a text editor. --after sets the order without passing a result.
 J3 refuses the damaged section.pdf even with exit 0. The script checks the extension and the first and last marks. It does not fully validate the PDF or analyse the drawing.
   ap stop --run ID
   ap status --run ID
@@ -101,7 +101,7 @@ The generation of J3 changes, its workflow and its dependency on J1 stay. Copy t
 
 [documents]
 purpose = "Files from inbox and a saved output document, without Git or models"
-instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean."
+instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. The program reads its input copy relative to workspace, writes result.bin under artifactDir and returns the name result.bin. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean."
 
 [issues]
 purpose = "Assignments from a program that reads a tracker, without files in between"

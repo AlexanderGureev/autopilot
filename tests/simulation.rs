@@ -527,6 +527,19 @@ fn workflow_answers(dir: &Sandbox, workflow: &str) {
             assert!(!dir.root.path().join(file).exists());
         }
 
+        let mut bad_path = example.clone();
+        bad_path["nodes"]["article/write"][0]["response"]["outputs"]["draft"] =
+            json!("../article.txt");
+        let failed = run(&bad_path, 1);
+        let nodes = &failed["data"]["state"]["nodes"];
+        assert!(
+            nodes["article/write"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("capture artifact draft")
+        );
+        assert!(failed["data"]["state"]["attempts"].get("review").is_none());
+
         invalid(r#"{"format":1,"nodes":{"article":[]}}"#, "article");
         invalid(
             r#"{"format":1,"nodes":{"left":[{"answer":{"text":"PRIVATE"}}]}}"#,

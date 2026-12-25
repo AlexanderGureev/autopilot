@@ -611,6 +611,104 @@ def journal_changes():
     run(path, "clean", "--run", rid)
 
 
+# Only a real process can leave a live workspace directory across driver death
+# or fail to remove it after publishing the result receipt.
+def attempt_artifacts():
+    path = project("attempt-artifacts")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write("""
+[operations."save@1"]
+kind="external"
+argv=["/usr/bin/perl","save"]
+outputs.file={type="string",format="artifact"}
+""")
+    (path / "workflows/save.toml").write_text("""version=1
+outputs.file={from="save.file"}
+[[nodes]]
+id="save"
+uses="save@1"
+""")
+    (path / "save").write_text("""use JSON::PP;
+my $req=decode_json(do {local $/; <STDIN>});
+my $dir=$req->{artifactDir};
+open my $file, ">", "$dir/result" or die;
+print $file $req->{attemptId};
+close $file or die;
+symlink "../owner", "$dir/link" or die;
+open my $seen, ">>", "calls" or die;
+print $seen "$dir\\n";
+close $seen or die;
+until (-e "$ENV{HOME}/finish-save") { select undef,undef,undef,0.01; }
+print encode_json({status=>"completed", message=>"saved", outputs=>{file=>"result"}});
+""")
+    owner = path / "owner"
+    owner.write_text("keep")
+    calls = path / "calls"
+    finish = site.home / "finish-save"
+    args = ("run", "--workflow", "save")
+    if os.geteuid() != 0:
+        path.chmod(0o500)
+        try:
+            refused = run(path, *args, code=1)
+        finally:
+            path.chmod(0o700)
+        assert "1:save:1: prepare artifact directory" in refused["data"]["state"]["nodes"]["save"]["reason"]
+        fact = run(path, "inspect", "--run", refused["runId"], "--attempt", "1:save:1")["data"]["diagnostics"]
+        assert fact["programStart"] == "notStarted" and fact["groupStopped"] and not calls.exists()
+        run(path, "cancel", "--run", refused["runId"])
+        run(path, "clean", "--run", refused["runId"])
+
+    child = start(path, *args)
+    try:
+        wait(lambda: calls.exists() and calls.read_text().endswith("\n"))
+        name = calls.read_text().strip()
+        live = path / name
+        assert (live / "result").read_text() == "1:save:1"
+        rid = run(path, "status")["runId"]
+        child.kill()
+        child.wait()
+        assert live.is_dir()
+        reservation, = (site.state / rid / "attempts").glob("*.artifacts")
+        saved = reservation.rename(path / "reservation")
+        lost = run(path, "resume", "--run", rid, code=1)
+        assert "missing reservation" in lost["error"]["message"] and live.is_dir()
+        saved.rename(reservation)
+        held = run(path, "resume", "--run", rid, code=3)["data"]["status"]
+        assert held["unknown"]["save"] == "1:save:1" and not live.exists()
+        assert calls.read_text().splitlines() == [name]
+        run(path, "cancel", "--run", rid)
+        assert run(path, "clean", "--run", rid, code=3)["data"]["pending"][0]["unknown"]
+        prompt(path, b"yes\n", rid=rid)
+        assert not (site.state / rid).exists() and owner.read_text() == "keep"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+    if os.geteuid() == 0:
+        return
+    child = start(path, *args)
+    try:
+        wait(lambda: len(calls.read_text().splitlines()) == 2)
+        live = path / calls.read_text().splitlines()[1]
+        rid = run(path, "status")["runId"]
+        path.chmod(0o500)
+        finish.touch()
+        failed, _ = check(child, 1)
+        assert "1:save:1: clean up artifact directory" in failed["error"]["message"] and live.exists()
+    finally:
+        path.chmod(0o700)
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    run(path, "resume", "--run", rid)
+    assert not live.exists() and len(calls.read_text().splitlines()) == 2
+    item, = run(path, "inspect", "1", "--run", rid)["data"]["artifacts"]
+    assert Path(item["path"]).read_text() == "1:save:1"
+    prompt(path, b"yes\n", rid=rid)
+    assert not (site.state / rid).exists() and owner.read_text() == "keep"
+
+
 # Only a second SQLite connection can change an acknowledged notification
 # between the driver's last read and the commit of the final result.
 def commit_receipt():
@@ -1264,18 +1362,22 @@ done
         stream.write("""
 [operations."save@1"]
 kind="external"
-argv=["/bin/sh","save"]
+argv=["/usr/bin/perl","save"]
 outputs.file={type="string",format="artifact"}
 """)
     (path / "workflows/save.toml").write_text('version=1\n[[nodes]]\nid="save"\nuses="save@1"\n')
     digest = hashlib.sha256(b"original").hexdigest()
     for contents, code in [("foreign", 1), ("original", 0)]:
-        (path / "save").write_text("""set -eu
-cat >/dev/null
-printf original > safe
-printf %s > "$AUTOPILOT_OUTPUT_DIR/../../artifacts/%s"
-echo '{"status":"completed","message":"done","outputs":{"file":"safe"}}'
-""" % (contents, digest))
+        (path / "save").write_text("""use JSON::PP;
+my $req=decode_json(do {local $/; <STDIN>});
+open my $file, ">", "$req->{artifactDir}/safe" or die;
+print $file "original";
+close $file or die;
+open my $store, ">", "$ENV{AUTOPILOT_OUTPUT_DIR}/../../artifacts/%s" or die;
+print $store "%s";
+close $store or die;
+print '{"status":"completed","message":"done","outputs":{"file":"safe"}}';
+""" % (digest, contents))
         result = run(path, "run", "--workflow", "save", code=code)
         rid = result["runId"]
         assert (site.state / rid / "artifacts" / digest).read_text() == contents
@@ -1350,7 +1452,7 @@ def prompt(path, send, during=lambda: None, code=0, rid=None):
                             stdout=subprocess.PIPE, stderr=slave)
     try:
         text = b""
-        while (b"(delete)" if rid else b"yes") not in text:
+        while b"Type yes" not in text and not (rid and b"(delete)" in text):
             assert select.select([master], [], [], 60)[0], text
             text += os.read(master, 16384)
         during()
@@ -2043,6 +2145,7 @@ with tempfile.TemporaryDirectory() as tmp:
     workspaces()
     journal_changes()
     concurrent_projects()
+    attempt_artifacts()
     commit_receipt()
     partial_terminal()
     partial_terminal(deny=True)

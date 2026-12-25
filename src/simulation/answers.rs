@@ -186,23 +186,20 @@ pub(super) fn program(answers: &mut Answers, action: &Action) -> Option<(u64, Ev
                         .unwrap_or_else(|| format!("session-{attempt}")),
                 );
             }
-            if let Outcome::Completed { outputs, .. } = &response {
-                for (port, schema) in &action.assignment.outputs {
-                    if schema["format"] == "artifact" && outputs.contains_key(port) {
-                        diagnostics
-                            .artifacts
-                            .insert(port.clone(), format!("preview:{attempt}:{port}"));
-                    }
-                }
-            }
-            Some((
-                delay_ms,
-                Event::Finished {
-                    attempt_id: attempt.clone(),
-                    outcome: response,
-                    diagnostics,
+            let mut event = Event::Finished {
+                attempt_id: attempt.clone(),
+                outcome: response,
+                diagnostics,
+            };
+            protocol::capture(
+                &mut event,
+                protocol::artifact_ports(action),
+                |port, path| {
+                    crate::app::materials::relative_file(path)?;
+                    Ok(format!("preview:{attempt}:{port}"))
                 },
-            ))
+            );
+            Some((delay_ms, event))
         }
         Entry::Decision { .. } => unreachable!(),
     }

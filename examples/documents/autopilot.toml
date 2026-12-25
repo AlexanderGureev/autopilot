@@ -14,7 +14,8 @@ inputs.label = { type = "string" }
 outputs.copy = { type = "string", format = "artifact" }
 argv = ["/usr/bin/perl", "-MJSON::PP", "-MFile::Copy", "-e", '''
 local $/;
-my $data = decode_json(<STDIN>)->{inputs};
-copy($data->{document}, "result.bin") or die $!;
+my $request = decode_json(<STDIN>);
+my $data = $request->{inputs};
+copy($data->{document}, "$request->{artifactDir}/result.bin") or die $!;
 print encode_json({status=>"completed", message=>$data->{label}, outputs=>{copy=>"result.bin"}});
 ''']

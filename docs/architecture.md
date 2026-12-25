@@ -107,6 +107,8 @@ The boundary of an external action is the `admit` record. An early approval in p
 
 `actions` holds the executor, the version of the inputs, the instruction, the outputs and the session. `admit.site` fixes the place of execution and the chosen program. The runtime owns the process groups and the pipes. The evidence that the main program started, the outcome and the stop of the groups are written separately.
 
+For direct runs and local jobs the runtime reserves a fresh `artifactDir` under the workspace for each attempt with file outputs. The request names the directory. The journal keeps the returned relative names and the hashes of the saved files. After the group stops and the receipt is published, the runtime removes the directory without following links. If removal fails, recovery finishes it before handing the receipt to the engine. Git worktrees keep their own output and release rules.
+
 If an executor needs a private server, the adapter gives the command, checks the address and prepares the connection. The help, the server and the check of the session count towards the preparation time. When the adapter asks, the application passes the address of the last confirmed turn of the current job generation. The journal stays with the application.
 
 `process/group.rs` alone starts, limits and stops a process group. An attempt adds its directory, marks and receipt. A program of a source needs none of them, `process/capture.rs` only collects its reply, and the guard leads its group.

@@ -82,7 +82,7 @@ instructions = """
   ap inspect J1
   ap inspect J2
   ap inspect J3/inventory
-В J1 и J2 программа пишет одно имя report.json в разные рабочие папки. Файлы содержат имя, тип, размер в байтах и SHA-256 оригинала. Сохраните каждый до clean через cp PATH CHOSEN_NAME, например plan-svg.json и plan-pdf.json. Откройте копии текстовым редактором. --after задаёт порядок без передачи результата.
+В J1 и J2 программа пишет report.json в разные каталоги artifactDir. Файлы содержат имя, тип, размер в байтах и SHA-256 оригинала. Сохраните каждый до clean через cp PATH CHOSEN_NAME, например plan-svg.json и plan-pdf.json. Откройте копии текстовым редактором. --after задаёт порядок без передачи результата.
 J3 отклонит повреждённый section.pdf даже при exit 0. Скрипт проверяет расширение и начальную и конечную метки. Полная валидация PDF и анализ чертежа не выполняются.
   ap stop --run ID
   ap status --run ID
@@ -101,7 +101,7 @@ J3 отклонит повреждённый section.pdf даже при exit 0.
 
 [documents]
 purpose = "Файлы из inbox и сохраняемый выход document без Git и моделей"
-instructions = "Сохраните файлы с их путями. Нужен /usr/bin/perl с JSON::PP и File::Copy. Проверьте ap available и предпросмотр, затем выполните ap add --all и ap run. Путь к принятому файлу и его SHA-256 покажет ap inspect J1. Скопируйте результат до clean."
+instructions = "Сохраните файлы с их путями. Нужен /usr/bin/perl с JSON::PP и File::Copy. Проверьте ap available и предпросмотр, затем выполните ap add --all и ap run. Программа читает копию документа относительно workspace, пишет result.bin в artifactDir и возвращает имя result.bin. Путь к принятому файлу и его SHA-256 покажет ap inspect J1. Скопируйте результат до clean."
 
 [issues]
 purpose = "Задания от программы, которая читает трекер, без промежуточных файлов"

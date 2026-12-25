@@ -41,7 +41,7 @@ else:
     else:
         # The first version adds JSON but breaks callers that omit the flag.
         program += "print(json.dumps(text.splitlines()))\n"
-    Path("tasks.py").write_text(program, encoding="utf-8")
+    (Path(request["artifactDir"]) / "tasks.py").write_text(program, encoding="utf-8")
     outputs = {"script": "tasks.py"}
 elif role == "review":
     tasks = "Fix login\nWrite docs\n"

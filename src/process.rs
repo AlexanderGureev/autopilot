@@ -70,6 +70,7 @@ struct Running {
     conflict: Option<(Vec<String>, Result<String, String>)>,
     store: PathBuf,
     artifacts: Vec<String>,
+    artifact_dir: Option<String>,
     _copies: files::Copies,
     tools: Option<PreparedTools>,
 }
@@ -139,12 +140,8 @@ impl Running {
         let request = protocol::request(&site.workspace, &runtime.run_id, &prepared);
 
         let def = &action.assignment;
-        let artifacts = def
-            .outputs
-            .iter()
-            .filter(|(_, s)| s["format"] == "artifact")
-            .map(|(k, _)| k.clone())
-            .collect();
+        let artifacts = protocol::artifact_ports(action).cloned().collect();
+        let artifact_dir = request.as_ref().and_then(|r| r.artifact_dir.clone());
 
         // Keep both original files through completion, even if the program
         // moves or replaces a name in AUTOPILOT_OUTPUT_DIR.
@@ -156,6 +153,15 @@ impl Running {
             &directory.join("pending"),
             &(&runtime.run_id, &action.attempt_id),
         )?;
+
+        if let Some(name) = &artifact_dir {
+            files::prepare_artifacts(&directory, &workspace, identity, name).map_err(|e| {
+                io::Error::other(format!(
+                    "{}: prepare artifact directory {name}: {e}",
+                    action.attempt_id
+                ))
+            })?;
+        }
 
         let (command, request, provider, call) =
             if let Operation::Agent { executor, .. } = &def.operation {
@@ -257,6 +263,7 @@ impl Running {
             workspace,
             store,
             artifacts,
+            artifact_dir,
             expected: action.session.clone(),
             _copies: copies,
             tools,
@@ -493,7 +500,7 @@ impl Running {
         self.group.errors.push(io::Error::other(message));
     }
 
-    fn finish(mut self, attempt: String, status: ExitStatus) -> io::Result<Event> {
+    fn finish(&mut self, attempt: String, status: ExitStatus) -> io::Result<Event> {
         let mut errors: Vec<_> = self
             .group
             .close()?
@@ -608,29 +615,20 @@ impl Running {
             protocol::finished(attempt, self.external, diagnostics, error)
         };
 
-        if let Event::Finished {
-            outcome,
-            diagnostics,
-            ..
-        } = &mut event
-            && let Outcome::Completed { outputs, .. } = outcome
-        {
-            for port in &self.artifacts {
-                if let Some(path) = outputs.get(port).and_then(|v| v.as_str()) {
-                    match crate::app::materials::save(&self.workspace, &self.store, path) {
-                        Ok(hash) => {
-                            diagnostics.artifacts.insert(port.clone(), hash);
-                        }
-                        Err(e) => {
-                            *outcome = Outcome::Failed {
-                                message: format!("artifact {port}: {e}"),
-                            };
-                            break;
-                        }
-                    }
+        protocol::capture(&mut event, self.artifacts.iter(), |_, path| {
+            let base = if let Some(name) = &self.artifact_dir {
+                let dir = self.workspace.join(name);
+                if receipt::identity(&self.workspace)? != self.identity
+                    || !dir.symlink_metadata()?.is_dir()
+                {
+                    return Err(io::Error::other("artifact directory changed"));
                 }
-            }
-        }
+                dir
+            } else {
+                self.workspace.clone()
+            };
+            crate::app::materials::save(&base, &self.store, path)
+        });
 
         if let Some(tools) = self.tools.take()
             && let Event::Finished {
@@ -663,7 +661,7 @@ pub(crate) struct Processes<'a> {
     providers: Map<Provider>,
     signals: signals::Signals,
     running: Map<Running>,
-    ready: VecDeque<Event>,
+    ready: VecDeque<(Event, Option<String>)>,
 }
 
 impl<'a> Processes<'a> {
@@ -684,37 +682,29 @@ impl<'a> Processes<'a> {
         })
     }
 
-    fn receive(&mut self) -> io::Result<Poll> {
-        if self.interrupted() {
-            return Ok(Poll::Ready(Box::new(Event::Stop)));
+    fn finished(&self, event: Event, artifact_dir: Option<&str>) -> Result<Poll, String> {
+        let Event::Finished {
+            attempt_id,
+            diagnostics,
+            ..
+        } = &event
+        else {
+            unreachable!()
+        };
+        let directory = receipt::attempt_dir(&self.root, attempt_id);
+        if self.root.join("attempts").is_symlink() || directory.is_symlink() {
+            return Err("unexpected symlink in attempt directory".into());
         }
-        if let Some(event) = self.ready.pop_front() {
-            return Ok(Poll::Ready(Box::new(event)));
+        receipt::publish_result(&directory, &self.run_id, &event)?;
+        if let Some(name) = artifact_dir {
+            let workspace = diagnostics
+                .workspace
+                .as_deref()
+                .ok_or("missing workspace")?;
+            files::cleanup_artifacts(&directory, Path::new(workspace), name)
+                .map_err(|e| format!("{attempt_id}: clean up artifact directory: {e}"))?;
         }
-
-        let mut gate = None;
-        for (id, process) in &mut self.running {
-            if let Some(status) = process.poll()? {
-                let id = id.clone();
-                let result = self
-                    .running
-                    .remove(&id)
-                    .unwrap()
-                    .finish(id.clone(), status)
-                    .map_err(|e| io::Error::other(format!("finish {id}: {e}")))?;
-                return Ok(Poll::Ready(Box::new(result)));
-            }
-            if process.expired() && !matches!(process.stage, Stage::Refused(_)) {
-                return Ok(Poll::Ready(Box::new(Event::AttemptTimeout {
-                    attempt_id: id.clone(),
-                    elapsed_ms: process.elapsed_ms(),
-                })));
-            }
-            if matches!(process.stage, Stage::Opening | Stage::Ready(_)) && process.group.open() {
-                gate.get_or_insert_with(|| id.clone());
-            }
-        }
-        Ok(gate.map_or(Poll::Pending, Poll::Gate))
+        Ok(Poll::Ready(Box::new(event)))
     }
 }
 
@@ -752,16 +742,19 @@ impl Programs for Processes<'_> {
             Ok(running) => {
                 self.running.insert(action.attempt_id.clone(), running);
             }
-            Err(e) => self.ready.push_back(Event::Finished {
-                attempt_id: action.attempt_id.clone(),
-                outcome: unstarted(e),
-                diagnostics: Diagnostics {
-                    program_start: Some(ProgramStart::NotStarted),
-                    group_stopped: Some(true),
-                    workspace: Some(site.workspace.clone()),
-                    ..Default::default()
+            Err(e) => self.ready.push_back((
+                Event::Finished {
+                    attempt_id: action.attempt_id.clone(),
+                    outcome: unstarted(e),
+                    diagnostics: Diagnostics {
+                        program_start: Some(ProgramStart::NotStarted),
+                        group_stopped: Some(true),
+                        workspace: Some(site.workspace.clone()),
+                        ..Default::default()
+                    },
                 },
-            }),
+                protocol::artifact_dir(&self.run_id, action),
+            )),
         }
         Ok(())
     }
@@ -816,18 +809,34 @@ impl Programs for Processes<'_> {
     }
 
     fn next(&mut self) -> Result<Poll, String> {
-        let poll = self.receive().map_err(|e| e.to_string())?;
-        if let Poll::Ready(event) = &poll
-            && let Event::Finished { attempt_id, .. } = event.as_ref()
-        {
-            let directory = receipt::attempt_dir(&self.root, attempt_id);
-            if self.root.join("attempts").is_symlink() || directory.is_symlink() {
-                return Err("unexpected symlink in attempt directory".into());
-            }
-            receipt::publish_result(&directory, &self.run_id, event)?;
+        if self.interrupted() {
+            return Ok(Poll::Ready(Box::new(Event::Stop)));
+        }
+        if let Some((event, name)) = self.ready.pop_front() {
+            return self.finished(event, name.as_deref());
         }
 
-        Ok(poll)
+        let mut gate = None;
+        for (id, process) in &mut self.running {
+            if let Some(status) = process.poll().map_err(|e| e.to_string())? {
+                let id = id.clone();
+                let mut running = self.running.remove(&id).unwrap();
+                let result = running
+                    .finish(id.clone(), status)
+                    .map_err(|e| format!("finish {id}: {e}"))?;
+                return self.finished(result, running.artifact_dir.as_deref());
+            }
+            if process.expired() && !matches!(process.stage, Stage::Refused(_)) {
+                return Ok(Poll::Ready(Box::new(Event::AttemptTimeout {
+                    attempt_id: id.clone(),
+                    elapsed_ms: process.elapsed_ms(),
+                })));
+            }
+            if matches!(process.stage, Stage::Opening | Stage::Ready(_)) && process.group.open() {
+                gate.get_or_insert_with(|| id.clone());
+            }
+        }
+        Ok(gate.map_or(Poll::Pending, Poll::Gate))
     }
 
     fn reconcile(&self, action: &Action, site: &Site) -> Result<Option<Event>, String> {
@@ -896,7 +905,12 @@ impl Programs for Processes<'_> {
             }
             files::recover_copies(&directory, Path::new(workspace)).map_err(error)?;
         }
-        if let Some(result) = receipt::process_result(&directory, &self.run_id, attempt)? {
+        let result = receipt::process_result(&directory, &self.run_id, attempt)?;
+        if let Some(name) = protocol::artifact_dir(&self.run_id, action) {
+            files::cleanup_artifacts(&directory, Path::new(workspace), &name)
+                .map_err(|e| format!("{attempt}: clean up artifact directory: {e}"))?;
+        }
+        if let Some(result) = result {
             return Ok(Some(result));
         }
 

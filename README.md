@@ -38,7 +38,8 @@ kind = "agent"
 executor = "codex"
 args = ["--sandbox", "workspace-write"]
 instruction = """
-Write tasks.py in the workspace for inputs.task. On a repair start from previousOutputs.script and fix every issue.
+Write tasks.py under request.artifactDir for inputs.task. On repair read previousOutputs.script.value
+relative to workspace and save the corrected script under the new request.artifactDir.
 Run it to check both modes. Return outputs.script = "tasks.py".
 """
 inputs.task = { type = "string", minLength = 1 }

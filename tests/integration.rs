@@ -616,6 +616,23 @@ fn install_provider(dir: &Sandbox, name: &str, source: &str) {
     .unwrap();
 }
 
+// Validate both turns against the published schema, including the files
+// request on a session continuation or a repair.
+fn artifact_requests(dir: &Sandbox) {
+    let schema = &dir.cli(&["get", "run"], 0)["data"]["schemas"]["request"];
+    let requests = fs::read_to_string(dir.root.path().join("requests")).unwrap();
+    let mut names = Vec::new();
+    for line in requests.lines() {
+        let request: Value = serde_json::from_str(line).unwrap();
+        validate(schema, &request);
+        let name = request["artifactDir"].as_str().unwrap();
+        assert!(!dir.root.path().join(name).exists());
+        names.push(name.to_owned());
+    }
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+}
+
 // Provider flags, provider envelopes, pipe EOF and persistence of actual
 // file copies are outside the virtual executor's observation.
 fn agents(dir: &Sandbox) {
@@ -649,6 +666,7 @@ kind="agent"
 executor="claude"
 effort='future-level'
 skill="ask"
+outputs.file={type='string',format='artifact'}
 "#;
     dir.write("autopilot.toml", project);
     dir.write(
@@ -747,6 +765,11 @@ args=["--extra", "claude only"]
 
     let restored = dir.cli(&["resume", "--run", id], 0);
     assert_eq!(restored["data"]["status"]["counts"]["attempts"], 5);
+    artifact_requests(dir);
+    assert_eq!(
+        restored["data"]["state"]["nodes"]["two"]["outputs"]["file"]["value"],
+        "note"
+    );
     for scope in ["one", "1"] {
         let text = dir.start(&["inspect", scope, "--run", id]).wait(0);
         for n in 1..=3 {
@@ -1985,6 +2008,8 @@ inputs.summary={type="object"}
     let run = dir.cli(&["run", "--workflow", "article"], 3);
     let status = &run["data"]["status"];
     assert_eq!(status["counts"]["repairs"]["write"], 1);
+    artifact_requests(dir);
+
     // Only the real pipes and retained files can expose late or mixed
     // stderr from a previous attempt after the next one has succeeded.
     let logs = dir.cli(&["logs", "review", "--tail", "1"], 0);
@@ -2328,6 +2353,7 @@ fn damaged_material(dir: &Sandbox) {
 [operations."make@1"]
 kind="external"
 argv=["/usr/bin/perl","make.pl"]
+outputs.copy={type="string",format="artifact"}
 outputs.file={type="string",format="artifact"}
 [operations."approve@1"]
 kind="approval"
@@ -2354,23 +2380,52 @@ uses="send@1"
 inputs.file={from="approve.subject"}
 "#,
     );
-    std::os::unix::fs::symlink(dir.home.path(), dir.root.path().join("link")).unwrap();
-    fs::write(dir.home.path().join("outside"), "outside").unwrap();
-    for relative in ["link/outside", "../parent", "missing", "safe"] {
-        dir.write("make.pl",&format!(r#"use JSON::PP; local $/; <STDIN>; print encode_json({{status=>"completed",message=>"done",outputs=>{{file=>"{relative}"}}}});"#));
-        dir.write("safe", "original");
+    let outside = dir.home.path().join("outside");
+    fs::write(&outside, "outside").unwrap();
+    dir.write("owner", "original");
+    for relative in [
+        "link/outside",
+        "alias",
+        "../owner",
+        outside.to_str().unwrap(),
+        "missing",
+        "owner",
+        "sub/safe",
+    ] {
+        dir.write("make.pl", &format!(r#"use JSON::PP;
+local $/;
+my $dir = decode_json(<STDIN>)->{{artifactDir}};
+mkdir "$dir/sub" or die $!;
+open my $file, ">", "$dir/sub/safe" or die $!;
+print $file "original";
+close $file or die;
+symlink $ENV{{HOME}}, "$dir/link" or die;
+symlink "$ENV{{HOME}}/outside", "$dir/alias" or die;
+print encode_json({{status=>"completed",message=>"done",outputs=>{{copy=>"sub/safe",file=>"{relative}"}}}});"#));
         let run = dir.cli(
             &["run", "--workflow", "files"],
-            if relative == "safe" { 3 } else { 1 },
+            if relative == "sub/safe" { 3 } else { 1 },
         );
         let id = run["runId"].as_str().unwrap();
-        if relative != "safe" {
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+        assert_eq!(
+            fs::read_to_string(dir.root.path().join("owner")).unwrap(),
+            "original"
+        );
+        if relative != "sub/safe" {
+            let reason = run["data"]["state"]["nodes"]["make"]["reason"]
+                .as_str()
+                .unwrap();
             assert!(
-                run["data"]["state"]["nodes"]["make"]["reason"]
-                    .as_str()
-                    .unwrap()
-                    .contains("artifact")
+                reason.contains("1:make:1: capture artifact file"),
+                "{reason}"
             );
+            let attempt = &dir.cli(&["inspect", "--run", id, "--attempt", "1:make:1"], 0)["data"];
+            let diagnostics = &attempt["diagnostics"];
+            assert_eq!(diagnostics["programStart"], "confirmed");
+            assert_eq!(diagnostics["groupStopped"], true);
+            assert_eq!(diagnostics["artifacts"], json!({}));
+            assert!(attempt["outcome"].get("outputs").is_none());
             assert_eq!(dir.cli(&["inbox"], 0)["data"], json!([]));
             dir.cli(&["cancel", "--run", id], 0);
             continue;

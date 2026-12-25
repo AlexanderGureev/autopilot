@@ -2,10 +2,12 @@
 """Stand in for the program or the agent that does the work."""
 import json
 import sys
+from pathlib import Path
 
-inputs = json.load(sys.stdin)["inputs"]
-with open("note.txt", "w", encoding="utf-8") as note:
-    note.write(f"{inputs['issue']}: {inputs['prompt']}\n")
+request = json.load(sys.stdin)
+inputs = request["inputs"]
+note = Path(request["artifactDir"]) / "note.txt"
+note.write_text(f"{inputs['issue']}: {inputs['prompt']}\n", encoding="utf-8")
 
 print(json.dumps({
     "status": "completed",
