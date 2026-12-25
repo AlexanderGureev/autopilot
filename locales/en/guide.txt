@@ -122,17 +122,26 @@ pass only an explicit owner decision with --approve or --reject. Check
 remainingRequests, then needsResume. After approving a withdrawal repeat
 add --replace before resume. On unknown check the external effects first.
 
-For STEP take the full path from status. On the graph press R for a
-question or a retry proposal. Enter confirms, Esc cancels. To pass an
-explicit consent with --confirm see ap get retry. A retry after stop or a
-pause may also continue other permitted work.
+For STEP take the full path from status. On the graph R opens a question
+or a retry proposal for a failed agent. For --confirm see ap get retry.
 
 On the driver's screen q leaves the work in the background and frees the
-terminal. Come back with ap watch --run ID. Once you take over the run,
-WATCH changes to RESUME. Ctrl+C performs stop for the driver and closes
-only the view for an observer. ap cancel --run ID cancels for good.
-On the queue or graph p pauses new steps, s interrupts and c opens
-the cancellation choices. Keep history with ap cancel and start again,
+terminal. In ap watch --run ID, q closes the view. Ctrl+C stops the run
+for the driver and closes the view for an observer. On the queue or graph
+p pauses new steps. With a driver, s asks before stopping the whole run.
+Enter interrupts current steps. Esc goes back. Esc and q keep any pause.
+
+After a stop, open ap watch --run ID in the project and press ? or R on
+the step. Check the attempt, version and external effects. The combined
+choice applies when the driver has exited and the only question is about
+an attempt interrupted by the stop with an unknown outcome. No assignment
+withdrawal can be pending or approved. Enter (or a then Enter) allows one
+retry and resumes the run. Effects may repeat and other work may start.
+You now drive the run. Esc leaves without answering. Use r then Enter
+to reject. Separate answers leave a stopped run stopped.
+
+On the queue or graph c opens the cancellation choices.
+Keep history with ap cancel --run ID and start again,
 or run ap cancel --clean && ap add --all && ap run.
 Before clean copy the files and save gitResult.resultSha as your own branch
 with git branch NAME SHA. Do the same with every independent commit, see

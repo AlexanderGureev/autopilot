@@ -150,15 +150,18 @@ impl Session {
         request_id: String,
         answer: super::Answer,
         now: u64,
+        expected: Option<usize>,
     ) -> Result<Option<usize>, super::Error> {
         if matches!(journal.dispatch, Dispatch::Wait) {
             journal.dispatch = Dispatch::Answer { deferred: None };
         }
-        self.apply(
+        self.apply_checked(
             &mut journal,
             run,
             super::Event::Answer { request_id, answer },
             now,
+            super::WriteCheck::None,
+            expected.map(super::Expected::Cursor),
         )?;
         Ok(match journal.dispatch {
             Dispatch::Answer { deferred } => deferred,

@@ -108,7 +108,7 @@ def compare_screen(rid, q):
                 os.write(master, b"jj")
                 # The rest of the previous frame may still be in the terminal. A new
                 # size clears the screen, and a low one gives the footer to the next step.
-                read_until(["After the answer"], start="\x1b[2J")
+                read_until(["Open questions 1", "Answer only"], start="\x1b[2J")
                 os.write(master, b"q")
                 assert child.wait(timeout=60) == 0
             finally:

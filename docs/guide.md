@@ -927,7 +927,14 @@ In the background the same driver goes on, and it also waits for an answer or fo
 
 **Ctrl+C on the driver's screen performs stop**, and so do SIGHUP and SIGTERM. For an observer and in `wait`, Ctrl+C closes the view. The bottom of the screen shows who controls the run: the driver has `Ctrl+C Stop` and `q Detach`, an observer has `q Quit`. After you confirm a retry in `watch`, the hints change, because you now control the run.
 
-After a stop with an unknown outcome check what the executor managed to change. An approval permits one retry. If the run is still stopped, run `ap resume --run ID` after the check to continue.
+On the queue or graph, **`s` asks before stopping the whole run**, including on pause. Steps can finish while you decide. `Enter` interrupts current steps and a retry may need approval. `Esc` returns to the view. On this screen `q` leaves the driver working in the background or closes the observer. Both keys preserve a pause.
+
+After a stop, open `ap watch --run ID` in the project. Press `?` or select the step and press `R`. Check the step, attempt, subject, version and what the executor changed. If the driver has exited, the only question concerns an unknown outcome caused by that stop, and no assignment withdrawal is pending or approved, the card offers **one retry and resume**. The external action may repeat. Other permitted work may start too.
+
+- Press `Enter` to confirm both actions, or select `a` and confirm with `Enter`. The driver checks the outcome and release again before a retry. You can detach with `q` or stop with `Ctrl+C`.
+- Press `Esc` to leave without answering, or `r` then `Enter` to reject without continuing.
+- With several questions, answer each separately and press `?` for the next. If the action changes, choose again with `a` or `r`. A separate answer, including `ap answer`, leaves a stopped run stopped.
+- If continuation fails, reopen `watch`. Check the saved answer and current obstacles. Finish any approved replacement with `add --replace` first. Use `ap resume --run ID` when the screen calls for it.
 
 **The screen shows progress, the details stay in the CLI.** It has three levels: the queue, the graph of a job and the session of a step. `Enter` or `→` opens the next level, `Esc` or `←` goes back. A direct run starts with the graph.
 
@@ -955,13 +962,13 @@ Press `Enter` in the session of an agent to see single calls, their IDs, the res
 | View | `[ ]` | In a session choose a neighbouring attempt |
 | View | `G` | In a session return to the end of the last attempt |
 | View | `h` | Open the help |
-| Control from the project | `Enter` | On a question type an answer and send it |
-| Control from the project | `a` | Approve the version shown. Enter confirms |
+| Control from the project | `Enter` | Type and send an answer, or confirm one retry with resume when offered |
+| Control from the project | `a` | Select approval, including resume if shown. Enter confirms |
 | Control from the project | `r` | Reject the version shown. Enter confirms |
 | Control from the project | `p` | Suspend or continue the dispatch of new steps |
-| Control from the project | `s` | Interrupt current steps, resume later |
+| Control from the project | `s` | Review a stop. Enter interrupts current steps, Esc goes back |
 | Control from the project | `c` | Choose permanent cancellation with or without cleanup |
-| Control from the project | `R` | On the graph retry a failed agent. Enter confirms |
+| Control from the project | `R` | On the graph open the step’s question or a failed agent’s retry proposal |
 | Control from the project | `:` | Enter a queue command or an answer from a file |
 | Commands | `:add 010` | Preview an addition, jobs may be dispatched at once |
 | Commands | `y` | Write the addition after the preview |

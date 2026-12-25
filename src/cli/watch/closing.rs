@@ -12,7 +12,12 @@ use crate::locale::{Locale, tr};
 
 const ISSUES: usize = 6;
 
-pub(in crate::cli) fn closing(locale: &Locale, data: &Summary, values: &str) -> String {
+pub(in crate::cli) fn closing(
+    locale: &Locale,
+    report: &crate::app::control::Report,
+    values: &str,
+) -> String {
+    let data = &report.status;
     let canvas = Canvas::terminal();
     let mut blocks = vec![vec![outcome(locale, data, canvas)]];
 
@@ -20,7 +25,20 @@ pub(in crate::cli) fn closing(locale: &Locale, data: &Summary, values: &str) -> 
         blocks.push(values.lines().map(str::to_owned).collect());
     }
     blocks.push(issues(locale, data, canvas));
-    if data.state != RunState::Succeeded || !data.unknown.is_empty() {
+    if data.mode == crate::app::Mode::Stopped
+        && report.state.requests.values().any(|q| {
+            matches!(
+                q.kind,
+                crate::app::RequestKind::Approval { retry: true, .. }
+            )
+        })
+    {
+        blocks.push(vec![tr!(
+            locale,
+            "  Check the effects before retrying. Open ap watch --run {id} and press ?",
+            id = data.run_id.as_deref().unwrap()
+        )]);
+    } else if data.state != RunState::Succeeded || !data.unknown.is_empty() {
         let text = locale.text(&data.advice.resolution);
         let rows = wrap(&text, canvas.width.saturating_sub(4).max(1));
         blocks.push(rows.iter().map(|row| format!("  {row}")).collect());

@@ -983,6 +983,15 @@ fn cancel_withdrawal(c: &Catalog, mut stopped: Session) -> Result<(), Message> {
         .attempt_id
         .clone();
     send(&mut stopped, Event::Stop)?;
+    let mut interrupted = stopped.clone();
+    finish(
+        &mut interrupted,
+        "J2/step",
+        Outcome::Unknown {
+            message: "lost".into(),
+        },
+    )?;
+    clients::resume_after_answer(&interrupted, &inventory("fixed"), correction())?;
     let cursor = stopped.history.len();
     ensure(
         stopped.state.running().eq([&id])

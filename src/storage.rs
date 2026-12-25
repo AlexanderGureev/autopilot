@@ -490,6 +490,7 @@ impl Database {
 
 impl crate::app::control::Registry for Database {
     type Access = File;
+    type Election = File;
     type Driver = File;
 
     // Listing individual runs tolerates a gap in one private history.
@@ -578,14 +579,17 @@ impl crate::app::control::Registry for Database {
         Ok(())
     }
 
-    fn driver(&self, id: &str) -> Result<Option<File>, Message> {
-        let path = self.run_path(id)?;
-        let run = File::open(&path).map_err(error)?;
-
-        // Only candidates take this short lock. Once we rule out a driver,
-        // no other candidate can take the lease while shared probes drain.
-        let election = File::open(path.join("attempts")).map_err(error)?;
+    fn election(&self, id: &str) -> Result<File, Message> {
+        let election = File::open(self.run_path(id)?.join("attempts")).map_err(error)?;
         election.lock().map_err(error)?;
+        Ok(election)
+    }
+
+    fn driver(&self, id: &str) -> Result<Option<File>, Message> {
+        // Once we rule out a driver, no other candidate can take the
+        // lease while shared probes drain.
+        let _election = self.election(id)?;
+        let run = File::open(self.run_path(id)?).map_err(error)?;
         if has_driver(&run)? {
             return Ok(None);
         }

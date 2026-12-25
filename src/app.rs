@@ -37,6 +37,11 @@ pub(crate) enum WriteCheck<'a> {
     Scope(&'a dyn Fn() -> Result<(), WriteError>),
 }
 
+enum Expected {
+    Mode(Mode),
+    Cursor(usize),
+}
+
 // The application owns the material dependencies of a decision. Storage
 // receives its expected revision and the facts it must publish atomically.
 pub(crate) struct Commit<'a> {
@@ -541,10 +546,16 @@ impl Session {
         event: Event,
         now: u64,
         mut check: WriteCheck<'_>,
-        expected: Option<Mode>,
+        expected: Option<Expected>,
     ) -> Result<Instant, Error> {
         loop {
-            if expected.is_some_and(|mode| self.state.mode() != mode || self.closed()) {
+            if matches!(expected, Some(Expected::Cursor(n)) if n != self.history.len()) {
+                return Err(Error::Conflict(msg!(
+                    "The version of the selected run has changed"
+                )));
+            }
+            if matches!(expected, Some(Expected::Mode(mode)) if self.state.mode() != mode || self.closed())
+            {
                 return Err(Error::Conflict(msg!(
                     "The run mode has changed. Check the current status."
                 )));
@@ -570,7 +581,8 @@ impl Session {
                     return Err(error);
                 }
                 Err(Error::Conflict(_))
-                    if !self.history.is_empty()
+                    if !matches!(expected, Some(Expected::Cursor(_)))
+                        && !self.history.is_empty()
                         && !matches!(
                             event,
                             Event::Retry { .. }
@@ -666,7 +678,28 @@ impl Session {
         id: &str,
         command: Event,
     ) -> Result<(), Error> {
-        self.execute_observed(runtime, db, id, command, |_| Monitor::Batch)
+        self.execute_observed(runtime, db, id, command, None, |_| Monitor::Batch)
+    }
+
+    fn check_continuation(&self, cursor: usize) -> Result<(), Error> {
+        if self.history.len() == cursor
+            && self.answerable()
+            && self.state.mode() == Mode::Stopped
+            && self.state.requests().is_empty()
+            && self.state.withdrawals().is_empty()
+            && let Some(Event::Answer {
+                request_id,
+                answer: Answer::Approve,
+            }) = self.history.last().map(|r| &r.event)
+            && self
+                .question(request_id)
+                .is_some_and(|(node, q)| q.retry && self.state.verifying(node))
+        {
+            return Ok(());
+        }
+        Err(Error::Conflict(msg!(
+            "The version of the selected run has changed"
+        )))
     }
 
     fn execute_observed(
@@ -675,10 +708,11 @@ impl Session {
         db: &mut Journal,
         id: &str,
         command: Event,
+        after: Option<usize>,
         observe: impl FnMut(&Session) -> Monitor,
     ) -> Result<(), Error> {
         db.dispatch = Dispatch::Driver;
-        let result = self.drive(runtime, db, id, command, observe);
+        let result = self.drive(runtime, db, id, command, after, observe);
         db.dispatch = Dispatch::Wait;
         if result.is_err() {
             db.pending.borrow_mut().clear();
@@ -692,12 +726,16 @@ impl Session {
         db: &mut Journal,
         id: &str,
         command: Event,
+        after: Option<usize>,
         mut observe: impl FnMut(&Session) -> Monitor,
     ) -> Result<(), Error> {
         let mut cursor = self.history.len();
         let old = self.state.recovery();
         if !old.is_empty() {
             self.reconcile(runtime, db, id, &old)?;
+        }
+        if let Some(cursor) = after {
+            self.check_continuation(cursor)?;
         }
 
         // A crash before admission is proof of non-execution. Only a
@@ -744,14 +782,14 @@ impl Session {
                 command
             };
             let now = runtime.now().map_err(Error::Runtime)?;
-            if matches!(initial, Event::Begin { .. }) {
+            if matches!(initial, Event::Begin { .. }) || after.is_some() {
                 self.apply_checked(
                     db,
                     id,
                     initial,
                     now,
                     WriteCheck::Interrupt(&mut || runtime.interrupted()),
-                    None,
+                    after.map(Expected::Cursor),
                 )?;
             } else {
                 self.apply(db, id, initial, now)?;

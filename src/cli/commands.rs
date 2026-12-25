@@ -33,7 +33,8 @@ pub(crate) fn detached(locale: &Locale, id: &str) {
 
 pub(crate) struct Foreground<'a> {
     pub detach: &'a dyn Fn(&str) -> std::io::Result<()>,
-    pub retry: &'a dyn Fn(Vec<String>) -> std::io::Result<Option<u8>>,
+    pub takeover: &'a dyn Fn(Vec<String>, Option<usize>) -> std::io::Result<Option<u8>>,
+    pub resume_after: Option<usize>,
     pub cleanup: bool,
 }
 
@@ -102,6 +103,7 @@ pub(crate) fn execute(
         | Command::Remove { .. }
         | Command::Add { .. }) => {
             let (run, change) = change.change()?;
+            let change = terminal.resume_after.map_or(change, Change::ResumeAfter);
             Request::Change { run, change }
         }
         Command::Saved(control) => {
@@ -225,7 +227,7 @@ pub(crate) fn execute(
             }
             if driver && super::terminal::interactive(false) {
                 let values = observation::safe(&values);
-                super::terminal::report(&watch::closing(locale, &data.status, &values));
+                super::terminal::report(&watch::closing(locale, &data, &values));
                 return Ok((code, Value::String(String::new())));
             }
             let text = format!("{}\n{values}", summary(locale, &data.status, false));
@@ -246,7 +248,7 @@ pub(crate) fn execute(
         }
         Reply::Available(data) => json!(data),
         // A command of its own waits for the source itself.
-        Reply::Reading(_) => unreachable!(),
+        Reply::Reading(_) | Reply::Continue { .. } => unreachable!(),
     };
     Ok((0, data))
 }
@@ -301,10 +303,10 @@ fn read<H: Host>(
             let writable = operator.writable(&reader.session);
             terminal.cleanup = watch::watch(
                 locale,
-                &mut reader,
+                reader,
                 writable,
                 operator.host,
-                terminal.retry,
+                terminal.takeover,
                 open,
             )?;
             Value::Null

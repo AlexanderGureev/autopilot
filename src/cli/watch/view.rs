@@ -549,10 +549,6 @@ impl Browser {
         tick: usize,
         open: Open,
     ) -> Result<Vec<String>, Failure> {
-        if matches!(self.page, Page::Question(None)) && s.answerable() {
-            self.page = Page::Question(s.state.requests().keys().next().cloned());
-        }
-
         let now = crate::app::now().map_err(crate::app::Error::Runtime)?;
         let time = s.observed_time(live, now);
         // The animation runs many times a second, while a summary walks the
@@ -604,7 +600,12 @@ impl Browser {
             voices: &voices,
         };
 
-        let mut lines = frame.header(&self.graphs, Size::of(c), root);
+        let compact = self.confirming() && c.height < 20;
+        let mut lines = if compact {
+            Vec::new()
+        } else {
+            frame.header(&self.graphs, Size::of(c), root)
+        };
         if root && frame.status.mode == Mode::Paused {
             let paths = frame.status.admitted().collect::<Vec<_>>();
             if !paths.is_empty() {
@@ -614,7 +615,7 @@ impl Browser {
                 lines.push(line.finish());
             }
         }
-        let footer = self.footer(&frame, c.height >= 16);
+        let footer = self.footer(&frame, !compact && c.height >= 16);
         let space = c.height.saturating_sub(lines.len() + footer.len());
         let mut body = match &mut self.page {
             Page::Queue => self.queue_lines(&frame, space),
@@ -635,12 +636,43 @@ impl Browser {
     }
 
     fn text_lines(&mut self, frame: &Frame, height: usize) -> Vec<String> {
-        let (head, rows) = self.page_rows(frame);
-        let count = height.saturating_sub(2);
+        let (head, mut rows) = self.page_rows(frame);
+        let compact = self.confirming() && frame.canvas.height < 20;
+        let mut body = if compact {
+            Vec::new()
+        } else {
+            vec![head, String::new()]
+        };
+        let count = height.saturating_sub(body.len());
+        let required = rows.len();
+        if let Page::Question(Some(key)) = &self.page
+            && self.resume_cursor().is_some()
+        {
+            let mut inputs = Vec::new();
+            pages::inputs(&frame.s.state.requests()[key], &mut inputs);
+            rows.extend(pages::paint(&inputs, frame.canvas));
+        }
         self.scroll = self.scroll.min(rows.len().saturating_sub(count));
-
-        let mut body = vec![head, String::new()];
+        // A burst of scroll keys must not jump over the choice into the
+        // optional input material. The scroll hint itself occupies a row.
+        self.more = self.confirming() && self.prompt.is_none() && self.reviewed < required;
+        if self.more {
+            self.scroll = self
+                .scroll
+                .min(self.reviewed)
+                .min(required.saturating_sub(count));
+            self.more = self.scroll + count < required;
+            let visible = count.saturating_sub(usize::from(self.more));
+            self.reviewed = self.reviewed.max(self.scroll + visible);
+        }
         body.extend(rows.into_iter().skip(self.scroll).take(count));
+        if self.more
+            && let Some(last) = body.last_mut()
+        {
+            let mut line = frame.canvas.line();
+            line.put(GOLD, &tr!(frame.locale, "  ↓  Review choices"));
+            *last = line.finish();
+        }
         body
     }
 
@@ -760,11 +792,7 @@ impl Browser {
             Some(text) if !text.trim().is_empty() => clip(frame.locale.phrase(text), MUTED, 1),
             _ => clip(&actor(frame.locale, s, id, true).name, MUTED, 1),
         };
-        let question = s
-            .state
-            .requests()
-            .values()
-            .find(|q| q.node_id == id && s.answerable());
+        let question = s.step_question(id);
         // Git reports commits and trees. They stay in ap inspect.
         let local = matches!(definition.operation, Operation::Local);
         let (style, news) = if let Some(q) = question {
@@ -832,6 +860,38 @@ impl Browser {
         if frame.status.mode == Mode::Abandon {
             return Some((GOLD, format!("ap cancel --run {}", frame.run())));
         }
+        if self.resume_cursor().is_some() {
+            return None;
+        }
+        if !s.state.withdrawals().is_empty() {
+            return Some((
+                GOLD,
+                tr!(
+                    frame.locale,
+                    "Complete the approved replacement with add --replace before resuming."
+                ),
+            ));
+        }
+        if let Some(q) = s.retry_and_resume(frame.live) {
+            return Some((
+                GOLD,
+                tr!(
+                    frame.locale,
+                    "?  Review retry and resume · {step}",
+                    step = &q.node_id
+                ),
+            ));
+        }
+        if frame.status.counts.requests > 0 {
+            return Some((
+                GOLD,
+                tr!(
+                    frame.locale,
+                    "Open questions {n} · ?  Answer only",
+                    n = frame.status.counts.requests
+                ),
+            ));
+        }
         let verifying = |id: &String| s.state.verifying(id);
         if frame
             .status
@@ -849,8 +909,6 @@ impl Browser {
         }
         let text = if frame.queued() {
             tr!(frame.locale, "Start → ap run")
-        } else if frame.status.counts.requests > 0 {
-            tr!(frame.locale, "After the answer → ap resume")
         } else {
             tr!(frame.locale, "Continue → ap resume")
         };
@@ -870,6 +928,22 @@ impl Browser {
         let mut line = c.line();
         line.spaces(2);
 
+        if let Some(Prompt::Decision { approve }) = &self.prompt
+            && let Some(card) = &self.approval
+            && card.resume.is_some()
+        {
+            let question = if *approve {
+                tr!(frame.locale, "Allow one retry and resume the run?")
+            } else {
+                tr!(
+                    frame.locale,
+                    "Reject version {revision}?",
+                    revision = &card.revision
+                )
+            };
+            let keys = tr!(frame.locale, "Enter confirm · Esc cancel");
+            return pages::paint(&[Item::Text(STRONG, question), Item::Text(PLAIN, keys)], c);
+        }
         if let Some(prompt) = &self.prompt {
             let submit = if matches!(prompt, Prompt::Decision { .. }) {
                 tr!(frame.locale, "confirm")
@@ -893,9 +967,8 @@ impl Browser {
                         line.spaces(2);
                     }
                     Prompt::Command(_) => line.put(STRONG, ":"),
-                    Prompt::Decision {
-                        approve, revision, ..
-                    } => {
+                    Prompt::Decision { approve } => {
+                        let revision = &self.approval.as_ref().unwrap().revision;
                         let ask = if *approve {
                             tr!(frame.locale, "Approve version {revision}?", revision)
                         } else {
@@ -987,14 +1060,14 @@ impl Browser {
             let mut actions = c.line();
             actions.spaces(2);
             let locale = frame.locale;
-            if matches!(frame.status.mode, Mode::Normal | Mode::Paused) {
+            if frame.s.can_stop(frame.live) {
                 let pause = if frame.status.mode == Mode::Normal {
                     tr!(locale, "Pause new steps")
                 } else {
                     tr!(locale, "Continue")
                 };
                 actions.put(BOLD, &format!("p {pause}   "));
-                actions.put(PLAIN, &tr!(locale, "s Stop until resume   "));
+                actions.put(PLAIN, &tr!(locale, "s Stop…   "));
             }
             let cancel = tr!(locale, "c Cancel permanently");
             if actions.left < cancel.width() {
@@ -1022,7 +1095,12 @@ impl Browser {
         let scroll = (BOLD, SELECT.0, tr!(locale, "Scroll"));
         let asked = frame.status.counts.requests > 0;
         let mut keys = Vec::new();
-        if asked && !matches!(self.page, Page::Question(_) | Page::Reading { .. }) {
+        if asked
+            && !matches!(
+                self.page,
+                Page::Stop | Page::Question(_) | Page::Reading { .. }
+            )
+        {
             keys.push((GOLD, QUESTION.0, QUESTION.label(locale)));
         }
 
@@ -1032,8 +1110,12 @@ impl Browser {
             Page::Graph => {
                 let step = &self.selected;
                 let group = !step.is_empty() && s.plan.is_call(step);
-                if frame.writable && !group && s.state.retryable(&s.plan, step).is_ok() {
-                    keys.push(hint(RETRY));
+                if frame.writable && !group {
+                    if s.step_question(step).is_some() {
+                        keys.push((GOLD, RETRY.0, tr!(locale, "Question")));
+                    } else if s.state.retryable(&s.plan, step).is_ok() {
+                        keys.push(hint(RETRY));
+                    }
                 }
                 keys.extend([
                     hint(SELECT),
@@ -1067,7 +1149,12 @@ impl Browser {
                 match open.map(|q| q.request.kind) {
                     Some(_) if !frame.writable => {}
                     Some(RequestKind::Approval { .. }) => {
-                        keys.extend([hint(APPROVE), hint(REJECT)]);
+                        if self.resume_cursor().is_some() {
+                            keys.push((BOLD, APPROVE.0, tr!(locale, "Retry and resume")));
+                        } else {
+                            keys.push(hint(APPROVE));
+                        }
+                        keys.push(hint(REJECT));
                     }
                     Some(RequestKind::Question) => keys.push(hint(REPLY)),
                     None => {}
@@ -1104,6 +1191,29 @@ impl Browser {
         };
         let (title, right, items) = match &self.page {
             Page::Queue | Page::Graph | Page::Session(_) => unreachable!(),
+            Page::Stop => (
+                tr!(locale, "Stop run {id}?", id = frame.run()),
+                String::new(),
+                vec![
+                    Item::Text(
+                        GOLD,
+                        tr!(
+                            locale,
+                            "Interrupt current steps? A retry may need permission."
+                        ),
+                    ),
+                    Item::Text(BOLD, tr!(locale, "Enter  Stop the entire run")),
+                    Item::Text(PLAIN, tr!(locale, "Esc    Back without changes")),
+                    Item::Text(
+                        PLAIN,
+                        if self.role == ScreenMode::Watch {
+                            tr!(locale, "q      Close this view")
+                        } else {
+                            tr!(locale, "q      Keep running in the background")
+                        },
+                    ),
+                ],
+            ),
             Page::Cancel => (
                 tr!(locale, "Cancel run {id}?", id = frame.run()),
                 tr!(locale, "Esc Back"),
@@ -1173,7 +1283,20 @@ impl Browser {
                 )],
             ),
             Page::Question(Some(key)) => {
-                let (node, items) = pages::question(frame, key);
+                let (node, items) = if self.resume_cursor().is_some() {
+                    let q = &frame.s.state.requests()[key];
+                    (
+                        Some(q.node_id.as_str()),
+                        pages::resume(
+                            frame,
+                            q,
+                            self.reselect,
+                            matches!(self.prompt, Some(Prompt::Decision { .. })),
+                        ),
+                    )
+                } else {
+                    pages::question(frame, key)
+                };
                 let graph = node.and_then(|node| {
                     let job = frame.s.plan.job(node);
                     self.graphs.iter().find(|g| g.id == job)

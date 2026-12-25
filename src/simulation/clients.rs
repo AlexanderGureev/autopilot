@@ -178,6 +178,101 @@ pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), Message> {
     Ok(())
 }
 
+// Only the client that committed the answer can offer that exact version
+// to a new driver. Another job in the same queue may need a withdrawal.
+pub(super) fn resume_after_answer(
+    s: &Session,
+    items: &Inventory,
+    add: crate::app::queue::Add,
+) -> Result<(), Message> {
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let store = RefCell::new(Memory::snapshot(s));
+    let screen = Client::new(&store, &build, &s.plan);
+    let peer = Client {
+        inventory: Some(items),
+        ..screen
+    };
+    let key = s
+        .state
+        .requests()
+        .keys()
+        .next()
+        .ok_or("missing question")?
+        .clone();
+    let shown_card = s.approval(&key, false).ok_or("missing approval")?;
+    let approve = || Change::Decide {
+        shown: shown_card.clone(),
+        approve: true,
+    };
+    let withdraw = || {
+        peer.change(
+            None,
+            Change::Add {
+                add: add.clone(),
+                preview: false,
+            },
+        )
+    };
+    let shown = Some((ID, 0));
+    let before = s.history.len();
+    store.borrow_mut().lose_reply = true;
+    if !matches!(screen.change(shown, approve()), Err(Error::Storage(m)) if m.english().contains("Approval is recorded"))
+        || store.borrow().records.len() != before + 1
+    {
+        return Err("ambiguous consent was repeated or lost".into());
+    }
+
+    *store.borrow_mut() = Memory::snapshot(s);
+    let Reply::Continue { cursor, .. } = screen.change(shown, approve())? else {
+        return Err("missing resume after consent".into());
+    };
+    if cursor != before + 1 || screen.change(shown, approve()).is_ok() {
+        return Err("duplicate approval allowed takeover".into());
+    }
+    withdraw()?;
+    let saved = peer.read(ID)?;
+    if !matches!(
+        screen.change(None, Change::ResumeAfter(cursor)),
+        Err(Error::Conflict(_))
+    ) || saved.history != peer.read(ID)?.history
+        || !matches!(&saved.history[before..], [a,b] if matches!(&a.event, Event::Answer {request_id, answer: Answer::Approve} if request_id == &key)
+            && matches!(b.event, Event::ReviewReplacement { .. }) && a.actions.is_empty() && b.actions.is_empty())
+    {
+        return Err("resume overrode another client's withdrawal".into());
+    }
+
+    *store.borrow_mut() = Memory::snapshot(s);
+    withdraw()?;
+    let pending = peer.read(ID)?;
+    let request = pending
+        .state
+        .requests()
+        .values()
+        .find(|q| q.replacement.is_some())
+        .ok_or("missing withdrawal")?;
+    peer.change(
+        None,
+        Change::Answer {
+            request: request.request_id.clone(),
+            read: Box::new(|| Ok(Answer::Approve)),
+        },
+    )?;
+    let approved = peer.read(ID)?;
+    if pending.retry_and_resume(false).is_some()
+        || approved.retry_and_resume(false).is_some()
+        || approved.state.withdrawals().is_empty()
+        || approved.state.requests().len() != 1
+        || screen.change(shown, approve()).is_ok()
+        || peer.read(ID)?.history != approved.history
+    {
+        return Err("joint approval bypassed a withdrawal".into());
+    }
+    Ok(())
+}
+
 pub(super) fn invalid_retry_job(s: &Session) -> Result<(), Message> {
     let db = RefCell::new(Memory::snapshot(s));
     let build = Build {
@@ -595,6 +690,7 @@ impl Storage for Client<'_> {
 
 impl Registry for Client<'_> {
     type Access = ();
+    type Election = ();
     type Driver = ();
 
     fn index(&self) -> Result<Vec<Entry>, Message> {
@@ -627,6 +723,10 @@ impl Registry for Client<'_> {
 
     fn create(&mut self, _: &str, _: &Plan, _: Build, _: Option<String>) -> Result<(), Message> {
         Err("unexpected creation".into())
+    }
+
+    fn election(&self, _: &str) -> Result<(), Message> {
+        Ok(())
     }
 
     fn driver(&self, _: &str) -> Result<Option<()>, Message> {

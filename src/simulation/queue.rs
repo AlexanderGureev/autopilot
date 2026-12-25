@@ -4375,10 +4375,17 @@ fn answer_capacity(project: &str, workflow: &str) -> Result<(), Message> {
     let mut db = Memory::snapshot(&s);
     let answer = Answer::Text("continue".into());
     let seq = s
-        .submit_answer(db.journal(), "run", request.clone(), answer.clone(), 1001)?
+        .submit_answer(
+            db.journal(),
+            "run",
+            request.clone(),
+            answer.clone(),
+            1001,
+            None,
+        )?
         .ok_or("expected notification batch")?;
     ensure(
-        s.submit_answer(db.journal(), "run", request, answer, 1002)?
+        s.submit_answer(db.journal(), "run", request, answer, 1002, None)?
             .is_none(),
         "duplicate answer reissued a batch",
     )?;

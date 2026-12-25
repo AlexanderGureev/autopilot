@@ -61,12 +61,12 @@ pub(super) const HELP: Key = Key("h", msg!("Help"), msg!("Open the help"));
 pub(super) const REPLY: Key = Key(
     "Enter",
     msg!("Reply"),
-    msg!("On a question type an answer and send it"),
+    msg!("Type and send an answer, or confirm one retry with resume when offered"),
 );
 pub(super) const APPROVE: Key = Key(
     "a",
     msg!("Approve"),
-    msg!("Approve the version shown. Enter confirms"),
+    msg!("Select approval, including resume if shown. Enter confirms"),
 );
 pub(super) const REJECT: Key = Key(
     "r",
@@ -81,7 +81,7 @@ pub(super) const PAUSE: Key = Key(
 pub(super) const INTERRUPT: Key = Key(
     "s",
     msg!("Stop"),
-    msg!("Interrupt current steps, resume later"),
+    msg!("Review a stop. Enter interrupts current steps, Esc goes back"),
 );
 pub(super) const CANCEL: Key = Key(
     "c",
@@ -91,7 +91,7 @@ pub(super) const CANCEL: Key = Key(
 pub(super) const RETRY: Key = Key(
     "R",
     msg!("Retry"),
-    msg!("On the graph retry a failed agent. Enter confirms"),
+    msg!("On the graph open the step’s question or a failed agent’s retry proposal"),
 );
 pub(super) const COMMAND: Key = Key(
     ":",

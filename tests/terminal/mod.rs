@@ -1157,6 +1157,8 @@ pub(super) fn background(dir: &Sandbox) {
     dir.write(
         "autopilot.toml",
         r#"version=2
+[execution]
+maxParallel=2
 [notifications]
 channels=["terminal"]
 [operations."go@1"]
@@ -1207,6 +1209,8 @@ after=["job"]
     run.expect("Running");
     run.input.write_all(b"p").unwrap();
     run.expect("New steps paused · finishing 1");
+    run.input.write_all(b"s\r").unwrap();
+    run.expect("Keep running in the background");
     run.input.write_all(b"q").unwrap();
     run.expect(&format!("ap watch --run {id}"));
     run.finish(0);
@@ -1220,7 +1224,13 @@ after=["job"]
     );
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("New steps paused · finishing 1");
+    watch.input.write_all(b"s").unwrap();
+    watch.expect("Close this view");
     dir.write("finish", "");
+    watch.expect("Paused · no steps running");
+    watch.input.write_all(b"q").unwrap();
+    watch.finish(0);
+    let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("Paused · no steps running");
     assert!(
         dir.start(&["status", "--run", id])
@@ -1270,26 +1280,106 @@ after=["job"]
             screen = Terminal::open(dir, &["watch", "--run", &id]);
             screen.expect("Running");
         }
-        screen.input.write_all(b"sp").unwrap();
+        screen.input.write_all(b"s\rs").unwrap();
+        let choice = screen.expect("Back without changes");
+        assert!(
+            choice.contains("Interrupt current steps") && choice.contains("permission"),
+            "{choice}"
+        );
+        screen.input.write_all(b"\x1b").unwrap();
+        screen.expect("Pause new steps");
+        let state = dir.cli(&["status", "--run", &id], 0);
+        assert_eq!(state["data"]["mode"], "normal");
+        assert_eq!(state["data"]["counts"]["active"], 1);
+        screen.input.write_all(b"s").unwrap();
+        screen.expect("Back without changes");
+        screen.input.write_all(b"\r\r").unwrap();
         if observer {
             screen.expect("Stopped");
             screen.input.write_all(b"q").unwrap();
             screen.finish(0);
         } else {
+            let next = screen.expect(&format!("ap watch --run {id}"));
+            assert!(next.contains("press ?"), "{next}");
             screen.finish(3);
         }
         until(|| dir.cli(&["status"], 0)["data"]["live"] == false);
         assert_eq!(dir.cli(&["status"], 0)["data"]["mode"], "stopped");
         let inbox = dir.cli(&["inbox", "--run", &id], 0);
-        if let Some(key) = inbox["data"][0]["requestId"].as_str() {
-            dir.cli(&["answer", key, "--run", &id, "--approve"], 0);
+        // The observer can still write the answer when the foreground
+        // launcher's socket directory cannot be created.
+        let mut again = Terminal::at_with_tmp(
+            dir,
+            &["watch", "--run", &id],
+            dir.root.path(),
+            observer.then_some(starts.as_path()),
+        );
+        again.expect("Review retry and resume");
+        again.input.write_all(b"s").unwrap();
+        again.expect(&format!("ap stop --run {id}"));
+        again.input.write_all(b"?\r").unwrap();
+        let choice = again.expect("Leave without answering");
+        for fact in [
+            "job go@1",
+            "Attempt 1:job:1",
+            "Version",
+            "external action may repeat",
+            "Other permitted work",
+            "Allow one retry and resume the run",
+        ] {
+            assert!(choice.contains(fact), "{fact} in {choice}");
         }
-        std::fs::remove_file(&starts).unwrap();
-        let mut again = Terminal::open(dir, &["resume", "--run", &id]);
-        again.expect("Running");
-        until(|| starts.exists());
+        again.input.write_all(b"\x1b").unwrap();
+        again.expect("Review retry and resume");
+        assert_eq!(dir.cli(&["inbox", "--run", &id], 0), inbox);
+        again.input.write_all(b"R").unwrap();
+        again.expect("Allow one retry and resume the run");
+        again.input.write_all(b"\r").unwrap();
         if observer {
+            let failure = again.expect(&format!("Check the run with ap watch --run {id}"));
+            assert!(
+                failure.contains("is recorded") && failure.contains("Not a directory"),
+                "{failure}"
+            );
+            again.finish(1);
+            assert_eq!(dir.cli(&["status"], 0)["data"]["mode"], "stopped");
+            approved_retry(dir, &id);
+            again = Terminal::open(dir, &["resume", "--run", &id]);
+        }
+        let driver = again.expect("Detach");
+        assert!(driver.contains("Ctrl+C"), "{driver}");
+        until(|| std::fs::read_to_string(&starts).unwrap().lines().count() >= 2);
+        assert_eq!(
+            std::fs::read_to_string(&starts).unwrap(),
+            "started\nstarted\n"
+        );
+        let events = dir.start(&["events", "--run", &id, "--json"]).wait(0);
+        let records: Vec<_> = events
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["data"]["event"].take())
+            .collect();
+        let once = |kind, attempt: Option<&str>| {
+            let mut found = records.iter().enumerate().filter(|(_, e)| {
+                e["type"] == kind && attempt.is_none_or(|id| e["attemptId"] == id)
+            });
+            let (i, _) = found
+                .next()
+                .unwrap_or_else(|| panic!("{kind} in {records:?}"));
+            assert!(found.next().is_none(), "{records:?}");
+            i
+        };
+        let answer = once("answer", None);
+        let resume = once("resume", None);
+        assert!(once("stop", None) < answer && answer < resume);
+        assert!(
+            records[resume + 1..once("admit", Some("1:job:2"))]
+                .iter()
+                .any(|e| e["type"] == "reconciled" && e["attemptId"] == "1:job:1"),
+            "{records:?}"
+        );
+        if !observer {
             again.input.write_all(b"q").unwrap();
+            again.expect(&format!("ap watch --run {id}"));
             again.finish(0);
             again = Terminal::open(dir, &["watch", "--run", &id]);
             again.expect("Running");
@@ -1298,9 +1388,9 @@ after=["job"]
         again.expect("Cancel and clean");
         again
             .input
-            .write_all(if observer { b"2p" } else { b"1p" })
+            .write_all(if observer { b"1p" } else { b"2p" })
             .unwrap();
-        if observer {
+        if !observer {
             again.expect("Type yes");
             again.input.write_all(b"yes\n").unwrap();
             again.expect("Removed");
@@ -1314,6 +1404,132 @@ after=["job"]
             );
         }
         assert!(!dir.root.path().join("next").exists());
+    }
+    competing_decisions(dir);
+}
+
+// Two real terminals can display the same card while only one of them
+// refreshes it. A queued Enter must not acquire a new meaning.
+fn competing_decisions(dir: &Sandbox) {
+    dir.write(
+        "workflows/pair.toml",
+        "version=1\n[[nodes]]\nid='one'\nuses='go@1'\n[[nodes]]\nid='two'\nuses='go@1'",
+    );
+    let starts = dir.root.path().join("starts");
+    let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
+    for pair in [false, true] {
+        let initial = count();
+        let mut driver = Terminal::open(
+            dir,
+            &["run", "--workflow", if pair { "pair" } else { "job" }],
+        );
+        driver.expect("Running");
+        until(|| count() == initial + if pair { 2 } else { 1 });
+        driver.input.write_all(b"\x03").unwrap();
+        driver.finish(3);
+        let inbox = dir.cli(&["inbox"], 0);
+        let id = inbox["runId"].as_str().unwrap();
+        let args = ["watch", "--run", id];
+        let mut first = Terminal::open(dir, &args);
+        first.expect("Quit");
+        let mut second = Terminal::open(dir, &args);
+        second.expect("Quit");
+        if pair {
+            first.input.write_all(b"?").unwrap();
+            first.expect("Approval allows");
+            first.input.write_all(b"a").unwrap();
+            first.expect("Approve version");
+            second.input.write_all(b"??").unwrap();
+            second.expect("Approval allows");
+        } else {
+            let size = rustix::termios::tcgetwinsize(&first.output).unwrap();
+            let mut small = size;
+            small.ws_row = 10;
+            small.ws_col = 30;
+            rustix::termios::tcsetwinsize(&first.output, small).unwrap();
+            first.input.write_all(b"?jjjjjjjjjjjjjj").unwrap();
+            let page = first.expect("Review choices");
+            assert!(page.contains("Attempt 1:job:1"), "{page}");
+            first.input.write_all(b"\rjjjjjjjjjjjjj").unwrap();
+            first.expect("answering or resuming");
+            rustix::termios::tcsetwinsize(&first.output, size).unwrap();
+            first.expect("Allow one retry and resume the run");
+            let mut outside = Terminal::at(dir, &args, dir.home.path());
+            outside.expect("Read only");
+            outside.input.write_all(b"?\r").unwrap();
+            let card = outside.expect("Approval allows");
+            assert!(!card.contains("resume the run"), "{card}");
+            outside.input.write_all(b"q").unwrap();
+            outside.finish(0);
+            second.input.write_all(b"?").unwrap();
+            second.expect("Allow one retry and resume the run");
+        }
+        let pid = super::Pid::from_raw(first.child.id() as i32);
+        super::freeze(dir, pid);
+        second.input.write_all(b"r").unwrap();
+        second.expect("Reject version");
+        second.input.write_all(b"\r").unwrap();
+        second.expect("is recorded");
+        second.input.write_all(b"q").unwrap();
+        second.finish(0);
+        let before = dir.cli(&["status", "--run", id], 0);
+        assert_eq!(before["data"]["mode"], "stopped");
+        first.input.write_all(b"\r").unwrap();
+        super::kill(pid, super::Signal::SIGCONT).unwrap();
+        first.expect(if pair {
+            "The action changed"
+        } else {
+            "Rejected"
+        });
+        if pair {
+            first.input.write_all(b"\ra").unwrap();
+            first.expect("Allow one retry and resume the run?");
+        }
+        assert_eq!(
+            dir.cli(&["status", "--run", id], 0)["data"]["cursor"],
+            before["data"]["cursor"]
+        );
+        if pair {
+            // Delay the answer commit. No driver exists yet, even though
+            // another driver candidate must wait for this decision.
+            let state = dir.home.path().join(".local/state/autopilot");
+            let db = rusqlite::Connection::open(state.join("runs.sqlite3")).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let election = File::open(state.join(id).join("attempts")).unwrap();
+            first.input.write_all(b"\r").unwrap();
+            until(|| match election.try_lock() {
+                Ok(()) => {
+                    election.unlock().unwrap();
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(e) => panic!("{e}"),
+            });
+            assert_eq!(dir.cli(&["status", "--run", id], 0)["data"]["live"], false);
+            db.execute_batch("ROLLBACK").unwrap();
+            drop(election);
+            drop(db);
+            first.expect("Detach");
+            until(|| count() == initial + 3);
+            // The observer must have released its access before the new
+            // driver offers cleanup in the same terminal.
+            first.input.write_all(b"c").unwrap();
+            first.expect("Cancel and clean");
+            first.input.write_all(b"2").unwrap();
+            first.expect("Type yes");
+            first.input.write_all(b"yes\n").unwrap();
+            first.expect("Removed");
+            first.finish(0);
+            dir.cli(&["status", "--run", id], 2);
+        } else {
+            first.input.write_all(b"q").unwrap();
+            first.finish(0);
+            assert_eq!(
+                dir.cli(&["status", "--run", id], 0)["data"]["mode"],
+                "stopped"
+            );
+            dir.cli(&["cancel", "--run", id], 0);
+        }
     }
 }
 

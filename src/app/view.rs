@@ -703,6 +703,39 @@ impl Session {
         !self.closed() && self.state.mode() != Mode::Abandon
     }
 
+    pub fn can_stop(&self, live: bool) -> bool {
+        live && !self.closed() && matches!(self.state.mode(), Mode::Normal | Mode::Paused)
+    }
+
+    fn stopped_retry(&self, q: &Request) -> bool {
+        self.state.mode() == Mode::Stopped
+            && self.answerable()
+            && matches!(q.kind, super::RequestKind::Approval { retry: true, .. })
+            && q.attempt_id.as_ref().is_some_and(|attempt| {
+                self.state.unresolved(&q.node_id) == Some(attempt)
+                    && self.state.withdrawn(attempt)
+                    && !self.state.expired(attempt)
+            })
+    }
+
+    pub fn retry_and_resume(&self, live: bool) -> Option<&Request> {
+        let requests = self.state.requests();
+        if live || requests.len() != 1 || !self.state.withdrawals().is_empty() {
+            return None;
+        }
+        requests
+            .values()
+            .next()
+            .filter(|q| q.replacement.is_none() && self.stopped_retry(q))
+    }
+
+    pub fn step_question(&self, step: &str) -> Option<&Request> {
+        self.state
+            .requests()
+            .values()
+            .find(|q| self.answerable() && q.node_id == step)
+    }
+
     pub(super) fn primary_failure(&self, state: &super::State, id: &str) -> bool {
         // A call may fail on its own required export, even if every child
         // succeeded or was skipped. Suppress only propagated failures.

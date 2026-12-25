@@ -19,6 +19,7 @@ use nix::unistd::{self, Pid};
 use super::signals::Signals;
 
 const LINK: &str = "AUTOPILOT_FOREGROUND";
+const AFTER: &str = "AUTOPILOT_RESUME_AFTER";
 const MAX_PEERS: usize = 8;
 
 pub(crate) struct Detach(PathBuf);
@@ -73,10 +74,28 @@ pub(crate) fn launch() -> io::Result<Launch> {
         return Ok(Launch::Driver(Detach(path)));
     }
 
-    start(std::env::args_os().skip(1))
+    start(std::env::args_os().skip(1), None)
 }
 
-pub(crate) fn start(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Result<Launch> {
+// A watch handoff stays on the pinned executable. The cursor is private to
+// this launch, never a flag on the user's standalone resume command.
+pub(crate) fn resume_after() -> io::Result<Option<usize>> {
+    if std::env::var_os(LINK).is_none() {
+        return Ok(None);
+    }
+    std::env::var_os(AFTER)
+        .map(|s| {
+            s.to_str()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| io::Error::other("invalid foreground cursor"))
+        })
+        .transpose()
+}
+
+pub(crate) fn start(
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    after: Option<usize>,
+) -> io::Result<Launch> {
     let mut signals = Signals::new()?;
     let dir = super::socket::tempdir()?;
     let path = dir.path().join("s");
@@ -88,6 +107,11 @@ pub(crate) fn start(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Re
     let mut link = OsString::from(format!("{}:", unistd::getpid()));
     link.push(&path);
     cmd.env(LINK, link);
+    if let Some(cursor) = after {
+        cmd.env(AFTER, cursor.to_string());
+    } else {
+        cmd.env_remove(AFTER);
+    }
     let mut child = cmd.spawn()?;
 
     let result = wait(&mut child, &listener, &mut signals);

@@ -247,9 +247,14 @@ fn execute(
                         .ok_or_else(|| msg!("no link to the terminal"))?;
                     process::foreground::detach(pipe, id)
                 },
-                retry: &|args| {
+                resume_after: if matches!(command, Command::Saved(cli::Control::Resume { .. })) {
+                    process::foreground::resume_after().map_err(Error::io)?
+                } else {
+                    None
+                },
+                takeover: &|args, after| {
                     use process::foreground::Launch;
-                    match process::foreground::start(args)? {
+                    match process::foreground::start(args, after)? {
                         Launch::Exited(code) => Ok(Some(code)),
                         Launch::Detached(id) => {
                             cli::commands::detached(locale, &id);

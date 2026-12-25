@@ -18,6 +18,7 @@ use super::{
 
 pub(crate) trait Registry: Storage {
     type Access;
+    type Election;
     type Driver;
 
     fn index(&self) -> Result<Vec<Entry>, Message>;
@@ -35,6 +36,8 @@ pub(crate) trait Registry: Storage {
         build: Build,
         previous: Option<String>,
     ) -> Result<(), Message>;
+
+    fn election(&self, id: &str) -> Result<Self::Election, Message>;
 
     fn driver(&self, id: &str) -> Result<Option<Self::Driver>, Message>;
 
@@ -133,12 +136,42 @@ fn new_id() -> Result<String, Error> {
     Ok(format!("{}-{}", time.as_nanos(), std::process::id()))
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct Approval {
+    pub request: String,
+    pub revision: String,
+    pub resume: Option<usize>,
+}
+
+impl Session {
+    pub fn approval(&self, request: &str, live: bool) -> Option<Approval> {
+        let q = self
+            .state
+            .requests()
+            .get(request)
+            .filter(|_| self.answerable())?;
+        let super::RequestKind::Approval { revision, .. } = &q.kind else {
+            return None;
+        };
+        Some(Approval {
+            request: request.into(),
+            revision: revision.clone(),
+            resume: self.retry_and_resume(live).map(|_| self.history.len()),
+        })
+    }
+}
+
 pub(crate) enum Change {
     // Read from the terminal or file only after routing to the selected owner.
     Answer {
         request: String,
         read: Box<dyn FnOnce() -> Result<Answer, Error>>,
     },
+    Decide {
+        shown: Approval,
+        approve: bool,
+    },
+    ResumeAfter(usize),
     Pause,
     Resume,
     Retry {
@@ -308,6 +341,7 @@ impl Session {
 pub(crate) enum Reply {
     Plan(Box<Plan>),
     Answer(String, AnswerResult),
+    Continue { request: String, cursor: usize },
     Edited(Box<Revision>),
     Report(u8, Box<Report>),
     Snapshot(Box<Summary>),
@@ -786,9 +820,14 @@ impl<H: Host> Operator<'_, H> {
         mut observe: impl FnMut(&str, &Session) -> Monitor,
         notify: impl FnOnce(),
     ) -> Result<Reply, Error> {
+        let mut after = None;
         let event = match change {
             Change::Pause => Event::Pause,
             Change::Resume => Event::Resume,
+            Change::ResumeAfter(cursor) => {
+                after = Some(cursor);
+                Event::Resume
+            }
             Change::Retry {
                 step,
                 confirmation: None,
@@ -798,7 +837,7 @@ impl<H: Host> Operator<'_, H> {
                     .ok_or_else(|| Error::Request("no saved run in project".into()))?;
                 let s = reader.session;
                 s.plan.check_retry_path(&step).map_err(Error::Request)?;
-                if let Some(q) = s.state.requests().values().find(|q| q.node_id == step)
+                if let Some(q) = s.step_question(&step)
                     && let Some(question) = s.show(&q.request_id)
                 {
                     return Ok(Reply::Question(Box::new(question)));
@@ -838,31 +877,17 @@ impl<H: Host> Operator<'_, H> {
             Change::Stop => Event::Stop,
             Change::Cancel { .. } => Event::Cancel,
             Change::Answer { request, read } => {
-                let Reader {
-                    mut db,
-                    id,
-                    mut session,
-                } = self.control(run)?;
-                let answer = read()?;
-                let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
-                if let Some(seq) = session.submit_answer(
-                    self.journal(&mut db),
-                    &id,
-                    request.clone(),
-                    answer,
-                    now,
-                )? && let Err(e) = self.host.deliver_answer(
-                    &db,
-                    &id,
-                    seq,
-                    session.history[seq - 1].notifications.len(),
-                ) {
-                    session.delivery_failed(&mut self.journal(&mut db), &id, seq, e.english());
-                }
-                let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
-                let result = session.answer_result(live, &request);
-                return Ok(Reply::Answer(request, result));
+                let reader = self.control(run)?;
+                return self.answer(reader, request, read()?, None);
+            }
+            Change::Decide { shown, approve } => {
+                let reader = self.control(run)?;
+                let answer = if approve {
+                    Answer::Approve
+                } else {
+                    Answer::Reject
+                };
+                return self.answer(reader, shown.request.clone(), answer, Some(shown));
             }
             Change::Add { add, preview } => {
                 let mut intake = self.begin(add, preview)?;
@@ -894,6 +919,13 @@ impl<H: Host> Operator<'_, H> {
             db.driver(&id).map_err(Error::Storage)?
         } else if db.live(&id).map_err(Error::Storage)? {
             None
+        } else if event == Event::Stop {
+            let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+            return Ok(Reply::Snapshot(Box::new(session.observed_summary(
+                &id,
+                live,
+                self.host.output(),
+            )?)));
         } else {
             return Err(Error::Request(msg!(
                 "The driver has disconnected. Use ap resume."
@@ -902,6 +934,9 @@ impl<H: Host> Operator<'_, H> {
 
         if let Some(lease) = lease {
             db.sync(&id, &mut session).map_err(Error::Storage)?;
+            if let Some(cursor) = after {
+                session.check_continuation(cursor)?;
+            }
             let mut runtime = self.host.runtime(&id)?;
             if matches!(event, Event::Resume) {
                 session.execute_observed(
@@ -909,6 +944,7 @@ impl<H: Host> Operator<'_, H> {
                     &mut self.journal(&mut db),
                     &id,
                     event.clone(),
+                    after,
                     |s| observe(&id, s),
                 )?;
             } else {
@@ -920,6 +956,9 @@ impl<H: Host> Operator<'_, H> {
                 return self.report(session, &id, false);
             }
         } else {
+            if after.is_some() {
+                return Err(Error::Conflict(msg!("Another driver holds the run")));
+            }
             let mut journal = self.peer_journal(&mut db);
             // A screen toggle is valid only in the displayed mode, including
             // after a concurrent append forces the journal to resynchronize.
@@ -934,7 +973,7 @@ impl<H: Host> Operator<'_, H> {
                 event.clone(),
                 super::now().map_err(Error::Runtime)?,
                 super::WriteCheck::None,
-                expected,
+                expected.map(super::Expected::Mode),
             )?;
             drop(journal);
             // An embedded control is a part of the driver it would wait for.
@@ -970,6 +1009,92 @@ impl<H: Host> Operator<'_, H> {
             live,
             self.host.output(),
         )?)))
+    }
+
+    fn answer(
+        &self,
+        reader: Reader<H::Database>,
+        request: String,
+        answer: Answer,
+        shown: Option<Approval>,
+    ) -> Result<Reply, Error> {
+        let Reader {
+            mut db,
+            id,
+            mut session,
+        } = reader;
+        let resume =
+            answer == Answer::Approve && shown.as_ref().is_some_and(|a| a.resume.is_some());
+        // Keep the election open through the append without advertising a
+        // driver. A competing resume must still be able to become the driver.
+        let election = resume
+            .then(|| db.election(&id))
+            .transpose()
+            .map_err(Error::Storage)?;
+        let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+        // The screen may still have the old frame when Enter arrives.
+        // An ordinary decision must stay ordinary at the write, too.
+        let mut expected = None;
+        if let Some(shown) = shown {
+            if session.approval(&request, live) != Some(shown) {
+                return Err(Error::Stale);
+            }
+            if matches!(
+                session.state.requests()[&request].kind,
+                super::RequestKind::Approval { retry: true, .. }
+            ) {
+                expected = Some(session.history.len());
+            }
+        }
+        let now = session.observed_time(live, super::now().map_err(Error::Runtime)?);
+        let submitted = session.submit_answer(
+            self.journal(&mut db),
+            &id,
+            request.clone(),
+            answer,
+            now,
+            expected,
+        );
+        drop(election);
+        if resume
+            && let Some(cursor) = expected
+            && let Err(Error::Storage(error)) = &submitted
+        {
+            // Even a matching answer may belong to another client.
+            let saved = db.read(&id).map_err(|read| {
+                Error::Storage(msg!(
+                    "Could not verify the answer ({error}). Check ap events --run {id} before answering again. {read}",
+                    error, id, read
+                ))
+            })?;
+            if matches!(saved.history.get(cursor).map(|r| &r.event), Some(Event::Answer { request_id, answer: Answer::Approve }) if request_id == &request)
+            {
+                return Err(Error::Storage(msg!(
+                    "Approval is recorded. Automatic resume skipped ({error}). Check ap watch --run {id}",
+                    error,
+                    id
+                )));
+            }
+        }
+        if let Some(seq) = submitted?
+            && let Err(e) = self.host.deliver_answer(
+                &db,
+                &id,
+                seq,
+                session.history[seq - 1].notifications.len(),
+            )
+        {
+            session.delivery_failed(&mut self.journal(&mut db), &id, seq, e.english());
+        }
+        if resume {
+            return Ok(Reply::Continue {
+                request,
+                cursor: session.history.len(),
+            });
+        }
+        let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
+        let result = session.answer_result(live, &request);
+        Ok(Reply::Answer(request, result))
     }
 
     fn confirm_retry(
@@ -1030,6 +1155,7 @@ impl<H: Host> Operator<'_, H> {
             &mut self.journal(&mut db),
             &id,
             command,
+            None,
             |s| observe(&id, s),
         )?;
         drop(runtime);
@@ -1068,6 +1194,7 @@ impl<H: Host> Operator<'_, H> {
             &mut self.journal(db),
             id,
             Event::Begin { run_id: id.into() },
+            None,
             |s| observe(id, s),
         );
         if !session.history.is_empty() {

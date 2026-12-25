@@ -110,6 +110,72 @@ fn material_text(material: &crate::app::Material) -> String {
         .unwrap_or_else(|| material.value.to_string())
 }
 
+pub(super) fn resume(
+    frame: &Frame,
+    q: &crate::app::Request,
+    reselect: bool,
+    deciding: bool,
+) -> Vec<Item> {
+    let locale = frame.locale;
+    let (
+        RequestKind::Approval {
+            subject, revision, ..
+        },
+        Some(attempt),
+    ) = (&q.kind, &q.attempt_id)
+    else {
+        unreachable!()
+    };
+    let mut items = Vec::new();
+    items.push(Item::Text(BOLD, subject.clone()));
+    items.push(Item::Text(
+        PLAIN,
+        tr!(
+            locale,
+            "Attempt {attempt} · Version {revision}",
+            attempt,
+            revision
+        ),
+    ));
+    items.push(Item::Text(
+        GOLD,
+        tr!(
+            locale,
+            "Check what happened. The external action may repeat. Other permitted work may start."
+        ),
+    ));
+    if deciding {
+        return items;
+    }
+    if frame.canvas.height >= 20 {
+        items.push(Item::Gap);
+    }
+    if reselect {
+        items.push(Item::Text(
+            GOLD,
+            tr!(locale, "The action changed. Choose again with a or r."),
+        ));
+        items.push(Item::Text(
+            BOLD,
+            tr!(locale, "a then Enter  Allow one retry and resume the run"),
+        ));
+    } else {
+        items.push(Item::Text(
+            BOLD,
+            tr!(locale, "Enter  Allow one retry and resume the run"),
+        ));
+    }
+    items.push(Item::Text(
+        PLAIN,
+        tr!(locale, "r then Enter  Reject and stay stopped"),
+    ));
+    items.push(Item::Text(
+        PLAIN,
+        tr!(locale, "Esc  Leave without answering or resuming"),
+    ));
+    items
+}
+
 // The question, the exact version it is about and the material to judge it.
 // Addresses, sessions and logs stay in ap show.
 pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec<Item>) {
@@ -164,6 +230,12 @@ pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec
         ));
     }
 
+    inputs(q, &mut items);
+    let node = frame.s.plan.nodes.get_key_value(&q.node_id);
+    (node.map(|(id, _)| id.as_str()), items)
+}
+
+pub(super) fn inputs(q: &crate::app::Request, items: &mut Vec<Item>) {
     let (short, long): (Vec<_>, Vec<_>) = q
         .inputs
         .iter()
@@ -180,8 +252,6 @@ pub(super) fn question<'a>(frame: &'a Frame, key: &str) -> (Option<&'a str>, Vec
         items.push(Item::Head(format!("{port}  ·  {}", material.source)));
         items.push(Item::Text(PLAIN, text));
     }
-    let node = frame.s.plan.nodes.get_key_value(&q.node_id);
-    (node.map(|(id, _)| id.as_str()), items)
 }
 
 fn closed(frame: &Frame, key: &str, node: &str, old: &crate::app::Question) -> Vec<Item> {

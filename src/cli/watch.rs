@@ -13,7 +13,7 @@ mod voice;
 
 use super::terminal::{interactive, report, terminal};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::time::Instant;
 
@@ -23,7 +23,9 @@ use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Command, Control, Failure};
-use crate::app::control::{Change, Host, Intake, Operator, Reader, Reply, Request, RetryProposal};
+use crate::app::control::{
+    Approval, Change, Host, Intake, Operator, Reader, Reply, Request, RetryProposal,
+};
 use crate::app::{Monitor, Names, Session, activity::Open};
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
@@ -176,10 +178,10 @@ pub(super) fn launch<'a>(
 
 pub(super) fn watch<H: Host>(
     locale: &Locale,
-    reader: &mut Reader<H::Database>,
+    mut reader: Reader<H::Database>,
     writable: bool,
     host: &H,
-    retry: impl Fn(Vec<String>) -> io::Result<Option<u8>>,
+    takeover: impl Fn(Vec<String>, Option<usize>) -> io::Result<Option<u8>>,
     open: Open,
 ) -> Result<bool, Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
@@ -204,12 +206,36 @@ pub(super) fn watch<H: Host>(
         })? {
             break;
         }
-        if let Some(args) = view.ui.takeover.take() {
+        if let Some(action) = view.ui.takeover.take() {
             // The observer owns its access lock and terminal directly.
             // Only a confirmed retry needs a detachable foreground driver.
             let mut ui = std::mem::take(&mut view.ui);
             drop(view);
-            let Some(code) = retry(args).map_err(io_error)? else {
+            let args = match action {
+                Takeover::Retry(args) => args,
+                Takeover::Resume { request, cursor } => {
+                    // This observer will not return. Release shared access
+                    // before the new driver can offer cancellation with cleanup.
+                    drop(reader);
+                    let args = vec!["resume".into(), "--run".into(), id.clone()];
+                    let result = takeover(args, Some(cursor));
+                    let reason = match result {
+                        Ok(None | Some(0 | 3 | 4)) => break,
+                        Ok(Some(code)) => msg!("The driver exited with code {code}", code),
+                        Err(e) => Message::from(e),
+                    };
+                    return Err(Failure::execution(
+                        "watch",
+                        msg!(
+                            "Answer {request} is recorded. Check the run with ap watch --run {id}. {reason}",
+                            request,
+                            id,
+                            reason
+                        ),
+                    ));
+                }
+            };
+            let Some(code) = takeover(args, None).map_err(io_error)? else {
                 break;
             };
             if code == 2 {
@@ -443,17 +469,27 @@ impl Screen {
 
         // Finish a partial escape sequence before drawing another frame.
         // Skip stale frames but still handle keys and plan replacements.
-        self.flush_frame()?;
         self.ui.layout(s)?;
-        // Input belongs to the displayed request, even if redraw skips
-        // directly from an open card to a replacement.
-        if let Page::Question(Some(key)) = &self.ui.page
-            && self.ui.prompt.is_some()
-            && s.show(key).is_none()
-        {
-            self.ui.prompt = None;
-            self.ui.line.clear();
+        if matches!(self.ui.page, Page::Stop) && !s.can_stop(live) {
+            self.ui.back();
+            self.last = None;
         }
+        let changed = self.ui.refresh_question(s, live);
+        // Read ahead before showing a new confirmation. Bytes left behind
+        // by a full read, or typed while output was blocked, predate it.
+        let mut keys = [0; 512];
+        let read = |keys: &mut [u8]| match rustix::io::read(io::stdin(), keys) {
+            Err(rustix::io::Errno::INTR) => Ok(0),
+            result => result.map_err(io_error),
+        };
+        let queued = if self.ui.confirming()
+            && (changed || reset || self.last.is_none() || !self.pending.is_empty())
+        {
+            read(&mut keys)?
+        } else {
+            0
+        };
+        self.flush_frame()?;
         if self.pending.is_empty() && (reset || self.last != Some(stamp)) {
             let mut output = Vec::new();
             if reset {
@@ -461,6 +497,7 @@ impl Screen {
                 self.previous.clear();
                 self.size = (size.ws_col, size.ws_row);
                 self.receipts = s.receipts.len();
+                self.ui.reviewed = 0;
             }
             let rows = self.ui.draw(s, id, live, self.canvas(), tick, self.open)?;
             for (i, line) in rows.iter().enumerate() {
@@ -484,14 +521,15 @@ impl Screen {
             return Ok(true);
         }
 
-        if self.ui.role == Mode::Watch {
+        if queued == 0 && self.ui.role == Mode::Watch {
             self.wait_for_input(tick)?;
         }
-        let mut keys = [0; 512];
-        let n = match io::stdin().read(&mut keys) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(true),
-            result => result.map_err(io_error)?,
+        let n = if queued == 0 {
+            read(&mut keys)?
+        } else {
+            queued
         };
+        let mut shown = queued == 0 && self.pending.is_empty() && self.last.is_some();
         if n != 0 {
             self.last = None;
         } else if self.ui.escape != Escape::None {
@@ -508,8 +546,20 @@ impl Screen {
                 break;
             }
             let was_following = matches!(self.ui.page, Page::Graph) && self.ui.follow;
+            let stopping = matches!(self.ui.page, Page::Stop);
+            if self.ui.confirming()
+                && !matches!(self.ui.prompt, Some(Prompt::Command(_)))
+                && (!shown || self.ui.more)
+                && matches!(key, b'\r' | b'\n' | b'a' | b'r' | b':')
+            {
+                continue;
+            }
             if !self.ui.key(key, s, id, live, apply) {
                 return Ok(false);
+            }
+            if self.ui.refresh_question(s, live) || !stopping && matches!(self.ui.page, Page::Stop)
+            {
+                shown = false;
             }
             if matches!(self.ui.page, Page::Cancel)
                 || self.ui.cleanup
@@ -580,6 +630,7 @@ enum Page {
     Queue,
     Session(Box<session::Transcript>),
     Help,
+    Stop,
     Cancel,
     Question(Option<String>),
     Error(String),
@@ -612,12 +663,7 @@ impl Page {
 enum Prompt {
     Command(usize),
     Text(String),
-    // The decision stays tied to the version on the screen.
-    Decision {
-        request: String,
-        revision: String,
-        approve: bool,
-    },
+    Decision { approve: bool },
 }
 
 #[derive(Default, PartialEq)]
@@ -633,6 +679,11 @@ enum Note {
     Info(String),
 }
 
+enum Takeover {
+    Retry(Vec<String>),
+    Resume { request: String, cursor: usize },
+}
+
 // The run, its records and receipts, the driver and the second of the clock.
 type Stamp = (String, usize, usize, bool, u64);
 
@@ -641,7 +692,7 @@ struct Browser {
     locale: Locale,
     writable: bool,
     role: Mode,
-    takeover: Option<Vec<String>>,
+    takeover: Option<Takeover>,
     cleanup: bool,
     follow: bool,
     track: bool,
@@ -656,6 +707,10 @@ struct Browser {
     selected: String,
     folded: Names,
     scroll: usize,
+    approval: Option<Approval>,
+    reselect: bool,
+    reviewed: usize,
+    more: bool,
     prompt: Option<Prompt>,
     line: Vec<u8>,
     message: Option<Note>,
@@ -663,6 +718,44 @@ struct Browser {
 }
 
 impl Browser {
+    fn confirming(&self) -> bool {
+        matches!(self.page, Page::Stop) || self.resume_cursor().is_some()
+    }
+
+    fn resume_cursor(&self) -> Option<usize> {
+        self.approval.as_ref()?.resume
+    }
+
+    fn refresh_question(&mut self, s: &Session, live: bool) -> bool {
+        if matches!(self.page, Page::Question(None)) && s.answerable() {
+            self.page = Page::Question(s.state.requests().keys().next().cloned());
+        }
+        let mut next = None;
+        if let Page::Question(Some(key)) = &self.page {
+            if self.writable {
+                next = s.approval(key, live);
+            }
+            if self.approval != next || !s.answerable() || !s.state.requests().contains_key(key) {
+                self.prompt = None;
+                self.line.clear();
+            }
+        }
+        if self.approval == next {
+            return false;
+        }
+        // An Enter prepared for an ordinary approval must never choose
+        // continuation when the other questions disappear.
+        self.reselect =
+            matches!((&self.approval, &next), (Some(a), Some(b)) if a.request == b.request);
+        if self.reselect {
+            self.message = None;
+        }
+        self.approval = next;
+        self.scroll = 0;
+        self.reviewed = 0;
+        true
+    }
+
     fn layout(&mut self, s: &Session) -> Result<(), Failure> {
         let revision = s.plan.queue.as_ref().map(|q| q.revision);
         let first = self.graphs.is_empty() && self.revision.is_none();
@@ -727,19 +820,21 @@ impl Browser {
     }
 
     fn back(&mut self) {
-        if self.prompt.take().is_some() {
+        if let Some(prompt) = self.prompt.take() {
             self.line.clear();
-        } else {
-            self.page = match &mut self.page {
-                Page::Reading { back, .. } => std::mem::take(&mut **back),
-                Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
-                Page::Session(_) => Page::Graph,
-                _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
-                _ => Page::Graph,
-            };
-            self.scroll = 0;
-            self.message = None;
+            if !matches!(prompt, Prompt::Decision { .. }) || self.resume_cursor().is_none() {
+                return;
+            }
         }
+        self.page = match &mut self.page {
+            Page::Reading { back, .. } => std::mem::take(&mut **back),
+            Page::Graph | Page::Queue if self.revision.is_some() => Page::Queue,
+            Page::Session(_) => Page::Graph,
+            _ if self.return_to_queue || self.graphs.is_empty() => Page::Queue,
+            _ => Page::Graph,
+        };
+        self.scroll = 0;
+        self.message = None;
     }
 
     fn key(
@@ -769,7 +864,11 @@ impl Browser {
             }
             Escape::Start => {
                 self.escape = Escape::None;
+                let cancel_input = self.prompt.is_some() && self.confirming();
                 self.back();
+                if cancel_input {
+                    return true;
+                }
             }
             Escape::Sequence => {
                 if !(0x40..=0x7e).contains(&key) {
@@ -838,6 +937,18 @@ impl Browser {
             return true;
         }
 
+        if matches!(self.page, Page::Stop) {
+            match key {
+                b'q' => return false,
+                b'\r' | b'\n' => {
+                    self.back();
+                    self.result(apply(Change::Stop, 0));
+                }
+                b'j' | b'k' => return self.navigation(key, s, id, apply),
+                _ => {}
+            }
+            return true;
+        }
         if matches!(self.page, Page::Cancel) {
             if matches!(key, b'1' | b'2') {
                 let clean = key == b'2';
@@ -868,7 +979,13 @@ impl Browser {
                 let action = match (key, s.state.mode()) {
                     (b'p', RunMode::Normal) => Change::Pause,
                     (b'p', RunMode::Paused) => Change::Resume,
-                    (b's', RunMode::Normal | RunMode::Paused) => Change::Stop,
+                    (b's', _) if s.can_stop(live) => {
+                        self.page = Page::Stop;
+                        self.scroll = 0;
+                        self.reviewed = 0;
+                        self.message = None;
+                        return true;
+                    }
                     (b'c', _) => {
                         self.page = Page::Cancel;
                         self.scroll = 0;
@@ -912,7 +1029,7 @@ impl Browser {
             }
             b'\r' | b'\n' if let Page::Retry(p) = &self.page => {
                 if self.role == Mode::Watch {
-                    self.takeover = Some(super::observation::confirm_args(p, id));
+                    self.takeover = Some(Takeover::Retry(super::observation::confirm_args(p, id)));
                     self.back();
                 } else {
                     let cmd = p.confirm();
@@ -934,7 +1051,19 @@ impl Browser {
                 self.message = None;
             }
             b'\r' | b'\n' if let Page::Question(Some(request)) = &self.page => {
-                if s.show(request)
+                if let Some(shown) = &self.approval
+                    && shown.resume.is_some()
+                    && !self.reselect
+                {
+                    self.result(apply(
+                        Change::Decide {
+                            shown: shown.clone(),
+                            approve: true,
+                        },
+                        0,
+                    ));
+                } else if s
+                    .show(request)
                     .is_some_and(|q| matches!(q.request.kind, crate::app::RequestKind::Question))
                 {
                     self.prompt = Some(Prompt::Text(request.clone()));
@@ -989,14 +1118,9 @@ impl Browser {
                 ))
             }
             b'a' | b'r' => {
-                if let Page::Question(Some(request)) = &self.page
-                    && let Some(question) = s.show(request)
-                    && let crate::app::RequestKind::Approval { revision, .. } =
-                        question.request.kind
-                {
+                if self.approval.is_some() {
+                    self.scroll = 0;
                     self.prompt = Some(Prompt::Decision {
-                        request: request.clone(),
-                        revision,
                         approve: key == b'a',
                     });
                 }
@@ -1100,6 +1224,10 @@ impl Browser {
 
     fn result(&mut self, result: Result<Reply, Failure>) {
         self.message = match result {
+            Ok(Reply::Continue { request, cursor }) => {
+                self.takeover = Some(Takeover::Resume { request, cursor });
+                None
+            }
             Ok(Reply::Answer(request, _)) => {
                 self.back();
                 self.follow = true;
@@ -1133,16 +1261,10 @@ impl Browser {
         use crate::app::Answer;
         let (request, answer) = match prompt {
             Prompt::Text(request) => (request, Answer::Text(line.into())),
-            Prompt::Decision {
-                request, approve, ..
-            } => (
-                request,
-                if approve {
-                    Answer::Approve
-                } else {
-                    Answer::Reject
-                },
-            ),
+            Prompt::Decision { approve } => {
+                let shown = self.approval.clone().ok_or_else(Failure::stale)?;
+                return Ok((Change::Decide { shown, approve }, 0));
+            }
             Prompt::Command(revision) => return self.command(revision, line, s, id),
         };
         Ok((
