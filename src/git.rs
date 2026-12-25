@@ -501,6 +501,8 @@ fn unchanged_index(dir: &Path, base: &str) -> Result<bool, Message> {
         &[
             "diff",
             "--cached",
+            "--ita-visible-in-index",
+            "--ignore-submodules=none",
             "--name-only",
             "--no-renames",
             "--no-ext-diff",
@@ -701,11 +703,10 @@ fn inside(path: &str, target: &Path) -> bool {
 fn worktree_change(
     dir: &Path,
     expected: &str,
-    artifacts: &[PathBuf],
+    index: &Path,
+    mut saved: impl FnMut(&str) -> bool,
 ) -> Result<Option<String>, Message> {
-    let tmp = tempfile::tempdir().map_err(error)?;
-    let index = tmp.path().join("index");
-    indexed(dir, &index, &["read-tree", expected])?;
+    indexed(dir, index, &["read-tree", expected])?;
 
     let args = [
         "config",
@@ -737,7 +738,7 @@ fn worktree_change(
         "--exclude-standard",
     ];
     let changes = files
-        .env("GIT_INDEX_FILE", &index)
+        .env("GIT_INDEX_FILE", index)
         .args(args)
         .output()
         .map_err(error)?;
@@ -748,7 +749,7 @@ fn worktree_change(
         // Only a new, separately saved output may differ. An artifact must
         // never hide a modification to a tracked input.
         let (kind, path) = item.split_once(' ').ok_or("invalid git ls-files result")?;
-        if kind == "?" && artifacts.contains(&dir.join(path)) {
+        if kind == "?" && saved(path) {
             continue;
         }
         if kind == "?" || filters.is_empty() {
@@ -759,7 +760,7 @@ fn worktree_change(
     }
     let changed = match changed {
         Some(path) => Some(path),
-        None => filtered_change(dir, &index, &converted)?,
+        None => filtered_change(dir, index, &converted)?,
     };
     let Some(path) = changed else {
         return Ok(None);
@@ -913,6 +914,49 @@ fn unresolved(dir: &Path) -> Result<Option<(String, usize)>, Message> {
         }
     }
     Ok(None)
+}
+
+// Git may name a complete ignored directory, including nested repositories.
+// Keep every descent relative to an open parent: even a link substituted
+// after enumeration must not redirect an unlink outside the worktree.
+fn discard(parent: &fs::File, path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut parts = path.components();
+    let Some(std::path::Component::Normal(name)) = parts.next() else {
+        return Err(std::io::Error::other("invalid untracked path"));
+    };
+    let directory = || {
+        openat(
+            parent,
+            name,
+            receipt::FLAGS | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+    };
+    if !parts.as_path().as_os_str().is_empty() {
+        return discard(&fs::File::from(directory()?), parts.as_path());
+    }
+
+    let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Ok(unlinkat(parent, name, AtFlags::empty())?);
+    }
+    let dir = fs::File::from(directory()?);
+    let mut children = Vec::new();
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let child = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        if child != "." && child != ".." {
+            children.push(child.to_owned());
+        }
+    }
+    children.sort_by_key(|child| child == ".gitignore");
+    for child in children {
+        discard(&dir, Path::new(&child))?;
+    }
+    Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
 }
 
 fn registered(root: &Path, dir: &Path) -> Result<bool, Message> {
@@ -1244,7 +1288,7 @@ impl Attempt<'_> {
 
     fn registered_slot(&self, dir: &Path) -> Result<bool, Message> {
         let pointer = dir.join(".git");
-        if !pointer.is_file() || pointer.is_symlink() {
+        if pointer.is_symlink() || !pointer.is_file() {
             return Ok(false);
         }
         let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
@@ -1446,7 +1490,10 @@ impl Attempt<'_> {
                 base
             ));
         }
-        worktree_change(&self.dir, expected, &exclude)
+        let tmp = tempfile::tempdir()?;
+        worktree_change(&self.dir, expected, &tmp.path().join("index"), |path| {
+            exclude.contains(&self.dir.join(path))
+        })
     }
 
     fn perform(&self) -> Result<Outcome, Message> {
@@ -1742,99 +1789,176 @@ impl Attempt<'_> {
         }
     }
 
-    // worktree remove silently drops ignored files. Keep the checkout if
-    // even one is unaccounted for, differs, or has lost its saved copy.
-    fn ignored_saved(&self, dir: &Path) -> Result<bool, Message> {
+    // A refusal here retains this checkout without revoking the result.
+    // Ownership and durable copies are checked separately: losing either
+    // is an error for the run, even if Git would refuse removal anyway.
+    fn release(&self, dir: &Path, expected_head: &str, material: &str) -> Result<(), Message> {
         use crate::app::materials;
+        use std::collections::BTreeMap;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = fs::File::from(
+            rustix::fs::open(
+                dir,
+                receipt::FLAGS | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(error)?,
+        );
+        if !self.registered_slot(dir)? || !registered(self.root, dir)? {
+            return Err("unconfirmed registration".into());
+        }
+        let admin = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
+        if admin.join("locked").try_exists()? || admin.join("index.lock").try_exists()? {
+            return Err("locked worktree".into());
+        }
+        if head(dir, "HEAD")? != expected_head || !unchanged_index(dir, "HEAD")? {
+            return Err("changed HEAD or index".into());
+        }
+
+        let exact = tree(self.root, material)?;
+        let restore = tree(self.root, expected_head)? != exact;
+        let slot = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid slot")?;
+        let mut saved = BTreeMap::new();
+        for (name, hash) in &self.scope.work.saved_files {
+            if let Some((owner, path)) = name.split_once('/')
+                && owner == slot
+            {
+                saved.insert(path, hash);
+            }
+        }
+
+        // Only Git's lists of untracked paths authorize deletion. In particular,
+        // a reported artifact can name the worktree's own .git file.
+        let tmp = tempfile::tempdir()?;
+        let index = tmp.path().join("index");
+        let mut remove = Vec::new();
+        if let Some(change) = worktree_change(dir, &exact, &index, |path| {
+            if !saved.contains_key(path) {
+                return false;
+            }
+            remove.push(PathBuf::from(path));
+            true
+        })? {
+            return Err(change.into());
+        }
+
+        // The accepted version supersedes earlier outputs at tracked paths.
+        // Gitlinks can have a clean index even with a populated checkout.
+        let tracked = indexed(dir, &index, &["ls-files", "--stage", "-z"])?;
+        for entry in tracked.split_terminator('\0') {
+            let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
+            saved.remove(path);
+            if meta.starts_with("160000 ")
+                && let Some(module) = materials::source_directory(dir, path, None)?
+            {
+                for entry in rustix::fs::Dir::read_from(&module).map_err(error)? {
+                    if !matches!(entry.map_err(error)?.file_name().to_bytes(), b"." | b"..") {
+                        return Err(format!("populated submodule {path}").into());
+                    }
+                }
+            }
+        }
+        for (path, hash) in saved {
+            match materials::snapshot(dir, path, std::io::sink()) {
+                Ok((actual, _)) if actual == *hash => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(format!("changed artifact {path}").into()),
+            }
+        }
+
         let args = [
             "ls-files",
             "-z",
             "--others",
             "--ignored",
             "--exclude-standard",
+            "--directory",
         ];
-        let files = checked_bytes(invoke(dir, &args)?, &args)?;
-        let slot = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("invalid slot")?;
-        for name in files.split(|b| *b == 0).filter(|name| !name.is_empty()) {
-            let Ok(path) = std::str::from_utf8(name) else {
-                return Ok(false);
-            };
-            let Some(hash) = self.scope.work.saved_files.get(&format!("{slot}/{path}")) else {
-                return Ok(false);
-            };
-            let (actual, _) = materials::snapshot(dir, path, std::io::sink()).map_err(error)?;
-            if actual != *hash {
-                return Ok(false);
-            }
-            materials::verify(&self.git.root.join("artifacts"), hash).map_err(error)?;
+        let out = command(dir)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()?;
+        // ls-files can exit successfully with an incomplete listing when
+        // it cannot read a directory. No paths are safe to remove then.
+        if out.status.success() && !out.stderr.is_empty() {
+            return Err(error(String::from_utf8_lossy(&out.stderr).trim()).into());
         }
-        Ok(true)
+        let ignored = checked_bytes(out, &args)?;
+        for name in ignored.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+            remove.push(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+        }
+
+        // Git can list both an ignored directory and its contents. Finish
+        // children first and keep the ignore rules last at each depth so
+        // that a self-ignored cache remains recognizable after a crash.
+        remove.sort_by_cached_key(|path| {
+            (
+                std::cmp::Reverse(path.components().count()),
+                path.ends_with(".gitignore"),
+            )
+        });
+        for path in remove {
+            discard(&root, &path)?;
+        }
+        drop(root);
+
+        if restore {
+            git(dir, &["read-tree", &exact])?;
+            git(
+                dir,
+                &[
+                    "restore",
+                    "--staged",
+                    "--worktree",
+                    "--source=HEAD",
+                    "--",
+                    ".",
+                ],
+            )?;
+        }
+        git(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;
+        Ok(())
     }
 
     fn cleanup(&self) -> Result<Outcome, Message> {
         let w = self.scope.work;
+        let store = self.git.root.join("artifacts");
+        for hash in w.saved_files.values() {
+            crate::app::materials::verify(&store, hash).map_err(error)?;
+        }
         let mut preserved = Vec::new();
-        for item in fs::read_dir(&self.folder).map_err(error)? {
-            let marker = item.map_err(error)?.path();
-            if marker.extension().is_none_or(|s| s != "owned") {
+        // A missing marker must not make a live checkout invisible. A
+        // removed checkout, on the other hand, needs no work on resume.
+        for item in fs::read_dir(&self.folder)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            let dir = item.path();
+            if item.file_name() == "refs"
+                || (kind.is_file()
+                    && (dir.extension().is_some_and(|s| s == "owned") || dir == self.reservation()))
+            {
                 continue;
             }
-            let dir = marker.with_extension("");
-            if marker.is_symlink() {
-                return Err("unsafe worktree marker".into());
+            let marker = dir.with_extension("owned");
+            if !kind.is_dir() || marker.is_symlink() || !marker.is_file() {
+                return Err(format!("missing ownership for {}", dir.display()).into());
             }
             let data = fs::read_to_string(&marker).map_err(error)?;
             let mut lines = data.lines();
             let owner = lines.next().ok_or("missing ownership")?;
             let expected_head = lines.next().ok_or("missing HEAD")?;
             let expected = lines.next().ok_or("missing expected object")?;
-            if !dir.try_exists().map_err(error)? {
-                continue;
-            }
             if identity(&dir)? != owner {
                 return Err(format!("changed owner {}", dir.display()).into());
             }
-            let old = head(&dir, "HEAD")?;
-            let admin = PathBuf::from(git(&dir, &["rev-parse", "--absolute-git-dir"])?);
-            if old != expected_head
-                || !self.registered_slot(&dir)?
-                || admin.join("locked").try_exists().map_err(error)?
-                || admin.join("index.lock").try_exists().map_err(error)?
-            {
-                preserved.push(dir);
-                continue;
-            }
             let is_author = dir == self.dir && !w.source.is_empty();
             let material = if is_author { &w.source } else { expected };
-            let exact = tree(self.root, material)?;
-            if !unchanged_index(&dir, "HEAD")?
-                || worktree_change(&dir, &exact, &[])?.is_some()
-                || !self.ignored_saved(&dir)?
-            {
-                preserved.push(dir);
-                continue;
-            }
-            if tree(self.root, &old)? != exact {
-                git(&dir, &["read-tree", &exact])?;
-                git(
-                    &dir,
-                    &[
-                        "restore",
-                        "--staged",
-                        "--worktree",
-                        "--source=HEAD",
-                        "--",
-                        ".",
-                    ],
-                )?;
-            }
-            // Git refuses by itself to remove a worktree with submodules.
-            let removed = invoke(self.root, &["worktree", "remove", dir.to_str().unwrap()])?;
-            if !removed.status.success() && registered(self.root, &dir)? {
-                preserved.push(dir);
+            if let Err(why) = self.release(&dir, expected_head, material) {
+                preserved.push(format!("{}: {}", dir.display(), why.english()));
             }
         }
         Ok(completed(&format!(

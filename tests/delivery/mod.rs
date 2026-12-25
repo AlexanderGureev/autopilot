@@ -32,6 +32,11 @@ fn setup(s: &Sandbox) {
         (
             "git",
             r#"#!/bin/sh
+if [ -f "$HOME/interrupt-release" ] && [ -f .venv/first ]; then
+    # Simulate a crash with only part of the self-ignored cache gone.
+    /bin/rm .venv/first "$HOME/interrupt-release" || exit 1
+    kill -KILL "$PPID"; exit 1
+fi
 case " $* " in
   *" --attr-source="*)
     if [ -f "$HOME/no-attributes" ]; then
@@ -80,6 +85,12 @@ case " $* " in
         fi
     fi;;
   *" worktree remove "*)
+    case " $* " in
+      *"/M1-1-0/author "*)
+        for tree do :; done
+        test -f "$tree/.git" && test "$(/usr/bin/git -C "$tree" rev-parse --is-inside-work-tree)" = true || exit 1
+        echo checked > "$HOME/audit-link";;
+    esac
     if [ -f "$HOME/after-accept" ]; then
         /bin/rm "$HOME/after-accept"
         kill -KILL "$PPID"; exit 1
@@ -90,6 +101,11 @@ esac
 printf . >> "$HOME/progress-$PPID" || exit 1
 
 case " $* " in
+  *" ls-files "*" --ignored "*)
+     if [ -f "$HOME/swap-cache" ] && [ -f cache/generated ]; then
+        /bin/mv cache "$HOME/original-cache" || exit 1
+        /bin/ln -s "$HOME/external-cache" cache || exit 1
+     fi;;
   *" cat-file --batch "*)
     if [ -f "$HOME/deny-read" ]; then
         echo 'never-record-901487' >&2
@@ -1051,8 +1067,236 @@ fi
     assert!(!home.join("filter").exists() && !home.join("recheck").exists());
 }
 
-// A simulated Git cannot check whether the OS checkout overwrites ignored
-// files, particularly those created between the final check and the write.
+// Only real Git can show whether a linked checkout survives an interruption
+// and whether removing its caches follows a link outside the worktree.
+pub(super) fn release(s: &Sandbox) {
+    setup(s);
+    let home = s.home.path();
+    fs::write(home.join("go"), "").unwrap();
+    fs::write(home.join("outside"), "keep").unwrap();
+    s.write(".gitignore", "no-tools/\n.env\nnode_modules/\n");
+    let config = fs::read_to_string(s.root.path().join("autopilot.toml"))
+        .unwrap()
+        .replace("every = 4", "every = 1")
+        .replace(r#"["/usr/bin/true"]"#, r#"["/bin/sh", "prepare"]"#)
+        .replace(
+            r#"["/usr/bin/git", "rev-parse", "HEAD"]"#,
+            r#"["/bin/sh", "verify"]"#,
+        );
+    s.write(
+        "autopilot.toml",
+        &format!(
+            r#"{config}
+[operations."report@1"]
+kind = "external"
+argv = ["/bin/sh", "report"]
+inputs.base = {{ type = "string" }}
+inputs.head = {{ type = "string" }}
+outputs.file = {{ type = "string", format = "artifact" }}
+outputs.link = {{ type = "string", format = "artifact" }}
+"#
+        ),
+    );
+    s.write(
+        "prepare",
+        r#"set -eu
+echo prepared > .env
+/usr/bin/git init -q node_modules/pkg
+echo data > node_modules/pkg/data
+/bin/ln -s pkg/data node_modules/inside
+/bin/ln -s "$HOME/outside" node_modules/outside
+"#,
+    );
+    s.write(
+        "verify",
+        r#"set -eu
+test -f .env
+/bin/mkdir -p dist
+echo verified > dist/check
+echo interrupt > "$HOME/interrupt-release"
+"#,
+    );
+    s.write(
+        "workflows/audit.toml",
+        r#"version = 1
+inputs = ["base", "head"]
+[[nodes]]
+id = "write"
+uses = "report@1"
+inputs.base = { from = "input.base" }
+inputs.head = { from = "input.head" }
+[outputs]
+report = { from = "write.file" }
+"#,
+    );
+    s.write(
+        "report",
+        r#"set -eu
+/bin/cat >/dev/null
+test -f node_modules/pkg/data
+echo reviewed > report.md
+echo '{"status":"completed","message":"ok","outputs":{"file":"report.md","link":".git"}}'
+"#,
+    );
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "prepare, build and audit"]);
+    let added = s.cli(&["add", "010"], 0);
+    let id = added["runId"].as_str().unwrap();
+    assert!(s.start(&["run"]).wait_for_exit().code().is_none());
+    let author = home
+        .join(".local/state/autopilot")
+        .join(id)
+        .join("work/J1-0/author");
+    assert!(!author.join(".venv/first").exists());
+    assert!(author.join(".venv/last").is_file() && author.join("dist/build").is_file());
+    let before = s.cli(&["status", "--run", id], 0);
+    let accepted = before["data"]["gitResult"]["resultSha"].as_str().unwrap();
+    let done = s.cli(&["resume", "--run", id], 0);
+    assert_eq!(done["data"]["status"]["gitResult"]["resultSha"], accepted);
+    assert_eq!(fs::read_to_string(home.join("outside")).unwrap(), "keep");
+    let trees = git(s, &["worktree", "list"]);
+    assert_eq!(trees.lines().count(), 1, "{trees}");
+    assert!(home.join("audit-link").is_file());
+
+    let status = s.cli(&["status", "--run", id], 0);
+    let info = s.cli(&["inspect", "M1-1", "--run", id], 0);
+    let clean = s.cli(&["clean", "--dry-run", "--run", id], 0);
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(b"reviewed\n");
+    for row in [&status["data"], &info["data"], &clean["data"]["runs"][0]] {
+        let files = row["artifacts"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0]["jobId"], "M1-1");
+        assert_eq!(files[0]["name"], "report");
+        assert_eq!(
+            files[0]["sha256"],
+            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+    }
+    let path = info["data"]["artifacts"][0]["path"].as_str().unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"reviewed\n");
+    s.cli(&["clean", "--run", id], 0);
+}
+
+// A directory can become a link between Git listing the files and unlinking.
+pub(super) fn swapped_cache(s: &Sandbox) {
+    generate(s);
+    let home = s.home.path();
+    fs::write(home.join("swap-cache"), "").unwrap();
+    fs::create_dir(home.join("external-cache")).unwrap();
+    fs::write(home.join("external-cache/generated"), "outside").unwrap();
+    s.write(".gitignore", "no-tools/\ncache/generated\n");
+    s.write("tools/generate", "#!/bin/sh\nset -eu\n/bin/mkdir cache\necho cache > cache/generated\necho 'Generated by the project' > result.txt\n");
+    git(s, &["add", "-A"]);
+    git(s, &["commit", "-m", "cache"]);
+    s.cli(&["add", "--workflow", "generate"], 0);
+    s.cli(&["run"], 0);
+    assert_eq!(
+        fs::read_to_string(home.join("original-cache/generated")).unwrap(),
+        "cache\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("external-cache/generated")).unwrap(),
+        "outside"
+    );
+}
+
+// Submodule initialization and directory permissions affect Git removal
+// independently of the commit and the clean index.
+pub(super) fn retained_checkouts(s: &Sandbox) {
+    generate(s);
+    s.write(".gitignore", "no-tools/\ncache/\n");
+    git(
+        s,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            s.root.path().to_str().unwrap(),
+            "module",
+        ],
+    );
+    git(s, &["add", "-A"]);
+    git(s, &["commit", "-m", "submodule"]);
+    let add = s.cli(&["add", "--workflow", "review"], 0);
+    let id = add["runId"].as_str().unwrap();
+    let waiting = s.cli(&["run"], 3);
+    let key = waiting["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    let folder = s
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(id)
+        .join("work/J1-0");
+    let author = folder.join("author");
+    git(
+        s,
+        &[
+            "-C",
+            author.to_str().unwrap(),
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    fs::create_dir(author.join("cache")).unwrap();
+    fs::write(author.join("cache/data"), "keep").unwrap();
+    let info = s.cli(&["inspect", "J1/candidate"], 0);
+    let workspace = info["data"]["nodes"]["J1/candidate"]["site"]["workspace"]
+        .as_str()
+        .unwrap();
+    let cache = std::path::Path::new(workspace).join(".venv");
+    let locked = cache.join("locked");
+    // Removing the file is possible, removing its parent is not. Letting
+    // Git try that final rmdir can lose the registration despite failure.
+    fs::create_dir_all(locked.join("child")).unwrap();
+    fs::write(cache.join(".gitignore"), "*\n").unwrap();
+    fs::write(locked.join("child/data"), "cache").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Git warns about an unreadable directory but still returns success.
+    let info = s.cli(&["inspect", "J1/verify"], 0);
+    let workspace = info["data"]["nodes"]["J1/verify"]["site"]["workspace"]
+        .as_str()
+        .unwrap();
+    let checked = std::path::Path::new(workspace);
+    let hidden = checked.join("hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("draft"), "private").unwrap();
+    fs::create_dir(checked.join("cache")).unwrap();
+    fs::write(checked.join("cache/data"), "untouched").unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    s.cli(&["answer", key, "--approve"], 0);
+    let done = s.cli(&["resume", "--run", id], 0);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fs::read_to_string(checked.join("cache/data")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(fs::read_to_string(hidden.join("draft")).unwrap(), "private");
+    assert_eq!(fs::read_to_string(cache.join(".gitignore")).unwrap(), "*\n");
+    assert!(
+        done["data"]["status"]["gitResult"]["complete"]
+            .as_bool()
+            .unwrap()
+    );
+    s.cli(&["clean", "--run", id], 2);
+    assert_eq!(
+        fs::read_to_string(author.join("cache/data")).unwrap(),
+        "keep"
+    );
+    assert!(author.join("module/.git").is_file());
+    assert!(locked.join("child").is_dir());
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 4);
+}
+
+// Only a real checkout can expose edits hidden by a clean filter and
+// untracked files added between verification and acceptance.
 pub(super) fn protected_checkout(s: &Sandbox) {
     setup(s);
     s.write(".gitignore", "no-tools/\nlocal.txt\n");
@@ -1101,12 +1345,13 @@ pub(super) fn protected_checkout(s: &Sandbox) {
     let inbox = s.cli(&["inbox"], 0);
     assert_eq!(inbox["data"][0]["subject"], "accept-criteria");
     let question = inbox["data"][0]["requestId"].as_str().unwrap();
-    // git worktree remove silently deletes ignored files. Only a real
-    // checkout can distinguish a clean index from this foreign material.
     let info = s.cli(&["inspect", "J1/candidate"], 0);
     let workspace = &info["data"]["nodes"]["J1/candidate"]["site"]["workspace"];
-    let ignored = std::path::Path::new(workspace.as_str().unwrap()).join("local.txt");
-    fs::write(&ignored, "private draft").unwrap();
+    let candidate = std::path::Path::new(workspace.as_str().unwrap());
+    fs::write(candidate.join("draft"), "private draft").unwrap();
+    for dir in [&slot, candidate] {
+        fs::write(dir.join("local.txt"), "cache").unwrap();
+    }
 
     // In the author's tree a clean filter could hide an edit from the
     // index comparison, allowing restore to discard it before removal.
@@ -1129,9 +1374,14 @@ pub(super) fn protected_checkout(s: &Sandbox) {
         "draft"
     );
     assert!(s.root.path().join("spec/actual/010-one.md").exists());
-    assert_eq!(fs::read_to_string(&ignored).unwrap(), "private draft");
     s.cli(&["clean", "--run", run], 2);
-    assert_eq!(fs::read_to_string(&ignored).unwrap(), "private draft");
+    assert_eq!(
+        fs::read_to_string(candidate.join("draft")).unwrap(),
+        "private draft"
+    );
+    for dir in [&slot, candidate] {
+        assert_eq!(fs::read_to_string(dir.join("local.txt")).unwrap(), "cache");
+    }
     assert_eq!(fs::read_to_string(&filtered).unwrap(), edited);
 }
 

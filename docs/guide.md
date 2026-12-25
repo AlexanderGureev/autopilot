@@ -614,6 +614,52 @@ To apply it, check `git branch --show-current`, `git rev-parse HEAD` and `git st
 
 If an export failed after the acceptance, save the SHA, check the consequences with `inspect` and ask to repeat the exporter through `resume` and `inbox`. The accepted commit remains.
 
+### Worktrees and exported files
+
+**After a job or audit succeeds, Autopilot removes its worktrees, including ignored files.** This applies even without delivery. The ignore rules in the worktree at cleanup time count, including changes to `.gitignore`. Caches, nested repositories in ignored directories and private drafts can disappear before the queue finishes. Cleanup removes links without following them.
+
+To keep a file, declare an `artifact` output on its step and export it in the job or audit graph's `[outputs]`. Only these exports from successful graphs appear in `status`, `inspect` and the cleanup preview. A new non-ignored file in the author's snapshot also goes into the commit, even when declared as an output.
+
+<details>
+<summary>Export an audit report and copy it before clean</summary>
+
+In `autopilot.toml`, declare the output of a script named `report`. The script reads the request on stdin, writes `report.md` and returns `{"status":"completed","message":"ok","outputs":{"file":"report.md"}}` on stdout.
+
+```toml
+[operations."report@1"]
+kind = "external"
+argv = ["/bin/sh", "report"]
+inputs.base = { type = "string" }
+inputs.head = { type = "string" }
+outputs.file = { type = "string", format = "artifact" }
+```
+
+In `workflows/audit.toml`, export the file under the name `report`.
+
+```toml
+version = 1
+inputs = ["base", "head"]
+
+[[nodes]]
+id = "write"
+uses = "report@1"
+inputs.base = { from = "input.base" }
+inputs.head = { from = "input.head" }
+
+[outputs]
+report = { from = "write.file" }
+```
+
+For the first audit, find `name = "report"` in `data.artifacts`. Replace `PATH_FROM_INSPECT` with its `path`. Copy it to a new file outside the worktree before running `clean`. For a job, use its ID, for example `J1`, in place of `M1-1`.
+
+```sh
+ap inspect M1-1 --run ID --json
+cp "PATH_FROM_INSPECT" ./report.md
+ap clean --run ID --dry-run
+```
+
+</details>
+
 ### Connecting to a graph
 
 After the last edit call `git-delivery` or write its [four steps explicitly](../examples/generate/workflows/review.toml). The commit joins the common series of the queue. Give an order to the steps that change the same tree. Finish the checks that return work to the author before the next edit of the tree.
@@ -1003,7 +1049,8 @@ ap clean --run ID --dry-run
 <summary>If a cleanup was interrupted or a Git worktree is left</summary>
 
 - After an error repeat the preview. If a record is still there, open `status --run ID`. For leftovers with `recovery=true` repeat the cleanup of that run. Do not delete the directories by hand.
-- If a worktree is left, check `git worktree list` and, in the worktree itself, `git status --porcelain --ignored --untracked-files=all`. Foreign files, ignored ones included, can stop a cleanup.
+- If a worktree is left, check `git worktree list` and, in the worktree itself, `git status --porcelain --ignored --untracked-files=all`. A registered worktree blocks `ap clean`.
+- A changed tracked file, a new non-ignored file without a saved output, an output changed after capture outside the checked version, or an initialized submodule keeps the worktree. So can a lock, a registration, HEAD or index mismatch, or a deletion error. The accepted result stands. Unconfirmed ownership or a missing or damaged saved copy keeps the run open.
 
 </details>
 

@@ -477,7 +477,10 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
         if route.contains(&Phase::Cleanup) {
             lines.push((
                 tr!(locale, "Clean up"),
-                tr!(locale, "Remove own worktrees and keep the refs"),
+                tr!(
+                    locale,
+                    "Cleanup deletes ignored files and keeps Git refs until clean."
+                ),
             ));
         }
         if route.contains(&Phase::CheckCriteria) {

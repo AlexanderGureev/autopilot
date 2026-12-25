@@ -164,23 +164,24 @@ impl Staged {
 }
 
 impl Plan {
-    // The same job-level outputs are retained on closure and exposed by
-    // status, inspect and clean. Intermediate outputs are not job exports.
+    // Closure, status, inspect and clean use the same graph exports.
+    // Intermediate step outputs stay private to each job or audit.
     pub(super) fn exported<'a>(
         &'a self,
         state: &'a super::State,
     ) -> impl Iterator<Item = (&'a str, &'a str, &'a super::Material, &'a str)> {
-        let jobs = self
+        let graphs = self
             .queue
             .iter()
-            .flat_map(|q| &q.jobs)
-            .filter_map(|j| Some((j.job_id.as_str(), state.status(&j.job_id)?)));
+            .flat_map(|q| q.jobs.iter().map(|j| &j.job_id).chain(q.audits.keys()))
+            .filter_map(|id| Some((id.as_str(), state.status(id)?)));
         let direct = self
             .queue
             .is_none()
             .then_some((self.job_id.as_str(), state.result()));
 
-        jobs.chain(direct)
+        graphs
+            .chain(direct)
             .filter_map(|(id, status)| match status {
                 super::Status::Succeeded { outputs } => Some((id, outputs)),
                 _ => None,

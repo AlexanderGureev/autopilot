@@ -782,12 +782,7 @@ impl Plan {
             );
             self.definitions.insert(
                 "@cleanup".into(),
-                Definition::local(
-                    &[],
-                    &[],
-                    msg!("Release own clean worktrees after acceptance"),
-                    None,
-                ),
+                Definition::local(&[], &[], msg!("Release own worktrees after success"), None),
             );
             self.nodes.insert(
                 format!("@cleanup/{id}"),

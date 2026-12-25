@@ -15,8 +15,6 @@ import io
 from pathlib import Path
 import sys
 
-# An ignored cache would keep a disposable Git worktree alive.
-sys.dont_write_bytecode = True
 from pages import EDITIONS, Site, build
 
 project = Path(__file__).resolve().parent.parent

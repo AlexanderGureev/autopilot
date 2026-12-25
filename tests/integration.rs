@@ -324,6 +324,9 @@ fn main() {
         open_code_retry();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("release") {
+        return worktree_release();
+    }
     if std::env::args().nth(1).as_deref() == Some("materials") {
         delivery::interrupted_checkout(&Sandbox::new());
         return delivery::materials(&Sandbox::new());
@@ -390,11 +393,18 @@ fn series() {
     delivery::materials(&Sandbox::new());
 }
 
+fn worktree_release() {
+    delivery::swapped_cache(&Sandbox::new());
+    delivery::release(&Sandbox::new());
+    delivery::protected_checkout(&Sandbox::new());
+    delivery::retained_checkouts(&Sandbox::new());
+}
+
 fn deliveries() {
     series();
     delivery::repro(&Sandbox::new());
     delivery::preflight(&Sandbox::new());
-    delivery::protected_checkout(&Sandbox::new());
+    worktree_release();
     delivery::route(&Sandbox::new());
     delivery::reversed(&Sandbox::new());
     delivery::clean_copy(&Sandbox::new());

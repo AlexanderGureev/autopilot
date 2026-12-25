@@ -549,6 +549,67 @@ inputs.prompt={from='input.prompt'}
     ap("clean", "--run", rid)
 
 
+def git(*args):
+    return subprocess.check_output(["/usr/bin/git", *args], env=env, cwd=project).decode().strip()
+
+
+def git_outputs(case):
+    """The workspace and the stored copy can change independently after a step."""
+    project_for(case)
+    original = b"saved\n"
+    digest = hashlib.sha256(original).hexdigest()
+    if case in ("ignored", "intent"):
+        (project / ".gitignore").write_text("report.md\n")
+    (project / "autopilot.toml").write_text("""version=2
+[execution]
+queueWorkspace="git"
+[operations."save@1"]
+kind="external"
+outputs.file={type="string", format="artifact"}
+argv=["/bin/sh","-ec",'''
+cat >/dev/null
+echo saved > report.md
+echo '{"status":"completed","message":"ok","outputs":{"file":"report.md"}}'
+''']
+[operations."edit@1"]
+kind="command"
+argv=["/bin/sh","edit"]
+""")
+    (project / "workflows/save.toml").write_text("""version=1
+[[nodes]]
+id="save"
+uses="save@1"
+[[nodes]]
+id="edit"
+uses="edit@1"
+after=["save"]
+""")
+    edit = {
+        "lost-owner": 'mv ../author.owned "$HOME/lost-marker"',
+        "damaged": f"echo edited > ../../../artifacts/{digest}",
+        "intent": "git add -N -f report.md",
+    }.get(case, "echo edited > report.md")
+    (project / "edit").write_text(edit + "\n")
+    git("init", "-q", "-b", "main")
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=a@example.invalid", "commit", "-qm", "base")
+    rid = ap("add", "--workflow", "save")["runId"]
+    root = state / rid
+    file = root / "work/J1-0/author/report.md"
+    if case in ("damaged", "lost-owner"):
+        result = ap("run", code=1)["data"]
+        reason = "damaged artifact" if case == "damaged" else "missing ownership"
+        assert reason in result["state"]["nodes"]["@cleanup/J1"]["reason"], result["status"]
+        assert file.read_bytes() == original
+        assert ap("status", "--run", rid)["data"]["state"] == "attention"
+    else:
+        assert ap("run")["data"]["status"]["state"] == "succeeded"
+        assert file.read_bytes() == (original if case == "intent" else b"edited\n")
+        assert (root / "artifacts" / digest).read_bytes() == original
+        ap("clean", "--run", rid, code=2)
+    assert len(git("worktree", "list").splitlines()) == 2
+
+
 def git_documents():
     inbox = project_for("project")
     example = examples / "documents"
@@ -583,11 +644,6 @@ verify=['/usr/bin/true']
 """)
     marker = home / "filter"
 
-    def git(*args):
-        return subprocess.check_output(["/usr/bin/git", *args],
-                                       env=env, cwd=project).decode().strip()
-
-    # Only clean trees are released. The project declares its generated file.
     (project / ".gitignore").write_text("result.bin\n")
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Fixture")
@@ -798,6 +854,8 @@ with tempfile.TemporaryDirectory() as tmp:
     private_materials()
     standard_directories()
     git_documents()
+    for case in ["ignored", "untracked", "damaged", "lost-owner", "intent"]:
+        git_outputs(case)
     lost_repair()
     repeated_text()
     program_source()

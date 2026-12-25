@@ -10,8 +10,6 @@ import subprocess
 import sys
 import time
 
-# An ignored cache would keep a disposable Git worktree alive.
-sys.dont_write_bytecode = True
 from pages import build
 
 

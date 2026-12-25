@@ -225,7 +225,6 @@ for item in [dict(type="thread.started",thread_id="author-session"),
     print(json.dumps(item))
 ''')
     # Exercise the real check script without recursively building the project.
-    # Even ignored Cargo output keeps a Git worktree from being released.
     (root / "tools").mkdir()
     shutil.copy(examples.parent / "tools/check", root / "tools/check")
     write(root / "tools/landing", "#!/bin/sh\n")

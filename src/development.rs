@@ -582,8 +582,8 @@ pub(crate) fn initial<'a>(
         };
         return Some(w);
     }
-    // Ignoring a file in Git does not identify its owner. Only a successful
-    // producer can attest to its saved output at this exact slot and path.
+    // Cleanup checks even intermediate outputs, but only in the checkout
+    // where the successful step produced them.
     if phase == Cleanup {
         let mut files = Map::new();
         for node in plan.nodes.keys().filter(|node| plan.job(node) == job) {

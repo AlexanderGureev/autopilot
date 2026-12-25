@@ -42,6 +42,17 @@ if ($q->{nodeId}=~m{/candidate$}) {
         write_file($archive,"\xff");
         unlink "$ENV{HOME}/invalid-log";
     }
+    if (-f '.env') {
+        open(my $rules, ">>", ".gitignore") or die;
+        print $rules "dist/\n";
+        close $rules or die;
+        mkdir "dist" or die;
+        write_file("dist/build","built");
+        mkdir ".venv" or die;
+        write_file(".venv/.gitignore","*\n");
+        write_file(".venv/first","one");
+        write_file(".venv/last","two");
+    }
     write_file("$id.txt",$session);
 }elsif ($q->{nodeId}=~/architecture|performance/){
     die unless -f "$id.txt" && $q->{inputs}->{subject};
