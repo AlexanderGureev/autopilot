@@ -1,6 +1,6 @@
 use Cwd qw(getcwd);
 
-alarm 30;
+alarm 300;
 $| = 1;
 my $input = do { local $/; <STDIN> };
 die unless $input =~ /^[^\n]+\n\z/;

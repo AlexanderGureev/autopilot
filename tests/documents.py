@@ -16,7 +16,7 @@ examples = Path(__file__).resolve().parents[1] / "examples"
 
 
 def ap(*args, code=0):
-    proc = subprocess.run([cli, *args, "--json"], cwd=project, env=env, capture_output=True, timeout=30)
+    proc = subprocess.run([cli, *args, "--json"], cwd=project, env=env, capture_output=True, timeout=120)
     assert proc.returncode == code, (args, proc.returncode, proc.stdout[:800], proc.stderr[-400:])
     return json.loads(proc.stdout)
 
@@ -278,7 +278,7 @@ def gone(pid):
 
 
 def until(ready):
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 60
     while not ready():
         assert time.monotonic() < deadline, "timed out"
         time.sleep(0.01)
@@ -481,14 +481,14 @@ inputs.prompt={from='input.prompt'}
         for command in [["add", *one], ["available", "--source", "jira"]]:
             proc, group = reading(*command)
             proc.send_signal(number)
-            out, _ = proc.communicate(timeout=15)
+            out, _ = proc.communicate(timeout=60)
             until(lambda: all(gone(pid) for pid in group))
             if number != signal.SIGKILL:
                 assert proc.returncode == 1 and json.loads(out)["error"]["code"] == "runtime", out
     reply(("N-1", "new"), mode="escape-hang")
     proc, (leader, helper) = reading("add", *one)
     proc.send_signal(signal.SIGINT)
-    proc.communicate(timeout=15)
+    proc.communicate(timeout=60)
     assert proc.returncode == 1 and gone(leader) and not gone(helper)
     os.kill(helper, signal.SIGKILL)
     assert ap("queue")["data"] == before
@@ -502,7 +502,7 @@ inputs.prompt={from='input.prompt'}
         proc, _ = reading(*command)
         ap("move", *move)
         (project / "release").touch()
-        out, _ = proc.communicate(timeout=15)
+        out, _ = proc.communicate(timeout=60)
         answer = json.loads(out)
         assert proc.returncode == code, out
         assert code == 0 or answer["error"]["code"] == "version_conflict", out
@@ -538,7 +538,7 @@ inputs.prompt={from='input.prompt'}
     proc, _ = reading("add", *one)
     (project / "autopilot.toml").write_text(config)
     (project / "release").touch()
-    out, _ = proc.communicate(timeout=15)
+    out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 2 and json.loads(out)["error"]["code"] == "version_conflict", out
     assert len(called()) == 1 and len(ap("history")["data"]["runs"]) == 1
     error = ap("available", "--source", "other", code=1)["error"]
@@ -635,7 +635,7 @@ exec /usr/bin/git "$@"
     shim.chmod(0o755)
     add = ["add", "--source", "documents", "--all"]
     proc = subprocess.run([cli, *add, "--json"], env=dict(env, PATH=str(base)+":"+env["PATH"]),
-                          cwd=project, capture_output=True, timeout=20)
+                          cwd=project, capture_output=True, timeout=60)
     assert proc.returncode == -9, proc
     stage, = state.glob(".new-*")
     assert not ap("history")["data"]["runs"]
@@ -646,7 +646,7 @@ exec /usr/bin/git "$@"
     # and must preserve a foreign entry in an unrelated staging directory.
     (stage / "work").rmdir()
     proc = subprocess.run([cli, *add, "--json"], env=dict(env, PATH=str(base)+":"+env["PATH"]),
-                          cwd=project, capture_output=True, timeout=20)
+                          cwd=project, capture_output=True, timeout=60)
     assert proc.returncode == -9 and not stage.exists(), proc
     stage, = state.glob(".new-*")
     foreign = stage / "artifacts/.tmp-foreign"

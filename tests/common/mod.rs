@@ -7,6 +7,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
+// How long to wait for something that has to happen. Only a hang may exceed it,
+// so it must not depend on the speed of a machine. Programs of the fixtures
+// that have to be stopped run much longer.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
 pub struct Sandbox {
     pub root: TempDir,
     pub home: TempDir,
@@ -142,8 +147,7 @@ impl Invocation {
 
             // Scenarios compute in memory and only report at exit. Apply the
             // overall deadline without treating silence as a stalled Git fixture.
-            let stalled =
-                self.scenario.is_none() && last_progress.elapsed() > Duration::from_secs(60);
+            let stalled = self.scenario.is_none() && last_progress.elapsed() > PATIENCE;
             if stalled || started.elapsed() > Duration::from_secs(300) {
                 self.child.kill().unwrap();
                 self.child.wait().unwrap();

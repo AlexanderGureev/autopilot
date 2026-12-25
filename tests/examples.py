@@ -18,7 +18,7 @@ installed_home = Path(sys.argv[3]) if len(sys.argv) > 3 else None
 
 
 def call(*args, code=0):
-    p = subprocess.run(args, env=env, cwd=project, capture_output=True, timeout=45)
+    p = subprocess.run(args, env=env, cwd=project, capture_output=True, timeout=120)
     assert p.returncode == code, (args, p.returncode, p.stdout[-1400:], p.stderr[-700:])
     return p.stdout
 

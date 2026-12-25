@@ -30,7 +30,7 @@ def write(where, text):
 
 
 def ap(*args, code=0):
-    process = subprocess.run([cli, *args, "--json"], env=env, cwd=root, capture_output=True, timeout=30)
+    process = subprocess.run([cli, *args, "--json"], env=env, cwd=root, capture_output=True, timeout=120)
     assert process.returncode == code, (args, process.returncode, process.stdout[:1200], process.stderr[:500])
     return json.loads(process.stdout) if code >= 0 else None
 
@@ -93,7 +93,7 @@ def compare_screen(rid, q):
                               stdin=slave, stdout=slave, stderr=slave) as child:
             try:
                 def read_until(words, start=""):
-                    deadline = time.monotonic() + 12
+                    deadline = time.monotonic() + 60
                     data = b""
                     while not all(word.encode() in data[data.find(start.encode()):] for word in words):
                         ready = select.select([master], [], [], max(0, deadline - time.monotonic()))[0]
@@ -110,13 +110,13 @@ def compare_screen(rid, q):
                 # size clears the screen, and a low one gives the footer to the next step.
                 read_until(["After the answer"], start="\x1b[2J")
                 os.write(master, b"q")
-                assert child.wait(timeout=10) == 0
+                assert child.wait(timeout=60) == 0
             finally:
                 if child.poll() is None:
                     child.kill()
         # A canonical read clears Darwin's transient PENDIN flag.
         os.write(master, b"check\n")
-        assert select.select([slave], [], [], 3)[0] and os.read(slave, 128) == b"check\n"
+        assert select.select([slave], [], [], 60)[0] and os.read(slave, 128) == b"check\n"
         assert termios.tcgetattr(slave) == mode
     finally:
         os.close(master)

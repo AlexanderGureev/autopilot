@@ -10,7 +10,7 @@ die unless $input->{assignment} && $q->{version} == 1;
 my $node = $q->{nodeId};
 my $id = "session-$node-1";
 if ($node eq "check") {
-    alarm 30;
+    alarm 300;
     $| = 1;
     my $first = $q->{inputs}{subject} eq "A";
     my $reply = {response => {status=>"completed",message=>$first ? "fix-this" : "new-edition",
@@ -61,7 +61,7 @@ if ($answer) {
 
 my $reply = {response => $answer ? {status=>"completed",message=>"ok",outputs=>{}} :
     {status=>"blocked",message=>"question from $node"}};
-alarm 30;
+alarm 300;
 $| = 1;
 if ($codex) {
     print encode_json({type=>"thread.started",thread_id=>$id}),"\n";

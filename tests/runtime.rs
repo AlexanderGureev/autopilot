@@ -1,7 +1,9 @@
 // These boundaries require real descriptor closure, process groups, exec,
 // filesystem errors and a second SQLite client. The virtual runtime cannot
 // tell whether a probe or a descendant actually survived the driver.
-use super::{Duration, Errno, PermissionsExt, Pid, Sandbox, Signal, Value, fs, kill, until};
+use super::{
+    Duration, Errno, PATIENCE, PermissionsExt, Pid, Sandbox, Signal, Value, fs, kill, until,
+};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,11 +30,11 @@ die unless getcwd() eq $payload->{request}{workspace};
 my $dir=$ENV{AUTOPILOT_OUTPUT_DIR};
 mark("effect",$$);
 if(-f "$ENV{HOME}/deny"){mkdir "$dir/result" or die;}
-if(-f "$ENV{HOME}/hold"){sleep 90;}
+if(-f "$ENV{HOME}/hold"){sleep 300;}
 print encode_json({type=>"result",session_id=>"s",structured_output=>{response=>{status=>"completed",message=>"ok",outputs=>{}}}});
 "#;
 
-fn agent() -> Sandbox {
+fn agent(timeout: Duration) -> Sandbox {
     let s = Sandbox::new();
     fs::create_dir(s.root.path().join("no-tools")).unwrap();
     s.write("no-tools/claude", AGENT);
@@ -44,7 +46,10 @@ fn agent() -> Sandbox {
     s.write("autopilot.toml","version=2\n[execution]\nretry={limit=2,on=['unstarted']}\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='build'");
     s.write(
         "workflows/w.toml",
-        "version=1\n[[nodes]]\nid='a'\nuses='a@1'\ntimeout='2s'",
+        &format!(
+            "version=1\n[[nodes]]\nid='a'\nuses='a@1'\ntimeout='{}s'",
+            timeout.as_secs()
+        ),
     );
     s
 }
@@ -72,7 +77,7 @@ fn detail(s: &Sandbox, run: &str) -> Value {
 }
 
 fn closed_gate() {
-    let s = agent();
+    let s = agent(PATIENCE);
     let mut child = Command::new(env!("CARGO_BIN_EXE_autopilot"))
         .arg("internal-exec")
         .arg(r#"{"executor":"claude","settings":{},"session":null}"#)
@@ -100,11 +105,24 @@ fn closed_gate() {
 }
 
 fn probe(mode: &str) {
-    let s = agent();
+    // The probe has to start within a short limit, and nothing else.
+    let expires = matches!(mode, "timeout" | "late");
+    let limit = if expires {
+        Duration::from_secs(5)
+    } else {
+        PATIENCE * 2
+    };
+    let s = agent(limit);
     let home = s.home.path();
     let mut running = s.start(&["run", "--workflow", "w", "--json"]);
     let probe = pid(&home.join("probe"));
     let driver = Pid::from_raw(running.child.id() as i32);
+    let frozen = matches!(mode, "late" | "stop");
+    if frozen {
+        // Freeze only the driver while the successful probe reaches
+        // the handoff. Its group is separate and remains observable.
+        super::freeze(&s, driver);
+    }
     let status = || s.cli(&["status", "--workflow", "w"], 0);
     let run = status()["runId"].as_str().unwrap().to_owned();
     let dir = attempt(&s, &run);
@@ -115,10 +133,7 @@ fn probe(mode: &str) {
         running.child.kill().unwrap();
         running.child.wait().unwrap();
     } else {
-        if matches!(mode, "late" | "stop") {
-            // Freeze only the driver while the successful probe reaches
-            // the handoff. Its group is separate and remains observable.
-            kill(driver, Signal::SIGSTOP).unwrap();
+        if frozen {
             fs::write(home.join("go"), "").unwrap();
             until(|| dir.join("ready").is_file() && kill(probe, None) == Err(Errno::ESRCH));
             assert!(!home.join("effect").exists());
@@ -126,7 +141,7 @@ fn probe(mode: &str) {
                 stop = Some(s.start(&["stop", "--run", &run]));
                 until(|| status()["data"]["mode"] == "stopped");
             } else {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(limit);
             }
             kill(driver, Signal::SIGCONT).unwrap();
         }
@@ -159,14 +174,14 @@ fn probe(mode: &str) {
     assert_eq!(info["programStart"], "notStarted", "{info}");
     assert_eq!(info["groupStopped"], true);
     assert_eq!(info["outcome"]["status"], "unstarted");
-    assert_eq!(info["timeoutMs"], 2000);
+    assert_eq!(info["timeoutMs"], limit.as_millis() as u64);
     assert_eq!(pid(&home.join("probe")), probe);
     assert!(!home.join("effect").exists());
     assert_eq!(status()["data"]["counts"]["attempts"], 1);
 }
 
 fn after_start(mode: &str) {
-    let s = agent();
+    let s = agent(PATIENCE * 2);
     let home = s.home.path();
     fs::write(home.join("go"), "").unwrap();
     fs::write(home.join(if mode == "deny" { "deny" } else { "hold" }), "").unwrap();
@@ -262,11 +277,11 @@ fn blocked_input() {
         r#"version=2
 [operations."block@1"]
 kind="external"
-argv=["/usr/bin/perl","-e","open my $f,'>>','effect' or die; print $f 'once'; close $f; sleep 60"]
+argv=["/usr/bin/perl","-e","open my $f,'>>','effect' or die; print $f 'once'; close $f; sleep 300"]
 inputs.payload={type="string"}
 "#,
     );
-    s.write("workflows/w.toml",&format!("version=1\n[[nodes]]\nid='a'\nuses='block@1'\ntimeout='1s'\ninputs.payload={{value='{}'}}","x".repeat(512*1024)));
+    s.write("workflows/w.toml",&format!("version=1\n[[nodes]]\nid='a'\nuses='block@1'\ntimeout='5s'\ninputs.payload={{value='{}'}}","x".repeat(512*1024)));
     let mut driver = s.start(&["run", "--workflow", "w", "--json"]);
     let status = driver.wait_for_exit();
     let run: Value = serde_json::from_str(&driver.wait(status.code().unwrap())).unwrap();
@@ -290,13 +305,13 @@ fn stubborn_server() {
     let path = "workflows/w.toml";
     let graph = fs::read_to_string(s.root.path().join(path)).unwrap();
     // The server and the agent have to start within it on a slow machine.
-    s.write(path, &format!("{graph}timeout='5s'\n"));
+    s.write(path, &format!("{graph}timeout='10s'\n"));
     s.write("hold-server", "");
     s.write("mode", "stubborn");
     let mut driver = s.start(&["run", "--workflow", "w", "--json"]);
     let start = std::time::Instant::now();
     while driver.child.try_wait().unwrap().is_none() {
-        assert!(start.elapsed() < Duration::from_secs(40), "stuck driver");
+        assert!(start.elapsed() < PATIENCE * 2, "stuck driver");
         std::thread::sleep(Duration::from_millis(50));
     }
     let run: Value = serde_json::from_str(&driver.wait(3)).unwrap();
@@ -366,7 +381,7 @@ fn private_server(mode: &str) {
             let path = "workflows/w.toml";
             let mut graph = fs::read_to_string(root.join(path)).unwrap();
             graph.push_str(
-                "timeout='4s'\n[[nodes]]\nid='waiting'\nuses='slot@1'\nresources=['slot']\n",
+                "timeout='10s'\n[[nodes]]\nid='waiting'\nuses='slot@1'\nresources=['slot']\n",
             );
             s.write(path, &graph);
             let mut project = fs::read_to_string(root.join("autopilot.toml")).unwrap();

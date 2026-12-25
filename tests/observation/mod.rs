@@ -85,7 +85,7 @@ after=["left","right"]
         "writer.pl",
         r#"use strict;
 $|=1;
-alarm 45;
+alarm 300;
 sub gate {until (-e $_[0]) {select undef,undef,undef,.01}}
 if (mkdir "leader") {
     print "head\nfirst\npart";

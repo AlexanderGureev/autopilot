@@ -19,14 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def wait(condition):
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 60
     while not condition():
         assert time.monotonic() < deadline, "fixture did not reach barrier"
         time.sleep(0.01)
 
 
 def check(process, code=0, data=None):
-    out, err = process.communicate(data, timeout=60)
+    out, err = process.communicate(data, timeout=120)
     assert process.returncode in (code if isinstance(code, tuple) else (code,)), (process.args, process.returncode, err, out[:800])
     doc = json.loads(out)
     assert doc["version"] == 2

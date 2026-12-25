@@ -1295,7 +1295,7 @@ argv=["/usr/bin/perl","hang.pl"]
     );
     s.write(
         "workflows/slow.toml",
-        "version=1\n[[nodes]]\nid='slow'\nuses='hang@1'\ntimeout='4s'",
+        "version=1\n[[nodes]]\nid='slow'\nuses='hang@1'\ntimeout='10s'",
     );
     s.write(
         "hang.pl",
@@ -1307,7 +1307,7 @@ if ($child) {
   print $f "$$ $child\n";
   close $f;
 }
-sleep 60;
+sleep 300;
 "#,
     );
     git(s, &["add", "."]);
@@ -1481,13 +1481,13 @@ pub(super) fn verify_timeout(s: &Sandbox) {
             r#"{cfg}
 [operations."hang@1"]
 kind="command"
-argv=["/bin/sh","-c",'echo $$ > "$HOME/live"; exec /bin/sleep 45']
+argv=["/bin/sh","-c",'echo $$ > "$HOME/live"; exec /bin/sleep 300']
 "#
         ),
     );
     s.write(
         "workflows/slow.toml",
-        "version=1\n[[nodes]]\nid='slow'\nuses='hang@1'\ntimeout='4s'",
+        "version=1\n[[nodes]]\nid='slow'\nuses='hang@1'\ntimeout='10s'",
     );
     git(s, &["add", "."]);
     git(s, &["commit", "-m", "verify during timeout"]);
@@ -1517,7 +1517,7 @@ argv=["/bin/sh","-c",'echo $$ > "$HOME/live"; exec /bin/sleep 45']
     s.cli(&["answer", key, "--approve", "--run", id], 0);
     until(|| home.join("recovering").exists());
     let before = Instant::now();
-    while kill(pid, None) != Err(Errno::ESRCH) && before.elapsed() < Duration::from_secs(6) {
+    while kill(pid, None) != Err(Errno::ESRCH) && before.elapsed() < super::PATIENCE {
         std::thread::sleep(Duration::from_millis(20));
     }
     let stopped = kill(pid, None) == Err(Errno::ESRCH);

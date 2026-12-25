@@ -75,7 +75,7 @@ impl Terminal {
     fn expect(&mut self, text: &str) -> String {
         let mut bytes = Vec::new();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < super::PATIENCE {
             let mut fds = [PollFd::new(self.input.as_fd(), PollFlags::POLLIN)];
             if poll(&mut fds, 100u16).unwrap() == 0 {
                 if self.child.try_wait().unwrap().is_some() {
@@ -207,7 +207,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
         "workflows/two.toml",
         "version=1\n[[nodes]]\nid='-left'\nuses='agent@1'\n[[nodes]]\nid='right'\nuses='agent@1'",
     );
-    dir.write("workflows/delay.toml", "version=1\n[[nodes]]\nid='delay'\nuses='agent@1'\nretry={limit=1,delay='3s',on=['invalidResponse']}");
+    dir.write("workflows/delay.toml", "version=1\n[[nodes]]\nid='delay'\nuses='agent@1'\nretry={limit=1,delay='8s',on=['invalidResponse']}");
     let mut auto = Terminal::open(dir, &["run", "--workflow", "delay"]);
     auto.expect("Retry 1/1");
     let before = dir.cli(&["status", "--workflow", "delay"], 0);
@@ -224,7 +224,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
             "--for",
             "attention,completed",
             "--timeout",
-            "10s",
+            "60s",
         ],
         0,
     );
@@ -611,7 +611,7 @@ print encode_json({status=>"completed",message=>"done",outputs=>$out});
     behind.input.write_all(b"?a").unwrap();
     behind.expect(&format!("Approve version {v1}?"));
     let pid = super::Pid::from_raw(behind.child.id() as i32);
-    super::kill(pid, super::Signal::SIGSTOP).unwrap();
+    super::freeze(&dir, pid);
 
     dir.write("return", "");
     let closed = watch.expect("No answer is needed now");
@@ -817,7 +817,7 @@ inputs.question={value="Final approval?"}
             "--for",
             "completed",
             "--timeout",
-            "10s",
+            "60s",
         ],
         0,
     );
@@ -1069,7 +1069,7 @@ kind="command"
 argv=["/bin/sh","-c","touch first; while test ! -e release; do sleep 0.05; done"]
 [operations."second@1"]
 kind="command"
-argv=["/bin/sh","-c","touch second; sleep 30"]
+argv=["/bin/sh","-c","touch second; sleep 300"]
 "#,
     );
     dir.write(
@@ -1128,7 +1128,7 @@ pub(super) fn background(dir: &Sandbox) {
 channels=["terminal"]
 [operations."go@1"]
 kind="command"
-argv=["/usr/bin/perl","-e",'alarm 30; open my $f,">>","starts" or die; print $f "started\n"; close $f; until (-e "finish") { select undef,undef,undef,.02 }']
+argv=["/usr/bin/perl","-e",'alarm 300; open my $f,">>","starts" or die; print $f "started\n"; close $f; until (-e "finish") { select undef,undef,undef,.02 }']
 [operations."after@1"]
 kind="command"
 argv=["/bin/sh","-c","touch next"]
@@ -1190,7 +1190,7 @@ after=["job"]
             "--for",
             "completed",
             "--timeout",
-            "10s",
+            "60s",
         ],
         0,
     );
@@ -1236,7 +1236,7 @@ after=["script"]
         r#"
 $|=1;
 sub wait_for {until(-e $_[0]){select undef,undef,undef,0.01}}
-alarm 40;
+alarm 300;
 print "start-old\n";
 wait_for("next");
 print "before-err\n";
@@ -1337,16 +1337,16 @@ if(!exists $req->{answer}){
         let size = rustix::termios::tcgetwinsize(&view.output).unwrap();
         let mut tall = size;
         tall.ws_row = 800;
-        rustix::termios::tcsetwinsize(&view.output, tall).unwrap();
-        let start = Instant::now();
-        view.input.write_all(b"G").unwrap();
-        view.expect("extra 1300");
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "slow redraw: {:?}",
-            start.elapsed()
-        );
-        rustix::termios::tcsetwinsize(&view.output, size).unwrap();
+        // Such a timeout slows down every repaint, a busy machine only some.
+        until(|| {
+            rustix::termios::tcsetwinsize(&view.output, tall).unwrap();
+            let start = Instant::now();
+            view.input.write_all(b"G").unwrap();
+            view.expect("extra 1300");
+            let fast = start.elapsed() < Duration::from_secs(1);
+            rustix::termios::tcsetwinsize(&view.output, size).unwrap();
+            fast
+        });
     }
 
     dir.write("lose-index", "");

@@ -4,7 +4,7 @@ use warnings;
 use JSON::PP;
 use Cwd qw(getcwd);
 use Digest::SHA qw(sha256_hex);
-alarm 45;
+alarm 300;
 $| = 1;
 die if exists $ENV{TEST_SECRET} || $ENV{AUTOPILOT_ROLE} ne "executor";
 
@@ -57,7 +57,7 @@ if ($command eq "serve") {
         until (getppid() != $parent) {select undef,undef,undef,.01}
         mark("server-gone",$$);
         # Keep stdout until the client group has stopped.
-        alarm 30;
+        alarm 300;
         my $group = decode_json(read_file("export.calls"))->{group};
         while (kill 0, -$group) {select undef,undef,undef,.01}
         exit;
@@ -72,11 +72,11 @@ if ($command eq "serve") {
 my $id = "ses_ask";
 if ($command eq "session") {
     mark("export.calls", encode_json($call));
-    sleep 40 if $mode eq "hangExport";
+    sleep 300 if $mode eq "hangExport";
     if ($mode eq "stuckExport") {
         # The refused reader closes the pipe, but this writer never looks.
         print "{]" . (" " x 65536);
-        sleep 40;
+        sleep 300;
     }
     gate("server-gone") if $mode eq "lostDescendant";
     my @turns = map {decode_json($_)->{task}} split /\n/, read_file("ask.calls");
@@ -119,7 +119,7 @@ die unless $q->{version} == 1 && $q->{workspace} eq getcwd() && index($input,$pa
 my $node = $q->{nodeId};
 $id = "ses_$node";
 mark("$node.calls", encode_json({%$call,task=>$task}));
-sleep 40 if $mode eq "hangRun" || $mode eq "stubborn";
+sleep 300 if $mode eq "hangRun" || $mode eq "stubborn";
 $id = "ses_other" if $mode eq "changed";
 my $message = "old";
 sub emit {

@@ -52,13 +52,18 @@ def variant(root, cli, version):
     assert text.count("order: self.accepted(),") == 1
     view.write_text(text.replace("order: self.accepted(),",
         "order: queue.map_or_else(Vec::new, |q| q.jobs.iter().map(|j| j.job_id.clone()).collect()),"))
-    # Replace the receiver of each system only in the alternate build.
+    # Replace the receiver of each system only in the alternate build. Wait for
+    # it longer, so that a slow machine is not taken for a slow receiver.
     notify = source / "src/notify.rs"
     text = notify.read_text()
     for receiver in ('Command::new("/usr/bin/osascript")', "Command::new(PROGRAM)"):
         assert text.count(receiver) == 1
         text = text.replace(receiver, 'Command::new(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("receiver"))')
     notify.write_text(text)
+    limits = source / "src/app/notifications.rs"
+    text = limits.read_text()
+    assert text.count("SEND_LIMIT: Duration = Duration::from_secs(2);") == 1
+    limits.write_text(text.replace("Duration::from_secs(2);", "Duration::from_secs(8);", 1))
     launcher = source / "src/process.rs"
     body = launcher.read_text()
     start = body.index("        let mut go =", body.index("pub(crate) fn launch("))
@@ -66,7 +71,7 @@ def variant(root, cli, version):
         let trace = PathBuf::from(std::env::var_os("HOME").unwrap()).join("launcher");
         writeln!(File::options().append(true).create(true).open(trace)?, "{}", env!("CARGO_PKG_VERSION"))?;
 """ + body[start:])
-    subprocess.run([os.environ["CARGO"], "build", "--offline", "--locked", "--bin", "ap-fixture",
+    subprocess.run(["/usr/bin/nice", "-n", "19", os.environ["CARGO"], "build", "--offline", "--locked", "--bin", "ap-fixture",
                     "--target-dir", cli.parent.parent], cwd=source, check=True)
     return cli.with_name("ap-fixture")
 
@@ -157,7 +162,7 @@ def watch(path, run_id, expected, columns=110, keys=b""):
     process = subprocess.Popen([site.ap, "watch", "--run", run_id], cwd=path,
                                env=dict(site.env, TERM="xterm"), stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 60
     seen = b""
     while expected.encode() not in seen:
         assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], seen
@@ -173,7 +178,7 @@ def blocked_catalog(path, *args):
     config.unlink()
     os.mkfifo(config)
     child = start(path, *args)
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 60
     while True:
         try:
             writer = os.open(config, os.O_WRONLY | os.O_NONBLOCK)
@@ -396,7 +401,7 @@ inputs.seq={value=[]}
         barrier.unlink()
         wait(lambda: list(folder.glob("attempts/*/result")))
         child.kill()
-        child.communicate(timeout=10)
+        child.communicate(timeout=60)
         db.rollback()
     assert local("resume","--run",rid,code=3)["runId"]==rid
     assert marker.read_text()=="J2\n"
@@ -574,7 +579,7 @@ def journal_changes():
     os.close(read_end)
     with os.fdopen(write_end, "wb") as closed:
         subprocess.run([site.ap, "get", "commands"], cwd=path, env=site.env,
-                       stdout=closed, check=True, timeout=10)
+                       stdout=closed, check=True, timeout=60)
     with (path / "autopilot.toml").open("a") as config:
         config.write('\n[notifications]\nchannels=["terminal"]\n')
     with sqlite3.connect(site.database) as db:
@@ -594,7 +599,7 @@ def journal_changes():
     fcntl.flock(directory, fcntl.LOCK_EX)
     observer = start(path, "watch", "--run", rid)
     def read():
-        assert select.select([observer.stdout], [], [], 10)[0]
+        assert select.select([observer.stdout], [], [], 60)[0]
         return json.loads(observer.stdout.readline())["data"]
     try:
         unknown = read()
@@ -605,11 +610,11 @@ def journal_changes():
         detached = start(path, "watch", "--run", rid)
         assert json.loads(detached.stdout.readline())["data"]["live"]
         detached.stdout.close()
-        assert detached.wait(timeout=10) == 0
+        assert detached.wait(timeout=60) == 0
         fcntl.flock(directory, fcntl.LOCK_UN)
         lost = read()
         assert lost["cursor"] == cursor and not lost["live"]
-        assert observer.wait(timeout=10) == 0
+        assert observer.wait(timeout=60) == 0
         fcntl.flock(directory, fcntl.LOCK_EX)
         observer = start(path, "watch", "--run", rid)
         assert read()["live"]
@@ -632,7 +637,7 @@ def journal_changes():
             rewritten = first + " "
             db.execute("UPDATE history SET record=?,digest=? WHERE run=? AND seq=1",
                        (rewritten, hashlib.sha256(rewritten.encode()).digest(), rid))
-        assert observer.wait(timeout=10) == 1
+        assert observer.wait(timeout=60) == 1
         assert json.loads(observer.stdout.readline())["error"]["code"] == "storage"
     finally:
         os.close(directory)
@@ -751,10 +756,10 @@ def partial_terminal(deny=False):
         return
     path = project("partial-terminal-denied" if deny else "partial-terminal")
     with (path / "autopilot.toml").open("a") as config:
-        config.write('\n[notifications]\nchannels=["terminal"]\nlongRunningAfter="1s"\n')
+        config.write('\n[notifications]\nchannels=["terminal"]\nlongRunningAfter="6s"\n')
     graph = path / "workflows/block.toml"
-    graph.write_text(graph.read_text().replace('uses="block@1"', 'uses="block@1"\ntimeout="2s"'))
-    (path / "block").write_text("touch started; exec /bin/sleep 30")
+    graph.write_text(graph.read_text().replace('uses="block@1"', 'uses="block@1"\ntimeout="12s"'))
+    (path / "block").write_text("touch started; exec /bin/sleep 300")
     reader, writer = socket.socketpair()
     with reader, writer:
         writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
@@ -776,7 +781,7 @@ def partial_terminal(deny=False):
             writer.setblocking(True)
             assert reader.recv(1)
             assert select.select([], [writer], [], 0)[1]
-            out, _ = driver.communicate(timeout=8)
+            out, _ = driver.communicate(timeout=60)
             assert driver.returncode == 3 and os.get_blocking(writer.fileno())
             data = json.loads(out)["data"]
             assert any(r["event"]["type"] == "attempt_timeout" for r in data["history"])
@@ -830,7 +835,7 @@ cd "$(dirname "$0")"
 echo "$*" >> approval-calls
 case "$*" in
     *Completed*) while ! test -e allow-receiver; do /bin/sleep .02; done ;;
-    *) if test -f hold-question; then exec /bin/sleep 30; fi ;;
+    *) if test -f hold-question; then exec /bin/sleep 300; fi ;;
 esac
 """)
     receiver.chmod(0o755)
@@ -852,7 +857,7 @@ esac
         result, lines = check(start(path, *args))
         assert result["data"]["accepted"] and lines.decode().count(f"Completed · approve · {path.name}") == 1
         elapsed = time.monotonic() - started
-        assert elapsed < 1.5, "answer waited for desktop"
+        assert elapsed < 6, "answer waited for desktop"
         wait(lambda: "Completed" in calls.read_text())
         def desktop():
             status = run(path, "status", "--run", rid)["data"]
@@ -923,7 +928,7 @@ def receivers():
     receiver = site.home / "receiver"
     receiver.write_text("""#!/bin/sh
 echo "$$ $*" >> "$0.calls"
-exec /bin/sleep 60
+exec /bin/sleep 300
 """)
     receiver.chmod(0o755)
     calls = site.home / "receiver.calls"
@@ -967,7 +972,7 @@ def first_commit():
     switch(new)
     assert held.exists() and not site.database.exists()
     reader.kill()
-    reader.wait(timeout=10)
+    reader.wait(timeout=60)
     os.close(pipe)
 
     # Pause the collector between locking the binary and reading SQLite.
@@ -1001,7 +1006,7 @@ def first_commit():
     with sqlite3.connect(site.database) as db:
         db.execute("BEGIN IMMEDIATE")
         child = start(path, "run", "--workflow", "checks")
-        assert select.select([child.stderr], [], [], 15)[0]
+        assert select.select([child.stderr], [], [], 60)[0]
         assert b"checks" in child.stderr.readline()
         assert not db.execute("SELECT id FROM runs").fetchall()
         child.send_signal(signal.SIGTERM)
@@ -1024,17 +1029,18 @@ def first_commit():
             stdin=slave, stdout=slave, stderr=slave, preexec_fn=take_terminal,
         )
         try:
-            assert select.select([master], [], [], 15)[0]
+            assert select.select([master], [], [], 60)[0]
             assert b"\x1b[?1049h" in os.read(master, 8192)
             assert os.tcgetpgrp(master) == child.pid
             os.write(master, b"\x03")
             # The launcher passes the signal on, and nothing outside shows when
-            # the driver has it. Hold the lock well within its wait of 5 s.
-            time.sleep(1)
+            # the driver has it. Hold the lock within its wait of 5 s. Losing the
+            # lock to that limit ends the same way, without a run.
+            time.sleep(3)
             db.rollback()
             # The terminal session leader can wait for the last frame to
             # drain on exit, even when its own writes are nonblocking.
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 60
             while child.poll() is None:
                 assert time.monotonic() < deadline
                 if select.select([master], [], [], .1)[0]:
@@ -1047,7 +1053,7 @@ def first_commit():
             os.close(master)
             if child.poll() is None:
                 child.kill()
-                child.wait(timeout=10)
+                child.wait(timeout=60)
     assert not list(site.state.glob("*.access")) and not list(site.state.glob(".new-*"))
 
     # Both clients have selected a vacant scope, on different binaries.
@@ -1108,9 +1114,9 @@ def direct():
     assert ready.read_text() == "first\n"
     assert not free(owner)
     os.write(ma, b"q")
-    assert a.wait(timeout=10) == 0 and not free(owner)
+    assert a.wait(timeout=60) == 0 and not free(owner)
     b.kill()
-    b.wait(timeout=10)
+    b.wait(timeout=60)
     os.close(ma)
     os.close(mb)
     assert free(owner)
@@ -1125,7 +1131,7 @@ def direct():
     observer, terminal = watch(path, owner, old, keys=b"h")
     folder.rename(root / "backup")
     other.rename(folder)
-    assert observer.wait(timeout=10) == 1 and free(owner)
+    assert observer.wait(timeout=60) == 1 and free(owner)
     os.close(terminal)
     assert run(path, "status", "--run", owner, code=1)["error"]["code"] == "storage"
     folder.rename(other)
@@ -1255,13 +1261,13 @@ exec /usr/bin/git "$@"
     wait(held.exists)
     assert not free(selected)
     reader.kill()
-    reader.wait(timeout=10)
+    reader.wait(timeout=60)
     try:
         # Git is still waiting. Only the dead reader could own the lease.
         assert free(selected)
     finally:
         held.unlink()
-    reader.communicate(timeout=10)
+    reader.communicate(timeout=60)
 
     # Block the first run after selection and before it acquires the driver.
     begin, pipe = blocked_catalog(path, "run")
@@ -1479,7 +1485,7 @@ def prompt(path, send, during=lambda: None, code=0):
     try:
         text = b""
         while b"yes" not in text:
-            assert select.select([master], [], [], 20)[0], text
+            assert select.select([master], [], [], 60)[0], text
             text += os.read(master, 16384)
         during()
         if send is None:
@@ -1711,7 +1717,7 @@ def history():
     assert run(path, "status", "--workflow", "checks")["runId"] == one
     gone(path, two)
     a.kill()
-    a.wait(timeout=10)
+    a.wait(timeout=60)
     os.close(ma)
     assert free(one)
 
@@ -1726,7 +1732,7 @@ def history():
     result, text = prompt(path, b"yes\n", changes)
     fresh_id, watcher, terminal = fresh
     os.write(terminal, b"q")
-    assert watcher.wait(timeout=10) == 0
+    assert watcher.wait(timeout=60) == 0
     os.close(terminal)
     assert fresh_id not in text and one in text and queue in text
     assert {r["runId"] for r in result["data"]["runs"]} == {one, pending}
@@ -1768,7 +1774,7 @@ def history():
     # The PTY must show a copyable command, including the entire pinned ID.
     watcher, terminal = watch(other, empty, f"ap stop --abandon --run {empty}", columns=80)
     os.write(terminal, b"q")
-    assert watcher.wait(timeout=10) == 0
+    assert watcher.wait(timeout=60) == 0
     os.close(terminal)
     assert run(other, "add", "--workflow", "checks")["runId"] == empty
     assert run(other, "resume", "--run", empty)["data"]["status"]["build"] == build
@@ -1827,7 +1833,7 @@ def interrupted(previous):
         child = start(path, *key, cli=cli)
         wait(staged.exists)
         child.kill()
-        child.wait(timeout=10)
+        child.wait(timeout=60)
         db.rollback()
     assert run(path, "status", "--run", rid, cli=cli)["data"]["state"] == "succeeded"
     assert (site.state / rid).is_dir() and not staged.exists()
@@ -1850,9 +1856,9 @@ exec /usr/bin/git "$@"
         held = site.home / "held"
         wait(held.exists)
         child.kill()
-        child.wait(timeout=10)
+        child.wait(timeout=60)
         held.unlink()
-        child.communicate(timeout=10)
+        child.communicate(timeout=60)
         with sqlite3.connect(site.database) as db:
             assert db.execute("SELECT id FROM cleanups WHERE id=?", (key,)).fetchone() == (key,)
             assert not db.execute("SELECT id FROM runs WHERE id=?", (key,)).fetchall()
@@ -1935,7 +1941,7 @@ def aborted_start():
         child = start(path, *args)
         wait(lambda: set(site.state.glob("*/work")) - saved)
         child.kill()
-        child.wait(timeout=10)
+        child.wait(timeout=60)
         db.rollback()
 
     row, = run(path, "history")["data"]["runs"]

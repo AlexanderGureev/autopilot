@@ -16,7 +16,7 @@ use nix::{
 };
 use serde_json::{Value, json};
 
-use common::{Sandbox, russian, validate};
+use common::{PATIENCE, Sandbox, russian, validate};
 
 fn checks(dir: &Sandbox) {
     dir.copy("examples/checks");
@@ -183,22 +183,13 @@ if ($child) {
     close $f;
     rename "pids", "ready" or die;
 }
-sleep 120;
+sleep 300;
 "#,
     );
 
     let mut running = dir.start(&["run", "--workflow", "stop", "--json"]);
-    let start = Instant::now();
     let ready = dir.root.path().join("ready");
-
-    while !ready.is_file() {
-        if start.elapsed() > Duration::from_secs(10) {
-            kill(Pid::from_raw(running.child.id() as i32), Signal::SIGINT).unwrap();
-            panic!("process did not start");
-        }
-
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until(|| ready.is_file());
 
     // Only a real process group can reproduce macOS returning EPERM when
     // a second SIGKILL finds only zombies. Keep one member unreaped until exit.
@@ -232,13 +223,7 @@ sleep 120;
     for id in ids.split_whitespace() {
         let pid = Pid::from_raw(id.parse().unwrap());
 
-        while kill(pid, None) != Err(Errno::ESRCH) {
-            assert!(
-                start.elapsed() < Duration::from_secs(12),
-                "remaining pid {id}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        until(|| kill(pid, None) == Err(Errno::ESRCH));
     }
 
     for signal in [Signal::SIGINT, Signal::SIGHUP, Signal::SIGTERM] {
@@ -959,10 +944,7 @@ fn provider_calls(dir: &Sandbox, node: &str) -> Vec<Value> {
 fn wait_for_turn(dir: &Sandbox, count: usize) {
     until(|| {
         fs::read_to_string(dir.root.path().join("ask.calls"))
-            .unwrap()
-            .matches('\n')
-            .count()
-            == count
+            .is_ok_and(|calls| calls.matches('\n').count() == count)
     });
 }
 
@@ -2029,9 +2011,30 @@ inputs.summary={type="object"}
 fn until(mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
-        assert!(start.elapsed() < Duration::from_secs(8), "fixture timeout");
+        assert!(start.elapsed() < PATIENCE, "fixture timeout");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+// Suspend a child between two reads of the database. A process suspended in the
+// middle of one keeps its lock, and then every writer fails instead of waiting.
+fn freeze(dir: &Sandbox, pid: Pid) {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+    let path = dir.home.path().join(".local/state/autopilot/runs.sqlite3");
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.busy_timeout(Duration::ZERO).unwrap();
+    let id = WaitId::Pid(rustix::process::Pid::from_raw(pid.as_raw()).unwrap());
+
+    until(|| {
+        kill(pid, Signal::SIGSTOP).unwrap();
+        waitid(id.clone(), WaitIdOptions::STOPPED).unwrap().unwrap();
+        let free = db.execute_batch("BEGIN EXCLUSIVE; ROLLBACK").is_ok();
+        if !free {
+            kill(pid, Signal::SIGCONT).unwrap();
+        }
+        free
+    });
 }
 
 // A virtual store cannot reproduce SQLite lock contention, process death
@@ -2404,7 +2407,7 @@ print "before crash\n";
 open(my $file,">>","times") or die;
 print $file "$$\n";
 close $file;
-sleep 120 unless -e "ok";
+sleep 300 unless -e "ok";
 "#,
     );
 
@@ -2501,7 +2504,7 @@ my $node=$q->{nodeId};
 open my $f,">>","$node.calls" or die;
 print $f encode_json({argv=>\@ARGV}),"\n";
 close $f or die;
-if ($node eq "oversized"){ $|=1; print "x" x (8*1024*1024+1); sleep 60; exit; }
+if ($node eq "oversized"){ $|=1; print "x" x (8*1024*1024+1); sleep 300; exit; }
 if ($node eq "broken"){ print "not-json";exit; }
 if ($node eq "ambiguous" || $node eq "mismatch" || $node eq "nested") {
     my $reply={response=>{status=>"completed",message=>"ok",outputs=>{accepted=>JSON::PP::true}}};
@@ -3029,7 +3032,7 @@ if ($ARGV[0] eq "--help") {
     open(my $f,">","probe") or die;
     print $f $$;
     close $f;
-    sleep 60;
+    sleep 300;
     print "--print\n--resume\n--json-schema\n--output-format stream-json\n--verbose\n--input-format stream-json\n--no-server";
 } else {
     open(my $f,">","forbidden") or die;
@@ -3144,7 +3147,7 @@ fn stalled_terminal(dir: &Sandbox) {
 channels=["terminal"]
 [operations."hold@1"]
 kind="command"
-argv=["/usr/bin/perl","-e","alarm 10; mkdir 'started' or die; until(-e 'go'){select undef,undef,undef,0.01}"]
+argv=["/usr/bin/perl","-e","alarm 300; mkdir 'started' or die; until(-e 'go'){select undef,undef,undef,0.01}"]
 "#);
     dir.write(
         "workflows/hold.toml",
