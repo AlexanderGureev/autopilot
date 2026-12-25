@@ -591,6 +591,14 @@ impl Plan {
             .as_ref()
             .ok_or_else(|| Rejection::Request("expected queue".into()))?;
         let mut plan = Plan::empty(self.workspace.clone(), old.target.clone(), catalog);
+        // A removed job may be added again in this queue. Keep the first
+        // program version even across a revision with no callers.
+        plan.definitions.extend(
+            self.definitions
+                .iter()
+                .filter(|(_, d)| d.operation.pin().is_some())
+                .map(|(name, d)| (name.clone(), d.clone())),
+        );
         let mut q = old.clone();
         let mut new_values = Map::new();
         let paths = q.edit(catalog, state, edit, &mut new_values)?;
@@ -753,6 +761,14 @@ impl Plan {
             self.instance(catalog, id, workflow, inputs, "@group", Names::new())?;
         }
 
+        if q.target.is_some()
+            && let Some((id, step)) = self
+                .nodes
+                .iter()
+                .find(|(_, node)| self.definitions[&node.uses].operation.reusable())
+        {
+            return Err(format!("{id}: {} cannot use reuse in a Git queue", step.uses).into());
+        }
         (catalog.configure)(catalog, self, &mut q)?;
         for (id, audit) in &q.audits {
             // Any member can be the first or last accepted in the group.

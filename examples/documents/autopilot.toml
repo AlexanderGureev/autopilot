@@ -32,3 +32,24 @@ kind = "external"
 inputs.records = { type = "array", items = { type = "string" } }
 outputs.report = { type = "string" }
 argv = ["/usr/bin/perl", "bin/summary", "report"]
+
+[operations."prepare@1"]
+kind = "external"
+argv = ["./bin/prepare"]
+reuse = true
+inputs.document = { type = "string", format = "artifact" }
+outputs.ready = { type = "string", format = "artifact" }
+
+# Each delivery must append a new entry, even for identical bytes.
+[operations."send@1"]
+kind = "external"
+inputs.ready = { type = "string", format = "artifact" }
+argv = ["/usr/bin/perl", "-MJSON::PP", "-e", '''
+local $/;
+my $request = decode_json(<STDIN>);
+open my $input, "<", $request->{inputs}{ready} or die $!;
+open my $out, ">>", "outbox" or die $!;
+print $out scalar <$input>;
+close $out or die $!;
+print encode_json({status=>"completed", message=>"Delivered to outbox"});
+''']

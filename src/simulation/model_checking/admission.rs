@@ -15,7 +15,7 @@ const REPORT: [&str; DEPTH] = ["Pause", "Resume", ADMIT_A, ADMIT_B, FINISH_A, FI
 
 pub(in crate::simulation) fn mismatch(reason: Message) -> Message {
     format!(
-        "parallel-join, {WIDTH} requests, depth {DEPTH} after Begin: {}",
+        "admission, {WIDTH} requests after Begin, depth {DEPTH} for parallel-join and 4 for transfer: {}",
         reason.english()
     )
     .into()
@@ -25,6 +25,7 @@ pub(in crate::simulation) fn run(
     mut sim: Simulation,
     initial: Session,
 ) -> Result<Session, Message> {
+    transfer(&sim.run_id)?;
     let list = Session::new(crate::simulation::agents::list_plan("parallel-join", 2)?);
     let mut second = Simulation {
         run_id: sim.run_id.clone(),
@@ -306,4 +307,147 @@ fn check_input(
         .into());
     }
     Ok((index + 1, text.version))
+}
+
+fn transfer(run: &str) -> Result<(), Message> {
+    use crate::app::{Diagnostics, Map, ProgramStart, Reuse, ReuseDecision, ReuseReason};
+    use Effect::{Recorded, Rejected};
+
+    let root = begin(&Session::new(crate::simulation::agents::reuse_plan()?), run)?;
+    let a = original(&root, "read/0/extract")?;
+    let attempt = a.attempt_id.clone();
+    let admit = Event::Admit {
+        attempt_id: attempt.clone(),
+        site: crate::simulation::site(&root.plan, a),
+    };
+    let finish = |decision, reason, start: Option<ProgramStart>| Event::Finished {
+        attempt_id: attempt.clone(),
+        outcome: Outcome::Completed {
+            message: "ready".into(),
+            outputs: Map::from([("text".into(), serde_json::json!("copy"))]),
+        },
+        diagnostics: Diagnostics {
+            reuse: Some(Reuse {
+                reason,
+                decision: Some(decision),
+            }),
+            program_start: start,
+            group_stopped: start.map(|_| true),
+            ..Default::default()
+        },
+    };
+    let requests = [
+        ("Pause", Event::Pause),
+        ("Resume", Event::Resume),
+        ("Stop", Event::Stop),
+        ("Cancel", Event::Cancel),
+        (
+            "Copy",
+            finish(
+                ReuseDecision::Reused {
+                    run_id: "previous".into(),
+                    attempt_id: "1:read/2/extract:1".into(),
+                },
+                ReuseReason::Matched,
+                None,
+            ),
+        ),
+        ("Admit", admit),
+        (
+            "Reconcile",
+            Event::Reconciled {
+                attempt_id: attempt.clone(),
+                outcome: Outcome::Unknown {
+                    message: "late start evidence".into(),
+                },
+                diagnostics: Diagnostics {
+                    reuse: Some(Reuse {
+                        reason: ReuseReason::NoMatch,
+                        decision: Some(ReuseDecision::Executed),
+                    }),
+                    program_start: Some(ProgramStart::Confirmed),
+                    group_stopped: Some(true),
+                    ..Default::default()
+                },
+            },
+        ),
+        (
+            "Finish",
+            finish(
+                ReuseDecision::Executed,
+                ReuseReason::NoMatch,
+                Some(ProgramStart::Confirmed),
+            ),
+        ),
+    ];
+    let mut examples = Examples {
+        required: vec![
+            (&["Copy"], Recorded),
+            (&["Admit", "Finish"], Recorded),
+            (&["Pause", "Copy"], Rejected),
+            (&["Pause", "Resume", "Copy"], Recorded),
+            (&["Stop", "Resume", "Copy"], Rejected),
+            (&["Cancel", "Copy"], Rejected),
+            (&["Copy", "Copy"], Rejected),
+            (&["Copy", "Admit"], Rejected),
+            (&["Copy", "Reconcile"], Rejected),
+            (&["Admit", "Copy"], Rejected),
+            (&["Admit", "Finish", "Copy"], Rejected),
+        ],
+        report: &["Copy"],
+        saved: None,
+    };
+    explore(
+        root,
+        run,
+        4,
+        |_| {
+            (
+                requests.len(),
+                requests
+                    .iter()
+                    .map(|(label, e)| (label.to_string(), e.clone()))
+                    .collect(),
+            )
+        },
+        |path, _, _, effect, branch| {
+            examples.observe(path, effect, branch)?;
+            if effect != Recorded {
+                return Ok(());
+            }
+            let mut copies = 0;
+            let mut admissions = 0;
+            let mut starts_seen = 0;
+            let mut deliveries = 0;
+            for r in &branch.history {
+                match &r.event {
+                    Event::Admit { .. } => admissions += 1,
+                    Event::Finished { diagnostics, .. } if diagnostics.transferred() => copies += 1,
+                    Event::Finished { diagnostics, .. } | Event::Reconciled { diagnostics, .. }
+                        if diagnostics.program_start == Some(ProgramStart::Confirmed) =>
+                    {
+                        starts_seen = 1
+                    }
+                    _ => (),
+                }
+                deliveries += starts(r).filter(|a| a.node_id == "read/0/verify").count();
+            }
+            let a = branch.attempt(&attempt)?;
+            let decision = a.reuse().and_then(|r| r.decision.as_ref());
+            if copies + admissions > 1
+                || starts_seen > admissions
+                || a.result
+                    .is_some_and(|r| r.diagnostics.program_start == Some(ProgramStart::Confirmed))
+                    != (starts_seen == 1)
+                || deliveries > 1
+                || matches!(decision, Some(ReuseDecision::Executed)) != (starts_seen == 1)
+                || matches!(decision, Some(ReuseDecision::Reused { .. })) != (copies == 1)
+                || (path == ["Copy"] || path == ["Admit", "Finish"]) && deliveries != 1
+            {
+                return Err("INV-029: inconsistent transfer, start or delivery".into());
+            }
+            Ok(())
+        },
+    )?;
+    examples.finish(run).map(|_| ())
 }

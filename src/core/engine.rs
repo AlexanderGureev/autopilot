@@ -384,6 +384,11 @@ impl State {
         if self.replacement(old, plan)?.is_some() {
             return Err("withdrawal requires owner approval".into());
         }
+        for (name, definition) in &old.definitions {
+            if definition.operation.reusable() && plan.definitions.get(name) != Some(definition) {
+                return Err(format!("{name}: changed pinned operation").into());
+            }
+        }
         let mut reset = Names::new();
 
         for job in &q.jobs {
@@ -1336,7 +1341,31 @@ impl State {
                     None => None,
                 }
             });
+        let turn = node.revision.turn.clone().unwrap_or(Turn::Initial);
+        let reuse = assignment.operation.reusable().then(|| {
+            // The retry charge belongs to the original reservation. Losing
+            // that reservation does not start a fresh turn.
+            let continuing = self.last(&id).is_some_and(|prior| {
+                prior.batch == node.revision.batch
+                    && (prior.site.is_some() || !prior.action.can_reuse())
+            });
+            let eligible = !continuing
+                && retry.is_none()
+                && work.is_none()
+                && matches!(turn, Turn::Initial)
+                && assignment.operation.pin().is_some();
+            Reuse {
+                reason: if eligible {
+                    ReuseReason::Pending
+                } else {
+                    ReuseReason::Continuation
+                },
+                decision: None,
+            }
+        });
+
         let action = Action {
+            reuse,
             retry,
             timeout_ms: if assignment.git() {
                 None
@@ -1351,7 +1380,7 @@ impl State {
             attempt_id: attempt_id.clone(),
             inputs,
             session,
-            turn: node.revision.turn.clone().unwrap_or(Turn::Initial),
+            turn,
             reason: "dependencies satisfied, selected, inputs valid, resources granted".into(),
         };
 
@@ -1365,6 +1394,50 @@ impl State {
         actions.push(Intent::Start(Box::new(action)));
     }
 
+    // A verified copy settles the reservation in this very record. It can
+    // never settle an admission, even if no program start was confirmed.
+    fn validate_transfer(
+        &self,
+        plan: &Plan,
+        action: &Action,
+        finished: bool,
+        outcome: &Outcome,
+        d: &Diagnostics,
+    ) -> Result<(), Message> {
+        let Some(Reuse {
+            reason,
+            decision: Some(ReuseDecision::Reused { run_id, attempt_id }),
+        }) = &d.reuse
+        else {
+            return Err("missing reuse source".into());
+        };
+        let Outcome::Completed { .. } = outcome else {
+            return Err("expected completed transfer".into());
+        };
+        let expected = Diagnostics {
+            artifacts: d.artifacts.clone(),
+            reuse: d.reuse.clone(),
+            ..Default::default()
+        };
+        if !finished
+            || self.mode != Mode::Normal
+            || !action.can_reuse()
+            || !self.pending(&action.attempt_id)
+            || self.withdrawn(&action.attempt_id)
+            || plan.nodes[&action.node_id].check
+            || plan.queue.as_ref().is_some_and(|q| q.target.is_some())
+            || run_id.is_empty()
+            || *run_id == self.run.id
+            || attempt_id.is_empty()
+            || *reason != ReuseReason::Matched
+            || d != &expected
+            || action.artifact_ports().ne(d.artifacts.keys())
+        {
+            return Err("invalid transfer for this reservation".into());
+        }
+        Ok(())
+    }
+
     fn accept(
         &mut self,
         plan: &Plan,
@@ -1373,8 +1446,8 @@ impl State {
         diagnostics: &Diagnostics,
         rule: ProcessRule,
     ) -> Result<(), Message> {
-        if self.pending(attempt) {
-            return Err("attempt not admitted".into());
+        if self.pending(attempt) != diagnostics.transferred() {
+            return Err("attempt not admitted or already assigned to a program".into());
         }
 
         let Some((id, _)) = self
@@ -1473,6 +1546,9 @@ impl State {
             && let Err(error) =
                 validate_outputs(&action.assignment.outputs, outputs, &diagnostics.artifacts)
         {
+            if diagnostics.transferred() {
+                return Err(error.reason().into());
+            }
             self.revision(&id).status = if self.mode == Mode::Abandon {
                 Status::Cancelled
             } else if let OutputError::Response(reason) = error {
@@ -2119,6 +2195,13 @@ impl State {
         rule: ProcessRule,
     ) -> Result<(), Message> {
         let prior = self.attempt(attempt).ok_or("missing attempt")?;
+        if prior
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.diagnostics.transferred())
+        {
+            return Err("a transfer has no process to reconcile".into());
+        }
         let id = prior.action.node_id.clone();
 
         if self.pending(attempt) {
@@ -2285,7 +2368,7 @@ pub(crate) fn decide(
     plan: &Plan,
     previous: &State,
     time: u64,
-    event: Event,
+    mut event: Event,
 ) -> Result<(State, Record), Rejection> {
     if let Event::Revise { revision, .. } | Event::ReviewReplacement { revision, .. } = &event {
         if *revision as u64 != previous.run.version {
@@ -2298,6 +2381,51 @@ pub(crate) fn decide(
         && *cursor as u64 != previous.run.version
     {
         return Err(Rejection::Conflict);
+    }
+
+    let finished = matches!(event, Event::Finished { .. });
+    if let Event::Finished {
+        attempt_id,
+        outcome,
+        diagnostics,
+    }
+    | Event::Reconciled {
+        attempt_id,
+        outcome,
+        diagnostics,
+    } = &mut event
+        && let Some(action) = previous.assigned(attempt_id)
+    {
+        if diagnostics.transferred() {
+            previous
+                .validate_transfer(plan, action, finished, outcome, diagnostics)
+                .map_err(Rejection::Request)?;
+        } else if action.reuse.is_some() {
+            let start = match diagnostics.program_start {
+                Some(ProgramStart::Unknown) | None => previous
+                    .receipt(attempt_id)
+                    .and_then(|(_, earlier)| earlier.program_start)
+                    .or(diagnostics.program_start),
+                start => start,
+            };
+            let started = start == Some(ProgramStart::Confirmed);
+            let reason = match start {
+                Some(ProgramStart::NotStarted) if previous.pending(attempt_id) => {
+                    ReuseReason::WithdrawnBeforeAdmission
+                }
+                Some(ProgramStart::NotStarted) => ReuseReason::NotStarted,
+                Some(ProgramStart::Unknown) => ReuseReason::UnknownStart,
+                None => ReuseReason::Unconfirmed,
+                Some(ProgramStart::Confirmed) if action.can_reuse() => ReuseReason::NoMatch,
+                Some(ProgramStart::Confirmed) => ReuseReason::Continuation,
+            };
+            diagnostics.reuse = Some(Reuse {
+                reason,
+                decision: started.then_some(ReuseDecision::Executed),
+            });
+        } else if diagnostics.reuse.is_some() {
+            return Err(Rejection::Request("unexpected reuse policy".into()));
+        }
     }
 
     let mut state = previous.clone();

@@ -203,6 +203,29 @@ print(json.dumps({"status": "completed", "message": "Saved", "outputs": {"file":
 
 </details>
 
+### Reusing a file
+
+In [documents](../examples/documents/autopilot.toml), `prepare@1` normalizes line endings and `send@1` appends the file to a local outbox. From a fresh copy of `ap get examples documents`, try the [send workflow](../examples/documents/workflows/send.toml).
+
+```sh
+chmod +x bin/prepare
+ap plan --workflow send --input document=inbox/sample.txt
+ap run --workflow send --input document=inbox/sample.txt
+ap run --workflow send --input document=inbox/sample.txt
+ap inspect --run RUN_ID --attempt 1:prepare:1 --json
+cat outbox
+```
+
+Replace `RUN_ID` with the second run ID. Only the preparation declares `reuse = true`. **Marking a side effect can skip a required delivery.** You promise identical outputs for identical declared data and permission to skip the call entirely. Pass meaningful file names, configuration, interpreter, tool and library versions as inputs. Avoid dependencies on time, the network, secrets, temporary paths, run IDs and implicit state. Autopilot does not analyze your code. An `after` edge only sets the order.
+
+Use an `external` operation with inputs, outputs and an executable project path such as `./bin/prepare` in `argv[0]`. Links, PATH lookup, parent paths and absolute interpreters are excluded. Use it in direct workflows or local queues, including individual nested calls and each member of a `foreach`. Checks, approvals, Git work, agents, answers, repairs, retries and reconciliation always follow their own rules. Keep required exports and side effects in separate unmarked steps.
+
+The plan shows `programSha256`. A new run with changed code computes again. An open run keeps its original hash from creation or the first addition of this operation. Restore that file to continue. To force computation set `reuse = false` or remove the field and start a new run.
+
+The newest successful run of the same build in this project supplies the last matching accepted response. The versioned name, argument vector, program hash, schemas and all named inputs must match. JSON types, exact values and array order matter. Object key order does not. Files match by SHA-256, including every occurrence in an ordered list. Each consumer compares its actual inputs again. A cleaned source is unavailable. Damaged materials stop the lookup. A transfer owns independent copies and a fresh version.
+
+In `events` and `inspect --attempt`, `diagnostics.reuse.reason` explains the outcome. A confirmed start gives `decision = executed`. A transfer gives `decision = reused` and the immediate source's `runId` and `attemptId`. A reservation, an uncertain start or an interrupted copy has no decision. A preview predicts no hits and simulation answers do not consult history.
+
 ### Agents and required checks
 
 In [report](../examples/article/workflows/report.toml) two agents pass notes to a [nested author](../examples/article/workflows/submission.toml). Two reviewers check the same version. Then the owner permits the export.

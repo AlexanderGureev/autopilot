@@ -140,7 +140,7 @@ impl Running {
         let request = protocol::request(&site.workspace, &runtime.run_id, &prepared);
 
         let def = &action.assignment;
-        let artifacts = protocol::artifact_ports(action).cloned().collect();
+        let artifacts = action.artifact_ports().cloned().collect();
         let artifact_dir = request.as_ref().and_then(|r| r.artifact_dir.clone());
 
         // Keep both original files through completion, even if the program
@@ -355,6 +355,16 @@ impl Running {
 
         if receipt::identity(&self.workspace)? != self.identity {
             return Err(io::Error::other("workspace identity changed"));
+        }
+
+        if let Some(PreparedTools::Pinned(pin)) = &self.tools
+            && let Err(message) = pin.verify()
+        {
+            self.stage = Stage::Refused(Outcome::Unstarted {
+                message,
+                temporary: false,
+            });
+            return Ok(());
         }
 
         self.mark("pending", "released")?;

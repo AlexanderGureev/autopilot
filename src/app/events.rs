@@ -315,7 +315,10 @@ impl Session {
                 if matches!(attempt.source, Source::Agent(_)) {
                     agents.insert(id.clone());
                 }
-                if filter.is_some_and(|key| key != id) || matches!(attempt.source, Source::Git) {
+                if filter.is_some_and(|key| key != id)
+                    || matches!(attempt.source, Source::Git)
+                    || attempt.transferred()
+                {
                     continue;
                 }
                 streams.push(Stream::new(attempt, t, Range::All));
@@ -360,7 +363,7 @@ impl Session {
                     diagnostics,
                 } => {
                     result_known = stop.map(|_| !matches!(outcome, Outcome::Unknown { .. }));
-                    if timeline.is_some() {
+                    if timeline.is_some() || diagnostics.transferred() {
                         hidden = agents.contains(attempt_id)
                             && (!diagnostics.stderr.is_empty()
                                 || diagnostics.stderr_tail.is_some());
@@ -509,16 +512,22 @@ impl EventView {
             &str,
             Option<u64>,
             Option<&crate::core::RetryOrigin>,
+            Option<&super::Reuse>,
         ),
     > {
         self.actions.iter().map(|intent| match intent {
             Intent::Start(a) => (
-                "start",
+                if a.reuse.is_some() {
+                    "reserve"
+                } else {
+                    "start"
+                },
                 a.attempt_id.as_str(),
                 a.timeout_ms,
                 a.retry.as_ref(),
+                a.reuse.as_ref(),
             ),
-            Intent::Stop { attempt_id } => ("stop", attempt_id.as_str(), None, None),
+            Intent::Stop { attempt_id } => ("stop", attempt_id.as_str(), None, None, None),
         })
     }
 }

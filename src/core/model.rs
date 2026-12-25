@@ -192,6 +192,10 @@ pub(crate) enum Operation {
     },
     External {
         argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse: bool,
+        #[serde(rename = "programSha256", skip_serializing_if = "Option::is_none")]
+        program_sha256: Option<String>,
     },
     Approval,
     Agent {
@@ -214,6 +218,21 @@ pub(crate) enum Task {
 }
 
 impl Operation {
+    pub fn reusable(&self) -> bool {
+        matches!(self, Self::External { reuse: true, .. })
+    }
+
+    pub fn pin(&self) -> Option<&str> {
+        match self {
+            Self::External {
+                reuse: true,
+                program_sha256,
+                ..
+            } => program_sha256.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn is_program(&self) -> bool {
         match self {
             Self::Command { .. } | Self::External { .. } | Self::Agent { .. } => true,
@@ -223,7 +242,7 @@ impl Operation {
 
     pub fn argv(&self) -> Option<&[String]> {
         match self {
-            Self::Command { argv } | Self::External { argv } => Some(argv),
+            Self::Command { argv } | Self::External { argv, .. } => Some(argv),
             Self::Local | Self::Approval | Self::Workflow { .. } | Self::Agent { .. } => None,
         }
     }
@@ -384,6 +403,8 @@ pub(crate) enum RetryOrigin {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Action {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<Reuse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -547,9 +568,87 @@ pub(crate) enum AgentFact {
     Response,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "decision", rename_all = "camelCase")]
+pub(crate) enum ReuseDecision {
+    Executed,
+    Reused {
+        #[serde(rename = "runId")]
+        run_id: String,
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ReuseReason {
+    Pending,
+    Continuation,
+    Matched,
+    NoMatch,
+    WithdrawnBeforeAdmission,
+    NotStarted,
+    UnknownStart,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Reuse {
+    pub reason: ReuseReason,
+    #[serde(flatten)]
+    pub decision: Option<ReuseDecision>,
+}
+
+impl Action {
+    pub fn can_reuse(&self) -> bool {
+        matches!(
+            &self.reuse,
+            Some(Reuse {
+                reason: ReuseReason::Pending,
+                decision: None
+            })
+        )
+    }
+
+    pub fn artifact_ports(&self) -> impl Iterator<Item = &String> {
+        self.assignment
+            .outputs
+            .iter()
+            .filter(|(_, schema)| schema["format"] == "artifact")
+            .map(|(port, _)| port)
+    }
+
+    pub fn same_inputs(&self, other: &Action, contract: &Contract) -> bool {
+        self.inputs.keys().eq(contract.inputs.keys())
+            && other.inputs.keys().eq(contract.inputs.keys())
+            && contract.inputs.iter().all(|(name, schema)| {
+                let left = &self.inputs[name];
+                let right = &other.inputs[name];
+                if schema.artifact() {
+                    left.artifact.is_some() && left.artifact == right.artifact
+                } else if schema.artifact_list() {
+                    fn hashes(m: &Material) -> Option<Vec<&String>> {
+                        let members = &m.collection.as_ref()?.members;
+                        (members.len() == m.value.as_array()?.len()).then_some(())?;
+                        members
+                            .iter()
+                            .map(|item| item.artifact.as_ref())
+                            .collect::<Option<Vec<_>>>()
+                    }
+                    matches!((hashes(left), hashes(right)), (Some(a), Some(b)) if a == b)
+                } else {
+                    left.value == right.value
+                }
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Diagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<Reuse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_fact: Option<AgentFact>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -568,7 +667,9 @@ pub(crate) struct Diagnostics {
     pub pipe_errors: Vec<String>,
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
+    #[schemars(default)]
     pub stdout: String,
+    #[schemars(default)]
     pub stderr: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
@@ -582,11 +683,19 @@ pub(crate) struct Diagnostics {
 }
 
 impl Diagnostics {
+    pub fn transferred(&self) -> bool {
+        matches!(
+            self.reuse.as_ref().and_then(|r| r.decision.as_ref()),
+            Some(ReuseDecision::Reused { .. })
+        )
+    }
+
     // A later inspection often knows only the start and the release. What it
     // does not mention stays as the earlier receipt recorded it.
     pub fn or(self, earlier: &Self) -> Self {
         let text = |now: String, before: &String| if now.is_empty() { before.clone() } else { now };
         Self {
+            reuse: self.reuse.or_else(|| earlier.reuse.clone()),
             agent_fact: self.agent_fact.or(earlier.agent_fact),
             missing_tool: self.missing_tool.or_else(|| earlier.missing_tool.clone()),
             conflict_versions: self

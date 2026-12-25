@@ -613,6 +613,195 @@ def journal_changes():
 
 # Only a real process can leave a live workspace directory across driver death
 # or fail to remove it after publishing the result receipt.
+def reused_artifacts():
+    path = project("reuse")
+    with (path / "autopilot.toml").open("a") as config:
+        config.write("""
+[operations."save@1"]
+kind="external"
+argv=["./save"]
+reuse=true
+inputs.text={type="string"}
+outputs.file={type="string",format="artifact"}
+[operations."confirm@1"]
+kind="approval"
+""")
+    graph = """version=1
+inputs=["text"]
+outputs.file={from="save.file"}
+[[nodes]]
+id="save"
+uses="save@1"
+inputs.text={from="input.text"}
+"""
+    (path / "workflows/save.toml").write_text(graph)
+    (path / "workflows/confirm.toml").write_text(graph + """
+[[nodes]]
+id="confirm"
+uses="confirm@1"
+inputs.subject={from="save.file"}
+inputs.question={value="Keep this file?"}
+""")
+    (path / "save").write_text("""#!/usr/bin/perl
+use JSON::PP;
+my $req=decode_json(do {local $/; <STDIN>});
+open my $file, ">", "$req->{artifactDir}/result" or die;
+print $file uc($req->{inputs}{text});
+close $file or die;
+open my $seen, ">>", "$ENV{HOME}/saved" or die;
+print $seen "$req->{runId}\\n";
+close $seen or die;
+print encode_json({status=>"completed", message=>"saved", outputs=>{file=>"result"}});
+""")
+    (path / "save").chmod(0o755)
+    calls = site.home / "saved"
+    args = ("--workflow", "save", "--input", "text=original")
+    other = root / "another"
+    shutil.copytree(path, other)
+    # The fixture's private launcher opens this trace before program release.
+    gate = site.home / "launcher"
+    os.mkfifo(gate)
+    rid = run(path, "add", *args)["runId"]
+    driver = start(path, "run")
+    try:
+        wait(lambda: list((site.state / rid / "attempts").glob("*/pid")))
+        pid, = (site.state / rid / "attempts").glob("*/pid")
+        group = int(pid.read_text())
+        data = run(path, "inspect", "--run", rid, "--attempt", "J1:J1/save:1")["data"]
+        assert data["site"] and "decision" not in data["diagnostics"]["reuse"]
+        driver.kill()
+        driver.wait(timeout=60)
+        # The guardian may already have stopped the writer.
+        os.close(os.open(gate, os.O_RDONLY | os.O_NONBLOCK))
+    finally:
+        gate.unlink()
+        if driver.poll() is None:
+            driver.kill()
+            driver.wait()
+    def stopped():
+        try:
+            os.killpg(group, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+    wait(stopped)
+    run(path, "resume", "--run", rid, code=3)
+    data = run(path, "inspect", "--run", rid, "--attempt", "J1:J1/save:1")["data"]
+    assert data["programStart"] == "notStarted" and "decision" not in data["diagnostics"]["reuse"]
+    assert not calls.exists()
+    retry, = run(path, "inbox", "--run", rid)["data"]
+    run(path, "answer", retry["requestId"], "--approve", "--run", rid)
+    run(path, "resume", "--run", rid)
+    # A retry is not a source. This fresh call is, but only for its own root.
+    fresh = run(path, "run", *args)["runId"]
+    one = run(other, "run", *args)["runId"]
+    switch(new)
+    source = run(other, "run", *args)["runId"]
+    assert calls.read_text().splitlines() == [rid, fresh, one, source]
+    item, = run(other, "inspect", "1", "--run", source)["data"]["artifacts"]
+    saved = Path(item["path"])
+    assert saved.read_bytes() == b"ORIGINAL"
+    receiver = run(other, "add", "--workflow", "confirm", "--input", "text=original")["runId"]
+    for sequence, field in [(1, "runId"), (2, "site.program")]:
+        with sqlite3.connect(site.database) as db:
+            record, = db.execute("SELECT record FROM history WHERE run=? AND seq=?", (source, sequence)).fetchone()
+            db.execute("UPDATE history SET record=json_set(record, ?, 'other') WHERE run=? AND seq=?",
+                       ("$.data.event." + field, source, sequence))
+        command = ["run"] if sequence == 1 else ["resume", "--run", receiver]
+        assert run(other, *command, code=1)["error"]["code"] == "storage"
+        with sqlite3.connect(site.database) as db:
+            db.execute("UPDATE history SET record=? WHERE run=? AND seq=?", (record, source, sequence))
+    saved.unlink()
+    for _ in range(2):
+        error = run(other, "resume", "--run", receiver, code=1)
+        assert error["error"]["code"] == "storage", error
+        assert item["sha256"] in error["error"]["message"]
+        saved.write_bytes(b"damaged")
+    saved.write_bytes(b"ORIGINAL")
+
+    # Keep publication of the verified copy pending. The source has shared
+    # access but no transaction, so clean must refuse and inspect can read.
+    store = site.state / receiver / "artifacts"
+    before = set(store.iterdir())
+    lock = os.open(store, os.O_RDONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    driver = start(other, "resume", "--run", receiver)
+    try:
+        wait(lambda: set(store.iterdir()) != before or driver.poll() is not None)
+        assert driver.poll() is None and not free(source)
+        run(other, "clean", "--run", source, code=2)
+        node = run(other, "inspect", "J1", "--run", receiver)["data"]["nodes"]["J1/save"]
+        interrupted = node["attemptIds"][-1]
+        assert node["state"]["status"] == "running"
+    finally:
+        if driver.poll() is None:
+            driver.kill()
+            driver.wait()
+        os.close(lock)
+    assert free(source)
+    run(other, "resume", "--run", receiver, code=3)
+    first = run(other, "inspect", "--attempt", interrupted, "--run", receiver)["data"]
+    assert "decision" not in first["diagnostics"]["reuse"] and first["site"] is None
+    node = run(other, "inspect", "J1", "--run", receiver)["data"]["nodes"]["J1/save"]
+    policy = node["diagnostics"]["reuse"]
+    assert policy["decision"] == "reused" and policy["runId"] == source
+    prompt(other, b"yes\n", rid=source)
+    assert not saved.exists()
+    run(other, "resume", "--run", receiver, code=3)
+    question, = run(other, "inbox", "--run", receiver)["data"]
+    run(other, "answer", question["requestId"], "--approve", "--run", receiver)
+    run(other, "resume", "--run", receiver)
+    data = run(other, "inspect", "J1", "--run", receiver)["data"]
+    assert data["nodes"]["J1/save"]["attemptIds"] == node["attemptIds"]
+    row, = data["artifacts"]
+    assert Path(row["path"]).read_bytes() == b"ORIGINAL" and calls.read_text().splitlines() == [rid, fresh, one, source]
+    prompt(other, b"yes\n", rid=receiver)
+    recomputed = run(other, "run", *args)["runId"]
+    assert calls.read_text().splitlines()[-1] == recomputed
+
+    # A blocked copy must leave the driver free to enforce another deadline.
+    with (other / "autopilot.toml").open("a") as config:
+        config.write("""
+[execution]
+maxParallel=2
+[operations."slow@1"]
+kind="command"
+argv=["/bin/sh","-c","touch active && sleep 3 && touch late"]
+[operations."wait@1"]
+kind="command"
+argv=["/bin/sh","-c","while [ ! -f active ]; do sleep .01; done"]
+""")
+    (other / "workflows/timed.toml").write_text(graph.replace('id="save"', '''id="save"
+after=["wait"]''') + """
+[[nodes]]
+id="slow"
+uses="slow@1"
+timeout="1s"
+[[nodes]]
+id="wait"
+uses="wait@1"
+""")
+    timed = run(other, "add", "--workflow", "timed", "--input", "text=original")["runId"]
+    target = site.state / timed / "artifacts"
+    initial = set(target.iterdir())
+    lock = os.open(target, os.O_RDONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    driver = start(other, "run")
+    try:
+        wait(lambda: set(target.iterdir()) != initial or driver.poll() is not None)
+        assert driver.poll() is None
+        late = site.state / timed / "work/J1-0/late"
+        def timed_out():
+            return run(other, "inspect", "--run", timed, "--attempt", "J1:J1/slow:1")["data"].get("stopReason") == "attempt_timeout"
+        wait(lambda: late.exists() or timed_out())
+        assert timed_out() and not late.exists()
+    finally:
+        os.close(lock)
+        driver.communicate(timeout=60)
+    run(other, "cancel", "--run", timed)
+
+
 def attempt_artifacts():
     path = project("attempt-artifacts")
     with (path / "autopilot.toml").open("a") as config:
@@ -2161,3 +2350,13 @@ with tempfile.TemporaryDirectory() as tmp:
     approval_notifications(False, stopped=True)
     recovered_notification()
     print("Notification receivers OK")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp).resolve()
+    site = Releases(root, platform_name)
+    site.publish(cli)
+    site.publish(alternate)
+    site.install(old)
+    reused_artifacts()
+    print("Reused artifacts OK")

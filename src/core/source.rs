@@ -68,6 +68,8 @@ pub(crate) enum Declaration {
         argv: Vec<String>,
     },
     External {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse: bool,
         description: Option<String>,
         argv: Vec<String>,
         #[serde(default, deserialize_with = "schemas")]

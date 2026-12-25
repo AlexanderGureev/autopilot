@@ -616,7 +616,11 @@ fn operations(
 ) -> Result<Value, Message> {
     let Some(uses) = name else {
         return Ok(Value::Array(catalog.definitions.iter().map(|(uses,def)|{
-            json!({"uses":uses,"description":def.description,"kind":kind(&def.operation)})
+            let mut item = json!({"uses":uses,"description":def.description,"kind":kind(&def.operation)});
+            if def.operation.reusable() {
+                item["reuse"] = json!(true);
+            }
+            item
         }).collect()));
     };
 
@@ -634,7 +638,13 @@ fn operations(
         locale,
         "All ports are required. Links and limits are in ap plan --workflow NAME, or in ap plan for a queue."
     ));
-    if def.can_check() {
+    if def.operation.reusable() {
+        entry["reuse"] = json!(true);
+        entry["usage"] = json!(tr!(
+            locale,
+            "reuse = true allows skipping this call for identical declared inputs. Marking a side effect can skip a required action. Use reuse = false in a new run to force computation."
+        ));
+    } else if def.can_check() {
         entry["checks"] = json!(checks(locale));
     }
 

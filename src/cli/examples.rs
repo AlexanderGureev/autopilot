@@ -103,6 +103,8 @@ const EXAMPLES: &[Example] = &[
         "workflows/copy.toml",
         "workflows/summary.toml",
         "bin/summary",
+        "bin/prepare",
+        "workflows/send.toml",
         "inbox/sample.txt",
     ),
     example!(

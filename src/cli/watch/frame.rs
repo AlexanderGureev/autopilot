@@ -177,7 +177,9 @@ pub(super) fn actor(locale: &Locale, s: &Session, id: &str, full: bool) -> Actor
     };
 
     match operation {
-        Operation::Command { argv } | Operation::External { argv } => plain(PLAIN, command(argv)),
+        Operation::Command { argv } | Operation::External { argv, .. } => {
+            plain(PLAIN, command(argv))
+        }
         Operation::Agent { executor, .. } => Actor {
             style: VIOLET,
             name: executor.clone(),

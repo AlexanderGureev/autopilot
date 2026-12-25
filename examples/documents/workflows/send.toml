@@ -1,0 +1,13 @@
+version = 1
+inputs = ["document"]
+outputs.ready = { from = "prepare.ready" }
+
+[[nodes]]
+id = "prepare"
+uses = "prepare@1"
+inputs.document = { from = "input.document" }
+
+[[nodes]]
+id = "send"
+uses = "send@1"
+inputs.ready = { from = "prepare.ready" }

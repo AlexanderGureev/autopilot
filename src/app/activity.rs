@@ -342,7 +342,7 @@ use super::{Outcome, Status};
 
 impl Attempt<'_> {
     fn absent(&self, live: bool) -> Missing {
-        if matches!(self.source, Source::Git) {
+        if matches!(self.source, Source::Git) || self.transferred() {
             Missing::NotApplicable
         } else if !self.active {
             Missing::Empty
@@ -427,7 +427,7 @@ impl Attempt<'_> {
             gap: None,
             notice: None,
         };
-        if matches!(self.source, Source::Git) {
+        if matches!(self.source, Source::Git) || self.before_program() {
             return data;
         }
         let batch = match open(run, self, Range::Window) {
@@ -523,7 +523,7 @@ pub(crate) struct Output {
 
 impl Output {
     pub fn new(run: &str, a: &Attempt, range: Range, open: Open) -> Self {
-        let read = if matches!(a.source, Source::Git) {
+        let read = if matches!(a.source, Source::Git) || a.transferred() {
             None
         } else {
             Some(open(run, a, range).unwrap_or_else(|message| {
@@ -576,6 +576,26 @@ impl Output {
             status: Some(status.into()),
             ..Line::new(id, "notice", line)
         };
+        if a.before_program() {
+            self.more = false;
+            if a.transferred() {
+                lines.push_back(notice(
+                    msg!("Reused outputs have no program streams"),
+                    "notApplicable",
+                ));
+            } else if a.active && !self.waiting {
+                lines.push_back(if live {
+                    notice(msg!("Waiting for output"), "pending")
+                } else {
+                    notice(
+                        msg!("The driver is gone, reconciliation is needed"),
+                        "unknown",
+                    )
+                });
+                self.waiting = true;
+            }
+            return lines;
+        }
         let Some(read) = &mut self.read else {
             self.more = false;
             let mut row = notice(msg!("Git has no output stream"), "notApplicable");

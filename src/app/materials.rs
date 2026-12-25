@@ -143,17 +143,28 @@ pub(crate) fn conflict_version(dir: &Path, paths: &[String]) -> Result<String, S
 pub(crate) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result<String> {
     let temp = tempfile::NamedTempFile::new_in(store)?;
     let (version, _) = snapshot(workspace, relative, temp.as_file())?;
+    publish(store, temp, &version)?;
+    Ok(version)
+}
+
+pub(super) fn transfer(source: &Path, store: &Path, hash: &str) -> io::Result<()> {
+    let temp = tempfile::NamedTempFile::new_in(store)?;
+    verify_file(source, hash, temp.as_file())?;
+    publish(store, temp, hash)
+}
+
+fn publish(store: &Path, temp: tempfile::NamedTempFile, version: &str) -> io::Result<()> {
     temp.as_file().sync_all()?;
     let dir = File::open(store)?;
     dir.lock_shared()?;
-    match temp.persist_noclobber(store.join(&version)) {
+    match temp.persist_noclobber(store.join(version)) {
         Ok(_) => dir.sync_all()?,
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            verify_file(store, &version, io::sink())?;
+            verify_file(store, version, io::sink())?;
         }
         Err(e) => return Err(e.error),
     }
-    Ok(version)
+    Ok(())
 }
 
 // Several inputs can have identical bytes but different source paths.
@@ -526,6 +537,16 @@ impl Plan {
         store: &Path,
         references: Map<String>,
     ) -> Result<(), String> {
+        for (name, definition) in &self.definitions {
+            if definition.operation.reusable()
+                && !definition
+                    .operation
+                    .pin()
+                    .is_some_and(super::receipt::is_digest)
+            {
+                return Err(format!("{name}: missing or invalid program digest"));
+            }
+        }
         self.convert_literals(unpack)?;
         for value in self.inputs.values_mut() {
             unpack(value)?;

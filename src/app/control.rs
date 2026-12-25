@@ -1240,7 +1240,8 @@ impl<H: Host> Operator<'_, H> {
         let root = self.host.workspace()?;
         let compile = |root| {
             let catalog = self.host.catalog()?;
-            let plan = catalog.plan(root, &name, &input)?;
+            let mut plan = catalog.plan(root, &name, &input)?;
+            plan.pin_programs()?;
             catalog
                 .check_assignments(&plan)
                 .map_err(|e| Error::project(e.into()))?;
@@ -1487,6 +1488,7 @@ impl<H: Host> Operator<'_, H> {
                 ])),
                 other => other,
             })?;
+        proposal.plan.pin_programs()?;
         proposal.plan = proposal.plan.inspect_inputs()?;
         let plan = &proposal.plan;
         let after = plan.queue.as_ref().unwrap();

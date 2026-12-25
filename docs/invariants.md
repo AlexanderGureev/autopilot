@@ -10,7 +10,7 @@ Choose a guarantee in the table. The link in the "Check" column leads to its bou
 | `INV-001` | Stop and Cancel withdraw the original reservations of A and B forever | [Admission](#admission) | Model Checked |
 | `INV-002` | One attempt ID gets at most one admission | [Admission](#admission) | Model Checked |
 | `INV-003` | From Pause to Resume, or to Retry with an explicit continuation, admission is forbidden | [Admission](#admission) | Model Checked |
-| `INV-004` | Before admission Finished is rejected. After a withdrawal it gives no success and does not open C | [Admission](#admission) | Model Checked |
+| `INV-004` | Before admission a program result is rejected. After a withdrawal it gives no success and does not open C | [Admission](#admission) | Model Checked |
 | `INV-005` | C gets both accepted outputs with the right sources, IDs and revisions only outside a pause and without Stop or Cancel in the history | [Admission](#admission) | Model Checked |
 | `INV-006` | With an unknown outcome a retry needs consent to a current question | [Retry](#retry) | Model Checked |
 | `INV-007` | One consent permits one new attempt with a new ID within the bounds of the model | [Retry](#retry) | Model Checked |
@@ -35,6 +35,7 @@ Choose a guarantee in the table. The link in the "Check" column leads to its bou
 | `INV-026` | A retry of the earlier assignment and its replacement rule each other out | [Replacement](#replacement) | Model Checked + Simulation |
 | `INV-027` | A job or audit is accepted at most once. The check on a clean copy, the consents and the check of the target belong to exactly this pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
 | `INV-028` | One job or audit is integrated at a time, and each accepted pair continues the last accepted one. An independent acceptance does not change the series | [Integration](#order) | Model Checked + Simulation |
+| `INV-029` | A fresh marked reservation can receive one verified transfer or a program admission. Admission alone never proves a start | [Admission](#admission) | Model Checked |
 
 Only a write moves the search forward. The plan changes only on `Revise`. A conflict, a refusal, a stale answer and a redundant command leave the plan, the journal and the state as they were. Repeated requests and closed IDs are checked too.
 
@@ -47,6 +48,8 @@ Below T is an attempt, Q a question, J a job and V a version. The time of a requ
 <a name="admission"></a>
 
 ## INV-001–INV-005. Admission and passing results
+
+**INV-029 · 4 records after Begin.** For one marked nested member, probe Pause, Resume, Stop, Cancel, receipt of a verified transfer, admission on a miss a confirmed program result and late start evidence during reconciliation. Repeat requests even after a decision. Both a transfer and an executed result must reach the check once in separate branches. Neither can authorize the other. Stop and Cancel withdraw the reservation and Pause suspends it.
 
 **parallel-join · 6 records after Begin.** A and B are reserved. The options in order are Pause, Resume, Stop, Cancel, then Admit and a successful Finished for A, then for B.
 

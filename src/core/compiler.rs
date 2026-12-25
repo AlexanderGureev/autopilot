@@ -646,6 +646,10 @@ impl Catalog {
                 .into());
             }
 
+            if node.check && operation.reusable() {
+                return Err(format!("{id}: {} cannot use reuse for check", node.uses).into());
+            }
+
             if node.max_repairs.is_some() && (node.check || !external) {
                 return Err(format!("{id}: maxRepairs belongs to the producer").into());
             }
@@ -1303,13 +1307,18 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
             Contract::default(),
         ),
         Declaration::External {
+            reuse,
             description,
             argv,
             inputs,
             outputs,
         } => (
             description,
-            Operation::External { argv },
+            Operation::External {
+                argv,
+                reuse,
+                program_sha256: None,
+            },
             ports(inputs, outputs)?,
         ),
         Declaration::Approval { description } => (
@@ -1366,6 +1375,19 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
     };
 
     operation.argv().map_or(Ok(()), check_argv)?;
+    if let Operation::External {
+        reuse: true, argv, ..
+    } = &operation
+    {
+        let path = &argv[0];
+        if contract.inputs.is_empty() || contract.outputs.is_empty() {
+            return Err("reuse requires declared inputs and outputs".into());
+        }
+        if !path.contains('/') || path.starts_with('/') || path.split('/').any(|part| part == "..")
+        {
+            return Err("reuse requires a relative project program such as ./bin/resize".into());
+        }
+    }
 
     Ok(Definition {
         role: None,

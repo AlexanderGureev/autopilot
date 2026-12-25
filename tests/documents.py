@@ -318,6 +318,124 @@ data={from="read.nested"}
     assert result["status"] == "failed" and "nesting limit" in result["reason"]
 
 
+def montage(enabled):
+    import time
+    inbox = project_for(f"montage-{enabled}")
+    program = project / "edit"
+    program.write_text("""#!/usr/bin/perl
+use JSON::PP;
+local $/;
+my $req = decode_json(<STDIN>);
+open my $trace, ">>", "trace" or die $!;
+print $trace "$req->{nodeId}\\n";
+close $trace or die;
+my $inputs = $req->{inputs};
+my $files = $inputs->{clips} // [$inputs->{clip}];
+open my $out, ">", "$req->{artifactDir}/result" or die $!;
+for my $path (@$files) {
+    open my $file, "<", $path or die $!;
+    print $out uc(<$file>);
+}
+close $out or die;
+print encode_json({status=>"completed",message=>"ok",outputs=>{file=>"result"}});
+""")
+    program.chmod(0o755)
+    policy = "reuse=true" if enabled else ""
+    (project / "autopilot.toml").write_text(f"""version=2
+[operations."edit@1"]
+kind="external"
+argv=["./edit"]
+{policy}
+inputs.clip={{type="string",format="artifact"}}
+outputs.file={{type="string",format="artifact"}}
+[operations."join@1"]
+kind="external"
+argv=["./edit"]
+{policy}
+inputs.clips={{type="array",items={{type="string",format="artifact"}}}}
+outputs.file={{type="string",format="artifact"}}
+""")
+    (project / "workflows/montage.toml").write_text("""version=1
+inputs=["clips"]
+[[nodes]]
+id="edit"
+uses="edit@1"
+foreach={from="input.clips",as="clip"}
+[[nodes]]
+id="join"
+uses="join@1"
+inputs.clips={from="edit.file"}
+[outputs]
+movie={from="join.file"}
+""")
+    args = ("--workflow", "montage", "--input", 'clips=["inbox/a","inbox/b"]')
+    trace = project / "trace"
+    (inbox / "b").write_bytes(b"b" * 65536)
+    for i, count in enumerate([3, 0, 2] if enabled else [3, 3, 3]):
+        trace.write_text("")
+        clip = (b"a" if i < 2 else b"c") * 65536
+        (inbox / "a").write_bytes(clip)
+        start = time.monotonic()
+        report = ap("run", *args)
+        rid = report["runId"]
+        elapsed = time.monotonic() - start
+        calls = trace.read_text().splitlines()
+        assert len(calls) == count, calls
+        row, = ap("inspect", "1", "--run", rid)["data"]["artifacts"]
+        assert Path(row["path"]).read_bytes() == clip.upper() + b"B" * 65536
+        size = sum(f.stat().st_size for f in (state / rid / "artifacts").iterdir())
+        diagnostics = [r["event"]["diagnostics"] for r in report["data"]["history"]
+                       if r["event"]["type"] == "finished"]
+        copied = sum((state / rid / "artifacts" / digest).stat().st_size
+                     for d in diagnostics if d.get("reuse", {}).get("decision") == "reused"
+                     for digest in d["artifacts"].values())
+        assert copied == ([0, 262144, 65536] if enabled else [0, 0, 0])[i]
+        print("montage", enabled, i, calls, round(elapsed, 3), "stored", size, "transferred", copied)
+        details = ap("inspect", "--run", rid, "--attempt", "1:edit/1:1")["data"]
+        policy_view = details["diagnostics"].get("reuse")
+        if enabled:
+            if i:
+                assert policy_view == {"reason": "matched", "decision": "reused",
+                                       "runId": prior, "attemptId": "1:edit/1:1"}
+                assert "stdout" not in diagnostics[1] and "stderr" not in diagnostics[1]
+                assert "programStart" not in details and "stdout" not in details["diagnostics"]
+                assert details["exitCode"]["status"] == "notApplicable"
+            else:
+                assert policy_view["decision"] == "executed" and details["programStart"] == "confirmed"
+            text = subprocess.run([cli, "inspect", "--run", rid, "--attempt", "1:edit/1:1"],
+                                  cwd=project, env=env, check=True, capture_output=True, text=True).stdout
+            assert policy_view == diagnostics[1]["reuse"]
+            assert all(value in text for value in policy_view.values())
+        else:
+            assert policy_view is None
+        prior = rid
+
+    if not enabled:
+        return
+    config = project / "autopilot.toml"
+    on = config.read_text()
+    config.write_text(on.replace("reuse=true", "reuse=false"))
+    trace.write_text("")
+    ap("run", *args)
+    assert len(trace.read_text().splitlines()) == 3
+    config.write_text(on)
+    # The same name with new bytes is a new computation, even with a hit available.
+    program.write_text(program.read_text() + "\n# new program\n")
+    trace.write_text("")
+    ap("run", *args)
+    assert trace.read_text().splitlines() == ["edit/0", "edit/1", "join"]
+    rid = ap("add", *args)["runId"]
+    pinned = ap("plan")["data"]["definitions"]["edit@1"]["programSha256"]
+    program.write_text(program.read_text() + "\n# changed after add\n")
+    ap("add", *args)
+    assert ap("plan")["data"]["definitions"]["edit@1"]["programSha256"] == pinned
+    failed = ap("run", code=1)
+    assert "program changed" in str(failed)
+    data = ap("inspect", "--run", rid, "--attempt", "J1:J1/edit/0:1")["data"]
+    assert data["programStart"] == "notStarted" and "decision" not in data["diagnostics"]["reuse"]
+    assert not (state / rid / "work/J1-0/trace").exists()
+
+
 def binary_documents():
     inbox = project_for("bytes")
     example = examples / "documents"
@@ -520,6 +638,8 @@ with tempfile.TemporaryDirectory() as tmp:
     parallel_documents(True)
     for mode in ["unstarted", "inside", "outside"]:
         failed_document(mode)
+    montage(False)
+    montage(True)
     file_list()
     binary_documents()
     standard_directories()

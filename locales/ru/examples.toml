@@ -101,7 +101,13 @@ J3 отклонит повреждённый section.pdf даже при exit 0.
 
 [documents]
 purpose = "Файлы из inbox и сохраняемый выход document без Git и моделей"
-instructions = "Сохраните файлы с их путями. Нужен /usr/bin/perl с JSON::PP и File::Copy. Проверьте ap available и предпросмотр, затем выполните ap add --all и ap run. Программа читает копию документа относительно workspace, пишет result.bin в artifactDir и возвращает имя result.bin. Путь к принятому файлу и его SHA-256 покажет ap inspect J1. Скопируйте результат до clean. Для одного отчёта по списку выполните ap plan --workflow summary --input 'documents=[\"inbox/sample.txt\"]'. Пример ответов на три документа есть в ap get simulate --json."
+instructions = """
+Сохраните файлы с их путями. Нужен /usr/bin/perl с JSON::PP и File::Copy. Проверьте ap available и предпросмотр, затем выполните ap add --all и ap run. Программа читает копию документа относительно workspace, пишет result.bin в artifactDir и возвращает имя result.bin. Путь к принятому файлу и его SHA-256 покажет ap inspect J1. Скопируйте результат до clean. Для одного отчёта по списку выполните ap plan --workflow summary --input 'documents=["inbox/sample.txt"]'. Пример ответов на три документа есть в ap get simulate --json.
+Чтобы проверить reuse, выполните в новой копии следующие команды.
+  chmod +x bin/prepare
+  ap run --workflow send --input document=inbox/sample.txt
+  ap run --workflow send --input document=inbox/sample.txt
+prepare@1 может взять файл из истории. send@1 каждый раз дописывает его в outbox. Не ставьте reuse = true для обязательного действия."""
 
 [issues]
 purpose = "Задания от программы, которая читает трекер, без промежуточных файлов"

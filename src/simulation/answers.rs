@@ -177,6 +177,10 @@ pub(super) fn program(answers: &mut Answers, action: &Action) -> Option<(u64, Ev
         }
         Entry::Response { response, delay_ms } => {
             let mut diagnostics = diagnostics(delay_ms, 0, String::new());
+            if action.reuse.is_some() {
+                diagnostics.program_start = None;
+                diagnostics.exit_code = None;
+            }
             if action.assignment.provider().is_some() {
                 diagnostics.agent_fact = Some(crate::app::AgentFact::Response);
                 diagnostics.session = Some(
@@ -191,14 +195,10 @@ pub(super) fn program(answers: &mut Answers, action: &Action) -> Option<(u64, Ev
                 outcome: response,
                 diagnostics,
             };
-            protocol::capture(
-                &mut event,
-                protocol::artifact_ports(action),
-                |port, path| {
-                    crate::app::materials::relative_file(path)?;
-                    Ok(format!("preview:{attempt}:{port}"))
-                },
-            );
+            protocol::capture(&mut event, action.artifact_ports(), |port, path| {
+                crate::app::materials::relative_file(path)?;
+                Ok(format!("preview:{attempt}:{port}"))
+            });
             Some((delay_ms, event))
         }
         Entry::Decision { .. } => unreachable!(),

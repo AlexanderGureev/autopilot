@@ -354,6 +354,7 @@ fn guide() {
     let preview = dir.cli(&["simulate", "--workflow", "checks"], 3);
 
     assert_eq!(preview["data"]["plan"], plan["data"]);
+    assert!(!plan["data"].to_string().contains("reuse"));
     assert_eq!(preview["data"]["waitingFor"]["action"]["nodeId"], "format");
     assert_eq!(
         preview["data"]["state"]["nodes"]["test"]["status"],
@@ -1030,6 +1031,7 @@ fn examples() {
             _ => (),
         }
         if name == "documents" {
+            reuse(&dir, files["autopilot.toml"].as_str().unwrap());
             let items = dir.cli(&["available"], 0);
             assert_eq!(items["data"]["items"][0]["key"], "sample.txt");
             let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
@@ -4106,6 +4108,19 @@ elsif($args!~/diff|ls-files/){die $args}
     }
     dir.write(".git", "virtual checkout");
     dir.write("branch", "main");
+    dir.write("autopilot.toml", &format!("{project}\n[operations.'reuse@1']\nkind='external'\nargv=['./read']\nreuse=true\ninputs.x={{type='string'}}\noutputs.y={{type='string'}}"));
+    dir.write(
+        "workflows/reuse.toml",
+        "version=1\n[[nodes]]\nid='file'\nuses='reuse@1'\ninputs.x={value='abc'}",
+    );
+    let refusal = dir.cli(&["add", "--workflow", "reuse", "--dry-run"], 2);
+    let reason = refusal["error"]["message"].as_str().unwrap();
+    assert!(
+        reason.contains("reuse@1") && reason.contains("J1/file"),
+        "{reason}"
+    );
+    fs::remove_file(dir.root.path().join("workflows/reuse.toml")).unwrap();
+    dir.write("autopilot.toml", &project);
     dir.write(
         "workflows/fix.toml",
         r#"version = 1
@@ -4688,4 +4703,140 @@ id="audit""#)
     assert_eq!(frozen["data"]["plan"]["inputs"]["J5/topic"], "ok");
     dir.write("workflows/report.toml", &source);
     assert_eq!(dir.cli(&["plan"], 0), plan);
+}
+
+fn reuse(dir: &Sandbox, config: &str) {
+    let args = ["--workflow", "send", "--input", "document=inbox/sample.txt"];
+    let plan = [&["plan"][..], &args].concat();
+    let entry = dir.cli(&["get", "operations", "prepare@1"], 0);
+    assert_eq!(entry["data"]["reuse"], true);
+    let schemas = dir.cli(&["get", "plan"], 0);
+    validate(
+        &schemas["data"]["schemas"]["project"],
+        &toml::from_str(config).unwrap(),
+    );
+    let file = dir.root.path().join("bin/prepare");
+    dir.cli(&plan, 2);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&file, dir.root.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("bin", dir.root.path().join("linked")).unwrap();
+    for program in [
+        "prepare",
+        "../prepare",
+        "bin/../bin/prepare",
+        "/usr/bin/perl",
+        "./link",
+        "linked/prepare",
+    ] {
+        dir.write("autopilot.toml", &config.replace("./bin/prepare", program));
+        assert_eq!(dir.cli(&plan, 2)["error"]["code"], "invalid_project");
+    }
+    for bad in [
+        config.replace("reuse = true", "reuse = 1"),
+        config.replace(
+            "inputs.document = { type = \"string\", format = \"artifact\" }",
+            "",
+        ),
+        config.replace(
+            "outputs.ready = { type = \"string\", format = \"artifact\" }",
+            "",
+        ),
+    ] {
+        dir.write("autopilot.toml", &bad);
+        dir.cli(&["get", "operations"], 2);
+    }
+    for kind in ["command", "approval", "agent", "workflow"] {
+        let extra = match kind {
+            "command" => "argv=['tool']",
+            "agent" => "executor='codex'\ninstruction='Read'",
+            "workflow" => "workflow='send'",
+            _ => "",
+        };
+        dir.write(
+            "autopilot.toml",
+            &format!("{config}\n[operations.'other@1']\nkind='{kind}'\n{extra}\nreuse=true"),
+        );
+        let error = dir.cli(&plan, 2);
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reuse"),
+            "{error}"
+        );
+    }
+    dir.write("autopilot.toml", config);
+    let graph = include_str!("../examples/documents/workflows/send.toml");
+    dir.write(
+        "workflows/send.toml",
+        &graph.replace("id = \"prepare\"", "id = \"prepare\"\ncheck = true"),
+    );
+    let refusal = dir.cli(&plan, 2);
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("prepare@1")
+    );
+    dir.write("workflows/send.toml", graph);
+    let direct = dir.cli(&plan, 0);
+    validate(&schemas["data"]["resultSchema"], &direct);
+    let definition = &direct["data"]["definitions"]["prepare@1"];
+    assert_eq!(definition["reuse"], true);
+    assert_eq!(definition["programSha256"].as_str().unwrap().len(), 64);
+    assert!(
+        direct["data"]["definitions"]["send@1"]
+            .get("reuse")
+            .is_none()
+    );
+    for mode in [vec!["plan"], vec!["plan", "--graph"]] {
+        let text = dir.start(&[&mode[..], &args].concat()).wait(0);
+        assert!(
+            text.contains("reuse = true")
+                && text.contains(definition["programSha256"].as_str().unwrap())
+        );
+    }
+    let add = dir.cli(&[&["add", "--dry-run"][..], &args].concat(), 0);
+    assert_eq!(&add["data"]["plan"]["definitions"]["prepare@1"], definition);
+
+    let answers = json!({"format":1,"nodes":{
+        "prepare":[{"response":{"status":"completed","message":"ok","outputs":{"ready":"ready.txt"}}}],
+        "send":[{"response":{"status":"completed","message":"sent"}}]
+    }});
+    dir.write("answers.json", &answers.to_string());
+    let result = dir.cli(
+        &[&["simulate", "--answers", "answers.json"][..], &args].concat(),
+        0,
+    );
+    validate(
+        &dir.cli(&["get", "simulate"], 0)["data"]["resultSchema"],
+        &result,
+    );
+    let history = result["data"]["history"].as_array().unwrap();
+    let event = history
+        .iter()
+        .map(|r| &r["event"])
+        .find(|e| e["type"] == "finished")
+        .unwrap();
+    assert_eq!(
+        event["diagnostics"]["reuse"],
+        json!({"reason":"unconfirmed"})
+    );
+    assert!(event["diagnostics"].get("programStart").is_none());
+    assert!(
+        history
+            .iter()
+            .any(|r| r["event"]["type"] == "admit" && r["event"]["attemptId"] == "1:send:1")
+    );
+    assert!(!dir.root.path().join("outbox").exists());
+
+    dir.write(
+        "autopilot.toml",
+        &config.replace("reuse = true", "reuse = false"),
+    );
+    fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    let off = dir.cli(&plan, 0);
+    let definition = &off["data"]["definitions"]["prepare@1"];
+    assert!(definition.get("reuse").is_none() && definition.get("programSha256").is_none());
+    dir.write("autopilot.toml", config);
 }

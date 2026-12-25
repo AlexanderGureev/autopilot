@@ -325,7 +325,18 @@ fn acquire_at(
     let access_path = state.join(format!("{id}.access"));
     let lock = open_access(&access_path, creating)?;
     lock.try_lock_shared().map_err(error)?;
+    locked(address, creating, previous, dir, lock)
+}
 
+fn locked(
+    address: Address,
+    creating: bool,
+    previous: Option<String>,
+    dir: PathBuf,
+    lock: File,
+) -> Result<Binding, Message> {
+    let state = directory()?;
+    let access_path = state.join(format!("{}.access", address.id));
     if creating && let Err(e) = DirBuilder::new().mode(0o700).create(&dir) {
         let _ = fs::remove_file(&access_path);
         return Err(error(e));
@@ -647,7 +658,11 @@ impl Database {
 
     pub fn load(&self, id: &str) -> Result<Session, Message> {
         let db = self.connection.as_ref().ok_or("unknown run")?;
-        let binding = bound(&self.binding, id)?;
+        Self::load_locked(db, bound(&self.binding, id)?)
+    }
+
+    fn load_locked(db: &Connection, binding: &Binding) -> Result<Session, Message> {
+        let id = &binding.address.id;
         let tx = db.unchecked_transaction().map_err(error)?;
         let entry = binding.entry(&tx)?;
         let text: String = tx
@@ -698,6 +713,11 @@ impl Database {
         }
         let mut active = &session.plan;
         for record in &mut records {
+            if let crate::app::Event::Begin { run_id } = &record.data.event
+                && run_id != id
+            {
+                return Err(error("history belongs to another run"));
+            }
             active = record
                 .data
                 .restore(active, &store, std::mem::take(&mut record.references))?;
@@ -744,7 +764,74 @@ struct Stored<T> {
     references: Map<String>,
 }
 
+impl Database {
+    fn reuse(
+        current: &Address,
+        target: &Path,
+        contract: &crate::app::Contract,
+        action: &crate::app::Action,
+    ) -> Result<Option<crate::app::Event>, Message> {
+        let reader = Self::open(Use::Read)?;
+        let db = reader.connection.as_ref().ok_or("no runs")?;
+        let state = directory()?;
+        for entry in entries(db, None)? {
+            let address = &entry.address;
+            if !entry.closed
+                || address.id == current.id
+                || address.workspace != current.workspace
+                || address.build != current.build
+                || matches!(address.scope, Scope::Git(_))
+            {
+                continue;
+            }
+            // The snapshot may outlive clean. A missing lock with a surviving
+            // row is damage. An exclusive owner is withdrawing this source.
+            let key = &address.id;
+            let access = match open_access(&state.join(format!("{key}.access")), false) {
+                Ok(access) => access,
+                Err(_) if entries(db, Some(key))?.is_empty() => continue,
+                Err(e) => return Err(e),
+            };
+            match access.try_lock_shared() {
+                Ok(()) => (),
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(e) => return Err(error(e)),
+            }
+            let Some(saved) = entries(db, Some(key))?.pop() else {
+                continue;
+            };
+            if saved != entry {
+                return Err(error("source revision changed"));
+            }
+            let source = locked(address.clone(), false, None, state.join(key), access)?;
+            // Replay releases SQLite before material verification and copying.
+            let session = Self::load_locked(db, &source)?;
+            if let Some(event) = session
+                .transfer(key, &source.dir, target, contract, action)
+                .map_err(|e| error(format!("{key}: {e}")))?
+            {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl Storage for Database {
+    fn lookup(
+        &self,
+        id: &str,
+        contract: &crate::app::Contract,
+    ) -> Result<Option<crate::app::Lookup>, Message> {
+        let binding = bound(&self.binding, id)?;
+        let current = binding.address.clone();
+        let target = binding.dir.clone();
+        let contract = contract.clone();
+        Ok(Some(Box::new(move |action| {
+            Self::reuse(&current, &target, &contract, action)
+        })))
+    }
+
     fn read(&self, id: &str) -> Result<Session, Message> {
         self.load(id)
     }

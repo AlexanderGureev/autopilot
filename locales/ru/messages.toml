@@ -76,6 +76,8 @@
 "From diagnostics, without a receipt time" = "Из диагностики, без времени приёма"
 "The receipt time could not be confirmed" = "Не удалось подтвердить время приёма"
 "The current agent operation is not confirmed" = "Нет подтверждения текущей операции агента"
+"reuse = true allows skipping this call for identical declared inputs. Marking a side effect can skip a required action. Use reuse = false in a new run to force computation." = "При reuse = true вызов с теми же объявленными входами можно пропустить. Пометка программы с побочным эффектом может пропустить нужное действие. Чтобы пересчитать, задайте reuse = false и начните новый запуск."
+"Reused outputs have no program streams" = "При переносе результатов у программы нет потоков вывода"
 "Git has no output stream" = "У Git нет потока вывода"
 "The overall order is unknown" = "Общий порядок неизвестен"
 "The driver is gone, reconciliation is needed" = "Ведущий процесс отсутствует, нужна сверка"

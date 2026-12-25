@@ -104,18 +104,9 @@ pub(crate) fn artifact_dir(run: &str, action: &Action) -> Option<String> {
     if action.work.is_some() {
         return None;
     }
-    artifact_ports(action).next()?;
+    action.artifact_ports().next()?;
     let key = super::receipt::key(&format!("{run}/{}", action.attempt_id));
     Some(format!(".autopilot-artifacts-{key}"))
-}
-
-pub(crate) fn artifact_ports(action: &Action) -> impl Iterator<Item = &String> {
-    action
-        .assignment
-        .outputs
-        .iter()
-        .filter(|(_, schema)| schema["format"] == "artifact")
-        .map(|(port, _)| port)
 }
 
 // Only publish revisions after every file has been captured. The engine

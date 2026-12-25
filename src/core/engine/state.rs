@@ -257,6 +257,9 @@ impl Receipt {
         }
 
         self.diagnostics.irreversible_effect = irreversible;
+        if diagnostics.program_start == start && diagnostics.reuse.is_some() {
+            self.diagnostics.reuse.clone_from(&diagnostics.reuse);
+        }
         self.diagnostics.program_start = start;
         self.diagnostics.group_stopped = stopped;
         Ok(())
@@ -314,10 +317,9 @@ impl Attempt {
 
     pub fn released(&self) -> bool {
         self.action.assignment.git()
-            || self
-                .receipt
-                .as_ref()
-                .is_some_and(|r| r.diagnostics.group_stopped == Some(true))
+            || self.receipt.as_ref().is_some_and(|r| {
+                r.diagnostics.group_stopped == Some(true) || r.diagnostics.transferred()
+            })
             || matches!(
                 self.site.as_ref().map(|s| &s.launch),
                 Some(Launch::Unavailable { .. })

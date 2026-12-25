@@ -297,7 +297,15 @@ fn header(locale: &Locale, plan: &Plan) -> String {
 pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
     match operation {
         Operation::Command { argv } => command_line(argv),
-        Operation::External { argv } => format!("external  {}", command_line(argv)),
+        Operation::External {
+            argv,
+            program_sha256: Some(hash),
+            ..
+        } => format!(
+            "external  {}  ·  reuse = true  ·  programSha256 = {hash}",
+            command_line(argv)
+        ),
+        Operation::External { argv, .. } => format!("external  {}", command_line(argv)),
         Operation::Approval => tr!(locale, "the owner approves a version"),
         Operation::Workflow { workflow } => tr!(locale, "workflow {name}", name = workflow),
         Operation::Local => tr!(locale, "local"),

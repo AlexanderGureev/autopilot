@@ -62,7 +62,7 @@ impl Transcript {
                 expanded: self.expanded,
                 ..Default::default()
             };
-            if !matches!(attempt.source, Source::Git) {
+            if !matches!(attempt.source, Source::Git) && !attempt.transferred() {
                 self.feed = Feed::open(run, attempt, open);
             }
         }
@@ -116,6 +116,12 @@ impl Transcript {
     }
 
     fn output(&mut self, locale: &Locale, c: Canvas, attempt: &Attempt, live: bool) {
+        if attempt.before_program() {
+            if !attempt.active {
+                self.feed = Feed::default();
+            }
+            return;
+        }
         let done = attempt.output_done(live);
         self.feed.poll(done);
         let live = !done && self.feed.error.is_none();
@@ -539,11 +545,12 @@ impl Transcript {
             self.select(&step, index, frame.run(), open);
             let a = &step.attempts[index];
             // Git has no feed of its own, only a result.
-            let compact = match a.source {
-                Source::Agent(_) => !self.expanded,
-                Source::Git => true,
-                Source::Command(_) | Source::External(_) => false,
-            };
+            let compact = a.transferred()
+                || match a.source {
+                    Source::Agent(_) => !self.expanded,
+                    Source::Git => true,
+                    Source::Command(_) | Source::External(_) => false,
+                };
             self.output(locale, c, a, frame.live);
             start = a.start;
             let count = step.attempts.len();
@@ -576,6 +583,9 @@ impl Transcript {
             let turn = step.attempts[..=index].iter().filter(own).count();
             let repeated = turns > 1 && own(&a);
             let mut facts = vec![actor(locale, a)];
+            if let Some(policy) = a.reuse() {
+                facts.push(format!("reuse {}", serde_json::json!(policy)));
+            }
             if repeated {
                 facts.push(tr!(locale, "attempt {turn} of {turns}", turn, turns));
             }
@@ -651,6 +661,7 @@ impl Transcript {
                 && self.feed.partial.is_empty()
                 && a.active
                 && !matches!(a.source, Source::Git)
+                && !a.before_program()
             {
                 tail.push(Item::Text(MUTED, tr!(locale, "Waiting for output…")));
             }

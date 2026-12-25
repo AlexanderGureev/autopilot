@@ -129,7 +129,7 @@ impl<'a> Source<'a> {
         match &action.assignment.operation {
             Operation::Local => Self::Git,
             Operation::Command { argv } => Self::Command(argv),
-            Operation::External { argv } => Self::External(argv),
+            Operation::External { argv, .. } => Self::External(argv),
             Operation::Agent { executor, .. } => Self::Agent(executor),
             _ => unreachable!("only executable operations issue actions"),
         }
@@ -152,6 +152,24 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
+    pub fn reuse(&self) -> Option<&crate::core::Reuse> {
+        self.result
+            .and_then(|r| r.diagnostics.reuse.as_ref())
+            .or(self.action.reuse.as_ref())
+    }
+
+    pub fn before_program(&self) -> bool {
+        self.action.reuse.is_some()
+            && !matches!(
+                self.site.map(|s| &s.launch),
+                Some(super::Launch::Program { .. })
+            )
+    }
+
+    pub fn transferred(&self) -> bool {
+        self.result.is_some_and(|r| r.diagnostics.transferred())
+    }
+
     pub fn end(&self) -> Option<u64> {
         if self.active {
             None

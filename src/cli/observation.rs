@@ -194,7 +194,7 @@ fn observed<T: serde::Serialize>(locale: &Locale, v: &Observed<T>) -> String {
 fn executor(locale: &Locale, v: &Executor) -> String {
     match v {
         Executor::Git { .. } | Executor::Operation(Operation::Local) => "git".into(),
-        Executor::Operation(Operation::Command { argv } | Operation::External { argv }) => {
+        Executor::Operation(Operation::Command { argv } | Operation::External { argv, .. }) => {
             command_line(argv)
         }
         Executor::Operation(Operation::Agent { executor, .. }) => executor.clone(),
@@ -1267,6 +1267,7 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
                 writeln!(text, "{}", candidate(locale, v, usize::MAX, true)).unwrap();
             }
             macro_rules! fields {($($key:literal=>$v:expr),*)=>{$(if let Some(v)=&$v{writeln!(text,"{}  {}",$key,serde_json::json!(v)).unwrap();})*};}
+            fields!("reuse"=>d.diagnostics.as_ref().and_then(|v| v.facts.reuse.as_ref()));
             fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"retry"=>d.retry,"retryCause"=>d.retry_cause,"retryBlock"=>d.retry_block,"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
             if let Executor::Operation(Operation::Agent { task, .. }) = &d.executor {
                 writeln!(text, "{}", serde_json::json!(task)).unwrap();
@@ -1362,6 +1363,9 @@ pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
             ..
         } => {
             write!(text, "{kind}  {attempt_id}  {}", outcome.label()).unwrap();
+            if let Some(policy) = &diagnostics.facts.reuse {
+                write!(text, "  reuse={}", serde_json::json!(policy)).unwrap();
+            }
             if let Some(start) = diagnostics.facts.program_start {
                 write!(text, "  programStart={}", serde_json::json!(start)).unwrap();
             }
@@ -1394,8 +1398,11 @@ pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
         }
         PublicEvent::Full(e) => text.push_str(e.label()),
     }
-    for (action, id, limit, origin) in r.actions() {
+    for (action, id, limit, origin, policy) in r.actions() {
         write!(text, "  {action} {id}").unwrap();
+        if let Some(policy) = policy {
+            write!(text, "  reuse={}", serde_json::json!(policy)).unwrap();
+        }
         if let Some(ms) = limit {
             write!(text, "  timeout={}", duration(locale, ms)).unwrap();
         }

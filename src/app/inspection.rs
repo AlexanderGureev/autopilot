@@ -283,6 +283,8 @@ pub(crate) struct DiagnosticView {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiagnosticFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<crate::core::Reuse>,
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
     pub directory: Option<String>,
@@ -321,6 +323,7 @@ impl DiagnosticView {
 impl From<&super::Diagnostics> for DiagnosticFacts {
     fn from(d: &super::Diagnostics) -> Self {
         Self {
+            reuse: d.reuse.clone(),
             duration_ms: d.duration_ms,
             exit_code: d.exit_code,
             directory: d.directory.clone(),
@@ -350,8 +353,8 @@ impl Attempt<'_> {
     fn diagnostics(&self, result: super::steps::Completion) -> DiagnosticView {
         DiagnosticView::new(
             result.diagnostics,
-            true,
-            !matches!(self.source, Source::Agent(_)),
+            !self.transferred(),
+            !self.transferred() && !matches!(self.source, Source::Agent(_)),
         )
     }
 }
@@ -695,7 +698,9 @@ impl Session {
             _ => Observed::Missing(Missing::NotApplicable),
         };
         let exit_code = match a.result {
-            _ if matches!(a.source, Source::Git) => Observed::Missing(Missing::NotApplicable),
+            _ if matches!(a.source, Source::Git) || a.transferred() => {
+                Observed::Missing(Missing::NotApplicable)
+            }
             Some(r) => r
                 .diagnostics
                 .exit_code
@@ -749,7 +754,18 @@ impl Session {
             decision,
             exit_code,
             recorded_at: a.result.map(|r| r.record.time),
-            diagnostics: a.result.map(|r| a.diagnostics(r)),
+            diagnostics: a.result.map(|r| a.diagnostics(r)).or_else(|| {
+                a.reuse().map(|policy| {
+                    DiagnosticView::new(
+                        &super::Diagnostics {
+                            reuse: Some(policy.clone()),
+                            ..Default::default()
+                        },
+                        false,
+                        false,
+                    )
+                })
+            }),
             problem: a.problem(None),
             activity: None,
             advice: self.advise(run, live, issue, None),

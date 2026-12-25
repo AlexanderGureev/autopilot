@@ -129,7 +129,11 @@ impl Runtime for Simulation {
         plan: &Plan,
         action: &crate::app::Action,
         _: Option<&str>,
+        lookup: Option<crate::app::Lookup>,
     ) -> Result<Option<crate::app::Site>, Message> {
+        if lookup.is_some() {
+            return Err("simulation cannot read history".into());
+        }
         let mut place = site(plan, action);
         if let crate::app::Launch::Program { program, .. } = &mut place.launch
             && let Some(path) = self.programs.get(program)

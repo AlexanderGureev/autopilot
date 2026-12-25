@@ -353,6 +353,14 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ap("get", "examples")["data"]:
         if name not in {"feature", "developer", "research", "drawings", "generate"}:
             unpack(name)
+            if name == "documents" and not installed_home:
+                # A skipped preparation still requires each real delivery.
+                args = ("run", "--workflow", "send", "--input", "document=inbox/sample.txt")
+                first = ap(*args)["runId"]
+                second = ap(*args)["runId"]
+                step = ap("inspect", "--run", second, "--attempt", "1:prepare:1")["data"]
+                assert step["diagnostics"]["reuse"]["runId"] == first
+                assert (project / "outbox").read_bytes() == 2 * (project / "inbox/sample.txt").read_bytes()
     feature()
     research()
     drawings()

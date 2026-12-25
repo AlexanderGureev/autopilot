@@ -11,7 +11,7 @@ use super::{
 use schemars::SchemaGenerator;
 use serde_json::{Value, json};
 
-// Only the public plan omits absent options. Storage and queue confirmations
+// Public views omit absent options and inapplicable streams. Storage and queue confirmations
 // use the original serialization, including explicit nulls.
 pub(crate) fn compact_plans(command: &str, data: &mut Value) {
     fn compact_step(step: &mut Value) {
@@ -30,6 +30,16 @@ pub(crate) fn compact_plans(command: &str, data: &mut Value) {
     }
 
     fn revision(record: &mut Value) {
+        if let Some(diagnostics) = record
+            .pointer_mut("/event/diagnostics")
+            .and_then(Value::as_object_mut)
+            && diagnostics
+                .get("reuse")
+                .is_some_and(|r| r["decision"] == "reused")
+        {
+            diagnostics.remove("stdout");
+            diagnostics.remove("stderr");
+        }
         if let Some(plan) = record.pointer_mut("/event/plan") {
             compact(plan);
         }

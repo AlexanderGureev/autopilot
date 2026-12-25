@@ -1,5 +1,6 @@
 use super::{
-    Action, Diagnostics, Event, Launch, Outcome, Plan, Poll, Recovery, Runtime, Site, Work, runs,
+    Action, Diagnostics, Event, Launch, Outcome, Plan, Poll, Preparation, Recovery, Runtime, Site,
+    Work, runs,
 };
 use crate::message::Message;
 use std::sync::Arc;
@@ -73,17 +74,17 @@ pub(crate) struct Environment<R, G> {
     root: std::path::PathBuf,
     git: G,
     queue: Option<Arc<super::Queue>>,
-    worker: GitWorker,
+    worker: Workers,
 }
 
-type GitJob = JoinHandle<Result<Poll, Message>>;
+type JobHandle = JoinHandle<Result<Poll, Message>>;
 
 #[derive(Default)]
-struct GitWorker {
+struct Workers {
     // A blocked checkout must not prevent starting a program in another
-    // worktree. Only one read-only lookup and one action can be in flight.
-    locating: Option<GitJob>,
-    working: Option<GitJob>,
+    // worktree. Share the preparation slot with local material transfers.
+    locating: Option<JobHandle>,
+    working: Option<JobHandle>,
 }
 
 impl<R, G> Environment<R, G> {
@@ -93,7 +94,7 @@ impl<R, G> Environment<R, G> {
             root,
             git,
             queue: None,
-            worker: GitWorker::default(),
+            worker: Workers::default(),
         }
     }
 }
@@ -186,6 +187,7 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         plan: &Plan,
         action: &Action,
         previous: Option<&str>,
+        lookup: Option<super::Lookup>,
     ) -> Result<Option<Site>, Message> {
         if action.work.is_some() {
             let program = action
@@ -196,7 +198,9 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
             let lookup = self.spawn_git(plan, action, move |git, root, queue, action| {
                 Ok(Poll::Prepared {
                     attempt_id: action.attempt_id.clone(),
-                    site: git_site(git, root, queue, action, handed, program),
+                    result: git_site(git, root, queue, action, handed, program)
+                        .map(Preparation::Launch)
+                        .map_err(super::Error::Runtime),
                 })
             })?;
             self.worker.locating = Some(lookup);
@@ -217,11 +221,38 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
             self.processes.program(key)
         })
         .unwrap_or_else(|message| Launch::Unavailable { message });
-        Ok(Some(Site { workspace, launch }))
+        let mut site = Site { workspace, launch };
+        if let Some(lookup) = lookup
+            && matches!(site.launch, Launch::Program { .. })
+        {
+            // Keep polling already admitted programs, including their timeouts,
+            // while the lookup holds shared access to another run.
+            let action = action.clone();
+            let root = plan.workspace.clone();
+            self.worker.locating = Some(std::thread::Builder::new().spawn(move || {
+                let result = lookup(&action)
+                    .map(|event| {
+                        if let Some(event) = event {
+                            match action.assignment.verify_program(&root) {
+                                Ok(()) => return Preparation::Copied(Box::new(event)),
+                                Err(message) => site.launch = Launch::Unavailable { message },
+                            }
+                        }
+                        Preparation::Launch(site)
+                    })
+                    .map_err(super::Error::Storage);
+                Ok(Poll::Prepared {
+                    attempt_id: action.attempt_id,
+                    result,
+                })
+            })?);
+            return Ok(None);
+        }
+        Ok(Some(site))
     }
 
     fn available(&self, action: &Action) -> bool {
-        action.work.is_none()
+        action.work.is_none() && !action.can_reuse()
             || self.worker.locating.is_none()
                 && (!action.assignment.git() || self.worker.working.is_none())
     }
@@ -254,7 +285,7 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
     }
 
     fn wait(&mut self, limit: Duration, monitor: super::Monitor) -> Result<(), Message> {
-        // A Git worker can finish after its last child has exited.
+        // A worker can finish after its last child has exited.
         let limit = if self.working() {
             limit.min(Duration::from_millis(20))
         } else {
@@ -272,7 +303,7 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
                         .take()
                         .unwrap()
                         .join()
-                        .map_err(|_| "Git worker panicked")?;
+                        .map_err(|_| "background worker panicked")?;
                 }
             }
         }
@@ -280,14 +311,14 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
     }
 }
 
-impl Drop for GitWorker {
+impl Drop for Workers {
     fn drop(&mut self) {
         for worker in [self.locating.take(), self.working.take()]
             .into_iter()
             .flatten()
         {
             if worker.join().is_err() {
-                super::diagnostic(format_args!("Git worker panicked"));
+                super::diagnostic(format_args!("background worker panicked"));
             }
         }
     }
@@ -436,7 +467,7 @@ impl<R, G: Workspace> Environment<R, G> {
         plan: &Plan,
         action: &Action,
         task: impl FnOnce(&G, &str, &super::Queue, &Action) -> Result<Poll, Message> + Send + 'static,
-    ) -> Result<GitJob, Message> {
+    ) -> Result<JobHandle, Message> {
         // Share one immutable queue across phases of the same revision.
         let queue = plan.queue.as_ref().unwrap();
         if self
@@ -470,7 +501,17 @@ impl<R: Programs, G: Workspace> Recovery for Environment<R, G> {
         retry: bool,
     ) -> Result<Option<Event>, Message> {
         if !action.assignment.git() {
-            return Ok(self.processes.reconcile(action, site)?);
+            let mut result = self.processes.reconcile(action, site)?;
+            if let Some(Event::Reconciled {
+                outcome,
+                diagnostics,
+                ..
+            }) = &mut result
+                && let Some(pin) = runs::PinnedProgram::new(&plan.workspace, &action.assignment)
+            {
+                runs::PreparedTools::Pinned(pin).check(outcome, diagnostics);
+            }
+            return Ok(result);
         }
 
         // At takeover there are no live programs owned by this driver.

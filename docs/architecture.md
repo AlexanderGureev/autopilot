@@ -63,7 +63,7 @@ CLI/TUI             → locale → message
 | Scheduler | Ready steps and reasons for waiting | `core/scheduler.rs` |
 | Engine | All transitions, reservations, attempts and questions | `core/engine.rs`, `core/engine/` |
 | Development process | The catalogue, the delivery chain and the proposal of the next action | `development.rs`, `development/`, `contract.rs` |
-| Runtime | Actions, processes, worktrees, materials and receipts | `app/work.rs`, `process.rs`, `git.rs`, `app/materials.rs`, `app/receipt.rs` |
+| Runtime | Actions, processes, worktrees, materials and receipts | `app/work.rs`, `process.rs`, `git.rs`, `app/materials.rs`, `app/reuse.rs`, `app/receipt.rs` |
 | Storage | Atomic writes, versions and integrity | `storage.rs`, `storage/` |
 | Views | The summary, attempts, deliveries, reply schemas | `app/view.rs`, `app/inspection.rs`, `app/delivery.rs`, `app/schema.rs` |
 
@@ -106,6 +106,8 @@ The boundary of an external action is the `admit` record. An early approval in p
 ## The contract of an attempt
 
 `actions` holds the executor, the version of the inputs, the instruction, the outputs and the session. `admit.site` fixes the place of execution and the chosen program. The runtime owns the process groups and the pipes. The evidence that the main program started, the outcome and the stop of the groups are written separately.
+
+A fresh local external reservation with [reuse enabled](guide.md#reusing-a-file) can instead receive a verified `finished` fact before admission. The existing preparation worker keeps the driver free to poll programs and their deadlines. Storage takes shared access to a closed source in creation order (newest first), replays its records and releases SQLite before copying. The application compares the contract and the actual inputs, checks the final accepted versions and verifies the copies. The engine accepts all ports at the current revision in one decision. Concurrent withdrawal, pause or admission prevents this write. A crash leaves either a reservation without a program start or a committed result that replays without the source.
 
 For direct runs and local jobs the runtime reserves a fresh `artifactDir` under the workspace for each attempt with file outputs. The request names the directory. The journal keeps the returned relative names and the hashes of the saved files. After the group stops and the receipt is published, the runtime removes the directory without following links. If removal fails, recovery finishes it before handing the receipt to the engine. Git worktrees keep their own output and release rules.
 

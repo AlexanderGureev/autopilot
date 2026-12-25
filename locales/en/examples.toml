@@ -101,7 +101,13 @@ The generation of J3 changes, its workflow and its dependency on J1 stay. Copy t
 
 [documents]
 purpose = "Files from inbox and a saved output document, without Git or models"
-instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. The program reads its input copy relative to workspace, writes result.bin under artifactDir and returns the name result.bin. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean. For one report from a list, run ap plan --workflow summary --input 'documents=[\"inbox/sample.txt\"]'. See the summary example in ap get simulate --json for three entries."
+instructions = """
+Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. The program reads its input copy relative to workspace, writes result.bin under artifactDir and returns the name result.bin. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean. For one report from a list, run ap plan --workflow summary --input 'documents=["inbox/sample.txt"]'. See the summary example in ap get simulate --json for three entries.
+To try reuse in a fresh directory, run the following commands.
+  chmod +x bin/prepare
+  ap run --workflow send --input document=inbox/sample.txt
+  ap run --workflow send --input document=inbox/sample.txt
+prepare@1 can reuse its file. send@1 appends to outbox every time. Never mark a required side effect with reuse = true."""
 
 [issues]
 purpose = "Assignments from a program that reads a tracker, without files in between"

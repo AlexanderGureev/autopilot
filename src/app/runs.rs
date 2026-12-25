@@ -17,6 +17,29 @@ pub(crate) enum Scope {
 }
 
 impl Plan {
+    pub(super) fn pin_programs(&mut self) -> Result<(), Error> {
+        for (name, definition) in &mut self.definitions {
+            if let super::Operation::External {
+                reuse: true,
+                argv,
+                program_sha256: digest @ None,
+            } = &mut definition.operation
+            {
+                let version = program_version(&self.workspace, name, &argv[0]).map_err(|why| {
+                    let id = self
+                        .nodes
+                        .iter()
+                        .find(|(_, step)| step.uses == *name)
+                        .unwrap()
+                        .0;
+                    Error::project(format!("{id}: {name} reuse: {why}").into())
+                })?;
+                *digest = Some(version);
+            }
+        }
+        Ok(())
+    }
+
     // Preview and tool discovery must use the same assignment as Engine.
     pub(crate) fn assignment(&self, id: &str, phase: Option<super::Phase>) -> super::Assignment {
         (Session::PROCESS.assignment)(self, id, phase)
@@ -320,11 +343,57 @@ pub(super) fn launch(
 ) -> Result<super::Launch, String> {
     let a = &action.assignment;
     let program = program(a, &provider)?;
+    a.verify_program(workspace)?;
 
     Ok(super::Launch::Program {
         program: executable(workspace, &a.uses, program)?,
         identity,
     })
+}
+
+fn program_version(root: &str, uses: &str, path: &str) -> Result<String, String> {
+    let (hash, _) = super::materials::snapshot(std::path::Path::new(root), path, std::io::sink())
+        .map_err(|e| format!("{path}: {e}"))?;
+    executable(root, uses, path)?;
+    Ok(hash)
+}
+
+impl super::Assignment {
+    pub(super) fn verify_program(&self, workspace: &str) -> Result<(), String> {
+        if let Some(pin) = PinnedProgram::new(workspace, self) {
+            pin.verify()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct PinnedProgram {
+    root: String,
+    path: String,
+    uses: String,
+    hash: String,
+}
+
+impl PinnedProgram {
+    pub fn new(root: &str, a: &super::Assignment) -> Option<Self> {
+        Some(Self {
+            hash: a.operation.pin()?.into(),
+            root: root.into(),
+            uses: a.uses.clone(),
+            path: a.operation.argv().unwrap()[0].clone(),
+        })
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        let actual = program_version(&self.root, &self.uses, &self.path)?;
+        if actual != self.hash {
+            return Err(format!(
+                "{}: program changed in this run (expected {}, found {actual})",
+                self.uses, self.hash
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn relative(program: &str) -> bool {
@@ -362,7 +431,7 @@ pub(crate) fn preflight(
             }
 
             let program = program(&action, &provider)?;
-            if git && relative(program) {
+            if action.operation.reusable() || git && relative(program) {
                 continue;
             }
             executable(&plan.workspace, &action.uses, program)?;
@@ -371,9 +440,12 @@ pub(crate) fn preflight(
     Ok(())
 }
 
-pub(crate) struct PreparedTools {
-    workspace: String,
-    programs: super::Map<String>,
+pub(crate) enum PreparedTools {
+    Git {
+        workspace: String,
+        programs: super::Map<String>,
+    },
+    Pinned(PinnedProgram),
 }
 
 impl PreparedTools {
@@ -383,6 +455,9 @@ impl PreparedTools {
         workspace: String,
     ) -> Option<Self> {
         use super::Phase;
+        if let Some(pin) = PinnedProgram::new(&plan.workspace, &action.assignment) {
+            return Some(Self::Pinned(pin));
+        }
         let work = action.work.as_ref()?;
         let queue = plan.queue.as_ref()?;
         let job = plan.job(&action.node_id);
@@ -424,7 +499,7 @@ impl PreparedTools {
             _ => return None,
         }
 
-        (!programs.is_empty()).then_some(Self {
+        (!programs.is_empty()).then_some(Self::Git {
             workspace,
             programs,
         })
@@ -435,8 +510,21 @@ impl PreparedTools {
             return;
         }
 
-        for (uses, program) in self.programs {
-            if let Err(message) = executable(&self.workspace, &uses, &program) {
+        let (workspace, programs) = match self {
+            Self::Pinned(pin) => {
+                if let Err(message) = pin.verify() {
+                    diagnostics.artifacts.clear();
+                    *outcome = super::Outcome::Failed { message };
+                }
+                return;
+            }
+            Self::Git {
+                workspace,
+                programs,
+            } => (workspace, programs),
+        };
+        for (uses, program) in programs {
+            if let Err(message) = executable(&workspace, &uses, &program) {
                 diagnostics.missing_tool = Some(program);
                 *outcome = super::Outcome::Failed {
                     message: format!("missing_tool after prepare: {message}"),

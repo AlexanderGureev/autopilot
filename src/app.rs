@@ -14,6 +14,7 @@ pub(crate) mod protocol;
 pub(crate) mod queue;
 pub(crate) mod reading;
 pub(crate) mod receipt;
+mod reuse;
 pub(crate) mod runs;
 pub(crate) mod schema;
 pub(crate) mod sources;
@@ -22,7 +23,9 @@ pub(crate) mod steps;
 pub(crate) mod view;
 pub(crate) mod work;
 
-pub(crate) use crate::core::{Mode, Request, RequestKind, WaitKind, WaitReason};
+pub(crate) use crate::core::{
+    Mode, Request, RequestKind, Reuse, ReuseDecision, ReuseReason, WaitKind, WaitReason,
+};
 pub(crate) use crate::core::{ProcessRule, ProjectError, ReferenceError};
 use crate::core::{State, decide};
 use crate::locale::Locale;
@@ -56,7 +59,12 @@ impl Commit<'_> {
     }
 }
 
+pub(crate) type Lookup = Box<dyn FnOnce(&Action) -> Result<Option<Event>, Message> + Send>;
+
 pub(crate) trait Storage {
+    fn lookup(&self, _id: &str, _contract: &Contract) -> Result<Option<Lookup>, Message> {
+        Ok(None)
+    }
     fn read(&self, id: &str) -> Result<Session, Message>;
     fn sync(&self, id: &str, session: &mut Session) -> Result<(), Message>;
     fn receipt(&mut self, run: &str, key: &str, delivery: &Delivery) -> Result<(), Message>;
@@ -117,11 +125,11 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, AgentFact, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Counts,
-    Diagnostics, Document, Edit, Edition, Event, Fact, Import, InputSchema, Intent, Job, Launch,
-    Location, Map, Material, Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart, Project,
-    Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source, Sources,
-    Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
+    Action, AgentFact, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Contract,
+    Counts, Diagnostics, Document, Edit, Edition, Event, Fact, Import, InputSchema, Intent, Job,
+    Launch, Location, Map, Material, Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart,
+    Project, Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source,
+    Sources, Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
 };
 
 pub(crate) trait Recovery {
@@ -164,10 +172,15 @@ pub(crate) enum Monitor {
     Background,
 }
 
+pub(crate) enum Preparation {
+    Launch(Site),
+    Copied(Box<Event>),
+}
+
 pub(crate) enum Poll {
     Prepared {
         attempt_id: String,
-        site: Result<Site, Message>,
+        result: Result<Preparation, Error>,
     },
     Gate(String),
     Ready(Box<Event>),
@@ -197,6 +210,7 @@ pub(crate) trait Runtime {
         plan: &Plan,
         action: &Action,
         previous: Option<&str>,
+        lookup: Option<Lookup>,
     ) -> Result<Option<Site>, Message>;
     fn available(&self, _: &Action) -> bool {
         true
@@ -418,39 +432,54 @@ impl Session {
             return Ok(false);
         }
 
+        let lookup = if action.can_reuse() {
+            let contract = &self.plan.definitions[&action.assignment.uses].contract;
+            db.storage.lookup(id, contract).map_err(Error::Storage)?
+        } else {
+            None
+        };
         let previous = self.previous_workspace(action);
         if let Some(site) = runtime
-            .site(&self.plan, action, previous)
+            .site(&self.plan, action, previous, lookup)
             .map_err(Error::Runtime)?
         {
-            self.admit(runtime, db, id, attempt_id, site)?;
+            self.settle(runtime, db, id, attempt_id, Preparation::Launch(site))?;
         }
         Ok(true)
     }
 
-    fn admit(
+    fn settle(
         &mut self,
         runtime: &mut impl Runtime,
         db: &mut Journal,
         id: &str,
         attempt_id: String,
-        site: Site,
+        preparation: Preparation,
     ) -> Result<(), Error> {
         let now = runtime.now().map_err(Error::Runtime)?;
+        let (event, launch) = match preparation {
+            Preparation::Launch(site) => (
+                Event::Admit {
+                    attempt_id: attempt_id.clone(),
+                    site: site.clone(),
+                },
+                Some(site),
+            ),
+            Preparation::Copied(event) => (*event, None),
+        };
+        // A pause or withdrawal wins even after the last byte was copied.
         match self.apply_checked(
             db,
             id,
-            Event::Admit {
-                attempt_id: attempt_id.clone(),
-                site: site.clone(),
-            },
+            event,
             now,
             WriteCheck::Interrupt(&mut || runtime.interrupted()),
-            None,
+            Some(Expected::Cursor(self.history.len())),
         ) {
             Err(Error::Interrupted) => self.apply(db, id, Event::Stop, now)?,
 
             Ok(admitted) => {
+                let Some(site) = launch else { return Ok(()) };
                 if let Some((outcome, diagnostics)) = site.refusal() {
                     self.apply(
                         db,
@@ -886,13 +915,13 @@ impl Session {
             }
 
             match poll {
-                Poll::Prepared { attempt_id, site } => {
+                Poll::Prepared { attempt_id, result } => {
                     wake |= self.state.verifications().next().is_some();
                     if !self.state.paused()
                         && self.state.pending(&attempt_id)
                         && !self.state.withdrawn(&attempt_id)
                     {
-                        self.admit(runtime, db, id, attempt_id, site.map_err(Error::Runtime)?)?;
+                        self.settle(runtime, db, id, attempt_id, result?)?;
                     }
                 }
                 Poll::Gate(attempt) => {

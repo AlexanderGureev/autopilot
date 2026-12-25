@@ -3003,7 +3003,369 @@ argv=["ask"]
     Ok(s)
 }
 
+fn reserved(plan: Plan) -> Result<Session, Message> {
+    let mut s = Session::new(plan);
+    let mut db = super::Memory::snapshot(&s);
+    s.apply(
+        &mut db.journal(),
+        "simulation",
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+        0,
+    )?;
+    Ok(s)
+}
+
+fn transferred_material() -> Result<(), Message> {
+    use crate::app::ProgramStart;
+    const READ: &str = "read/0/extract";
+    const CHECK: &str = "read/0/verify";
+    let plan = reuse_plan()?;
+    let mut original = Session::new(plan.clone());
+    send(
+        &mut original,
+        Event::Begin {
+            run_id: "previous".into(),
+        },
+    )?;
+    let id = action(&original, READ)?.attempt_id.clone();
+    let end = |outcome, program_start| Event::Finished {
+        attempt_id: id.clone(),
+        outcome,
+        diagnostics: Diagnostics {
+            program_start: Some(program_start),
+            ..super::stopped()
+        },
+    };
+    let admitted = original.clone();
+    let success = Outcome::Completed {
+        message: "ok".into(),
+        outputs: Map::from([("text".into(), json!("one"))]),
+    };
+    send(&mut original, end(success, ProgramStart::Confirmed))?;
+    finish(&mut original, CHECK, json!({"accepted":true}))?;
+    decide(&mut original, "P", Answer::Approve)?;
+    send(&mut original, Event::Wake)?;
+    finish(&mut original, "C", json!({"report":"ok"}))?;
+    restart(&mut original)?;
+
+    let mut next = reserved(plan)?;
+    let request = action(&next, READ)?;
+    let lookup = |a: &Action| {
+        original.matching("previous", &original.plan.definitions["read@1"].contract, a)
+    };
+    let (_, fact) = lookup(request).ok_or("missing transfer")?;
+    let mut changed = request.clone();
+    changed.inputs.get_mut("document").unwrap().value = json!(1);
+    require!(lookup(&changed).is_none());
+    let mut log = crate::app::activity::Output::new(
+        "simulation",
+        &next.attempt(&id)?,
+        crate::app::activity::Range::Tail(10),
+        super::missing_output().open,
+    );
+    require!(
+        log.tail(&next.attempt(&id)?, true, 10)
+            .iter()
+            .all(|line| line.kind != "gap")
+    );
+    send(&mut next, fact.clone())?;
+    restart(&mut next)?;
+    let rows = log.follow(&next.attempt(&id)?, true);
+    require!(rows.len() == 1 && rows[0].status.as_deref() == Some("notApplicable"));
+    let accepted = super::accepted(&next, next.state.latest(READ).unwrap(), "text")?;
+    require!(
+        accepted.value == "one"
+            && accepted.version == 2
+            && accepted.version
+                != original
+                    .state
+                    .material(&original.plan, "read/0/extract.text")?
+                    .version
+            && action(&next, CHECK)?.inputs["subject"] == *accepted
+            && next.state.requests().is_empty()
+            && next.state.latest("C").is_none()
+    );
+    let attempt = next.attempt(&id)?;
+    let view = json!(next.inspect_attempt(&attempt, "simulation", false, next.time()));
+    let policy = &view["diagnostics"]["reuse"];
+    require!(
+        *policy
+            == json!({"decision":"reused","reason":"matched","runId":"previous","attemptId":id})
+            && *policy == json!(next.history[1].event)["diagnostics"]["reuse"]
+            && attempt.site.is_none()
+            && view.get("programStart").is_none()
+            && view["diagnostics"].get("stdout").is_none()
+    );
+
+    let mut rejected = next.clone();
+    finish(&mut rejected, CHECK, json!({"accepted":false}))?;
+    require!(lookup(action(&rejected, READ)?).is_none());
+    finish(&mut next, CHECK, json!({"accepted":true}))?;
+    require!(next.state.requests().len() == 1 && next.state.latest("C").is_none());
+    decide(&mut next, "P", Answer::Approve)?;
+    send(&mut next, Event::Wake)?;
+    require!(action(&next, "C")?.inputs["records"].value == json!(["one"]));
+
+    let mut dialogue = admitted.clone();
+    send(
+        &mut dialogue,
+        end(
+            Outcome::Blocked {
+                message: "question".into(),
+            },
+            ProgramStart::Confirmed,
+        ),
+    )?;
+    decide(&mut dialogue, READ, Answer::Text("continue".into()))?;
+    send(&mut dialogue, Event::Wake)?;
+    require!(lookup(action(&dialogue, READ)?).is_none());
+
+    // Losing an approved retry before admission must not turn its next
+    // reservation into a new computation, even though no new retry is charged.
+    let mut retry = admitted.clone();
+    send(
+        &mut retry,
+        end(
+            Outcome::Failed {
+                message: "failed".into(),
+            },
+            ProgramStart::Confirmed,
+        ),
+    )?;
+    resume(&mut retry)?;
+    decide(&mut retry, READ, Answer::Approve)?;
+    let mut db = super::Memory::snapshot(&retry);
+    retry.apply(&mut db.journal(), "simulation", Event::Wake, retry.time())?;
+    let lost = action(&retry, READ)?;
+    require!(
+        lost.retry.is_some() && retry.state.pending(&lost.attempt_id) && lookup(lost).is_none()
+    );
+    restart(&mut retry)?;
+    resume(&mut retry)?;
+    let restored = action(&retry, READ)?;
+    require!(restored.retry.is_none() && lookup(restored).is_none());
+
+    let mut uncertain = admitted.clone();
+    let unknown = Outcome::Unknown {
+        message: "no result".into(),
+    };
+    send(
+        &mut uncertain,
+        end(unknown.clone(), ProgramStart::Confirmed),
+    )?;
+    decide(&mut uncertain, READ, Answer::Approve)?;
+    let mut db = super::Memory::snapshot(&uncertain);
+    uncertain.apply(
+        &mut db.journal(),
+        "simulation",
+        Event::Reconciled {
+            attempt_id: id.clone(),
+            outcome: unknown,
+            diagnostics: Diagnostics {
+                program_start: Some(ProgramStart::Unknown),
+                ..super::stopped()
+            },
+        },
+        uncertain.time(),
+    )?;
+    let evidence = json!(uncertain.inspect_attempt(
+        &uncertain.attempt(&id)?,
+        "simulation",
+        false,
+        uncertain.time()
+    ));
+    require!(
+        evidence["programStart"] == "confirmed"
+            && evidence["diagnostics"]["reuse"]["decision"] == "executed"
+    );
+
+    let no_decision = |s: &Session| -> Result<bool, Message> {
+        let a = s.attempt(&id)?;
+        let d = json!(s.inspect_attempt(&a, "simulation", false, s.time()));
+        Ok(d["diagnostics"]["reuse"]["reason"].is_string()
+            && d["diagnostics"]["reuse"].get("decision").is_none())
+    };
+    require!(no_decision(&admitted)?);
+    for (start, outcome) in [
+        (
+            ProgramStart::NotStarted,
+            Outcome::Unstarted {
+                message: "no start".into(),
+                temporary: false,
+            },
+        ),
+        (
+            ProgramStart::Unknown,
+            Outcome::Unknown {
+                message: "unknown".into(),
+            },
+        ),
+    ] {
+        let mut branch = admitted.clone();
+        send(&mut branch, end(outcome, start))?;
+        restart(&mut branch)?;
+        require!(no_decision(&branch)?);
+        let mut db = super::Memory::snapshot(&branch);
+        require!(
+            branch
+                .apply(&mut db.journal(), "simulation", fact.clone(), branch.time())
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+fn ordered_materials() -> Result<(), Message> {
+    let project = r#"version=2
+[operations."item@1"]
+kind="external"
+argv=["./item"]
+inputs.item={type="string"}
+outputs.file={type="string",format="artifact"}
+[operations."merge@1"]
+kind="external"
+argv=["./merge"]
+reuse=true
+inputs.files={type="array",items={type="string",format="artifact"}}
+inputs.meta={type="object"}
+outputs.file={type="string",format="artifact"}
+outputs.count={type="integer"}
+"#;
+    let graph = r#"version=1
+inputs=["files","meta"]
+[[nodes]]
+id="item"
+uses="item@1"
+foreach={from="input.files",as="item"}
+[[nodes]]
+id="merge"
+uses="merge@1"
+inputs.files={from="item.file"}
+inputs.meta={from="input.meta"}
+[outputs]
+file={from="merge.file"}
+"#;
+    let catalog = Catalog::read(project, &Map::from([("merge".into(), graph.into())]))?;
+    let make = |files: &str, meta: &str| -> Result<Session, Message> {
+        let mut plan = catalog.plan(
+            "/simulation".into(),
+            "merge",
+            &[format!("files={files}"), format!("meta={meta}")],
+        )?;
+        if let crate::app::Operation::External { program_sha256, .. } =
+            &mut plan.definitions.get_mut("merge@1").unwrap().operation
+        {
+            *program_sha256 = Some("b".repeat(64));
+        }
+        let mut session = reserved(plan)?;
+        let mut db = super::Memory::snapshot(&session);
+        for (i, file) in session.plan.inputs["files"]
+            .clone()
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let a = action(&session, &format!("item/{i}"))?;
+            let attempt_id = a.attempt_id.clone();
+            let site = super::site(&session.plan, a);
+            session.apply(
+                &mut db.journal(),
+                "simulation",
+                Event::Admit {
+                    attempt_id: attempt_id.clone(),
+                    site,
+                },
+                i as u64,
+            )?;
+            session.apply(
+                &mut db.journal(),
+                "simulation",
+                Event::Finished {
+                    attempt_id,
+                    outcome: Outcome::Completed {
+                        message: "ok".into(),
+                        outputs: Map::from([("file".into(), file.clone())]),
+                    },
+                    diagnostics: Diagnostics {
+                        artifacts: Map::from([(
+                            "file".into(),
+                            if file == "b" { "2" } else { "1" }.repeat(64),
+                        )]),
+                        ..super::stopped()
+                    },
+                },
+                i as u64,
+            )?;
+        }
+        Ok(session)
+    };
+    let meta = r#"{"a":[1,2],"n":18446744073709551617}"#;
+    let mut s = make(r#"["a","b","a"]"#, meta)?;
+    send(&mut s, Event::Wake)?;
+    let id = action(&s, "merge")?.attempt_id.clone();
+    let hash = "c".repeat(64);
+    send(
+        &mut s,
+        Event::Finished {
+            attempt_id: id,
+            outcome: Outcome::Completed {
+                message: "ok".into(),
+                outputs: Map::from([("file".into(), json!("out")), ("count".into(), json!(3))]),
+            },
+            diagnostics: Diagnostics {
+                artifacts: Map::from([("file".into(), hash.clone())]),
+                program_start: Some(crate::app::ProgramStart::Confirmed),
+                ..super::stopped()
+            },
+        },
+    )?;
+    for (files, data, hit) in [
+        (
+            r#"["renamed","b","a"]"#,
+            r#"{"n":18446744073709551617,"a":[1,2]}"#,
+            true,
+        ),
+        (r#"["a","a","b"]"#, meta, false),
+        (r#"["a","b"]"#, meta, false),
+        (
+            r#"["a","b","a"]"#,
+            r#"{"n":18446744073709551616,"a":[1,2]}"#,
+            false,
+        ),
+        (
+            r#"["a","b","a"]"#,
+            r#"{"n":18446744073709551617,"a":[2,1]}"#,
+            false,
+        ),
+    ] {
+        let mut next = make(files, data)?;
+        let fact = s.matching(
+            "previous",
+            &next.plan.definitions["merge@1"].contract,
+            action(&next, "merge")?,
+        );
+        require!(hit == fact.is_some());
+        if let Some((_, event)) = fact {
+            send(&mut next, event)?;
+            let a = next.state.latest("merge").unwrap();
+            let file = super::accepted(&next, a, "file")?;
+            let count = super::accepted(&next, a, "count")?;
+            require!(
+                file.version == count.version
+                    && file.artifact.as_ref() == Some(&hash)
+                    && count.value == 3
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn material(seed: u64) -> Result<Session, Message> {
+    transferred_material()?;
+    ordered_materials()?;
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: "r".into() })?;
     for id in ["left", "right"] {
@@ -4339,4 +4701,14 @@ pub(super) fn list_join(workflow: &str, count: usize) -> Result<(), Message> {
                 == 1
     );
     Ok(())
+}
+
+pub(super) fn reuse_plan() -> Result<Plan, Message> {
+    let mut plan = list_plan("nested-join", 1)?;
+    plan.definitions.get_mut("read@1").unwrap().operation = crate::app::Operation::External {
+        argv: vec!["./read".into()],
+        reuse: true,
+        program_sha256: Some("a".repeat(64)),
+    };
+    Ok(plan)
 }
