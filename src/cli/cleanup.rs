@@ -199,22 +199,25 @@ pub(crate) fn confirm(
 fn read(text: &str) -> io::Result<String> {
     let mut input = io::stdin().lock();
     let mut prompt = io::stderr().lock();
-    write!(prompt, "{text} ")?;
-    prompt.flush()?;
     let (interrupt, writer) = UnixStream::pair()?;
+
+    // Ctrl+C may follow the question at once, so it is caught before asking.
     let signal = low_level::pipe::register(SIGINT, writer)?;
-    let ready = loop {
-        let mut events = [
-            PollFd::new(input.as_fd(), PollFlags::POLLIN),
-            PollFd::new(interrupt.as_fd(), PollFlags::POLLIN),
-        ];
-        match poll(&mut events, PollTimeout::NONE) {
-            // Ctrl+C is in the pipe. Any other signal is not an answer.
-            Err(nix::errno::Errno::EINTR) => {}
-            Err(e) => break Err(e),
-            Ok(_) => break Ok(events[1].any() != Some(true)),
+    let asked = write!(prompt, "{text} ").and_then(|()| prompt.flush());
+    let ready = asked.and_then(|()| {
+        loop {
+            let mut events = [
+                PollFd::new(input.as_fd(), PollFlags::POLLIN),
+                PollFd::new(interrupt.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut events, PollTimeout::NONE) {
+                // Ctrl+C is in the pipe. Any other signal is not an answer.
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(e) => break Err(e.into()),
+                Ok(_) => break Ok(events[1].any() != Some(true)),
+            }
         }
-    };
+    });
     low_level::unregister(signal);
     if !ready? {
         return Ok(String::new());
