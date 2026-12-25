@@ -964,7 +964,11 @@ fn check_repair(
 
 // Keep an independent approval open through the entire race, including replay.
 fn invalidation(run: &str) -> Result<(), Message> {
-    for plan in [agents::early_list_plan()?, agents::early_plan()?] {
+    for plan in [
+        agents::early_dynamic_list_plan()?,
+        agents::early_list_plan()?,
+        agents::early_plan()?,
+    ] {
         early(run, plan)?;
     }
     Ok(())
@@ -972,11 +976,29 @@ fn invalidation(run: &str) -> Result<(), Message> {
 
 fn early(run: &str, plan: crate::app::Plan) -> Result<(), Message> {
     let list = plan.nodes["E"].foreach.is_some();
+    let dynamic = plan.nodes["E"]
+        .foreach
+        .as_ref()
+        .is_some_and(|g| g.members.is_none());
     let reader = if list { "E/0" } else { "E" };
     let mut root = begin(&Session::new(plan), run)?;
     for (id, next) in [("A", &["Z"][..]), ("I", &[]), ("Z", &["C"])] {
         let a = admit(&mut root, run, id)?;
-        root = append(&root, run, &completed(&a, "text", "same"), next)?;
+        let event = if dynamic && id == "A" {
+            agents::finished(
+                &a,
+                Outcome::Completed {
+                    message: "A".into(),
+                    outputs: Map::from([
+                        ("text".into(), json!("same")),
+                        ("items".into(), json!(["one", "two"])),
+                    ]),
+                },
+            )
+        } else {
+            completed(&a, "text", "same")
+        };
+        root = append(&root, run, &event, next)?;
     }
     let c = admit(&mut root, run, "C")?;
     root = append(&root, run, &verdict(&c, true), &["D"])?;
@@ -995,9 +1017,14 @@ fn early(run: &str, plan: crate::app::Plan) -> Result<(), Message> {
     let approved = append(&root, run, &approve, &[])?;
     let reserved = append(&approved, run, &Event::Wake, &[reader])?;
     let old = reserved.state.reservation().ok_or("missing E")?;
+    let expected_doc = if dynamic {
+        reserved.state.material(&reserved.plan, "A.text")?
+    } else {
+        reserved.state.material(&reserved.plan, "P.subject")?
+    };
     if list
         && (old.inputs["item"].value != "one"
-            || old.inputs["document"] != reserved.state.material(&reserved.plan, "P.subject")?
+            || old.inputs["document"] != expected_doc
             || reserved.state.status("E/1") != Some(&Status::Waiting))
     {
         return Err("expected just the first of two readers with P.subject".into());
@@ -1022,6 +1049,105 @@ fn early(run: &str, plan: crate::app::Plan) -> Result<(), Message> {
             || probe(&returned, run, &dispatch)?.0 != Rejected
         {
             return Err("admission based on a withdrawn collection".into());
+        }
+    }
+    if dynamic {
+        // Separate trace: admit V1 E/0, revoke via D-, change the list on repair to a
+        // new two-item list at the same indices while old E/0 is still running, then
+        // deliver the old outcome to index 0 and verify it cannot fill V2.
+        let mut changed = append(&reserved, run, &late, &[])?;
+        let old_finish = completed(old, "out", "old-one");
+        changed = append(&changed, run, &refusal, &["Z"])?;
+        if changed.plan.nodes["E"]
+            .foreach
+            .as_ref()
+            .unwrap()
+            .members
+            .is_some()
+            || changed.state.status("E/1").is_some()
+        {
+            return Err("expected revoked dynamic composition after D-".into());
+        }
+        let z2 = admit(&mut changed, run, "Z")?;
+        changed = append(&changed, run, &completed(&z2, "text", "updated"), &["C"])?;
+        let c2 = admit(&mut changed, run, "C")?;
+        changed = append(&changed, run, &verdict(&c2, false), &["A"])?;
+        let a2 = admit(&mut changed, run, "A")?;
+        let new_list = agents::finished(
+            &a2,
+            Outcome::Completed {
+                message: "A2".into(),
+                outputs: Map::from([
+                    ("text".into(), json!("updated")),
+                    ("items".into(), json!(["alpha", "beta"])),
+                ]),
+            },
+        );
+        changed = append(&changed, run, &new_list, &["C"])?;
+        let c3 = admit(&mut changed, run, "C")?;
+        changed = append(&changed, run, &verdict(&c3, true), &["D"])?;
+        let d2 = admit(&mut changed, run, "D")?;
+        changed = append(&changed, run, &verdict(&d2, true), &[])?;
+        let q2 = changed
+            .step("P")
+            .questions
+            .last()
+            .ok_or("expected Q2 for new list")?
+            .id
+            .clone();
+        changed = append(
+            &changed,
+            run,
+            &Event::Answer {
+                request_id: q2,
+                answer: Answer::Approve,
+            },
+            &[],
+        )?;
+        // While old V1 E/0 is still live, V2 cannot expand onto E/0 yet.
+        changed = append(&changed, run, &Event::Wake, &[])?;
+        if changed.plan.nodes["E"]
+            .foreach
+            .as_ref()
+            .unwrap()
+            .members
+            .is_some()
+        {
+            return Err("expanded V2 while old V1 attempt at E/0 was still running".into());
+        }
+        // Deliver the old V1 outcome: it retires V1 without filling V2 and opens fresh V2 attempts.
+        changed = append(&changed, run, &old_finish, &["E/0", "E/1"])?;
+        let fresh0 = changed
+            .state
+            .reservations()
+            .find(|a| a.node_id == "E/0")
+            .ok_or("expected new E/0 reservation")?
+            .clone();
+        if fresh0.attempt_id == old.attempt_id || fresh0.inputs["item"].value != "alpha" {
+            return Err("expected fresh attempt and new item at E/0".into());
+        }
+        // Delivering the old V1 outcome or old admission again to the same index must be rejected.
+        if probe(&changed, run, &old_finish)?.0 != Rejected
+            || probe(&changed, run, &late)?.0 != Rejected
+        {
+            return Err("stale V1 outcome or admission accepted for V2 index 0".into());
+        }
+        // History of the old attempt stays inspectable by its attemptId.
+        let hist = changed.attempt(&old.attempt_id)?;
+        let view = changed.inspect_attempt(&hist, run, false, changed.time());
+        if view.inputs["item"].value != "one" {
+            return Err("lost historical attempt inputs for revoked dynamic member".into());
+        }
+        for (id, val, next) in [
+            ("E/0", "new-alpha", &[][..]),
+            ("E/1", "new-beta", &["F"][..]),
+        ] {
+            let m = admit(&mut changed, run, id)?;
+            changed = append(&changed, run, &completed(&m, "out", val), next)?;
+        }
+        let final_f = changed.state.reservation().ok_or("expected F")?;
+        if final_f.inputs["records"].value != json!(["new-alpha", "new-beta"]) {
+            return Err("expected only V2 results in F".into());
         }
     }
     let common = [

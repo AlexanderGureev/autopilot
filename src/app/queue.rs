@@ -216,7 +216,7 @@ impl Session {
     ) -> Result<(), super::Error> {
         let revision = self.history.len();
         let crate::core::Proposal { plan, review } = proposal;
-        if plan != self.plan {
+        if plan != self.pinned {
             let event = if let Some(review) = review {
                 if self
                     .state

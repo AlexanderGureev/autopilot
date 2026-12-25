@@ -710,8 +710,10 @@ impl Database {
         let store = directory()?.join(id).join("artifacts");
         if after == 0 {
             session.plan.restore_inputs(&store, initial)?;
+            session.pinned = session.plan.clone();
+            session.initial = session.plan.clone();
         }
-        let mut active = &session.plan;
+        let mut active = &session.pinned;
         for record in &mut records {
             if let crate::app::Event::Begin { run_id } = &record.data.event
                 && run_id != id
@@ -872,7 +874,7 @@ impl Storage for Database {
         commit: crate::app::Commit<'_>,
         check: WriteCheck<'_>,
     ) -> Result<(), WriteError> {
-        let plan = &commit.before.plan;
+        let plan = &commit.before.pinned;
         let version = commit.before.history.len();
         let record = commit.record;
         let closed = commit.closed();

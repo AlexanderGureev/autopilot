@@ -1201,6 +1201,20 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
                     let reason = wait_line(locale, wait);
                     write!(text, "\n{}", tr!(locale, "Waiting  {reason}", reason)).unwrap();
                 }
+                if let Some(group) = &n.planned.foreach {
+                    match &group.members {
+                        Some(members) => write!(
+                            text,
+                            "\nforeach {} as {} [{}]",
+                            group.from,
+                            group.item,
+                            members.join(", ")
+                        )
+                        .unwrap(),
+                        None => write!(text, "\nforeach {} as {} · × N", group.from, group.item)
+                            .unwrap(),
+                    }
+                }
                 write!(
                     text,
                     "\n{} · {}",

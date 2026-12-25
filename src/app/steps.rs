@@ -348,7 +348,7 @@ impl Session {
     }
 
     pub(super) fn issues(&self) -> impl Iterator<Item = (&Plan, usize, &Action)> {
-        let mut plan = &self.plan;
+        let mut plan = &self.initial;
         self.history
             .iter()
             .enumerate()
@@ -464,7 +464,7 @@ impl Session {
                 .state
                 .latest(node)
                 .is_none_or(|a| a.attempt_id != attempt.action.attempt_id);
-            if !attempt.plan.nodes[node].check {
+            if !attempt.plan.step(node).check {
                 continue;
             }
             if attempt

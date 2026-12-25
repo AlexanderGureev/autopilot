@@ -700,6 +700,8 @@ struct Browser {
     voices: voice::Voices,
     summary: Option<(Stamp, crate::app::view::Summary)>,
     revision: Option<usize>,
+    layout_groups: crate::app::Map<Option<usize>>,
+    layout_nodes: Names,
     task: usize,
     queue_scroll: usize,
     return_to_queue: bool,
@@ -758,8 +760,23 @@ impl Browser {
 
     fn layout(&mut self, s: &Session) -> Result<(), Failure> {
         let revision = s.plan.queue.as_ref().map(|q| q.revision);
+        let groups: crate::app::Map<Option<usize>> = s
+            .plan
+            .nodes
+            .iter()
+            .filter_map(|(id, step)| {
+                step.foreach
+                    .as_ref()
+                    .map(|g| (id.clone(), g.members.as_ref().map(Vec::len)))
+            })
+            .collect();
+        let nodes: Names = s.plan.nodes.keys().cloned().collect();
         let first = self.graphs.is_empty() && self.revision.is_none();
-        if !first && self.revision == revision {
+        if !first
+            && self.revision == revision
+            && self.layout_groups == groups
+            && self.layout_nodes == nodes
+        {
             return Ok(());
         }
 
@@ -794,6 +811,8 @@ impl Browser {
         }
 
         self.revision = revision;
+        self.layout_groups = groups;
+        self.layout_nodes = nodes;
         self.graphs = graphs;
         Ok(())
     }

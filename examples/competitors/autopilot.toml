@@ -1,0 +1,26 @@
+version = 2
+
+[execution]
+maxParallel = 2
+
+[operations."search@1"]
+kind = "external"
+description = "Find competitors for a topic"
+argv = ["/usr/bin/perl", "bin/competitors", "search"]
+inputs.topic = { type = "string", minLength = 1 }
+outputs.competitors = { type = "array", items = { type = "string", minLength = 1 }, maxItems = 20, uniqueItems = true }
+
+[operations."research@1"]
+kind = "external"
+description = "Analyse one competitor"
+argv = ["/usr/bin/perl", "bin/competitors", "research"]
+inputs.company = { type = "string", minLength = 1 }
+inputs.topic = { type = "string", minLength = 1 }
+outputs.report = { type = "string" }
+
+[operations."combine@1"]
+kind = "external"
+description = "Combine competitor reports into one summary"
+argv = ["/usr/bin/perl", "bin/competitors", "combine"]
+inputs.reports = { type = "array", items = { type = "string" } }
+outputs.summary = { type = "string" }

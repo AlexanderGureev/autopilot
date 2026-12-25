@@ -320,12 +320,14 @@ pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
 }
 
 pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
-    if let Some(group) = &plan.nodes[id].foreach {
+    if let Some(group) = &plan.nodes[id].foreach
+        && let Some(members) = &group.members
+    {
         return format!(
             "foreach {} as {} [{}]",
             group.from,
             group.item,
-            group.members.join(", ")
+            members.join(", ")
         );
     }
     let resolve = plan
@@ -345,6 +347,9 @@ pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
         if let Some(args) = &settings.args {
             write!(text, "  ·  args = {}", agent_args(args)).unwrap();
         }
+    }
+    if let Some(group) = &plan.nodes[id].foreach {
+        return format!("foreach {} as {}  ·  {text}", group.from, group.item);
     }
     if resolve {
         format!(
@@ -406,6 +411,12 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
         ));
     }
     let mut implicit = step.needs.clone();
+    if let Some(group) = &step.foreach
+        && group.members.is_none()
+        && let Some((node, _)) = group.from.split_once('.')
+    {
+        implicit.remove(node);
+    }
     for (port, binding) in &step.inputs {
         let value = match binding {
             Resolved::Shared { node, port } => format!("{node}.inputs.{port}"),
@@ -655,7 +666,11 @@ pub(crate) fn render(locale: &Locale, plan: &Plan, graph: bool) -> String {
         if !incoming.is_empty() {
             write!(line, "{} → ", incoming.join(" ∥ ")).unwrap();
         }
-        write!(line, "{id}  {}", planned_action(locale, plan, id)).unwrap();
+        if step.foreach.as_ref().is_some_and(|g| g.members.is_none()) {
+            write!(line, "{id} × N  {}", planned_action(locale, plan, id)).unwrap();
+        } else {
+            write!(line, "{id}  {}", planned_action(locale, plan, id)).unwrap();
+        }
         if matches!(def.operation, Operation::Approval) {
             line.push_str("  ◇");
         }
@@ -723,7 +738,7 @@ pub(crate) fn render(locale: &Locale, plan: &Plan, graph: bool) -> String {
         if !edges.is_empty() {
             writeln!(text, "<pre>{}</pre>", escape(&edges)).unwrap();
         }
-        if plan.is_call(id) {
+        if plan.is_call(id) && plan.nodes.values().any(|n| n.parent.as_deref() == Some(id)) {
             groups.push(id);
         } else {
             text.push_str("\n</details>\n");

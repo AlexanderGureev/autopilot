@@ -41,7 +41,8 @@ fn restore(parent: &Session, run: &str) -> Result<Session, Message> {
     let replay = Memory::snapshot(parent)
         .read(run)
         .map_err(|_| "expected parent replay, got a replay error")?;
-    if replay.state != parent.state || replay.plan != parent.plan {
+    if replay.state != parent.state || replay.plan != parent.plan || replay.pinned != parent.pinned
+    {
         return Err("expected identical parent state and plan, got replay mismatch".into());
     }
     Ok(replay)
@@ -73,11 +74,13 @@ fn probe_from(
         return Err(format!("expected version conflict={outdated}, got {effect:?}").into());
     }
 
-    let expected_plan = match (effect, event) {
+    let expected_pinned = match (effect, event) {
         (Effect::Recorded, Event::Revise { plan, .. }) => plan.as_ref(),
-        _ => &parent.plan,
+        _ => &parent.pinned,
     };
-    if &branch.plan != expected_plan {
+    if &branch.pinned != expected_pinned
+        || branch.plan != branch.state.effective_plan(&branch.pinned)
+    {
         return Err("expected plan from committed revisions, got inconsistent branch plan".into());
     }
     if db.records != branch.history

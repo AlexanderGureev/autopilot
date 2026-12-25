@@ -1,0 +1,22 @@
+version = 1
+description = "Search competitors, analyse each in parallel and combine one report"
+inputs = ["topic"]
+
+[[nodes]]
+id = "search"
+uses = "search@1"
+inputs.topic = { from = "input.topic" }
+
+[[nodes]]
+id = "research"
+uses = "research@1"
+foreach = { from = "search.competitors", as = "company" }
+inputs.topic = { from = "input.topic" }
+
+[[nodes]]
+id = "combine"
+uses = "combine@1"
+inputs.reports = { from = "research.report" }
+
+[outputs]
+summary = { from = "combine.summary" }

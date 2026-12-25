@@ -75,18 +75,19 @@ impl Session {
 
     pub(super) fn notices(
         &self,
+        plan: &super::Plan,
         next: &State,
         record: &Record,
         active: &Map<u64>,
         busy_ms: u64,
     ) -> Vec<Notice> {
-        if self.plan.notifications.channels.is_empty() {
+        if plan.notifications.channels.is_empty() {
             return vec![];
         }
         let mut notices: Vec<_> = self.long_running(record.time).collect();
         let notice = |node: &str, kind| Notice {
             kind,
-            job_id: Some(self.plan.job(node).into()),
+            job_id: Some(plan.job(node).into()),
             node_id: Some(node.into()),
             duration_ms: active.get(node).copied().unwrap_or_default(),
             last_activity: record.time,
@@ -106,11 +107,11 @@ impl Session {
 
             for (node, status) in &record.changes {
                 match status {
-                    Status::Failed { .. } if self.primary_failure(next, node) => {
+                    Status::Failed { .. } if self.primary_failure(plan, next, node) => {
                         notices.push(notice(node, NoticeKind::Failed))
                     }
                     Status::Blocked { .. }
-                        if self.primary_block(next, node) && next.obstacle(node) =>
+                        if self.primary_block(plan, next, node) && next.obstacle(node) =>
                     {
                         notices.push(notice(node, NoticeKind::Obstacle))
                     }

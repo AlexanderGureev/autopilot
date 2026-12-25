@@ -39,9 +39,10 @@ data.uses перечисляет операции, вызывающие сам �
   ap get examples checks
   ap plan --workflow checks
 Связь after задаёт порядок format → test.
-Условия, файлы, согласование отчёта и замена повреждённого PDF
+Условия, файлы, динамические списки, согласование отчёта и замена повреждённого PDF
   ap get examples conditions
   ap get examples documents
+  ap get examples competitors
   ap get examples research
   ap get examples drawings
 Вложенный автор, рецензии и экспорт

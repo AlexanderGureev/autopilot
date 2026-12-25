@@ -542,11 +542,39 @@ ap inbox
 
 The example's `offline` marker makes the seventh read fail. The first `resume` asks permission to repeat that external effect. Check `ap show REQUEST` with the requestId for `read/6`. If it is safe to repeat, use `ap answer REQUEST --approve`, then `ap resume` and `ap inspect read --json`. The other 19 results survive. Addressed `retry` is only for eligible agent failures. For a rehearsal with three files save `data.examples.summary` from `ap get simulate --json` as `answers.json`. Use the first command with `simulate` in place of `run` and append `--answers answers.json`. Answers name the executable paths, such as `read/0`.
 
-- Declare `documents` in the workflow inputs. The list must be known at plan time, including through ordinary calls. Each element must match the operation input named by `as`. Bind the other ports once. A new list found during a run needs a new run.
-- Use one level per call path on an external, agent or workflow node. Keep Git service operations outside. Put checks and repairs inside the repeated workflow or check the report. A group has no single author to repair, even through an approval.
-- `when` and `after` gate the whole group. `after = ["read"]` waits for all members. A skipped group has no outputs. Every actual program uses the usual slots, resources, timeouts and retry rules. Separate jobs linked by `--after` only specify order.
+- For a plan-time list declare `documents` in the workflow inputs (including through ordinary calls) and apply `foreach` to an `external`, `agent` or `workflow` node. Each element is checked before the run. Bind the other ports once.
+- For a list produced during the run point `foreach.from` at a predecessor's array output with a known item type on an `external` or `agent` node (including through ordinary workflow calls, in direct runs and `local` queues; Git queues reject dynamic groups before execution). Repeated subgraphs (`workflow`) stay for plan-time lists.
+- In [competitors](../examples/competitors) one [workflow](../examples/competitors/workflows/competitors.toml) finds items, analyses each in parallel and combines one summary without network or models:
+
+```toml
+[[nodes]]
+id = "search"
+uses = "search@1"
+inputs.topic = { from = "input.topic" }
+
+[[nodes]]
+id = "research"
+uses = "research@1"
+foreach = { from = "search.competitors", as = "company" }
+inputs.topic = { from = "input.topic" }
+
+[[nodes]]
+id = "combine"
+uses = "combine@1"
+inputs.reports = { from = "research.report" }
+```
+
+```sh
+ap plan --workflow competitors --input topic=cli --graph
+ap run --workflow competitors --input topic=cli
+```
+
+- Before `search` succeeds, `plan`, `--graph`, `--json` and `add --dry-run` show the template `research × N` without `members` (a known empty list keeps `members = []`). `maxItems = 20` on `search@1`'s `outputs.competitors` schema caps how many items `search` may return, while `maxParallel = 2` in `[execution]` caps how many `research/i` steps run at once.
+- Once `search` succeeds, the engine checks the whole array against the 128 KiB input list limit and every item against `as` before admitting any position. An invalid response from `search` stays an error of `search` (with its own retries, including `invalidResponse`); an element mismatch fails the group without restarting `search`. In `run --json`, `simulate --json` and `inspect --json`, the resolved `members` and member nodes appear while the original preview plan stays unchanged. Save `data.examples.competitors` from `ap get simulate --json` as `answers.json` to simulate with `--answers answers.json`; omitting an answer stops with code 3 before the first missing step, including `search`.
+- Use one level per call path. Keep Git service operations outside. Put checks and repairs inside a statically repeated workflow or check the report. A group has no single author to repair, even through an approval.
+- `when` and `after` gate the whole group. `after = ["read"]` waits for all members. A skipped group has no outputs; a required read of a skipped output fails, including a skipped list source. Every actual program uses the usual slots, resources, timeouts, retry and `reuse` rules. Separate jobs linked by `--after` only specify order.
 - `nodes.read.foreach.members` gives the paths in list order. Each output collects one value per member, including duplicates and nested arrays. An empty list runs no readers and gives `[]` if the consumer permits it. Only the complete result is released. Its version has `attemptId = null`. Approval preserves the ordered `members` with their sources, versions and attempt IDs.
-- For an `artifact` element the plan pins each input file. To receive a group of file outputs declare `{ type = "array", items = { type = "string", format = "artifact" } }`. Each reader gets its own copies. Export the group port in `[outputs]`. In `artifacts`, match the output name and zero-based `index` to the version and SHA-256. Ordinary JSON strings carry no files.
+- For an `artifact` element, a static list pins each input file and a dynamic source must provide verified file versions (such as a preceding `foreach` group, including through an approval). Ordinary JSON strings and JSON file paths are never expanded into files. To receive a group of file outputs declare `{ type = "array", items = { type = "string", format = "artifact" } }`. Each reader gets its own copies. Export the group port in `[outputs]`. In `artifacts`, match the output name and zero-based `index` to the version and SHA-256.
 
 ## Sources and documents
 

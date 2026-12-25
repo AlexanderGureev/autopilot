@@ -738,17 +738,17 @@ impl Session {
             .find(|q| self.answerable() && q.node_id == step)
     }
 
-    pub(super) fn primary_failure(&self, state: &super::State, id: &str) -> bool {
+    pub(super) fn primary_failure(&self, plan: &Plan, state: &super::State, id: &str) -> bool {
         // A call may fail on its own required export, even if every child
         // succeeded or was skipped. Suppress only propagated failures.
         !state.nodes().any(|(child, status)| {
             matches!(status, Status::Failed { .. })
-                && self.plan.nodes[child].parent.as_deref() == Some(id)
+                && plan.nodes[child].parent.as_deref() == Some(id)
         })
     }
 
-    pub(super) fn primary_block(&self, state: &super::State, id: &str) -> bool {
-        !self.plan.is_call(id) && !state.requests().values().any(|q| q.node_id == id)
+    pub(super) fn primary_block(&self, plan: &Plan, state: &super::State, id: &str) -> bool {
+        !plan.is_call(id) && !state.requests().values().any(|q| q.node_id == id)
     }
 
     fn issue(&self, progress: Progress, repair_limit: Option<RepairLimit>) -> Attention {
@@ -800,10 +800,10 @@ impl Session {
         let mut obstacles = Vec::new();
         for (id, status) in self.state.nodes() {
             let (list, kind) = match status {
-                Status::Blocked { .. } if self.primary_block(&self.state, id) => {
+                Status::Blocked { .. } if self.primary_block(&self.plan, &self.state, id) => {
                     (&mut obstacles, NeedsAttention)
                 }
-                Status::Failed { .. } if self.primary_failure(&self.state, id) => {
+                Status::Failed { .. } if self.primary_failure(&self.plan, &self.state, id) => {
                     (&mut items, Failed)
                 }
                 _ => continue,
@@ -964,6 +964,22 @@ impl Session {
                 size_bytes: None,
             })
             .collect()
+    }
+
+    pub fn member_counts(&self, members: &[String]) -> StepCounts {
+        let mut counts = StepCounts {
+            total: members.len(),
+            succeeded: 0,
+            skipped: 0,
+        };
+        for id in members {
+            match self.state.status(id) {
+                Some(Status::Succeeded { .. }) => counts.succeeded += 1,
+                Some(Status::Skipped { .. }) => counts.skipped += 1,
+                _ => {}
+            }
+        }
+        counts
     }
 
     pub fn step_counts<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> StepCounts {

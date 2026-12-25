@@ -465,7 +465,7 @@ impl Memory {
 
     fn snapshot(session: &Session) -> Self {
         Self {
-            plan: session.plan.clone(),
+            plan: session.initial.clone(),
             records: session.history.clone(),
             conflicts: 0,
             reject: false,

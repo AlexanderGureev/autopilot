@@ -95,6 +95,47 @@ def artifact(job, run):
     return data
 
 
+def competitors():
+    unpack("competitors")
+    args = ("--workflow", "competitors", "--input", "topic=cli")
+    preview = ap("plan", *args)["data"]
+    assert "members" not in preview["nodes"]["research"]["foreach"]
+    assert "research/0" not in preview["nodes"]
+    assert "research × N" in call(cli, "plan", *args).decode()
+
+    actual = ap("run", *args)["data"]
+    assert actual["plan"]["nodes"]["research"]["foreach"]["members"] == [
+        "research/0",
+        "research/1",
+        "research/2",
+    ]
+    assert actual["status"]["counts"]["steps"] == {"total": 5, "succeeded": 5, "skipped": 0}
+    assert actual["status"]["counts"]["attempts"] == 5
+    assert actual["state"]["result"]["outputs"]["summary"]["value"] == (
+        "cli-alpha (cli) | cli-beta (cli) | cli-gamma (cli)"
+    )
+
+    # Simulation with the example answers from get simulate matches actual paths, counts and output.
+    answers = ap("get", "simulate")["data"]["examples"]["competitors"]
+    (project / "answers.json").write_text(json.dumps(answers))
+    sim = ap("simulate", *args, "--answers", "answers.json")["data"]
+    assert sim["plan"]["nodes"]["research"]["foreach"]["members"] == (
+        actual["plan"]["nodes"]["research"]["foreach"]["members"]
+    )
+    assert set(sim["plan"]["nodes"]) == set(actual["plan"]["nodes"])
+    assert sim["state"]["attempts"] == actual["state"]["attempts"]
+    assert sim["state"]["result"]["outputs"]["summary"]["value"] == (
+        actual["state"]["result"]["outputs"]["summary"]["value"]
+    )
+
+    # Omitting answers stops before the first missing step (search without file, research/1 if removed).
+    assert ap("simulate", *args, code=3)["data"]["waitingFor"]["action"]["nodeId"] == "search"
+    partial = json.loads(json.dumps(answers))
+    del partial["nodes"]["research/1"]
+    (project / "partial.json").write_text(json.dumps(partial))
+    assert ap("simulate", *args, "--answers", "partial.json", code=3)["data"]["waitingFor"]["action"]["nodeId"] == "research/1"
+
+
 def research():
     unpack("research")
     reports = [("monday", 6, 2)]
@@ -351,7 +392,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "developer", "research", "drawings", "generate"}:
+        if name not in {"feature", "developer", "research", "drawings", "generate", "competitors"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -362,6 +403,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert step["diagnostics"]["reuse"]["runId"] == first
                 assert (project / "outbox").read_bytes() == 2 * (project / "inbox/sample.txt").read_bytes()
     feature()
+    competitors()
     research()
     drawings()
     developer()

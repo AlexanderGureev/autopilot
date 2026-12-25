@@ -38,6 +38,10 @@ use state::*;
 pub(crate) struct State {
     run: Journal,
     nodes: Map<Node>,
+    groups: Map<Vec<String>>,
+    // Dynamic members from a revoked composition whose attempt is still live
+    // or unresolved. Maps member path -> group path.
+    retired: Map<String>,
     requests: Map<Request>,
     withdrawals: Map<Replacement>,
     mode: Mode,
@@ -83,6 +87,54 @@ pub(crate) struct RepairLimit {
 }
 
 impl State {
+    pub(crate) fn effective_plan(&self, base: &Plan) -> Plan {
+        if self.groups.is_empty() && self.retired.is_empty() {
+            return base.clone();
+        }
+        let mut plan = base.clone();
+        for (group_id, members) in &self.groups {
+            let template = base.nodes[group_id].clone();
+            plan.nodes
+                .get_mut(group_id)
+                .unwrap()
+                .foreach
+                .as_mut()
+                .unwrap()
+                .members = Some(members.clone());
+            for (index, path) in members.iter().enumerate() {
+                plan.nodes
+                    .insert(path.clone(), member_step(group_id, &template, index));
+            }
+        }
+        for (path, group_id) in &self.retired {
+            let index = path.rsplit_once('/').unwrap().1.parse::<usize>().unwrap();
+            plan.nodes.insert(
+                path.clone(),
+                member_step(group_id, &base.nodes[group_id], index),
+            );
+        }
+        plan
+    }
+
+    fn dynamic_owner<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        if let Some(group) = self.retired.get(id) {
+            return Some(group);
+        }
+        let (group, _) = id.rsplit_once('/')?;
+        self.groups
+            .get(group)
+            .filter(|members| members.iter().any(|m| m == id))
+            .map(|_| group)
+    }
+
+    fn clear_retired(&mut self, plan: &mut Plan, id: &str) {
+        self.retired.remove(id);
+        self.nodes.remove(id);
+        plan.nodes.remove(id);
+        self.requests.retain(|_, q| q.node_id != id);
+        self.release();
+    }
+
     pub fn begun(&self) -> bool {
         !self.run.id.is_empty()
     }
@@ -406,13 +458,21 @@ impl State {
         let removed: Names = self
             .nodes
             .keys()
-            .filter(|id| !plan.nodes.contains_key(*id) || reset.contains(old.job(id)))
+            .filter(|id| {
+                reset.contains(old.job(id))
+                    || self.dynamic_owner(id).map_or_else(
+                        || !plan.nodes.contains_key(*id),
+                        |owner| !plan.nodes.contains_key(owner),
+                    )
+            })
             .cloned()
             .collect();
         for id in &removed {
             self.can_withdraw(id)?;
             self.nodes.remove(id);
+            self.retired.remove(id);
         }
+        self.groups.retain(|id, _| !removed.contains(id));
         self.requests.retain(|_, q| !removed.contains(&q.node_id));
         self.withdrawals
             .retain(|_, review| !removed.contains(&review.job_id));
@@ -632,6 +692,42 @@ impl State {
         let status = &self.nodes[id].revision.status;
 
         if let Status::Succeeded { outputs } = status {
+            if let Some((name, index)) = port.split_once('/') {
+                let index = index
+                    .parse::<usize>()
+                    .map_err(|_| format!("{reference}: invalid element index"))?;
+                let list = outputs
+                    .get(name)
+                    .ok_or_else(|| format!("{id}.{name}: missing output"))?;
+                let value = list
+                    .value
+                    .as_array()
+                    .and_then(|items| items.get(index))
+                    .ok_or_else(|| format!("{reference}: missing list element"))?
+                    .clone();
+                if let Some(collection) = &list.collection {
+                    let member = collection
+                        .members
+                        .get(index)
+                        .ok_or_else(|| format!("{reference}: missing collection member"))?;
+                    return Ok(Material {
+                        collection: None,
+                        value,
+                        source: member.source.clone(),
+                        attempt_id: member.attempt_id.clone(),
+                        version: member.version,
+                        artifact: member.artifact.clone(),
+                    });
+                }
+                return Ok(Material {
+                    collection: None,
+                    value,
+                    source: format!("{}/{index}", list.source),
+                    attempt_id: list.attempt_id.clone(),
+                    version: list.version,
+                    artifact: None,
+                });
+            }
             return outputs
                 .get(port)
                 .cloned()
@@ -761,6 +857,7 @@ impl State {
     }
 
     fn collect(&self, plan: &Plan, id: &str, group: &Group) -> Result<Map<Material>, Message> {
+        let paths = group.members.as_deref().ok_or("unexpanded foreach group")?;
         let contract = &plan.definitions[&plan.nodes[id].uses].contract;
         let generation = plan
             .queue
@@ -769,9 +866,9 @@ impl State {
             .unwrap_or_default();
         let mut outputs = Map::new();
         for name in contract.outputs.keys() {
-            let mut values = Vec::with_capacity(group.members.len());
-            let mut members = Vec::with_capacity(group.members.len());
-            for path in &group.members {
+            let mut values = Vec::with_capacity(paths.len());
+            let mut members = Vec::with_capacity(paths.len());
+            for path in paths {
                 let m = self.material(plan, &format!("{path}.{name}"))?;
                 if !super::ports::fits_collection(&m.value) {
                     return Err(format!(
@@ -813,7 +910,7 @@ impl State {
         let mut failure = None;
 
         for (id, status) in self.nodes() {
-            if plan.nodes[id].parent.as_deref() != parent {
+            if plan.nodes[id].parent.as_deref() != parent || self.retired.contains_key(id) {
                 continue;
             }
 
@@ -996,7 +1093,7 @@ impl State {
         Ok(Status::Blocked { reason: message })
     }
 
-    fn answer(&mut self, plan: &Plan, key: &str, answer: &Answer) -> Result<(), Rejection> {
+    fn answer(&mut self, plan: &mut Plan, key: &str, answer: &Answer) -> Result<(), Rejection> {
         let request = self.requests.remove(key).ok_or(Rejection::Stale)?;
         let id = &request.node_id;
 
@@ -1098,6 +1195,16 @@ impl State {
             }
         };
 
+        if self.retired.contains_key(id) {
+            if matches!(status, Status::Waiting) {
+                self.clear_retired(plan, id);
+            } else {
+                self.revision(id).status = status;
+            }
+            self.run.decisions.insert(key.into(), answer.clone());
+            return Ok(());
+        }
+
         self.reopen(plan, id);
         self.revision(id).status = status;
         self.run.decisions.insert(key.into(), answer.clone());
@@ -1116,12 +1223,10 @@ impl State {
 
     fn select(
         &mut self,
-        plan: &Plan,
+        plan: &mut Plan,
         id: &str,
         holder: Option<&str>,
     ) -> Result<Option<Status>, Message> {
-        let node = &plan.nodes[id];
-
         match dependencies(plan, id, holder, |id| &self.nodes[id].revision.status) {
             Readiness::Waiting(_) => return Ok(None),
             Readiness::Held(reason) => return Ok(Some(Status::Held { reason })),
@@ -1129,7 +1234,7 @@ impl State {
             Readiness::Ready => {}
         }
 
-        match &node.when {
+        match &plan.nodes[id].when {
             Some(Condition::Equal { from, eq })
                 if !jsonschema::ext::cmp::equal(&self.material(plan, from)?.value, eq) =>
             {
@@ -1184,7 +1289,10 @@ impl State {
             return self.dialogue(plan, id).map(Some);
         }
 
-        if matches!(plan.definitions[&node.uses].operation, Operation::Approval) {
+        if matches!(
+            plan.definitions[&plan.nodes[id].uses].operation,
+            Operation::Approval
+        ) {
             let inputs = self.inputs(plan, id)?;
             let subject = &inputs["subject"];
             let mut revision = subject
@@ -1210,6 +1318,85 @@ impl State {
         }
 
         if plan.is_call(id) {
+            if let Some(group) = plan.nodes[id].foreach.clone()
+                && group.members.is_none()
+            {
+                if let Some(old) = self
+                    .retired
+                    .iter()
+                    .find_map(|(member, owner)| (owner == id).then_some(member))
+                {
+                    return Ok(match self.status(old) {
+                        Some(Status::Running { .. }) => None,
+                        Some(other) => Some(Status::Held {
+                            reason: other.cause(old),
+                        }),
+                        None => None,
+                    });
+                }
+
+                self.inputs(plan, id)?;
+                let list = self.material(plan, &group.from)?;
+                let item_schema =
+                    &plan.definitions[&plan.nodes[id].uses].contract.inputs[&group.item];
+                let items = list
+                    .value
+                    .as_array()
+                    .ok_or_else(|| format!("{id}.foreach.from ({}): expected array", group.from))?;
+                super::compiler::input_size(&list.value, false)
+                    .map_err(|e| format!("{id}.foreach.from ({}): {e}", group.from))?;
+                if item_schema.artifact() {
+                    let valid_files = list.collection.as_ref().is_some_and(|c| {
+                        c.members.len() == items.len()
+                            && c.members.iter().all(|m| m.artifact.is_some())
+                    });
+                    if !valid_files {
+                        return Err(format!(
+                            "{id}.foreach.as ({}) from {}: artifact input requires verified file versions",
+                            group.item, group.from
+                        )
+                        .into());
+                    }
+                }
+                for (index, value) in items.iter().enumerate() {
+                    item_schema.validate(value).map_err(|e| {
+                        format!(
+                            "{id}.foreach.as ({}) from {}[{index}]: {e}",
+                            group.item, group.from
+                        )
+                    })?;
+                }
+
+                let template = plan.nodes[id].clone();
+                let mut members = Vec::with_capacity(items.len());
+                for index in 0..items.len() {
+                    let path = format!("{id}/{index}");
+                    plan.nodes
+                        .insert(path.clone(), member_step(id, &template, index));
+                    let first = self.run.attempts.get(&path).map_or(0, Vec::len);
+                    self.nodes.insert(
+                        path.clone(),
+                        Node {
+                            first,
+                            context: Context::default(),
+                            revision: Revision {
+                                batch: self.run.version,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                    members.push(path);
+                }
+                plan.nodes
+                    .get_mut(id)
+                    .unwrap()
+                    .foreach
+                    .as_mut()
+                    .unwrap()
+                    .members = Some(members.clone());
+                self.groups.insert(id.to_owned(), members);
+                return Ok(Some(Status::Active));
+            }
             self.inputs(plan, id)?;
             return Ok(Some(Status::Active));
         }
@@ -1220,31 +1407,40 @@ impl State {
     fn advance(
         &mut self,
         rule: ProcessRule,
-        plan: &Plan,
+        plan: &mut Plan,
         actions: &mut Vec<Intent>,
     ) -> Result<(), Message> {
         loop {
             let mut changed = false;
-            let holder = self.integration(plan);
+            let holder = self.integration(plan).map(str::to_owned);
+            let ids: Vec<String> = plan.nodes.keys().cloned().collect();
 
-            for (id, node) in &plan.nodes {
-                let next = match &self.nodes[id].revision.status {
-                    Status::Waiting => match self.select(plan, id, holder) {
+            for id in ids {
+                if self.retired.contains_key(&id) {
+                    continue;
+                }
+                let next = match &self.nodes[&id].revision.status {
+                    Status::Waiting => match self.select(plan, &id, holder.as_deref()) {
                         Ok(Some(status)) => status,
                         Err(reason) => Status::Failed { reason },
                         Ok(None) => continue,
                     },
-                    Status::Active => self.close(plan, Some(id), &node.exports),
+                    Status::Active => {
+                        let exports = plan.nodes[&id].exports.clone();
+                        self.close(plan, Some(&id), &exports)
+                    }
                     _ => continue,
                 };
 
-                if self.nodes[id].revision.status != next {
-                    let skipped = node.check && matches!(next, Status::Skipped { .. });
-                    self.revision(id).status = next;
+                if self.nodes[&id].revision.status != next {
+                    let skipped = plan.nodes[&id].check && matches!(next, Status::Skipped { .. });
+                    self.revision(&id).status = next;
                     // A skip can close a group with a refusal. Settle it before
                     // even selecting the next node, which may open an approval.
                     if skipped {
                         self.reviews(rule, plan)?;
+                        changed = true;
+                        break;
                     }
                     changed = true;
                 }
@@ -1254,8 +1450,8 @@ impl State {
                 continue;
             }
 
-            let ready = candidates(&self.statuses(), plan, holder, |id| {
-                self.delay(id, self.run.time).is_some()
+            let ready = candidates(&self.statuses(), plan, holder.as_deref(), |id| {
+                self.retired.contains_key(id) || self.delay(id, self.run.time).is_some()
             });
             if ready.is_empty() {
                 break;
@@ -1440,7 +1636,7 @@ impl State {
 
     fn accept(
         &mut self,
-        plan: &Plan,
+        plan: &mut Plan,
         attempt: &str,
         outcome: &Outcome,
         diagnostics: &Diagnostics,
@@ -1460,6 +1656,24 @@ impl State {
         let last = self.run.record(&id, outcome, diagnostics)?;
 
         if !last.released() {
+            return Ok(());
+        }
+
+        if self.retired.contains_key(&id) {
+            let last = self.run.attempts[&id].last().unwrap();
+            let unresolved = last.unresolved();
+            if unresolved && self.mode != Mode::Abandon {
+                let message = match &last.receipt.as_deref().unwrap().outcome {
+                    Outcome::Unknown { message } => message.as_str().into(),
+                    _ if last.withdrawal == Some(Withdrawal::Timeout) => {
+                        "attempt_timeout, external effects unknown".into()
+                    }
+                    _ => "stopped, external effects unknown".into(),
+                };
+                self.revision(&id).status = self.retry(plan, &id, message)?;
+            } else {
+                self.clear_retired(plan, &id);
+            }
             return Ok(());
         }
 
@@ -1637,8 +1851,9 @@ impl State {
             }
             Outcome::Blocked { .. } if self.mode != Mode::Abandon => {
                 self.revision(&id).gate = Gate::Dialogue(attempt.into());
-                let holder = self.integration(plan);
-                self.select(plan, &id, holder)?.unwrap_or(Status::Waiting)
+                let holder = self.integration(plan).map(str::to_owned);
+                self.select(plan, &id, holder.as_deref())?
+                    .unwrap_or(Status::Waiting)
             }
             Outcome::Cancelled | Outcome::Unknown { .. } | Outcome::Blocked { .. } => {
                 Status::Cancelled
@@ -1714,7 +1929,11 @@ impl State {
             let input = step
                 .inputs
                 .values()
-                .any(|v| matches!(v, Resolved::From {from} if lost(from)));
+                .any(|v| matches!(v, Resolved::From { from } if lost(from)))
+                || step
+                    .foreach
+                    .as_ref()
+                    .is_some_and(|g| is_output_ref(&g.from) && lost(&g.from));
             let group_reset =
                 std::iter::successors(step.parent.as_ref(), |p| plan.nodes[*p].parent.as_ref())
                     .any(|p| plan.nodes[p].foreach.is_some() && reset.contains(p));
@@ -1742,8 +1961,14 @@ impl State {
         }
     }
 
-    fn repeat(&mut self, plan: &Plan, nodes: &Names) -> Result<(), Message> {
+    fn repeat(&mut self, plan: &mut Plan, nodes: &Names) -> Result<(), Message> {
         for id in nodes {
+            if self
+                .dynamic_owner(id)
+                .is_some_and(|owner| nodes.contains(owner))
+            {
+                continue;
+            }
             self.can_withdraw(id)?;
         }
         // Admission, not reservation, binds the program to its inputs.
@@ -1759,12 +1984,46 @@ impl State {
             })
             .cloned()
             .collect();
-        if !revoked.is_empty() {
+        if !revoked.is_empty() || nodes.iter().any(|id| plan.nodes[id].foreach.is_some()) {
             self.revoke_consumers(plan, nodes, &revoked);
         }
         self.requests.retain(|_, q| !nodes.contains(&q.node_id));
 
         for id in nodes {
+            if !self.nodes.contains_key(id) || self.retired.contains_key(id) {
+                continue;
+            }
+            if let Some(members) = self.groups.remove(id) {
+                plan.nodes
+                    .get_mut(id)
+                    .unwrap()
+                    .foreach
+                    .as_mut()
+                    .unwrap()
+                    .members = None;
+                for member in members {
+                    let active = matches!(self.status(&member), Some(Status::Running { .. }))
+                        || self.unresolved(&member).is_some();
+                    if active {
+                        self.retired.insert(member.clone(), id.clone());
+                        if self.unresolved(&member).is_none() {
+                            self.requests.retain(|_, q| q.node_id != member);
+                        } else {
+                            self.requests.retain(|_, q| {
+                                q.node_id != member
+                                    || matches!(q.kind, RequestKind::Approval { retry: true, .. })
+                            });
+                        }
+                    } else {
+                        if self.last(&member).is_some() {
+                            self.last_mut(&member).retry = Retry::None;
+                        }
+                        self.nodes.remove(&member);
+                        plan.nodes.remove(&member);
+                        self.requests.retain(|_, q| q.node_id != member);
+                    }
+                }
+            }
             let node = self.nodes.get_mut(id).unwrap();
             node.context = Context::default();
             node.revision = Revision {
@@ -1783,12 +2042,21 @@ impl State {
         Ok(())
     }
 
-    fn invalidate(&mut self, plan: &Plan, root: &str, keep_root: bool) -> Result<(), Message> {
+    fn invalidate(&mut self, plan: &mut Plan, root: &str, keep_root: bool) -> Result<(), Message> {
         let mut repeat = plan.affected(root);
         repeat.retain(|id| plan.job(id) == plan.job(root));
         if keep_root {
             repeat.remove(root);
         }
+        let members: Names = repeat
+            .iter()
+            .filter(|id| {
+                self.dynamic_owner(id)
+                    .is_some_and(|owner| repeat.contains(owner))
+            })
+            .cloned()
+            .collect();
+        repeat.retain(|id| !members.contains(id));
 
         self.repeat(plan, &repeat)
     }
@@ -2022,19 +2290,25 @@ impl State {
 
     fn return_material(
         &mut self,
-        plan: &Plan,
+        plan: &mut Plan,
         rule: ProcessRule,
         root: &str,
         mut feedback: Vec<Feedback>,
     ) -> Result<(), Message> {
-        let chain = &plan.queue.as_ref().unwrap().chains[plan.job(root)];
-        let author = chain.author.as_ref().filter(|_| root == chain.snapshot);
-        if root == chain.snapshot {
+        let (author, output, is_snapshot) = {
+            let chain = &plan.queue.as_ref().unwrap().chains[plan.job(root)];
+            (
+                chain.author.clone().filter(|_| root == chain.snapshot),
+                chain.output.clone(),
+                root == chain.snapshot,
+            )
+        };
+        if is_snapshot {
             for entry in &mut feedback {
-                if let Some(author) = author {
+                if let Some(author) = &author {
                     entry.attempt_id = self.latest(author).unwrap().attempt_id.clone();
                 }
-                entry.output.clone_from(&chain.output);
+                entry.output.clone_from(&output);
             }
         }
 
@@ -2042,11 +2316,11 @@ impl State {
             self.record_return(plan, root, &feedback);
         }
         if let Some(author) = author {
-            let Status::Succeeded { outputs } = &self.nodes[author].revision.status else {
+            let Status::Succeeded { outputs } = &self.nodes[&author].revision.status else {
                 return Err(format!("{root}: missing author {author}").into());
             };
-            self.repair(plan, author, outputs.clone(), feedback);
-            self.invalidate(plan, author, true)?;
+            self.repair(plan, &author, outputs.clone(), feedback);
+            self.invalidate(plan, &author, true)?;
         } else {
             let work = self.nodes[root].revision.operation.as_deref().unwrap();
             let detail = feedback
@@ -2062,8 +2336,13 @@ impl State {
         Ok(())
     }
 
-    fn reviews(&mut self, rule: ProcessRule, plan: &Plan) -> Result<(), Message> {
-        for (author, review) in &plan.reviews {
+    fn reviews(&mut self, rule: ProcessRule, plan: &mut Plan) -> Result<(), Message> {
+        let reviews: Vec<_> = plan
+            .reviews
+            .iter()
+            .map(|(author, review)| (author.clone(), review.clone()))
+            .collect();
+        for (author, review) in &reviews {
             let Status::Succeeded {
                 outputs: previous_outputs,
             } = &self.nodes[author].revision.status
@@ -2150,6 +2429,15 @@ impl State {
             {
                 continue;
             }
+            if self.retired.contains_key(id) {
+                if let Status::Blocked { reason } = &self.nodes[id].revision.status
+                    && self.unresolved(id).is_some()
+                {
+                    let reason = reason.clone();
+                    self.revision(id).status = self.retry(plan, id, reason)?;
+                }
+                continue;
+            }
 
             let revision = &self.nodes[id].revision;
             let next = match (&revision.status, &revision.gate) {
@@ -2188,7 +2476,7 @@ impl State {
 
     fn reconcile(
         &mut self,
-        plan: &Plan,
+        plan: &mut Plan,
         attempt: &str,
         outcome: &Outcome,
         diagnostics: &Diagnostics,
@@ -2210,11 +2498,15 @@ impl State {
             }
             self.run.record(&id, outcome, diagnostics)?.withdrawal = Some(Withdrawal::Stop);
 
-            self.revision(&id).status = if self.mode == Mode::Abandon {
-                Status::Cancelled
+            if self.retired.contains_key(&id) {
+                self.clear_retired(plan, &id);
             } else {
-                Status::Waiting
-            };
+                self.revision(&id).status = if self.mode == Mode::Abandon {
+                    Status::Cancelled
+                } else {
+                    Status::Waiting
+                };
+            }
             return Ok(());
         }
 
@@ -2320,7 +2612,7 @@ impl State {
                 self.run.record(&id, outcome, diagnostics)?;
                 return Ok(());
             }
-            if !checking && withdrawn {
+            if !checking && withdrawn && !self.retired.contains_key(&id) {
                 return Err("unexpected verification".into());
             }
 
@@ -2330,6 +2622,12 @@ impl State {
                     return Err("release not confirmed".into());
                 }
 
+                if self.retired.contains_key(&id) {
+                    if checking || !last.unresolved() {
+                        self.clear_retired(plan, &id);
+                    }
+                    return Ok(());
+                }
                 last.retry = Retry::Authorized;
                 self.reopen(plan, &id);
                 self.release();
@@ -2339,8 +2637,10 @@ impl State {
             // A late result supersedes the retry question, even after consent.
             self.last_mut(&id).retry = Retry::None;
             self.requests.retain(|_, q| q.node_id != id);
-            self.reopen(plan, &id);
-            self.release();
+            if !self.retired.contains_key(&id) {
+                self.reopen(plan, &id);
+                self.release();
+            }
             self.revision(&id).status = Status::Running {
                 attempt_id: attempt.into(),
             };
@@ -2383,6 +2683,7 @@ pub(crate) fn decide(
         return Err(Rejection::Conflict);
     }
 
+    let mut effective = previous.effective_plan(plan);
     let finished = matches!(event, Event::Finished { .. });
     if let Event::Finished {
         attempt_id,
@@ -2398,7 +2699,7 @@ pub(crate) fn decide(
     {
         if diagnostics.transferred() {
             previous
-                .validate_transfer(plan, action, finished, outcome, diagnostics)
+                .validate_transfer(&effective, action, finished, outcome, diagnostics)
                 .map_err(Rejection::Request)?;
         } else if action.reuse.is_some() {
             let start = match diagnostics.program_start {
@@ -2469,13 +2770,14 @@ pub(crate) fn decide(
         }
         Event::Revise { plan: new, .. } => {
             state.revise(plan, new).map_err(Rejection::Request)?;
+            effective = state.effective_plan(new);
         }
         Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(),
         _ if !previous.begun() => {
             return Err(Rejection::Request("queue has not started, use run".into()));
         }
         Event::Answer { request_id, answer } if state.mode != Mode::Abandon => {
-            state.answer(plan, request_id, answer)?
+            state.answer(&mut effective, request_id, answer)?
         }
         Event::AttemptTimeout {
             attempt_id,
@@ -2521,18 +2823,18 @@ pub(crate) fn decide(
             ..
         } => {
             let action = previous
-                .retryable(plan, node_id)
+                .retryable(&effective, node_id)
                 .map_err(Rejection::Request)?;
             if &action.attempt_id != attempt_id || *resume != previous.paused() {
                 return Err(Rejection::Conflict);
             }
             state.mode = Mode::Normal;
             state.last_mut(node_id).retry = Retry::Authorized;
-            state.reopen(plan, node_id);
+            state.reopen(&effective, node_id);
             state.release();
         }
         Event::Resume if state.mode != Mode::Abandon => {
-            state.resume(plan).map_err(Rejection::Request)?
+            state.resume(&effective).map_err(Rejection::Request)?
         }
         Event::Wake | Event::Activity => {}
         Event::Reconciled {
@@ -2541,7 +2843,7 @@ pub(crate) fn decide(
             diagnostics,
         } => {
             state
-                .reconcile(plan, attempt_id, outcome, diagnostics, rule)
+                .reconcile(&mut effective, attempt_id, outcome, diagnostics, rule)
                 .map_err(Rejection::Request)?;
         }
         Event::Finished {
@@ -2550,7 +2852,7 @@ pub(crate) fn decide(
             diagnostics,
         } => {
             state
-                .accept(plan, attempt_id, outcome, diagnostics, rule)
+                .accept(&mut effective, attempt_id, outcome, diagnostics, rule)
                 .map_err(Rejection::Request)?;
         }
         _ => {
@@ -2560,10 +2862,6 @@ pub(crate) fn decide(
         }
     }
 
-    let plan = match &event {
-        Event::Revise { plan, .. } => plan.as_ref(),
-        _ => plan,
-    };
     if state.mode == Mode::Abandon {
         if state.finished() {
             state.result = Status::Cancelled;
@@ -2571,7 +2869,9 @@ pub(crate) fn decide(
     } else if !state.begun() {
         state.result = Status::Waiting;
     } else {
-        state.reviews(rule, plan).map_err(Rejection::Request)?;
+        state
+            .reviews(rule, &mut effective)
+            .map_err(Rejection::Request)?;
         if !state.paused()
             && matches!(
                 event,
@@ -2579,10 +2879,10 @@ pub(crate) fn decide(
             )
         {
             state
-                .advance(rule, plan, &mut actions)
+                .advance(rule, &mut effective, &mut actions)
                 .map_err(Rejection::Request)?;
         } else {
-            state.result = state.close(plan, None, &plan.outputs);
+            state.result = state.close(&effective, None, &effective.outputs);
         }
     }
 

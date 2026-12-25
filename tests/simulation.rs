@@ -970,7 +970,7 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 14);
+    assert_eq!(list["data"].as_array().unwrap().len(), 15);
     for name in [
         "checks",
         "feature",
@@ -978,6 +978,7 @@ fn examples() {
         "research",
         "drawings",
         "documents",
+        "competitors",
         "issues",
         "report",
         "implement",
@@ -1057,6 +1058,7 @@ fn examples() {
                 ]),
                 "feature" => args.extend(["--input", "task=Add --json"]),
                 "developer" => args.extend(["--input", "prompt=Test"]),
+                "competitors" => args.extend(["--input", "topic=cli"]),
                 _ => {}
             }
             let plan = dir.cli(&args, 0);
@@ -2131,14 +2133,17 @@ fn foreach() {
     dir.cli(&["get", "workflows"], 2);
     dir.write(
         "workflows/outer.toml",
-        &outer.replace("input.docs", "call.report"),
+        &outer
+            .replace("inputs=['docs']\n", "")
+            .replace("input.docs", "call.report"),
     );
     let error = dir.cli(&["get", "workflows"], 2);
     assert!(
         error["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("plan time")
+            .contains("cycle"),
+        "{error}"
     );
 
     // A second reader of the pinned input array can ask a question without
@@ -2387,6 +2392,416 @@ inputs.docs={from="input.docs"}
 "#,
     );
     ordinary.cli(&["plan", "--workflow", "ordinary", "--input", "docs=[]"], 0);
+
+    // Dynamic foreach: three plan views, queue preview, catalogue, schemas and negative checks.
+    let dyn_dir = Sandbox::new();
+    dyn_dir.copy("examples/competitors");
+    let help = dyn_dir.cli(&["get", "plan"], 0);
+    let comp_workflow = include_str!("../examples/competitors/workflows/competitors.toml");
+    validate(
+        &help["data"]["schemas"]["workflow"],
+        &toml::from_str(comp_workflow).unwrap(),
+    );
+    let sim_help = dyn_dir.cli(&["get", "simulate"], 0);
+    let comp_answers = &sim_help["data"]["examples"]["competitors"];
+    validate(&sim_help["data"]["schemas"]["answers"], comp_answers);
+    dyn_dir.write("answers.json", &comp_answers.to_string());
+
+    let args = ["--workflow", "competitors", "--input", "topic=cli"];
+    let plan = dyn_dir.cli(&[&["plan"][..], &args].concat(), 0);
+    validate(&help["data"]["resultSchema"], &plan);
+    let nodes = &plan["data"]["nodes"];
+    assert_eq!(nodes.as_object().unwrap().len(), 3);
+    assert_eq!(
+        nodes["research"]["foreach"],
+        json!({"from":"search.competitors","as":"company"})
+    );
+    assert!(nodes["research"]["foreach"].get("members").is_none());
+    assert!(nodes.get("research/0").is_none());
+    assert_eq!(
+        nodes["research"]["inputs"]["topic"],
+        json!({"from":"input.topic"})
+    );
+    assert_eq!(
+        nodes["combine"]["inputs"]["reports"],
+        json!({"from":"research.report"})
+    );
+    for mode in [vec!["plan"], vec!["plan", "--graph"]] {
+        let text = dyn_dir.start(&[&mode[..], &args].concat()).wait(0);
+        assert!(
+            text.contains("research × N")
+                && text.contains("foreach search.competitors as company")
+                && text.contains("bin/competitors")
+                && text.contains("input.topic → research.topic")
+                && text.contains("research.report → combine.reports"),
+            "{text}"
+        );
+    }
+    let add = dyn_dir.cli(&[&["add", "--dry-run"][..], &args].concat(), 0);
+    assert_eq!(
+        add["data"]["plan"]["nodes"]["J1/research"]["foreach"],
+        json!({"from":"J1/search.competitors","as":"company"})
+    );
+    assert!(
+        add["data"]["plan"]["nodes"]["J1/research"]["foreach"]
+            .get("members")
+            .is_none()
+    );
+    assert!(add["data"]["plan"]["nodes"].get("J1/research/0").is_none());
+    let card = dyn_dir.cli(&["get", "workflows", "competitors"], 0);
+    assert_eq!(card["data"]["nodes"]["research"], "research@1");
+    assert!(!dyn_dir.home.path().join(".local").exists());
+
+    // Simulate dynamic workflow: with full answers, without answers, and with a missing member answer.
+    let sim_ok = dyn_dir.cli(
+        &[&["simulate", "--answers", "answers.json"][..], &args].concat(),
+        0,
+    );
+    validate(&sim_help["data"]["resultSchema"], &sim_ok);
+    assert_eq!(
+        sim_ok["data"]["plan"]["nodes"]["research"]["foreach"]["members"],
+        json!(["research/0", "research/1", "research/2"])
+    );
+    for i in 0..3 {
+        assert!(
+            sim_ok["data"]["plan"]["nodes"]
+                .get(format!("research/{i}"))
+                .is_some()
+        );
+    }
+    assert_eq!(
+        sim_ok["data"]["state"]["result"]["outputs"]["summary"]["value"],
+        "cli-alpha (cli) | cli-beta (cli) | cli-gamma (cli)"
+    );
+    let wait_search = dyn_dir.cli(&[&["simulate"][..], &args].concat(), 3);
+    assert_eq!(
+        wait_search["data"]["waitingFor"]["action"]["nodeId"],
+        "search"
+    );
+    let mut partial = comp_answers.clone();
+    partial["nodes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("research/1");
+    dyn_dir.write("partial.json", &partial.to_string());
+    let wait_member = dyn_dir.cli(
+        &[&["simulate", "--answers", "partial.json"][..], &args].concat(),
+        3,
+    );
+    assert_eq!(
+        wait_member["data"]["waitingFor"]["action"]["nodeId"],
+        "research/1"
+    );
+
+    // Dynamic list through an ordinary workflow call.
+    let comp_config = include_str!("../examples/competitors/autopilot.toml");
+    dyn_dir.write(
+        "autopilot.toml",
+        &format!(
+            "{comp_config}\n[operations.'inner@1']\nkind='workflow'\nworkflow='inner'\n[operations.'file-read@1']\nkind='external'\nargv=['read']\ninputs.doc={{type='string',format='artifact'}}\noutputs.out={{type='string',format='artifact'}}\n[operations.'scalar@1']\nkind='external'\nargv=['scalar']\noutputs.one={{type='string'}}\noutputs.file={{type='string',format='artifact'}}\noutputs.untyped={{type='array'}}\noutputs.nums={{type='array',items={{type='integer'}}}}\n[operations.'agent-item@1']\nkind='agent'\nexecutor='opencode2'\ninstruction='one'\ninputs.company={{type='string'}}\noutputs.report={{type='string'}}\n"
+        ),
+    );
+    dyn_dir.write(
+        "workflows/inner.toml",
+        r#"version=1
+inputs=["companies","topic"]
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="input.companies",as="company"}
+inputs.topic={from="input.topic"}
+[outputs]
+reports={from="research.report"}
+"#,
+    );
+    dyn_dir.write(
+        "workflows/via-call.toml",
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="search"
+uses="search@1"
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="call"
+uses="inner@1"
+inputs.companies={from="search.competitors"}
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="combine"
+uses="combine@1"
+inputs.reports={from="call.reports"}
+[outputs]
+summary={from="combine.summary"}
+"#,
+    );
+    let via_plan = dyn_dir.cli(
+        &["plan", "--workflow", "via-call", "--input", "topic=cli"],
+        0,
+    );
+    assert_eq!(
+        via_plan["data"]["nodes"]["call/research"]["foreach"],
+        json!({"from":"search.competitors","as":"company"})
+    );
+    assert!(
+        via_plan["data"]["nodes"]["call/research"]["foreach"]
+            .get("members")
+            .is_none()
+    );
+    dyn_dir.write(
+        "via-answers.json",
+        &json!({"format":1,"nodes":{
+            "search":[{"response":{"status":"completed","message":"ok","outputs":{"competitors":["x","y"]}}}],
+            "call/research/0":[{"response":{"status":"completed","message":"ok","outputs":{"report":"rx"}}}],
+            "call/research/1":[{"response":{"status":"completed","message":"ok","outputs":{"report":"ry"}}}],
+            "combine":[{"response":{"status":"completed","message":"ok","outputs":{"summary":"rx | ry"}}}]
+        }})
+        .to_string(),
+    );
+    let via_sim = dyn_dir.cli(
+        &[
+            "simulate",
+            "--workflow",
+            "via-call",
+            "--input",
+            "topic=cli",
+            "--answers",
+            "via-answers.json",
+        ],
+        0,
+    );
+    assert_eq!(
+        via_sim["data"]["plan"]["nodes"]["call/research"]["foreach"]["members"],
+        json!(["call/research/0", "call/research/1"])
+    );
+    assert_eq!(
+        via_sim["data"]["state"]["result"]["outputs"]["summary"]["value"],
+        "rx | ry"
+    );
+
+    // Chained artifact foreach (group -> group) is allowed; plain strings into artifact are rejected.
+    dyn_dir.write(
+        "workflows/chained-files.toml",
+        r#"version=1
+inputs=["docs"]
+[[nodes]]
+id="first"
+uses="file-read@1"
+foreach={from="input.docs",as="doc"}
+[[nodes]]
+id="second"
+uses="file-read@1"
+foreach={from="first.out",as="doc"}
+[outputs]
+files={from="second.out"}
+"#,
+    );
+    dyn_dir.write("f.txt", "hello");
+    let chained = dyn_dir.cli(
+        &[
+            "plan",
+            "--workflow",
+            "chained-files",
+            "--input",
+            r#"docs=["f.txt"]"#,
+        ],
+        0,
+    );
+    assert_eq!(
+        chained["data"]["nodes"]["first"]["foreach"]["members"],
+        json!(["first/0"])
+    );
+    assert_eq!(
+        chained["data"]["nodes"]["second"]["foreach"],
+        json!({"from":"first.out","as":"doc"})
+    );
+    // Agent settings, resources, timeout, and retry on dynamic template are checked and shown.
+    dyn_dir.write(
+        "workflows/agent-template.toml",
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="search"
+uses="search@1"
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="research"
+uses="agent-item@1"
+model="openai/gpt-5"
+effort="high"
+timeout="30s"
+retry={limit=1,delay="5s",on=["invalidResponse"]}
+foreach={from="search.competitors",as="company"}
+"#,
+    );
+    let agent_plan = dyn_dir
+        .start(&[
+            "plan",
+            "--workflow",
+            "agent-template",
+            "--input",
+            "topic=cli",
+        ])
+        .wait(0);
+    assert!(
+        agent_plan.contains("research × N")
+            && agent_plan.contains("model = openai/gpt-5")
+            && agent_plan.contains("effort = high")
+            && agent_plan.contains("timeout = 30s")
+            && agent_plan.contains("invalidResponse"),
+        "{agent_plan}"
+    );
+    // Invalid agent call settings (opencode2 effort without model) on dynamic template rejected at plan time.
+    dyn_dir.write(
+        "workflows/agent-template.toml",
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="search"
+uses="search@1"
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="research"
+uses="agent-item@1"
+effort="high"
+foreach={from="search.competitors",as="company"}
+"#,
+    );
+    let agent_err = dyn_dir.cli(
+        &[
+            "plan",
+            "--workflow",
+            "agent-template",
+            "--input",
+            "topic=cli",
+        ],
+        2,
+    );
+    assert!(
+        agent_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("research"),
+        "{agent_err}"
+    );
+    dyn_dir.write("workflows/agent-template.toml", "version=1\nnodes=[]");
+
+    // Negative cases: unknown output, scalar, JSON file path, untyped array, incompatible item type,
+    // false file list, artifact array into plain string, self-ref, cycle through call input, repeated workflow.
+    let bad_cases = [
+        // Unknown output
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="search"
+uses="search@1"
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="search.missing",as="company"}
+inputs.topic={from="input.topic"}"#,
+        // Scalar string
+        r#"version=1
+[[nodes]]
+id="s"
+uses="scalar@1"
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="s.one",as="company"}
+inputs.topic={value="t"}"#,
+        // JSON file path (artifact scalar, must not be expanded)
+        r#"version=1
+[[nodes]]
+id="s"
+uses="scalar@1"
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="s.file",as="company"}
+inputs.topic={value="t"}"#,
+        // Untyped array (unknown items type)
+        r#"version=1
+[[nodes]]
+id="s"
+uses="scalar@1"
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="s.untyped",as="company"}
+inputs.topic={value="t"}"#,
+        // Incompatible item type (integer -> string)
+        r#"version=1
+[[nodes]]
+id="s"
+uses="scalar@1"
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="s.nums",as="company"}
+inputs.topic={value="t"}"#,
+        // False file list (plain string array -> artifact input)
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="search"
+uses="search@1"
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="read"
+uses="file-read@1"
+foreach={from="search.competitors",as="doc"}"#,
+        // Artifact array into plain string input
+        r#"version=1
+inputs=["docs"]
+[[nodes]]
+id="first"
+uses="file-read@1"
+foreach={from="input.docs",as="doc"}
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="first.out",as="company"}
+inputs.topic={value="t"}"#,
+        // Direct self-reference
+        r#"version=1
+[[nodes]]
+id="research"
+uses="research@1"
+foreach={from="research.report",as="company"}
+inputs.topic={value="t"}"#,
+        // Cycle through ordinary call input
+        r#"version=1
+[[nodes]]
+id="call"
+uses="inner@1"
+inputs.companies={from="after.competitors"}
+inputs.topic={value="t"}
+[[nodes]]
+id="after"
+uses="search@1"
+inputs.topic={value="t"}
+after=["call"]"#,
+        // Repeated workflow with dynamic list (not allowed; only external/agent)
+        r#"version=1
+inputs=["topic"]
+[[nodes]]
+id="search"
+uses="search@1"
+inputs.topic={from="input.topic"}
+[[nodes]]
+id="rep"
+uses="inner@1"
+foreach={from="search.competitors",as="topic"}
+inputs.companies={value=["a"]}"#,
+    ];
+    for (i, graph) in bad_cases.iter().enumerate() {
+        dyn_dir.write("workflows/bad.toml", graph);
+        let err = dyn_dir.cli(&["get", "workflows"], 2);
+        assert!(err["error"]["code"] == "invalid_project", "case {i}: {err}");
+    }
+    dyn_dir.write("workflows/bad.toml", "version=1\nnodes=[]");
 }
 
 fn compilation() {

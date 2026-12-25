@@ -263,6 +263,8 @@ pub(crate) struct Build {
 #[derive(Clone)]
 pub(crate) struct Session {
     pub build: Option<Build>,
+    pub initial: Plan,
+    pub pinned: Plan,
     pub plan: Plan,
     pub state: State,
     pub history: Vec<Record>,
@@ -276,6 +278,8 @@ impl Session {
     pub fn new(plan: Plan) -> Self {
         Self {
             build: None,
+            initial: plan.clone(),
+            pinned: plan.clone(),
             plan,
             state: State::default(),
             history: Vec::new(),
@@ -366,10 +370,15 @@ impl Session {
             return Err(Error::Runtime("non-monotonic time".into()));
         }
 
-        let (state, mut record) = decide(Self::PROCESS, &self.plan, &self.state, time, event)?;
+        let (state, mut record) = decide(Self::PROCESS, &self.pinned, &self.state, time, event)?;
+        let next_pinned = match &record.event {
+            Event::Revise { plan, .. } => plan.as_ref(),
+            _ => &self.pinned,
+        };
+        let next_plan = state.effective_plan(next_pinned);
         let durations = self.durations(time);
         let busy_ms = self.busy_ms + self.active_delta(time);
-        record.notifications = self.notices(&state, &record, &durations, busy_ms);
+        record.notifications = self.notices(&next_plan, &state, &record, &durations, busy_ms);
 
         self.history
             .try_reserve(1)
@@ -384,8 +393,9 @@ impl Session {
         self.active_ms = durations;
         self.busy_ms = busy_ms;
         if let Event::Revise { plan, .. } = &record.event {
-            self.plan = *plan.clone();
+            self.pinned = *plan.clone();
         }
+        self.plan = next_plan;
         self.track_questions(&state, &record);
         self.history.push(record);
         self.state = state;
@@ -528,9 +538,9 @@ impl Session {
     }
 
     pub fn replay(&self) -> Result<(), Message> {
-        let copy = Self::restore(self.plan.clone(), self.history.clone())?;
+        let copy = Self::restore(self.initial.clone(), self.history.clone())?;
 
-        if copy.state != self.state {
+        if copy.state != self.state || copy.plan != self.plan || copy.pinned != self.pinned {
             return Err("replay state mismatch".into());
         }
 

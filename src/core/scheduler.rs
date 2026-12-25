@@ -145,7 +145,7 @@ pub(super) fn candidates<'a>(
         ordered.sort_by_key(|(id, _)| q.jobs.iter().position(|j| j.job_id == plan.job(id)));
     }
     for (id, status) in ordered {
-        if **status != Status::Waiting || delayed(id) {
+        if **status != Status::Waiting || plan.is_call(id) || delayed(id) {
             continue;
         }
 
@@ -293,7 +293,7 @@ pub(crate) fn waits<'a>(
                 WaitKind::Held,
                 msg!("Step {id} is held. See inspect for details", id),
             ));
-        } else if reasons.is_empty() {
+        } else if reasons.is_empty() && !plan.is_call(id) {
             for resource in capacity.exhausted(step) {
                 let mut wait = match resource {
                     None => WaitReason::new(WaitKind::MaxParallel, "maxParallel"),

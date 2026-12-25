@@ -1,5 +1,5 @@
-use super::{Effect, Examples, begin, events, explore, original, starts};
-use crate::app::{Action, Event, Outcome, Session, Status};
+use super::{Effect, Examples, begin, events, explore, original, probe, starts};
+use crate::app::{Action, Diagnostics, Event, Map, Outcome, ProgramStart, Session, Status};
 use crate::message::Message;
 use crate::simulation::Simulation;
 
@@ -15,7 +15,7 @@ const REPORT: [&str; DEPTH] = ["Pause", "Resume", ADMIT_A, ADMIT_B, FINISH_A, FI
 
 pub(in crate::simulation) fn mismatch(reason: Message) -> Message {
     format!(
-        "admission, {WIDTH} requests after Begin, depth {DEPTH} for parallel-join and 4 for transfer: {}",
+        "admission, {WIDTH} requests after Begin, depth {DEPTH} for parallel-join and dynamic foreach, 4 for transfer: {}",
         reason.english()
     )
     .into()
@@ -26,6 +26,7 @@ pub(in crate::simulation) fn run(
     initial: Session,
 ) -> Result<Session, Message> {
     transfer(&sim.run_id)?;
+    dynamic(&sim.run_id)?;
     let list = Session::new(crate::simulation::agents::list_plan("parallel-join", 2)?);
     let mut second = Simulation {
         run_id: sim.run_id.clone(),
@@ -445,6 +446,192 @@ fn transfer(run: &str) -> Result<(), Message> {
                 || (path == ["Copy"] || path == ["Admit", "Finish"]) && deliveries != 1
             {
                 return Err("INV-029: inconsistent transfer, start or delivery".into());
+            }
+            Ok(())
+        },
+    )?;
+    examples.finish(run).map(|_| ())
+}
+
+fn dynamic(run: &str) -> Result<(), Message> {
+    use Effect::{Recorded, Rejected};
+    let initial = Session::new(crate::simulation::agents::dynamic_list_plan(2)?);
+    let root = begin(&initial, run)?;
+    let search = original(&root, "search")?.clone();
+    if root.history[0].actions.len() != 1
+        || root.plan.nodes["read"]
+            .foreach
+            .as_ref()
+            .unwrap()
+            .members
+            .is_some()
+    {
+        return Err("dynamic foreach: expected only search before list arrives".into());
+    }
+    let admit_search = Event::Admit {
+        attempt_id: search.attempt_id.clone(),
+        site: crate::simulation::site(&root.plan, &search),
+    };
+    let (effect, root) = probe(&root, run, &admit_search)?;
+    if effect != Recorded {
+        return Err("dynamic foreach: expected Admit(search)".into());
+    }
+    let search_done = Event::Finished {
+        attempt_id: search.attempt_id.clone(),
+        outcome: Outcome::Completed {
+            message: "found".into(),
+            outputs: Map::from([("documents".into(), serde_json::json!([10, 20]))]),
+        },
+        diagnostics: Diagnostics {
+            program_start: Some(ProgramStart::Confirmed),
+            group_stopped: Some(true),
+            exit_code: Some(0),
+            ..Default::default()
+        },
+    };
+    let mut examples = Examples {
+        required: vec![
+            (
+                &["Finished(search)", "Admit(read/0)", "Admit(read/1)"],
+                Recorded,
+            ),
+            (
+                &["Finished(search)", "Admit(read/1)", "Admit(read/0)"],
+                Recorded,
+            ),
+            (&["Finished(search)", "Finished(search)"], Rejected),
+            (&["Finished(search)", "Cancel", "Admit(read/0)"], Rejected),
+            (&["Cancel", "Finished(search)"], Recorded),
+            (&["Stop", "Finished(search)"], Recorded),
+            (
+                &["Finished(search)", "Stop", "Resume", "Admit(read/0)"],
+                Rejected,
+            ),
+            (&["Finished(search)", "Pause", "Admit(read/0)"], Rejected),
+            (
+                &[
+                    "Finished(search)",
+                    "Pause",
+                    "Resume",
+                    "Admit(read/0)",
+                    "Admit(read/1)",
+                ],
+                Recorded,
+            ),
+            (
+                &[
+                    "Pause",
+                    "Finished(search)",
+                    "Resume",
+                    "Wake",
+                    "Admit(read/0)",
+                    "Admit(read/1)",
+                ],
+                Recorded,
+            ),
+        ],
+        report: &["Finished(search)", "Admit(read/0)", "Admit(read/1)"],
+        saved: None,
+    };
+    explore(
+        root,
+        run,
+        DEPTH,
+        |s| {
+            let mut probes = vec![
+                ("Pause".into(), Event::Pause),
+                ("Resume".into(), Event::Resume),
+                ("Stop".into(), Event::Stop),
+                ("Cancel".into(), Event::Cancel),
+                ("Wake".into(), Event::Wake),
+                ("Finished(search)".into(), search_done.clone()),
+            ];
+            for node in ["read/0", "read/1"] {
+                if let Some(a) = s
+                    .history
+                    .iter()
+                    .flat_map(starts)
+                    .find(|a| a.node_id == node)
+                {
+                    probes.push((
+                        format!("Admit({node})"),
+                        Event::Admit {
+                            attempt_id: a.attempt_id.clone(),
+                            site: crate::simulation::site(&s.plan, a),
+                        },
+                    ));
+                }
+            }
+            (probes.len(), probes)
+        },
+        |path, _, _, effect, branch| {
+            examples.observe(path, effect, branch)?;
+            if effect != Recorded {
+                return Ok(());
+            }
+            let (last, prior) = branch.history.split_last().unwrap();
+            let cancelled = branch.history.iter().position(|r| r.event == Event::Cancel);
+            let stopped_mode = branch
+                .history
+                .iter()
+                .rev()
+                .find(|r| {
+                    matches!(
+                        r.event,
+                        Event::Pause | Event::Stop | Event::Resume | Event::Cancel
+                    )
+                })
+                .is_some_and(|r| !matches!(r.event, Event::Resume));
+            if let Event::Admit { attempt_id, .. } = &last.event {
+                let reserved = prior
+                    .iter()
+                    .position(|r| starts(r).any(|a| &a.attempt_id == attempt_id));
+                let revoked = reserved.is_none_or(|at| {
+                    prior[at + 1..]
+                        .iter()
+                        .any(|r| matches!(r.event, Event::Stop | Event::Cancel))
+                });
+                let already = prior.iter().any(
+                    |r| matches!(&r.event, Event::Admit { attempt_id: id, .. } if id == attempt_id),
+                );
+                if cancelled.is_some() || stopped_mode || revoked || already {
+                    return Err(
+                        format!("dynamic foreach: forbidden admission of {attempt_id}").into(),
+                    );
+                }
+            }
+            let mut count0 = 0usize;
+            let mut count1 = 0usize;
+            let mut search_accepted = false;
+            let search_revoked = branch
+                .history
+                .iter()
+                .position(|r| matches!(r.event, Event::Stop | Event::Cancel));
+            for (index, record) in branch.history.iter().enumerate() {
+                if record.event == search_done && search_revoked.is_none_or(|stop| index < stop) {
+                    search_accepted = true;
+                }
+                let r0 = starts(record).filter(|a| a.node_id == "read/0").count();
+                let r1 = starts(record).filter(|a| a.node_id == "read/1").count();
+                if r0 != r1 || (r0 > 0 && !search_accepted) {
+                    return Err("dynamic foreach: partial or premature composition".into());
+                }
+                if starts(record).any(|a| a.node_id == "C") {
+                    return Err("dynamic foreach: premature C".into());
+                }
+                count0 += r0;
+                count1 += r1;
+            }
+            if count0 > 1 || count1 > 1 {
+                return Err("dynamic foreach: repeated composition".into());
+            }
+            let expected = if count0 == 1 {
+                Some(vec!["read/0".into(), "read/1".into()])
+            } else {
+                None
+            };
+            if branch.plan.nodes["read"].foreach.as_ref().unwrap().members != expected {
+                return Err("dynamic foreach: inconsistent group members".into());
             }
             Ok(())
         },

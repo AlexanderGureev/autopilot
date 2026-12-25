@@ -108,6 +108,14 @@ const EXAMPLES: &[Example] = &[
         "inbox/sample.txt",
     ),
     example!(
+        "competitors",
+        "examples/competitors",
+        "ap plan --workflow competitors --input topic=cli",
+        "autopilot.toml",
+        "workflows/competitors.toml",
+        "bin/competitors",
+    ),
+    example!(
         "issues",
         "examples/issues",
         "ap add --all --dry-run",

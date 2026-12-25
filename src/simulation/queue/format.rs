@@ -877,6 +877,29 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), Message> {
             )?;
         }
     }
+    // Dynamic foreach is rejected at Git queue planning time.
+    let dyn_config = format!(
+        "{PROJECT}\n[operations.'find@1']\nkind='external'\nargv=['find']\noutputs.items={{type='array',items={{type='string'}}}}\n[operations.'work@1']\nkind='external'\nargv=['work']\ninputs.item={{type='string'}}\n"
+    );
+    let mut dyn_graphs = graphs.clone();
+    dyn_graphs.insert(
+        "dynamic".into(),
+        "version=1\n[[nodes]]\nid='find'\nuses='find@1'\n[[nodes]]\nid='each'\nuses='work@1'\nforeach={from='find.items',as='item'}\n".into(),
+    );
+    let dyn_cfg = Catalog::read(&dyn_config, &dyn_graphs)?;
+    let mut dyn_session = empty(&dyn_cfg);
+    let dyn_err = change(
+        &mut dyn_session,
+        &dyn_cfg,
+        crate::app::Edit::Manual {
+            workflow: "dynamic".into(),
+            input: vec![],
+            after: Names::new(),
+        },
+    )
+    .expect_err("expected Git queue refusal for dynamic foreach")
+    .english();
+    ensure(dyn_err.contains("dynamic foreach"), &dyn_err)?;
     for config in [
         PROJECT.replace(
             "from = \"path\"",

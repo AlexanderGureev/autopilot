@@ -135,6 +135,32 @@ impl InputSchema {
         self.schemas().iter().any(artifact_list)
     }
 
+    pub(super) fn accepts_dynamic_list(&self, actual: &Value) -> Result<(), String> {
+        if actual["type"] != "array" {
+            let got = actual["type"].as_str().unwrap_or("unknown");
+            return Err(format!("constraint type: expected array, got {got}"));
+        }
+        let items = &actual["items"];
+        let kind = &items["type"];
+        let slice = kind
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(kind), Vec::as_slice);
+        let kinds: Vec<_> = slice.iter().filter_map(Value::as_str).collect();
+        let known = items.is_object()
+            && !kinds.is_empty()
+            && kinds.len() == slice.len()
+            && kinds.iter().all(|k| {
+                matches!(
+                    *k,
+                    "string" | "integer" | "number" | "boolean" | "array" | "object" | "null"
+                )
+            });
+        if !known {
+            return Err("foreach requires an array with a known items type".into());
+        }
+        self.list().accepts_output(actual, true)
+    }
+
     pub(super) fn accepts_output(&self, actual: &Value, collected: bool) -> Result<(), String> {
         if self.kind().is_none() {
             return Ok(());

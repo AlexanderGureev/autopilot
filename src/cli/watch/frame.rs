@@ -109,6 +109,13 @@ pub(super) fn short(
         .and_then(|p| id.strip_prefix(p))
         .and_then(|rest| rest.strip_prefix('/'))
         .unwrap_or(id);
+    if s.plan.nodes[id]
+        .foreach
+        .as_ref()
+        .is_some_and(|g| g.members.is_none())
+    {
+        return (depth, format!("{name} × N"));
+    }
     (depth, name.into())
 }
 

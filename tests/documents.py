@@ -318,6 +318,170 @@ data={from="read.nested"}
     assert result["status"] == "failed" and "nesting limit" in result["reason"]
 
 
+def dynamic_list():
+    project_for("dynamic-list")
+    calls = home / "dynamic-search-calls"
+    fail_second = home / "dynamic-fail-second"
+    (project / "autopilot.toml").write_text("""version=2
+[execution]
+maxParallel=2
+[operations."search@1"]
+kind="external"
+outputs.items={type="array",items={type="string",minLength=1},maxItems=5}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/; <STDIN>;
+open my $log, ">>", "$ENV{HOME}/dynamic-search-calls" or die $!;
+print $log "search\\n";
+close $log or die;
+print encode_json({status=>"completed",message=>"ok",outputs=>{items=>["first","second"]}});
+''']
+[operations."stage1@1"]
+kind="external"
+inputs.name={type="string",minLength=1}
+outputs.file={type="string",format="artifact"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/;
+my $req = decode_json(<STDIN>);
+my $name = $req->{inputs}{name};
+die "second offline" if $name eq "second" && -e "$ENV{HOME}/dynamic-fail-second";
+open my $out, ">", "$req->{artifactDir}/result.bin" or die $!;
+print $out "payload-$name";
+close $out or die;
+print encode_json({status=>"completed",message=>"ok",outputs=>{file=>"result.bin"}});
+''']
+[operations."stage2@1"]
+kind="external"
+inputs.doc={type="string",format="artifact"}
+outputs.out={type="string",format="artifact"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/;
+my $req = decode_json(<STDIN>);
+open my $in, "<", $req->{inputs}{doc} or die $!;
+my $body = do { local $/; <$in> };
+close $in;
+open my $out, ">", "$req->{artifactDir}/result.bin" or die $!;
+print $out uc($body);
+close $out or die;
+print encode_json({status=>"completed",message=>"ok",outputs=>{out=>"result.bin"}});
+''']
+[operations."combine@1"]
+kind="external"
+inputs.files={type="array",items={type="string",format="artifact"}}
+outputs.summary={type="string"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/;
+my $req = decode_json(<STDIN>);
+my @parts;
+for my $path (@{$req->{inputs}{files}}) {
+    open my $in, "<", $path or die $!;
+    push @parts, do { local $/; <$in> };
+    close $in;
+}
+print encode_json({status=>"completed",message=>"ok",outputs=>{summary=>join(",",@parts)}});
+''']
+[operations."ping@1"]
+kind="external"
+outputs.ok={type="string"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'local $/; <STDIN>; print encode_json({status=>"completed",message=>"ok",outputs=>{ok=>"pong"}});']
+""")
+    (project / "workflows/discover.toml").write_text("""version=1
+[[nodes]]
+id="search"
+uses="search@1"
+[[nodes]]
+id="stage1"
+uses="stage1@1"
+foreach={from="search.items",as="name"}
+[[nodes]]
+id="stage2"
+uses="stage2@1"
+foreach={from="stage1.file",as="doc"}
+[[nodes]]
+id="combine"
+uses="combine@1"
+inputs.files={from="stage2.out"}
+[outputs]
+files={from="stage2.out"}
+summary={from="combine.summary"}
+""")
+    (project / "workflows/neighbor.toml").write_text("""version=1
+[[nodes]]
+id="ping"
+uses="ping@1"
+[outputs]
+ok={from="ping.ok"}
+""")
+
+    preview = ap("add", "--workflow", "discover", "--dry-run")["data"]["plan"]
+    assert "members" not in preview["nodes"]["J1/stage1"]["foreach"]
+    assert "members" not in preview["nodes"]["J1/stage2"]["foreach"]
+    rid = ap("add", "--workflow", "discover")["runId"]
+    fail_second.touch()
+    ap("run", code=1)
+    assert calls.read_text().splitlines() == ["search"]
+
+    # After CLI exit, SQLite replay preserves the composition while the pinned plan stays unchanged.
+    pinned = ap("plan")["data"]
+    assert "members" not in pinned["nodes"]["J1/stage1"]["foreach"]
+    inspected = ap("inspect", "J1/stage1", "--run", rid)["data"]
+    assert inspected["nodes"]["J1/stage1"]["planned"]["foreach"]["members"] == [
+        "J1/stage1/0",
+        "J1/stage1/1",
+    ]
+    stage1_0 = ap("inspect", "J1/stage1/0", "--run", rid)["data"]["nodes"]["J1/stage1/0"]
+    first_hash = stage1_0["diagnostics"]["artifacts"]["file"]
+    assert first_hash == hashlib.sha256(b"payload-first").hexdigest()
+
+    # Add and move a neighbor job without re-running search or losing stage1/0.
+    ap("add", "--workflow", "neighbor")
+    ap("move", "J2", "--first")
+    assert calls.read_text().splitlines() == ["search"]
+    assert ap("inspect", "J1/stage1", "--run", rid)["data"]["nodes"]["J1/stage1"]["planned"]["foreach"]["members"] == [
+        "J1/stage1/0",
+        "J1/stage1/1",
+    ]
+
+    # Resume opens retry question for J1/stage1/1 only and executes J2.
+    fail_second.unlink()
+    ap("resume", "--run", rid, code=3)
+    retry, = ap("inbox", "--run", rid)["data"]
+    assert retry["nodeId"] == "J1/stage1/1" and retry["retry"]
+    ap("answer", retry["requestId"], "--approve", "--run", rid)
+
+    # Corrupting J1/stage1/0's stored artifact stops continuation before stage2 runs.
+    stored = state / rid / "artifacts" / first_hash
+    stored.write_bytes(b"corrupt")
+    assert ap("resume", "--run", rid, code=1)["error"]["code"] == "storage"
+    stored.write_bytes(b"payload-first")
+
+    # Resuming now finishes J1/stage1/1, stage2/0..1, and combine without repeating search.
+    ap("resume", "--run", rid)
+    assert calls.read_text().splitlines() == ["search"]
+    j1 = ap("inspect", "J1", "--run", rid)["data"]
+    assert j1["nodes"]["J1/search"]["attemptIds"] == ["J1:J1/search:1"]
+    assert j1["nodes"]["J1/stage1/0"]["attemptIds"] == ["J1:J1/stage1/0:1"]
+    assert j1["nodes"]["J1/stage1/1"]["attemptIds"] == ["J1:J1/stage1/1:1", "J1:J1/stage1/1:2"]
+    assert j1["nodes"]["J1/stage2"]["planned"]["foreach"]["members"] == [
+        "J1/stage2/0",
+        "J1/stage2/1",
+    ]
+    files = j1["result"]["outputs"]["files"]
+    assert files["value"] == ["result.bin", "result.bin"]
+    assert j1["result"]["outputs"]["summary"]["value"] == "PAYLOAD-FIRST,PAYLOAD-SECOND"
+    expected_bytes = [b"PAYLOAD-FIRST", b"PAYLOAD-SECOND"]
+    expected_hashes = [hashlib.sha256(b).hexdigest() for b in expected_bytes]
+    assert [m["source"] for m in files["members"]] == ["J1/stage2/0.out", "J1/stage2/1.out"]
+    assert [m["artifact"] for m in files["members"]] == expected_hashes
+    assert len({m["attemptId"] for m in files["members"]}) == 2
+    assert len(j1["artifacts"]) == 2
+    for i, row in enumerate(j1["artifacts"]):
+        assert row["index"] == i and row["name"] == "files" and row["sha256"] == expected_hashes[i]
+        assert row["version"] == files["members"][i]["version"]
+        assert Path(row["path"]).read_bytes() == expected_bytes[i]
+    assert ap("inspect", "J2", "--run", rid)["data"]["result"]["outputs"]["ok"]["value"] == "pong"
+    discard(rid)
+
+
 def montage(enabled):
     import time
     inbox = project_for(f"montage-{enabled}")
@@ -641,6 +805,7 @@ with tempfile.TemporaryDirectory() as tmp:
     montage(False)
     montage(True)
     file_list()
+    dynamic_list()
     binary_documents()
     standard_directories()
     lost_repair()

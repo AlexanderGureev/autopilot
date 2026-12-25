@@ -208,7 +208,10 @@ fn graph(name: &str, workflow: &str, seed: u64) -> Result<(Simulation, Session),
 
 fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, Message> {
     match name {
-        "parallel-join" => agents::list_join(workflow, 20)?,
+        "parallel-join" => {
+            agents::list_join(workflow, 20)?;
+            agents::dynamic_list_join()?;
+        }
         "nested-join" => {
             agents::list_join(workflow, 0)?;
             agents::list_join(workflow, 2)?;

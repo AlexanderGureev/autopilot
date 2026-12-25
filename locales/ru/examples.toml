@@ -109,6 +109,17 @@ instructions = """
   ap run --workflow send --input document=inbox/sample.txt
 prepare@1 может взять файл из истории. send@1 каждый раз дописывает его в outbox. Не ставьте reuse = true для обязательного действия."""
 
+[competitors]
+purpose = "Поиск списка, параллельный разбор каждого элемента и общий отчёт без Git и моделей"
+instructions = """
+Сохраните файлы с их путями в пустой папке. Нужен /usr/bin/perl с JSON::PP.
+  ap plan --workflow competitors --input topic=cli
+  ap plan --workflow competitors --input topic=cli --graph
+  ap run --workflow competitors --input topic=cli
+Предпросмотр показывает research × N без members. Поле maxItems = 20 в схеме outputs.competitors шага search@1 ограничивает размер списка, а maxParallel = 2 в [execution] — число одновременных разборов. Для симуляции сохраните data.examples.competitors из ap get simulate --json в answers.json и выполните
+  ap simulate --workflow competitors --input topic=cli --answers answers.json --json
+Без ответа симуляция остановится с кодом 3 перед первым отсутствующим шагом, включая search."""
+
 [issues]
 purpose = "Задания от программы, которая читает трекер, без промежуточных файлов"
 instructions = """

@@ -1261,7 +1261,7 @@ impl<H: Host> Operator<'_, H> {
         )?;
         let plan = compile(root)?;
         if let Some((id, mut session)) = selected.current {
-            if plan != session.plan {
+            if plan != session.pinned {
                 return Err(Error::Request(
                     format!("conflict with active run {id}").into(),
                 ));
@@ -1419,7 +1419,7 @@ impl<H: Host> Operator<'_, H> {
                 let snapshot = session.summary(&id, live, super::now().map_err(Error::Runtime)?);
                 return Ok(Reply::Queue(Box::new(snapshot.into_queue())));
             }
-            Task::Plan => return Ok(Reply::Plan(Box::new(session.plan))),
+            Task::Plan => return Ok(Reply::Plan(Box::new(session.pinned))),
             Task::Run => {
                 if session.state.begun() {
                     let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
@@ -1479,7 +1479,7 @@ impl<H: Host> Operator<'_, H> {
             Task::Edit(_) => unreachable!(),
         };
         let mut proposal = session
-            .plan
+            .pinned
             .propose(&session.state, &catalog, edit)
             .map_err(|reason| match Error::from(reason) {
                 Error::Request(reason) if adding => Error::Request(Message::sentences([

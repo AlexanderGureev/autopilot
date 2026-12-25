@@ -395,7 +395,12 @@ impl Columns {
         };
         line.cell(self.name, |cell| {
             cell.spaces(2 * depth);
-            if s.plan.is_call(id) {
+            if s.plan.is_call(id)
+                && s.plan
+                    .nodes
+                    .values()
+                    .any(|n| n.parent.as_deref() == Some(id))
+            {
                 let folded = ui.folded.contains(id);
                 cell.put(MUTED, if folded { "▸ " } else { "▾ " });
             }
@@ -427,6 +432,11 @@ impl Columns {
             line.put(tone, &status);
         } else if let Some(n) = repairs.filter(|n| *n > 0) {
             line.put(MUTED, &tr!(frame.locale, "repair {n}", n));
+        } else if let Some(group) = &s.plan.nodes[id].foreach
+            && let Some(members) = &group.members
+        {
+            let counts = s.member_counts(members);
+            line.put(MUTED, &format!("{}/{}", counts.ready(), counts.total));
         }
         line.finish()
     }
@@ -779,6 +789,20 @@ impl Browser {
         let clip = |text: &str, style, limit| super::queue::clipped(text, style, c, limit);
 
         if s.plan.is_call(id) {
+            if let Some(group) = &s.plan.nodes[id].foreach {
+                if let Some(members) = &group.members {
+                    let counts = s.member_counts(members);
+                    let text = tr!(
+                        frame.locale,
+                        "Done {ready} of {total}",
+                        ready = counts.ready(),
+                        total = counts.total
+                    );
+                    return clip(&text, MUTED, 1);
+                }
+                let text = format!("foreach {} as {}", group.from, group.item);
+                return clip(&text, MUTED, 1);
+            }
             let inner = s
                 .plan
                 .nodes

@@ -265,7 +265,9 @@ impl super::Catalog {
         check: impl Fn(&str, &super::AgentSettings) -> Result<(), String>,
     ) -> Result<(), String> {
         for (id, step) in &plan.nodes {
-            if step.internal_to.is_some() || step.foreach.is_some() {
+            if step.internal_to.is_some()
+                || step.foreach.as_ref().is_some_and(|g| g.members.is_some())
+            {
                 continue;
             }
             let Some((uses, executor)) = self.agent(&step.uses) else {
@@ -288,7 +290,7 @@ impl super::Catalog {
                         }
                     })
                     .unwrap_or(&plan.workflow);
-                let node = if declaration.foreach.is_some() {
+                let node = if declaration.foreach.is_some() && step.foreach.is_none() {
                     step.parent.as_deref().unwrap()
                 } else {
                     id
@@ -416,7 +418,13 @@ pub(crate) fn preflight(
 ) -> Result<(), String> {
     let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
     let mut checked = super::Names::new();
-    for id in plan.nodes.keys().filter(|id| !plan.is_call(id)) {
+    for id in plan.nodes.keys().filter(|id| {
+        !plan.is_call(id)
+            || plan.nodes[*id]
+                .foreach
+                .as_ref()
+                .is_some_and(|g| g.members.is_none())
+    }) {
         let route = plan.queue.as_ref().and_then(|q| q.routes.get(id));
         let phases = route
             .into_iter()

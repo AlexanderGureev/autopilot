@@ -126,14 +126,17 @@ pub(super) fn parse(text: &str, plan: &Plan) -> Result<Answers, Message> {
     let mut answers = Map::new();
 
     for (id, values) in nodes {
-        let node = plan
-            .nodes
-            .get(id)
-            .ok_or_else(|| format!("unknown node {id:?}"))?;
-        let op = &plan.definitions[&node.uses].operation;
-        if plan.is_call(id) || !op.is_program() && !matches!(op, Operation::Approval) {
-            return Err(format!("{id}: expected a program or approval node").into());
-        }
+        let op = if let Some(node) = plan.nodes.get(id) {
+            let op = &plan.definitions[&node.uses].operation;
+            if plan.is_call(id) || !op.is_program() && !matches!(op, Operation::Approval) {
+                return Err(format!("{id}: expected a program or approval node").into());
+            }
+            op
+        } else if let Some((_, template, _)) = plan.dynamic_template(id) {
+            &plan.definitions[&template.uses].operation
+        } else {
+            return Err(format!("unknown node {id:?}").into());
+        };
 
         let values = values
             .as_array_mut()

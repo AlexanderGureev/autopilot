@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::app::{
-    Action, Answer, Catalog, Diagnostics, Event, Map, Outcome, Plan, Session, Turn, protocol,
+    Action, Answer, Catalog, Diagnostics, Event, Map, Outcome, Plan, ProgramStart, Session, Status,
+    Turn, protocol,
 };
 use crate::message::Message;
 
@@ -96,7 +97,7 @@ fn send(s: &mut Session, event: Event) -> Result<(), Message> {
 
 fn restart(s: &mut Session) -> Result<(), Message> {
     s.replay()?;
-    *s = Session::restore(s.plan.clone(), s.history.clone())?;
+    *s = Session::restore(s.initial.clone(), s.history.clone())?;
     Ok(())
 }
 
@@ -441,6 +442,29 @@ fn recheck_rounds() -> Result<(), Message> {
 
 const EARLY_PROJECT: &str = include_str!("../../scenarios/approval/autopilot.toml");
 const EARLY: &str = include_str!("../../scenarios/approval/workflows/early.toml");
+
+pub(super) fn early_dynamic_list_plan() -> Result<Plan, Message> {
+    let project = format!(
+        "{EARLY_PROJECT}\ninputs.item = {{ type = 'string' }}\n[operations.'write-list@1']\nkind='external'\nargv=['/usr/bin/perl','approval.pl']\noutputs.text={{type='string'}}\noutputs.items={{type='array',items={{type='string'}}}}\n[operations.'collect@1']\nkind='external'\nargv=['collect']\ninputs.records={{type='array'}}"
+    );
+    let graph = EARLY
+        .replace(
+            "id = \"A\"\nuses = \"write@1\"",
+            "id = \"A\"\nuses = \"write-list@1\"",
+        )
+        .replace(
+            "id = \"P\"\nuses = \"approve@1\"\ninputs.subject = { from = \"A.text\" }",
+            "id = \"P\"\nuses = \"approve@1\"\ninputs.subject = { from = \"A.items\" }",
+        )
+        .replace(
+            "inputs.document = { from = \"P.subject\" }",
+            "foreach = { from = \"P.subject\", as = \"item\" }\ninputs.document = { from = \"A.text\" }",
+        )
+        + "\n[[nodes]]\nid='F'\nuses='collect@1'\ninputs.records={from='E.out'}";
+    Catalog::read(&project, &Map::from([("early".into(), graph)]))?
+        .plan("/simulation".into(), "early", &[])
+        .map_err(Message::from)
+}
 
 pub(super) fn early_list_plan() -> Result<Plan, Message> {
     let project = format!(
@@ -4676,6 +4700,13 @@ pub(super) fn list_join(workflow: &str, count: usize) -> Result<(), Message> {
         );
     }
     if nested {
+        let members = s.plan.nodes["read"]
+            .foreach
+            .as_ref()
+            .and_then(|g| g.members.as_ref())
+            .ok_or("missing static workflow members")?;
+        let mc = s.member_counts(members);
+        require!(mc.total == count && mc.succeeded == count && mc.ready() == count);
         let q = s
             .state
             .requests()
@@ -4700,6 +4731,824 @@ pub(super) fn list_join(workflow: &str, count: usize) -> Result<(), Message> {
                 .count()
                 == 1
     );
+    Ok(())
+}
+
+pub(super) fn dynamic_list_plan(max_parallel: usize) -> Result<Plan, Message> {
+    let project = format!(
+        r#"version = 2
+[execution]
+maxParallel = {max_parallel}
+
+[operations."search@1"]
+kind = "external"
+argv = ["search"]
+outputs.documents = {{ type = "array", items = {{ type = "integer" }}, maxItems = 20 }}
+
+[operations."read@1"]
+kind = "external"
+argv = ["read-document"]
+inputs.document = {{ type = "integer", minimum = 0 }}
+outputs.text = {{ type = "string" }}
+
+[operations."report@1"]
+kind = "external"
+argv = ["report"]
+inputs.records = {{ type = "array", items = {{ type = "string" }} }}
+outputs.report = {{ type = "string" }}
+"#
+    );
+    let graph = r#"version = 1
+[[nodes]]
+id = "search"
+uses = "search@1"
+
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "search.documents", as = "document" }
+
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "read.text" }
+
+[outputs]
+report = { from = "C.report" }
+"#;
+    Catalog::read(&project, &Map::from([("dynamic".into(), graph.into())]))?
+        .plan("/simulation".into(), "dynamic", &[])
+        .map_err(Message::from)
+}
+
+pub(super) fn dynamic_list_join() -> Result<(), Message> {
+    // 1. 20 discovered items with duplicates, reverse completion, #7 fails, recovery + retry only #7.
+    let mut s = Session::new(dynamic_list_plan(20)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    require!(
+        s.history[0].actions.len() == 1
+            && action(&s, "search")?.node_id == "search"
+            && s.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && s.state.latest("C").is_none()
+    );
+    let mut values: Vec<i64> = (0..20).collect();
+    values[19] = 6; // duplicate value at index 6 and index 19
+    finish(&mut s, "search", json!({"documents": values}))?;
+    let expected_members: Vec<_> = (0..20).map(|i| format!("read/{i}")).collect();
+    require!(
+        s.plan.nodes["read"]
+            .foreach
+            .as_ref()
+            .unwrap()
+            .members
+            .as_ref()
+            == Some(&expected_members)
+            && s.pinned.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && s.state.latest("C").is_none()
+    );
+    for i in (0..20).rev() {
+        let id = format!("read/{i}");
+        require!(action(&s, &id)?.inputs["document"].value == values[i]);
+        if i == 6 {
+            respond(
+                &mut s,
+                &id,
+                Outcome::Failed {
+                    message: "document seven".into(),
+                },
+            )?;
+        } else {
+            finish(&mut s, &id, json!({"text": format!("{i}:{}", values[i])}))?;
+        }
+        require!(s.state.latest("C").is_none());
+    }
+    restart(&mut s)?;
+    require!(s.exit_code() == 1 && s.state.material(&s.plan, "read.text").is_err());
+    resume(&mut s)?;
+    require!(s.state.requests().len() == 1 && s.state.running().next().is_none());
+    decide(&mut s, "read/6", Answer::Approve)?;
+    resume(&mut s)?;
+    require!(s.state.running().count() == 1 && s.state.latest("C").is_none());
+    finish(&mut s, "read/6", json!({"text": "6:6"}))?;
+    restart(&mut s)?;
+
+    let group = s.state.material(&s.plan, "read.text")?;
+    let members = &group.collection.as_ref().ok_or("missing members")?.members;
+    let expected_texts: Vec<_> = (0..20).map(|i| format!("{i}:{}", values[i])).collect();
+    require!(
+        members.len() == 20
+            && group.attempt_id.is_none()
+            && group.version > 0
+            && group.value == json!(expected_texts)
+    );
+    let starts_of = |session: &Session, node: &str| {
+        session
+            .history
+            .iter()
+            .flat_map(|r| &r.actions)
+            .filter(|a| matches!(a, crate::app::Intent::Start(a) if a.node_id == node))
+            .count()
+    };
+    require!(starts_of(&s, "search") == 1);
+    for (i, m) in members.iter().enumerate() {
+        let id = format!("read/{i}");
+        require!(starts_of(&s, &id) == 1 + usize::from(i == 6));
+        let output = super::accepted(&s, s.state.latest(&id).ok_or("missing read")?, "text")?;
+        require!(
+            m.source == output.source
+                && m.version == output.version
+                && m.attempt_id == output.attempt_id
+        );
+    }
+    require!(action(&s, "C")?.inputs["records"] == group);
+    finish(&mut s, "C", json!({"report": "ready"}))?;
+    restart(&mut s)?;
+    let inspected = serde_json::json!(s.inspect("read", "simulation", false)?);
+    require!(
+        s.exit_code() == 0
+            && starts_of(&s, "C") == 1
+            && inspected["nodes"]["read"]["planned"]["foreach"]["members"]
+                == json!(expected_members)
+    );
+
+    // 2. Source failure vs last-element stricter-reader schema failure.
+    let mut bad_source = Session::new(dynamic_list_plan(4)?);
+    send(
+        &mut bad_source,
+        Event::Begin {
+            run_id: "bad-source".into(),
+        },
+    )?;
+    // 21 items violates search's maxItems = 20 -> source fails, read stays held, no members.
+    finish(
+        &mut bad_source,
+        "search",
+        json!({"documents": (0..21).collect::<Vec<_>>()}),
+    )?;
+    require!(
+        matches!(
+            bad_source.state.status("search"),
+            Some(Status::Failed { .. })
+        ) && matches!(bad_source.state.status("read"), Some(Status::Held { .. }))
+            && bad_source.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && bad_source.history.iter().flat_map(|r| &r.actions).count() == 1
+    );
+
+    // Last element fails stricter reader minimum = 0 -> search succeeds, read fails with details, no members, resume doesn't retry search.
+    let mut bad_elem = Session::new(dynamic_list_plan(4)?);
+    send(
+        &mut bad_elem,
+        Event::Begin {
+            run_id: "bad-elem".into(),
+        },
+    )?;
+    finish(
+        &mut bad_elem,
+        "search",
+        json!({"documents": [0, 1, 2, -999]}),
+    )?;
+    let Some(Status::Failed { reason }) = bad_elem.state.status("read") else {
+        return Err("expected group failure on invalid last element".into());
+    };
+    let text = reason.english();
+    require!(
+        matches!(
+            bad_elem.state.status("search"),
+            Some(Status::Succeeded { .. })
+        ) && text.contains("search.documents[3]")
+            && text.contains("read")
+            && text.contains("document")
+            && text.contains("minimum = 0")
+            && !text.contains("-999")
+            && bad_elem.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && bad_elem.history.iter().flat_map(|r| &r.actions).count() == 1
+    );
+    resume(&mut bad_elem)?;
+    require!(starts_of(&bad_elem, "search") == 1 && bad_elem.state.requests().is_empty());
+
+    // 3. Oversized list (> 128 KiB) fails group before admitting any member.
+    let big_project = r#"version = 2
+[operations."search@1"]
+kind = "external"
+argv = ["search"]
+outputs.items = { type = "array", items = { type = "string" } }
+[operations."read@1"]
+kind = "external"
+argv = ["read"]
+inputs.item = { type = "string" }
+outputs.text = { type = "string" }
+[operations."report@1"]
+kind = "external"
+argv = ["report"]
+inputs.records = { type = "array", items = { type = "string" }, minItems = 1 }
+outputs.report = { type = "string" }
+"#;
+    let big_graph = r#"version = 1
+[[nodes]]
+id = "search"
+uses = "search@1"
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "search.items", as = "item" }
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "read.text" }
+"#;
+    let big_plan = Catalog::read(big_project, &Map::from([("big".into(), big_graph.into())]))?
+        .plan("/simulation".into(), "big", &[])
+        .map_err(Message::from)?;
+    let mut big = Session::new(big_plan.clone());
+    send(
+        &mut big,
+        Event::Begin {
+            run_id: "big".into(),
+        },
+    )?;
+    finish(&mut big, "search", json!({"items": ["a".repeat(131072)]}))?;
+    require!(
+        matches!(big.state.status("search"), Some(Status::Succeeded { .. }))
+            && matches!(big.state.status("read"), Some(Status::Failed { reason }) if reason.english().contains("131072"))
+            && big.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && big.history.iter().flat_map(|r| &r.actions).count() == 1
+    );
+
+    // 4. Empty list: rejected when consumer requires minItems = 1, accepted when allowed.
+    let mut empty_reject = Session::new(big_plan);
+    send(
+        &mut empty_reject,
+        Event::Begin {
+            run_id: "empty-reject".into(),
+        },
+    )?;
+    finish(&mut empty_reject, "search", json!({"items": []}))?;
+    require!(
+        matches!(empty_reject.state.status("read"), Some(Status::Succeeded { outputs }) if outputs["text"].value == json!([]))
+            && empty_reject.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                == Some(vec![])
+            && matches!(empty_reject.state.status("C"), Some(Status::Failed { reason }) if reason.english().contains("minItems = 1"))
+            && starts_of(&empty_reject, "C") == 0
+    );
+
+    let mut empty_ok = Session::new(dynamic_list_plan(2)?);
+    send(
+        &mut empty_ok,
+        Event::Begin {
+            run_id: "empty-ok".into(),
+        },
+    )?;
+    finish(&mut empty_ok, "search", json!({"documents": []}))?;
+    require!(
+        empty_ok.plan.nodes["read"]
+            .foreach
+            .as_ref()
+            .unwrap()
+            .members
+            == Some(vec![])
+            && action(&empty_ok, "C")?.inputs["records"].value == json!([])
+    );
+    finish(&mut empty_ok, "C", json!({"report": "empty"}))?;
+    require!(
+        empty_ok.exit_code() == 0 && empty_ok.history.iter().flat_map(|r| &r.actions).count() == 2
+    );
+
+    // 5. Skipped group (when = false) permits after, rejects required read; skipped source fails group.
+    let skip_project = r#"version = 2
+[operations."gate@1"]
+kind = "external"
+argv = ["gate"]
+outputs.go = { type = "boolean" }
+[operations."search@1"]
+kind = "external"
+argv = ["search"]
+outputs.items = { type = "array", items = { type = "string" } }
+[operations."read@1"]
+kind = "external"
+argv = ["read"]
+inputs.item = { type = "string" }
+outputs.text = { type = "string" }
+[operations."after@1"]
+kind = "external"
+argv = ["after"]
+outputs.done = { type = "string" }
+[operations."report@1"]
+kind = "external"
+argv = ["report"]
+inputs.records = { type = "array", items = { type = "string" } }
+outputs.report = { type = "string" }
+"#;
+    let skip_group = r#"version = 1
+[[nodes]]
+id = "gate"
+uses = "gate@1"
+[[nodes]]
+id = "search"
+uses = "search@1"
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "search.items", as = "item" }
+when = { from = "gate.go", eq = true }
+[[nodes]]
+id = "next"
+uses = "after@1"
+after = ["read"]
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "read.text" }
+"#;
+    let skip_plan = Catalog::read(
+        skip_project,
+        &Map::from([("skip".into(), skip_group.into())]),
+    )?
+    .plan("/simulation".into(), "skip", &[])
+    .map_err(Message::from)?;
+    let mut sk = Session::new(skip_plan);
+    send(
+        &mut sk,
+        Event::Begin {
+            run_id: "skip".into(),
+        },
+    )?;
+    finish(&mut sk, "gate", json!({"go": false}))?;
+    finish(&mut sk, "search", json!({"items": ["a", "b"]}))?;
+    require!(
+        matches!(sk.state.status("read"), Some(Status::Skipped { .. }))
+            && sk.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && matches!(sk.state.status("C"), Some(Status::Failed { .. }))
+            && starts_of(&sk, "C") == 0
+    );
+    finish(&mut sk, "next", json!({"done": "ok"}))?;
+    require!(matches!(
+        sk.state.status("next"),
+        Some(Status::Succeeded { .. })
+    ));
+
+    let skip_src_graph = r#"version = 1
+[[nodes]]
+id = "gate"
+uses = "gate@1"
+[[nodes]]
+id = "search"
+uses = "search@1"
+when = { from = "gate.go", eq = true }
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "search.items", as = "item" }
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "read.text" }
+"#;
+    let skip_src_plan = Catalog::read(
+        skip_project,
+        &Map::from([("skip-src".into(), skip_src_graph.into())]),
+    )?
+    .plan("/simulation".into(), "skip-src", &[])
+    .map_err(Message::from)?;
+    let mut ss = Session::new(skip_src_plan);
+    send(
+        &mut ss,
+        Event::Begin {
+            run_id: "skip-src".into(),
+        },
+    )?;
+    finish(&mut ss, "gate", json!({"go": false}))?;
+    require!(
+        matches!(ss.state.status("search"), Some(Status::Skipped { .. }))
+            && matches!(ss.state.status("read"), Some(Status::Failed { .. }))
+            && ss.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && ss.history.iter().flat_map(|r| &r.actions).count() == 1
+    );
+
+    // 6. invalidResponse auto-retry on agent source retries ONLY invalid source responses, never binding errors.
+    let agent_project = r#"version = 2
+[operations."search@1"]
+kind = "agent"
+executor = "codex"
+instruction = "list"
+outputs.documents = { type = "array", items = { type = "integer" } }
+[operations."read@1"]
+kind = "external"
+argv = ["read"]
+inputs.document = { type = "integer", minimum = 0 }
+outputs.text = { type = "string" }
+[operations."report@1"]
+kind = "external"
+argv = ["report"]
+inputs.records = { type = "array", items = { type = "string" } }
+outputs.report = { type = "string" }
+"#;
+    let agent_graph = r#"version = 1
+[[nodes]]
+id = "search"
+uses = "search@1"
+retry = { limit = 1, delay = "1s", on = ["invalidResponse"] }
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "search.documents", as = "document" }
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "read.text" }
+"#;
+    let agent_plan = Catalog::read(
+        agent_project,
+        &Map::from([("agent-dyn".into(), agent_graph.into())]),
+    )?
+    .plan("/simulation".into(), "agent-dyn", &[])
+    .map_err(Message::from)?;
+
+    // 6a: Text instead of JSON (InvalidResponse) -> auto-retries search once, then succeeds.
+    let mut retry_ok = Session::new(agent_plan.clone());
+    send(
+        &mut retry_ok,
+        Event::Begin {
+            run_id: "retry-ok".into(),
+        },
+    )?;
+    let a1 = action(&retry_ok, "search")?.clone();
+    {
+        let mut db = super::Memory::snapshot(&retry_ok);
+        retry_ok
+            .apply(
+                &mut db.journal(),
+                "simulation",
+                Event::Finished {
+                    attempt_id: a1.attempt_id.clone(),
+                    outcome: Outcome::Failed {
+                        message: "plain text instead of JSON".into(),
+                    },
+                    diagnostics: Diagnostics {
+                        agent_fact: Some(crate::app::AgentFact::InvalidResponse),
+                        program_start: Some(ProgramStart::Confirmed),
+                        group_stopped: Some(true),
+                        exit_code: Some(0),
+                        session: Some("sess-1".into()),
+                        ..Default::default()
+                    },
+                },
+                retry_ok.history.len() as u64,
+            )
+            .map_err(Message::from)?;
+    }
+    require!(
+        retry_ok.state.automatic("search").is_some()
+            && retry_ok.plan.nodes["read"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+            && starts_of(&retry_ok, "read/0") == 0
+    );
+    let due = retry_ok.state.automatic("search").unwrap().due_at;
+    {
+        let mut db = super::Memory::snapshot(&retry_ok);
+        let mut runtime = super::Simulation {
+            run_id: "simulation".into(),
+            now: due,
+            ..Default::default()
+        };
+        retry_ok
+            .execute(&mut runtime, &mut db.journal(), "simulation", Event::Wake)
+            .map_err(Message::from)?;
+    }
+    require!(starts_of(&retry_ok, "search") == 2);
+    let a2 = action(&retry_ok, "search")?.clone();
+    send(
+        &mut retry_ok,
+        Event::Finished {
+            attempt_id: a2.attempt_id,
+            outcome: Outcome::Completed {
+                message: "ok".into(),
+                outputs: Map::from([("documents".into(), json!([7]))]),
+            },
+            diagnostics: Diagnostics {
+                agent_fact: Some(crate::app::AgentFact::Response),
+                program_start: Some(ProgramStart::Confirmed),
+                group_stopped: Some(true),
+                exit_code: Some(0),
+                session: Some("sess-1".into()),
+                ..Default::default()
+            },
+        },
+    )?;
+    finish(&mut retry_ok, "read/0", json!({"text": "seven"}))?;
+    finish(&mut retry_ok, "C", json!({"report": "done"}))?;
+    require!(retry_ok.exit_code() == 0 && starts_of(&retry_ok, "search") == 2);
+
+    // 6b: Accepted search response with invalid reader element -> NO retry of search.
+    let mut no_retry = Session::new(agent_plan);
+    send(
+        &mut no_retry,
+        Event::Begin {
+            run_id: "no-retry".into(),
+        },
+    )?;
+    let a1 = action(&no_retry, "search")?.clone();
+    send(
+        &mut no_retry,
+        Event::Finished {
+            attempt_id: a1.attempt_id,
+            outcome: Outcome::Completed {
+                message: "ok".into(),
+                outputs: Map::from([("documents".into(), json!([1, -5]))]),
+            },
+            diagnostics: Diagnostics {
+                agent_fact: Some(crate::app::AgentFact::Response),
+                program_start: Some(ProgramStart::Confirmed),
+                group_stopped: Some(true),
+                exit_code: Some(0),
+                session: Some("sess-2".into()),
+                ..Default::default()
+            },
+        },
+    )?;
+    require!(
+        matches!(
+            no_retry.state.status("search"),
+            Some(Status::Succeeded { .. })
+        ) && no_retry.state.automatic("search").is_none()
+            && matches!(no_retry.state.status("read"), Some(Status::Failed { reason }) if reason.english().contains("[1]"))
+            && starts_of(&no_retry, "search") == 1
+            && starts_of(&no_retry, "read/0") == 0
+    );
+
+    // 7. Regression: skipped check revoking an expanded dynamic group inside advance() must not panic.
+    let skip_rev_project = r#"version = 2
+[execution]
+maxParallel = 4
+[operations."author@1"]
+kind = "external"
+argv = ["author"]
+outputs.items = { type = "array", items = { type = "string" } }
+[operations."check@1"]
+kind = "external"
+argv = ["check"]
+inputs.subject = { type = "array", items = { type = "string" } }
+outputs.accepted = { type = "boolean" }
+[operations."recheck@1"]
+kind = "external"
+argv = ["recheck"]
+inputs.subject = { type = "array", items = { type = "string" } }
+inputs.issues = { type = "array" }
+outputs.accepted = { type = "boolean" }
+[operations."read@1"]
+kind = "external"
+argv = ["read"]
+inputs.item = { type = "string" }
+outputs.text = { type = "string" }
+"#;
+    let skip_rev_graph = r#"version = 1
+[[nodes]]
+id = "author"
+uses = "author@1"
+maxRepairs = 1
+[[nodes]]
+id = "c1"
+uses = "check@1"
+check = true
+inputs.subject = { from = "author.items" }
+[[nodes]]
+id = "c3"
+uses = "check@1"
+check = true
+inputs.subject = { from = "author.items" }
+after = ["c1"]
+[[nodes]]
+id = "research"
+uses = "read@1"
+foreach = { from = "author.items", as = "item" }
+after = ["c1"]
+[[nodes]]
+id = "c2"
+uses = "recheck@1"
+check = true
+inputs.subject = { from = "author.items" }
+inputs.issues = { rejections = ["c1"] }
+when = { nonEmpty = "issues" }
+after = ["research"]
+"#;
+    let skip_rev_plan = Catalog::read(
+        skip_rev_project,
+        &Map::from([("skip-rev".into(), skip_rev_graph.into())]),
+    )?
+    .plan("/simulation".into(), "skip-rev", &[])
+    .map_err(Message::from)?;
+    let mut sr = Session::new(skip_rev_plan);
+    send(
+        &mut sr,
+        Event::Begin {
+            run_id: "skip-rev".into(),
+        },
+    )?;
+    finish(&mut sr, "author", json!({"items": ["a", "b"]}))?;
+    finish(&mut sr, "c1", json!({"accepted": true}))?;
+    finish(&mut sr, "c3", json!({"accepted": false}))?;
+    finish(&mut sr, "research/0", json!({"text": "ra"}))?;
+    // Finishing research/1 closes research -> c2 skips -> reviews() revokes research/0..1 inside advance().
+    finish(&mut sr, "research/1", json!({"text": "rb"}))?;
+    require!(
+        sr.plan.nodes["research"]
+            .foreach
+            .as_ref()
+            .unwrap()
+            .members
+            .is_none()
+            && starts_of(&sr, "author") == 2
+    );
+    finish(&mut sr, "author", json!({"items": ["x"]}))?;
+    finish(&mut sr, "c1", json!({"accepted": true}))?;
+    finish(&mut sr, "c3", json!({"accepted": true}))?;
+    finish(&mut sr, "research/0", json!({"text": "rx"}))?;
+    require!(sr.exit_code() == 0);
+    restart(&mut sr)?;
+
+    // 8. Regression: retired dynamic member withdrawn by Stop (Unknown) can be reconciled and cleared
+    //    without reopening unexpanded group E.
+    {
+        let mut s = Session::new(early_dynamic_list_plan()?);
+        send(
+            &mut s,
+            Event::Begin {
+                run_id: "ret-stop".into(),
+            },
+        )?;
+        finish(
+            &mut s,
+            "A",
+            json!({"text": "same", "items": ["one", "two"]}),
+        )?;
+        finish(&mut s, "I", json!({"text": "same"}))?;
+        finish(&mut s, "Z", json!({"text": "same"}))?;
+        finish(&mut s, "C", json!({"accepted": true}))?;
+        decide(&mut s, "P", Answer::Approve)?;
+        send(&mut s, Event::Wake)?;
+        // E/0 is admitted and running alongside D; revoke via D- so E/0 moves to retired.
+        let e0 = action(&s, "E/0")?.clone();
+        finish(&mut s, "D", json!({"accepted": false}))?;
+        // Stop withdraws live retired E/0; late Completed leaves unresolved unknown effect and opens retry question.
+        send(&mut s, Event::Stop)?;
+        {
+            let mut db = super::Memory::snapshot(&s);
+            s.apply(
+                &mut db.journal(),
+                "simulation",
+                finished(
+                    &e0,
+                    Outcome::Completed {
+                        message: "late".into(),
+                        outputs: Map::from([("out".into(), json!("old"))]),
+                    },
+                ),
+                s.history.len() as u64,
+            )
+            .map_err(Message::from)?;
+        }
+        require!(s.state.requests().values().any(|q| q.node_id == "E/0"));
+        decide(&mut s, "E/0", Answer::Approve)?;
+        // Group E must stay Waiting (never Active while members == None).
+        require!(
+            s.plan.nodes["E"]
+                .foreach
+                .as_ref()
+                .unwrap()
+                .members
+                .is_none()
+                && !matches!(
+                    s.state.status("E"),
+                    Some(Status::Active | Status::Failed { .. })
+                )
+        );
+        // Reconcile confirms release -> retired E/0 is cleared cleanly.
+        {
+            let mut db = super::Memory::snapshot(&s);
+            s.apply(
+                &mut db.journal(),
+                "simulation",
+                Event::Reconciled {
+                    attempt_id: e0.attempt_id,
+                    outcome: Outcome::Unknown {
+                        message: "released".into(),
+                    },
+                    diagnostics: super::stopped(),
+                },
+                s.history.len() as u64,
+            )
+            .map_err(Message::from)?;
+        }
+        require!(s.state.status("E/0").is_none());
+        restart(&mut s)?;
+    }
+
+    // 9. Regression: failed dynamic member with Retry::Authorized is cleanly removed when group is revoked.
+    {
+        let mut s = Session::new(early_dynamic_list_plan()?);
+        send(
+            &mut s,
+            Event::Begin {
+                run_id: "ret-auth".into(),
+            },
+        )?;
+        finish(
+            &mut s,
+            "A",
+            json!({"text": "same", "items": ["one", "two"]}),
+        )?;
+        finish(&mut s, "I", json!({"text": "same"}))?;
+        finish(&mut s, "Z", json!({"text": "same"}))?;
+        finish(&mut s, "C", json!({"accepted": true}))?;
+        decide(&mut s, "P", Answer::Approve)?;
+        send(&mut s, Event::Wake)?;
+        respond(
+            &mut s,
+            "E/0",
+            Outcome::Failed {
+                message: "boom".into(),
+            },
+        )?;
+        resume(&mut s)?;
+        send(&mut s, Event::Pause)?;
+        decide(&mut s, "E/0", Answer::Approve)?;
+        // E/0 is Waiting with Retry::Authorized; now D- revokes E while paused.
+        {
+            let mut db = super::Memory::snapshot(&s);
+            let d = action(&s, "D")?.clone();
+            s.apply(
+                &mut db.journal(),
+                "simulation",
+                finished(
+                    &d,
+                    Outcome::Completed {
+                        message: "no".into(),
+                        outputs: Map::from([("accepted".into(), json!(false))]),
+                    },
+                ),
+                s.history.len() as u64,
+            )
+            .map_err(Message::from)?;
+        }
+        require!(
+            s.state.status("E/0").is_none()
+                && s.plan.nodes["E"]
+                    .foreach
+                    .as_ref()
+                    .unwrap()
+                    .members
+                    .is_none()
+        );
+        restart(&mut s)?;
+    }
+
     Ok(())
 }
 

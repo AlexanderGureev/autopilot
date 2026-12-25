@@ -130,7 +130,42 @@ pub(crate) struct Group {
     pub from: String,
     #[serde(rename = "as")]
     pub item: String,
-    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("type" = "array"))]
+    pub members: Option<Vec<String>>,
+}
+
+pub(crate) fn member_step(group_id: &str, template: &Step, index: usize) -> Step {
+    let group = template.foreach.as_ref().expect("foreach template");
+    let mut inputs = Map::new();
+    for (port, binding) in &template.inputs {
+        inputs.insert(
+            port.clone(),
+            match binding {
+                Resolved::Literal { .. } => Resolved::Shared {
+                    node: group_id.to_owned(),
+                    port: port.clone(),
+                },
+                _ => binding.clone(),
+            },
+        );
+    }
+    inputs.insert(
+        group.item.clone(),
+        Resolved::From {
+            from: format!("{}/{index}", group.from),
+        },
+    );
+    Step {
+        timeout_ms: template.timeout_ms,
+        retry: template.retry.clone(),
+        parent: Some(group_id.to_owned()),
+        uses: template.uses.clone(),
+        settings: template.settings.clone(),
+        inputs,
+        resources: template.resources.clone(),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -981,7 +1016,39 @@ pub(crate) fn input_at<'a>(inputs: &'a Values, key: &str) -> Option<&'a Value> {
     inputs.get(name)?.get(index.parse::<usize>().ok()?)
 }
 
+pub(super) fn is_output_ref(reference: &str) -> bool {
+    !reference.starts_with("input.")
+        && reference
+            .split_once('.')
+            .is_some_and(|(_, port)| !port.contains('.'))
+}
+
 impl Plan {
+    pub(crate) fn dynamic_template<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Option<(&'a str, &'a Step, usize)> {
+        let (group, index) = id.rsplit_once('/')?;
+        let index = index
+            .parse::<usize>()
+            .ok()
+            .filter(|n| n.to_string() == index)?;
+        let step = self.nodes.get(group)?;
+        step.foreach
+            .as_ref()
+            .filter(|g| g.members.is_none())
+            .map(|_| (group, step, index))
+    }
+
+    pub(crate) fn step<'a>(&'a self, id: &str) -> std::borrow::Cow<'a, Step> {
+        if let Some(step) = self.nodes.get(id) {
+            return std::borrow::Cow::Borrowed(step);
+        }
+        let (group, index) = id.rsplit_once('/').expect("planned step");
+        let index = index.parse::<usize>().expect("planned member index");
+        std::borrow::Cow::Owned(member_step(group, &self.nodes[group], index))
+    }
+
     pub(crate) fn is_call(&self, node: &str) -> bool {
         self.nodes[node].foreach.is_some()
             || matches!(
@@ -1011,7 +1078,10 @@ impl Plan {
                     |reference: &str| repeat.contains(reference.split_once('.').unwrap().0);
                 if n.inputs
                     .values()
-                    .any(|v| matches!(v,Resolved::From{from} if affected(from)))
+                    .any(|v| matches!(v, Resolved::From { from } if affected(from)))
+                    || n.foreach
+                        .as_ref()
+                        .is_some_and(|g| is_output_ref(&g.from) && affected(&g.from))
                     || !n.revoke_with.is_disjoint(&repeat)
                     || self.conditions(id).any(affected)
                 {

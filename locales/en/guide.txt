@@ -39,9 +39,10 @@ Other examples, one per directory
   ap get examples checks
   ap plan --workflow checks
 The after link sets the order format → test.
-Conditions, files, approval of a report and replacement of a damaged PDF
+Conditions, files, dynamic lists, approval of a report and replacement of a damaged PDF
   ap get examples conditions
   ap get examples documents
+  ap get examples competitors
   ap get examples research
   ap get examples drawings
 A nested author, reviews and an export

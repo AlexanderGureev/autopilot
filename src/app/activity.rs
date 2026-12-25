@@ -748,7 +748,7 @@ impl<'a> Attempt<'a> {
         let Outcome::Completed { outputs, message } = r.outcome else {
             return None;
         };
-        if !self.plan.nodes[node].check || outputs.get("accepted") != Some(&Value::Bool(false)) {
+        if !self.plan.step(node).check || outputs.get("accepted") != Some(&Value::Bool(false)) {
             return None;
         }
 

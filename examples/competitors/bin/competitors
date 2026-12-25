@@ -1,0 +1,16 @@
+use strict;
+use warnings;
+use JSON::PP;
+
+local $/;
+my $inputs = decode_json(<STDIN>)->{inputs};
+my $outputs;
+if ($ARGV[0] eq "search") {
+    my $topic = $inputs->{topic};
+    $outputs = {competitors => ["$topic-alpha", "$topic-beta", "$topic-gamma"]};
+} elsif ($ARGV[0] eq "research") {
+    $outputs = {report => "$inputs->{company} ($inputs->{topic})"};
+} else {
+    $outputs = {summary => join(" | ", @{$inputs->{reports}})};
+}
+print encode_json({status => "completed", message => "OK", outputs => $outputs});

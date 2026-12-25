@@ -311,6 +311,13 @@ repair gives the attemptId of the author of the checked version. The current att
             data["scenarios"] = json!(scenarios);
             data["schemas"] = json!({"answers":answers_schema()});
             data["examples"] = json!({
+                "competitors":{"format":1,"nodes":{
+                    "search":[{"response":{"status":"completed","message":"OK","outputs":{"competitors":["cli-alpha","cli-beta","cli-gamma"]}}}],
+                    "research/0":[{"response":{"status":"completed","message":"OK","outputs":{"report":"cli-alpha (cli)"}}}],
+                    "research/1":[{"response":{"status":"completed","message":"OK","outputs":{"report":"cli-beta (cli)"}}}],
+                    "research/2":[{"response":{"status":"completed","message":"OK","outputs":{"report":"cli-gamma (cli)"}}}],
+                    "combine":[{"response":{"status":"completed","message":"OK","outputs":{"summary":"cli-alpha (cli) | cli-beta (cli) | cli-gamma (cli)"}}}]
+                }},
                 "summary":{"format":1,"nodes":{
                     "read/0":[{"response":{"status":"completed","message":"first","outputs":{"record":"bytes: 2"}}}],
                     "read/1":[{"response":{"status":"completed","message":"second","outputs":{"record":"bytes: 3"}}}],

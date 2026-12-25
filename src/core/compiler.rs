@@ -137,6 +137,13 @@ pub(crate) struct Catalog {
     pub graphs: Map<Graph>,
 }
 
+#[derive(Clone)]
+struct ListConsumer {
+    path: String,
+    item: InputSchema,
+    static_only: bool,
+}
+
 pub(crate) struct Graph {
     timeouts: Map<u64>,
     retries: Map<RetryPolicy>,
@@ -144,7 +151,7 @@ pub(crate) struct Graph {
     pub source: Workflow,
     pub contract: Contract,
     order: Vec<usize>,
-    lists: Map<Vec<(String, InputSchema)>>,
+    lists: Map<Vec<ListConsumer>>,
     repeats: bool,
     collected: Names,
     forwarded: Map<String>,
@@ -221,7 +228,7 @@ impl Graph {
 
     pub(crate) fn validate_input(&self, name: &str, value: &Value) -> Result<(), String> {
         if let Some(consumers) = self.lists.get(name) {
-            for (path, item) in consumers {
+            for ListConsumer { path, item, .. } in consumers {
                 let items = value
                     .as_array()
                     .ok_or_else(|| format!("{path}: expected array"))?;
@@ -565,7 +572,7 @@ impl Catalog {
         let mut timeouts = Map::new();
         let mut agents = Map::new();
         let mut incoming = Map::new();
-        let mut lists: Map<Vec<(String, InputSchema)>> = Map::new();
+        let mut lists: Map<Vec<ListConsumer>> = Map::new();
         let mut repeats = false;
         let mut checked = Names::new();
 
@@ -666,6 +673,7 @@ impl Catalog {
                 .into());
             }
 
+            let mut deps = Names::new();
             let child = match &def.operation {
                 Operation::Workflow { workflow } => Some(&self.graphs[workflow]),
                 _ => None,
@@ -712,23 +720,37 @@ impl Catalog {
                     )
                     .into());
                 }
-                let name = each
-                    .from
-                    .strip_prefix("input.")
-                    .filter(|k| contract.inputs.contains_key(*k))
-                    .ok_or_else(|| {
-                        format!("{id}.foreach.from: expected declared workflow input")
-                    })?;
-                contract
-                    .inputs
-                    .get_mut(name)
-                    .unwrap()
-                    .require(&item.list())
-                    .map_err(|e| format!("{id}.foreach.from: {e}"))?;
-                lists
-                    .entry(name.into())
-                    .or_default()
-                    .push((format!("{file} {id}.foreach.from"), item.clone()));
+                if let Some(name) = each.from.strip_prefix("input.") {
+                    let Some(current) = contract.inputs.get_mut(name) else {
+                        if !segment(name) {
+                            return Err(format!(
+                                "{id}.foreach.from: expected declared input, got {}",
+                                each.from.escape_debug()
+                            )
+                            .into());
+                        }
+                        let available =
+                            source.inputs.iter().map(|s| format!("input.{s}")).collect();
+                        return Err(unknown(
+                            ReferenceKind::Input,
+                            id,
+                            "foreach.from",
+                            &each.from,
+                            available,
+                        ));
+                    };
+                    current
+                        .require(&item.list())
+                        .map_err(|e| format!("{id}.foreach.from: {e}"))?;
+                    lists.entry(name.into()).or_default().push(ListConsumer {
+                        path: format!("{file} {id}.foreach.from"),
+                        item: item.clone(),
+                        static_only: child.is_some(),
+                    });
+                } else {
+                    output(&each.from, Some(id), "foreach.from")?;
+                    deps.insert(owner(&each.from).into());
+                }
             }
             if node.inputs.keys().ne(expected
                 .keys()
@@ -741,8 +763,6 @@ impl Catalog {
                 )
                 .into());
             }
-
-            let mut deps = Names::new();
 
             for (index, name) in node.after.iter().enumerate() {
                 if !nodes.contains_key(name) {
@@ -803,6 +823,7 @@ impl Catalog {
                                 .or_default()
                                 .extend(consumers.iter().cloned());
                         }
+                        NodeInput::Direct(Binding::From { .. }) => {}
                         NodeInput::Direct(Binding::Literal { value })
                             if !schema.artifact_list() =>
                         {
@@ -810,12 +831,7 @@ impl Catalog {
                                 .and_then(|_| child.unwrap().validate_input(port, value))
                                 .map_err(|e| format!("{location}: {e}"))?;
                         }
-                        _ => {
-                            return Err(format!(
-                                "{location}: foreach requires a list known at plan time"
-                            )
-                            .into());
-                        }
+                        _ => {}
                     }
                 }
                 match binding {
@@ -950,6 +966,19 @@ impl Catalog {
                 validate_value(&json!({"type":schemas[from]["type"]}), eq)
                     .map_err(|e| format!("{id}.when: {e}"))?;
             }
+            if let Some(each) = &node.foreach
+                && !each.from.starts_with("input.")
+            {
+                if child.is_some() {
+                    return Err(format!(
+                        "{id}.foreach: repeated workflow requires a list known at plan time"
+                    )
+                    .into());
+                }
+                def.contract.inputs[&each.item]
+                    .accepts_dynamic_list(&schemas[&each.from])
+                    .map_err(|e| format!("{id}.foreach.from: {e}"))?;
+            }
             for (port, binding) in &node.inputs {
                 let NodeInput::Direct(Binding::From { from }) = binding else {
                     continue;
@@ -971,6 +1000,20 @@ impl Catalog {
                     def.contract.inputs[port]
                         .accepts_output(&schemas[from], groups.contains(from))
                         .map_err(|e| format!("{id}.inputs.{port}: {e}"))?;
+                    if let Some(consumers) = child.and_then(|g| g.lists.get(port)) {
+                        if consumers.iter().any(|c| c.static_only) {
+                            return Err(format!(
+                                "{id}.inputs.{port}: repeated workflow requires a list known at plan time"
+                            )
+                            .into());
+                        }
+                        for consumer in consumers {
+                            consumer
+                                .item
+                                .accepts_dynamic_list(&schemas[from])
+                                .map_err(|e| format!("{id}.inputs.{port}: {e}"))?;
+                        }
+                    }
                 }
             }
             for (port, schema) in &def.contract.outputs {
@@ -1220,62 +1263,92 @@ impl Catalog {
                 }
             };
             let mut step = if let Some(each) = &node.foreach {
-                let list = &inputs[&each.from[6..]];
-                let (source, count) = match list {
-                    Resolved::From { from } => {
-                        (from, plan.inputs[&from[6..]].as_array().unwrap().len())
+                let list = if let Some(name) = each.from.strip_prefix("input.") {
+                    inputs[name].clone()
+                } else {
+                    needs.insert(path(owner(&each.from)));
+                    Resolved::From {
+                        from: trace(&each.from, &plan.nodes),
                     }
+                };
+                let fixed = match &list {
+                    Resolved::From { from } if from.starts_with("input.") => Some((
+                        from.clone(),
+                        plan.inputs[&from[6..]].as_array().unwrap().len(),
+                    )),
                     Resolved::Literal { source, value } => {
-                        (source, value.as_array().unwrap().len())
+                        Some((source.clone(), value.as_array().unwrap().len()))
                     }
-                    _ => unreachable!("checked plan-time list"),
+                    Resolved::From { .. } => None,
+                    _ => unreachable!("checked foreach source"),
                 };
-                let mut group = Group {
-                    from: source.clone(),
-                    item: each.item.clone(),
-                    members: Vec::with_capacity(count),
-                };
-                let mut shared = Map::new();
-                for (port, binding) in &bound {
-                    shared.insert(
-                        port.clone(),
-                        match binding {
-                            Resolved::Literal { .. } => Resolved::Shared {
-                                node: id.clone(),
-                                port: port.clone(),
+                if let Some((source, count)) = fixed {
+                    let mut members = Vec::with_capacity(count);
+                    let mut shared = Map::new();
+                    for (port, binding) in &bound {
+                        shared.insert(
+                            port.clone(),
+                            match binding {
+                                Resolved::Literal { .. } => Resolved::Shared {
+                                    node: id.clone(),
+                                    port: port.clone(),
+                                },
+                                _ => binding.clone(),
                             },
-                            _ => binding.clone(),
-                        },
-                    );
-                }
-                for index in 0..count {
-                    let path = format!("{id}/{index}");
-                    let from = format!("{source}/{index}");
-                    let element = match list {
-                        Resolved::Literal { value, .. } => Resolved::Literal {
-                            value: value[index].clone(),
-                            source: from,
-                        },
-                        _ => Resolved::From { from },
+                        );
+                    }
+                    for index in 0..count {
+                        let path = format!("{id}/{index}");
+                        let from = format!("{source}/{index}");
+                        let element = match &list {
+                            Resolved::Literal { value, .. } => Resolved::Literal {
+                                value: value[index].clone(),
+                                source: from,
+                            },
+                            _ => Resolved::From { from },
+                        };
+                        let mut values = shared.clone();
+                        values.insert(each.item.clone(), element);
+                        let member = instance(
+                            &path,
+                            Some(&id),
+                            members.first().map(String::as_str),
+                            values,
+                            plan,
+                        );
+                        plan.nodes.insert(path.clone(), member);
+                        members.push(path);
+                    }
+                    Step {
+                        foreach: Some(Group {
+                            from: source,
+                            item: each.item.clone(),
+                            members: Some(members),
+                        }),
+                        uses: node.uses.clone(),
+                        parent: parent.map(String::from),
+                        inputs: bound,
+                        ..Default::default()
+                    }
+                } else {
+                    let Resolved::From { from } = list else {
+                        unreachable!()
                     };
-                    let mut values = shared.clone();
-                    values.insert(each.item.clone(), element);
-                    let member = instance(
-                        &path,
-                        Some(&id),
-                        group.members.first().map(String::as_str),
-                        values,
-                        plan,
-                    );
-                    plan.nodes.insert(path.clone(), member);
-                    group.members.push(path);
-                }
-                Step {
-                    foreach: Some(group),
-                    uses: node.uses.clone(),
-                    parent: parent.map(String::from),
-                    inputs: bound,
-                    ..Default::default()
+                    Step {
+                        foreach: Some(Group {
+                            from,
+                            item: each.item.clone(),
+                            members: None,
+                        }),
+                        timeout_ms: graph.timeouts.get(&node.id).copied(),
+                        retry: graph.retries.get(&node.id).cloned(),
+                        parent: parent.map(String::from),
+                        uses: node.uses.clone(),
+                        settings: graph.agents.get(&node.id).cloned().unwrap_or_default(),
+                        inputs: bound,
+                        resources,
+                        ..Default::default()
+                    }
                 }
             } else {
                 instance(&id, parent, template.as_deref(), bound, plan)
@@ -1651,7 +1724,10 @@ fn approval_repeats(plan: &mut Plan) -> Result<(), String> {
             }
         }
         if let Some(group) = &step.foreach {
-            for member in &group.members {
+            if is_output_ref(&group.from) {
+                sources.insert(owner(&group.from).into());
+            }
+            for member in group.members.iter().flatten() {
                 sources.insert(member.clone());
                 sources.extend(
                     plan.nodes[member]
@@ -1724,6 +1800,16 @@ pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
         {
             validate_value(&json!({"type":schema["type"]}), eq)
                 .map_err(|e| format!("{id}.when: {e}"))?;
+        }
+
+        if let Some(group) = &node.foreach
+            && group.members.is_none()
+            && approval(&group.from)
+            && let Some((schema, _)) = approved_schema(plan, &group.from)?
+        {
+            def.contract.inputs[&group.item]
+                .accepts_dynamic_list(&schema)
+                .map_err(|e| format!("{id}.foreach.from: {e}"))?;
         }
 
         for (port, binding) in &node.inputs {

@@ -635,7 +635,7 @@ impl Session {
         let node = &action.node_id;
         let plan = a.plan;
         let job = plan.job(node);
-        let step = &plan.nodes[node];
+        let step = plan.step(node);
         let workflow = plan.queue.as_ref().map_or(&plan.workflow, |q| {
             q.owners()
                 .find(|(id, _, _)| *id == job)

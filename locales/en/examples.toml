@@ -109,6 +109,17 @@ To try reuse in a fresh directory, run the following commands.
   ap run --workflow send --input document=inbox/sample.txt
 prepare@1 can reuse its file. send@1 appends to outbox every time. Never mark a required side effect with reuse = true."""
 
+[competitors]
+purpose = "Search a dynamic list, analyse each item in parallel and combine one report, without Git or models"
+instructions = """
+Save the files with their paths in an empty directory. You need /usr/bin/perl with JSON::PP.
+  ap plan --workflow competitors --input topic=cli
+  ap plan --workflow competitors --input topic=cli --graph
+  ap run --workflow competitors --input topic=cli
+The preview shows research × N without members. maxItems = 20 in search@1's outputs.competitors schema caps the list size, while maxParallel = 2 in [execution] caps concurrent research steps. For a simulation save data.examples.competitors from ap get simulate --json as answers.json and run
+  ap simulate --workflow competitors --input topic=cli --answers answers.json --json
+Omitting an answer stops with code 3 before the first missing step, including search."""
+
 [issues]
 purpose = "Assignments from a program that reads a tracker, without files in between"
 instructions = """
