@@ -3,6 +3,8 @@ version = 2
 [execution]
 queueWorkspace = "git"
 maxParallel = 2
+# Export AGY_CLI_AUTO_COMPACT_OVERRIDE=800K before running or resuming Autopilot.
+env = ["AGY_CLI_AUTO_COMPACT_OVERRIDE"]
 
 [sources.specs]
 adapter = "specs"
@@ -17,9 +19,9 @@ maxRepairs = 2
 [operations."project.implement@1"]
 kind = "agent"
 description = "Run $impl with independent subagent review and hand over the checked spec and log"
-executor = "codex"
-args = ["--subagents", "--sandbox", "danger-full-access"]
-model = "gpt-6.3-astra"
+executor = "agy"
+args = ["--dangerously-skip-permissions"]
+model = "gemini-4-neon"
 effort = "xhigh"
 inputs.spec = { type = "string", minLength = 1 }
 instruction = """
