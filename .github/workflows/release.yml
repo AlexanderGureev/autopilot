@@ -44,7 +44,13 @@ jobs:
 
       - run: ./tools/release-assets stamp
       - run: cargo fetch --locked
-      - run: ./tools/check
+      # The first run in every test sandbox copies the whole debug binary and
+      # syncs it. The disk of a Linux runner stalls other tests past their
+      # deadlines, so the sandboxes stay in memory there.
+      - name: Run the project check
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then export TMPDIR=/dev/shm; fi
+          ./tools/check
 
       - name: Check the native archive, installer and four installed routes offline
         run: |
