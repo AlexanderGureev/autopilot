@@ -36,7 +36,9 @@ for path in docs/guide.md docs/guide.ru.md docs/architecture.md docs/invariants.
     docs/measurements/README.md docs/measurements/025-before.jsonl docs/measurements/025-after.jsonl \
     docs/measurements/025-control.jsonl docs/measurements/025-revised.jsonl \
     scenarios/answers.toml scenarios/workflows/bindings.toml scenarios/workflows/nested-join.toml \
-    scenarios/approval/autopilot.toml scenarios/approval/workflows/early.toml
+    scenarios/approval/autopilot.toml scenarios/approval/workflows/early.toml \
+    scenarios/foreach/autopilot.toml scenarios/foreach/workflows/parallel-join.toml \
+    scenarios/foreach/workflows/nested-join.toml scenarios/foreach/workflows/review.toml
 do
     mkdir -p "$stage/$(dirname "$path")"
     cp "$path" "$stage/$path"
