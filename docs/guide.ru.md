@@ -486,6 +486,45 @@ env = ["ANTHROPIC_API_KEY", "CARGO_HOME"]
 
 **Пустая очередь остаётся открытой.** Пополните её через `add`. До первого старта нужен `run`, после старта без ведущего — `resume --run ID`. Для окончательной отмены используйте `cancel --run ID`.
 
+### Один отчёт по списку
+
+В чистой копии [documents](../examples/documents) используйте один [summary.toml](../examples/documents/workflows/summary.toml) для обоих размеров списка. Программа на Perl считает байты. Для создания пробных документов в командах ниже нужен Python 3.
+
+```toml
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "input.documents", as = "document" }
+inputs.label = { value = "bytes" }
+
+[[nodes]]
+id = "report"
+uses = "summary@1"
+inputs.records = { from = "read.record" }
+```
+
+```sh
+python3 -c 'from pathlib import Path
+for i in range(1, 21): Path(f"{i}.txt").write_text(f"{i}\n")'
+ap run --workflow summary --input 'documents=["1.txt","10.txt","1.txt"]'
+docs=$(python3 -c 'import json; print(json.dumps([f"{i}.txt" for i in range(1,21)]))')
+ap plan --workflow summary --input "documents=$docs" --graph
+touch offline
+ap run --workflow summary --input "documents=$docs"
+ap inspect read/6
+mv offline ready
+ap resume
+ap inbox
+```
+
+Файл `offline` в примере вызывает отказ на седьмом документе. Первый `resume` запрашивает разрешение повторить внешний эффект. Сверьте `ap show REQUEST`, подставив requestId для `read/6`. Если повтор безопасен, выполните `ap answer REQUEST --approve`, затем `ap resume` и `ap inspect read --json`. Остальные 19 результатов сохранятся. Адресный `retry` доступен только при подходящем отказе агента. Для репетиции с тремя файлами сохраните `data.examples.summary` из `ap get simulate --json` в `answers.json`. В первой команде с `run` замените его на `simulate` и добавьте `--answers answers.json`. В ответах указываются пути исполняемых шагов, например `read/0`.
+
+- Объявите `documents` во входах графа. Список должен быть известен при построении плана, в том числе при передаче через обычные вызовы. Каждый элемент должен подходить входу операции из `as`. Остальные порты задайте один раз. Найденный в ходе работы список передайте следующему запуску.
+- Допустим один уровень на пути вызова узлов external, agent или workflow. Служебные операции Git оставляйте снаружи. Проверки и исправления размещайте внутри повторяемого графа или проверяйте отчёт. У группы нет одного автора для возврата, в том числе после согласования.
+- `when` и `after` ограничивают начало всей группы. `after = ["read"]` ждёт все элементы. У пропущенной группы нет выходов. Каждая программа подчиняется обычным лимитам, ресурсам, срокам и правилам повтора. Для независимых заданий `--after` задаёт только порядок.
+- В `nodes.read.foreach.members` пути идут в порядке списка. Каждый выход собирает по одному значению от каждого элемента, сохраняя повторы и вложенные массивы. Для пустого списка вызовов нет, выход равен `[]`, если это допускает потребитель. Выдаётся только полный результат со своей версией и `attemptId = null`. Согласование сохраняет порядок, источники, версии и идентификаторы попыток в `members`.
+- Для элемента `artifact` план закрепляет каждый входной файл. Для получения группы файловых выходов объявите `{ type = "array", items = { type = "string", format = "artifact" } }`. Каждый читатель получит свои копии. Выведите порт группы в `[outputs]`. В `artifacts` сверяйте версию и SHA-256 по имени выхода и полю `index` с нуля. Обычные строки JSON не передают файлы.
+
 ## Источники и документы
 
 В [documents](../examples/documents) программа копирует файл из `inbox`. Нужны Perl, JSON::PP и File::Copy.

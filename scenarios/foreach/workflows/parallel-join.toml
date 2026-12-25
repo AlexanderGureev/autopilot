@@ -1,0 +1,15 @@
+version = 1
+inputs = ["documents"]
+
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "input.documents", as = "document" }
+
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "read.text" }
+
+[outputs]
+report = { from = "C.report" }

@@ -39,6 +39,9 @@ pub(super) fn validate_schema(name: &str, schema: &Value) -> Result<(), String> 
         return Err(format!("{name}: artifact requires type string"));
     }
 
+    if artifact_list(schema) && schema["items"]["type"] != "string" {
+        return Err(format!("{name}: artifact items require type string"));
+    }
     jsonschema::validator_for(schema).map_err(|e| {
         let rule = constraint(e.instance_path().as_str(), schema);
         format!("{name}: invalid JSON Schema for {kind}, {rule}")
@@ -94,7 +97,102 @@ pub(super) fn validate_outputs(
     Ok(())
 }
 
+pub(super) fn artifact_list(schema: &Value) -> bool {
+    schema["type"] == "array" && schema["items"]["format"] == "artifact"
+}
+
+// Compare declared types here. Constraints such as minItems are checked on delivery.
+fn compatible(expected: &Value, actual: &Value) -> Result<(), String> {
+    if artifact_list(expected) != artifact_list(actual) {
+        return Err("artifact arrays require matching artifact items".into());
+    }
+    fn types(schema: &Value) -> impl Iterator<Item = &str> {
+        let kind = &schema["type"];
+        kind.as_array()
+            .map_or_else(|| std::slice::from_ref(kind), Vec::as_slice)
+            .iter()
+            .filter_map(Value::as_str)
+    }
+
+    for got in types(actual) {
+        if !expected["type"].is_null()
+            && !types(expected).any(|want| want == got || want == "number" && got == "integer")
+        {
+            return Err(format!(
+                "constraint type: expected {}, got {got}",
+                expected["type"]
+            ));
+        }
+        if got == "array" {
+            compatible(&expected["items"], &actual["items"]).map_err(|e| format!("items: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 impl InputSchema {
+    pub fn artifact_list(&self) -> bool {
+        self.schemas().iter().any(artifact_list)
+    }
+
+    pub(super) fn accepts_output(&self, actual: &Value, collected: bool) -> Result<(), String> {
+        if self.kind().is_none() {
+            return Ok(());
+        }
+        if let Some(kind) = actual["type"].as_str() {
+            self.accepts(if actual["format"] == "artifact" {
+                "artifact"
+            } else {
+                kind
+            })?;
+            if kind == "array" && (collected || self.artifact_list() || artifact_list(actual)) {
+                for schema in self.schemas() {
+                    compatible(schema, actual)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn forwarded(&self) -> Value {
+        match self {
+            Self::Single(schema) => schema.clone(),
+            Self::Intersection { kind, .. } if !self.artifact() && !self.artifact_list() => {
+                serde_json::json!({"type":kind})
+            }
+            Self::Intersection { schemas, .. } => schemas[0].clone(),
+        }
+    }
+
+    pub(super) fn list(&self) -> Self {
+        // Keep the original schemas separate for validation (including local $refs).
+        fn shape(schema: &Value) -> Value {
+            let mut result = serde_json::json!({});
+            for key in ["type", "format"] {
+                if schema[key].is_string() {
+                    result[key] = schema[key].clone();
+                }
+            }
+            if schema["items"].is_object() {
+                result["items"] = shape(&schema["items"]);
+            }
+            result
+        }
+        let schemas = self
+            .schemas()
+            .iter()
+            .map(|s| serde_json::json!({"type":"array","items":shape(s)}))
+            .collect::<Vec<_>>();
+        if schemas.len() == 1 {
+            Self::Single(schemas.into_iter().next().unwrap())
+        } else {
+            Self::Intersection {
+                kind: "array".into(),
+                schemas,
+            }
+        }
+    }
+
     // Local references and $id are relative to each original JSON Schema.
     // Combining schemas into one document would change their resolution.
     pub fn schemas(&self) -> &[Value] {
@@ -154,6 +252,9 @@ impl InputSchema {
             first
         };
 
+        if self.artifact_list() != next.artifact_list() {
+            return Err("artifact arrays require matching artifact items".into());
+        }
         let mut schemas = self.schemas().to_vec();
 
         for schema in next.schemas() {
@@ -261,6 +362,21 @@ pub(crate) fn json_with_envelope(text: &str, layers: usize) -> Result<Value, Str
     json_located(text, layers, |_| "duplicate JSON field".into())
 }
 
+const JSON_DEPTH: usize = 127;
+
+// Collection adds a container to values already checked at their original ports.
+// Keep the aggregate readable as a standalone port value after journal replay.
+pub(super) fn fits_collection(value: &Value) -> bool {
+    fn fits(value: &Value, remaining: usize) -> bool {
+        match value {
+            Value::Array(a) => remaining > 0 && a.iter().all(|v| fits(v, remaining - 1)),
+            Value::Object(o) => remaining > 0 && o.values().all(|v| fits(v, remaining - 1)),
+            _ => true,
+        }
+    }
+    fits(value, JSON_DEPTH - 1)
+}
+
 // serde_json accepts 127 nested containers. Count a protocol's fixed layers
 // separately so a valid port can be passed through a request and returned.
 // Only the caller knows which parts of a duplicate's path are safe to print.
@@ -294,7 +410,7 @@ pub(crate) fn json_located(
                 }
                 b'[' | b'{' if !quoted => {
                     depth += 1;
-                    if depth > 127 + layers {
+                    if depth > JSON_DEPTH + layers {
                         return Err("JSON nesting limit exceeded".into());
                     }
                 }

@@ -1,0 +1,21 @@
+version = 1
+inputs = ["documents"]
+
+[[nodes]]
+id = "read"
+uses = "review@1"
+foreach = { from = "input.documents", as = "document" }
+
+[[nodes]]
+id = "P"
+uses = "approve@1"
+inputs.question = { value = "Publish all?" }
+inputs.subject = { from = "read.text" }
+
+[[nodes]]
+id = "C"
+uses = "report@1"
+inputs.records = { from = "P.subject" }
+
+[outputs]
+report = { from = "C.report" }

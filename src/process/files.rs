@@ -76,46 +76,53 @@ impl Copies {
         receipt: &Path,
     ) -> io::Result<()> {
         for (port, material) in ports {
-            let Some(hash) = &material.artifact else {
-                continue;
-            };
-            let relative = format!(
-                ".autopilot-{node}-{kind}-{}",
-                key(&format!("{port}/{hash}"))
-            );
-            let path = workspace.join(&relative);
-            match path.symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("copy target already exists: {}", path.display()),
-                    ));
+            let files: Vec<_> = material
+                .files()
+                .map(|(index, _, hash)| (index, hash.to_owned()))
+                .collect();
+            for (index, hash) in files {
+                let port = index.map_or_else(|| port.clone(), |i| format!("{port}/{i}"));
+                let relative = format!(
+                    ".autopilot-{node}-{kind}-{}",
+                    key(&format!("{port}/{hash}"))
+                );
+                let path = workspace.join(&relative);
+                match path.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("copy target already exists: {}", path.display()),
+                        ));
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
-            }
 
-            let (src, _) = regular(&store.join(hash))
-                .map_err(|e| io::Error::other(format!("artifact {hash} unavailable: {e}")))?;
+                let (src, _) = regular(&store.join(&hash))
+                    .map_err(|e| io::Error::other(format!("artifact {hash} unavailable: {e}")))?;
 
-            let temp = tempfile::Builder::new()
-                .prefix(".autopilot-")
-                .tempfile_in(workspace)?;
-            self.paths.push(temp.path().to_owned());
-            write_receipt(receipt, &self.paths)?;
-            if copy(src, temp.as_file())? != *hash {
-                return Err(io::Error::other(format!("artifact {hash} changed")));
-            }
-            temp.as_file().sync_all()?;
+                let temp = tempfile::Builder::new()
+                    .prefix(".autopilot-")
+                    .tempfile_in(workspace)?;
+                self.paths.push(temp.path().to_owned());
+                write_receipt(receipt, &self.paths)?;
+                if copy(src, temp.as_file())? != hash {
+                    return Err(io::Error::other(format!("artifact {hash} changed")));
+                }
+                temp.as_file().sync_all()?;
 
-            self.paths.push(path.clone());
-            write_receipt(receipt, &self.paths)?;
-            if let Err(e) = temp.persist_noclobber(&path) {
-                self.paths.pop();
-                let _ = write_receipt(receipt, &self.paths);
-                return Err(e.error);
+                self.paths.push(path.clone());
+                write_receipt(receipt, &self.paths)?;
+                if let Err(e) = temp.persist_noclobber(&path) {
+                    self.paths.pop();
+                    let _ = write_receipt(receipt, &self.paths);
+                    return Err(e.error);
+                }
+                match index {
+                    None => material.value = relative.into(),
+                    Some(i) => material.value[i] = relative.into(),
+                }
             }
-            material.value = relative.into();
         }
 
         Ok(())

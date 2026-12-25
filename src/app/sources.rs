@@ -317,7 +317,8 @@ impl Inventory {
         self.validate(name, source, queue.target.as_ref())?;
 
         let fields = source.fields();
-        let inputs = &catalog.workflow(workflow)?.contract.inputs;
+        let graph = catalog.workflow(workflow)?;
+        let inputs = &graph.contract.inputs;
         for item in self
             .items
             .values_mut()
@@ -331,7 +332,7 @@ impl Inventory {
                 if schema.artifact() && item.document.as_ref().is_none_or(|d| value != &d.path) {
                     return Some(format!("input.{port} requires verified bytes"));
                 }
-                let mut check = schema.validate(value);
+                let mut check = graph.validate_input(port, value);
                 if !schema.artifact() {
                     let file = item.document.is_some();
                     check = check.and_then(|()| input_size(value, file).map(|_| ()));
@@ -559,8 +560,8 @@ impl Catalog {
                 Binding::Literal { .. } if schema.artifact() => {
                     Err("artifact requires a verified file field".into())
                 }
-                Binding::Literal { value } => schema
-                    .validate(value)
+                Binding::Literal { value } => graph
+                    .validate_input(name, value)
                     .and_then(|()| input_size(value, false).map(|_| ())),
             };
             check.map_err(|e| format!("{workflow} input.{name}: {e}"))?;

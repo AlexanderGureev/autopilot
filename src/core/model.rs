@@ -108,6 +108,10 @@ pub(crate) struct Review {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Resolved {
+    Shared {
+        node: String,
+        port: String,
+    },
     Rejections {
         #[schemars(length(min = 1))]
         rejections: Names,
@@ -122,7 +126,17 @@ pub(crate) enum Resolved {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+pub(crate) struct Group {
+    pub from: String,
+    #[serde(rename = "as")]
+    pub item: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 pub(crate) struct Step {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreach: Option<Group>,
     #[serde(rename = "internalTo", skip_serializing_if = "Option::is_none")]
     pub internal_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,7 +248,25 @@ pub(crate) enum InputSchema {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Member {
+    pub source: String,
+    pub version: u64,
+    pub attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Collection {
+    pub generation: usize,
+    pub members: Vec<Member>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Material {
+    #[serde(flatten)]
+    pub collection: Option<Collection>,
     pub value: Value,
     pub source: String,
     pub attempt_id: Option<String>,
@@ -265,7 +297,29 @@ impl Step {
 }
 
 impl Material {
+    pub fn files(&self) -> impl Iterator<Item = (Option<usize>, u64, &str)> {
+        self.artifact
+            .as_deref()
+            .map(|hash| (None, self.version, hash))
+            .into_iter()
+            .chain(
+                self.collection
+                    .iter()
+                    .flat_map(|c| c.members.iter().enumerate())
+                    .filter_map(|(index, m)| {
+                        Some((Some(index), m.version, m.artifact.as_deref()?))
+                    }),
+            )
+    }
+
     pub fn revision(&self) -> Option<String> {
+        if let Some(c) = &self.collection {
+            // The journal revision pins exactly one ordered composition per port.
+            return Some(format!(
+                "g{}:{}:{}",
+                c.generation, self.source, self.version
+            ));
+        }
         Some(format!(
             "{}:{}:{}",
             self.attempt_id.as_deref()?,
@@ -810,12 +864,21 @@ impl Chain {
     }
 }
 
+pub(crate) fn input_at<'a>(inputs: &'a Values, key: &str) -> Option<&'a Value> {
+    if let Some(value) = inputs.get(key) {
+        return Some(value);
+    }
+    let (name, index) = key.rsplit_once('/')?;
+    inputs.get(name)?.get(index.parse::<usize>().ok()?)
+}
+
 impl Plan {
     pub(crate) fn is_call(&self, node: &str) -> bool {
-        matches!(
-            self.definitions[&self.nodes[node].uses].operation,
-            Operation::Workflow { .. }
-        )
+        self.nodes[node].foreach.is_some()
+            || matches!(
+                self.definitions[&self.nodes[node].uses].operation,
+                Operation::Workflow { .. }
+            )
     }
 
     // Data inputs are already traced into consuming leaves. Only a call's

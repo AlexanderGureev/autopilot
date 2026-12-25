@@ -841,6 +841,42 @@ fn graph(seed: u64) -> Result<(), Message> {
 
 fn provenance(c: &Catalog, seed: u64) -> Result<(), Message> {
     let mut docs = input(&task("", "2", "[link](spec/actual/010-a.md)"));
+    // Only a real program can satisfy the assigned path requirement.
+    let mut graphs = workflows();
+    graphs.insert(
+        "batch".into(),
+        HEAVY
+            .replace("inputs = [\"spec\"]", "inputs = ['spec','items']")
+            .replace("spec.author@1", "project.range-review@1")
+            .replace("inputs.spec", "inputs.commit")
+            .replace("maxRepairs = 1", "foreach={from='input.items',as='base'}"),
+    );
+    for (items, refusal) in [
+        ("[]", Some("assigned spec path")),
+        ("['one']", None),
+        ("['one','two']", Some("unordered writers")),
+    ] {
+        let config = PROJECT.replace(
+            "workflow = \"implement\"",
+            &format!("workflow='batch'\ninputs.items={{value={items}}}"),
+        );
+        let cfg = Catalog::read(&config, &graphs)?;
+        let mut s = empty(&cfg);
+        let edit = s.select(&cfg, &mut read(&docs), add(&[KEY]))?.edit;
+        let result = change(&mut s, &cfg, edit);
+        if let Some(reason) = refusal {
+            let error = result.expect_err("invalid writers").english();
+            ensure(error.contains(reason), &error)?;
+        } else {
+            result?;
+            let queue = s.plan.queue.as_ref().unwrap();
+            ensure(
+                queue.chains["J1"].writers == Names::from(["J1/impl/0".into()])
+                    && !queue.routes.contains_key("J1/impl"),
+                "expected one executable writer",
+            )?;
+        }
+    }
     for config in [
         PROJECT.replace(
             "from = \"path\"",

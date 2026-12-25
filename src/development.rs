@@ -279,6 +279,7 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
     let writers: Names = members()
         .filter(|(id, n)| {
             !n.check
+                && !plan.is_call(id)
                 && before[&snapshot].contains(*id)
                 && plan.definitions[&n.uses].operation.is_program()
         })
@@ -286,7 +287,7 @@ fn delivery_chain(plan: &Plan, q: &Queue, job: &str, before: &Map<Names>) -> Res
         .collect();
     for (id, n) in members() {
         let op = &plan.definitions[&n.uses].operation;
-        if matches!(op, Operation::Workflow { .. } | Operation::Local) {
+        if plan.is_call(id) || matches!(op, Operation::Local) {
             continue;
         }
         let approval = matches!(op, Operation::Approval);
@@ -460,10 +461,7 @@ pub(crate) fn routes(plan: &mut Plan) {
     let mut routes = Map::new();
     for (id, n) in &plan.nodes {
         let def = &plan.definitions[&n.uses];
-        if matches!(
-            def.operation,
-            Operation::Workflow { .. } | Operation::Approval
-        ) {
+        if plan.is_call(id) || matches!(def.operation, Operation::Approval) {
             continue;
         }
         let job = plan.job(id);

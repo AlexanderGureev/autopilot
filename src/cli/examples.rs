@@ -101,6 +101,8 @@ const EXAMPLES: &[Example] = &[
         "ap add --all --dry-run",
         "autopilot.toml",
         "workflows/copy.toml",
+        "workflows/summary.toml",
+        "bin/summary",
         "inbox/sample.txt",
     ),
     example!(

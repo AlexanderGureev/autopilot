@@ -311,6 +311,12 @@ repair gives the attemptId of the author of the checked version. The current att
             data["scenarios"] = json!(scenarios);
             data["schemas"] = json!({"answers":answers_schema()});
             data["examples"] = json!({
+                "summary":{"format":1,"nodes":{
+                    "read/0":[{"response":{"status":"completed","message":"first","outputs":{"record":"bytes: 2"}}}],
+                    "read/1":[{"response":{"status":"completed","message":"second","outputs":{"record":"bytes: 3"}}}],
+                    "read/2":[{"response":{"status":"completed","message":"third","outputs":{"record":"bytes: 2"}}}],
+                    "report":[{"response":{"status":"completed","message":"done","outputs":{"report":"bytes: 2, bytes: 3, bytes: 2"}}}]
+                }},
                 "checks":serde_json::from_str::<Value>(CHECKS).unwrap(),
                 "report-recheck":serde_json::from_str::<Value>(ARTICLE).unwrap(),
             });
@@ -392,6 +398,7 @@ fn node(locale: &Locale, uses: &str, inputs: &Map<InputSchema>) -> String {
 
     for (key, schema) in inputs {
         if !schema.artifact()
+            && !schema.artifact_list()
             && let Some(value) = sample(schema)
             && let Ok(literal) = toml::Value::try_from(&value)
         {

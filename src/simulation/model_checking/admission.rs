@@ -25,20 +25,36 @@ pub(in crate::simulation) fn run(
     mut sim: Simulation,
     initial: Session,
 ) -> Result<Session, Message> {
+    let list = Session::new(crate::simulation::agents::list_plan("parallel-join", 2)?);
+    let mut second = Simulation {
+        run_id: sim.run_id.clone(),
+        ..Default::default()
+    };
+    for (node, member) in [("A", "read/0"), ("B", "read/1")] {
+        second.replies.insert(
+            member.into(),
+            sim.replies.get(node).ok_or("missing reply")?.clone(),
+        );
+    }
+    search(&mut second, list, ["read/0", "read/1"])?;
+    search(&mut sim, initial, ["A", "B"])
+}
+
+fn search(sim: &mut Simulation, initial: Session, nodes: [&str; 2]) -> Result<Session, Message> {
     let root = begin(&initial, &sim.run_id)?;
     if let Some(c) = starts(&root.history[0]).find(|a| a.node_id == "C") {
         return Err(format!("INV-005: expected no C at Begin, got {}", c.attempt_id).into());
     }
-    let a = original(&root, "A")?;
-    let b = original(&root, "B")?;
+    let a = original(&root, nodes[0])?;
+    let b = original(&root, nodes[1])?;
     if root.history[0].actions.len() != 2 || a.attempt_id == b.attempt_id {
         return Err(
             "expected exactly two distinct reservations at Begin, got different actions".into(),
         );
     }
 
-    let (admit_a, finish_a) = events(&mut sim, &root, a)?;
-    let (admit_b, finish_b) = events(&mut sim, &root, b)?;
+    let (admit_a, finish_a) = events(sim, &root, a)?;
+    let (admit_b, finish_b) = events(sim, &root, b)?;
     let ids = [a.attempt_id.clone(), b.attempt_id.clone()];
     let requests: [(&str, Event); WIDTH] = [
         ("Pause", Event::Pause),
@@ -86,7 +102,7 @@ pub(in crate::simulation) fn run(
         },
         |path, _, _, effect, branch| {
             if effect == Recorded {
-                check(branch, &ids)?;
+                check(branch, &ids, nodes)?;
             }
             if examples.observe(path, effect, branch)?
                 && matches!(path, [.., a, b] if (a == FINISH_A && b == FINISH_B) || (a == FINISH_B && b == FINISH_A))
@@ -100,7 +116,7 @@ pub(in crate::simulation) fn run(
     examples.finish(&sim.run_id)
 }
 
-fn check(branch: &Session, ids: &[String; 2]) -> Result<(), Message> {
+fn check(branch: &Session, ids: &[String; 2], nodes: [&str; 2]) -> Result<(), Message> {
     let (last, prior) = branch.history.split_last().unwrap();
     // Use committed commands as evidence even if the engine lost a withdrawal.
     let stopped = branch
@@ -151,7 +167,7 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), Message> {
     if let Some(stop) = stopped {
         for record in &branch.history[stop..] {
             if let Event::Finished { attempt_id, .. } = &record.event {
-                let node = if attempt_id == &ids[0] { "A" } else { "B" };
+                let node = nodes[usize::from(attempt_id != &ids[0])];
                 if matches!(branch.state.status(node), Some(Status::Succeeded { .. })) {
                     return Err(format!(
                         "INV-004: expected only a late fact for {attempt_id}, got {node} success"
@@ -176,6 +192,32 @@ fn check(branch: &Session, ids: &[String; 2]) -> Result<(), Message> {
                 c.attempt_id
             )
             .into());
+        }
+        if nodes[0] == "read/0" {
+            let input = c.inputs.get("records").ok_or("INV-005: missing records")?;
+            let members = &input
+                .collection
+                .as_ref()
+                .ok_or("INV-005: missing composition")?
+                .members;
+            if members.len() != 2 || input.value.as_array().is_none_or(|v| v.len() != 2) {
+                return Err("INV-005: incomplete collection".into());
+            }
+            for (index, member) in members.iter().enumerate() {
+                let action = branch
+                    .state
+                    .assigned(&ids[index])
+                    .ok_or("missing producer")?;
+                let fact = crate::simulation::accepted(branch, action, "text")?;
+                if member.source != fact.source
+                    || member.attempt_id != fact.attempt_id
+                    || member.version != fact.version
+                    || input.value[index] != fact.value
+                {
+                    return Err("INV-005: out of order or stale member".into());
+                }
+            }
+            continue;
         }
         let (a, left) = check_input(branch, c, "A", &ids[0], "left")?;
         let (b, right) = check_input(branch, c, "B", &ids[1], "right")?;

@@ -65,6 +65,8 @@ pub(crate) struct Details {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Output {
+    #[serde(flatten)]
+    pub collection: Option<crate::core::Collection>,
     pub source: String,
     pub version: u64,
     pub attempt_id: Option<String>,
@@ -81,6 +83,7 @@ fn outputs(materials: &Map<Material>, include_value: bool) -> Map<Output> {
             (
                 k.clone(),
                 Output {
+                    collection: m.collection.clone(),
                     source: m.source.clone(),
                     version: m.version,
                     attempt_id: m.attempt_id.clone(),

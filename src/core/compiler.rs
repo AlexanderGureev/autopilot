@@ -144,6 +144,11 @@ pub(crate) struct Graph {
     pub source: Workflow,
     pub contract: Contract,
     order: Vec<usize>,
+    lists: Map<Vec<(String, InputSchema)>>,
+    repeats: bool,
+    collected: Names,
+    forwarded: Map<String>,
+    checked: Names,
 }
 
 const INPUT_LIMIT: usize = 128 * 1024;
@@ -200,7 +205,7 @@ impl Graph {
                 "string" | "artifact" => Value::String(raw.into()),
                 _ => super::ports::json_value(raw).map_err(|e| problem(&format!("type: {e}")))?,
             };
-            schema.validate(&value).map_err(|e| problem(&e))?;
+            self.validate_input(name, &value).map_err(|e| problem(&e))?;
             values.insert(name.into(), value);
         }
 
@@ -212,6 +217,23 @@ impl Graph {
         }
 
         Ok(values)
+    }
+
+    pub(crate) fn validate_input(&self, name: &str, value: &Value) -> Result<(), String> {
+        if let Some(consumers) = self.lists.get(name) {
+            for (path, item) in consumers {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| format!("{path}: expected array"))?;
+                for (index, value) in items.iter().enumerate() {
+                    item.validate(value)
+                        .map_err(|e| format!("{path}[{index}]: {e}"))?;
+                }
+            }
+        } else if self.contract.inputs[name].artifact_list() {
+            return Err("artifact items require foreach".into());
+        }
+        self.contract.inputs[name].validate(value)
     }
 
     pub(super) fn assign(
@@ -543,6 +565,9 @@ impl Catalog {
         let mut timeouts = Map::new();
         let mut agents = Map::new();
         let mut incoming = Map::new();
+        let mut lists: Map<Vec<(String, InputSchema)>> = Map::new();
+        let mut repeats = false;
+        let mut checked = Names::new();
 
         for node in &source.nodes {
             let id = &node.id;
@@ -637,7 +662,74 @@ impl Catalog {
                 .into());
             }
 
-            if node.inputs.keys().ne(expected.keys()) {
+            let child = match &def.operation {
+                Operation::Workflow { workflow } => Some(&self.graphs[workflow]),
+                _ => None,
+            };
+            repeats |= child.is_some_and(|g| g.repeats);
+            if let Some(each) = &node.foreach {
+                repeats = true;
+                if node.check
+                    || node.max_repairs.is_some()
+                    || def.role.is_some()
+                    || !(external || child.is_some())
+                    || child.is_some_and(|g| g.repeats)
+                    || matches!(&def.operation, Operation::Workflow{workflow} if self.requires_assignment(workflow))
+                {
+                    return Err(format!("{id}.foreach: expected external, agent or workflow without Git, nested foreach, check or maxRepairs on the repeated node").into());
+                }
+                if let Some((port, _)) = def
+                    .contract
+                    .outputs
+                    .iter()
+                    .find(|(_, s)| super::ports::artifact_list(s))
+                {
+                    return Err(format!(
+                        "{id}.foreach: cannot collect nested artifact arrays from {port}"
+                    )
+                    .into());
+                }
+                let Some(item) = expected.get(&each.item) else {
+                    return Err(
+                        format!("{id}.foreach.as: expected one of {:?}", expected.keys()).into(),
+                    );
+                };
+                if child.is_some_and(|g| g.checked.contains(&each.item)) {
+                    return Err(format!(
+                        "{id}.foreach.as: input {} has no producer to repair",
+                        each.item
+                    )
+                    .into());
+                }
+                if node.inputs.contains_key(&each.item) || item.artifact_list() {
+                    return Err(format!(
+                        "{id}.foreach.as: invalid or duplicate inputs.{}",
+                        each.item
+                    )
+                    .into());
+                }
+                let name = each
+                    .from
+                    .strip_prefix("input.")
+                    .filter(|k| contract.inputs.contains_key(*k))
+                    .ok_or_else(|| {
+                        format!("{id}.foreach.from: expected declared workflow input")
+                    })?;
+                contract
+                    .inputs
+                    .get_mut(name)
+                    .unwrap()
+                    .require(&item.list())
+                    .map_err(|e| format!("{id}.foreach.from: {e}"))?;
+                lists
+                    .entry(name.into())
+                    .or_default()
+                    .push((format!("{file} {id}.foreach.from"), item.clone()));
+            }
+            if node.inputs.keys().ne(expected
+                .keys()
+                .filter(|k| node.foreach.as_ref().is_none_or(|e| **k != e.item)))
+            {
                 return Err(format!(
                     "{id}.inputs: expected {:?}, got {:?}",
                     expected.keys(),
@@ -666,8 +758,13 @@ impl Catalog {
             match &node.when {
                 Some(Condition::Equal { from, eq }) if !node.check => {
                     let schema = output(from, Some(id), "when.from")?;
-                    if schema["type"].is_string() {
-                        validate_value(&json!({"type":schema["type"]}), eq)
+                    let kind = if source.nodes[nodes[owner(from)]].foreach.is_some() {
+                        Some("array")
+                    } else {
+                        schema["type"].as_str()
+                    };
+                    if let Some(kind) = kind {
+                        validate_value(&json!({"type":kind}), eq)
                             .map_err(|e| format!("{id}.when: {e}"))?;
                     }
                     deps.insert(owner(from).into());
@@ -694,6 +791,29 @@ impl Catalog {
                 let field = format!("inputs.{port}");
                 let location = format!("{id}.{field}");
 
+                if let Some(consumers) = child.and_then(|g| g.lists.get(port)) {
+                    match binding {
+                        NodeInput::Direct(Binding::From { from }) if from.starts_with("input.") => {
+                            lists
+                                .entry(from[6..].into())
+                                .or_default()
+                                .extend(consumers.iter().cloned());
+                        }
+                        NodeInput::Direct(Binding::Literal { value })
+                            if !schema.artifact_list() =>
+                        {
+                            input_size(value, false)
+                                .and_then(|_| child.unwrap().validate_input(port, value))
+                                .map_err(|e| format!("{location}: {e}"))?;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{location}: foreach requires a list known at plan time"
+                            )
+                            .into());
+                        }
+                    }
+                }
                 match binding {
                     NodeInput::Rejections { rejections } => {
                         if !node.check || rejections.is_empty() {
@@ -728,7 +848,7 @@ impl Catalog {
                         deps.extend(selected);
                         schema.accepts("array")
                     }
-                    NodeInput::Direct(Binding::Literal { .. }) if schema.artifact() => {
+                    NodeInput::Direct(Binding::Literal { .. }) if schema.artifact() || schema.artifact_list() => {
                         Err("artifact requires a result reference".into())
                     }
                     NodeInput::Direct(Binding::Literal { value }) => schema.validate(value),
@@ -746,16 +866,9 @@ impl Catalog {
                             };
                             current.require(schema)
                         } else {
-                            let actual = output(from, Some(id), &field)?;
+                            output(from, Some(id), &field)?;
                             deps.insert(owner(from).into());
-                            if actual["type"].is_null() {
-                                continue;
-                            }
-                            schema.accepts(if actual["format"] == "artifact" {
-                                "artifact"
-                            } else {
-                                actual["type"].as_str().unwrap()
-                            })
+                            Ok(())
                         }
                     }
                 }
@@ -776,8 +889,7 @@ impl Catalog {
                 return Err(format!("outputs: expected port name, got {name:?}").into());
             }
 
-            let schema = output(&reference.from, None, &format!("outputs.{name}"))?;
-            contract.outputs.insert(name.clone(), schema.clone());
+            output(&reference.from, None, &format!("outputs.{name}"))?;
         }
 
         let mut order = Vec::new();
@@ -807,7 +919,105 @@ impl Catalog {
             }
         }
 
+        // Follow collected ports through approvals and ordinary calls, even
+        // when the list is empty and no member will appear in the plan.
+        let mut schemas = Values::new();
+        let mut aliases = Map::new();
+        for (name, input) in &contract.inputs {
+            let key = format!("input.{name}");
+            aliases.insert(key.clone(), name.clone());
+            schemas.insert(key, input.forwarded());
+        }
+        let mut groups = Names::new();
+        for &index in &order {
+            let node = &source.nodes[index];
+            let id = &node.id;
+            let def = &self.definitions[&node.uses];
+            let child = match &def.operation {
+                Operation::Workflow { workflow } => Some(&self.graphs[workflow]),
+                _ => None,
+            };
+            if let Some(Condition::Equal { from, eq }) = &node.when
+                && matches!(
+                    self.definitions[&source.nodes[nodes[owner(from)]].uses].operation,
+                    Operation::Approval
+                )
+            {
+                validate_value(&json!({"type":schemas[from]["type"]}), eq)
+                    .map_err(|e| format!("{id}.when: {e}"))?;
+            }
+            for (port, binding) in &node.inputs {
+                let NodeInput::Direct(Binding::From { from }) = binding else {
+                    continue;
+                };
+                if node.check && port == "subject"
+                    || child.is_some_and(|g| g.checked.contains(port))
+                {
+                    if groups.contains(from) {
+                        return Err(format!(
+                            "{id}.inputs.{port}: a collection has no single producer to repair"
+                        )
+                        .into());
+                    }
+                    if let Some(name) = aliases.get(from) {
+                        checked.insert(name.clone());
+                    }
+                }
+                if !from.starts_with("input.") {
+                    def.contract.inputs[port]
+                        .accepts_output(&schemas[from], groups.contains(from))
+                        .map_err(|e| format!("{id}.inputs.{port}: {e}"))?;
+                }
+            }
+            for (port, schema) in &def.contract.outputs {
+                let key = format!("{id}.{port}");
+                let via = if matches!(def.operation, Operation::Approval) {
+                    Some("subject")
+                } else {
+                    child.and_then(|g| g.forwarded.get(port).map(String::as_str))
+                };
+                let actual = if node.foreach.is_some() {
+                    groups.insert(key.clone());
+                    json!({"type":"array","items":schema})
+                } else if let Some(NodeInput::Direct(Binding::From { from })) =
+                    via.and_then(|input| node.inputs.get(input))
+                {
+                    if let Some(name) = aliases.get(from) {
+                        aliases.insert(key.clone(), name.clone());
+                    }
+                    if groups.contains(from) {
+                        groups.insert(key.clone());
+                    }
+                    schemas[from].clone()
+                } else {
+                    if child.is_some_and(|g| g.collected.contains(port)) {
+                        groups.insert(key.clone());
+                    }
+                    schema.clone()
+                };
+                schemas.insert(key, actual);
+            }
+        }
+        let mut collected = Names::new();
+        let mut forwarded = Map::new();
+        for (port, reference) in &source.outputs {
+            if let Some(name) = aliases.get(&reference.from) {
+                forwarded.insert(port.clone(), name.clone());
+            }
+            if groups.contains(&reference.from) {
+                collected.insert(port.clone());
+            }
+            contract
+                .outputs
+                .insert(port.clone(), schemas[&reference.from].clone());
+        }
+
         Ok(Graph {
+            lists,
+            repeats,
+            collected,
+            forwarded,
+            checked,
             retries,
             timeouts,
             agents,
@@ -881,7 +1091,7 @@ impl Catalog {
         };
 
         let bindings = graph.assign(&mut plan, "1", None, values, &mut 0)?;
-        plan.outputs = self.expand(graph, None, &bindings, &Names::new(), &mut plan);
+        plan.outputs = self.expand(graph, None, None, &bindings, &Names::new(), &mut plan);
         approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
         reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
         if self.requires_assignment(name) {
@@ -896,6 +1106,7 @@ impl Catalog {
         &self,
         graph: &Graph,
         parent: Option<&str>,
+        first: Option<&str>,
         inputs: &Map<Resolved>,
         inherited: &Names,
         plan: &mut Plan,
@@ -918,6 +1129,9 @@ impl Catalog {
         for &index in &graph.order {
             let node = &graph.source.nodes[index];
             let id = path(&node.id);
+            // A repeated workflow shares its static bindings with the first
+            // instance. This address points at plan data, never an output.
+            let template = first.map(|p| format!("{p}/{}", node.id));
             let after: Names = node.after.iter().map(|s| path(s)).collect();
             let mut needs = after.clone();
             let mut bound = Map::new();
@@ -937,6 +1151,12 @@ impl Catalog {
                             Resolved::From {
                                 from: trace(from, &plan.nodes),
                             }
+                        }
+                    }
+                    NodeInput::Direct(Binding::Literal { .. }) if let Some(node) = &template => {
+                        Resolved::Shared {
+                            node: node.clone(),
+                            port: port.clone(),
                         }
                     }
                     NodeInput::Direct(Binding::Literal { value }) => Resolved::Literal {
@@ -965,35 +1185,101 @@ impl Catalog {
                 .entry(node.uses.clone())
                 .or_insert_with(|| def.clone());
 
-            let exports = match &def.operation {
-                Operation::Workflow { workflow } => {
-                    self.expand(&self.graphs[workflow], Some(&id), &bound, &resources, plan)
-                }
-                _ => Map::new(),
-            };
-
-            plan.nodes.insert(
-                id,
+            let instance = |path: &str,
+                            parent: Option<&str>,
+                            first: Option<&str>,
+                            inputs: Map<Resolved>,
+                            plan: &mut Plan| {
+                let exports = match &def.operation {
+                    Operation::Workflow { workflow } => self.expand(
+                        &self.graphs[workflow],
+                        Some(path),
+                        first,
+                        &inputs,
+                        &resources,
+                        plan,
+                    ),
+                    _ => Map::new(),
+                };
                 Step {
-                    internal_to: None,
                     timeout_ms: graph.timeouts.get(&node.id).copied(),
-                    timed_phases: Vec::new(),
                     retry: graph.retries.get(&node.id).cloned(),
-                    service_retry: None,
                     parent: parent.map(String::from),
                     check: node.check,
                     max_repairs: node.max_repairs,
-                    revoke_with: Names::new(),
                     uses: node.uses.clone(),
                     settings: graph.agents.get(&node.id).cloned().unwrap_or_default(),
-                    inputs: bound,
-                    after,
-                    when,
-                    resources,
-                    needs,
+                    inputs,
+                    resources: resources.clone(),
                     exports,
-                },
-            );
+                    ..Default::default()
+                }
+            };
+            let mut step = if let Some(each) = &node.foreach {
+                let list = &inputs[&each.from[6..]];
+                let (source, count) = match list {
+                    Resolved::From { from } => {
+                        (from, plan.inputs[&from[6..]].as_array().unwrap().len())
+                    }
+                    Resolved::Literal { source, value } => {
+                        (source, value.as_array().unwrap().len())
+                    }
+                    _ => unreachable!("checked plan-time list"),
+                };
+                let mut group = Group {
+                    from: source.clone(),
+                    item: each.item.clone(),
+                    members: Vec::with_capacity(count),
+                };
+                let mut shared = Map::new();
+                for (port, binding) in &bound {
+                    shared.insert(
+                        port.clone(),
+                        match binding {
+                            Resolved::Literal { .. } => Resolved::Shared {
+                                node: id.clone(),
+                                port: port.clone(),
+                            },
+                            _ => binding.clone(),
+                        },
+                    );
+                }
+                for index in 0..count {
+                    let path = format!("{id}/{index}");
+                    let from = format!("{source}/{index}");
+                    let element = match list {
+                        Resolved::Literal { value, .. } => Resolved::Literal {
+                            value: value[index].clone(),
+                            source: from,
+                        },
+                        _ => Resolved::From { from },
+                    };
+                    let mut values = shared.clone();
+                    values.insert(each.item.clone(), element);
+                    let member = instance(
+                        &path,
+                        Some(&id),
+                        group.members.first().map(String::as_str),
+                        values,
+                        plan,
+                    );
+                    plan.nodes.insert(path.clone(), member);
+                    group.members.push(path);
+                }
+                Step {
+                    foreach: Some(group),
+                    uses: node.uses.clone(),
+                    parent: parent.map(String::from),
+                    inputs: bound,
+                    ..Default::default()
+                }
+            } else {
+                instance(&id, parent, template.as_deref(), bound, plan)
+            };
+            step.after = after;
+            step.needs = needs;
+            step.when = when;
+            plan.nodes.insert(id, step);
         }
 
         graph
@@ -1090,6 +1376,11 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
 }
 
 fn ports(inputs: Values, outputs: Values) -> Result<Contract, String> {
+    if let Some((port, _)) = outputs.iter().find(|(_, s)| super::ports::artifact_list(s)) {
+        return Err(format!(
+            "outputs.{port}: only foreach produces artifact arrays"
+        ));
+    }
     for (name, schema) in inputs.iter().chain(&outputs) {
         validate_schema(name, schema)?;
     }
@@ -1177,7 +1468,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
     for (id, node) in plan.nodes.iter().filter(|(_, n)| n.check) {
         let mut ancestor = node.parent.as_ref();
         while let Some(p) = ancestor {
-            if plan.nodes[p].when.is_some() {
+            if plan.nodes[p].when.is_some() && plan.nodes[p].foreach.is_none() {
                 return Err(format!("{id}: check cannot be skipped by {p}.when"));
             }
             ancestor = plan.nodes[p].parent.as_ref();
@@ -1213,6 +1504,7 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
         let producer = plan.nodes.get(author).ok_or_else(bad)?;
 
         if producer.check
+            || producer.foreach.is_some()
             || !plan.definitions[&producer.uses]
                 .role
                 .is_some_and(Role::reviewable)
@@ -1336,6 +1628,17 @@ fn approval_repeats(plan: &mut Plan) -> Result<(), String> {
                 sources.insert(owner(from).into());
             }
         }
+        if let Some(group) = &step.foreach {
+            for member in &group.members {
+                sources.insert(member.clone());
+                sources.extend(
+                    plan.nodes[member]
+                        .exports
+                        .values()
+                        .map(|from| owner(from).to_owned()),
+                );
+            }
+        }
         sources.extend(plan.conditions(id).map(|from| owner(from).to_owned()));
 
         if approval
@@ -1367,12 +1670,16 @@ fn approval_repeats(plan: &mut Plan) -> Result<(), String> {
 
 // An approval is polymorphic. At the call site the expanded reference
 // identifies the concrete schema, including through nested calls.
-fn approved_schema<'a>(plan: &'a Plan, from: &str) -> Result<Option<&'a Value>, String> {
+fn approved_schema(plan: &Plan, from: &str) -> Result<Option<(Value, bool)>, String> {
     let (producer, name) = plan.origin(from)?.split_once('.').unwrap();
-    Ok(plan
-        .nodes
-        .get(producer)
-        .map(|n| &plan.definitions[&n.uses].contract.outputs[name]))
+    Ok(plan.nodes.get(producer).map(|n| {
+        let schema = &plan.definitions[&n.uses].contract.outputs[name];
+        if n.foreach.is_some() {
+            (json!({"type":"array","items":schema}), true)
+        } else {
+            (schema.clone(), false)
+        }
+    }))
 }
 
 pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
@@ -1391,7 +1698,7 @@ pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
         };
         if let Some(Condition::Equal { from, eq }) = &node.when
             && approval(from)
-            && let Some(schema) = approved_schema(plan, from)?
+            && let Some((schema, _)) = approved_schema(plan, from)?
         {
             validate_value(&json!({"type":schema["type"]}), eq)
                 .map_err(|e| format!("{id}.when: {e}"))?;
@@ -1400,15 +1707,10 @@ pub(super) fn approvals(plan: &Plan) -> Result<(), String> {
         for (port, binding) in &node.inputs {
             if let Resolved::From { from } = binding
                 && approval(from)
-                && let Some(schema) = approved_schema(plan, from)?
+                && let Some((schema, collected)) = approved_schema(plan, from)?
             {
-                let kind = if schema["format"] == "artifact" {
-                    "artifact"
-                } else {
-                    schema["type"].as_str().unwrap()
-                };
                 def.contract.inputs[port]
-                    .accepts(kind)
+                    .accepts_output(&schema, collected)
                     .map_err(|e| format!("{id}.inputs.{port}: {e}"))?;
             }
         }

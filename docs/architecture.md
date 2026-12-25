@@ -36,7 +36,7 @@ TOML + inputs → compiler → plan
             └── execution fact ← permitted action
 ```
 
-1. **Check.** In [checks](../examples/checks) the commands `plan --workflow checks` and `run --workflow checks` go through one compiler. It checks references and schemas and expands nested graphs. A preview ends here.
+1. **Check.** In [checks](../examples/checks) the commands `plan --workflow checks` and `run --workflow checks` go through one compiler. It checks references and schemas and expands nested graphs. A foreach becomes a call with an ordered list of ordinary child paths. The engine closes that call with one version per output only when all members succeed. The journal revision, generation and port address identify the ordered composition, including an empty one. A preview ends here.
 2. **Dispatch.** Only `format` is ready. The engine reserves a slot and dispatches the action `start`. It gets a unique `attemptId`. This is an **attempt**, even if the program is never started.
 3. **Admission.** The application checks the working directory and the program. Only a saved `admit` permits the start. If another client has already written a pause, the reservation waits. On `stop` it is withdrawn.
 4. **Result.** The executor returns `finished`. The engine checks the reply and decides whether `test` is available. In `inspect --attempt` the physical outcome is in `outcome` and the decision is in `decision`.

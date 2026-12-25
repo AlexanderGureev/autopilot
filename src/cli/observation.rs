@@ -837,7 +837,10 @@ pub(super) fn summary(locale: &Locale, data: &Summary, full: bool) -> String {
         write!(
             text,
             "\n{}.{} v{} · SHA-256 {}",
-            file.job_id, file.name, file.version, file.sha256
+            file.job_id,
+            file.label(),
+            file.version,
+            file.sha256
         )
         .unwrap();
         if let Some(path) = &file.path {
@@ -1105,7 +1108,7 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
                     text,
                     "\n{} · {}  {}  {}  SHA-256 {}",
                     tr!(locale, "Until clean"),
-                    file.name,
+                    file.label(),
                     escaped(file.path.as_deref().unwrap_or("—")),
                     size(locale, file.size_bytes),
                     file.sha256

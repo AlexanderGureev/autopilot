@@ -67,7 +67,7 @@ fn checks() -> Result<crate::app::Catalog, Message> {
     .map_err(Message::from)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Reply {
     delay: u64,

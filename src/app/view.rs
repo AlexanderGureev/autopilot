@@ -175,6 +175,8 @@ pub(crate) struct Totals {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Artifact {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
     pub job_id: String,
     pub name: String,
     pub sha256: String,
@@ -919,11 +921,12 @@ impl Session {
         self.plan
             .exported(&self.state)
             .filter(|(id, ..)| job.is_none_or(|key| key == *id))
-            .map(|(id, name, material, hash)| Artifact {
+            .map(|(id, name, index, version, hash)| Artifact {
+                index,
                 job_id: id.into(),
                 name: name.into(),
                 sha256: hash.into(),
-                version: material.version,
+                version,
                 path: None,
                 size_bytes: None,
             })

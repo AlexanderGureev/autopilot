@@ -54,6 +54,8 @@ Below T is an attempt, Q a question, J a job and V a version. The time of a requ
 - `Admit(A) → Cancel → Finished(A)` keeps the fact without a success of A. C is not dispatched.
 - In both orders of completion C gets `A.text = first` on the left and `B.text = ok` on the right. The later record of acceptance has the higher revision.
 
+The [list variant](../scenarios/foreach/workflows/parallel-join.toml) starts with two reservations for `read/0` and `read/1`. The same eight probes run to depth six. Both success orders must reach C with exactly two entries in input order, including the sources, attempts and revisions of the accepted results. The `parallel-join` simulation also finishes 20 reads in reverse order with a failure and approved retry of `read/6`. The `nested-join` simulation checks a repair before collection and approval of empty and nonempty lists.
+
 ```sh
 autopilot simulate --scenario model-check-admission --seed 42 --json
 ```
@@ -245,6 +247,8 @@ autopilot simulate --scenario model-check-review --seed 42 --json
 | After C the first question P is open and D is admitted | D−, a consent, a refusal, Pause, Resume, Wake | 3 |
 | The consent is written and E is reserved | The same six and the admission of E | 3 |
 | After the reservation is withdrawn, Z repaired and C successful, a new question P is open for the same version | A new consent, the old consent, the old admission of E, Wake | 3 |
+
+The same search also replaces E with a two-member foreach. Each reader has its own `item` and the same `document` from P. While D occupies one slot, only `E/0` is reserved. The three-record bound includes both orders of D− and admission of that reservation, and a late answer to P. A withdrawal blocks the old admission and the old answer cannot restore consent. One more trace completes both readers before D− and checks that the reserved consumer of their list cannot start afterwards.
 
 Both orders of an answer and a return, duplicates, a late answer, both orders of an admission and a return, a pause and a continuation are checked. After D− there is no old output of P, no new admission based on it and no successful completion. With a new consent two Wake events give exactly one new dispatch of E.
 

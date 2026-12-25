@@ -240,8 +240,10 @@ impl Session {
                 .range(prefix.clone()..)
                 .take_while(|(id, _)| id.starts_with(&prefix))
                 .filter_map(|(id, step)| {
-                    (self.plan.definitions[&step.uses].operation.is_program() && relevant(id))
-                        .then_some(id)
+                    (!self.plan.is_call(id)
+                        && self.plan.definitions[&step.uses].operation.is_program()
+                        && relevant(id))
+                    .then_some(id)
                 });
             let snapshot_checks = self
                 .plan

@@ -53,6 +53,13 @@ impl Wait {
 }
 
 impl super::view::Artifact {
+    pub fn label(&self) -> String {
+        self.index.map_or_else(
+            || self.name.clone(),
+            |index| format!("{}[{index}]", self.name),
+        )
+    }
+
     pub(super) fn locate(&mut self, run: &str) -> Result<std::path::PathBuf, Error> {
         let store = super::local("state/autopilot")
             .map_err(Error::io)?
