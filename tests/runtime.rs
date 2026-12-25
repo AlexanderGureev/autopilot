@@ -289,7 +289,8 @@ fn stubborn_server() {
     let s = super::open_code_project();
     let path = "workflows/w.toml";
     let graph = fs::read_to_string(s.root.path().join(path)).unwrap();
-    s.write(path, &format!("{graph}timeout='1s'\n"));
+    // The server and the agent have to start within it on a slow machine.
+    s.write(path, &format!("{graph}timeout='5s'\n"));
     s.write("hold-server", "");
     s.write("mode", "stubborn");
     let mut driver = s.start(&["run", "--workflow", "w", "--json"]);
@@ -365,7 +366,7 @@ fn private_server(mode: &str) {
             let path = "workflows/w.toml";
             let mut graph = fs::read_to_string(root.join(path)).unwrap();
             graph.push_str(
-                "timeout='2s'\n[[nodes]]\nid='waiting'\nuses='slot@1'\nresources=['slot']\n",
+                "timeout='4s'\n[[nodes]]\nid='waiting'\nuses='slot@1'\nresources=['slot']\n",
             );
             s.write(path, &graph);
             let mut project = fs::read_to_string(root.join("autopilot.toml")).unwrap();

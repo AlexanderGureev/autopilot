@@ -1357,8 +1357,14 @@ sleep 60;
     assert_eq!(wait["error"]["code"], "wait_timeout");
     until(|| pids.iter().all(|p| kill(*p, None) == Err(Errno::ESRCH)));
 
+    // The processes disappear before the driver records their receipt. Git is
+    // still blocked here, so the receipt also has to arrive without it.
     let key = "J1:J1/slow:1";
-    let info = s.cli(&["inspect", "--attempt", key, "--run", run], 0)["data"].take();
+    let mut info = Value::Null;
+    until(|| {
+        info = s.cli(&["inspect", "--attempt", key, "--run", run], 0)["data"].take();
+        !info["resultKnown"].is_null()
+    });
     assert_eq!(info["stopReason"], "attempt_timeout", "{info}");
     assert_eq!(info["programStart"], "confirmed");
     assert_eq!(info["groupStopped"], true);
@@ -1494,14 +1500,9 @@ argv=["/bin/sh","-c",'echo $$ > "$HOME/live"; exec /bin/sleep 45']
     assert!(!home.join("before-ref").exists());
     s.cli(&["add", "--workflow", "slow"], 0);
     let active = s.start(&["resume", "--run", id, "--json"]);
-    until(|| home.join("live").exists());
-    let pid = Pid::from_raw(
-        fs::read_to_string(home.join("live"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap(),
-    );
+    let live = home.join("live");
+    until(|| fs::read_to_string(&live).is_ok_and(|s| s.ends_with('\n')));
+    let pid = Pid::from_raw(fs::read_to_string(live).unwrap().trim().parse().unwrap());
     let inbox = s.cli(&["inbox", "--run", id], 0);
     let key = inbox["data"][0]["requestId"].as_str().unwrap();
     let fifo = home.join("hold-recovery");

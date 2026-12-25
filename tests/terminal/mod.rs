@@ -1280,12 +1280,15 @@ if(!exists $req->{answer}){
     run.expect("Running");
     run.input.write_all(b"\r").unwrap();
     let old = run.expect("stdout  start-old");
-    assert!(old.contains("two words") && !old.contains("??:??"));
+    assert!(old.contains("two words"));
 
     let mut watch = Terminal::open(dir, &["watch", "--workflow", "streams"]);
     watch.expect("Running");
     watch.input.write_all(b"\r").unwrap();
     let late = watch.expect("stdout  start-old");
+    // A line reaches its file right before its time mark, so the first frame
+    // of the driver may still lack the time. A later reader has to know it.
+    assert!(!late.contains("??:??"));
     watch.input.write_all(b"\x1b").unwrap();
     let graph = watch.expect("Open");
 

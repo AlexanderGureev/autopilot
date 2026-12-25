@@ -211,7 +211,7 @@ fn tree(dir: &File, name: &OsStr, device: u64) -> io::Result<Mark> {
     let mut print = Sha256::new();
     let length = measure(dir, name, device, &mut print)?;
     Ok(Mark::Tree {
-        device: stat.st_dev as u64,
+        device,
         inode: stat.st_ino,
         length,
         print: crate::app::receipt::hex(&print.finalize()),

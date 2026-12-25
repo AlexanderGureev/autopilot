@@ -37,3 +37,9 @@ HELP
     }
     exit;
 }
+
+# The driver starts a program itself. Tell the watchdog of the tests that a
+# run of many agents goes on, however slow the machine is.
+open my $progress, ">>", "$ENV{HOME}/progress-" . getppid() or die;
+print $progress ".";
+close $progress or die;

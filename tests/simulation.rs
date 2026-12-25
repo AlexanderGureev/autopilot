@@ -1148,19 +1148,11 @@ fn examples() {
         );
     }
     dir.write("autopilot.toml", &format!("{project}channels=['desktop']"));
-    let desktop = dir.cli(
-        &["plan", "--workflow", "checks"],
-        if cfg!(target_os = "macos") { 0 } else { 2 },
+    let desktop = dir.cli(&["plan", "--workflow", "checks"], 0);
+    assert_eq!(
+        desktop["data"]["notifications"]["channels"],
+        json!(["desktop"])
     );
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            desktop["data"]["notifications"]["channels"],
-            json!(["desktop"])
-        );
-    } else {
-        let error = desktop["error"]["message"].as_str().unwrap();
-        assert!(error.contains("desktop") && error.contains("terminal"));
-    }
     let source = format!("{project}channels=['terminal']\nlongRunningAfter='45m'");
     dir.write("autopilot.toml", &source);
     let schemas = dir.cli(&["get", "plan"], 0);

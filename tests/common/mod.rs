@@ -127,8 +127,8 @@ impl Invocation {
         let mut completed = 0;
 
         while !ready(&mut self.child) {
-            // A delivery may finish hundreds of Git commands on a slow runner.
-            // Only the fixture for this child can report progress.
+            // A run may finish hundreds of Git commands or dozens of agents on
+            // a slow runner. Only a fixture of this child can report progress.
             let count = match self.progress.metadata() {
                 Ok(meta) => meta.len(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,

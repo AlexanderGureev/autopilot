@@ -52,12 +52,13 @@ def variant(root, cli, version):
     assert text.count("order: self.accepted(),") == 1
     view.write_text(text.replace("order: self.accepted(),",
         "order: queue.map_or_else(Vec::new, |q| q.jobs.iter().map(|j| j.job_id.clone()).collect()),"))
-    # Replace the absolute macOS receiver only in the alternate build.
+    # Replace the receiver of each system only in the alternate build.
     notify = source / "src/notify.rs"
     text = notify.read_text()
-    receiver = 'Command::new("/usr/bin/osascript")'
-    assert text.count(receiver) == 1
-    notify.write_text(text.replace(receiver, 'Command::new(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("receiver"))'))
+    for receiver in ('Command::new("/usr/bin/osascript")', "Command::new(PROGRAM)"):
+        assert text.count(receiver) == 1
+        text = text.replace(receiver, 'Command::new(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("receiver"))')
+    notify.write_text(text)
     launcher = source / "src/process.rs"
     body = launcher.read_text()
     start = body.index("        let mut go =", body.index("pub(crate) fn launch("))
@@ -71,8 +72,15 @@ def variant(root, cli, version):
 
 
 def git(project, *args):
-    subprocess.run(["/usr/bin/git", "-c", "user.name=fixture", "-c", "user.email=local@example.org",
-                    *args], env=site.env, cwd=project, check=True, stdout=subprocess.PIPE)
+    subprocess.run(["/usr/bin/git", *args], env=site.env, cwd=project, check=True, stdout=subprocess.PIPE)
+
+
+# The queue commits as well. Without its own author the repository would
+# depend on the account and the host name of the machine.
+def init(project):
+    git(project, "init", "-q", "-b", "main")
+    git(project, "config", "user.name", "fixture")
+    git(project, "config", "user.email", "local@example.org")
 
 
 def project(name, queue=False):
@@ -105,7 +113,7 @@ while [ ! -f "$HOME/go" ]; do sleep .02; done
     if queue:
         with (path / "autopilot.toml").open("a") as out:
             out.write('\n[execution]\nqueueWorkspace="git"\n')
-        git(path, "init", "-q", "-b", "main")
+        init(path)
         git(path, "add", ".")
         git(path, "commit", "-qm", "fixture")
     return path
@@ -423,7 +431,7 @@ inputs.seq={value=[]}
 
     config.write_text(original)
     payload.write_text("original")
-    git(path,"init","-q","-b","main")
+    init(path)
     # Parent repository discovery must not select a Git queue.
     inside=local("add", *args)["runId"]
     local("run")
@@ -906,10 +914,6 @@ def receivers():
     path = project("receivers")
     with (path / "autopilot.toml").open("a") as config:
         config.write('\n[notifications]\nchannels=["desktop","terminal"]\nlongRunningAfter="1s"\n')
-    if sys.platform != "darwin":
-        error = run(path, "plan", "--workflow", "checks", code=2)["error"]["message"]
-        assert "desktop" in error and "terminal" in error
-        return
 
     def statuses(status):
         return {(n["channel"], n["delivery"]["status"]) for n in status["notifications"]}
@@ -1024,6 +1028,9 @@ def first_commit():
             assert b"\x1b[?1049h" in os.read(master, 8192)
             assert os.tcgetpgrp(master) == child.pid
             os.write(master, b"\x03")
+            # The launcher passes the signal on, and nothing outside shows when
+            # the driver has it. Hold the lock well within its wait of 5 s.
+            time.sleep(1)
             db.rollback()
             # The terminal session leader can wait for the last frame to
             # drain on exit, even when its own writes are nonblocking.

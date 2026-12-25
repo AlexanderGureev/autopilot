@@ -306,8 +306,12 @@ if ($mode eq 'endless') { print ' ' x 65536 while 1 }
 if ($mode eq 'suicide') { $SIG{TERM} = 'IGNORE'; kill TERM => 0; select undef, undef, undef, 0.1 }
 if ($mode eq 'killed') { kill KILL => 0; sleep 600 }
 if ($mode =~ /hang|helper|escape/) {
+    # The helper has to leave the group before the program exits, because
+    # the rest of the group ends with it.
+    pipe my $left, my $leaving or die;
     my $child = fork() // die;
-    if (!$child) { setsid() if $mode =~ /escape/; sleep 600; exit }
+    if (!$child) { setsid() if $mode =~ /escape/; close $leaving; sleep 600; exit }
+    close $leaving; <$left>;
     open my $f, '>', "$ENV{HOME}/pids.new" or die;
     print $f "$$ $child"; close $f;
     rename "$ENV{HOME}/pids.new", "$ENV{HOME}/pids";
@@ -580,13 +584,14 @@ verify=['/usr/bin/true']
     marker = home / "filter"
 
     def git(*args):
-        return subprocess.check_output(["/usr/bin/git", "-c", "user.name=Fixture",
-                                        "-c", "user.email=a@example.invalid", *args],
+        return subprocess.check_output(["/usr/bin/git", *args],
                                        env=env, cwd=project).decode().strip()
 
     # Only clean trees are released. The project declares its generated file.
     (project / ".gitignore").write_text("result.bin\n")
     git("init", "-q", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "a@example.invalid")
     git("config", "filter.probe.clean", 'touch "$HOME/filter"; cat')
     (project / ".gitattributes").write_text('*.md filter=probe\n')
     header = "+++\nformat=1\ndepends=[]\nownerCriteria=[]\n+++\n"
