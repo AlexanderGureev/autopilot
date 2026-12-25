@@ -225,7 +225,7 @@ result = "Interrupt the current steps and keep the run open. After release use a
 [commands.update]
 channel = "Without an argument the channel of the installed version is kept. An explicit stable chooses Latest, nightly an experimental build. Both channels belong to the public alpha. Check autopilot --version and SHA-256."
 install = "Do the first installation by the README with the official install.sh. A managed ~/.local/bin/autopilot or its link ap is required. Cargo, a separate copy and the AUTOPILOT_ROLE executor cannot update the installation."
-recovery = "For the version named in the error, check the platform archive against SHA256SUMS or take the original of the local build. Check the SHA-256 of the binary itself and restore it as ~/.local/share/autopilot/versions/<version>-<sha256>/autopilot. Do not switch the current link. Details and the move from format 5 are in docs/guide.md."
+recovery = "For the version named in the error, check the platform archive against SHA256SUMS or take the original of the local build. Check the SHA-256 of the binary itself and restore it as ~/.local/share/autopilot/versions/<version>-<sha256>/autopilot. Do not switch the current link. Details and the move to format 7 are in docs/guide.md."
 result = "channel, previousVersion, version and changed. Only a switch made by this command gives changed=true."
 runs = "The first record of run or add pins the build. A pause, answers, a repeated run and reading a closed history work with it offline. An update removes free builds without references."
 

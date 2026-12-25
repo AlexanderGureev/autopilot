@@ -63,7 +63,7 @@ pub(crate) trait Storage {
     ) -> Result<(), WriteError>;
 }
 
-pub(crate) const FORMAT: u32 = 6;
+pub(crate) const FORMAT: u32 = 7;
 pub(crate) const JSON_VERSION: u8 = 2;
 
 // Starting and polling a channel never wait for acknowledgement. Dropping

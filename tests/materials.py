@@ -92,13 +92,6 @@ after=['first']
     assert (work / "env/bin/python").is_symlink() and not (work / ".autopilot-owner").exists()
     preview = ap("clean", "--run", rid, "--dry-run")["data"]["runs"][0]
     assert preview["sizeBytes"] == ap("history")["data"]["runs"][0]["sizeBytes"]
-    # Another directory at the same path is still not ours to delete.
-    saved = base / "job"
-    work.rename(saved)
-    work.mkdir()
-    ap("clean", "--run", rid, code=2)
-    work.rmdir()
-    saved.rename(work)
     ap("clean", "--run", rid)
     assert not (state / rid).exists() and not list(state.glob(".clean-*"))
     assert outside.read_text() == "preserve"

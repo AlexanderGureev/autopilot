@@ -1,15 +1,14 @@
-use rustix::fs::{Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
-use std::fs::{File, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 
 use super::{
     Error, Map, Plan, Resolved,
-    receipt::{Convert, FLAGS, convert_outcome, convert_turn, hex, pack, regular, unpack},
+    receipt::{Convert, convert_outcome, convert_turn, hex, pack, regular, unpack},
 };
-use crate::message::{Message, msg};
+use crate::message::msg;
 
 pub(crate) fn copy(mut source: impl Read, mut dest: impl Write) -> io::Result<String> {
     let mut hash = Sha256::new();
@@ -28,16 +27,61 @@ pub(crate) fn copy(mut source: impl Read, mut dest: impl Write) -> io::Result<St
     Ok(hex(&hash.finalize()))
 }
 
-pub(crate) fn artifacts(store: &Path) -> io::Result<File> {
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let root = open(store.parent().unwrap(), flags, Mode::empty())?;
-    Ok(File::from(openat(root, "artifacts", flags, Mode::empty())?))
+// Measure regular file bytes under a path without following symlinks.
+pub(crate) fn tree_size(path: &Path) -> io::Result<u64> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if meta.is_file() {
+        return Ok(meta.len());
+    }
+    if !meta.is_dir() {
+        return Ok(0);
+    }
+
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        total = total.saturating_add(tree_size(&entry.path())?);
+    }
+    Ok(total)
 }
 
-fn source(workspace: &Path, relative: &str) -> io::Result<(File, std::fs::Metadata)> {
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let mut dir = File::from(open(workspace, flags, Mode::empty())?);
+// Remove a file, symlink or directory tree without following symlinks.
+// Read-only directories created by tools or package caches are made writable first.
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return fs::remove_file(path);
+    }
+
+    if meta.permissions().mode() & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        remove_tree(&entry?.path())?;
+    }
+    fs::remove_dir(path)
+}
+
+fn resolve_regular(workspace: &Path, relative: &str) -> io::Result<PathBuf> {
     let invalid = || io::Error::other("expected a regular file relative to project root");
+    if relative.is_empty() || relative.contains('\0') {
+        return Err(invalid());
+    }
+    let mut current = workspace.to_path_buf();
+    let mut seen = false;
     let mut parts = Path::new(relative).components().peekable();
     while let Some(part) = parts.next() {
         let name = match part {
@@ -45,12 +89,21 @@ fn source(workspace: &Path, relative: &str) -> io::Result<(File, std::fs::Metada
             Component::CurDir => continue,
             _ => return Err(invalid()),
         };
-        if parts.peek().is_none() {
-            return regular(&dir, name);
+        seen = true;
+        current.push(name);
+        let meta = current.symlink_metadata()?;
+        if parts.peek().is_some() {
+            if !meta.is_dir() {
+                return Err(invalid());
+            }
+        } else if !meta.is_file() {
+            return Err(msg!("not a regular file").into());
         }
-        dir = File::from(openat(dir, name, flags, Mode::empty())?);
     }
-    Err(invalid())
+    if !seen {
+        return Err(invalid());
+    }
+    Ok(current)
 }
 
 pub(crate) fn snapshot(
@@ -58,27 +111,11 @@ pub(crate) fn snapshot(
     relative: &str,
     dest: impl Write,
 ) -> io::Result<(String, Metadata)> {
-    let (file, before) = source(workspace, relative)?;
+    let path = resolve_regular(workspace, relative)?;
+    let file = File::open(&path)?;
+    let meta = file.metadata()?;
     let version = copy(file, dest)?;
-    let (_, after) = source(workspace, relative)?;
-
-    unchanged(&before, &after)?;
-    Ok((version, before))
-}
-
-pub(crate) fn unchanged(before: &Metadata, after: &Metadata) -> io::Result<()> {
-    if !after.is_file()
-        || after.nlink() != 1
-        || before.ino() != after.ino()
-        || before.dev() != after.dev()
-        || before.len() != after.len()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || before.modified()? != after.modified()?
-    {
-        return Err(io::Error::other("artifact changed while reading"));
-    }
-    Ok(())
+    Ok((version, meta))
 }
 
 // Compare only the paths named by the merge, even across an owner question.
@@ -89,7 +126,7 @@ pub(crate) fn conflict_version(dir: &Path, paths: &[String]) -> Result<String, S
             Ok((digest, meta)) => {
                 hash.update([1]);
                 hash.update(digest);
-                hash.update((meta.mode() & 0o111).to_le_bytes());
+                hash.update((meta.permissions().mode() & 0o111).to_le_bytes());
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => hash.update([0]),
             Err(e) => return Err(format!("{path}: {e}")),
@@ -98,35 +135,16 @@ pub(crate) fn conflict_version(dir: &Path, paths: &[String]) -> Result<String, S
     Ok(hex(&hash.finalize()))
 }
 
-// The run directory and the inode both have to match before recovery can
-// remove an interrupted write. Never infer ownership from a random prefix.
-pub(crate) fn pending_name(dir: u64, device: u64, inode: u64) -> String {
-    format!(".pending-{dir}-{device}-{inode}")
-}
-
-fn temporary(store: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let dir = artifacts(store)?.metadata()?;
-    let file = tempfile::NamedTempFile::new_in(store)?;
-    let meta = file.as_file().metadata()?;
-    let path = store.join(pending_name(dir.ino(), meta.dev(), meta.ino()));
-    let file = file.persist_noclobber(&path)?;
-    Ok(tempfile::NamedTempFile::from_parts(
-        file,
-        tempfile::TempPath::try_from_path(path)?,
-    ))
-}
-
 pub(crate) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result<String> {
-    let temp = temporary(store)?;
+    let temp = tempfile::NamedTempFile::new_in(store)?;
     let (version, _) = snapshot(workspace, relative, temp.as_file())?;
     temp.as_file().sync_all()?;
-    // An input with the same digest can still be rolled back before its CAS.
-    let dir = artifacts(store)?;
+    let dir = File::open(store)?;
     dir.lock_shared()?;
     match temp.persist_noclobber(store.join(&version)) {
         Ok(_) => dir.sync_all()?,
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            verify_file(&dir, &version, io::sink())?;
+            verify_file(store, &version, io::sink())?;
         }
         Err(e) => return Err(e.error),
     }
@@ -134,30 +152,35 @@ pub(crate) fn save(workspace: &Path, store: &Path, relative: &str) -> io::Result
 }
 
 // Several inputs can have identical bytes but different source paths.
-// Publish one copy per digest and recheck each original at the commit.
+// Publish one copy per digest and recheck workspace sources before commit.
 #[derive(Default)]
 pub(crate) struct Staged {
     pub files: Map<tempfile::NamedTempFile>,
-    originals: Vec<(String, Metadata)>,
+    originals: Vec<(String, String)>,
 }
 
 impl Staged {
     fn capture(&mut self, root: &str, relative: &str, dest: &File) -> io::Result<(String, u64)> {
         let (hash, meta) = snapshot(Path::new(root), relative, dest)?;
-        let size = meta.len();
-        self.originals.push((relative.to_owned(), meta));
-        Ok((hash, size))
+        self.originals.push((relative.to_owned(), hash.clone()));
+        Ok((hash, meta.len()))
     }
 
     pub(crate) fn check_sources(&self, workspace: &str) -> Result<(), super::WriteError> {
-        for (path, before) in &self.originals {
-            source(Path::new(workspace), path)
-                .and_then(|(_, after)| unchanged(before, &after))
-                .map_err(|e| {
-                    super::WriteError::Conflict(
+        for (path, expected) in &self.originals {
+            match snapshot(Path::new(workspace), path, io::sink()) {
+                Ok((actual, _)) if actual == *expected => {}
+                Ok(_) => {
+                    return Err(super::WriteError::Conflict(
+                        format!("{path}: changed before commit").into(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(super::WriteError::Conflict(
                         format!("{path}: changed before commit: {e}").into(),
-                    )
-                })?;
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -414,7 +437,7 @@ impl Plan {
                     continue;
                 }
 
-                let file = temporary(store).map_err(|e| e.to_string())?;
+                let file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
                 let (hash, size) = if q.target.is_some()
                     && let Some(edition) = q.editions.get(&job.job_id)
                 {
@@ -446,7 +469,7 @@ impl Plan {
             if previous.is_some_and(|p| p.input_artifacts.get(key) == Some(hash)) {
                 continue;
             }
-            let file = temporary(store).map_err(|e| e.to_string())?;
+            let file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
             let (saved, _) = staged
                 .capture(
                     &self.workspace,
@@ -476,7 +499,7 @@ impl Plan {
             }
             let hash = super::receipt::digest(&bytes);
             if previous.is_none_or(|p| p.inputs.get(key) != Some(value)) {
-                let mut file = temporary(store).map_err(|e| e.to_string())?;
+                let mut file = tempfile::NamedTempFile::new_in(store).map_err(|e| e.to_string())?;
                 file.write_all(&bytes).map_err(|e| e.to_string())?;
                 staged.files.insert(hash.clone(), file);
             }
@@ -512,14 +535,14 @@ impl Plan {
 }
 
 pub(crate) fn verify(store: &Path, hash: &str) -> io::Result<u64> {
-    Ok(verify_file(&artifacts(store)?, hash, io::sink())?.len())
+    Ok(verify_file(store, hash, io::sink())?.len())
 }
 
-pub(crate) fn verify_file(dir: &File, hash: &str, dest: impl Write) -> io::Result<Metadata> {
+pub(crate) fn verify_file(store: &Path, hash: &str, dest: impl Write) -> io::Result<Metadata> {
     if !super::receipt::is_digest(hash) {
         return Err(io::Error::other("invalid artifact digest"));
     }
-    let (file, meta) = regular(dir, hash)?;
+    let (file, meta) = regular(&store.join(hash))?;
     if copy(file, dest)? != hash {
         return Err(io::Error::other("damaged artifact"));
     }
@@ -528,28 +551,8 @@ pub(crate) fn verify_file(dir: &File, hash: &str, dest: impl Write) -> io::Resul
 
 fn read_value(store: &Path, hash: &str) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    verify_file(&artifacts(store)?, hash, &mut bytes)?;
+    verify_file(store, hash, &mut bytes)?;
     Ok(bytes)
-}
-
-// The program of a job may empty its directory. Its owner is written next to
-// it. Builds up to 1.5.0 wrote it inside.
-fn owner_file(path: &Path) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap().to_owned();
-    name.push(".owner");
-    path.with_file_name(name)
-}
-
-fn owner(path: &Path, run: &str, job: &str) -> io::Result<String> {
-    let identity = super::receipt::identity(path)?;
-    let mut saved: Option<(String, String, String)> = super::receipt::read(&owner_file(path))?;
-    if saved.is_none() {
-        saved = super::receipt::read(&path.join(".autopilot-owner"))?;
-    }
-    if saved != Some((run.into(), job.into(), identity.clone())) {
-        return Err(msg!("The job directory was replaced").into());
-    }
-    Ok(identity)
 }
 
 pub(super) fn local(
@@ -558,40 +561,18 @@ pub(super) fn local(
     generation: usize,
     previous: Option<&str>,
 ) -> io::Result<(String, String)> {
-    use rustix::fs::{RenameFlags, mkdirat, renameat_with};
     let work = root.join("work");
-    let dir = open(&work, FLAGS | OFlags::DIRECTORY, Mode::empty())?;
-    let name = format!("{job}-{generation}");
-    let path = work.join(&name);
-    let run = root.file_name().unwrap().to_str().unwrap();
+    let path = work.join(format!("{job}-{generation}"));
 
     if previous.is_none() && !path.try_exists()? {
-        // An interrupted creation leaves an empty directory or a mark of one.
-        // No program has seen either of them.
-        let draft = format!(".new-{name}");
-        for stale in [
-            std::fs::remove_dir(work.join(&draft)),
-            std::fs::remove_file(owner_file(&path)),
-        ] {
-            stale.or_else(|e| match e.kind() {
-                io::ErrorKind::NotFound => Ok(()),
-                _ => Err(e),
-            })?;
+        if !work.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("invalid work directory"));
         }
-        mkdirat(&dir, &draft, Mode::RWXU)?;
-        let identity = super::receipt::identity(&work.join(&draft))?;
-        super::receipt::publish(&owner_file(&path), &(run, &name, identity))?;
-        renameat_with(&dir, &draft, &dir, &name, RenameFlags::NOREPLACE)?;
-        File::from(dir).sync_all()?;
+        fs::create_dir(&path)?;
     }
 
-    let identity = owner(&path, run, &name).map_err(|e| {
-        msg!(
-            "Restore the job directory {path}: {error}",
-            path = path.display(),
-            error = Message::from(e)
-        )
-    })?;
+    let identity = super::receipt::identity(&path)
+        .map_err(|_| msg!("Restore the job directory {path}", path = path.display()))?;
     if previous.is_some_and(|expected| identity != expected) {
         return Err(msg!(
             "The job directory {path} was replaced",
@@ -602,58 +583,57 @@ pub(super) fn local(
     Ok((path.display().to_string(), identity))
 }
 
-pub(super) fn check_local(root: &Path, run: &str, queue: bool) -> io::Result<()> {
-    if std::fs::read_dir(root.join("git"))?
+pub(super) fn check_local(root: &Path, queue: bool) -> io::Result<()> {
+    if fs::read_dir(root.join("git"))?
         .next()
         .transpose()?
         .is_some()
     {
         return Err(io::Error::other("unexpected repository materials"));
     }
-    for item in std::fs::read_dir(root.join("work"))? {
-        if !queue {
-            return Err(io::Error::other("unexpected job directory"));
-        }
-        let item = item?;
-        let name = item
-            .file_name()
-            .into_string()
-            .map_err(|_| io::Error::other("invalid job name"))?;
-        let path = item.path();
-        if let Some(draft) = name.strip_prefix(".new-") {
-            if draft.contains('-') && std::fs::read_dir(&path)?.next().is_none() {
-                continue;
-            }
-        } else if let Some(job) = name.strip_suffix(".owner") {
-            // The mark is published before its directory gets a name.
-            let saved: Option<(String, String, String)> = super::receipt::read(&path)?;
-            if saved.is_some_and(|(owner, name, _)| owner == run && name == job) {
-                continue;
-            }
-        }
-        owner(&path, run, &name)?;
+    if !queue
+        && fs::read_dir(root.join("work"))?
+            .next()
+            .transpose()?
+            .is_some()
+    {
+        return Err(io::Error::other("unexpected job directory"));
     }
     Ok(())
 }
 
 // An absent archive is legal for specs. An absent files source is not.
-// Only absence of a path component counts, never a failed check after open.
 pub(crate) fn source_directory(
     root: &Path,
     folder: &str,
     store: Option<&Path>,
-) -> io::Result<Option<File>> {
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let mut dir = File::from(open(root, flags, Mode::empty())?);
-    for component in folder.split('/') {
-        match openat(&dir, component, flags, Mode::empty()) {
-            Ok(next) => dir = File::from(next),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e.into()),
+) -> io::Result<Option<PathBuf>> {
+    let invalid = || io::Error::other("expected a directory relative to project root");
+    if folder.is_empty() || folder.contains('\0') {
+        return Err(invalid());
+    }
+    let mut dir = root.to_path_buf();
+    let mut seen = false;
+    for part in Path::new(folder).components() {
+        let name = match part {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => return Err(invalid()),
+        };
+        seen = true;
+        dir.push(name);
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("expected a directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         }
     }
+    if !seen {
+        return Err(invalid());
+    }
     if let Some(store) = store
-        && root.join(folder).canonicalize()?.starts_with(store)
+        && dir.canonicalize()?.starts_with(store)
     {
         return Err(io::Error::other("cannot import from Autopilot storage"));
     }
@@ -667,25 +647,22 @@ pub(crate) fn documents(
     store: Option<&Path>,
     selected: impl Fn(&str) -> bool,
 ) -> Result<super::sources::Documents, String> {
-    use rustix::fs::Dir;
     let mut docs = super::sources::Documents::default();
     for folder in dirs {
         let mut scan = || -> io::Result<()> {
             let Some(dir) = source_directory(root, folder, store)? else {
                 return Ok(());
             };
-            for entry in Dir::read_from(&dir)? {
+            for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
-                let Ok(name) = entry.file_name().to_str() else {
-                    let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    let path = format!("{folder}/{}", file_name.to_string_lossy());
                     if selected(&path) {
                         docs.problems.insert(path, "expected UTF-8 name".into());
                     }
                     continue;
                 };
-                if name == "." || name == ".." {
-                    continue;
-                }
                 let path = format!("{folder}/{name}");
                 if !selected(&path) {
                     continue;
@@ -695,7 +672,7 @@ pub(crate) fn documents(
                     .and_then(|(_, m)| Ok((String::from_utf8(data).map_err(io::Error::other)?, m)))
                 {
                     Ok((text, m)) => {
-                        if m.mode() & 0o100 != 0 {
+                        if m.permissions().mode() & 0o100 != 0 {
                             docs.executable.insert(path.clone());
                         }
                         docs.files.insert(path, text);

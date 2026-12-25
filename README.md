@@ -10,7 +10,7 @@ Autopilot runs commands and AI agents on your machine. In TOML you say which ste
 
 The recording adds a `--json` flag to a script. Two reviewers check it in parallel, and one of them notices that the plain output is broken. The developer fixes the bug, both reviewers check the new version, and only then do the tests run. The recording plays at 1.5× speed.
 
-**Public alpha.** Programs work with your rights and may send data to a model. Use only trusted projects and providers. Before an update check that the [storage is compatible](docs/guide.md#moving-to-format-6).
+**Public alpha.** Programs work with your rights and may send data to a model. Use only trusted projects and providers. Before an update check that the [storage is compatible](docs/guide.md#moving-to-format-7).
 
 ## First run
 

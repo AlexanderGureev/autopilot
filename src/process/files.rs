@@ -1,37 +1,34 @@
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, DirBuilder, File};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::app::materials::{artifacts, copy};
-use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
-
+use crate::app::materials::copy;
+use crate::app::receipt::{key, regular};
 use crate::app::{Action, Map, Material};
 
-use crate::app::receipt::{FLAGS, key, regular};
-
-pub(super) fn new_attempt(root: &Path, run: &str, attempt: &str) -> io::Result<PathBuf> {
-    let key = key(attempt);
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let base = open(root, flags, Mode::empty())?;
-    let attempts = openat(base, "attempts", flags, Mode::empty())?;
-    mkdirat(&attempts, &key, Mode::RWXU)?;
-
-    let dir = File::from(openat(attempts, &key, flags, Mode::empty())?);
-    let meta = dir.metadata()?;
-    let owner = crate::app::receipt::attempt_owner(run, &key, meta.dev(), meta.ino());
-    let create = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-    let mut file = File::from(openat(&dir, "owner", create, Mode::RUSR | Mode::WUSR)?);
-    file.write_all(owner.as_bytes())?;
-    file.sync_all()?;
-    dir.sync_all()?;
-
-    Ok(root.join("attempts").join(key))
+pub(super) fn new_attempt(root: &Path, attempt: &str) -> io::Result<PathBuf> {
+    let attempts = root.join("attempts");
+    if !attempts.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("invalid attempts directory"));
+    }
+    let dir = attempts.join(key(attempt));
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
 }
 
 #[derive(Default)]
 pub(super) struct Copies {
-    paths: Vec<(PathBuf, u64, u64)>,
+    paths: Vec<PathBuf>,
+}
+
+fn write_receipt(receipt: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    let parent = receipt.parent().unwrap();
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut file, paths)?;
+    file.as_file().sync_all()?;
+    file.persist(receipt)?;
+    File::open(parent)?.sync_all()
 }
 
 impl Copies {
@@ -87,29 +84,37 @@ impl Copies {
                 key(&format!("{port}/{hash}"))
             );
             let path = workspace.join(&relative);
-            let (src, _) = regular(&artifacts(store)?, hash)
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("copy target already exists: {}", path.display()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+
+            let (src, _) = regular(&store.join(hash))
                 .map_err(|e| io::Error::other(format!("artifact {hash} unavailable: {e}")))?;
-            // Register inode and both names before publishing the stable
-            // input path. An interrupted copy can never occupy that path.
+
             let temp = tempfile::Builder::new()
                 .prefix(".autopilot-")
                 .tempfile_in(workspace)?;
-            let meta = temp.as_file().metadata()?;
-            self.paths
-                .push((temp.path().to_owned(), meta.dev(), meta.ino()));
-            self.paths.push((path.clone(), meta.dev(), meta.ino()));
-            let parent = receipt.parent().unwrap();
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            serde_json::to_writer(&mut file, &self.paths)?;
-            file.as_file().sync_all()?;
-            file.persist(receipt)?;
-            File::open(parent)?.sync_all()?;
-
+            self.paths.push(temp.path().to_owned());
+            write_receipt(receipt, &self.paths)?;
             if copy(src, temp.as_file())? != *hash {
                 return Err(io::Error::other(format!("artifact {hash} changed")));
             }
             temp.as_file().sync_all()?;
-            temp.persist_noclobber(path)?;
+
+            self.paths.push(path.clone());
+            write_receipt(receipt, &self.paths)?;
+            if let Err(e) = temp.persist_noclobber(&path) {
+                self.paths.pop();
+                let _ = write_receipt(receipt, &self.paths);
+                return Err(e.error);
+            }
             material.value = relative.into();
         }
 
@@ -119,13 +124,9 @@ impl Copies {
 
 impl Drop for Copies {
     fn drop(&mut self) {
-        for (path, device, inode) in &self.paths {
-            if let Err(e) = path.symlink_metadata().and_then(|metadata| {
-                if metadata.dev() == *device && metadata.ino() == *inode {
-                    fs::remove_file(path)?;
-                }
-                Ok(())
-            }) && e.kind() != io::ErrorKind::NotFound
+        for path in &self.paths {
+            if let Err(e) = fs::remove_file(path)
+                && e.kind() != io::ErrorKind::NotFound
             {
                 crate::app::diagnostic(format_args!("remove {}: {e}", path.display()));
             }
@@ -135,35 +136,23 @@ impl Drop for Copies {
 
 pub(super) fn recover_copies(dir: &Path, workspace: &Path) -> io::Result<()> {
     let file = dir.join("copies");
-    if file.try_exists()? {
-        let mut copies = Copies::default();
-        let paths: Vec<(PathBuf, u64, u64)> =
-            serde_json::from_reader(regular(&attempt(dir)?, "copies")?.0)?;
-        for (path, dev, ino) in paths {
-            if path.parent() != Some(workspace)
-                || !path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with(".autopilot-")
-            {
-                return Err(io::Error::other("invalid copy receipt"));
-            }
-            copies.paths.push((path, dev, ino));
+    let reader = match regular(&file) {
+        Ok((reader, _)) => reader,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut copies = Copies::default();
+    let paths: Vec<PathBuf> = serde_json::from_reader(reader)?;
+    for path in paths {
+        if path.parent() != Some(workspace)
+            || !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".autopilot-"))
+        {
+            return Err(io::Error::other("invalid copy receipt"));
         }
+        copies.paths.push(path);
     }
     Ok(())
-}
-
-pub(super) fn attempt(path: &Path) -> io::Result<File> {
-    let flags = FLAGS | OFlags::DIRECTORY;
-    let parent = path.parent().unwrap();
-    let root = open(parent.parent().unwrap(), flags, Mode::empty())?;
-    let attempts = openat(root, "attempts", flags, Mode::empty())?;
-    Ok(File::from(openat(
-        attempts,
-        path.file_name().unwrap(),
-        flags,
-        Mode::empty(),
-    )?))
 }

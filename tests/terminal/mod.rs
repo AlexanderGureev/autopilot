@@ -1284,8 +1284,10 @@ after=["job"]
         if let Some(key) = inbox["data"][0]["requestId"].as_str() {
             dir.cli(&["answer", key, "--run", &id, "--approve"], 0);
         }
+        std::fs::remove_file(&starts).unwrap();
         let mut again = Terminal::open(dir, &["resume", "--run", &id]);
         again.expect("Running");
+        until(|| starts.exists());
         if observer {
             again.input.write_all(b"q").unwrap();
             again.finish(0);

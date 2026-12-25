@@ -81,7 +81,7 @@ if [ -e interrupt ]; then exit 18; fi
 """)
         curl.chmod(0o755)
 
-    def publish(self, binary, version=None, storage=6):
+    def publish(self, binary, version=None, storage=7):
         if not version:
             version = subprocess.check_output([binary, "--version"], env=self.env).decode().split()[1]
         folder = self.root / f"v{version}"
@@ -230,11 +230,11 @@ fi
         (root / failure).unlink()
         assert site.cli.resolve() == held
 
-    site.publish(None, "0.0.1", 5)
+    site.publish(None, "0.0.1", 6)
     error, stderr = check(site.update("stable"), 1)
     assert error["error"]["code"] == "update" and not stderr
     message = error["error"]["message"]
-    assert "stable" in message and "6" in message
+    assert "stable" in message and "7" in message
     assert site.cli.resolve() == held
 
     result = subprocess.run([site.ap, "update", "stable"], cwd=root, env=site.env, capture_output=True)

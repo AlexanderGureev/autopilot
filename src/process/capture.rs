@@ -43,12 +43,12 @@ impl Capture {
         let stderr = child.stderr.take().unwrap();
         let output = Arc::<Mutex<Vec<u8>>>::default();
         let reply = output.clone();
-        group.drain(stdout, Limit::Response, None, move |bytes| {
+        group.drain(stdout, Limit::Response, move |bytes| {
             reply.lock().unwrap().extend_from_slice(bytes);
             Ok(())
         })?;
         // Its words may hold secrets of the service. They are read and dropped.
-        group.drain(stderr, Limit::None, None, |_| Ok(()))?;
+        group.drain(stderr, Limit::None, |_| Ok(()))?;
 
         Ok(Self {
             group,

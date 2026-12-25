@@ -133,7 +133,6 @@ impl Group {
         &mut self,
         pipe: impl Read + AsFd + Send + 'static,
         limit: Limit,
-        password: Option<String>,
         mut sink: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
     ) -> io::Result<()> {
         let mut pipe = Tap {
@@ -144,37 +143,12 @@ impl Group {
         self.work(move || {
             let mut bytes = [0; 16384];
             let mut length = 0;
-            let mut pending = 0;
             loop {
-                let read = match pipe.read(&mut bytes[pending..]) {
-                    Ok(0) if pending == 0 => break,
+                let n = match pipe.read(&mut bytes) {
+                    Ok(0) => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     result => result?,
                 };
-                let end = pending + read;
-                pending = 0;
-                if let Some(password) = &password {
-                    if bytes[..end]
-                        .windows(password.len())
-                        .any(|w| w == password.as_bytes())
-                    {
-                        return Err(io::Error::other("server password in provider output"));
-                    }
-                    if read != 0 {
-                        // A literal password can straddle two reads. Keep just
-                        // the possible prefix until the next chunk or EOF.
-                        pending = bytes[..end]
-                            .iter()
-                            .rev()
-                            .take(password.len() - 1)
-                            .take_while(|byte| byte.is_ascii_hexdigit())
-                            .count();
-                    }
-                }
-                let n = end - pending;
-                if n == 0 {
-                    continue;
-                }
                 sink(&bytes[..n])?;
                 if !matches!(limit, Limit::None) {
                     for &byte in &bytes[..n] {
@@ -189,9 +163,6 @@ impl Group {
                             length = 0;
                         }
                     }
-                }
-                if pending != 0 {
-                    bytes.copy_within(n..end, 0);
                 }
             }
             Ok(())

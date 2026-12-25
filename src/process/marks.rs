@@ -84,8 +84,8 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn open(dir: &File) -> io::Result<Self> {
-        let (file, meta) = crate::app::receipt::regular(dir, NAME)?;
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let (file, meta) = crate::app::receipt::regular(&dir.join(NAME))?;
         Ok(Self {
             file,
             size: meta.len(),

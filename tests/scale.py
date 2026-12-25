@@ -247,10 +247,7 @@ echo '{"status":"blocked","message":"continue?"}'""")
     site.ap("pause")
     site.ap("resume", code=3)
     with sqlite3.connect(site.db) as db:
-        rid, workspace, version, digest, created = db.execute(
-            "SELECT id,workspace,build_version,sha256,created FROM runs").fetchone()
-        addr = dict(id=rid, workspace=workspace, scope={"Direct": "ask"},
-                    build=dict(version=version, sha256=digest))
+        rid, = db.execute("SELECT id FROM runs").fetchone()
         rows = [json.loads(r) for r, in db.execute("SELECT record FROM history ORDER BY seq")]
         assert [r["data"]["event"]["type"] for r in rows[-3:]] == ["pause", "resume", "wake"]
         # Replicate a real cycle with equal timestamps, then verify by the owner's full replay.
@@ -259,10 +256,8 @@ echo '{"status":"blocked","message":"continue?"}'""")
             row = rows[-3:][(seq-len(rows)-1) % 3]
             row["data"]["time"] = stamp
             text = json.dumps(row, separators=(",", ":"))
-            db.execute("INSERT INTO history VALUES(?,?,?,?)", (rid, seq, text, sha(text.encode())))
-        entry = dict(address=addr, version=count, closed=False, created=created)
-        db.execute("UPDATE runs SET version=?,summary_digest=?",
-                   (count, sha(json.dumps(entry, separators=(",", ":")).encode())))
+            db.execute("INSERT INTO history VALUES(?,?,?)", (rid, seq, text))
+        db.execute("UPDATE runs SET version=?", (count,))
     site.ap("status")
     assert site.doc["data"]["counts"]["requests"] == 1
     record(f"journal-{count}", **site.stats(), **measure(11, lambda _: site.ap("status")))

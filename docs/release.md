@@ -102,7 +102,7 @@ git tag --list "$tag" &&
 git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}"
 ```
 
-Set the same version without `v` for the package `autopilot` in `Cargo.toml` and `Cargo.lock`. If it is incompatible, describe the changes of the formats and the [move](guide.md#moving-to-format-6). Check the build and include both files in the commit. A push to `main` publishes a nightly.
+Set the same version without `v` for the package `autopilot` in `Cargo.toml` and `Cargo.lock`. If it is incompatible, describe the changes of the formats and the [move](guide.md#moving-to-format-7). Check the build and include both files in the commit. A push to `main` publishes a nightly.
 
 **2. Choose a tested nightly.** Put in the real Pre-release tag with three archives, `SHA256SUMS` and `install.sh`. Compare the full SHA with the description of the release.
 

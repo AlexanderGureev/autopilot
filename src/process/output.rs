@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
-use super::{Provider, files};
+use super::Provider;
 use crate::app::Map;
 use crate::app::activity::{Activity, Batch, Entry, RECORD, Range, Read};
 use crate::app::steps::Source;
@@ -220,16 +220,18 @@ impl Reader {
         done: bool,
         batch: &mut Batch,
     ) -> io::Result<Cut> {
-        let dir = files::attempt(path)?;
+        if !path.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("invalid attempt directory"));
+        }
         // A mark precedes its bytes. Marks opened after the files cover
         // everything that is already there.
         let opened =
-            ["stdout", "stderr"].map(|name| (name, crate::app::receipt::regular(&dir, name)));
+            ["stdout", "stderr"].map(|name| (name, crate::app::receipt::regular(&path.join(name))));
         let mut sizes = opened
             .each_ref()
             .map(|(_, file)| file.as_ref().map_or(0, |(_, meta)| meta.len()));
         let complete = opened.iter().all(|(_, file)| file.is_ok());
-        let marks = super::marks::Snapshot::open(&dir).and_then(|mut marks| {
+        let marks = super::marks::Snapshot::open(path).and_then(|mut marks| {
             if complete && !done {
                 marks.settle(&mut sizes)?;
             }

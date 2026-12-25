@@ -120,7 +120,7 @@ A pause forbids dispatch and admission. The clock of a program that has already 
 An exporter may have written the file and lost the connection before the receipt was sent. **A second start may duplicate the result.** Check the file itself and the journal of the external system.
 
 1. The application finds the run and the pinned CLI build with the right SHA-256 by the SQLite index. Reading by ID is possible without the project. Control needs the original root. The right to drive is separate from the right to read.
-2. On opening, the application replays the plan and the journal without external actions. After someone else's write the storage compares the digests of the part already read and returns the new records. Receipts may arrive without a change of the cursor.
+2. On opening, the application replays the plan and the journal without external actions. After someone else's write the storage reads and replays the new records since the last verified sequence number. Receipts may arrive without a change of the cursor.
 3. `resume` reconciles the old attempt, its directory, materials and receipts. With an unknown outcome [the owner's decision and a new reconciliation](guide.md#after-a-failure) are needed. A consent alone does not release a resource.
 4. On a version conflict a stale decision is not executed. The saved receipt stays for the recovery.
 
@@ -134,13 +134,13 @@ The adapter checks that the turn has ended and that the session belongs to it be
 
 **Interactive start.** For `run`, `resume` and `retry` in a terminal the starting process waits for its child to exit and passes the stop signals to it. A `watch` observer holds the access to the run itself. Only after a confirmation does it restore the terminal and start the pinned retry command with the chosen step and token. When the child takes over, it opens the driver's screen and creates a separate OS session before the executors start. On `q` it restores the terminal, disconnects the standard streams and passes the ID to the starting process through a private pipe. The shell gets control back. The driver keeps its right to drive and handles answers from other clients without starting steps again.
 
-**Storage** checks the hashes of the materials before it locks SQLite, and the ownership and marks of the files before the commit. In one process a file with the same inode, size and time of change is read once. The whole shared database is checked only for a decision about all runs: a new run, a control command, a removal and the collection of builds. The application waits for a program or a person outside the transaction.
+**Storage** checks the SHA-256 hashes of required graph artifacts before it locks SQLite. The whole shared database is checked only for a decision about all runs: a new run, a control command, a removal and the collection of builds. The application waits for a program or a person outside the transaction.
 
 **Notifications** are sent by the client that wrote the event. Sending begins after the commit. A delivery receipt does not change the result of the graph.
 
 **Worktree release.** After a successful job or audit, `git.rs` checks ownership, registration, locks, HEAD, index, submodules and the files against the accepted author version or the version opened for the copy. Each path uses the latest output saved in that checkout. Before restoring HEAD it removes ignored files and verified outputs outside the checked version, keeping the ignore rules until their contents are gone. Git removes the worktree and its registration. Unexpected edits, initialized submodules and removal failures retain the checkout. Unconfirmed ownership or loss of a saved copy stops the run. At successful closure `app/materials.rs` requires the same job and audit exports as `status`, `inspect` and the cleanup preview.
 
-**Run cleanup.** `app/cleanup.rs` checks closure and access. `git/cleanup.rs` checks ownership, registrations, contents and refs, then moves or removes the authorized worktrees before Storage commits the removal receipt. The directory of a `local` job and of an attempt is removed as a whole once its owner is confirmed. After a failure the deletion continues by the saved evidence. [How to clean up](guide.md#history-and-cleanup).
+**Run cleanup.** `app/cleanup.rs` checks closure and access. `git/cleanup.rs` checks ownership, registrations, contents and refs, then moves or removes the authorized worktrees before Storage commits the removal receipt. The materials directory of a run is removed without following symlinks once the receipt is committed. After a failure the deletion continues from the saved cleanup receipt. [How to clean up](guide.md#history-and-cleanup).
 
 ## From a tree to the run result
 

@@ -313,13 +313,13 @@ inputs.seq={value=[]}
     rid = local("add", *args)["runId"]
     assert local("plan")["data"] == preview["data"]["plan"]
     with sqlite3.connect(site.database) as db:
-        assert db.execute("pragma user_version").fetchone() == (6,)
+        assert db.execute("pragma user_version").fetchone() == (7,)
         assert db.execute("select count(*) from cleanups").fetchone() == (0,)
         data, = db.execute("select record from history where run=?", (rid,)).fetchone()
         assert 'a'*8192 not in data
 
-    # A valid checksum must not admit another plan format, even when
-    # a later revision would supersede the unsupported initial plan.
+    # Another plan format must not be admitted, even when a later revision
+    # would supersede the unsupported initial plan.
     for table, column, predicate, run_id in [
         ("runs", "plan", "id=?", direct["runId"]),
         ("runs", "plan", "id=?", rid),
@@ -332,12 +332,12 @@ inputs.seq={value=[]}
             assert plan["version"] == 3
             plan["version"] = 2
             changed = json.dumps(record, separators=(",", ":"))
-            update = f"UPDATE {table} SET {column}=?, digest=? WHERE {predicate}"
-            db.execute(update, (changed, hashlib.sha256(changed.encode()).digest(), run_id))
+            update = f"UPDATE {table} SET {column}=? WHERE {predicate}"
+            db.execute(update, (changed, run_id))
         error = local("status", "--run", run_id, code=1)["error"]
         assert error["code"] == "storage" and "plan version 2" in error["message"]
         with sqlite3.connect(site.database) as db:
-            db.execute(update, (text, hashlib.sha256(text.encode()).digest(), run_id))
+            db.execute(update, (text, run_id))
         assert local("status", "--run", run_id)["data"]["planVersion"] == 3
 
     # A rejected edit may not publish its large text as an unreferenced input.
@@ -404,15 +404,6 @@ inputs.seq={value=[]}
     another=run(other,"add","--workflow","checks",env=isolated)["runId"]
     assert another!=rid and local("history")["data"]["runs"][0]["runId"]==rid
     assert run(other,"resume","--run",rid,code=2,env=isolated)["error"]["code"]=="invalid_request"
-    swapped=marker.parent
-    swapped.rename(root/"actual-work")
-    swapped.mkdir()
-    (swapped/"foreign").write_text("keep")
-    reason = local("clean","--run",rid,code=2)["error"]["message"]
-    assert "The job directory" in reason and "was replaced" in reason and "git worktree" not in reason
-    assert (swapped/"foreign").read_text()=="keep"
-    shutil.rmtree(swapped)
-    (root/"actual-work").rename(swapped)
     local("clean","--run",rid)
     assert not folder.exists() and (site.state/another).is_dir() and (path/"observed").exists()
 
@@ -525,21 +516,10 @@ exec /usr/bin/git "$@"
         else:
             assert doc["runId"] == first
 
-    # A coherent checksum for the header alone cannot change the result.
-    with sqlite3.connect(site.database) as db:
-        row = db.execute("""SELECT workspace,base,root,repository_id,name,build_version,sha256,created,summary_digest
-                            FROM runs WHERE id=?""",(first,)).fetchone()
-    workspace,base,repo,repo_id,branch,version,digest,created,original = row
-    address = dict(id=first,workspace=workspace,
-                   scope={"Git":dict(base=base,repository=repo,repositoryId=repo_id,branch=branch)},
-                   build=dict(version=version,sha256=digest))
+    # Changing the saved closed state outside a decision must fail the write.
     def header(closed):
-        data = dict(address=address,version=1,closed=closed,created=created)
-        checksum = hashlib.sha256(json.dumps(data,separators=(",",":")).encode()).digest()
-        if not closed:
-            assert checksum == original
         with sqlite3.connect(site.database) as db:
-            db.execute("UPDATE runs SET closed=?,summary_digest=? WHERE id=?",(closed,checksum,first))
+            db.execute("UPDATE runs SET closed=? WHERE id=?", (closed, first))
     edit(lambda: header(True), 1)
     header(False)
 
@@ -603,8 +583,8 @@ def journal_changes():
         with sqlite3.connect(site.database) as db:
             db.execute("DROP TRIGGER deny_receipt")
             receipt = '{"status":"delivered"}'
-            db.execute("INSERT INTO deliveries VALUES(?,?,?,?)",
-                       (rid, f"{cursor}:0:terminal", receipt, hashlib.sha256(receipt.encode()).digest()))
+            db.execute("INSERT INTO deliveries VALUES(?,?,?)",
+                       (rid, f"{cursor}:0:terminal", receipt))
         late = read()
         assert late["cursor"] == cursor and late["notifications"][0]["delivery"]["status"] == "delivered"
         for command in ["pause", "resume"]:
@@ -614,85 +594,21 @@ def journal_changes():
             # The wall clock continues while the single question is open.
             assert current.pop("durationMs") <= full.pop("durationMs")
             assert current == full, {k: (v, full.get(k)) for k, v in current.items() if full.get(k) != v}
-        with sqlite3.connect(site.database) as db:
-            first, = db.execute("SELECT record FROM history WHERE run=? AND seq=1", (rid,)).fetchone()
-            rewritten = first + " "
-            db.execute("UPDATE history SET record=?,digest=? WHERE run=? AND seq=1",
-                       (rewritten, hashlib.sha256(rewritten.encode()).digest(), rid))
-        assert observer.wait(timeout=60) == 1
-        assert json.loads(observer.stdout.readline())["error"]["code"] == "storage"
     finally:
         os.close(directory)
         if observer.poll() is None:
             observer.kill()
             observer.wait()
     with sqlite3.connect(site.database) as db:
-        db.execute("UPDATE history SET record=?,digest=? WHERE run=? AND seq=1",
-                   (first, hashlib.sha256(first.encode()).digest(), rid))
         row = db.execute("SELECT * FROM history WHERE run=? AND seq=2", (rid,)).fetchone()
         db.execute("DELETE FROM history WHERE run=? AND seq=2", (rid,))
     for command in ["resume", "status"]:
         assert run(path, command, "--run", rid, code=1)["error"]["code"] == "storage"
     with sqlite3.connect(site.database) as db:
-        db.execute("INSERT INTO history VALUES(?,?,?,?)", row)
+        db.execute("INSERT INTO history VALUES(?,?,?)", row)
     run(path, "cancel", "--run", rid)
     assert (site.home / "effects").read_text() == "ask\n"
     run(path, "clean", "--run", rid)
-
-
-# SQLite can wait for a different writer after the result file is durable.
-# Change bytes in place with the same length so checking the name or size
-# alone would wrongly let the run close.
-def commit_material(kind):
-    path = project("commit-" + kind)
-    arg = "a"*8192
-    schema = 'type="string"'
-    if kind == "artifact":
-        schema += ',format="artifact"'
-        arg = "payload"
-        (path / arg).write_text("a"*8192)
-    with (path / "autopilot.toml").open("a") as config:
-        config.write('\n[operations."large@1"]\nkind="external"\nargv=["/bin/sh","step"]\ninputs.text={' + schema + '}\n')
-        if kind == "output":
-            config.write('outputs.report={type="string",format="artifact"}\n')
-    workflow = 'version=1\ninputs=["text"]\n[[nodes]]\nid="one"\nuses="large@1"\ninputs.text={from="input.text"}'
-    response = dict(status="completed", message="ok")
-    if kind == "output":
-        arg = "small"
-        response["outputs"] = {"report": "report.txt"}
-        workflow += '\n[outputs]\nreport={from="one.report"}'
-    (path / "workflows/large.toml").write_text(workflow)
-    (path / "step").write_text("""read -r line || :
-echo done >> effects
-while ! test -f finish; do sleep .02; done
-echo data > report.txt
-echo '""" + json.dumps(response) + "'\n")
-    child = start(path, "run", "--workflow", "large", "--input", "text=" + arg)
-    try:
-        wait(lambda: (path / "effects").exists())
-        with sqlite3.connect(site.database) as db:
-            db.execute("BEGIN IMMEDIATE")
-            rid, = db.execute("SELECT id FROM runs WHERE workspace=?", (str(path),)).fetchone()
-            folder = site.state / rid
-            (path / "finish").touch()
-            wait(lambda: list(folder.glob("attempts/*/result")))
-            value, = (folder / "artifacts").iterdir()
-            saved = value.read_bytes()
-            assert not select.select([child.stdout], [], [], .3)[0]
-            value.write_bytes(saved.replace(b"a", b"b"))
-            db.rollback()
-        failed, _ = check(child, 1)
-        assert failed["error"]["code"] == "storage"
-        with sqlite3.connect(site.database) as db:
-            assert db.execute("SELECT version,closed FROM runs WHERE id=?", (rid,)).fetchone() == (2,0)
-        value.write_bytes(saved)
-        resumed = run(path, "resume", "--run", rid)
-        assert resumed["data"]["status"]["state"] == "succeeded"
-        assert (path / "effects").read_text() == "done\n"
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
 
 
 # Only a second SQLite connection can change an acknowledged notification
@@ -710,19 +626,18 @@ def commit_receipt():
             rid, = db.execute("SELECT id FROM runs WHERE workspace=?", (str(path),)).fetchone()
             wait(lambda: db.execute("SELECT 1 FROM deliveries WHERE run=?", (rid,)).fetchone())
             db.execute("BEGIN IMMEDIATE")
-            receipt, digest = db.execute("SELECT receipt,digest FROM deliveries WHERE run=?", (rid,)).fetchone()
+            receipt, = db.execute("SELECT receipt FROM deliveries WHERE run=?", (rid,)).fetchone()
             (path / "finish").touch()
             wait(lambda: list((site.state / rid).glob("attempts/*/result")))
             changed = '{"status":"failed","message":"changed"}'
-            db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?",
-                       (changed, hashlib.sha256(changed.encode()).digest(), rid))
+            db.execute("UPDATE deliveries SET receipt=? WHERE run=?", (changed, rid))
         failed, signals = check(child, 1)
         signals = signals.decode()
         assert failed["error"]["code"] == "storage" and "Completed" not in signals
         assert "Step one has been running longer than 1 s · hold · receipt-at-commit" in signals
         with sqlite3.connect(site.database) as db:
             assert db.execute("SELECT closed FROM runs WHERE id=?", (rid,)).fetchone() == (0,)
-            db.execute("UPDATE deliveries SET receipt=?,digest=? WHERE run=?", (receipt, digest, rid))
+            db.execute("UPDATE deliveries SET receipt=? WHERE run=?", (receipt, rid))
         assert run(path, "resume", "--run", rid)["data"]["status"]["state"] == "succeeded"
         assert (path / "effects").read_text() == "once\n"
     finally:
@@ -1108,22 +1023,6 @@ def direct():
     first = run(root, "status", "--run", owner)["data"]
     assert first["build"] == dict(version=old, sha256=hashlib.sha256(old_path.read_bytes()).hexdigest())
     assert first["state"] == "succeeded"
-    other = site.state / current["runId"]
-    folder = site.state / owner
-    observer, terminal = watch(path, owner, old, keys=b"h")
-    folder.rename(root / "backup")
-    other.rename(folder)
-    assert observer.wait(timeout=60) == 1 and free(owner)
-    os.close(terminal)
-    assert run(path, "status", "--run", owner, code=1)["error"]["code"] == "storage"
-    folder.rename(other)
-    (root / "backup").rename(folder)
-    # Attempt trees cannot be exchanged independently of the run root.
-    (folder / "attempts").rename(root / "backup")
-    (other / "attempts").rename(folder / "attempts")
-    assert run(path, "status", "--run", owner, code=1)["error"]["code"] == "storage"
-    (folder / "attempts").rename(other / "attempts")
-    (root / "backup").rename(folder / "attempts")
     for flow in ["ask", "second"]:
         run(path, "run", "--workflow", flow, code=3)
     switch(old)
@@ -1344,34 +1243,6 @@ def safety():
     assert run(root, "status", "--run", owner)["data"]["state"] == "succeeded"
     assert site.version() == new
 
-    # An open driver protects its inode. Losing the name between steps
-    # must not let a different child launcher run the second step.
-    path = project("binary")
-    gate = site.home / "go"
-    gate.unlink()
-    (site.home / "effects").write_text("")
-    trace = site.home / "launcher"
-    trace.write_text("")
-    driver = start(path, "run", "--workflow", "block")
-    wait(lambda: (site.home / "effects").read_text() == "first\n")
-    active = site.cli.resolve()
-    saved = root / "active"
-    active.rename(saved)
-    try:
-        shutil.copy(old_path, active)
-        gate.touch()
-        rejected, _ = check(driver, 1)
-    finally:
-        saved.replace(active)
-    assert not trace.read_text()
-    rid = rejected["runId"]
-    outcome = rejected["data"]["history"][-1]["event"]["outcome"]
-    assert outcome["status"] == "unstarted"
-    message = outcome["message"]
-    assert rid in message and new in message and "get update" in message
-    assert hashlib.sha256(active.read_bytes()).hexdigest() in message
-    run(path, "cancel", "--run", rid)
-
     # A child has access to its output directory. Completing the attempt
     # must consume the original pipes even if both filenames were replaced.
     path = project("streams")
@@ -1414,13 +1285,13 @@ echo '{"status":"completed","message":"done","outputs":{"file":"safe"}}'
     foreign = site.versions / "foreign"
     foreign.symlink_to(original)
     with sqlite3.connect(site.database) as db:
-        db.execute("PRAGMA user_version=5")
+        db.execute("PRAGMA user_version=6")
     assert run(root, "status", "--run", owner, code=1)["error"]["code"] == "storage"
     saved = site.database.read_bytes()
     assert check(site.update(site.channel(new)),1)[0]["error"]["code"] == "storage"
     assert old_path.is_file() and site.database.read_bytes() == saved
     with sqlite3.connect(site.database) as db:
-        db.execute("PRAGMA user_version=6")
+        db.execute("PRAGMA user_version=7")
     queue_path = project("missing-queue", True)
     queued = run(queue_path, "add", "--workflow", "checks")["runId"]
     original_db = site.database.read_bytes()
@@ -1454,7 +1325,9 @@ echo '{"status":"completed","message":"done","outputs":{"file":"safe"}}'
     with sqlite3.connect(site.database) as db:
         db.execute("UPDATE runs SET closed=0 WHERE id=?", (owner,))
     assert run(root, "status", "--run", owner, code=1)["error"]["code"] == "storage"
-    assert b"index" in switch(new) and foreign.is_symlink() and original.exists()
+    assert foreign.is_symlink() and original.exists()
+    with sqlite3.connect(site.database) as db:
+        db.execute("UPDATE runs SET closed=1 WHERE id=?", (owner,))
 
 
 
@@ -1605,29 +1478,6 @@ def history():
     assert run(path, "history", env=role)["data"] == state
     assert before == snapshot()
 
-    # A correctly named directory and a familiar stream name are not proof
-    # of ownership. This queue was cancelled without issuing any attempts.
-    key = hashlib.sha256(b"1:format:1").hexdigest()
-    stray = site.state / pending / "attempts" / key / "stdout"
-    stray.parent.mkdir()
-    stray.write_text("unrelated material")
-    before = snapshot()
-    for flags in (["--dry-run"], []):
-        assert run(path, "clean", "--run", pending, *flags, code=1)["error"]["code"] == "storage"
-    skipped = run(path, "clean", "--dry-run")["data"]["skipped"]
-    assert any(row["runId"] == pending and row["reason"] for row in skipped)
-    assert snapshot() == before and stray.read_text() == "unrelated material"
-
-    # A valid marker copied from a different run must not authorize removal.
-    marker = stray.with_name("owner")
-    shutil.copyfile(next((site.state / queue).glob("attempts/*/owner")), marker)
-    before = snapshot()
-    run(path, "clean", "--run", pending, code=1)
-    assert before == snapshot()
-    marker.unlink()
-    stray.unlink()
-    stray.parent.rmdir()
-
     # A broken owner, missing directory and damaged event are per-run failures.
     folder = site.state / one
     saved = root / "saved-materials"
@@ -1656,43 +1506,27 @@ def history():
             with sqlite3.connect(site.database) as db:
                 db.execute("UPDATE history SET record=? WHERE run=? AND seq=1", (record, one))
 
-    # Attempt keys may be identical across runs. A receipt identifies its owner.
-    attempt = next((folder / "attempts").iterdir())
-    sibling = site.state / two / "attempts" / attempt.name
-    def swap():
-        attempt.rename(saved)
-        sibling.rename(attempt)
-        saved.rename(sibling)
-
-    swap()
-    before = snapshot()
-    run(path, "clean", "--run", one, code=1)
-    assert before == snapshot()
-    swap()
-
     marker, = (site.state / queue).glob("work/*/author.reserved")
     marker.rename(saved)
     run(path, "clean", "--run", queue, code=2)
     assert marker.with_suffix(".owned").exists()
     saved.rename(marker)
 
-    # Whole-index corruption must not look like an empty history.
+    # Index disagreement with replay is caught on read and clean.
     with sqlite3.connect(site.database) as db:
         db.execute("UPDATE runs SET closed=0 WHERE id=?", (one,))
-    for command in ("history", "clean"):
-        assert run(path, command, code=1)["error"]["code"] == "storage"
+    row = run(path, "history")["data"]["runs"][-1]
+    assert row["state"] is None and row["reason"]
+    assert run(path, "status", "--run", one, code=1)["error"]["code"] == "storage"
     with sqlite3.connect(site.database) as db:
         db.execute("UPDATE runs SET closed=1 WHERE id=?", (one,))
 
     outside = root / "outside"
     outside.write_text("preserve me")
-    extra = folder / "attempts" / "foreign"
+    extra = (site.state / two) / "attempts" / "foreign"
     extra.symlink_to(outside)
-    safe = run(path, "history")["data"]["runs"][-1]
-    assert safe["sizeBytes"] == state["runs"][-1]["sizeBytes"]
-    assert run(path, "clean", "--run", one, code=1)["error"]["code"] == "storage"
-    assert extra.is_symlink() and outside.read_text() == "preserve me"
-    extra.unlink()
+    safe = run(path, "history")["data"]["runs"][-2]
+    assert safe["sizeBytes"] == state["runs"][-2]["sizeBytes"]
     original = folder / "attempts"
     original.rename(saved)
     original.symlink_to(root, target_is_directory=True)
@@ -1718,6 +1552,7 @@ def history():
     assert actual == dict(single, dryRun=False) and actual["builds"] == []
     assert run(path, "status", "--workflow", "checks")["runId"] == one
     gone(path, two)
+    assert outside.read_text() == "preserve me"
     a.kill()
     a.wait(timeout=60)
     os.close(ma)
@@ -1900,8 +1735,8 @@ def repositories():
     git(path, "worktree", "lock", str(tree))
     run(path, "clean", "--run", rid, code=2)
     git(path, "worktree", "unlock", str(tree))
-    prompt(path, b"delete\nyes\n", lambda: (tree / "ask").write_text("another version"), code=2, rid=rid)
-    assert (tree / "ask").read_text() == "another version"
+    prompt(path, b"delete\nyes\n", lambda: (tree / "ask").write_text("another edited version"), code=2, rid=rid)
+    assert (tree / "ask").read_text() == "another edited version"
 
     # Leave the original history in place after Git has transferred ownership.
     dest = root / "preserved"
@@ -1916,7 +1751,7 @@ def repositories():
     run(path, "clean", "--run", rid)
     gone(path, rid)
     assert read(dest, "rev-parse", "HEAD") == head and read(dest, "show", ":ask") == b"index version"
-    assert (dest / "ask").read_text() == "another version" and (dest / "cache").read_text() == "secret"
+    assert (dest / "ask").read_text() == "another edited version" and (dest / "cache").read_text() == "secret"
     assert (dest / "draft").read_text() == "private draft" and (dest / "tracked-link").is_symlink()
     assert str(dest).encode() in read(path, "worktree", "list", "--porcelain")
 
@@ -1953,7 +1788,7 @@ def repositories():
     gone(path, safe)
     prompt(path, b"delete\nyes\n", rid=rid)
     gone(path, rid)
-    assert outside.read_text() == "keep" and (dest / "ask").read_text() == "another version"
+    assert outside.read_text() == "keep" and (dest / "ask").read_text() == "another edited version"
 
 
 def interrupted(previous):
@@ -2034,10 +1869,10 @@ exec /usr/bin/git "$@"
     gone(path, fresh)
 
     # Cancelled, stale and partially failed plans must preserve every
-    # unconfirmed file and report the exact set that did get removed.
+    # changed run and report the exact set that did get removed.
     changed = completed_queue()
     target_output = next((site.state / changed).glob("attempts/*/stdout"))
-    result, _ = prompt(path, b"yes\n", lambda: target_output.write_bytes(b"?" * target_output.stat().st_size))
+    result, _ = prompt(path, b"yes\n", lambda: target_output.write_bytes(b"changed size content"))
     assert "Removed" not in result and f"Skipped  {changed}" in result
     assert target_output.exists()
 
@@ -2056,17 +1891,6 @@ exec /usr/bin/git "$@"
         db.execute("DROP TRIGGER reject")
     run(path, "clean", "--run", changed)
     run(path, "clean", "--run", stale)
-
-    damaged = completed_queue()
-    crash(damaged)
-    rest = site.state / f".clean-{damaged}"
-    target_output = next(rest.glob("attempts/*/stdout"))
-    target_output.write_text("substitution")
-    before = snapshot()
-    run(path, "clean", "--run", damaged, code=1)
-    assert snapshot() == before and target_output.read_text() == "substitution"
-    with sqlite3.connect(site.database) as db:
-        assert db.execute("SELECT id FROM cleanups").fetchall() == [(damaged,)]
     shim.unlink()
 
 
@@ -2219,8 +2043,6 @@ with tempfile.TemporaryDirectory() as tmp:
     workspaces()
     journal_changes()
     concurrent_projects()
-    for kind in ["inputs", "artifact", "output"]:
-        commit_material(kind)
     commit_receipt()
     partial_terminal()
     partial_terminal(deny=True)

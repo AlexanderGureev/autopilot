@@ -12,7 +12,7 @@ use crate::message::{Message, msg};
 
 pub(crate) struct Target {
     pub entry: Entry,
-    pub receipt: Option<Vec<u8>>,
+    pub recovery: bool,
     pub results: Results,
 }
 
@@ -60,7 +60,6 @@ impl Results {
 #[derive(PartialEq)]
 pub(crate) struct Snapshot {
     pub bytes: u64,
-    pub digest: Vec<u8>,
 }
 
 pub(crate) struct Checked<G> {
@@ -132,8 +131,6 @@ pub(crate) struct Worktree {
     pub path: PathBuf,
     pub changes: Vec<String>,
     #[serde(skip)]
-    pub fingerprint: String,
-    #[serde(skip)]
     pub bytes: u64,
 }
 
@@ -165,7 +162,7 @@ fn check_materials(
     if matches!(phase, Check::Recovery) {
         return Ok(Trees::default());
     }
-    materials::check_local(path, &address.id, matches!(address.scope, Scope::Local))
+    materials::check_local(path, matches!(address.scope, Scope::Local))
         .map(|_| Trees::default())
         .map_err(|e| Message::from(e).within(msg!("Local materials {id}", id = &address.id)))
 }
@@ -234,7 +231,7 @@ struct Candidate {
 impl Candidate {
     fn risky(&self) -> bool {
         let e = &self.evidence;
-        self.target.receipt.is_none()
+        !self.target.recovery
             && (e.results != Results::default()
                 || !e.artifacts.is_empty()
                 || !e.unknown.is_empty()
@@ -251,7 +248,7 @@ impl Candidate {
             unknown: e.unknown.clone(),
             worktrees: e.trees.worktrees.clone(),
             size_bytes: e.snapshot.bytes + e.trees.worktrees.iter().map(|t| t.bytes).sum::<u64>(),
-            recovery: self.target.receipt.is_some(),
+            recovery: self.target.recovery,
             preserve: e.results.preserve(),
             next_command: Vec::new(),
             saved: e.trees.saved.clone(),
@@ -334,7 +331,7 @@ pub(crate) fn clean<S: Store>(
         let entry = &target.entry;
         let id = &entry.address.id;
         let mut summary;
-        let (artifacts, unknown, results, phase) = if target.receipt.is_none() {
+        let (artifacts, unknown, results, phase) = if !target.recovery {
             if !entry.closed {
                 return Err(Error::Request(msg!(
                     "Run {id} is open and can still continue. To cancel and clean use ap cancel --run {id} --clean",
@@ -502,7 +499,7 @@ pub(crate) fn clean<S: Store>(
                     completed.push(tree.path.display().to_string());
                 }
             }
-            let path = if target.receipt.is_none() {
+            let path = if !target.recovery {
                 let path = store.commit(&guard)?;
                 changed = true;
                 check_materials(entry, &path, Check::Recovery, git.check)?;

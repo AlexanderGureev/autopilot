@@ -53,7 +53,7 @@ struct Running {
     request: Option<Vec<u8>>,
     revoked: bool,
     _server_socket: Option<tempfile::TempDir>,
-    password: Option<(&'static str, String)>,
+    server_token: Option<(&'static str, String)>,
     // Variables the project passes on by name.
     environment: Vec<(OsString, OsString)>,
     // The guardian reports its server once, on the exit of the server.
@@ -207,20 +207,20 @@ impl Running {
             .env("AUTOPILOT_OUTPUT_DIR", &directory);
 
         let mut guard = group::guardian(executable);
-        let password = if let Some(spec) = &server {
+        let server_token = if let Some(spec) = &server {
             let mut random = [0; 32];
             File::open("/dev/urandom")?.read_exact(&mut random)?;
-            let password = receipt::hex(&random);
-            gate.env(spec.password_env, &password);
+            let token = receipt::hex(&random);
+            gate.env(spec.password_env, &token);
             guard
                 .arg("--server-socket")
                 .arg(socket_path.as_ref().unwrap())
                 .current_dir(&workspace)
                 .envs(environment.iter().map(|(k, v)| (k, v)))
-                .env(spec.password_env, &password)
+                .env(spec.password_env, &token)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            Some((spec.password_env, password))
+            Some((spec.password_env, token))
         } else {
             guard.stdout(Stdio::null()).stderr(Stdio::null());
             None
@@ -237,7 +237,7 @@ impl Running {
             request,
             revoked: false,
             _server_socket: socket_dir,
-            password,
+            server_token,
             environment,
             report: None,
             admitted,
@@ -306,7 +306,7 @@ impl Running {
 
     fn remaining(&self) -> Duration {
         let draining =
-            self.password.is_some() && !self.revoked && matches!(self.stage, Stage::Running);
+            self.server_token.is_some() && !self.revoked && matches!(self.stage, Stage::Running);
         match self.timeout_ms {
             Some(limit) if self.group.open() || draining => {
                 Duration::from_millis(limit).saturating_sub(self.admitted.elapsed())
@@ -342,8 +342,8 @@ impl Running {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if let Some((name, password)) = &self.password {
-            cmd.env(name, password).stderr(Stdio::null());
+        if let Some((name, token)) = &self.server_token {
+            cmd.env(name, token).stderr(Stdio::null());
         }
 
         if receipt::identity(&self.workspace)? != self.identity {
@@ -384,12 +384,10 @@ impl Running {
             (true, None) => Limit::Response,
             (true, Some(_)) => Limit::Line,
         };
-        let secret = self.password.as_ref().map(|(_, secret)| secret.clone());
-        self.group
-            .drain(stdout, limit, secret, copy(&self.stdout, 0)?)?;
+        self.group.drain(stdout, limit, copy(&self.stdout, 0)?)?;
         if let Some(stderr) = stderr {
             self.group
-                .drain(stderr, Limit::None, None, copy(&self.stderr, 1)?)?;
+                .drain(stderr, Limit::None, copy(&self.stderr, 1)?)?;
         }
         if let Some(bytes) = self.request.take() {
             self.group.work(move || stdin.write_all(&bytes))?;
@@ -427,7 +425,7 @@ impl Running {
     }
 
     fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.password.is_some() && self.group.open() && self.server_lost()? {
+        if self.server_token.is_some() && self.group.open() && self.server_lost()? {
             let report = self.server_report()?;
             if matches!(self.stage, Stage::Running) {
                 self.error("server exited during run");
@@ -443,7 +441,7 @@ impl Running {
         let Some(status) = self.poll_client()? else {
             return Ok(None);
         };
-        if self.password.is_some() {
+        if self.server_token.is_some() {
             self.group.kill()?;
             let guard = self.group.guard.as_mut().unwrap();
             if let Some(mut input) = guard.stdin.take()
@@ -590,20 +588,9 @@ impl Running {
                     outcome,
                     fact,
                 }) => {
-                    // Decoding escapes or joining events may reconstruct a
-                    // password that never appeared in one piece on the wire.
-                    if let Some((_, secret)) = &self.password
-                        && (session.as_ref().is_some_and(|s| s.contains(secret))
-                            || serde_json::to_string(&outcome)?.contains(secret))
-                    {
-                        Outcome::Failed {
-                            message: format!("{}: server password in response", provider.program()),
-                        }
-                    } else {
-                        diagnostics.session = session;
-                        diagnostics.agent_fact = fact;
-                        outcome
-                    }
+                    diagnostics.session = session;
+                    diagnostics.agent_fact = fact;
+                    outcome
                 }
                 Err(message) => Outcome::Failed { message },
             };
@@ -753,8 +740,8 @@ impl Programs for Processes<'_> {
             return Err("unexpected symlink in process storage".into());
         }
 
-        let directory = files::new_attempt(&self.root, &self.run_id, &action.attempt_id)
-            .map_err(|e| e.to_string())?;
+        let directory =
+            files::new_attempt(&self.root, &action.attempt_id).map_err(|e| e.to_string())?;
         let setup = Setup {
             directory,
             environment: crate::app::environment::selected(env),
@@ -884,9 +871,8 @@ impl Programs for Processes<'_> {
                 }
             }
         } else if pid.try_exists().map_err(error)? {
-            let dir = files::attempt(&directory).map_err(error)?;
             let mut contents = String::new();
-            receipt::regular(&dir, "pid")
+            receipt::regular(&pid)
                 .map_err(error)?
                 .0
                 .read_to_string(&mut contents)

@@ -1,5 +1,4 @@
 use crate::app::cleanup::{Trees, Worktree};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Error};
 use std::path::{Path, PathBuf};
@@ -33,7 +32,13 @@ pub(crate) fn check(
     let paths = listing(root)?;
     if !recovery {
         for name in ["work", "git"] {
-            receipt::identity(&materials.join(name)).map_err(|_| problem())?;
+            if !materials
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+            {
+                return Err(problem());
+            }
         }
         let mut missing = std::collections::BTreeSet::new();
         let slots =
@@ -131,18 +136,19 @@ pub(crate) fn retained(
 }
 
 fn verify_marker(root: &Path, assignment: &str, name: &str, oid: &str) -> Result<(), Message> {
-    use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read;
 
     if !valid_assignment(assignment) || !receipt::is_digest(name) || !object(oid) {
         return Err("invalid reference marker".into());
     }
-    let dir = receipt::FLAGS | OFlags::DIRECTORY;
-    let mut folder = rustix::fs::open(root, dir, Mode::empty()).map_err(super::error)?;
+    let mut folder = root.to_path_buf();
     for part in ["work", assignment, "refs"] {
-        folder = openat(&folder, part, dir, Mode::empty()).map_err(super::error)?;
+        folder.push(part);
+        if !folder.symlink_metadata().map_err(super::error)?.is_dir() {
+            return Err("unexpected symlink in reference markers".into());
+        }
     }
-    let (file, _) = receipt::regular(&folder.into(), name).map_err(super::error)?;
+    let (file, _) = receipt::regular(&folder.join(name)).map_err(super::error)?;
     let mut marker = String::new();
     file.take(65)
         .read_to_string(&mut marker)
@@ -400,52 +406,27 @@ fn writable(path: &Path) -> io::Result<()> {
     })
 }
 
-// Status alone cannot distinguish two edits of a path already marked M.
-// Include the actual index and every file, even ignored ones, without
-// following links. Refuse nested repositories and filesystem boundaries.
-fn fingerprint(path: &Path, root: &Path, device: u64, hash: &mut Sha256) -> io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+// Check the worktree tree without following symlinks. Refuse nested
+// repositories, special files, and non-writable non-empty directories.
+fn inspect_tree(path: &Path, root: &Path) -> io::Result<u64> {
     let meta = path.symlink_metadata()?;
-    if meta.dev() != device {
-        return Err(Error::other("different worktree device"));
-    }
-    hash.update(format!(
-        "{}:{}:{}:{}:{}:",
-        meta.ino(),
-        meta.mode(),
-        meta.len(),
-        meta.ctime(),
-        meta.ctime_nsec()
-    ));
     if meta.is_symlink() {
-        hash.update(path.read_link()?.as_os_str().as_bytes());
         return Ok(0);
     }
     if meta.is_file() {
-        let input = fs::File::from(rustix::fs::open(
-            path,
-            receipt::FLAGS,
-            rustix::fs::Mode::empty(),
-        )?);
-        if input.metadata()?.ino() != meta.ino() {
-            return Err(Error::other("worktree changed"));
-        }
-        hash.update(crate::app::materials::copy(&input, io::sink())?);
         return Ok(meta.len());
     }
     if !meta.is_dir() {
         return Err(Error::other("special file in worktree"));
     }
-    let mut entries = fs::read_dir(path)?
+    let entries = fs::read_dir(path)?
         .map(|e| e.map(|e| e.path()))
         .collect::<io::Result<Vec<_>>>()?;
     // Git may unregister a checkout even if removing its contents fails.
     if !entries.is_empty() {
         writable(path)?;
     }
-    entries.sort();
-    let mut total = 0;
+    let mut total = 0u64;
     for item in entries {
         if item
             .file_name()
@@ -457,16 +438,12 @@ fn fingerprint(path: &Path, root: &Path, device: u64, hash: &mut Sha256) -> io::
                 item.display()
             )));
         }
-        let bytes = item.as_os_str().as_bytes();
-        hash.update(bytes.len().to_le_bytes());
-        hash.update(bytes);
-        total += fingerprint(&item, root, device, hash)?;
+        total = total.saturating_add(inspect_tree(&item, root)?);
     }
     Ok(total)
 }
 
 fn inspect(dir: &Path, target: &Target) -> Result<Worktree, Message> {
-    use std::os::unix::fs::MetadataExt;
     let marker = dir.with_extension("owned");
     if !marker.symlink_metadata()?.is_file() {
         return Err("missing worktree marker".into());
@@ -488,12 +465,7 @@ fn inspect(dir: &Path, target: &Target) -> Result<Worktree, Message> {
     if !index.symlink_metadata()?.is_file() {
         return Err("missing worktree index".into());
     }
-    let mut hash = Sha256::new();
-    hash.update(data);
-    hash.update(super::identity(&admin)?);
-    let device = dir.symlink_metadata()?.dev();
-    fingerprint(&index, dir, admin.symlink_metadata()?.dev(), &mut hash)?;
-    let bytes = fingerprint(dir, dir, device, &mut hash)?;
+    let bytes = inspect_tree(dir, dir)?;
     let tracked = complete(super::invoke(dir, &["ls-files", "-v", "--stage", "-z"])?)?;
     for entry in tracked.split_terminator('\0') {
         let (meta, path) = entry.split_once('\t').ok_or("invalid Git index")?;
@@ -542,7 +514,6 @@ fn inspect(dir: &Path, target: &Target) -> Result<Worktree, Message> {
         path: dir.into(),
         changes,
         bytes,
-        fingerprint: receipt::hex(&hash.finalize()),
     })
 }
 

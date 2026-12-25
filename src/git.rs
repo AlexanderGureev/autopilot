@@ -896,47 +896,44 @@ fn unresolved(dir: &Path) -> Result<Option<(String, usize)>, Message> {
     Ok(None)
 }
 
-// Git may name a complete ignored directory, including nested repositories.
-// Keep every descent relative to an open parent: even a link substituted
-// after enumeration must not redirect an unlink outside the worktree.
-fn discard(parent: &fs::File, path: &Path) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut parts = path.components();
-    let Some(std::path::Component::Normal(name)) = parts.next() else {
-        return Err(std::io::Error::other("invalid untracked path"));
-    };
-    let directory = || {
-        openat(
-            parent,
-            name,
-            receipt::FLAGS | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
-    };
-    if !parts.as_path().as_os_str().is_empty() {
-        return discard(&fs::File::from(directory()?), parts.as_path());
+fn remove_worktree_path(path: &Path) -> std::io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        return fs::remove_file(path);
     }
-
-    let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return Ok(unlinkat(parent, name, AtFlags::empty())?);
-    }
-    let dir = fs::File::from(directory()?);
     let mut children = Vec::new();
-    for entry in Dir::read_from(&dir)? {
-        let entry = entry?;
-        let child = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
-        if child != "." && child != ".." {
-            children.push(child.to_owned());
+    for entry in fs::read_dir(path)? {
+        children.push(entry?.path());
+    }
+    children.sort_by_key(|child| child.file_name().is_some_and(|n| n == ".gitignore"));
+    for child in children {
+        remove_worktree_path(&child)?;
+    }
+    fs::remove_dir(path)
+}
+
+// Git may name a complete ignored directory, including nested repositories.
+// Validate every path component inside the worktree and never follow links.
+fn discard(dir: &Path, path: &Path) -> std::io::Result<()> {
+    let mut current = dir.to_path_buf();
+    let mut any = false;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid untracked path"));
+        };
+        any = true;
+        current.push(name);
+        if parts.peek().is_some() && !current.symlink_metadata()?.is_dir() {
+            return Err(std::io::Error::other(
+                "unexpected non-directory in untracked path",
+            ));
         }
     }
-    children.sort_by_key(|child| child == ".gitignore");
-    for child in children {
-        discard(&dir, Path::new(&child))?;
+    if !any {
+        return Err(std::io::Error::other("invalid untracked path"));
     }
-    Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+    remove_worktree_path(&current)
 }
 
 fn registered_slot(dir: &Path, target: &Target) -> Result<bool, Message> {
@@ -978,12 +975,9 @@ fn check_module(dir: &Path, meta: &str, path: &str) -> Result<(), Message> {
     use crate::app::materials;
     if meta.starts_with("160000 ")
         && let Some(module) = materials::source_directory(dir, path, None)?
+        && fs::read_dir(&module).map_err(error)?.next().is_some()
     {
-        for entry in rustix::fs::Dir::read_from(&module).map_err(error)? {
-            if !matches!(entry.map_err(error)?.file_name().to_bytes(), b"." | b"..") {
-                return Err(format!("populated submodule {path}").into());
-            }
-        }
+        return Err(format!("populated submodule {path}").into());
     }
     Ok(())
 }
@@ -1828,14 +1822,6 @@ impl Attempt<'_> {
         use std::collections::BTreeMap;
         use std::os::unix::ffi::OsStrExt;
 
-        let root = fs::File::from(
-            rustix::fs::open(
-                dir,
-                receipt::FLAGS | rustix::fs::OFlags::DIRECTORY,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(error)?,
-        );
         if !self.registered_slot(dir)? || !registered(self.root, dir)? {
             return Err("unconfirmed registration".into());
         }
@@ -1922,9 +1908,8 @@ impl Attempt<'_> {
             )
         });
         for path in remove {
-            discard(&root, &path)?;
+            discard(dir, &path)?;
         }
-        drop(root);
 
         if restore {
             git(dir, &["read-tree", &exact])?;

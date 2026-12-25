@@ -11,7 +11,7 @@
 | Process several jobs | [Queue](#local-queue-and-inputs) · [Files](#sources-and-documents) · [Tracker](#a-program-as-a-source) · [Replacement](#snapshot-and-replacement) |
 | Keep changes in Git | [Setup](#local-branch-queue) · [Specs](#accepting-a-result) · [Saving the commit](#run-result) |
 | Find out what a run is doing | [State and answers](#watching-and-continuing) · [Failure](#after-a-failure) · [Cleanup](#history-and-cleanup) |
-| Update the CLI | [Moving to format 6](#moving-to-format-6) · [Restoring a build](#restoring-a-build) |
+| Update the CLI | [Moving to format 7](#moving-to-format-7) · [Restoring a build](#restoring-a-build) |
 | Automate checks | [JSON and exit codes](#operator-commands) · [Simulation](#simulation-and-checks) |
 
 **Public alpha.** There is no shared server and no sandbox. Programs work with your rights and may send data to a model. Share only checked TOML, scripts and permitted inputs. Do not share the history, answers or keys.
@@ -22,7 +22,7 @@ macOS, Linux or [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install). 
 
 The command goes to `~/.local/bin`, the builds to `~/.local/share/autopilot` and the runs to `~/.local/state/autopilot`. These standard directories may be links. For a new installation `XDG_DATA_HOME` and `XDG_STATE_HOME` choose other places, an existing directory in `~/.local` stays in use. Below the usual paths are given.
 
-To install the latest stable version for the first time, run this block in Bash or Zsh. **If you already have runs, [check the storage format](#moving-to-format-6).**
+To install the latest stable version for the first time, run this block in Bash or Zsh. **If you already have runs, [check the storage format](#moving-to-format-7).**
 
 ```sh
 url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
@@ -1141,19 +1141,19 @@ ap clean --run ID --dry-run
 
 ## Updating and restoring
 
-### Moving to format 6
+### Moving to format 7
 
-Run `autopilot get status --json` with the earlier build. If `data.storageVersion = 6`, go to the [ordinary update](#updating-within-the-format).
+Run `autopilot get status --json` with the earlier build. If `data.storageVersion = 7`, go to the [ordinary update](#updating-within-the-format).
 
-**Storage formats 5 and 6 are incompatible.** There is no automatic migration. Do not update or clean anything until the environments are separate.
+**Storage formats 6 and 7 are incompatible.** There is no automatic migration. Do not update or clean anything until the environments are separate.
 
 1. With the old CLI check `history` in every project and `status --run ID`. Save the results, finish the work or call `stop`. Wait until drivers, observers and child processes have exited.
 2. Leave the earlier HOME and project where they are. A copy changes the inode and may keep the history from opening. Save everything you need to continue.
    - the state in `~/.local/state/autopilot/` as a whole, including `runs.sqlite3`
    - all builds from `~/.local/share/autopilot/` and the links `~/.local/bin/autopilot` and `ap`
    - the repository, the registrations, the service references and all worktrees from `git worktree list --porcelain`. While worktrees are not reachable, do not run `git worktree prune` or garbage collection.
-3. Install a compatible release in a **separate clean HOME** and prepare the project separately. Check that `data.storageVersion = 6` and that the history is empty. To go back, stop the new environment and return to the original one. Check the worktrees, the build and `status` before you continue.
-4. Remove `git.target` and `git.autoMerge`. If you need it, add an [`approval` before `git.deliver`](../examples/generate/workflows/review.toml). Check `plan` and `add --dry-run`. The owner updates the branch.
+3. Install a compatible release in a **separate clean HOME** and prepare the project separately. Check that `data.storageVersion = 7` and that the history is empty. To go back, stop the new environment and return to the original one. Check the worktrees, the build and `status` before you continue.
+4. Check `plan` and `add --dry-run` in the new environment before running workflows.
 
 ### Updating within the format
 

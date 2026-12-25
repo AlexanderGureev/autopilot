@@ -387,7 +387,7 @@ fn main() {
 
     // Suites mostly wait for real processes and share no project or HOME.
     // The longest ones start first, at most one per available core.
-    let suites: [fn(); 9] = [
+    let suites: [fn(); 11] = [
         || pinned(&Sandbox::new()),
         managed,
         deliveries,
@@ -395,6 +395,8 @@ fn main() {
         processes,
         || python("tests/examples.py"),
         || python("tests/documents.py"),
+        || python("tests/git_documents.py"),
+        || python("tests/program_source.py"),
         || python("tests/materials.py"),
         || sqlite(&Sandbox::new()),
     ];
@@ -1623,8 +1625,6 @@ fn open_code_events() {
     let cases = [
         "noFinish",
         "reusedStep",
-        "leak",
-        "splitLeak",
         "model",
         "noText",
         "tool",

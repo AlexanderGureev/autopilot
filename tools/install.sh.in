@@ -77,12 +77,12 @@ install_autopilot() {
     dir="${HOME:?}/.local/bin"
     dest="$dir/autopilot"
 
-    # A pre-format-6 installation may have just one copy of the old CLI.
+    # A pre-format-7 installation may have just one copy of the old CLI.
     # Do not execute it or open the database to guess its format.
     if [ -f "$dest" ] && [ ! -L "$dest" ] && [ -e "$HOME/.local/state/autopilot/runs.sqlite3" ]; then
         echo 'The previous autopilot file and the run database were kept. Check the format with autopilot get status --json.' >&2
-        echo 'Before moving to format 6, save the previous installation, builds and state directory as the guide describes.' >&2
-        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#moving-to-format-6' >&2
+        echo 'Before moving to format 7, save the previous installation, builds and state directory as the guide describes.' >&2
+        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#moving-to-format-7' >&2
         exit 1
     fi
 

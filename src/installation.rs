@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Error, Seek, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -75,66 +75,36 @@ fn publication() -> io::Result<File> {
 }
 
 fn regular(path: &Path) -> io::Result<File> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-
-    if !meta.is_file() || meta.nlink() != 1 {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() {
         return Err(Error::from(msg!(
-            "{path} has to be a separate file",
+            "{path} has to be a regular file",
             path = path.display()
         )));
     }
-    Ok(file)
+    File::open(path)
 }
 
 pub(crate) struct Binary {
     pub build: Build,
     pub path: PathBuf,
-    lease: File,
-    verified: (u64, u64, i64, i64),
-    // Reading the whole file takes longer than a short command. The running
-    // build is confirmed before it first starts itself as a child.
-    confirmed: std::cell::Cell<bool>,
-}
-
-fn identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
-    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    _lease: File,
 }
 
 impl Binary {
-    fn new(build: Build, path: PathBuf, lease: File) -> io::Result<Self> {
-        let verified = identity(&lease.metadata()?);
-        Ok(Self {
+    fn new(build: Build, path: PathBuf, lease: File) -> Self {
+        Self {
             build,
             path,
-            lease,
-            verified,
-            confirmed: Default::default(),
-        })
+            _lease: lease,
+        }
     }
 
-    fn verify(build: Build, path: PathBuf, file: File) -> io::Result<Self> {
-        let binary = Self::new(build, path, file)?;
-        binary.executable()?;
-        Ok(binary)
-    }
-
-    // A shared lock protects the open inode from collection. Before each
-    // exec, also confirm that the name still denotes the verified file.
     pub fn executable(&self) -> io::Result<&Path> {
-        if identity(&self.path.symlink_metadata()?) != self.verified {
-            return Err(Error::from(msg!("The executable of the build has changed")));
+        if !self.path.symlink_metadata()?.is_file() {
+            return Err(Error::from(msg!("The binary is missing or damaged")));
         }
         rustix::fs::access(&self.path, rustix::fs::Access::EXEC_OK)?;
-        if !self.confirmed.get() {
-            if materials::copy(&self.lease, io::sink())? != self.build.sha256 {
-                return Err(Error::from(msg!("The binary is missing or damaged")));
-            }
-            self.confirmed.set(true);
-        }
         Ok(&self.path)
     }
 }
@@ -170,7 +140,7 @@ fn lease(build: &Build) -> io::Result<Binary> {
     let path = dir.join("autopilot");
     let file = regular(&path)?;
     file.lock_shared()?;
-    Binary::new(build.clone(), path, file)
+    Ok(Binary::new(build.clone(), path, file))
 }
 
 fn prepare(source: &File, release: &str) -> io::Result<(Build, File)> {
@@ -634,14 +604,14 @@ fn idle(
         Ok(()) => {}
     }
 
-    Binary::verify(build, path, file).map(Some)
+    let binary = Binary::new(build, path, file);
+    binary.executable()?;
+    Ok(Some(binary))
 }
 
 fn retire(binary: &Binary, versions: &Path, preview: bool) -> io::Result<()> {
     let check = |dir: &Path| -> io::Result<()> {
-        if marker(dir)? != binary.build
-            || identity(&dir.join("autopilot").symlink_metadata()?) != binary.verified
-        {
+        if marker(dir)? != binary.build || !dir.join("autopilot").symlink_metadata()?.is_file() {
             return Err(Error::from(msg!("the build was replaced during cleaning")));
         }
 

@@ -17,7 +17,7 @@ pub(super) fn terminal() -> io::Result<File> {
     let name = termios::ttyname(io::stdout(), Vec::new())?;
     File::options()
         .write(true)
-        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_NOFOLLOW)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
         .open(std::ffi::OsStr::from_bytes(name.as_bytes()))
 }
 

@@ -164,10 +164,6 @@ chop $raw if $node eq "truncated";
 tool(8,"write_file","completed") if $node eq "tool";
 if ($node ne "noText") {
     my $offset = $node eq "ask" && $raw =~ /ready in full/ ? index($raw,"in full") : 5;
-    if ($mode eq "splitLeak" || $node eq "splitLeak") {
-        $raw =~ s/"message":"[^"]*"/"message":"$password"/ or die;
-        $offset = index($raw,$password) + 32;
-    }
     emit("text",text=>substr($raw,0,$offset));
     emit("step_finish",reason=>($node eq "length" ? "length" : "stop")) unless $node eq "noFinish";
     emit("step_finish",reason=>"stop") if $node eq "duplicate";
@@ -177,7 +173,6 @@ emit("text",text=>"",sessionID=>"ses_other") if $node eq "wrongPart";
 emit("text",text=>"",messageID=>" ") if $node eq "emptyId";
 emit("error",error=>"hidden-failure") if $node eq "error";
 print "hidden-broken\n" if $node eq "broken";
-emit("retry",text=>$password) if $node eq "leak";
 if ($node eq "foreign") { $id = "other"; emit("retry"); }
 gate("finish-agent") if $mode eq "observe";
 exit 23 if $node eq "exit" || $mode eq "rejected";
