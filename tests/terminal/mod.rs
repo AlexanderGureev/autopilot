@@ -916,6 +916,19 @@ pub(super) fn completed_queue(dir: &Sandbox) {
     let ready = steps["succeeded"].as_u64().unwrap() + steps["skipped"].as_u64().unwrap();
     let count = format!("{ready} of {}", steps["total"]);
     assert!(dir.start(&["status"]).wait(0).contains(&count));
+
+    // A person gets the outcome and one way to take the result, an agent the rest.
+    let series = &status["data"]["gitResult"];
+    let mut card = Terminal::open(dir, &["status"]);
+    let text = card.expect("ap watch");
+    card.finish(0);
+    let (merge, save) = (
+        text.contains(series["apply"].as_str().unwrap()),
+        text.contains(series["save"].as_str().unwrap()),
+    );
+    assert!(text.contains(&count) && merge != save, "{text}");
+    assert_eq!(merge, series["branchWarning"].is_null(), "{text}");
+    assert!(!text.contains("Mode ") && !text.contains(status["runId"].as_str().unwrap()));
     // The queue is measured in tasks and shows each of them by its spec.
     assert!(
         screen.contains("3") && screen.contains(" of 3 jobs"),
@@ -1832,7 +1845,7 @@ if(!exists $req->{answer}){
     script.expect("warning-without-newline");
     dir.write("later", "");
     // The run stays open here, and its outcome has to outlive the screen.
-    let text = script.expect("ap status --run");
+    let text = script.expect("ap watch --run");
     let (_, outcome) = text.split_once("\x1b[?1049l").unwrap();
     assert!(outcome.contains("× Error"), "{outcome}");
     script.finish(1);

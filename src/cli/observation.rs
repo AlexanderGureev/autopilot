@@ -281,6 +281,13 @@ pub(super) fn issued(locale: &Locale, count: usize) -> String {
 
 pub(super) fn stats(locale: &Locale, c: &Comparison) -> String {
     match (c.files_changed, c.additions, c.deletions, c.binary_files) {
+        (Some(files), Some(added), Some(removed), Some(0)) => tr!(
+            locale,
+            "Files {files} · +{added} −{removed}",
+            files,
+            added,
+            removed
+        ),
         (Some(files), Some(added), Some(removed), Some(binary)) => tr!(
             locale,
             "Files {files} · +{added} −{removed} · binary {binary}",

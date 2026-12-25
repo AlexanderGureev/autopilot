@@ -674,7 +674,7 @@ The accepted commit has a `result.txt`. The [review variant](../examples/generat
 
 ### Run result
 
-**The working branch stays as it was.** Service references hold the commits until `clean`. Run the suggested `diff` in `repository` and compare both versions.
+**The working branch stays as it was.** Service references hold the commits until `clean`. In a terminal the end of `ap run` and `ap status` show the size of the finished series and the command that merges it. If the branch had moved by the last check, they suggest saving the commit instead. For a careful check run the suggested `diff` in `repository` and compare both versions.
 
 | What to compare | Command | Field |
 | --- | --- | --- |
@@ -1004,7 +1004,7 @@ After a stop, open `ap watch --run ID` in the project. Press `?` or select the s
 - **Graph.** The steps of one job, the executors and the time. Below the graph are the description of the selected step and its latest news.
 - **Question.** `?` opens it from any level. Read the material and the version, then press `Enter` to answer, `a` to approve or `r` to reject.
 
-The thick line on the scale is what is done and current, the thin one is what remains. For commands, inputs and conditions see `ap plan`, for commits, directories and attempts see `ap status` and `ap inspect`.
+The thick line on the scale is what is done and current, the thin one is what remains. For commands, inputs and conditions see `ap plan`, for commits, directories and attempts see `ap status --json` and `ap inspect`. `ap status` in a terminal shows only the outcome, the obstacles and the next command.
 
 On the graph press `Enter` on a step to open its session. If an active executor writes nothing for more than a minute, "silent for" and the time appear next to its name. Between the messages of an agent you see a summary of its actions and the number of errors. A call and its result with the same ID count as one. If the feed has gaps, the counters cover the visible part. File reads are counted by calls, even if the agent opened one file several times.
 

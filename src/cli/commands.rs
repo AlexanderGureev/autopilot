@@ -219,16 +219,10 @@ pub(crate) fn execute(
             if machine {
                 return Ok((code, json!(data)));
             }
-            let mut values = String::new();
-            if let Some(id) = run_id
-                && let app::Status::Succeeded { outputs } = &data.state.result
-            {
-                super::append_outputs(locale, &mut values, outputs, &data.plan.job_id, id);
-            }
+            let id = run_id.as_deref();
+            let values = values(locale, &data.state.result, &data.plan.job_id, id);
             if driver && super::terminal::interactive(false) {
-                let values = observation::safe(&values);
-                super::terminal::report(&watch::closing(locale, &data, &values));
-                return Ok((code, Value::String(String::new())));
+                return Ok((code, card(locale, &data.status, &values)));
             }
             let text = format!("{}\n{values}", summary(locale, &data.status, false));
             return Ok((code, Value::String(text)));
@@ -236,13 +230,7 @@ pub(crate) fn execute(
         Reply::Queue(data) if !machine => Value::String(observation::queue(locale, &data)),
         Reply::Queue(data) => json!(data),
         Reply::Snapshot(data) if cancel && machine => json!({"status": data}),
-        Reply::Snapshot(data) => {
-            if machine {
-                json!(data)
-            } else {
-                Value::String(summary(locale, &data, true))
-            }
-        }
+        Reply::Snapshot(data) => state(locale, machine, &data, ""),
         Reply::Available(data) if !machine => {
             Value::String(super::changes::available(locale, &data))
         }
@@ -251,6 +239,32 @@ pub(crate) fn execute(
         Reply::Reading(_) | Reply::Continue { .. } => unreachable!(),
     };
     Ok((0, data))
+}
+
+fn values(locale: &Locale, result: &app::Status, job: &str, run: Option<&str>) -> String {
+    let mut text = String::new();
+    if let (Some(run), app::Status::Succeeded { outputs }) = (run, result) {
+        super::append_outputs(locale, &mut text, outputs, job, run);
+    }
+    text
+}
+
+// A person at a terminal gets the outcome and the next command. Pipes and agents
+// get every fact of the same summary.
+fn state(locale: &Locale, machine: bool, data: &app::view::Summary, values: &str) -> Value {
+    if machine {
+        json!(data)
+    } else if super::terminal::interactive(false) {
+        card(locale, data, values)
+    } else {
+        Value::String(summary(locale, data, true))
+    }
+}
+
+// Colours do not survive the plain text of a result, so the card is written here.
+fn card(locale: &Locale, data: &app::view::Summary, values: &str) -> Value {
+    super::terminal::report(&watch::card(locale, data, &observation::safe(values)));
+    Value::String(String::new())
 }
 
 fn read<H: Host>(
@@ -281,12 +295,9 @@ fn read<H: Host>(
     if !machine && matches!(command, Control::Logs { .. }) {
         crate::app::diagnostic(tr!(locale, "Commands and messages may contain secrets."));
     }
-    let status = |data: app::view::Summary| {
-        if machine {
-            json!(data)
-        } else {
-            Value::String(summary(locale, &data, true))
-        }
+    let show = |s: &app::Session, data: &app::view::Summary| {
+        let values = values(locale, s.state.result(), &s.plan.job_id, Some(&id));
+        state(locale, machine, data, &values)
     };
     let data = match command {
         Control::Watch { since, .. } if !super::terminal::interactive(machine) => {
@@ -311,7 +322,10 @@ fn read<H: Host>(
             )?;
             Value::Null
         }
-        Control::Status { .. } => status(reader.status(open)?),
+        Control::Status { .. } => {
+            let data = reader.status(open)?;
+            show(&reader.session, &data)
+        }
         Control::Inspect { id, attempt, .. } => {
             let data = reader.inspect(id.as_deref(), attempt.as_deref(), open)?;
             if machine {
@@ -391,7 +405,7 @@ fn read<H: Host>(
                 timeout,
             };
             let (code, data) = reader.wait(wait, open)?;
-            return Ok((code, status(data)));
+            return Ok((code, show(&reader.session, &data)));
         }
         Control::Inbox { .. } => {
             let data = reader.inbox();

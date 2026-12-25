@@ -1,5 +1,5 @@
 mod actions;
-mod closing;
+mod card;
 mod frame;
 mod graph;
 mod marks;
@@ -29,7 +29,7 @@ use crate::app::control::{
 use crate::app::{Monitor, Names, Session, activity::Open};
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
-pub(super) use closing::closing;
+pub(super) use card::card;
 use graph::Graph;
 use paint::Canvas;
 

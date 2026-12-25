@@ -38,6 +38,12 @@ pub(crate) struct Comparison {
     pub unavailable: Option<String>,
 }
 
+impl Comparison {
+    pub fn branch(&self) -> &str {
+        self.source_branch.trim_start_matches("refs/heads/")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Candidate {
@@ -73,6 +79,23 @@ pub(crate) struct GitResult {
     pub observed_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_warning: Option<Message>,
+}
+
+// The one way to take over a result. A fast-forward fits only a finished series
+// over the branch it started from. Any other commit is saved to be merged apart.
+pub(crate) enum Handover<'a> {
+    Merge(&'a str),
+    Save(&'a str),
+}
+
+impl GitResult {
+    pub fn handover(&self) -> Option<Handover<'_>> {
+        if self.complete && self.branch_warning.is_none() {
+            self.apply.as_deref().map(Handover::Merge)
+        } else {
+            self.save.as_deref().map(Handover::Save)
+        }
+    }
 }
 
 impl Session {
