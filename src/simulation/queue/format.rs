@@ -228,6 +228,10 @@ fn corpus(c: &Catalog) -> Result<(), Message> {
         "'12345678'",
         "'010A'",
         "'012aa'",
+        "'054-audit'",
+        "'054-task1'",
+        "'054-k7m2'",
+        "'054-1abcd'",
         "'Å1234567'",
         "'ABCd1234'",
         "'abc1234'",
@@ -346,7 +350,28 @@ fn corpus(c: &Catalog) -> Result<(), Message> {
             && records.find("010a")? == "010a",
         "archived exact ID or ambiguous prefix redirected to a live task",
     )?;
-    Ok(())
+
+    let mut d = Documents::default();
+    for (name, deps) in [
+        ("053-audit-delivery", ""),
+        ("054-k7m2x-storage", "'053'"),
+        ("054-p9w3z-auth", ""),
+        ("055-k7m2x-import", "'054-k7m2x'"),
+    ] {
+        d.files
+            .insert(format!("spec/actual/{name}.md"), task(deps, "", ""));
+    }
+    let records = read(&d);
+    let import = &records.items[records.find("055")?];
+    ensure(
+        records.find("054").is_err()
+            && records.find("054-k")? == "054-k7m2x"
+            && records.find("auth")? == "054-p9w3z"
+            && records.find("audit-delivery")? == "053"
+            && import.problem.is_none()
+            && import.references == Names::from(["054-k7m2x".into()]),
+        "series prefix, dependency or legacy title resolved to the wrong task",
+    )
 }
 
 fn external(c: &Catalog, seed: u64) -> Result<(), Message> {

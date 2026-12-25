@@ -591,8 +591,10 @@ after=["save"]
     }.get(case, "echo edited > report.md")
     (project / "edit").write_text(edit + "\n")
     git("init", "-q", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "a@example.invalid")
     git("add", ".")
-    git("-c", "user.name=Fixture", "-c", "user.email=a@example.invalid", "commit", "-qm", "base")
+    git("commit", "-qm", "base")
     rid = ap("add", "--workflow", "save")["runId"]
     root = state / rid
     file = root / "work/J1-0/author/report.md"

@@ -15,9 +15,28 @@ fn log(path: &str) -> String {
     format!("{}-log.md", path.strip_suffix(".md").unwrap())
 }
 
+fn number(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn series_id(prefix: &str, suffix: &str) -> bool {
+    // Keep legacy title segments such as "audit" and "task1" out of the ID.
+    number(prefix)
+        && suffix.len() == 5
+        && suffix.as_bytes()[0].is_ascii_lowercase()
+        && suffix.as_bytes()[4].is_ascii_lowercase()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && suffix.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn valid(id: &str) -> bool {
+    if let Some((prefix, suffix)) = id.split_once('-') {
+        return series_id(prefix, suffix);
+    }
     let numeric = id.trim_end_matches(|c: char| c.is_ascii_lowercase());
-    (numeric.len() == 3 && id.len() <= 4 && numeric.bytes().all(|b| b.is_ascii_digit()))
+    (number(numeric) && id.len() <= 4)
         || (id.len() == 8
             && id
                 .bytes()
@@ -26,10 +45,14 @@ fn valid(id: &str) -> bool {
 }
 
 fn name(path: &str) -> Option<(&str, &str)> {
-    path.rsplit_once('/')?
-        .1
-        .strip_suffix(".md")?
-        .split_once('-')
+    let stem = path.rsplit_once('/')?.1.strip_suffix(".md")?;
+    let (prefix, rest) = stem.split_once('-')?;
+    let (suffix, slug) = rest.split_once('-').unwrap_or((rest, ""));
+    if series_id(prefix, suffix) {
+        Some((&stem[..prefix.len() + 1 + suffix.len()], slug))
+    } else {
+        Some((prefix, rest))
+    }
 }
 
 impl Edition {

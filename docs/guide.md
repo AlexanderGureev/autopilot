@@ -843,7 +843,8 @@ The overall project check passed.
 <details>
 <summary>Names, manual work and continuing a move</summary>
 
-- Only the directory itself and the neighbouring `archive` are scanned, without subdirectories. An ID is three digits with an optional lowercase Latin letter, or eight lowercase Latin letters and digits with at least one letter. An exact ID wins over a prefix. A prefix, a name or a path has to be unambiguous.
+- Only the directory itself and the neighbouring `archive` are scanned, without subdirectories. An exact ID wins over a prefix. A prefix, a name or a path has to be unambiguous.
+- In `054-k7m2x-storage.md` the full ID is `054-k7m2x`. After three digits and a hyphen, a segment matching `[a-z][a-z0-9]{3}[a-z]` with at least one digit is part of the ID. Check older filenames that match this pattern before upgrading. In `053-audit-delivery.md` the ID is still `053`. IDs of three digits with an optional lowercase Latin letter and eight-character IDs of lowercase Latin letters and digits with at least one letter remain valid.
 - For manual work leave the pair in `actual` with the state `working` or `awaiting-owner`. After acceptance move it to `archive` with `completed`. Archived `deferred` and `rejected` do not satisfy a dependency.
 - On a continuation `inputs.spec` keeps the original path. Find the only original in `actual` or `archive`. Finish the move without duplicates and without editing neighbouring documents or drafts. Leave the conversation in the run.
 - In Git the commit, the index, the bytes and the mode are compared. If they differ, check the checkout conversions. An assignment corrected after dispatch needs a new queue from a new commit. Old documents are not migrated automatically.

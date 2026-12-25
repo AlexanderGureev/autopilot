@@ -8,6 +8,10 @@ Start the installed `autopilot` from the root of the repository on a local branc
 2. Check that `codex` and `agy` are in PATH, that you are signed in to both CLIs and that the permissions are set. The author needs to write in its worktree and to run the checks, the reviewers only need to read and to use Git commands. Both providers get access to the materials of the task.
 3. For a new task ask `$spec` to prepare a spec. Check the full IDs in `depends` and the numbers of the owner's criteria in `ownerCriteria`. Before you queue them, commit the finished specs in `spec/actual/` and the changes to the workflow in Git. Drafts and tasks whose log was started by hand are not picked up.
 
+For a short series, you can run `$impl` by hand. Sort `spec/actual/` by name. In `054-k7m2x-storage.md` and `055-k7m2x-import.md`, the first three digits suggest which task to start with. Both tasks share the suffix `k7m2x`. If import requires storage, its header must include `depends = ["054-k7m2x"]`.
+
+Use `$impl 054` when the prefix is unique. If a merge brings in `054-p9w3z-auth.md`, use `$impl 054-k` or the full ID for storage. An exact ID takes priority over a prefix.
+
 ## Check the plan and run
 
 Take the series 040–042 as an example. Put in your own IDs from `available`. Diagnostics about documents of the old format in `spec/archive/` do not stop you from choosing finished specs.
