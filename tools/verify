@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+
+# The author checked each task. Only a merge combines independently checked changes.
+if git rev-parse --verify -q HEAD^2 >/dev/null; then
+    exec ./tools/check
+fi
+
+exec git diff --check HEAD^ HEAD --

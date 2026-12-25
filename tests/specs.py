@@ -373,7 +373,7 @@ def series():
     with (root / "autopilot.toml").open("a") as f:
         f.write("""
 [git]
-verify=['/bin/sh','verify']
+verify=['./tools/verify']
 [operations.'approve@1']
 kind='approval'
 """)
@@ -398,11 +398,13 @@ dst.with_name(src.stem+'-log.md').write_text("+++\\nformat=1\\nstate='completed'
 print(json.dumps({'status':'completed','message':'ok'}))
 """)
     (root / "value").write_text("initial")
-    (root / "verify").write_text("""set -eu
-if /usr/bin/git rev-parse --verify -q HEAD^2 >/dev/null; then
-    /usr/bin/git rev-parse HEAD >> "$HOME/verified"
-    test "$(/bin/cat value)" = both
-fi
+    # Exercise the repository's merge policy with real commit parents.
+    (root / "tools").mkdir()
+    shutil.copy(examples.parent / "tools/verify", root / "tools/verify")
+    write(root / "tools/check", """#!/bin/sh
+set -eu
+/usr/bin/git rev-parse HEAD >> "$HOME/verified"
+test "$(/bin/cat value)" = both
 """)
     a = commit()
     items = ap("available")["data"]["items"]
@@ -462,6 +464,7 @@ fi
     assert request(rid)["nodeId"] == "J1/approve"
     done = answer(code=0)
     b = done["data"]["status"]["gitResult"]["resultSha"]
+    assert (home / "verified").read_text().splitlines() == checked
     assert sorted((home / "authors").read_text().splitlines()) == ["009a", "010", "012"]
     saved = ap("inspect", "J3", "--run", rid)["data"]["delivery"]
     assert saved["stage"] == "included"

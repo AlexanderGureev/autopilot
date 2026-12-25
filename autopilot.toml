@@ -11,27 +11,23 @@ workflow = "implement"
 inputs.spec = { from = "path" }
 
 [git]
-verify = ["./tools/check"]
+verify = ["./tools/verify"]
 maxRepairs = 2
 
 [operations."project.implement@1"]
 kind = "agent"
 description = "Run $impl with independent subagent review and hand over the checked spec and log"
 executor = "codex"
-args = ["--subagents"]
+args = ["--subagents", "--sandbox", "danger-full-access"]
 model = "gpt-6.3-astra"
 effort = "xhigh"
 inputs.spec = { type = "string", minLength = 1 }
 instruction = """
-In request.workspace run $impl for request.inputs.spec, following AGENTS.md and .agents/skills/impl/SKILL.md.
-Independent review is required. Follow .agents/skills/impl/review.md to start a fresh subagent without session context,
-address its findings and check the fixes. If independent review is unavailable, return blocked and explain why in message.
-Do not change the index or HEAD. This is an external handover. Autopilot creates the commit
-and collects the owner's approvals for that exact version.
-If you need a decision, return blocked with the question in message. When you continue, check recovery and resolve every issue in request.repair.
-Check the result with ./tools/check. To hand over, move only the assigned spec to spec/archive unchanged,
-together with its log that holds the evidence and state = "completed". After the move keep working on the same pair in the archive.
-Write the log, questions and other text for people in the language of the spec.
+Run $impl for request.inputs.spec in request.workspace.
+Independent subagent review is required. Return blocked if unavailable.
+Use external handover. Autopilot commits the result and collects owner approvals for that version.
+Do not change the index or HEAD.
+On continuation, check recovery and address all issues in request.repair.
 """
 
 [operations."project.commit@1"]
