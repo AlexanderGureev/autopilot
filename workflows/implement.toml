@@ -1,5 +1,5 @@
 version = 1
-description = "Implement a spec, review it with Codex and Gemini in parallel, verify and commit locally"
+description = "Run $impl with subagent review, then commit and verify the result locally"
 inputs = ["spec"]
 
 [[nodes]]
@@ -9,40 +9,10 @@ inputs.spec = { from = "input.spec" }
 maxRepairs = 2
 
 [[nodes]]
-id = "snapshot"
-uses = "git.snapshot@1"
+id = "commit"
+uses = "project.commit@1"
 after = ["impl"]
 
-[[nodes]]
-id = "codex"
-uses = "project.codex-review@1"
-inputs.subject = { from = "snapshot.tree" }
-inputs.spec = { from = "input.spec" }
-check = true
-
-[[nodes]]
-id = "agy"
-uses = "project.agy-review@1"
-inputs.subject = { from = "snapshot.tree" }
-inputs.spec = { from = "input.spec" }
-check = true
-
-[[nodes]]
-id = "verify"
-uses = "git.verify@1"
-inputs.subject = { from = "snapshot.tree" }
-after = ["codex", "agy"]
-
-[[nodes]]
-id = "candidate"
-uses = "git.candidate@1"
-inputs.source = { from = "verify.commit" }
-
-[[nodes]]
-id = "deliver"
-uses = "git.deliver@1"
-inputs.candidate = { from = "candidate.commit" }
-
 [outputs]
-commit = { from = "deliver.commit" }
-base = { from = "deliver.base" }
+commit = { from = "commit.commit" }
+base = { from = "commit.base" }

@@ -1,11 +1,11 @@
 # Developing Autopilot with Autopilot
 
-Start the installed `autopilot` from the root of the repository on a local branch. Version 1.4.0 is fine for the first run. The first `add` pins the CLI build, the definitions and the base commit. The tests start a CLI built from the sources being checked. The driver process keeps working on the pinned build.
+Start the installed `autopilot` from the root of the repository on a local branch. The first `add` pins the CLI build, the definitions and the base commit. The tests start a CLI built from the sources being checked. The driver process keeps working on the pinned build.
 
 ## Prepare a task
 
 1. Prepare the [build tools](release.md#preparing-an-alpha-locally) and the Cargo cache with `cargo fetch --locked`. In the worktrees the checks run offline.
-2. Check that `codex` and `agy` are in PATH, that you are signed in to both CLIs and that the permissions are set. The author needs to write in its worktree and to run the checks, the reviewers only need to read and to use Git commands. Both providers get access to the materials of the task.
+2. Sign in to Codex CLI and check that `codex exec --help` lists `--subagents`. The author needs permission to write in its worktree and run the checks. The review subagent only needs read access and Git commands.
 3. For a new task ask `$spec` to prepare a spec. Check the full IDs in `depends` and the numbers of the owner's criteria in `ownerCriteria`. Before you queue them, commit the finished specs in `spec/actual/` and the changes to the workflow in Git. Drafts and tasks whose log was started by hand are not picked up.
 
 For a short series, you can run `$impl` by hand. Sort `spec/actual/` by name. In `054-k7m2x-storage.md` and `055-k7m2x-import.md`, the first three digits suggest which task to start with. Both tasks share the suffix `k7m2x`. If import requires storage, its header must include `depends = ["054-k7m2x"]`.
@@ -39,9 +39,10 @@ In a queue that is already working `add` may dispatch a new job at once. To watc
 
 [Operations and limits](../autopilot.toml) · [The graph of one task](../workflows/implement.toml)
 
-1. Codex with GPT-6.3-Astra runs `$impl` in a separate worktree, checks the result and moves the spec with its log to the archive of the candidate.
-2. Two independent sessions check copies of one snapshot. Astra goes through the criteria and looks for defects. Gemini 4 Neon checks the architecture and complexity through `agy`. All three executors have the effort `xhigh`. On a refusal the author gets the issues of the finished round together. After the fixes both reviews are repeated. The limit is two automatic repairs per task.
-3. After both approvals the snapshot is committed and `./tools/check` runs on a clean copy of this commit. It runs again only if the integration makes a new commit. If `ownerCriteria` is not empty, the owner has to decide on this version.
+The default workflow for specs has two steps. Preview them with `ap get workflows implement`.
+
+1. **`impl`** — Codex runs [`$impl`](../.agents/skills/impl/SKILL.md) in a separate worktree. The author starts a fresh subagent for [independent review](../.agents/skills/impl/review.md), addresses the findings and checks the fixes. If independent review is unavailable, the author reports a blocker. After `./tools/check` passes, the author archives the unchanged spec and its log with the review and check results.
+2. **`commit`** — Autopilot runs [`git-delivery`](../src/development/git-delivery.toml). It commits the snapshot and runs `./tools/check` on a clean copy. A failed check can send the task back to `impl` for up to two automatic repairs. Integration repeats the check only if it creates a new commit. If `ownerCriteria` is not empty, the owner decides on this version.
 
 If a decision is needed, open `autopilot inbox` and `autopilot show Q` with the ID of the question. [How to answer and continue](guide.md#the-owners-answer). On an integration conflict check the files named in the integration tree and fix them without a commit before you confirm the repeated check.
 

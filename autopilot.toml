@@ -16,57 +16,24 @@ maxRepairs = 2
 
 [operations."project.implement@1"]
 kind = "agent"
-description = "Implement one spec with a log for external acceptance"
+description = "Run $impl with independent subagent review and hand over the checked spec and log"
 executor = "codex"
+args = ["--subagents"]
 model = "gpt-6.3-astra"
 effort = "xhigh"
 inputs.spec = { type = "string", minLength = 1 }
 instruction = """
 In request.workspace run $impl for request.inputs.spec, following AGENTS.md and .agents/skills/impl/SKILL.md.
-Review your own work without starting other agents. Do not change the index or HEAD.
-This is an external handover. An outside system accepts the exact version and collects the owner's approvals.
+Independent review is required. Follow .agents/skills/impl/review.md to start a fresh subagent without session context,
+address its findings and check the fixes. If independent review is unavailable, return blocked and explain why in message.
+Do not change the index or HEAD. This is an external handover. Autopilot creates the commit
+and collects the owner's approvals for that exact version.
 If you need a decision, return blocked with the question in message. When you continue, check recovery and resolve every issue in request.repair.
 Check the result with ./tools/check. To hand over, move only the assigned spec to spec/archive unchanged,
 together with its log that holds the evidence and state = "completed". After the move keep working on the same pair in the archive.
 Write the log, questions and other text for people in the language of the spec.
 """
 
-[operations."project.codex-review@1"]
-kind = "agent"
-description = "Check the acceptance criteria and look for defects"
-executor = "codex"
-model = "gpt-6.3-astra"
-effort = "xhigh"
-inputs.subject = { type = "string" }
-inputs.spec = { type = "string" }
-outputs.accepted = { type = "boolean" }
-instruction = """
-Do an independent $review following AGENTS.md and .agents/skills/review/SKILL.md without editing anything.
-Review the whole diff from HEAD to the tree request.inputs.subject. The original spec is in HEAD at
-request.inputs.spec, the delivered pair is in spec/archive. This is an external handover.
-Check every acceptance criterion against the code, the tests and the evidence in the log.
-Look for wrong behaviour, missed edge cases and regressions. For each defect say how to reproduce it.
-If issues are confirmed, return completed with outputs.accepted = false and all of them in message.
-If the review passes, return completed with outputs.accepted = true.
-Write message in the language of the spec.
-"""
-
-[operations."project.agy-review@1"]
-kind = "agent"
-description = "Review architecture and complexity"
-executor = "agy"
-model = "gemini-4-neon"
-effort = "xhigh"
-inputs.subject = { type = "string" }
-inputs.spec = { type = "string" }
-outputs.accepted = { type = "boolean" }
-instruction = """
-Do an independent review following AGENTS.md and .agents/skills/review/SKILL.md without editing anything.
-Review the whole diff from HEAD to the tree request.inputs.subject. The original spec is in HEAD at
-request.inputs.spec, the delivered pair is in spec/archive. This is an external handover.
-Check module boundaries and the direction of dependencies, ownership of state and resources, determinism and complexity.
-Look for duplicated rules, ways around required checks and abstractions without a consumer.
-If issues are confirmed, return completed with outputs.accepted = false and all of them in message.
-If the review passes, return completed with outputs.accepted = true.
-Write message in the language of the spec.
-"""
+[operations."project.commit@1"]
+kind = "workflow"
+workflow = "git-delivery"
