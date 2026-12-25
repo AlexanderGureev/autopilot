@@ -193,10 +193,10 @@ impl Queue {
                 after,
             } => {
                 let graph = catalog.workflow(&workflow).map_err(Rejection::Request)?;
-                let id = self.push(workflow, None, after);
-                let bound = graph
-                    .bind(&id, &input)
-                    .map_err(|e| Rejection::Request(e.into()))?;
+                let id = self.push(workflow.clone(), None, after);
+                let bound = graph.bind(&id, &input).map_err(|e| {
+                    Rejection::Request(format!("workflows/{workflow}.toml: {e}").into())
+                })?;
                 self.jobs.last_mut().unwrap().inputs = bound.keys().cloned().collect();
                 values.insert(id, bound);
             }
@@ -636,9 +636,16 @@ impl Plan {
                     .iter()
                     .map(|name| {
                         let key = format!("{id}/{name}");
+                        let prefix = format!("{key}/");
                         if let Some(hash) = self.input_artifacts.get(&key) {
                             plan.input_artifacts.insert(key.clone(), hash.clone());
                         }
+                        plan.input_artifacts.extend(
+                            self.input_artifacts
+                                .range(prefix.clone()..)
+                                .take_while(|(k, _)| k.starts_with(&prefix))
+                                .map(|(k, v)| (k.clone(), v.clone())),
+                        );
                         (name.clone(), self.inputs[&key].clone())
                     })
                     .collect()
@@ -817,7 +824,7 @@ impl Plan {
         }
         let base = format!("{id}/@base");
         let uses = format!("@workflow/{workflow}");
-        let exports = catalog.expand(graph, Some(id), &inputs, &Names::new(), self);
+        let exports = catalog.expand(graph, Some(id), None, &inputs, &Names::new(), self);
         self.definitions.insert(
             uses.clone(),
             Definition {

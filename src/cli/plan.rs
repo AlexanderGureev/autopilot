@@ -312,6 +312,14 @@ pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
 }
 
 pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
+    if let Some(group) = &plan.nodes[id].foreach {
+        return format!(
+            "foreach {} as {} [{}]",
+            group.from,
+            group.item,
+            group.members.join(", ")
+        );
+    }
     let resolve = plan
         .queue
         .as_ref()
@@ -347,6 +355,15 @@ pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
 pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, String)> {
     let step = &plan.nodes[id];
     let mut lines = Vec::new();
+    if step.foreach.is_some() {
+        lines.push((
+            tr!(locale, "Dependency"),
+            tr!(
+                locale,
+                "Collect outputs in list order after every member succeeds."
+            ),
+        ));
+    }
     if let Some(policy) = &step.retry {
         lines.push((tr!(locale, "Automatic retries"), retry(locale, policy)));
     }
@@ -383,6 +400,7 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
     let mut implicit = step.needs.clone();
     for (port, binding) in &step.inputs {
         let value = match binding {
+            Resolved::Shared { node, port } => format!("{node}.inputs.{port}"),
             Resolved::From { from } => {
                 if let Some((node, _)) = from.split_once('.') {
                     implicit.remove(node);

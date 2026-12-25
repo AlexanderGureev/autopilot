@@ -197,7 +197,7 @@ impl Plan {
     pub(super) fn exported<'a>(
         &'a self,
         state: &'a super::State,
-    ) -> impl Iterator<Item = (&'a str, &'a str, &'a super::Material, &'a str)> {
+    ) -> impl Iterator<Item = (&'a str, &'a str, Option<usize>, u64, &'a str)> {
         let graphs = self
             .queue
             .iter()
@@ -215,8 +215,10 @@ impl Plan {
                 _ => None,
             })
             .flat_map(|(id, outputs)| {
-                outputs.iter().filter_map(move |(name, material)| {
-                    Some((id, name.as_str(), material, material.artifact.as_deref()?))
+                outputs.iter().flat_map(move |(name, material)| {
+                    material.files().map(move |(index, version, hash)| {
+                        (id, name.as_str(), index, version, hash)
+                    })
                 })
             })
     }
@@ -258,27 +260,23 @@ impl super::Commit<'_> {
                 _ => None,
             };
             let materials = a.inputs.values().chain(previous.into_iter().flatten());
-            required.extend(
-                document
-                    .map(|s| &s.revision)
-                    .into_iter()
-                    .chain(materials.filter_map(|m| m.artifact.as_ref()))
-                    .cloned(),
-            );
+            required.extend(document.map(|s| s.revision.clone()));
+            required.extend(materials.flat_map(|m| m.files().map(|(_, _, hash)| hash.to_owned())));
             if let Some(report) = a.work.as_ref().and_then(|w| w.report.as_ref()) {
                 required.extend(report.artifacts.values().cloned());
             }
         }
         for change in self.record.changes.values() {
             if let Status::Succeeded { outputs } = change {
-                required.extend(outputs.values().filter_map(|m| m.artifact.clone()));
+                required.extend(
+                    outputs
+                        .values()
+                        .flat_map(|m| m.files().map(|(_, _, hash)| hash.to_owned())),
+                );
             }
         }
         if matches!(self.state.result(), Status::Succeeded { .. }) {
-            required.extend(
-                plan.exported(self.state)
-                    .map(|(_, _, _, hash)| hash.to_owned()),
-            );
+            required.extend(plan.exported(self.state).map(|(.., hash)| hash.to_owned()));
         }
         required
     }
@@ -342,9 +340,9 @@ fn decision_values(
             if let Some(key) = input.source.strip_prefix("input.") {
                 input.value = match inputs {
                     None => serde_json::Value::Null,
-                    Some(values) if input.value.is_null() => {
-                        values.get(key).ok_or("missing assigned input")?.clone()
-                    }
+                    Some(values) if input.value.is_null() => crate::core::input_at(values, key)
+                        .ok_or("missing assigned input")?
+                        .clone(),
                     Some(_) => return Err("unexpected assigned input value".into()),
                 };
             } else {
@@ -408,7 +406,10 @@ impl Plan {
                 {
                     let (hash, _) = snapshot(
                         Path::new(&self.workspace),
-                        self.inputs[key].as_str().unwrap(),
+                        crate::core::input_at(&self.inputs, key)
+                            .unwrap()
+                            .as_str()
+                            .unwrap(),
                         io::sink(),
                     )
                     .map_err(|e| {
@@ -467,7 +468,7 @@ impl Plan {
         for (key, hash) in &self.input_artifacts {
             if key
                 .split_once('/')
-                .is_some_and(|(job, _)| documents.contains(job))
+                .is_some_and(|(job, port)| documents.contains(job) && !port.contains('/'))
             {
                 continue;
             }
@@ -478,7 +479,10 @@ impl Plan {
             let (saved, _) = staged
                 .capture(
                     &self.workspace,
-                    self.inputs[key].as_str().unwrap(),
+                    crate::core::input_at(&self.inputs, key)
+                        .unwrap()
+                        .as_str()
+                        .unwrap(),
                     file.as_file(),
                 )
                 .map_err(|e| format!("input.{key}: {e}"))?;

@@ -613,8 +613,11 @@ impl State {
 
         if id == "input" {
             return Ok(Material {
+                collection: None,
                 source: reference.into(),
-                value: plan.inputs[port].clone(),
+                value: input_at(&plan.inputs, port)
+                    .ok_or("missing plan input")?
+                    .clone(),
                 attempt_id: None,
                 version: 0,
                 artifact: plan.input_artifacts.get(port).cloned(),
@@ -624,7 +627,10 @@ impl State {
         let status = &self.nodes[id].revision.status;
 
         if let Status::Succeeded { outputs } = status {
-            return Ok(outputs[port].clone());
+            return outputs
+                .get(port)
+                .cloned()
+                .ok_or_else(|| format!("{reference}: missing output").into());
         }
 
         Err(Message::joined(
@@ -667,17 +673,61 @@ impl State {
         Ok((subject.version, entries))
     }
 
+    fn bound_material(
+        &self,
+        plan: &Plan,
+        id: &str,
+        port: &str,
+        from: &str,
+    ) -> Result<Material, Message> {
+        let mut material = self.material(plan, from)?;
+        let schema = &plan.definitions[&plan.nodes[id].uses].contract.inputs[port];
+        if schema.artifact_list()
+            && let Some(key) = material.source.strip_prefix("input.")
+        {
+            let mut members = Vec::new();
+            for index in 0..material.value.as_array().unwrap().len() {
+                let path = format!("{key}/{index}");
+                let artifact = plan
+                    .input_artifacts
+                    .get(&path)
+                    .ok_or_else(|| format!("input.{path}: missing artifact"))?;
+                members.push(Member {
+                    source: format!("input.{path}"),
+                    attempt_id: None,
+                    version: 0,
+                    artifact: Some(artifact.clone()),
+                });
+            }
+            material.collection = Some(Collection {
+                generation: plan
+                    .queue
+                    .as_ref()
+                    .and_then(|q| q.generation(plan.job(id)))
+                    .unwrap_or_default(),
+                members,
+            });
+        }
+        Ok(material)
+    }
+
     fn inputs(&self, plan: &Plan, id: &str) -> Result<Map<Material>, Message> {
         let node = &plan.nodes[id];
         let contract = &plan.definitions[&node.uses].contract;
         let mut inputs = Map::new();
 
         for (port, binding) in &node.inputs {
+            let binding = match binding {
+                Resolved::Shared { node, port } => &plan.nodes[node].inputs[port],
+                _ => binding,
+            };
             let material = match binding {
-                Resolved::From { from } => self.material(plan, from)?,
+                Resolved::Shared { .. } => unreachable!("shared literal"),
+                Resolved::From { from } => self.bound_material(plan, id, port, from)?,
                 Resolved::Rejections { .. } => {
                     let (version, entries) = self.rejections(plan, id, port)?;
                     Material {
+                        collection: None,
                         value: entries.map(|item| json!(item)).collect(),
                         source: format!("{id}.inputs.{port}.rejections"),
                         attempt_id: None,
@@ -686,6 +736,7 @@ impl State {
                     }
                 }
                 Resolved::Literal { value, source } => Material {
+                    collection: None,
                     value: value.clone(),
                     source: source.clone(),
                     attempt_id: None,
@@ -694,13 +745,59 @@ impl State {
                 },
             };
 
-            contract.inputs[port]
+            let schema = &contract.inputs[port];
+            schema
                 .validate(&material.value)
                 .map_err(|e| format!("{id}.inputs.{port} from {}: {e}", material.source))?;
             inputs.insert(port.clone(), material);
         }
 
         Ok(inputs)
+    }
+
+    fn collect(&self, plan: &Plan, id: &str, group: &Group) -> Result<Map<Material>, Message> {
+        let contract = &plan.definitions[&plan.nodes[id].uses].contract;
+        let generation = plan
+            .queue
+            .as_ref()
+            .and_then(|q| q.generation(plan.job(id)))
+            .unwrap_or_default();
+        let mut outputs = Map::new();
+        for name in contract.outputs.keys() {
+            let mut values = Vec::with_capacity(group.members.len());
+            let mut members = Vec::with_capacity(group.members.len());
+            for path in &group.members {
+                let m = self.material(plan, &format!("{path}.{name}"))?;
+                if !super::ports::fits_collection(&m.value) {
+                    return Err(format!(
+                        "{id}.{name}: JSON nesting limit exceeded collecting {path}"
+                    )
+                    .into());
+                }
+                values.push(m.value);
+                members.push(Member {
+                    source: m.source,
+                    version: m.version,
+                    attempt_id: m.attempt_id,
+                    artifact: m.artifact,
+                });
+            }
+            outputs.insert(
+                name.clone(),
+                Material {
+                    source: format!("{id}.{name}"),
+                    value: values.into(),
+                    version: self.run.version,
+                    attempt_id: None,
+                    artifact: None,
+                    collection: Some(Collection {
+                        generation,
+                        members,
+                    }),
+                },
+            );
+        }
+        Ok(outputs)
     }
 
     fn close(&self, plan: &Plan, parent: Option<&str>, exports: &Map<String>) -> Status {
@@ -747,6 +844,14 @@ impl State {
             return status;
         }
 
+        if let Some(id) = parent
+            && let Some(group) = &plan.nodes[id].foreach
+        {
+            return match self.collect(plan, id, group) {
+                Ok(outputs) => Status::Succeeded { outputs },
+                Err(reason) => Status::Failed { reason },
+            };
+        }
         let mut outputs = Map::new();
 
         for (name, reference) in exports {
@@ -813,7 +918,7 @@ impl State {
             let Resolved::From { from } = binding else {
                 continue;
             };
-            let Ok(current) = self.material(plan, from) else {
+            let Ok(current) = self.bound_material(plan, id, port, from) else {
                 return Ok(Status::Waiting);
             };
             let previous = &action.inputs[port];
@@ -1099,10 +1204,7 @@ impl State {
                 .map(Some);
         }
 
-        if matches!(
-            plan.definitions[&node.uses].operation,
-            Operation::Workflow { .. }
-        ) {
+        if plan.is_call(id) {
             self.inputs(plan, id)?;
             return Ok(Some(Status::Active));
         }
@@ -1502,6 +1604,7 @@ impl State {
                                 (
                                     name.clone(),
                                     Material {
+                                        collection: None,
                                         value: value.clone(),
                                         source: format!("{id}.{name}"),
                                         attempt_id: Some(attempt.into()),
@@ -1536,7 +1639,10 @@ impl State {
                 .inputs
                 .values()
                 .any(|v| matches!(v, Resolved::From {from} if lost(from)));
-            if !input && !condition && step.needs.is_disjoint(revoked) {
+            let group_reset =
+                std::iter::successors(step.parent.as_ref(), |p| plan.nodes[*p].parent.as_ref())
+                    .any(|p| plan.nodes[p].foreach.is_some() && reset.contains(p));
+            if !input && !condition && !group_reset && step.needs.is_disjoint(revoked) {
                 continue;
             }
             let pending = matches!(self.status(id),Some(Status::Running{attempt_id}) if self.pending(attempt_id));
@@ -1572,7 +1678,8 @@ impl State {
                 matches!(
                     plan.definitions[&plan.nodes[*id].uses].operation,
                     Operation::Approval
-                )
+                ) || plan.nodes[*id].foreach.is_some()
+                    && matches!(self.status(id), Some(Status::Succeeded { .. }))
             })
             .cloned()
             .collect();

@@ -486,6 +486,45 @@ An accepted delivery and a job with consumers cannot be removed. The key of a jo
 
 **An empty queue stays open.** Fill it with `add`. Before the first start it needs `run`, after the start without a driver it needs `resume --run ID`. To cancel for good use `cancel --run ID`.
 
+### One report for a list
+
+In a fresh copy of [documents](../examples/documents), use [summary.toml](../examples/documents/workflows/summary.toml) for both sizes. The Perl program measures bytes. The commands below generate sample documents with Python 3.
+
+```toml
+[[nodes]]
+id = "read"
+uses = "read@1"
+foreach = { from = "input.documents", as = "document" }
+inputs.label = { value = "bytes" }
+
+[[nodes]]
+id = "report"
+uses = "summary@1"
+inputs.records = { from = "read.record" }
+```
+
+```sh
+python3 -c 'from pathlib import Path
+for i in range(1, 21): Path(f"{i}.txt").write_text(f"{i}\n")'
+ap run --workflow summary --input 'documents=["1.txt","10.txt","1.txt"]'
+docs=$(python3 -c 'import json; print(json.dumps([f"{i}.txt" for i in range(1,21)]))')
+ap plan --workflow summary --input "documents=$docs" --graph
+touch offline
+ap run --workflow summary --input "documents=$docs"
+ap inspect read/6
+mv offline ready
+ap resume
+ap inbox
+```
+
+The example's `offline` marker makes the seventh read fail. The first `resume` asks permission to repeat that external effect. Check `ap show REQUEST` with the requestId for `read/6`. If it is safe to repeat, use `ap answer REQUEST --approve`, then `ap resume` and `ap inspect read --json`. The other 19 results survive. Addressed `retry` is only for eligible agent failures. For a rehearsal with three files save `data.examples.summary` from `ap get simulate --json` as `answers.json`. Use the first command with `simulate` in place of `run` and append `--answers answers.json`. Answers name the executable paths, such as `read/0`.
+
+- Declare `documents` in the workflow inputs. The list must be known at plan time, including through ordinary calls. Each element must match the operation input named by `as`. Bind the other ports once. A new list found during a run needs a new run.
+- Use one level per call path on an external, agent or workflow node. Keep Git service operations outside. Put checks and repairs inside the repeated workflow or check the report. A group has no single author to repair, even through an approval.
+- `when` and `after` gate the whole group. `after = ["read"]` waits for all members. A skipped group has no outputs. Every actual program uses the usual slots, resources, timeouts and retry rules. Separate jobs linked by `--after` only specify order.
+- `nodes.read.foreach.members` gives the paths in list order. Each output collects one value per member, including duplicates and nested arrays. An empty list runs no readers and gives `[]` if the consumer permits it. Only the complete result is released. Its version has `attemptId = null`. Approval preserves the ordered `members` with their sources, versions and attempt IDs.
+- For an `artifact` element the plan pins each input file. To receive a group of file outputs declare `{ type = "array", items = { type = "string", format = "artifact" } }`. Each reader gets its own copies. Export the group port in `[outputs]`. In `artifacts`, match the output name and zero-based `index` to the version and SHA-256. Ordinary JSON strings carry no files.
+
 ## Sources and documents
 
 In [documents](../examples/documents) a program copies a file from `inbox`. It needs Perl, JSON::PP and File::Copy.

@@ -1983,7 +1983,412 @@ skill="ask"
     }
 }
 
+fn foreach() {
+    let dir = Sandbox::new();
+    dir.copy("examples/documents");
+    dir.write("a", "1\n");
+    dir.write("b", "10\n");
+    let help = dir.cli(&["get", "plan"], 0);
+    let example = include_str!("../examples/documents/workflows/summary.toml");
+    validate(
+        &help["data"]["schemas"]["workflow"],
+        &toml::from_str(example).unwrap(),
+    );
+    let sim = dir.cli(&["get", "simulate"], 0);
+    let answers = &sim["data"]["examples"]["summary"];
+    validate(&sim["data"]["schemas"]["answers"], answers);
+    dir.write("answers.json", &answers.to_string());
+
+    for count in [0, 3, 20] {
+        let paths: Vec<_> = (0..count)
+            .map(|i| if i % 2 == 0 { "a" } else { "b" })
+            .collect();
+        let input = format!("documents={}", json!(paths));
+        let args = ["--workflow", "summary", "--input", &input];
+        let plan = dir.cli(&[&["plan"][..], &args].concat(), 0);
+        validate(&help["data"]["resultSchema"], &plan);
+        let nodes = &plan["data"]["nodes"];
+        let expected: Vec<_> = (0..count).map(|i| format!("read/{i}")).collect();
+        assert_eq!(
+            nodes["read"]["foreach"],
+            json!({"from":"input.documents","as":"document","members":expected})
+        );
+        assert_eq!(nodes.as_object().unwrap().len(), count + 2);
+        for (i, path) in expected.iter().enumerate() {
+            assert_eq!(
+                nodes[path]["inputs"]["document"]["from"],
+                format!("input.documents/{i}")
+            );
+        }
+        for mode in [vec!["plan"], vec!["plan", "--graph"]] {
+            let text = dir.start(&[&mode[..], &args].concat()).wait(0);
+            assert!(text.contains(&format!(
+                "foreach input.documents as document [{}]",
+                expected.join(", ")
+            )));
+            assert!(text.contains("read.record") && text.contains("report.records"));
+        }
+        let add = dir.cli(&[&["add", "--dry-run"][..], &args].concat(), 0);
+        let members = &add["data"]["plan"]["nodes"]["J1/read"]["foreach"]["members"];
+        assert_eq!(
+            members,
+            &json!(
+                expected
+                    .iter()
+                    .map(|id| format!("J1/{id}"))
+                    .collect::<Vec<_>>()
+            )
+        );
+        if count == 3 {
+            let result = dir.cli(
+                &[&["simulate", "--answers", "answers.json"][..], &args].concat(),
+                0,
+            );
+            validate(&sim["data"]["resultSchema"], &result);
+            assert_eq!(result["data"]["plan"], plan["data"]);
+            let group = &result["data"]["state"]["nodes"]["read"]["outputs"]["record"];
+            assert_eq!(group["value"], json!(["bytes: 2", "bytes: 3", "bytes: 2"]));
+            assert!(group["members"][0].get("value").is_none());
+            assert_eq!(
+                result["data"]["history"][0]["actions"][0]["inputs"]["label"]["value"],
+                "bytes"
+            );
+        }
+    }
+    assert!(!dir.home.path().join(".local").exists());
+
+    let config = include_str!("../examples/documents/autopilot.toml");
+    let path = "workflows/summary.toml";
+    for graph in [
+        example.replace("as = \"document\"", "as = \"missing\""),
+        example.replace("inputs.label", "inputs.document={value='a'}\ninputs.label"),
+        example.replace("input.documents", "report.report"),
+        example.replace("inputs.label", "after=['report']\ninputs.label"),
+        example.replace("inputs.label", "check=true\ninputs.label"),
+        example.replace("inputs.label", "maxRepairs=1\ninputs.label"),
+        example.replace("read.record", "read/0.record"),
+    ] {
+        dir.write(path, &graph);
+        dir.cli(&["get", "workflows"], 2);
+    }
+    dir.write(path, example);
+    dir.write(
+        "autopilot.toml",
+        &config.replace(
+            "items = { type = \"string\" }",
+            "items={type=['integer','null']}",
+        ),
+    );
+    dir.cli(&["get", "workflows"], 2);
+    for items in ["integer", "string',format='artifact"] {
+        dir.write(
+            "autopilot.toml",
+            &config.replace(
+                "items = { type = \"string\" }",
+                &format!("items={{type='{items}'}}"),
+            ),
+        );
+        dir.cli(&["get", "workflows"], 2);
+    }
+    dir.write(
+        "autopilot.toml",
+        &format!("{config}\n[operations.'call@1']\nkind='workflow'\nworkflow='summary'"),
+    );
+    let outer = "version=1\ninputs=['docs']\n[[nodes]]\nid='call'\nuses='call@1'\ninputs.documents={from='input.docs'}";
+    dir.write("workflows/outer.toml", outer);
+    for cmd in [vec!["plan"], vec!["add", "--dry-run"], vec!["simulate"]] {
+        let error = dir.cli(
+            &[
+                &cmd[..],
+                &["--workflow", "outer", "--input", r#"docs=["PRIVATE",7]"#],
+            ]
+            .concat(),
+            2,
+        );
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("summary.toml read.foreach.from[1]") && !message.contains("PRIVATE"),
+            "{message}"
+        );
+    }
+    let nested = dir.cli(
+        &["plan", "--workflow", "outer", "--input", r#"docs=["a"]"#],
+        0,
+    );
+    assert_eq!(
+        nested["data"]["nodes"]["call/read"]["foreach"]["members"],
+        json!(["call/read/0"])
+    );
+    dir.write(
+        "workflows/outer.toml",
+        &outer.replace(
+            "inputs.documents={from='input.docs'}",
+            "foreach={from='input.docs',as='documents'}",
+        ),
+    );
+    dir.cli(&["get", "workflows"], 2);
+    dir.write(
+        "workflows/outer.toml",
+        &outer.replace("input.docs", "call.report"),
+    );
+    let error = dir.cli(&["get", "workflows"], 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("plan time")
+    );
+
+    // A second reader of the pinned input array can ask a question without
+    // losing the per-file identities used at dispatch.
+    dir.write("workflows/outer.toml", "version=1\nnodes=[]");
+    let files = config.replace(
+        "items = { type = \"string\" }",
+        "items={type='string',format='artifact'}",
+    );
+    dir.write("autopilot.toml", &files);
+    dir.write(path, &example.replace("read.record", "input.documents"));
+    let hint = dir.cli(&["get", "operations", "summary@1"], 0);
+    assert!(
+        hint["data"]["example"]
+            .as_str()
+            .unwrap()
+            .contains("source.port")
+    );
+    let mut blocked = answers.clone();
+    blocked["nodes"]["report"] = json!([{"response":{"status":"blocked","message":"Proceed?"}}]);
+    dir.write("answers.json", &blocked.to_string());
+    let result = dir.cli(
+        &[
+            "simulate",
+            "--workflow",
+            "summary",
+            "--input",
+            r#"documents=["a","b","a"]"#,
+            "--answers",
+            "answers.json",
+        ],
+        3,
+    );
+    let questions = result["data"]["state"]["requests"].as_object().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(
+        questions.values().next().unwrap()["inputs"]["records"]["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // An approval inside the repeated graph forwards a common file. The
+    // declared type of its output must not degrade to an ordinary string.
+    dir.write("autopilot.toml",&format!("{files}\n[operations.'pass@1']\nkind='workflow'\nworkflow='pass'\n[operations.'approve@1']\nkind='approval'"));
+    dir.write(
+        "workflows/pass.toml",
+        r#"version=1
+inputs=["doc","label"]
+[[nodes]]
+id="consume"
+uses="read@1"
+inputs.document={from="input.doc"}
+inputs.label={from="input.label"}
+[[nodes]]
+id="P"
+uses="approve@1"
+inputs.subject={from="input.doc"}
+inputs.question={value="One shared question"}
+[outputs]
+echo={from="P.subject"}
+"#,
+    );
+    dir.write(
+        path,
+        r#"version=1
+inputs=["labels","file"]
+[[nodes]]
+id="s"
+uses="copy@1"
+inputs.document={from="input.file"}
+inputs.label={value="original"}
+[[nodes]]
+id="group"
+uses="pass@1"
+foreach={from="input.labels",as="label"}
+inputs.doc={from="s.copy"}
+[[nodes]]
+id="out"
+uses="summary@1"
+inputs.records={from="group.echo"}
+"#,
+    );
+    let forwarded = dir.cli(
+        &[
+            "plan",
+            "--workflow",
+            "summary",
+            "--input",
+            r#"labels=["x","y"]"#,
+            "--input",
+            "file=a",
+        ],
+        0,
+    );
+    assert_eq!(
+        forwarded.to_string().matches("One shared question").count(),
+        1
+    );
+
+    let dir = Sandbox::new();
+    dir.copy("scenarios/foreach");
+    let graph = include_str!("../scenarios/foreach/workflows/parallel-join.toml");
+    let path = "workflows/parallel-join.toml";
+    let config = include_str!("../scenarios/foreach/autopilot.toml");
+    dir.write(
+        "autopilot.toml",
+        &format!("{config}\n[operations.'call@1']\nkind='workflow'\nworkflow='parallel-join'"),
+    );
+    dir.write(
+        "workflows/outer.toml",
+        &format!(
+            "version=1\n[[nodes]]\nid='call'\nuses='call@1'\ninputs.documents={{value=[{}]}}",
+            "1,".repeat(65536)
+        ),
+    );
+    let error = dir.cli(&["add", "--workflow", "outer", "--dry-run"], 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("131072"),
+        "{error}"
+    );
+    dir.write("workflows/outer.toml", "version=1\nnodes=[]");
+    let gated = graph.replace(
+        "[[nodes]]\nid = \"read\"",
+        r#"[[nodes]]
+id="gate"
+uses="read@1"
+inputs.document={value=1}
+[[nodes]]
+id="read"
+after=["gate"]
+when={from="gate.text",eq="yes"}"#,
+    );
+    dir.write(path, &gated);
+    dir.write("skip.json",r#"{"format":1,"nodes":{"gate":[{"response":{"status":"completed","message":"ok","outputs":{"text":"no"}}}]}}"#);
+    let args = [
+        "simulate",
+        "--workflow",
+        "parallel-join",
+        "--input",
+        "documents=[2,3]",
+        "--answers",
+        "skip.json",
+    ];
+    let skipped = dir.cli(&args, 1);
+    let nodes = &skipped["data"]["state"]["nodes"];
+    for name in ["read", "read/0", "read/1"] {
+        assert_eq!(nodes[name]["status"], "skipped");
+    }
+    assert_eq!(nodes["C"]["status"], "failed");
+
+    // A check still needs one producer when the collection crosses both boundaries.
+    dir.write(path, &graph.replace("C.report", "read.text"));
+    dir.write(
+        "workflows/outer.toml",
+        r#"version=1
+inputs=["docs"]
+[[nodes]]
+id="call"
+uses="call@1"
+inputs.documents={from="input.docs"}
+[[nodes]]
+id="P"
+uses="approve@1"
+inputs.subject={from="call.report"}
+inputs.question={value="Proceed?"}
+[[nodes]]
+id="check"
+uses="verify@1"
+check=true
+inputs.subject={from="P.subject"}
+"#,
+    );
+    let error = dir.cli(&["get", "workflows"], 2);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("single producer"),
+        "{error}"
+    );
+
+    dir.write("workflows/outer.toml", "version=1\nnodes=[]");
+    dir.write(
+        "workflows/review.toml",
+        &include_str!("../scenarios/foreach/workflows/review.toml").replace(
+            "extract.text\" }\n\n[outputs]",
+            "input.document\" }\n\n[outputs]",
+        ),
+    );
+    dir.write(
+        "autopilot.toml",
+        &config.replace(
+            "inputs.subject = { type = \"string\" }",
+            "inputs.subject = { type = \"integer\" }",
+        ),
+    );
+    let error = dir.cli(
+        &[
+            "plan",
+            "--workflow",
+            "nested-join",
+            "--input",
+            "documents=[]",
+        ],
+        2,
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("foreach.as"),
+        "{error}"
+    );
+
+    let ordinary = Sandbox::new();
+    ordinary.write(
+        "autopilot.toml",
+        r#"version=2
+[operations."left@1"]
+kind="external"
+argv=["left"]
+inputs.docs={type="array",items={type="integer"}}
+[operations."right@1"]
+kind="external"
+argv=["right"]
+inputs.docs={type="array",items={type="string"}}
+"#,
+    );
+    ordinary.write(
+        "workflows/ordinary.toml",
+        r#"version=1
+inputs=["docs"]
+[[nodes]]
+id="x"
+uses="left@1"
+inputs.docs={from="input.docs"}
+[[nodes]]
+id="y"
+uses="right@1"
+inputs.docs={from="input.docs"}
+"#,
+    );
+    ordinary.cli(&["plan", "--workflow", "ordinary", "--input", "docs=[]"], 0);
+}
+
 fn compilation() {
+    foreach();
     opencode_settings();
     agent_settings();
     invalid_agent_settings();

@@ -136,7 +136,18 @@ pub(crate) struct Workflow {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Foreach {
+    #[schemars(regex(pattern = r"^input\.[\w-]+$"))]
+    pub from: String,
+    #[serde(rename = "as")]
+    pub item: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Node {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreach: Option<Foreach>,
     pub id: String,
     #[serde(flatten, deserialize_with = "AgentSettings::read")]
     pub settings: AgentSettings,

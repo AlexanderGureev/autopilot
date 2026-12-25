@@ -204,6 +204,120 @@ right={from="right.file"}
         assert "capture artifact file" in failed["data"]["state"]["nodes"]["left"]["reason"]
 
 
+def file_list():
+    inbox = project_for("file-list")
+    original = [b"second", b"first"]
+    for i, value in enumerate(original):
+        (inbox / str(i)).write_bytes(value)
+    shutil.copy(examples / "documents/workflows/copy.toml", project / "workflows")
+    config = (examples / "documents/autopilot.toml").read_text()
+    (project / "autopilot.toml").write_text(config + """
+[execution]
+maxParallel=2
+[operations."consume@1"]
+kind="external"
+inputs.files={type="array",items={type="string",format="artifact"}}
+outputs.text={type="string"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/;
+my $req = decode_json(<STDIN>);
+my @contents;
+for my $path (@{$req->{inputs}{files}}) {
+    open my $file, "<", $path or die $!;
+    push @contents, scalar <$file>;
+    unlink $path or die $!;
+}
+print encode_json({status=>"completed",message=>"ok",outputs=>{text=>join(",",@contents)}});
+''']
+""")
+    (project / "workflows/list.toml").write_text("""version=1
+inputs=["docs"]
+[[nodes]]
+id="read"
+uses="copy@1"
+foreach={from="input.docs",as="document"}
+inputs.label={value="copy"}
+[[nodes]]
+id="left"
+uses="consume@1"
+inputs.files={from="read.copy"}
+[[nodes]]
+id="right"
+uses="consume@1"
+inputs.files={from="read.copy"}
+[outputs]
+files={from="read.copy"}
+left={from="left.text"}
+right={from="right.text"}
+""")
+    args = ("--workflow", "list", "--input", 'docs=["inbox/0","inbox/1"]')
+    (inbox / "link").symlink_to(inbox / "0")
+    ap("add", *args[:-1], 'docs=["inbox/0","inbox/link"]', "--dry-run", code=2)
+    ap("add", *args, "--dry-run")
+    assert not ap("history")["data"]["runs"]
+    rid = ap("add", *args)["runId"]
+    for i in range(2):
+        (inbox / str(i)).write_text("changed")
+    before = ap("plan")["data"]
+    hashes = [hashlib.sha256(value).hexdigest() for value in original]
+    assert before["inputArtifacts"] == {f"J1/docs/{i}": h for i, h in enumerate(hashes)}
+    ap("add", *args, "--dry-run")
+    root = state / rid
+    saved = root / "artifacts" / hashes[1]
+    saved.write_bytes(b"damaged")
+    assert ap("run", code=1)["error"]["code"] == "storage"
+    assert not list((root / "attempts").iterdir())
+    saved.write_bytes(original[1])
+    ap("run")
+    data = ap("inspect", "J1", "--run", rid)["data"]
+    outputs = data["result"]["outputs"]
+    files = outputs["files"]
+    assert files["value"] == ["result.bin", "result.bin"]
+    assert outputs["left"]["value"] == outputs["right"]["value"] == "second,first"
+    assert [m["source"] for m in files["members"]] == ["J1/read/0.copy", "J1/read/1.copy"]
+    assert [m["artifact"] for m in files["members"]] == hashes
+    assert len({m["attemptId"] for m in files["members"]}) == 2
+    assert len(data["artifacts"]) == 2
+    for i, row in enumerate(data["artifacts"]):
+        assert row["index"] == i and row["name"] == "files" and row["sha256"] == hashes[i]
+        assert row["version"] == files["members"][i]["version"]
+        assert Path(row["path"]).read_bytes() == original[i]
+    assert not list((root / "work/J1-0").glob(".autopilot-*"))
+    discard(rid)
+    assert not root.exists() and (inbox / "0").read_text() == "changed"
+
+    # A zero-length call must not require a program at preflight.
+    config_file = project / "autopilot.toml"
+    config_file.write_text(config_file.read_text().replace("/usr/bin/perl", "absent-reader", 1))
+    empty = ap("run", "--workflow", "list", "--input", "docs=[]")
+    assert empty["data"]["state"]["result"]["outputs"]["files"]["members"] == []
+
+    # A 127-deep reply fits alone. The extra array must not break journal replay.
+    config_file.write_text(config_file.read_text() + """
+[operations."deep@1"]
+kind="external"
+inputs.depth={type="integer"}
+outputs.nested={type="array"}
+argv=["/usr/bin/perl","-MJSON::PP","-e",'''
+local $/;
+my $n = decode_json(<STDIN>)->{inputs}{depth};
+print q|{"status":"completed","message":"ok","outputs":{"nested":|, '[' x $n, '4', ']' x $n, '}}';
+''']
+""")
+    (project / "workflows/deep.toml").write_text("""version=1
+inputs=["depths"]
+[[nodes]]
+id="read"
+uses="deep@1"
+foreach={from="input.depths",as="depth"}
+[outputs]
+data={from="read.nested"}
+""")
+    deep = ap("run", "--workflow", "deep", "--input", "depths=[127]", code=1)
+    result = ap("inspect", "read", "--run", deep["runId"])["data"]["nodes"]["read"]["state"]
+    assert result["status"] == "failed" and "nesting limit" in result["reason"]
+
+
 def binary_documents():
     inbox = project_for("bytes")
     example = examples / "documents"
@@ -406,6 +520,7 @@ with tempfile.TemporaryDirectory() as tmp:
     parallel_documents(True)
     for mode in ["unstarted", "inside", "outside"]:
         failed_document(mode)
+    file_list()
     binary_documents()
     standard_directories()
     lost_repair()

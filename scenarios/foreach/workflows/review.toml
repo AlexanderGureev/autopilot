@@ -1,0 +1,17 @@
+version = 1
+inputs = ["document"]
+
+[[nodes]]
+id = "extract"
+uses = "read@1"
+maxRepairs = 1
+inputs.document = { from = "input.document" }
+
+[[nodes]]
+id = "verify"
+uses = "verify@1"
+check = true
+inputs.subject = { from = "extract.text" }
+
+[outputs]
+text = { from = "extract.text" }

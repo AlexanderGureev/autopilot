@@ -131,7 +131,7 @@ pub(super) fn parse(text: &str, plan: &Plan) -> Result<Answers, Message> {
             .get(id)
             .ok_or_else(|| format!("unknown node {id:?}"))?;
         let op = &plan.definitions[&node.uses].operation;
-        if !op.is_program() && !matches!(op, Operation::Approval) {
+        if plan.is_call(id) || !op.is_program() && !matches!(op, Operation::Approval) {
             return Err(format!("{id}: expected a program or approval node").into());
         }
 

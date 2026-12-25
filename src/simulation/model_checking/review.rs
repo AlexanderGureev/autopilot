@@ -964,7 +964,16 @@ fn check_repair(
 
 // Keep an independent approval open through the entire race, including replay.
 fn invalidation(run: &str) -> Result<(), Message> {
-    let mut root = begin(&Session::new(agents::early_plan()?), run)?;
+    for plan in [agents::early_list_plan()?, agents::early_plan()?] {
+        early(run, plan)?;
+    }
+    Ok(())
+}
+
+fn early(run: &str, plan: crate::app::Plan) -> Result<(), Message> {
+    let list = plan.nodes["E"].foreach.is_some();
+    let reader = if list { "E/0" } else { "E" };
+    let mut root = begin(&Session::new(plan), run)?;
     for (id, next) in [("A", &["Z"][..]), ("I", &[]), ("Z", &["C"])] {
         let a = admit(&mut root, run, id)?;
         root = append(&root, run, &completed(&a, "text", "same"), next)?;
@@ -984,12 +993,37 @@ fn invalidation(run: &str) -> Result<(), Message> {
     };
     let refusal = verdict(&d, false);
     let approved = append(&root, run, &approve, &[])?;
-    let reserved = append(&approved, run, &Event::Wake, &["E"])?;
+    let reserved = append(&approved, run, &Event::Wake, &[reader])?;
     let old = reserved.state.reservation().ok_or("missing E")?;
+    if list
+        && (old.inputs["item"].value != "one"
+            || old.inputs["document"] != reserved.state.material(&reserved.plan, "P.subject")?
+            || reserved.state.status("E/1") != Some(&Status::Waiting))
+    {
+        return Err("expected just the first of two readers with P.subject".into());
+    }
     let late = Event::Admit {
         attempt_id: old.attempt_id.clone(),
         site: site(&root.plan, old),
     };
+    if list {
+        let mut joined = reserved.clone();
+        for (id, next) in [("E/0", "E/1"), ("E/1", "F")] {
+            let member = admit(&mut joined, run, id)?;
+            joined = append(&joined, run, &completed(&member, "out", id), &[next])?;
+        }
+        let report = joined.state.reservation().ok_or("expected report")?;
+        let dispatch = Event::Admit {
+            attempt_id: report.attempt_id.clone(),
+            site: site(&joined.plan, report),
+        };
+        let (_, returned) = probe(&joined, run, &refusal)?;
+        if returned.state.material(&returned.plan, "E.out").is_ok()
+            || probe(&returned, run, &dispatch)?.0 != Rejected
+        {
+            return Err("admission based on a withdrawn collection".into());
+        }
+    }
     let common = [
         ("D-", refusal.clone()),
         ("yes", approve.clone()),
@@ -1068,8 +1102,8 @@ fn invalidation(run: &str) -> Result<(), Message> {
                         || s.history[i..]
                             .iter()
                             .flat_map(starts)
-                            .any(|a| a.node_id == "E")
-                        || s.state.latest("E").is_some()
+                            .any(|a| a.node_id == reader || a.node_id == "E/1")
+                        || s.state.latest(reader).is_some()
                             && s.state.withdrawn(&old.attempt_id) == admitted
                         || s.step("P").questions.len() != 1
                         || s.state.author_repairs("A") != 0
@@ -1149,7 +1183,7 @@ fn invalidation(run: &str) -> Result<(), Message> {
             let work: Vec<_> = b.history[offset..].iter().flat_map(starts).collect();
             if work.len() != usize::from(issued)
                 || work.iter().any(|a| {
-                    a.node_id != "E" || a.attempt_id == old.attempt_id || a.inputs != old.inputs
+                    a.node_id != reader || a.attempt_id == old.attempt_id || a.inputs != old.inputs
                 })
                 || b.show(&other).is_none()
                 || *event == late && effect != Rejected
@@ -1160,6 +1194,6 @@ fn invalidation(run: &str) -> Result<(), Message> {
         },
     )?;
     let mut issued = examples.finish(run)?;
-    admit(&mut issued, run, "E")?;
+    admit(&mut issued, run, reader)?;
     Ok(())
 }

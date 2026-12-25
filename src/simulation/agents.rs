@@ -442,6 +442,26 @@ fn recheck_rounds() -> Result<(), Message> {
 const EARLY_PROJECT: &str = include_str!("../../scenarios/approval/autopilot.toml");
 const EARLY: &str = include_str!("../../scenarios/approval/workflows/early.toml");
 
+pub(super) fn early_list_plan() -> Result<Plan, Message> {
+    let project = format!(
+        "{EARLY_PROJECT}\ninputs.item = {{ type = 'string' }}\n[operations.'collect@1']\nkind='external'\nargv=['collect']\ninputs.records={{type='array'}}"
+    );
+    let graph = EARLY
+        .replace("version = 1", "version = 1\ninputs=['items']")
+        .replace(
+            "inputs.document =",
+            "foreach = { from = 'input.items', as = 'item' }\ninputs.document =",
+        )
+        + "\n[[nodes]]\nid='F'\nuses='collect@1'\ninputs.records={from='E.out'}";
+    Catalog::read(&project, &Map::from([("early".into(), graph)]))?
+        .plan(
+            "/simulation".into(),
+            "early",
+            &[r#"items=["one","two"]"#.into()],
+        )
+        .map_err(Message::from)
+}
+
 pub(super) fn early_plan() -> Result<Plan, Message> {
     early_graph(EARLY_PROJECT, EARLY, Map::new())
 }
@@ -4186,4 +4206,137 @@ fn result_before_release(missing: bool) -> Result<(), Message> {
     finish(&mut s, "right", json!({"notes":"other"}))?;
     require!(action(&s, AUTHOR)?.inputs["left"].value == "saved");
     s.replay()
+}
+
+pub(super) fn list_plan(workflow: &str, count: usize) -> Result<Plan, Message> {
+    let workflows = Map::from([
+        (
+            "parallel-join".into(),
+            include_str!("../../scenarios/foreach/workflows/parallel-join.toml").into(),
+        ),
+        (
+            "nested-join".into(),
+            include_str!("../../scenarios/foreach/workflows/nested-join.toml").into(),
+        ),
+        (
+            "review".into(),
+            include_str!("../../scenarios/foreach/workflows/review.toml").into(),
+        ),
+    ]);
+    let items = json!((0..count).collect::<Vec<_>>());
+    Catalog::read(
+        include_str!("../../scenarios/foreach/autopilot.toml"),
+        &workflows,
+    )?
+    .plan(
+        "/simulation".into(),
+        workflow,
+        &[format!("documents={items}")],
+    )
+    .map_err(Message::from)
+}
+
+pub(super) fn list_join(workflow: &str, count: usize) -> Result<(), Message> {
+    let nested = workflow == "nested-join";
+    let mut s = Session::new(list_plan(workflow, count)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    for i in (0..count).rev() {
+        let member = format!("read/{i}");
+        let id = if nested {
+            format!("{member}/extract")
+        } else {
+            member.clone()
+        };
+        require!(action(&s, &id)?.inputs["document"].value == i);
+        if !nested && i == 6 {
+            respond(
+                &mut s,
+                &id,
+                Outcome::Failed {
+                    message: "document seven".into(),
+                },
+            )?;
+        } else {
+            finish(&mut s, &id, json!({"text":i.to_string()}))?;
+            if nested {
+                let check = format!("{member}/verify");
+                if i == 0 {
+                    finish(&mut s, &check, json!({"accepted":false}))?;
+                    require!(
+                        s.state.material(&s.plan, "read.text").is_err()
+                            && s.state.requests().is_empty()
+                    );
+                    finish(&mut s, &id, json!({"text":"0"}))?;
+                }
+                finish(&mut s, &check, json!({"accepted":true}))?;
+            }
+        }
+        require!(s.state.latest("C").is_none());
+    }
+    restart(&mut s)?;
+    if !nested {
+        require!(s.exit_code() == 1 && s.state.material(&s.plan, "read.text").is_err());
+        resume(&mut s)?;
+        require!(s.state.requests().len() == 1 && s.state.running().next().is_none());
+        decide(&mut s, "read/6", Answer::Approve)?;
+        resume(&mut s)?;
+        require!(s.state.running().count() == 1 && s.state.latest("C").is_none());
+        finish(&mut s, "read/6", json!({"text":"6"}))?;
+    }
+    restart(&mut s)?;
+    let group = s.state.material(&s.plan, "read.text")?;
+    let members = &group.collection.as_ref().ok_or("missing members")?.members;
+    require!(members.len() == count && group.attempt_id.is_none() && group.version > 0);
+    require!(group.value == json!((0..count).map(|i| i.to_string()).collect::<Vec<_>>()));
+    for (i, m) in members.iter().enumerate() {
+        let id = if nested {
+            format!("read/{i}/extract")
+        } else {
+            format!("read/{i}")
+        };
+        let attempts = s
+            .history
+            .iter()
+            .flat_map(|r| &r.actions)
+            .filter(|a| matches!(a,crate::app::Intent::Start(a) if a.node_id==id))
+            .count();
+        require!(attempts == 1 + usize::from(if nested { i == 0 } else { i == 6 }));
+        let output = super::accepted(&s, s.state.latest(&id).ok_or("missing read")?, "text")?;
+        require!(
+            m.source == output.source
+                && m.version == output.version
+                && m.attempt_id == output.attempt_id
+        );
+    }
+    if nested {
+        let q = s
+            .state
+            .requests()
+            .values()
+            .next()
+            .ok_or("no collection approval")?;
+        require!(q.inputs["subject"] == group && q.node_id == "P");
+        decide(&mut s, "P", Answer::Approve)?;
+        restart(&mut s)?;
+        require!(s.state.material(&s.plan, "P.subject")? == group);
+        send(&mut s, Event::Wake)?;
+    }
+    require!(action(&s, "C")?.inputs["records"] == group);
+    finish(&mut s, "C", json!({"report":"ready"}))?;
+    restart(&mut s)?;
+    require!(
+        s.exit_code() == 0
+            && s.history
+                .iter()
+                .flat_map(|r| &r.actions)
+                .filter(|a| matches!(a,crate::app::Intent::Start(a) if a.node_id=="C"))
+                .count()
+                == 1
+    );
+    Ok(())
 }

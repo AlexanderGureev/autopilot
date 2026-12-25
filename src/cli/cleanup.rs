@@ -65,7 +65,7 @@ pub(crate) fn render(locale: &Locale, data: &Removal, preview: bool) -> String {
         if preview {
             let files = &row.artifacts;
             for file in files {
-                let name = format!("{}.{}", file.job_id, file.name);
+                let name = format!("{}.{}", file.job_id, file.label());
                 let lost = tr!(locale, "Result {name} will be lost", name);
                 writeln!(text, "{lost}  v{}  SHA-256 {}", file.version, file.sha256).unwrap();
             }

@@ -582,6 +582,7 @@
 "a possible integration fix (Resolve)" = "возможное исправление интеграции (Resolve)"
 "Automatic retries" = "Автоповторы"
 "Git phases" = "Фазы Git"
+"Collect outputs in list order after every member succeeds." = "Собрать выходы в порядке списка после успеха всех элементов."
 "for each start of a program" = "на каждый запуск программы"
 "Limit" = "Лимит"
 "Call {id}" = "Вызов {id}"

@@ -19,3 +19,16 @@ my $data = $request->{inputs};
 copy($data->{document}, "$request->{artifactDir}/result.bin") or die $!;
 print encode_json({status=>"completed", message=>$data->{label}, outputs=>{copy=>"result.bin"}});
 ''']
+
+[operations."read@1"]
+kind = "external"
+inputs.document = { type = "string", format = "artifact" }
+inputs.label = { type = "string" }
+outputs.record = { type = "string" }
+argv = ["/usr/bin/perl", "bin/summary", "read"]
+
+[operations."summary@1"]
+kind = "external"
+inputs.records = { type = "array", items = { type = "string" } }
+outputs.report = { type = "string" }
+argv = ["/usr/bin/perl", "bin/summary", "report"]

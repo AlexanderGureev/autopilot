@@ -207,6 +207,14 @@ fn graph(name: &str, workflow: &str, seed: u64) -> Result<(Simulation, Session),
 }
 
 fn simulate(name: &str, workflow: &str, seed: u64) -> Result<Session, Message> {
+    match name {
+        "parallel-join" => agents::list_join(workflow, 20)?,
+        "nested-join" => {
+            agents::list_join(workflow, 0)?;
+            agents::list_join(workflow, 2)?;
+        }
+        _ => {}
+    }
     let (mut simulation, mut session) = graph(name, workflow, seed)?;
     let result = simulation
         .begin(&mut session)

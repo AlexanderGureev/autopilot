@@ -1,0 +1,28 @@
+version = 2
+[execution]
+maxParallel = 20
+
+[operations."read@1"]
+kind = "external"
+argv = ["read-document"]
+inputs.document = { type = "integer", minimum = 0 }
+outputs.text = { type = "string" }
+
+[operations."verify@1"]
+kind = "external"
+argv = ["verify"]
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."review@1"]
+kind = "workflow"
+workflow = "review"
+
+[operations."approve@1"]
+kind = "approval"
+
+[operations."report@1"]
+kind = "external"
+argv = ["report"]
+inputs.records = { type = "array", items = { type = "string" } }
+outputs.report = { type = "string" }

@@ -101,7 +101,7 @@ The generation of J3 changes, its workflow and its dependency on J1 stay. Copy t
 
 [documents]
 purpose = "Files from inbox and a saved output document, without Git or models"
-instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. The program reads its input copy relative to workspace, writes result.bin under artifactDir and returns the name result.bin. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean."
+instructions = "Save the files with their paths. You need /usr/bin/perl with JSON::PP and File::Copy. Check ap available and the preview, then run ap add --all and ap run. The program reads its input copy relative to workspace, writes result.bin under artifactDir and returns the name result.bin. ap inspect J1 shows the path to the accepted file and its SHA-256. Copy the result before clean. For one report from a list, run ap plan --workflow summary --input 'documents=[\"inbox/sample.txt\"]'. See the summary example in ap get simulate --json for three entries."
 
 [issues]
 purpose = "Assignments from a program that reads a tracker, without files in between"

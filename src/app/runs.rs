@@ -242,14 +242,20 @@ impl super::Catalog {
         check: impl Fn(&str, &super::AgentSettings) -> Result<(), String>,
     ) -> Result<(), String> {
         for (id, step) in &plan.nodes {
-            if step.internal_to.is_some() {
+            if step.internal_to.is_some() || step.foreach.is_some() {
                 continue;
             }
             let Some((uses, executor)) = self.agent(&step.uses) else {
                 continue;
             };
             if let Err(e) = check(executor, &step.settings) {
-                let workflow = step
+                let declaration = step
+                    .parent
+                    .as_ref()
+                    .map(|p| &plan.nodes[p])
+                    .filter(|p| p.foreach.is_some())
+                    .unwrap_or(step);
+                let workflow = declaration
                     .parent
                     .as_ref()
                     .and_then(|parent| {
@@ -259,7 +265,14 @@ impl super::Catalog {
                         }
                     })
                     .unwrap_or(&plan.workflow);
-                let node = id.rsplit('/').next().unwrap();
+                let node = if declaration.foreach.is_some() {
+                    step.parent.as_deref().unwrap()
+                } else {
+                    id
+                }
+                .rsplit('/')
+                .next()
+                .unwrap();
                 let inherited = self.graphs[workflow].source.nodes.iter().any(|n| {
                     n.id == node && n.settings.effort.is_none() && step.settings.effort.is_some()
                 });
@@ -334,7 +347,7 @@ pub(crate) fn preflight(
 ) -> Result<(), String> {
     let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
     let mut checked = super::Names::new();
-    for id in plan.nodes.keys() {
+    for id in plan.nodes.keys().filter(|id| !plan.is_call(id)) {
         let route = plan.queue.as_ref().and_then(|q| q.routes.get(id));
         let phases = route
             .into_iter()
@@ -384,6 +397,7 @@ impl PreparedTools {
             Phase::PrepareBase => {
                 for (id, node) in &plan.nodes {
                     if plan.job(id) == job
+                        && !plan.is_call(id)
                         && queue
                             .chains
                             .get(job)

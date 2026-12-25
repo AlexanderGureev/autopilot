@@ -1,0 +1,16 @@
+use strict;
+use warnings;
+use JSON::PP;
+
+local $/;
+my $inputs = decode_json(<STDIN>)->{inputs};
+my $outputs;
+if ($ARGV[0] eq "read") {
+    open my $file, "<", $inputs->{document} or die $!;
+    my $text = <$file> // "";
+    die "Reader unavailable" if $text eq "7\n" && -e "offline";
+    $outputs = {record => "$inputs->{label}: " . length($text)};
+} else {
+    $outputs = {report => join(", ", @{$inputs->{records}})};
+}
+print encode_json({status => "completed", message => "OK", outputs => $outputs});
