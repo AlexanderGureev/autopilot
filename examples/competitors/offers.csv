@@ -1,0 +1,5 @@
+topic,name,team_usd,seat_usd,included
+cli,cli-alpha,0,12,0
+cli,cli-beta,39,3,0
+cli,cli-gamma,49,0,5
+design,design-studio,20,0,5

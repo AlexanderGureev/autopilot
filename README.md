@@ -24,7 +24,7 @@ ap demo
 
 `ap demo` opens the gallery from any directory. Press `Enter` for `feature` or use the down arrow to try `issues`. In the first demo a [script](examples/feature/bin/agent) plays the author and two reviewers. In the second, two workers check five tickets from a local Jira stand-in. Both demos run offline without models or API keys.
 
-Press `p` in the gallery to prepare a training project and queue for a plan preview. During a run, `q` returns to the list and leaves work in the background. Reopen it with `Enter`, `ap demo feature` or `ap demo issues`. Once it finishes, `Enter` repeats the demo and `h` opens history and results. Press `f` in a result to view the files or `i` for their paths.
+Press `p` in the gallery to preview the plan. This saves a training project and adds tasks for queue demos. During a run, `q` returns to the list and leaves work in the background. Reopen it with `Enter`, `ap demo feature` or `ap demo issues`. Once it finishes, `Enter` repeats the demo and `h` opens history and results. Press `f` in a result to view the files or `i` for their paths.
 
 If the name `ap` is taken, write `autopilot`. [Requirements and a stricter installation](docs/guide.md#installation-and-first-run).
 

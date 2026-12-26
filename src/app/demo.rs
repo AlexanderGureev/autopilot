@@ -1,7 +1,7 @@
-//! Built-in projects and the subset that can run unattended offline.
+//! Built-in projects and the subset that can run offline.
 mod catalog;
 mod files;
-use catalog::{Add, Demo, Inputs};
+use catalog::{Add, Inputs, Start};
 pub(crate) use catalog::{EXAMPLES, Example};
 
 use super::{
@@ -60,39 +60,51 @@ impl Example {
         format!("autopilot-{}", self.name)
     }
 
+    pub fn preview(&self) -> String {
+        self.preview
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.requirements().command(self.name, "plan"))
+    }
+
     // In a fresh copy the queue assigns J1, J2, ... . A live import uses
     // the IDs returned by add, even for the very first dependency.
     pub fn commands(&self) -> Option<String> {
         let demo = self.demo.as_ref()?;
         let mut lines = Vec::new();
-        let mut jobs = Vec::new();
-        for add in demo.queue {
-            let ids: Vec<_> = jobs
-                .iter()
-                .map(|(k, id): &(&str, String)| (*k, id.as_str()))
-                .collect();
-            lines.push(format!(
-                "ap {}",
-                add.args(&ids).expect("catalog order").join(" ")
-            ));
-            for &key in add.keys() {
-                jobs.push((key, format!("J{}", jobs.len() + 1)));
+        if let Start::Queue(_, adds) = demo.start {
+            let mut jobs = Vec::new();
+            for add in adds {
+                let ids: Vec<_> = jobs
+                    .iter()
+                    .map(|(k, id): &(&str, String)| (*k, id.as_str()))
+                    .collect();
+                lines.push(format!(
+                    "ap {}",
+                    add.args(&ids).expect("catalog order").join(" ")
+                ));
+                for &key in add.keys() {
+                    jobs.push((key, format!("J{}", jobs.len() + 1)));
+                }
             }
         }
-        lines.extend(["ap plan".into(), "ap run".into()]);
+        let requirements = self.requirements();
+        for command in ["plan", "run"] {
+            lines.push(requirements.command(self.name, command));
+        }
         Some(lines.join("\n"))
     }
 }
 
-pub(crate) enum Io {
+pub(crate) enum Io<'a> {
     Capture,
-    Terminal { transfer: bool },
-    Replace,
+    SavedReport,
+    Terminal,
+    Start(Option<&'a mut dyn FnMut() -> bool>),
 }
 
-impl Io {
+impl Io<'_> {
     pub fn transfer(&self) -> bool {
-        matches!(self, Self::Replace | Self::Terminal { transfer: true })
+        matches!(self, Self::SavedReport | Self::Start(_))
     }
 }
 
@@ -105,7 +117,7 @@ pub(crate) trait Host {
         root: &Path,
         owner: Option<&Entry>,
         args: &[&str],
-        io: Io,
+        io: Io<'_>,
     ) -> Result<(u8, String), Error>;
 }
 
@@ -126,7 +138,7 @@ pub(crate) struct Status {
     pub jobs: Vec<Job>,
     #[serde(skip)]
     pub requirements: Requirements,
-    revision: usize,
+    revision: Option<usize>,
     cursor: usize,
 }
 
@@ -155,7 +167,7 @@ pub(crate) enum Choice<'a> {
     Batch { json: bool },
     Open(Option<&'a Entry>),
     Plan,
-    Confirm(&'a Entry),
+    Confirm(Option<&'a Entry>),
 }
 
 #[derive(Default)]
@@ -178,7 +190,7 @@ pub(crate) enum PlanAction {
 
 pub(crate) enum Action {
     Plan {
-        entry: Entry,
+        entry: Option<Entry>,
         text: String,
         plan: Value,
         action: PlanAction,
@@ -186,12 +198,12 @@ pub(crate) enum Action {
     },
     Incomplete(Entry, Status),
     Result(Entry),
-    Launch(Entry, Command),
+    Detached,
+    Forwarded(u8),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
-    Start,
     Watch,
     Resume,
     Cancel,
@@ -259,10 +271,16 @@ impl<'a> Gallery<'a> {
 
     pub fn history(&self, example: &Example) -> Result<Vec<Entry>, Error> {
         let base = directory(example)?;
+        let start = &example.demo.as_ref().expect("selected demo").start;
         let mut entries = self.host.catalog_entries()?;
         entries.retain(|entry| {
             let a = &entry.address;
-            matches!(a.scope, Scope::Local) && project(&base, &a.build) == Path::new(&a.workspace)
+            project(&base, &a.build) == Path::new(&a.workspace)
+                && match (start, &a.scope) {
+                    (Start::Queue(..), Scope::Local) => true,
+                    (Start::Direct(_), Scope::Direct(name)) => name == example.name,
+                    _ => false,
+                }
         });
         Ok(entries)
     }
@@ -319,13 +337,8 @@ impl<'a> Gallery<'a> {
         Ok(status)
     }
 
-    fn text(&self, entry: &Entry, args: &[&str]) -> Result<String, Error> {
-        let (code, text) = self.host.invoke(
-            Path::new(&entry.address.workspace),
-            Some(entry),
-            args,
-            Io::Capture,
-        )?;
+    fn text(&self, root: &Path, entry: Option<&Entry>, args: &[&str]) -> Result<String, Error> {
+        let (code, text) = self.host.invoke(root, entry, args, Io::Capture)?;
         if code != 0 {
             return Err(Error::Request(text.into()));
         }
@@ -356,7 +369,8 @@ impl<'a> Gallery<'a> {
         lock.lock().map_err(Error::io)?;
         let current = self.current(example)?;
         let previous = match choice {
-            Choice::Confirm(e) | Choice::Open(Some(e)) => Some(e),
+            Choice::Confirm(None) if current.is_some() => return Err(changed()),
+            Choice::Confirm(e) | Choice::Open(e @ Some(_)) => e,
             _ => seen.as_ref(),
         };
         if let Some(entry) = &current {
@@ -380,11 +394,20 @@ impl<'a> Gallery<'a> {
             return Err(changed());
         }
 
-        let mut entry = if let Some(entry) = current.filter(|e| !e.closed) {
-            entry
+        let mut entry = if let Some(entry) = current.as_ref().filter(|e| !e.closed) {
+            entry.clone()
         } else {
             let root = project(&base, &self.build);
-            self.prepare(example, demo, &root, run_id)?
+            match &demo.start {
+                Start::Queue(_, adds) => self.prepare_queue(example, adds, &root, run_id)?,
+                Start::Direct(_) => {
+                    self.prepare_project(example, &root)?;
+                    if matches!(choice, Choice::Plan) {
+                        return self.direct_plan(example, &root, current, &example.requirements());
+                    }
+                    return self.launch(example, &root, current.as_ref(), choice, lock);
+                }
+            }
         };
         let root = Path::new(&entry.address.workspace);
         let status = self.status(example, &entry)?;
@@ -393,28 +416,37 @@ impl<'a> Gallery<'a> {
             entry.closed = true;
             return Ok(Action::Result(entry));
         }
+        if matches!(entry.address.scope, Scope::Direct(_)) && matches!(choice, Choice::Plan) {
+            self.check_direct(example, &entry, &status.requirements)?;
+            return self.direct_plan(example, root, Some(entry.clone()), &status.requirements);
+        }
         let queued = status.state == RunState::Queued;
         if !queued && !matches!(choice, Choice::Plan) {
             return Ok(if status.live {
-                Action::Launch(entry, Command::Watch)
+                drop(lock);
+                if self.execute(example, &entry, Command::Watch)? == 0 {
+                    Action::Detached
+                } else {
+                    Action::Result(entry)
+                }
             } else {
                 Action::Result(entry)
             });
         }
 
         let plan = self.checked_plan(example, &entry)?;
-        if plan["queue"]["revision"] != status.revision {
+        if plan["queue"]["revision"] != status.revision.ok_or_else(changed)? {
             return Err(changed());
         }
         let stale =
             previous.is_some_and(|e| e.address == entry.address && e.version != entry.version);
         if matches!(choice, Choice::Plan) || stale {
-            let text = self.text(&entry, &["plan"])?;
+            let text = self.text(root, Some(&entry), &["plan"])?;
             if queued && self.current(example)?.as_ref() != Some(&entry) {
                 return Err(changed());
             }
             return Ok(Action::Plan {
-                entry,
+                entry: Some(entry),
                 text,
                 plan,
                 action: if !queued {
@@ -433,37 +465,142 @@ impl<'a> Gallery<'a> {
         if seen.is_some_and(|e| !e.closed) {
             status.requirements.check_tools(example.name, root)?;
         }
+        self.launch(example, root, Some(&entry), choice, lock)
+    }
+
+    // With a Saved destination the ordinary run command can only report
+    // this exact open run. Its owner compares the freshly compiled plan
+    // (including inputs) with the pinned one before returning a report.
+    fn check_direct(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        requirements: &Requirements,
+    ) -> Result<(), Error> {
+        self.originals(example, entry)?;
+        let a = &entry.address;
+        let mut args = requirements.args(example.name, "run");
+        args.push("--json");
+        let (code, text) =
+            self.host
+                .invoke(Path::new(&a.workspace), Some(entry), &args, Io::SavedReport)?;
+        let reply: Value = serde_json::from_str(&text).map_err(|_| bad_reply(text.trim()))?;
+        // A waiting or failed run also returns a report with a nonzero code.
+        if reply.get("error").is_some() {
+            return Err(failure(code, &reply));
+        }
+        if reply["runId"] != a.id || reply["data"]["status"]["runId"] != a.id {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn direct_plan(
+        &self,
+        example: &Example,
+        root: &Path,
+        previous: Option<Entry>,
+        requirements: &Requirements,
+    ) -> Result<Action, Error> {
+        let owner = previous.as_ref().filter(|e| !e.closed);
+        let action = if owner.is_some() {
+            PlanAction::ReadOnly
+        } else {
+            PlanAction::Start
+        };
+        let args = requirements.args(example.name, "plan");
+        let mut reply = self.json(root, owner, &args)?;
+        let text = self.text(root, owner, &args)?;
+        Ok(Action::Plan {
+            entry: previous,
+            text,
+            plan: reply["data"].take(),
+            action,
+            changed: false,
+        })
+    }
+
+    fn launch(
+        &self,
+        example: &Example,
+        root: &Path,
+        previous: Option<&Entry>,
+        choice: Choice<'_>,
+        lock: File,
+    ) -> Result<Action, Error> {
         if (self.interrupted)() {
             return Err(Error::Interrupted);
         }
-        if let Choice::Batch { json } = choice {
-            let args = if json {
-                &["run", "--json"][..]
-            } else {
-                &["run"][..]
-            };
-            // exec closes the preparation lock. The saved destination binds
-            // the exact ID and cursor before the ordinary driver can start.
-            self.host.invoke(root, Some(&entry), args, Io::Replace)?;
-            unreachable!("successful exec replaces this process");
+        let requirements = example.requirements();
+        let mut args = requirements.args(example.name, "run");
+        if matches!(choice, Choice::Batch { json: true }) {
+            args.push("--json");
         }
-        Ok(Action::Launch(entry, Command::Start))
+
+        // An imported queue already has its destination. For a direct run
+        // serialize starts across builds until the new ID appears or the
+        // client exits. Never hold the name lock for an owner's answer.
+        let owner = previous.filter(|e| !e.closed);
+        let mut lock = owner.is_none().then_some(lock);
+        let mut selected = owner.map(|e| Ok(e.address.clone()));
+        let mut published = || {
+            selected = match self.current(example) {
+                Ok(Some(e))
+                    if Path::new(&e.address.workspace) == root
+                        && previous.is_none_or(|p| p.address != e.address) =>
+                {
+                    Some(Ok(e.address))
+                }
+                Ok(_) => return false,
+                Err(error) => Some(Err(error)),
+            };
+            lock.take();
+            true
+        };
+        let observe = if owner.is_none() {
+            Some(&mut published as &mut dyn FnMut() -> bool)
+        } else {
+            None
+        };
+        let (code, _) = self.host.invoke(root, owner, &args, Io::Start(observe))?;
+        if matches!(choice, Choice::Batch { .. }) {
+            return Ok(Action::Forwarded(code));
+        }
+        let address = selected.transpose()?.ok_or_else(|| {
+            Error::Runtime(msg!(
+                "The client exited with code {code} before creating a run in {path}.",
+                code,
+                path = root.display()
+            ))
+        })?;
+        let entry = self
+            .history(example)?
+            .into_iter()
+            .find(|e| e.address == address)
+            .ok_or_else(changed)?;
+        Ok(if entry.closed || code != 0 {
+            Action::Result(entry)
+        } else {
+            Action::Detached
+        })
     }
 
     pub fn execute(&self, example: &Example, entry: &Entry, action: Command) -> Result<u8, Error> {
         let root = Path::new(&entry.address.workspace);
         let id = entry.address.id.as_str();
-        let transfer = matches!(action, Command::Start);
         if matches!(action, Command::Cancel | Command::Resume)
             && self.current(example)?.as_ref() != Some(entry)
         {
             return Err(changed());
         }
         if !entry.closed && matches!(action, Command::Watch | Command::Resume) {
-            self.checked_plan(example, entry)?;
+            if matches!(entry.address.scope, Scope::Direct(_)) {
+                self.check_direct(example, entry, &self.requirements(example, entry)?)?;
+            } else {
+                self.checked_plan(example, entry)?;
+            }
         }
         let args = match action {
-            Command::Start => vec!["run"],
             Command::Watch => vec!["watch", "--run", id],
             Command::Resume => {
                 self.requirements(example, entry)?
@@ -473,27 +610,37 @@ impl<'a> Gallery<'a> {
             Command::Cancel => vec!["cancel", "--run", id],
             Command::Clean => vec!["clean", "--run", id],
         };
-        let (code, _) = self
-            .host
-            .invoke(root, Some(entry), &args, Io::Terminal { transfer })?;
+        let (code, _) = self.host.invoke(root, Some(entry), &args, Io::Terminal)?;
         Ok(code)
     }
 
     pub fn summary(&self, entry: &Entry) -> Result<String, Error> {
-        self.text(entry, &["status", "--run", &entry.address.id])
+        self.text(
+            Path::new(&entry.address.workspace),
+            Some(entry),
+            &["status", "--run", &entry.address.id],
+        )
     }
 
     pub fn cleanup_preview(&self, entry: &Entry) -> Result<String, Error> {
-        self.text(entry, &["clean", "--run", &entry.address.id, "--dry-run"])
+        self.text(
+            Path::new(&entry.address.workspace),
+            Some(entry),
+            &["clean", "--run", &entry.address.id, "--dry-run"],
+        )
     }
 }
 
-// The public facts needed to recognize a prepared queue after an update.
+// Public facts used to inspect an open demo after an update.
 // Import commands stay private to the build that prepared it.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Requirements {
     pub seconds: u32,
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub approval: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
     jobs: Vec<Expected>,
 }
 
@@ -541,27 +688,35 @@ impl Example {
 
     pub fn requirements(&self) -> Requirements {
         let demo = self.demo.as_ref().expect("selected demo");
-        let originals = self.revisions(&demo.inputs);
-        let revisions = &originals;
-        let jobs = demo
-            .queue
-            .iter()
-            .flat_map(|add| {
-                add.keys().iter().map(move |&key| Expected {
-                    key: key.into(),
-                    revision: revisions[key].clone(),
-                    after: match add {
-                        Add::After(_, parent) => Some((*parent).into()),
-                        _ => None,
-                    },
-                })
-            })
-            .collect();
-        Requirements {
+        let mut requirements = Requirements {
             seconds: demo.seconds,
             tools: demo.tools.iter().map(|s| (*s).into()).collect(),
-            jobs,
+            approval: demo.approval,
+            ..Requirements::default()
+        };
+        match demo.start {
+            Start::Direct(inputs) => {
+                requirements.inputs = Some(inputs.iter().map(|s| (*s).into()).collect())
+            }
+            Start::Queue(ref inputs, adds) => {
+                let originals = self.revisions(inputs);
+                let revisions = &originals;
+                requirements.jobs = adds
+                    .iter()
+                    .flat_map(|add| {
+                        add.keys().iter().map(move |&key| Expected {
+                            key: key.into(),
+                            revision: revisions[key].clone(),
+                            after: match add {
+                                Add::After(_, parent) => Some((*parent).into()),
+                                _ => None,
+                            },
+                        })
+                    })
+                    .collect();
+            }
         }
+        requirements
     }
 }
 
@@ -572,6 +727,22 @@ impl Status {
 }
 
 impl Requirements {
+    fn args<'a>(&'a self, name: &'a str, command: &'a str) -> Vec<&'a str> {
+        let mut args = vec![command];
+        if let Some(inputs) = &self.inputs {
+            args.extend(["--workflow", name]);
+            for input in inputs {
+                args.extend(["--input", input]);
+            }
+        }
+        args
+    }
+
+    fn command(&self, name: &str, command: &str) -> String {
+        let args = self.args(name, command);
+        format!("ap {}", shlex::try_join(args).expect("catalog arguments"))
+    }
+
     fn complete(&self, jobs: &[Job]) -> bool {
         let has_key = |job: &Job, key: &str| job.source.as_ref().is_some_and(|s| s.key == key);
         self.jobs.len() == jobs.len()

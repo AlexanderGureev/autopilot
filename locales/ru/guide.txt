@@ -53,6 +53,11 @@ data.uses перечисляет операции, вызывающие сам �
   ap demo
   ap demo feature
   ap demo issues
+  ap demo competitors
+  ap demo newsroom
+  ap demo invoices
+  ap get examples invoices
+  ap get examples newsroom
   ap get examples feature
 Разработка с ручным и файловым входом, коммит без модели
   ap get examples developer

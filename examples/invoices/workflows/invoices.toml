@@ -1,0 +1,28 @@
+version = 1
+inputs = ["invoice", "name"]
+outputs.report = { from = "export.report" }
+outputs.summary = { from = "export.summary" }
+
+[[nodes]]
+id = "prepare"
+uses = "prepare@1"
+inputs.invoice = { from = "input.invoice" }
+
+[[nodes]]
+id = "reconcile"
+uses = "reconcile@1"
+inputs.ready = { from = "prepare.ready" }
+inputs.name = { from = "input.name" }
+
+[[nodes]]
+id = "flag"
+uses = "flag@1"
+when = { from = "reconcile.mismatch", eq = true }
+inputs.finding = { from = "reconcile.finding" }
+
+[[nodes]]
+id = "export"
+uses = "export@1"
+after = ["flag"]
+inputs.finding = { from = "reconcile.finding" }
+inputs.name = { from = "input.name" }

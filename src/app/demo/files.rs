@@ -1,5 +1,5 @@
 use super::{
-    Artifact, Demo, Error, Example, Gallery, Job, Outputs, Status, bad_reply, changed, materials,
+    Add, Artifact, Error, Example, Gallery, Job, Outputs, Status, bad_reply, changed, materials,
     occupied,
 };
 use crate::app::Sources;
@@ -71,7 +71,7 @@ impl Gallery<'_> {
         Ok(path)
     }
 
-    fn originals(&self, example: &Example, entry: &Entry) -> Result<Sources, Error> {
+    pub(super) fn originals(&self, example: &Example, entry: &Entry) -> Result<Sources, Error> {
         let root = Path::new(&entry.address.workspace);
         let card;
         let previous;
@@ -123,14 +123,8 @@ impl Gallery<'_> {
         Ok(plan["data"].take())
     }
 
-    pub(super) fn prepare(
-        &self,
-        example: &Example,
-        demo: &Demo,
-        root: &Path,
-        run_id: &mut Option<String>,
-    ) -> Result<Entry, Error> {
-        let created = match root.symlink_metadata() {
+    pub(super) fn prepare_project(&self, example: &Example, root: &Path) -> Result<bool, Error> {
+        Ok(match root.symlink_metadata() {
             Ok(_) => {
                 intact(root, example.files)?;
                 false
@@ -140,10 +134,20 @@ impl Gallery<'_> {
                 true
             }
             Err(e) => return Err(Error::io(e)),
-        };
+        })
+    }
+
+    pub(super) fn prepare_queue(
+        &self,
+        example: &Example,
+        adds: &[Add],
+        root: &Path,
+        run_id: &mut Option<String>,
+    ) -> Result<Entry, Error> {
+        let created = self.prepare_project(example, root)?;
         let mut import = || -> Result<(), Error> {
             let mut jobs: Vec<Job> = Vec::new();
-            for add in demo.queue {
+            for add in adds {
                 if (self.interrupted)() {
                     return Err(Error::Interrupted);
                 }
@@ -196,6 +200,7 @@ impl Gallery<'_> {
         let a = &entry.address;
         let root = Path::new(&a.workspace);
         let mut outputs = Outputs::default();
+        let mut reusable = false;
         for job in &status.jobs {
             let id = &job.job_id;
             let inspected = match self.json(root, Some(entry), &["inspect", id, "--run", &a.id]) {
@@ -209,6 +214,33 @@ impl Gallery<'_> {
                 Err(error) => return Err(error),
             };
             let data = &inspected["data"];
+            let nodes = data["nodes"].as_object().ok_or_else(changed)?;
+            if nodes
+                .values()
+                .any(|n| n["diagnostics"]["reuse"]["decision"].is_string())
+            {
+                reusable = true;
+                let mut ran = Vec::new();
+                let mut reused = Vec::new();
+                for (step, node) in nodes {
+                    let diagnostics = &node["diagnostics"];
+                    if diagnostics["reuse"]["decision"] == "reused" {
+                        reused.push(step.as_str());
+                    } else if diagnostics["programStart"] == "confirmed" {
+                        ran.push(step.as_str());
+                    }
+                }
+                if !reused.is_empty() {
+                    outputs
+                        .text
+                        .push(msg!("Reused  {steps}", steps = reused.join(", ")));
+                }
+                if !ran.is_empty() {
+                    outputs
+                        .text
+                        .push(msg!("Ran  {steps}", steps = ran.join(", ")));
+                }
+            }
             if let Some(items) = data["result"]["outputs"].as_object() {
                 for (name, output) in items {
                     let value = &output["value"];
@@ -246,6 +278,11 @@ impl Gallery<'_> {
                     }
                 }
             }
+        }
+        if reusable && status.state == super::RunState::Succeeded {
+            outputs.text.push(msg!(
+                "Repeat in the same directory to see which steps reuse results."
+            ));
         }
         Ok(outputs)
     }

@@ -53,6 +53,11 @@ Offline gallery with Python 3. Enter starts a demo, p previews the plan, c saves
   ap demo
   ap demo feature
   ap demo issues
+  ap demo competitors
+  ap demo newsroom
+  ap demo invoices
+  ap get examples invoices
+  ap get examples newsroom
   ap get examples feature
 Development with a manual and a file input, a commit without a model
   ap get examples developer

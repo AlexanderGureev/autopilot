@@ -1,0 +1,41 @@
+version = 1
+description = "Prepare a library announcement for local export after two reviews and approval"
+outputs.news = { from = "export.news" }
+
+[[nodes]]
+id = "opening"
+uses = "opening@1"
+
+[[nodes]]
+id = "visits"
+uses = "visits@1"
+
+[[nodes]]
+id = "author"
+uses = "author@1"
+inputs.opening = { from = "opening.note" }
+inputs.visits = { from = "visits.note" }
+
+[[nodes]]
+id = "editor"
+uses = "editor@1"
+check = true
+inputs.subject = { from = "author.draft" }
+
+[[nodes]]
+id = "facts"
+uses = "facts@1"
+check = true
+inputs.subject = { from = "author.draft" }
+
+[[nodes]]
+id = "approve"
+uses = "approve@1"
+after = ["editor", "facts"]
+inputs.subject = { from = "author.draft" }
+inputs.question = { value = "Export this edition to news.md locally?" }
+
+[[nodes]]
+id = "export"
+uses = "export@1"
+inputs.article = { from = "approve.subject" }

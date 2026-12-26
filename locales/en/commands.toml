@@ -71,13 +71,13 @@ files = """
 In the gallery
  ↑↓ select     Enter start or return    q quit
  p plan        h history                c editable copy
-Previewing a plan creates a training project and queue.
+Preview saves a training project. For queues it also adds the local tasks.
 In the result, f opens files, i shows paths and w opens the graph.
 During a run, q returns to the list and leaves work in the background."""
 result = """
 ap demo NAME opens one demo directly. Repeating keeps the previous result.
 Without a terminal or with --json the default is feature.
-An open queue prevents a duplicate. A new start returns the output and exit code of ap run."""
+An open run prevents a duplicate. A new start returns the output and exit code of ap run."""
 
 [commands.events]
 cursor = "JSONL, one document of version 2 per record. data.cursor is strictly greater than N, the first cursor is 1. Keep the last cursor. N = 0 by default."

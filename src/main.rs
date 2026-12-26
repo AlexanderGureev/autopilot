@@ -976,10 +976,9 @@ impl app::demo::Host for Client {
         root: &std::path::Path,
         owner: Option<&Entry>,
         args: &[&str],
-        io: app::demo::Io,
+        io: app::demo::Io<'_>,
     ) -> Result<(u8, String), Error> {
         use app::demo::Io;
-        use std::os::unix::process::CommandExt;
 
         let binary;
         let current;
@@ -996,11 +995,17 @@ impl app::demo::Host for Client {
             process::transfer::client(path, root, args, owner.filter(|_| io.transfer()))
                 .map_err(Error::io)?;
         match io {
-            Io::Replace => Err(Error::io(command.exec())),
-            Io::Terminal { .. } => process::foreground::attached(command)
-                .map(|code| (code, String::new()))
-                .map_err(Error::io),
-            Io::Capture => {
+            Io::Terminal | Io::Start(_) => {
+                let observe = if let Io::Start(check) = io {
+                    check
+                } else {
+                    None
+                };
+                process::foreground::attached(command, observe)
+                    .map(|code| (code, String::new()))
+                    .map_err(Error::io)
+            }
+            Io::Capture | Io::SavedReport => {
                 let out = command.output().map_err(Error::io)?;
                 let code = out.status.code().ok_or(Error::Interrupted)? as u8;
                 let bytes = if !out.status.success() && out.stdout.is_empty() {

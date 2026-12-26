@@ -112,12 +112,18 @@ instructions = """
 prepare@1 может взять файл из истории. send@1 каждый раз дописывает его в outbox. Не ставьте reuse = true для обязательного действия."""
 
 [competitors]
-purpose = "Поиск списка, параллельный разбор каждого элемента и общий отчёт без Git и моделей"
+purpose = "Выбрать тариф для команды"
+story.task = "Сравнить цены за месяц в USD для пяти пользователей CLI."
+story.flow = "Поиск в учебном каталоге, два расчёта за раз.\nДля расчёта выберите research/0 и нажмите Enter.\nСравнение всех предложений в порядке поиска."
+story.result = "Откройте h → Enter, чтобы увидеть тариф и экономию."
+steps = {search = "Поиск предложений", research = "Расчёт на пять мест", combine = "Сравнение цен"}
 instructions = """
-Сохраните файлы с их путями в пустой папке. Нужен /usr/bin/perl с JSON::PP.
-  ap plan --workflow competitors --input topic=cli
+Сохраните файлы в пустой папке. Нужны Python 3 и /usr/bin/env.
+  chmod +x bin/competitors
+  {{commands}}
+  ap inspect 1 --json
+В summary видны расчёты и экономия в USD за месяц. Измените offers.csv или попробуйте topic=design. Для категории без предложений поиск вернёт пустой список.
   ap plan --workflow competitors --input topic=cli --graph
-  ap run --workflow competitors --input topic=cli
 Предпросмотр показывает research × N без members. Поле maxItems = 20 в схеме outputs.competitors шага search@1 ограничивает размер списка, а maxParallel = 2 в [execution] — число одновременных разборов. Для симуляции сохраните data.examples.competitors из ap get simulate --json в answers.json и выполните
   ap simulate --workflow competitors --input topic=cli --answers answers.json --json
 Без ответа симуляция остановится с кодом 3 перед первым отсутствующим шагом, включая search."""
@@ -136,6 +142,36 @@ instructions = """
   {{commands}}
   ap inspect J1
 Последний add берёт A-20, UI-4 и DOC-3. В J1–J5 по одной заметке. available и каждый add заново читают источник. Для своего сервиса измените bin/read-issues. Не храните пароли в TOML, аргументах и записях."""
+
+[newsroom]
+purpose = "Подготовить новость к выпуску"
+story.task = "По двум материалам сообщить об открытии библиотеки."
+story.flow = "Редактор и фактчекер проверят одну редакцию.\nНажмите ?, затем a для согласия или r для отказа и Enter."
+story.result = "После согласия откройте файл news.md по f.\nОтказ остановит экспорт. Для пересмотра нажмите «Продолжить»."
+steps = {opening = "Часы открытия", visits = "Условия посещения", headline = "Заголовок", write = "Подготовка новости", editor = "Редактура", facts = "Проверка фактов", approve = "Ждёт решения", export = "Сохранение news.md"}
+instructions = """
+Сохраните файлы в пустой папке. Нужны Python 3 и /usr/bin/env.
+  chmod +x bin/newsroom
+  {{commands}}
+Сверьте с opening.json и visits.json дату 12 мая, время 10:00–18:00, бесплатную регистрацию и 40 мест. После обеих проверок откройте редакцию по ?, выберите a для согласия или r для отказа и нажмите Enter.
+Отказ остановит экспорт. Для пересмотра выполните ap resume и ответьте на новый вопрос. Если после ответа ведущий остановлен, продолжите через ap resume.
+  ap inspect 1 --json
+У артефакта news указан путь к news.md. Внешней публикации нет. В галерее откройте файл через h → Enter → f."""
+
+[invoices]
+purpose = "Сверить папку счетов"
+story.task = "Сверить три учебных счёта в USD, по два шага за раз."
+story.flow = "Разбор каждого файла и сверка суммы в центах.\nПри расхождении появится отметка. Отчёт получит каждый счёт."
+story.result = "Откройте отчёты по f. Вернитесь по q и нажмите Enter.\nГотовые файлы можно взять из истории и снова сверить суммы."
+instructions = """
+Сохраните файлы в пустой папке. Нужны Python 3 и /usr/bin/env.
+  chmod +x bin/invoices
+  {{commands}}
+  ap inspect J1 --json
+  ap inspect J2 --json
+  ap inspect J3 --json
+В строке указаны товар, количество, цена за единицу и сумма поставщика в USD. Откройте артефакт report каждого задания. Проверить нужно только INV-102. За два картриджа по 45 USD указано 95 USD.
+Повторите команды с ap add --all в той же папке. В ap inspect J2/prepare --json сравните diagnostics.reuse.decision с первым запуском. Сверка и экспорт выполняются заново. В копии исправьте 95.00 на 90.00 в inbox/INV-102.txt и повторите. Заново разобрать потребуется только этот файл."""
 
 [report]
 purpose = "Два исследования, вложенный автор, проверка и экспорт статьи"

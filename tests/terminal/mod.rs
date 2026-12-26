@@ -2056,7 +2056,7 @@ pub(super) fn gallery() {
         assert!(builds.next().is_none());
         path
     };
-    let cli = |root: &Path, args: &[&str]| {
+    let invoke = |root: &Path, args: &[&str], code| {
         let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
             .args(args)
             .arg("--json")
@@ -2067,9 +2067,10 @@ pub(super) fn gallery() {
             .output()
             .unwrap();
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(output.status.success(), "{reply}");
+        assert_eq!(output.status.code(), Some(code), "{reply}");
         reply
     };
+    let cli = |root: &Path, args: &[&str]| invoke(root, args, 0);
     let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
         tty.input.write_all(keys).unwrap();
         tty.expect(expected)
@@ -2252,6 +2253,122 @@ pub(super) fn gallery() {
     );
     tty.input.write_all(b"q").unwrap();
     tty.finish(0);
+
+    // A direct preview must not allocate a run. Recheck the shipped inputs
+    // on confirmation, even if the file was changed while viewing the plan.
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    key(&mut tty, b"\x1b[B\x1b[B", "› competitors");
+    let preview = key(&mut tty, b"p", "research × N");
+    assert!(preview.contains("topic=\"cli\""), "{preview}");
+    let plans = project("competitors");
+    let offers = plans.join("offers.csv");
+    let saved = fs::read(&offers).unwrap();
+    fs::write(&offers, b"changed").unwrap();
+    key(&mut tty, b"\r", "Keep your files");
+    fs::write(&offers, saved).unwrap();
+    key(&mut tty, b"q", "Live demos");
+    key(&mut tty, b"p", "research × N");
+    key(&mut tty, b"\x1b", "Live demos");
+    key(&mut tty, b"h", "No runs yet");
+    key(&mut tty, b"q", "Live demos");
+
+    key(&mut tty, b"\r", "research/0");
+    key(&mut tty, b"\r", "cli-alpha | 60 USD/month | 5 x 12");
+    key(&mut tty, b"q", "Pricing five seats");
+
+    // The driver keeps the question while the gallery previews another
+    // project. Only a new decision after explicit resume may release export.
+    key(&mut tty, b"\x1b[B", "Your approval required");
+    key(&mut tty, b"p", "author/write");
+    let prompt = "Export this edition to news.md locally?";
+    key(&mut tty, b"\r", prompt);
+    let news = project("newsroom");
+    let pending = || {
+        let inbox = cli(&news, &["inbox"]);
+        let id = inbox["data"][0]["requestId"].as_str().unwrap();
+        cli(&news, &["show", id])
+    };
+    let first = pending();
+    assert_eq!(
+        cli(&news, &["status"])["data"]["artifacts"],
+        serde_json::json!([])
+    );
+    key(&mut tty, b"q", "Live demos");
+    key(&mut tty, b"\x1b[A", "› competitors");
+    key(&mut tty, b"p", "research × N");
+    key(&mut tty, b"\x1b", "Live demos");
+    key(&mut tty, b"\x1b[B", "› newsroom");
+    key(&mut tty, b"\r", prompt);
+    assert_eq!(pending(), first);
+    let page = key(&mut tty, b"?", "40 seats");
+    assert!(
+        page.contains("Version") && page.contains("May 12"),
+        "{page}"
+    );
+    key(&mut tty, b"r\r", "rejected, resume");
+    until(|| cli(&news, &["status"])["data"]["live"] == false);
+    key(&mut tty, b"q", "Live demos");
+    key(&mut tty, b"\r", "r Resume");
+    assert_eq!(cli(&news, &["inbox"])["data"], serde_json::json!([]));
+    assert_eq!(
+        cli(&news, &["status"])["data"]["artifacts"],
+        serde_json::json!([])
+    );
+    key(&mut tty, b"r", prompt);
+    let second = pending();
+    assert_eq!(second["runId"], first["runId"]);
+    assert_ne!(second["data"]["requestId"], first["data"]["requestId"]);
+    let subject = second["data"]["inputs"]["subject"]["value"]
+        .as_str()
+        .unwrap();
+    let page = key(&mut tty, b"?", "Reject");
+    assert!(
+        page.contains("10:00–18:00") && page.contains("free registration"),
+        "{page}"
+    );
+    key(&mut tty, b"a\r", "f View files");
+    let result = cli(&news, &["inspect", "1"]);
+    assert_eq!(
+        result["data"]["result"]["outputs"]["news"]["value"],
+        "news.md"
+    );
+    let path = result["data"]["artifacts"][0]["path"].as_str().unwrap();
+    assert_eq!(fs::read(path).unwrap(), subject.as_bytes());
+    key(&mut tty, b"f", "40 seats");
+    key(&mut tty, b"q", "f View files");
+    key(&mut tty, b"q", "Live demos");
+
+    // A failed repeat must not reopen the previous success.
+    let db =
+        rusqlite::Connection::open(dir.home.path().join(".local/state/autopilot/runs.sqlite3"))
+            .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    key(&mut tty, b"\r", "before creating a run");
+    db.execute_batch("ROLLBACK").unwrap();
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // A direct preview must compare the saved graph too. A manual run
+    // can pin another edition before the original files are restored.
+    let graph = news.join("workflows/newsroom.toml");
+    let original = fs::read_to_string(&graph).unwrap();
+    fs::write(&graph, original.replace(prompt, "Different question?")).unwrap();
+    let manual = invoke(&news, &["run", "--workflow", "newsroom"], 3);
+    fs::write(&graph, original).unwrap();
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    key(&mut tty, b"\x1b[B\x1b[B\x1b[B", "› newsroom");
+    key(&mut tty, b"p", "conflict with active run");
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+    assert_eq!(pending()["runId"], manual["runId"]);
+    cli(
+        &news,
+        &["cancel", "--run", manual["runId"].as_str().unwrap()],
+    );
 
     // Both widths use the same translated controls and the same saved data.
     for language in [None, Some("ru")] {

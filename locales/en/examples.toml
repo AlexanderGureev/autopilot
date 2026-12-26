@@ -112,12 +112,18 @@ To try reuse in a fresh directory, run the following commands.
 prepare@1 can reuse its file. send@1 appends to outbox every time. Never mark a required side effect with reuse = true."""
 
 [competitors]
-purpose = "Search a dynamic list, analyse each item in parallel and combine one report, without Git or models"
+purpose = "Choose a plan for the team"
+story.task = "Compare monthly prices in USD for five CLI users."
+story.flow = "Search local offers. Price two at a time.\nSelect research/0 and press Enter for the calculation.\nCompare all matches in catalogue order."
+story.result = "Open h → Enter for the cheapest offer and savings."
+steps = {search = "Finding offers", research = "Pricing five seats", combine = "Comparing quotes"}
 instructions = """
-Save the files with their paths in an empty directory. You need /usr/bin/perl with JSON::PP.
-  ap plan --workflow competitors --input topic=cli
+Save the files in an empty directory. You need Python 3 and /usr/bin/env.
+  chmod +x bin/competitors
+  {{commands}}
+  ap inspect 1 --json
+Read summary for the quotes and monthly savings in USD. Edit offers.csv or try topic=design. A category without offers returns an empty list.
   ap plan --workflow competitors --input topic=cli --graph
-  ap run --workflow competitors --input topic=cli
 The preview shows research × N without members. maxItems = 20 in search@1's outputs.competitors schema caps the list size, while maxParallel = 2 in [execution] caps concurrent research steps. For a simulation save data.examples.competitors from ap get simulate --json as answers.json and run
   ap simulate --workflow competitors --input topic=cli --answers answers.json --json
 Omitting an answer stops with code 3 before the first missing step, including search."""
@@ -136,6 +142,36 @@ In an empty project Z-101 gets J1. If the ID differs, use it after --after. Runn
   {{commands}}
   ap inspect J1
 The last add takes A-20, UI-4 and DOC-3. Each of J1–J5 has a note. Every available and add reads the source again. To connect your own service change bin/read-issues. Keep passwords out of the TOML, the arguments and the records."""
+
+[newsroom]
+purpose = "Prepare a library announcement"
+story.task = "Turn two local notices into news about opening day."
+story.flow = "Editor and fact checker review the same draft.\nPress ? then a to approve or r to reject, then Enter."
+story.result = "Approval saves news.md locally. Open it with f.\nReject to stop export. Resume to reconsider."
+steps = {opening = "Reading opening hours", visits = "Checking capacity", headline = "Writing the headline", write = "Writing the story", editor = "Editing", facts = "Checking facts", approve = "Awaiting approval", export = "Saving news.md"}
+instructions = """
+Save the files in an empty directory. You need Python 3 and /usr/bin/env.
+  chmod +x bin/newsroom
+  {{commands}}
+Check May 12, 10:00–18:00, free registration and 40 seats against opening.json and visits.json. Both reviewers must agree. Press ? to read the version, choose a to approve or r to reject, then Enter.
+Rejection stops export. Run ap resume to reconsider with a new question. If the driver has stopped after your answer, use ap resume to continue.
+  ap inspect 1 --json
+The news artifact gives the local path to news.md. No external publication. In the gallery use h → Enter → f to read it."""
+
+[invoices]
+purpose = "Reconcile a folder of invoices"
+story.task = "Check three local invoices in USD, two steps at a time."
+story.flow = "Prepare each file and check the total in cents.\nOnly a difference needs a flag. All three get reports."
+story.result = "Open reports with f. Return with q and press Enter\nto reuse unchanged files and check the totals again."
+instructions = """
+Save the files in an empty directory. You need Python 3 and /usr/bin/env.
+  chmod +x bin/invoices
+  {{commands}}
+  ap inspect J1 --json
+  ap inspect J2 --json
+  ap inspect J3 --json
+Each line holds the item, quantity, unit price and supplier total in USD. Read the report artifact for each job. Only INV-102 needs review. It lists 95 USD for two cartridges at 45 USD each.
+Repeat the commands from ap add --all in the same directory. Open ap inspect J2/prepare --json and compare diagnostics.reuse.decision with the first run. Each check and export runs again. In a copy, change 95.00 to 90.00 in inbox/INV-102.txt and repeat. Only that file needs fresh preparation."""
 
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"

@@ -979,6 +979,10 @@ fn examples() {
     assert_eq!(reference["data"]["help"], help.trim_end());
     let demos = reference["data"]["demos"].as_object().unwrap();
     assert!(demos.contains_key("feature") && demos.contains_key("issues"));
+    assert_eq!(demos["competitors"]["inputs"], json!(["topic=cli"]));
+    assert_eq!(demos["newsroom"]["inputs"], json!([]));
+    assert_eq!(demos["newsroom"]["approval"], true);
+    assert_eq!(demos["invoices"]["jobs"].as_array().unwrap().len(), 3);
     for name in demos.keys() {
         assert!(help.contains(name) && names.contains(&json!(name)));
     }
@@ -1055,6 +1059,15 @@ fn examples() {
                 continue;
             }
             "packages" => continue,
+            "invoices" => {
+                let program = dir.root.path().join("bin/invoices");
+                fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+                let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
+                let plan = &preview["data"]["plan"];
+                assert_eq!(plan["execution"]["maxParallel"], 2);
+                assert_eq!(plan["nodes"]["J1/export"]["after"], json!(["J1/flag"]));
+                continue;
+            }
             "research" => research(files),
             "feature" => agents(&dir),
             "checks" => workflow_answers(&dir, "checks"),
@@ -2441,6 +2454,7 @@ inputs.docs={from="input.docs"}
     let plan = dyn_dir.cli(&[&["plan"][..], &args].concat(), 0);
     validate(&help["data"]["resultSchema"], &plan);
     let nodes = &plan["data"]["nodes"];
+    assert_eq!(plan["data"]["execution"]["maxParallel"], 2);
     assert_eq!(nodes.as_object().unwrap().len(), 3);
     assert_eq!(
         nodes["research"]["foreach"],
@@ -2501,7 +2515,12 @@ inputs.docs={from="input.docs"}
     }
     assert_eq!(
         sim_ok["data"]["state"]["result"]["outputs"]["summary"]["value"],
-        "cli-alpha (cli) | cli-beta (cli) | cli-gamma (cli)"
+        concat!(
+            "cli-alpha | 60 USD/month | 5 x 12\n",
+            "cli-beta | 54 USD/month | 39 + 5 x 3\n",
+            "cli-gamma | 49 USD/month | 49 for 5 seats\n",
+            "Best price: cli-gamma. Save 11 USD/month vs the highest price."
+        )
     );
     let wait_search = dyn_dir.cli(&[&["simulate"][..], &args].concat(), 3);
     assert_eq!(

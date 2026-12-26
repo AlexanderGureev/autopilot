@@ -1,16 +1,62 @@
-use strict;
-use warnings;
-use JSON::PP;
+#!/usr/bin/env python3
+"""Compare monthly prices in a fictional catalogue."""
+import csv
+import json
+import sys
+import time
 
-local $/;
-my $inputs = decode_json(<STDIN>)->{inputs};
-my $outputs;
-if ($ARGV[0] eq "search") {
-    my $topic = $inputs->{topic};
-    $outputs = {competitors => ["$topic-alpha", "$topic-beta", "$topic-gamma"]};
-} elsif ($ARGV[0] eq "research") {
-    $outputs = {report => "$inputs->{company} ($inputs->{topic})"};
-} else {
-    $outputs = {summary => join(" | ", @{$inputs->{reports}})};
-}
-print encode_json({status => "completed", message => "OK", outputs => $outputs});
+SEATS = 5
+
+
+def offers(topic):
+    with open("offers.csv", encoding="utf-8", newline="") as file:
+        return {row["name"]: row for row in csv.DictReader(file) if row["topic"] == topic}
+
+
+def quote(name, offer):
+    base = int(offer["team_usd"])
+    rate = int(offer["seat_usd"])
+    extra = max(0, SEATS - int(offer["included"]))
+    cost = base + extra * rate
+    if extra:
+        terms = (f"{base} + " if base else "") + f"{extra} x {rate}"
+    else:
+        terms = f"{base} for {SEATS} seats"
+    return f"{name} | {cost} USD/month | {terms}"
+
+
+def compare(reports):
+    if not reports:
+        return "No matching offers."
+    prices = {}
+    for report in reports:
+        name, price, _ = report.split(" | ")
+        prices[name] = int(price.split()[0])
+    best = min(prices, key=prices.get)
+    saving = max(prices.values()) - prices[best]
+    return "\n".join(reports + [f"Best price: {best}. Save {saving} USD/month vs the highest price."])
+
+
+inputs = json.load(sys.stdin)["inputs"]
+action = sys.argv[1]
+if action == "search":
+    names = list(offers(inputs["topic"]))
+    time.sleep(1)
+    message = "Found: " + ", ".join(names) if names else "No matching offers."
+    outputs = {"competitors": names}
+elif action == "research":
+    cards = offers(inputs["topic"])
+    name = inputs["company"]
+    message = quote(name, cards[name])
+    print(message, file=sys.stderr, flush=True)
+    time.sleep(3 if name == next(iter(cards)) else 1)
+    outputs = {"report": message}
+elif action == "combine":
+    time.sleep(1)
+    summary = compare(inputs["reports"])
+    message = summary.splitlines()[-1]
+    outputs = {"summary": summary}
+else:
+    sys.exit("Unknown action")
+
+print(json.dumps(dict(status="completed", message=message, outputs=outputs)))

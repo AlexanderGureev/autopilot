@@ -50,6 +50,9 @@ def unpack(name):
                PATH=f"{home}/bin:{Path(sys.executable).parent}:/usr/bin:/bin")
     if name == "empty":
         return
+    if not installed_home and name in {"competitors", "newsroom", "invoices"}:
+        (home / "bin/python3").symlink_to(sys.executable)
+        env["PATH"] = str(home / "bin")
     card = ap("get", "examples", name)["data"]
     for key, value in card["files"].items():
         path = project / key
@@ -103,7 +106,8 @@ def competitors():
     assert "research/0" not in preview["nodes"]
     assert "research × N" in call(cli, "plan", *args).decode()
 
-    actual = ap("run", *args)["data"]
+    actual = (ap("run", *args) if installed_home else ap("demo", "competitors"))["data"]
+    assert "queue" not in actual["plan"] and actual["plan"]["inputs"] == {"topic": "cli"}
     assert actual["plan"]["nodes"]["research"]["foreach"]["members"] == [
         "research/0",
         "research/1",
@@ -111,9 +115,9 @@ def competitors():
     ]
     assert actual["status"]["counts"]["steps"] == {"total": 5, "succeeded": 5, "skipped": 0}
     assert actual["status"]["counts"]["attempts"] == 5
-    assert actual["state"]["result"]["outputs"]["summary"]["value"] == (
-        "cli-alpha (cli) | cli-beta (cli) | cli-gamma (cli)"
-    )
+    assert actual["state"]["nodes"]["search"]["outputs"]["competitors"]["value"] == [
+        "cli-alpha", "cli-beta", "cli-gamma"
+    ]
 
     # Simulation with the example answers from get simulate matches actual paths, counts and output.
     answers = ap("get", "simulate")["data"]["examples"]["competitors"]
@@ -134,6 +138,94 @@ def competitors():
     del partial["nodes"]["research/1"]
     (project / "partial.json").write_text(json.dumps(partial))
     assert ap("simulate", *args, "--answers", "partial.json", code=3)["data"]["waitingFor"]["action"]["nodeId"] == "research/1"
+
+    if not installed_home:
+        offers = project / "offers.csv"
+        offers.write_text(offers.read_text().replace("cli-alpha,0,12", "cli-alpha,0,8"))
+        changed = ap("run", *args)["data"]["state"]["result"]["outputs"]["summary"]["value"]
+        assert "cli-alpha | 40 USD/month" in changed and "Best price: cli-alpha. Save 14 USD" in changed
+        offers.write_text(offers.read_text().replace("cli,", "other,"))
+        empty = ap("run", *args)["data"]
+        assert empty["plan"]["nodes"]["research"]["foreach"]["members"] == []
+        assert empty["state"]["result"]["outputs"]["summary"]["value"] == "No matching offers."
+
+
+def newsroom():
+    global project
+    unpack("newsroom")
+    original = project
+    if installed_home:
+        return
+    for reviewer, edition in [("editor", 'draft.split("\\n\\n", 1)[1]'),
+                              ("facts", 'draft.replace("40 seats", "41 seats")')]:
+        project = base / reviewer
+        shutil.copytree(original, project)
+        script = project / "bin/newsroom"
+        script.write_text(script.read_text().replace('{"draft": draft}', '{"draft": ' + edition + '}'))
+        failed = ap("run", "--workflow", "newsroom", code=1)
+        job = ap("inspect", "1", "--run", failed["runId"])["data"]
+        verdicts = job["nodes"]["author/write"]["review"]["verdicts"]
+        for check in ("editor", "facts"):
+            assert verdicts[check]["accepted"] is (check != reviewer), verdicts
+        assert not failed["data"]["state"]["requests"]
+        assert not job["artifacts"] and not job["nodes"]["export"]["attemptIds"]
+
+
+def invoices():
+    unpack("invoices")
+    if installed_home:
+        return
+
+    def verify(reply, previous=None, corrected=False):
+        run = reply["runId"]
+        assert reply["data"]["status"]["state"] == "succeeded"
+        jobs = reply["data"]["plan"]["queue"]["jobs"]
+        assert len(jobs) == 3
+        totals = [("24.00", "24.00"), ("90.00" if corrected else "95.00", "90.00"), ("10.00", "10.00")]
+        prepared = {}
+        for number, (job, (declared, calculated)) in enumerate(zip(jobs, totals), 101):
+            key = f"INV-{number}.txt"
+            assert job["source"]["key"] == key
+            job_id = job["jobId"]
+            details = ap("inspect", job_id, "--run", run)["data"]
+            report = artifact(job_id, run).decode()
+            assert key in report and f"Supplier {declared} USD" in report
+            assert f"= {calculated} USD" in report
+            mismatch = declared != calculated
+            assert ("Review difference of 5.00 USD" if mismatch else "Match") in report
+            nodes = details["nodes"]
+            flag = nodes[job_id + "/flag"]
+            assert flag["state"]["status"] == ("succeeded" if mismatch else "skipped")
+            assert bool(flag["attemptIds"]) == mismatch
+            for step in ("reconcile", "export"):
+                assert nodes[job_id + "/" + step]["diagnostics"]["programStart"] == "confirmed"
+
+            [attempt] = nodes[job_id + "/prepare"]["attemptIds"]
+            prepared[key] = (run, attempt)
+            step = ap("inspect", "--run", run, "--attempt", attempt)["data"]
+            reuse = step["diagnostics"]["reuse"]
+            if previous and not (corrected and number == 102):
+                assert reuse["decision"] == "reused", (key, reuse)
+                assert (reuse["runId"], reuse["attemptId"]) == previous[key]
+                assert "programStart" not in step
+            else:
+                assert reuse["decision"] == "executed" and step["programStart"] == "confirmed"
+        return prepared
+
+    first = ap("demo", "invoices")
+    prepared = verify(first)
+    repeat = ap("demo", "invoices")
+    assert first["data"]["status"]["workspace"] == repeat["data"]["status"]["workspace"]
+    verify(repeat, prepared)
+
+    # The editable copy has its own history. A single correction invalidates
+    # only the matching preparation, even if the other two files are unchanged.
+    ap("add", "--all")
+    original = verify(ap("run"))
+    cartridge = project / "inbox/INV-102.txt"
+    cartridge.write_text(cartridge.read_text().replace("95.00", "90.00"))
+    ap("add", "--all")
+    verify(ap("run"), original, corrected=True)
 
 
 def research():
@@ -577,7 +669,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -590,6 +682,8 @@ with tempfile.TemporaryDirectory() as tmp:
     feature()
     issues()
     competitors()
+    newsroom()
+    invoices()
     research()
     drawings()
     developer()

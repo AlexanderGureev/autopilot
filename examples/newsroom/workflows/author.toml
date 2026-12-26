@@ -1,0 +1,15 @@
+version = 1
+inputs = ["opening", "visits"]
+outputs.draft = { from = "write.draft" }
+
+[[nodes]]
+id = "headline"
+uses = "headline@1"
+inputs.opening = { from = "input.opening" }
+
+[[nodes]]
+id = "write"
+uses = "write@1"
+inputs.title = { from = "headline.title" }
+inputs.opening = { from = "input.opening" }
+inputs.visits = { from = "input.visits" }

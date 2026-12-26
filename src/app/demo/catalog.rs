@@ -1,16 +1,21 @@
 pub(crate) struct Example {
     pub name: &'static str,
     pub directory: &'static str,
-    pub preview: &'static str,
+    pub(super) preview: Option<&'static str>,
     pub files: &'static [(&'static str, &'static str)],
     pub(super) demo: Option<Demo>,
 }
 
 pub(super) struct Demo {
-    pub(super) inputs: Inputs,
+    pub(super) start: Start,
     pub(super) seconds: u32,
     pub(super) tools: &'static [&'static str],
-    pub(super) queue: &'static [Add],
+    pub(super) approval: bool,
+}
+
+pub(super) enum Start {
+    Queue(Inputs, &'static [Add]),
+    Direct(&'static [&'static str]),
 }
 
 pub(super) enum Inputs {
@@ -25,15 +30,17 @@ pub(super) enum Add {
 }
 
 macro_rules! example {
-    ($name:literal, $dir:literal, $preview:literal, $(demo = $demo:expr,)? $($file:literal),+ $(,)?) => {
+    ($name:literal, $dir:literal, $preview:tt, $(demo = $demo:expr,)? $($file:literal),+ $(,)?) => {
         Example {
             name: $name,
             demo: example!(@demo $($demo)?),
             directory: $dir,
-            preview: $preview,
+            preview: example!(@preview $preview),
             files: &[$(($file, include_str!(concat!("../../../", $dir, "/", $file)))),+],
         }
     };
+    (@preview direct) => { None };
+    (@preview $command:literal) => { Some($command) };
     (@demo $demo:expr) => { Some($demo) };
     (@demo) => { None };
 }
@@ -51,10 +58,10 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "examples/feature",
         "ap add 010-json.txt --dry-run",
         demo = Demo {
-            inputs: Inputs::Files("tasks"),
+            start: Start::Queue(Inputs::Files("tasks"), &[Add::Key("010-json.txt")]),
             seconds: 13,
             tools: &["python3"],
-            queue: &[Add::Key("010-json.txt")],
+            approval: false,
         },
         "autopilot.toml",
         "bin/agent",
@@ -109,32 +116,83 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "inbox/sample.txt",
     ),
     example!(
-        "competitors",
-        "examples/competitors",
-        "ap plan --workflow competitors --input topic=cli",
-        "autopilot.toml",
-        "workflows/competitors.toml",
-        "bin/competitors",
-    ),
-    example!(
         "issues",
         "examples/issues",
         "ap add --all --dry-run",
         demo = Demo {
-            inputs: Inputs::Records("ready.json"),
+            approval: false,
             seconds: 7,
             tools: &["python3"],
-            queue: &[
-                Add::Key("Z-101"),
-                Add::After("QA-7", "Z-101"),
-                Add::Remaining(&["A-20", "UI-4", "DOC-3"]),
-            ],
+            start: Start::Queue(
+                Inputs::Records("ready.json"),
+                &[
+                    Add::Key("Z-101"),
+                    Add::After("QA-7", "Z-101"),
+                    Add::Remaining(&["A-20", "UI-4", "DOC-3"]),
+                ]
+            ),
         },
         "autopilot.toml",
         "ready.json",
         "bin/read-issues",
         "bin/write-note",
         "workflows/fix.toml",
+    ),
+    example!(
+        "competitors",
+        "examples/competitors",
+        direct,
+        demo = Demo {
+            start: Start::Direct(&["topic=cli"]),
+            seconds: 6,
+            tools: &["python3"],
+            approval: false,
+        },
+        "autopilot.toml",
+        "workflows/competitors.toml",
+        "bin/competitors",
+        "offers.csv",
+    ),
+    example!(
+        "newsroom",
+        "examples/newsroom",
+        direct,
+        demo = Demo {
+            start: Start::Direct(&[]),
+            seconds: 8,
+            tools: &["python3"],
+            approval: true,
+        },
+        "autopilot.toml",
+        "opening.json",
+        "visits.json",
+        "workflows/newsroom.toml",
+        "workflows/author.toml",
+        "bin/newsroom",
+    ),
+    example!(
+        "invoices",
+        "examples/invoices",
+        "ap add --all --dry-run",
+        demo = Demo {
+            start: Start::Queue(
+                Inputs::Files("inbox"),
+                &[Add::Remaining(&[
+                    "INV-101.txt",
+                    "INV-102.txt",
+                    "INV-103.txt"
+                ])]
+            ),
+            seconds: 9,
+            tools: &["python3"],
+            approval: false,
+        },
+        "autopilot.toml",
+        "workflows/invoices.toml",
+        "bin/invoices",
+        "inbox/INV-101.txt",
+        "inbox/INV-102.txt",
+        "inbox/INV-103.txt",
     ),
     example!(
         "report",

@@ -314,11 +314,11 @@ repair gives the attemptId of the author of the checked version. The current att
             data["schemas"] = json!({"answers":answers_schema()});
             data["examples"] = json!({
                 "competitors":{"format":1,"nodes":{
-                    "search":[{"response":{"status":"completed","message":"OK","outputs":{"competitors":["cli-alpha","cli-beta","cli-gamma"]}}}],
-                    "research/0":[{"response":{"status":"completed","message":"OK","outputs":{"report":"cli-alpha (cli)"}}}],
-                    "research/1":[{"response":{"status":"completed","message":"OK","outputs":{"report":"cli-beta (cli)"}}}],
-                    "research/2":[{"response":{"status":"completed","message":"OK","outputs":{"report":"cli-gamma (cli)"}}}],
-                    "combine":[{"response":{"status":"completed","message":"OK","outputs":{"summary":"cli-alpha (cli) | cli-beta (cli) | cli-gamma (cli)"}}}]
+                    "search":[{"response":{"status":"completed","message":"Found: cli-alpha, cli-beta, cli-gamma","outputs":{"competitors":["cli-alpha","cli-beta","cli-gamma"]}}}],
+                    "research/0":[{"response":{"status":"completed","message":"cli-alpha | 60 USD/month | 5 x 12","outputs":{"report":"cli-alpha | 60 USD/month | 5 x 12"}}}],
+                    "research/1":[{"response":{"status":"completed","message":"cli-beta | 54 USD/month | 39 + 5 x 3","outputs":{"report":"cli-beta | 54 USD/month | 39 + 5 x 3"}}}],
+                    "research/2":[{"response":{"status":"completed","message":"cli-gamma | 49 USD/month | 49 for 5 seats","outputs":{"report":"cli-gamma | 49 USD/month | 49 for 5 seats"}}}],
+                    "combine":[{"response":{"status":"completed","message":"Best price: cli-gamma. Save 11 USD/month vs the highest price.","outputs":{"summary":"cli-alpha | 60 USD/month | 5 x 12\ncli-beta | 54 USD/month | 39 + 5 x 3\ncli-gamma | 49 USD/month | 49 for 5 seats\nBest price: cli-gamma. Save 11 USD/month vs the highest price."}}}]
                 }},
                 "summary":{"format":1,"nodes":{
                     "read/0":[{"response":{"status":"completed","message":"first","outputs":{"record":"bytes: 2"}}}],

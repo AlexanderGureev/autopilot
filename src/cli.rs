@@ -719,7 +719,7 @@ pub(crate) fn print_result(
     }
 
     let exit = match result {
-        Ok((_, Value::Null)) => return 0,
+        Ok((code, Value::Null)) => return code,
         Ok((code, mut data)) => {
             if machine {
                 crate::app::schema::compact_plans(command, &mut data);

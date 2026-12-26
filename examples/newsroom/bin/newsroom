@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""A small local newsroom preparing one library notice."""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+
+def source(name):
+    return json.loads(Path(name + ".json").read_text(encoding="utf-8"))
+
+
+request = json.load(sys.stdin)
+inputs = request["inputs"]
+role = sys.argv[1]
+if role == "opening":
+    time.sleep(1)
+    opening = source(role)
+    message = f"{opening['venue']} opens on {opening['date']}, {opening['hours']}."
+    outputs = {"note": message}
+elif role == "visits":
+    time.sleep(2)
+    visits = source(role)
+    message = f"With {visits['entry']}, visitors can reserve one of {visits['seats']} seats."
+    outputs = {"note": message}
+elif role == "headline":
+    time.sleep(1)
+    venue, _, _ = inputs["opening"].partition(" opens on ")
+    message = f"{venue} welcomes readers"
+    outputs = {"title": message}
+elif role == "write":
+    time.sleep(1)
+    draft = f"# {inputs['title']}\n\n{inputs['opening']} {inputs['visits']}\n"
+    outputs = {"draft": draft}
+    message = "Combined both notes into one edition."
+elif role == "editor":
+    time.sleep(1)
+    title, _, body = inputs["subject"].partition("\n\n")
+    ok = bool(re.fullmatch(r"# \S[^\n]+", title) and
+              re.fullmatch(r"[^.]+ opens on [^.]+\. With [^,]+, visitors can reserve [^.]+\.", body.strip()))
+    outputs = {"accepted": ok}
+    message = "Headline and two connected sentences verified." if ok else "Check the headline and body."
+elif role == "facts":
+    time.sleep(2)
+    opening = source("opening")
+    visits = source("visits")
+    subject = inputs["subject"]
+    ok = (f"on {opening['date']}, {opening['hours']}." in subject and
+          f"With {visits['entry']}," in subject and f"of {visits['seats']} seats." in subject)
+    outputs = {"accepted": ok}
+    message = "Hours, date, entry and seats match." if ok else "The notice conflicts with the sources."
+elif role == "export":
+    time.sleep(1)
+    (Path(request["artifactDir"]) / "news.md").write_text(inputs["article"], encoding="utf-8")
+    outputs = {"news": "news.md"}
+    message = "Saved the approved text in news.md locally."
+else:
+    sys.exit("Unknown role")
+
+print(json.dumps(dict(status="completed", message=message, outputs=outputs)))

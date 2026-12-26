@@ -74,7 +74,7 @@ pub(super) fn examples(
             .collect();
         return Ok(
             json!({"name":name,"directory":e.directory,"purpose":about.purpose,
-            "preview":e.preview,"instructions":about.instructions,"files":files}),
+            "preview":e.preview(),"instructions":about.instructions,"files":files}),
         );
     }
 
@@ -87,7 +87,7 @@ pub(super) fn examples(
     writeln!(
         text,
         "{}",
-        tr!(locale, "Preview  {command}", command = e.preview)
+        tr!(locale, "Preview  {command}", command = e.preview())
     )
     .unwrap();
     for (path, content) in e.files {

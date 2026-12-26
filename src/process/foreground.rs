@@ -111,22 +111,29 @@ pub(crate) fn start(
     } else {
         cmd.env_remove(AFTER);
     }
-    launch_client(cmd, Some(&listener))
+    launch_client(cmd, Some(&listener), None)
 }
 
 // The parent has handed over the terminal. The child can be an observer
 // or the regular foreground launcher with its own detachable driver.
-pub(crate) fn attached(command: Command) -> io::Result<u8> {
-    match launch_client(command, None)? {
+pub(crate) fn attached(
+    command: Command,
+    until_ready: Option<&mut dyn FnMut() -> bool>,
+) -> io::Result<u8> {
+    match launch_client(command, None, until_ready)? {
         Launch::Exited(code) => Ok(code),
         _ => unreachable!("no detach socket"),
     }
 }
 
-fn launch_client(mut cmd: Command, listener: Option<&UnixListener>) -> io::Result<Launch> {
+fn launch_client(
+    mut cmd: Command,
+    listener: Option<&UnixListener>,
+    until_ready: Option<&mut dyn FnMut() -> bool>,
+) -> io::Result<Launch> {
     let mut signals = Signals::new()?;
     let mut child = cmd.spawn()?;
-    let result = wait(&mut child, listener, &mut signals);
+    let result = wait(&mut child, listener, &mut signals, until_ready);
     if result.is_err() {
         let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM);
         child.wait()?;
@@ -138,6 +145,7 @@ fn wait(
     child: &mut Child,
     listener: Option<&UnixListener>,
     signals: &mut Signals,
+    mut until_ready: Option<&mut dyn FnMut() -> bool>,
 ) -> io::Result<Launch> {
     let mut peers: Vec<(UnixStream, Vec<u8>)> = Vec::new();
     loop {
@@ -151,7 +159,14 @@ fn wait(
             for (stream, _) in &peers {
                 fds.push(PollFd::new(stream.as_fd(), PollFlags::POLLIN));
             }
-            match poll(&mut fds, PollTimeout::NONE) {
+            // Observe publication only during startup. After that, wait
+            // just for signals and the foreground connection as usual.
+            let timeout = if until_ready.is_some() {
+                PollTimeout::from(25u16)
+            } else {
+                PollTimeout::NONE
+            };
+            match poll(&mut fds, timeout) {
                 Ok(_) => fds
                     .iter()
                     .map(|fd| fd.any() == Some(true))
@@ -161,6 +176,11 @@ fn wait(
             }
         };
 
+        if let Some(check) = &mut until_ready
+            && check()
+        {
+            until_ready = None;
+        }
         let offset = 1 + usize::from(listen.is_some());
         for i in (0..peers.len()).rev() {
             if ready[offset + i] {
@@ -209,6 +229,9 @@ fn wait(
             }
         }
         if let Some(status) = child.try_wait()? {
+            if let Some(check) = until_ready {
+                check();
+            }
             return Ok(Launch::Exited(
                 status
                     .code()

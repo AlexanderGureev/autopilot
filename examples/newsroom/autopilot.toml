@@ -1,0 +1,55 @@
+version = 2
+
+[execution]
+maxParallel = 2
+
+[operations."opening@1"]
+kind = "external"
+argv = ["./bin/newsroom", "opening"]
+description = "Read the date and hours from opening.json"
+outputs.note = { type = "string" }
+
+[operations."visits@1"]
+kind = "external"
+argv = ["./bin/newsroom", "visits"]
+description = "Read entry conditions and capacity from visits.json"
+outputs.note = { type = "string" }
+
+[operations."author@1"]
+kind = "workflow"
+workflow = "author"
+
+[operations."headline@1"]
+kind = "external"
+argv = ["./bin/newsroom", "headline"]
+inputs.opening = { type = "string" }
+outputs.title = { type = "string" }
+
+[operations."write@1"]
+kind = "external"
+argv = ["./bin/newsroom", "write"]
+inputs.title = { type = "string" }
+inputs.opening = { type = "string" }
+inputs.visits = { type = "string" }
+outputs.draft = { type = "string" }
+
+[operations."editor@1"]
+kind = "external"
+argv = ["./bin/newsroom", "editor"]
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."facts@1"]
+kind = "external"
+argv = ["./bin/newsroom", "facts"]
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."approve@1"]
+kind = "approval"
+
+[operations."export@1"]
+kind = "external"
+argv = ["./bin/newsroom", "export"]
+inputs.article = { type = "string" }
+outputs.news = { type = "string", format = "artifact" }

@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Check a single line from a sample invoice in USD."""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+
+def cents(amount):
+    if not re.fullmatch(r"[0-9]+\.[0-9]{2}", amount):
+        sys.exit(f"Expected a USD amount with two decimal places, got {amount!r}")
+    return int(amount.replace(".", ""))
+
+
+def usd(value):
+    return f"{value // 100}.{value % 100:02d} USD"
+
+
+request = json.load(sys.stdin)
+inputs = request["inputs"]
+action = sys.argv[1]
+if action == "prepare":
+    line = Path(inputs["invoice"]).read_text(encoding="utf-8")
+    item, count, unit, total = (field.strip() for field in line.split("|"))
+    if not item or not count.isdecimal() or int(count) < 1:
+        sys.exit("Expected an item and a positive integer quantity")
+    invoice = dict(item=item, count=int(count), unit=cents(unit), total=cents(total))
+    time.sleep(2)
+    (Path(request["artifactDir"]) / "ready.json").write_text(json.dumps(invoice), encoding="utf-8")
+    message = f"Normalized {count} x {item} in cents."
+    outputs = {"ready": "ready.json"}
+elif action == "reconcile":
+    invoice = json.loads(Path(inputs["ready"]).read_text(encoding="utf-8"))
+    expected = invoice["count"] * invoice["unit"]
+    actual = invoice["total"]
+    difference = abs(expected - actual)
+    result = f"Review difference of {usd(difference)}" if difference else "Match"
+    message = (f"{inputs['name']} · {invoice['item']} · {result}\n"
+               f"Supplier {usd(actual)}. Calculated {invoice['count']} x {usd(invoice['unit'])} = {usd(expected)}.")
+    time.sleep(1)
+    outputs = {"finding": message, "mismatch": difference != 0}
+elif action == "flag":
+    time.sleep(1)
+    message = "Flagged for review. " + inputs["finding"]
+    outputs = {}
+elif action == "export":
+    time.sleep(1)
+    name = Path(inputs["name"]).stem + "-report.txt"
+    (Path(request["artifactDir"]) / name).write_text(inputs["finding"] + "\n", encoding="utf-8")
+    message = f"Saved {name}."
+    outputs = {"report": name, "summary": inputs["finding"]}
+else:
+    sys.exit("Unknown action")
+
+print(json.dumps(dict(status="completed", message=message, outputs=outputs)))

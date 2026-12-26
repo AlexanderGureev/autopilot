@@ -44,17 +44,18 @@ pub(crate) fn demo(
             .choose(example, Choice::Batch { json }, run_id)
             .and_then(|action| {
                 let reason = match action {
+                    Action::Forwarded(code) => return Ok(code),
                     Action::Incomplete(_, status) => ui.incomplete(&status),
                     _ => tr!(locale, "The run has changed. Open it from the gallery."),
                 };
                 Err(Error::Request(reason.into()))
             })
     } else if name.is_some() {
-        ui.open(example, Choice::Open(None), run_id)
+        ui.open(example, Choice::Open(None), run_id).map(|()| 0)
     } else {
-        ui.list()
+        ui.list().map(|()| 0)
     };
-    result.map(|()| (0, Value::Null)).map_err(|e| {
+    result.map(|code| (code, Value::Null)).map_err(|e| {
         let mut failure = Failure::from(e);
         if let Some(id) = run_id
             && let Ok(entries) = ui.gallery.history(example)
@@ -110,12 +111,12 @@ impl Browser<'_> {
                 {
                     return Some(source.key.as_str());
                 }
-                let name = step.node_id.as_deref()?.rsplit('/').next()?;
+                let id = step.node_id.as_deref()?;
+                let steps = &self.cards[example.name].steps;
                 Some(
-                    self.cards[example.name]
-                        .steps
-                        .get(name)
-                        .map_or(name, String::as_str),
+                    id.rsplit('/')
+                        .find_map(|name| steps.get(name))
+                        .map_or(id, String::as_str),
                 )
             })
             .collect::<Vec<_>>();
@@ -139,6 +140,11 @@ impl Browser<'_> {
             .max()
             .unwrap_or_default();
         let examples: Vec<_> = demo::available().collect();
+        let name_width = examples
+            .iter()
+            .map(|e| e.name.len())
+            .max()
+            .unwrap_or_default();
         let mut index = 0;
         loop {
             let mut screen = Screen::open(self.stopped)?;
@@ -154,6 +160,8 @@ impl Browser<'_> {
                             let state = self.gallery.status(e, &entry);
                             if i == index {
                                 if let Ok(s) = &state {
+                                    requirements.inputs.clone_from(&s.requirements.inputs);
+                                    requirements.approval = s.requirements.approval;
                                     requirements.tools.clone_from(&s.requirements.tools);
                                     requirements.seconds = s.requirements.seconds;
                                 }
@@ -177,7 +185,7 @@ impl Browser<'_> {
                     };
                     writeln!(
                         text,
-                        "{marker} {:<9} {:<title_width$}    {state}",
+                        "{marker} {:<name_width$} {:<title_width$}    {state}",
                         e.name, cards[e.name].purpose
                     )
                     .unwrap();
@@ -194,9 +202,15 @@ impl Browser<'_> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
+                let answer = if requirements.approval {
+                    tr!(l, "Your approval required")
+                } else {
+                    tr!(l, "No answer needed")
+                };
                 let timing = tr!(
                     l,
-                    "≈ {seconds} s   ·   {tools}   ·   Offline   ·   No answer needed",
+                    "≈ {seconds} s   ·   {tools}   ·   Offline   ·   {answer}",
+                    answer,
                     seconds = requirements.seconds,
                     tools
                 );
@@ -218,9 +232,15 @@ impl Browser<'_> {
                 } else {
                     String::new()
                 };
+                let preview = if requirements.inputs.is_some() {
+                    tr!(l, "Plan saves the project without starting a run.")
+                } else {
+                    tr!(l, "Plan saves a project and queues local tasks.")
+                };
                 let hints = tr!(
                     l,
-                    "p Plan saves a project and queues local tasks.\n↑↓ Select   Enter {action}   h History   c Copy   {info}q Quit",
+                    "p {preview}\n↑↓ Select   Enter {action}   h History   c Copy   {info}q Quit",
+                    preview,
                     action = enter,
                     info
                 );
@@ -320,28 +340,14 @@ impl Browser<'_> {
                         }
                     }
                     drop(screen);
-                    action = self
-                        .gallery
-                        .choose(example, Choice::Confirm(&entry), run_id)?;
+                    action =
+                        self.gallery
+                            .choose(example, Choice::Confirm(entry.as_ref()), run_id)?;
                 }
                 Action::Incomplete(entry, status) => return self.partial(example, &entry, &status),
                 Action::Result(entry) => return self.details(example, &entry),
-                Action::Launch(entry, command) => {
-                    let code = self.gallery.execute(example, &entry, command)?;
-                    if matches!(command, Command::Watch) && code == 0 {
-                        return Ok(());
-                    }
-                    if let Some(current) = self
-                        .gallery
-                        .history(example)?
-                        .iter()
-                        .find(|e| e.address == entry.address)
-                        && (current.closed || code != 0)
-                    {
-                        return self.details(example, current);
-                    }
-                    return Ok(());
-                }
+                Action::Detached => return Ok(()),
+                Action::Forwarded(_) => unreachable!("batch only"),
             }
         }
     }
@@ -534,6 +540,14 @@ impl Browser<'_> {
                 total = steps.total
             );
             write!(body, "\n  {checked}").unwrap();
+            if steps.skipped > 0 {
+                write!(
+                    body,
+                    "    ·    {}",
+                    tr!(l, "Skipped steps  {count}", count = steps.skipped)
+                )
+                .unwrap();
+            }
             if repairs > 0 {
                 write!(
                     body,
@@ -596,6 +610,15 @@ impl Browser<'_> {
             };
             drop(screen);
             self.gallery.execute(example, entry, command)?;
+            if matches!(command, Command::Resume)
+                && let Some(finished) = self
+                    .gallery
+                    .history(example)?
+                    .iter()
+                    .find(|e| e.address == entry.address && e.closed)
+            {
+                return self.details(example, finished);
+            }
             return Ok(());
         }
     }
@@ -677,7 +700,6 @@ impl Browser<'_> {
 // available for the complete bindings, conditions and program arguments.
 fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
     let invalid = || Error::Runtime(msg!("Cannot read the checked plan."));
-    let jobs = plan["queue"]["jobs"].as_array().ok_or_else(invalid)?;
     let nodes = plan["nodes"].as_object().ok_or_else(invalid)?;
     let mut text = format!(
         "\n  {}\n",
@@ -694,21 +716,30 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
             .unwrap_or_default()
             .to_owned()
     };
-    for job in jobs {
-        let id = job["jobId"].as_str().ok_or_else(invalid)?;
-        let mut label = key(job);
-        for dep in job["after"].as_array().ok_or_else(invalid)? {
-            let parent = jobs
-                .iter()
-                .find(|j| j["jobId"] == *dep)
-                .ok_or_else(invalid)?;
-            write!(label, "   ←   {}", key(parent)).unwrap();
+    let mut sections = Vec::new();
+    if let Some(jobs) = plan["queue"]["jobs"].as_array() {
+        for job in jobs {
+            let id = job["jobId"].as_str().ok_or_else(invalid)?;
+            let mut label = key(job);
+            for dep in job["after"].as_array().ok_or_else(invalid)? {
+                let parent = jobs
+                    .iter()
+                    .find(|j| j["jobId"] == *dep)
+                    .ok_or_else(invalid)?;
+                write!(label, "   ←   {}", key(parent)).unwrap();
+            }
+            sections.push((format!("{id}/"), label));
         }
+    } else {
+        let mut label = plan["workflow"].as_str().ok_or_else(invalid)?.to_owned();
+        for (name, value) in plan["inputs"].as_object().ok_or_else(invalid)? {
+            write!(label, "   {name}={value}").unwrap();
+        }
+        sections.push((String::new(), label));
+    }
+    for (prefix, label) in sections {
         writeln!(text, "\n  {label}").unwrap();
-        for (name, node) in nodes
-            .iter()
-            .filter(|(name, _)| name.starts_with(&format!("{id}/")))
-        {
+        for (name, node) in nodes.iter().filter(|(name, _)| name.starts_with(&prefix)) {
             let uses = node["uses"].as_str().ok_or_else(invalid)?;
             let definition = &plan["definitions"][uses];
             let command = definition["argv"].as_array().map_or_else(
@@ -720,12 +751,7 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
                         .join(" ")
                 },
             );
-            let short = |s: &str| {
-                s.strip_prefix(id)
-                    .and_then(|v| v.strip_prefix('/'))
-                    .unwrap_or(s)
-                    .to_owned()
-            };
+            let short = |s: &str| s.strip_prefix(&prefix).unwrap_or(s).to_owned();
             let needs = node["needs"]
                 .as_array()
                 .ok_or_else(invalid)?
@@ -733,7 +759,11 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
                 .filter_map(Value::as_str)
                 .map(short)
                 .collect::<Vec<_>>();
-            write!(text, "    {:<15} {command}", short(name)).unwrap();
+            let mut step = short(name);
+            if node["foreach"].is_object() && node["foreach"].get("members").is_none() {
+                step.push_str(" × N");
+            }
+            write!(text, "    {step:<15} {command}").unwrap();
             if !needs.is_empty() {
                 write!(text, "   ←   {}", needs.join(" + ")).unwrap();
             }

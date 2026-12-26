@@ -1372,6 +1372,15 @@ def gallery():
     assert run(root, "get", "demo")["data"]["demos"]["feature"]["tools"] == ["python3", "sh"]
     switch(new)
     assert run(root, "demo", "feature", code=2)["runId"] == rid
+    # The direct workflow has no queued ID before run. Distinct builds
+    # have different workspaces but must share a single open decision.
+    clients = [start(root, "demo", "newsroom", cli=exe) for exe in (saved, site.ap)]
+    replies = [check(child, (2, 3))[0] for child in clients]
+    assert sorted(child.returncode for child in clients) == [2, 3], replies
+    assert replies[0]["runId"] == replies[1]["runId"]
+    running, = (reply for reply in replies if reply["command"] == "run")
+    run(Path(running["data"]["status"]["workspace"]), "cancel", "--run", running["runId"])
+
     unavailable = saved.with_suffix(".away")
     saved.rename(unavailable)
     try:
