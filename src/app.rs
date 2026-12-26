@@ -426,11 +426,9 @@ impl Session {
             return Ok(true);
         }
 
-        let Some(action) = self
-            .state
-            .reservations()
-            .find(|a| self.state.withdrawn(&a.attempt_id) || runtime.available(a))
-        else {
+        let Some(action) = self.state.reservations().find(|a| {
+            self.state.withdrawn(&a.attempt_id) || self.state.can_admit(a) && runtime.available(a)
+        }) else {
             return Ok(false);
         };
         let attempt_id = action.attempt_id.clone();
@@ -438,7 +436,7 @@ impl Session {
             self.release_reservation(db, id, attempt_id, runtime.now().map_err(Error::Runtime)?)?;
             return Ok(true);
         }
-        if self.state.paused() {
+        if !self.state.can_admit(action) {
             return Ok(false);
         }
 
@@ -897,7 +895,7 @@ impl Session {
                 || self
                     .state
                     .reservations()
-                    .any(|a| !self.state.paused() || self.state.withdrawn(&a.attempt_id));
+                    .any(|a| self.state.can_admit(a) || self.state.withdrawn(&a.attempt_id));
             let poll = if idle && !listening {
                 Poll::Pending
             } else {
@@ -927,7 +925,7 @@ impl Session {
             match poll {
                 Poll::Prepared { attempt_id, result } => {
                     wake |= self.state.verifications().next().is_some();
-                    if !self.state.paused()
+                    if self.state.can_admit_attempt(&attempt_id)
                         && self.state.pending(&attempt_id)
                         && !self.state.withdrawn(&attempt_id)
                     {

@@ -1,0 +1,35 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+maxParallel = 2
+
+[git]
+prepare = ["./bin/prepare"]
+verify = ["./bin/verify"]
+
+[operations."discover@1"]
+kind = "external"
+description = "Find project modules to analyse"
+argv = ["./bin/analyze", "discover"]
+outputs.modules = { type = "array", items = { type = "string", minLength = 1 }, maxItems = 20, uniqueItems = true }
+
+[operations."analyze@1"]
+kind = "external"
+description = "Analyse one module in the shared temporary group worktree"
+argv = ["./bin/analyze", "analyze"]
+inputs.module = { type = "string", minLength = 1 }
+inputs.scope = { type = "string", minLength = 1 }
+outputs.report = { type = "string", format = "artifact" }
+
+[operations."write@1"]
+kind = "external"
+description = "Save accepted module reports and a summary in the author worktree"
+argv = ["./bin/analyze", "write"]
+inputs.modules = { type = "array", items = { type = "string", minLength = 1 } }
+inputs.reports = { type = "array", items = { type = "string", format = "artifact" } }
+outputs.summary = { type = "string", format = "artifact" }
+
+[operations."ship@1"]
+kind = "workflow"
+workflow = "git-delivery"

@@ -1,0 +1,28 @@
+version = 1
+description = "Discover modules, analyse each in one temporary worktree and commit the combined reports"
+inputs = ["scope"]
+
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+
+[[nodes]]
+id = "analyze"
+uses = "analyze@1"
+foreach = { from = "discover.modules", as = "module" }
+inputs.scope = { from = "input.scope" }
+
+[[nodes]]
+id = "write"
+uses = "write@1"
+inputs.modules = { from = "discover.modules" }
+inputs.reports = { from = "analyze.report" }
+
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["write"]
+
+[outputs]
+commit = { from = "ship.commit" }
+summary = { from = "write.summary" }

@@ -294,7 +294,7 @@ pub(crate) fn get(
         "run" => {
             data["continuation"] = json!(
                 r#"Fragments of different requests to an executor. The output names and the paths are examples. For external these fields are at the root of the JSON on stdin. In the common agent packet they are inside request next to request.inputs. The packet also has assignment, outputs (schemas), work, recovery and protocol. The CLI adapter chooses how to pass it through stdin. For example, agy gets one JSON line with a user event and the text of the whole packet in message.content.
-For local artifact outputs each turn gets its own artifactDir relative to workspace. Write under that directory and return a path relative to it, for example "draft.txt". Read inputs and previousOutputs relative to workspace. In Git all paths are relative to the worktree.
+For direct, local and Git foreach group artifact outputs each turn gets its own artifactDir relative to workspace. Write under that directory and return a path relative to it, for example "draft.txt". Read inputs and previousOutputs relative to workspace. Other Git steps resolve output paths relative to the worktree.
 First turn  {"artifactDir":"dir-1","inputs":{"topic":"Topic"}}
 Repair  {"artifactDir":"dir-2","inputs":{"topic":"Topic"},"repair":[{"attemptId":"1:author:1","output":"draft","nodeId":"review","message":"Add an example"}],"previousOutputs":{"draft":{"revision":4,"value":".autopilot-copy-previous-abc"}}}
 Retry without a previous output after a submission defect  {"inputs":{"spec":"spec/actual/010-page.md"},"repair":[{"attemptId":"J1:J1/author:2","output":"J1/ship/snapshot.tree","nodeId":"J1/ship/snapshot","message":"The log is missing"}],"previousOutputs":{}}

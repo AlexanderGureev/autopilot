@@ -253,12 +253,27 @@ fn markers(
                 }
                 continue;
             }
-            if file.file_type()?.is_dir()
-                && path.extension().is_none()
-                && path.with_extension("owned").symlink_metadata()?.is_file()
-            {
-                slots.push(path);
-                continue;
+            if file.file_type()?.is_dir() && path.extension().is_none() {
+                if path
+                    .with_extension("owned")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+                {
+                    slots.push(path);
+                    continue;
+                }
+                if name.starts_with("group-")
+                    && let Some(group_res) =
+                        receipt::read::<Reservation>(&path.with_extension("reserved"))?
+                    && receipt::identity(&path).is_ok_and(|id| id == group_res.identity)
+                    && fs::read_dir(&path)?.next().is_none()
+                {
+                    continue;
+                }
+                return Err(Error::other(format!(
+                    "{}: missing ownership marker",
+                    path.display()
+                )));
             }
             if !file.file_type()?.is_file() {
                 return Err(Error::other(format!(
@@ -268,6 +283,31 @@ fn markers(
             }
 
             if name == "author.reserved" {
+                continue;
+            }
+            if let Some(slot) = name.strip_suffix(".reserved")
+                && slot.starts_with("group-")
+            {
+                let group_res = receipt::read::<Reservation>(&path)?.ok_or_else(invalid)?;
+                if !group_res
+                    .identity
+                    .split_once(':')
+                    .is_some_and(|(d, i)| d.parse::<u64>().is_ok() && i.parse::<u64>().is_ok())
+                    || !object(&group_res.base)
+                {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            if let Some(slot) = name.strip_suffix(".releasing")
+                && slot.starts_with("group-")
+            {
+                let owned = folder.join(format!("{slot}.owned"));
+                if !owned.symlink_metadata().is_ok_and(|m| m.is_file())
+                    || fs::read_to_string(&path)? != fs::read_to_string(&owned)?
+                {
+                    return Err(invalid());
+                }
                 continue;
             }
 
@@ -284,7 +324,10 @@ fn markers(
             }
             let (owner, rest) = marker.split_once('\n').ok_or_else(invalid)?;
             let (head, commit) = rest.split_once('\n').ok_or_else(invalid)?;
-            if !(slot == "author" || slot.starts_with("integration-") || slot.starts_with("copy-"))
+            if !(slot == "author"
+                || slot.starts_with("integration-")
+                || slot.starts_with("copy-")
+                || slot.starts_with("group-"))
                 || !owner
                     .split_once(':')
                     .is_some_and(|(d, i)| d.parse::<u64>().is_ok() && i.parse::<u64>().is_ok())

@@ -1,6 +1,35 @@
 use super::super::model::*;
 use crate::message::Message;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TreeStage {
+    Preparing { opened: bool },
+    Active,
+    Releasing,
+    Released,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GroupTree {
+    pub job_id: String,
+    pub group_id: String,
+    pub prepare_node: String,
+    pub release_node: String,
+    pub members: Vec<String>,
+    pub attached: bool,
+    pub stage: TreeStage,
+}
+
+impl GroupTree {
+    pub fn opened(&self) -> bool {
+        !matches!(self.stage, TreeStage::Preparing { opened: false })
+    }
+
+    pub fn unreleased(&self) -> bool {
+        self.opened() && self.stage != TreeStage::Released
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct SessionOwner {
     pub provider: String,

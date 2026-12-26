@@ -491,6 +491,13 @@ impl PreparedTools {
                     }
                 }
             }
+            Phase::PrepareGroup => {
+                let group = plan.nodes[&action.node_id].parent.as_deref()?;
+                let uses = &plan.nodes[group].uses;
+                if let Some(argv) = plan.definitions[uses].operation.argv() {
+                    add(uses, argv);
+                }
+            }
             Phase::Prepare => {
                 let uses = &plan.nodes[&action.node_id].uses;
                 if let Some(argv) = plan.definitions[uses].operation.argv() {

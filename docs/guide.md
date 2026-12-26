@@ -184,7 +184,7 @@ Code 0, a non-empty `message` and an exact match with the ports are required. On
 
 - After a question the same inputs come with `requestId` and `answer`. On a repair they come instead with `previousOutputs`, which holds revisions and values, and with `repair`, which holds the author's `attemptId`, the `output`, the reviewer's `nodeId` and the `message`. A new turn has its own ID.
 - For a file declare `{ type = "string", format = "artifact" }` on both ports. Each reader gets a separate copy. Read paths in `inputs` and `previousOutputs` relative to `workspace`. A plain string is passed literally.
-- In a direct run or a `local` queue an `external` or `agent` request with a file output includes `artifactDir`. It points from `workspace` to an empty directory for this attempt. Use the new path on every retry, answer and repair. Git output paths remain relative to the worktree root.
+- In a direct run, a `local` queue, or a Git dynamic `foreach` group, an `external` or `agent` request with a file output includes `artifactDir`. It points from `workspace` to an empty directory for this attempt. Use the new path on every retry, answer and repair. Other Git steps resolve output paths relative to the worktree root.
 - Return a path to a regular file without `..` or symlinks. For `<artifactDir>/preview/result.txt` return `preview/result.txt`. If one file cannot be read, the whole response fails. Autopilot removes the temporary directory after saving the files. Copy the result from the path in `ap inspect` before `clean`.
 - In an existing local script replace `Path("result.txt").write_text(text)` with a write under `artifactDir`. Keep the short name in the response. A file in the workspace root will fail capture.
 
@@ -543,7 +543,7 @@ ap inbox
 The example's `offline` marker makes the seventh read fail. The first `resume` asks permission to repeat that external effect. Check `ap show REQUEST` with the requestId for `read/6`. If it is safe to repeat, use `ap answer REQUEST --approve`, then `ap resume` and `ap inspect read --json`. The other 19 results survive. Addressed `retry` is only for eligible agent failures. For a rehearsal with three files save `data.examples.summary` from `ap get simulate --json` as `answers.json`. Use the first command with `simulate` in place of `run` and append `--answers answers.json`. Answers name the executable paths, such as `read/0`.
 
 - For a plan-time list declare `documents` in the workflow inputs (including through ordinary calls) and apply `foreach` to an `external`, `agent` or `workflow` node. Each element is checked before the run. Bind the other ports once.
-- For a list produced during the run point `foreach.from` at a predecessor's array output with a known item type on an `external` or `agent` node (including through ordinary workflow calls, in direct runs and `local` queues; Git queues reject dynamic groups before execution). Repeated subgraphs (`workflow`) stay for plan-time lists.
+- For a list produced during the run point `foreach.from` at a predecessor's array output with a known item type on an `external` or `agent` node (including through ordinary workflow calls). It works in direct runs, `local` queues, ordinary Git jobs without delivery, and before the sole `git.snapshot` of a Git delivery job; other Git positions (such as milestone audits or steps after `snapshot`) are rejected before execution. Repeated subgraphs (`workflow`) stay for plan-time lists.
 - In [competitors](../examples/competitors) one [workflow](../examples/competitors/workflows/competitors.toml) finds items, analyses each in parallel and combines one summary without network or models:
 
 ```toml
@@ -575,6 +575,21 @@ ap run --workflow competitors --input topic=cli
 - `when` and `after` gate the whole group. `after = ["read"]` waits for all members. A skipped group has no outputs; a required read of a skipped output fails, including a skipped list source. Every actual program uses the usual slots, resources, timeouts, retry and `reuse` rules. Separate jobs linked by `--after` only specify order.
 - `nodes.read.foreach.members` gives the paths in list order. Each output collects one value per member, including duplicates and nested arrays. An empty list runs no readers and gives `[]` if the consumer permits it. Only the complete result is released. Its version has `attemptId = null`. Approval preserves the ordered `members` with their sources, versions and attempt IDs.
 - For an `artifact` element, a static list pins each input file and a dynamic source must provide verified file versions (such as a preceding `foreach` group, including through an approval). Ordinary JSON strings and JSON file paths are never expanded into files. To receive a group of file outputs declare `{ type = "array", items = { type = "string", format = "artifact" } }`. Each reader gets its own copies. Export the group port in `[outputs]`. In `artifacts`, match the output name and zero-based `index` to the version and SHA-256.
+- In a Git queue ([analyze](../examples/analyze)), a dynamic `foreach` group lets one job inspect many modules in parallel (`discover → analyze × N → write → ship`, or `discover → analyze × N` exporting `[outputs]` without a commit) without creating one worktree or dependency install per module:
+
+```sh
+chmod +x bin/analyze bin/prepare bin/verify
+git init -b main && git add . && git commit -m Example
+ap add --workflow analyze --input scope=security --dry-run
+ap add --workflow analyze --input scope=security
+ap plan
+ap run
+```
+
+  - For a nonempty group, Autopilot opens one run-owned temporary worktree from the same pinned base commit that the job started from (never uncommitted edits of the owner or author) and runs `git.prepare` once before the first member. An empty, skipped or invalid-input group opens no worktree. Author worktree, commit verification (`verify`) and integration (`candidate`) keep their own separate preparation.
+  - All trusted members of that group version share this temporary `workspace`, while every start with a file output gets its own empty `artifactDir` (so all attempts may return `report.md`). Only fully accepted outputs and saved artifacts cross the group boundary: ordered steps in the separate author worktree (such as `write`) receive verified copies from storage before `git.snapshot`. A dynamic group is not a delivery writer and never replaces a mandatory spec author.
+  - **Trust boundary and cleanup.** Trusted programs share the temporary group worktree; undeclared edits from a member (including a failed one) may be visible to sibling members until cleanup and are deleted together with ignored files when the group finishes, cancels, revokes or leaves via `remove --abandon`. Secrets and external effects outside the worktree are not rolled back. If ownership, registration, HEAD, index or lock cannot be confirmed, Autopilot preserves the doubtful worktree and reports the reason and path for inspection; protection of author and copy worktrees and `clean` rules remain strict.
+  - **Difference from separate queue jobs.** Separate queue jobs each get their own worktree, priority, dependencies and optional delivery chain; a dynamic `foreach` group fans out analysis inside one job on one temporary worktree and feeds accepted results back into that job.
 
 ## Sources and documents
 

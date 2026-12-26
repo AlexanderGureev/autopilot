@@ -769,14 +769,6 @@ impl Plan {
         {
             return Err(format!("{id}: {} cannot use reuse in a Git queue", step.uses).into());
         }
-        if q.target.is_some()
-            && let Some((id, _)) = self
-                .nodes
-                .iter()
-                .find(|(_, node)| node.foreach.as_ref().is_some_and(|g| g.members.is_none()))
-        {
-            return Err(format!("{id}: dynamic foreach is not supported in a Git queue").into());
-        }
         (catalog.configure)(catalog, self, &mut q)?;
         for (id, audit) in &q.audits {
             // Any member can be the first or last accepted in the group.

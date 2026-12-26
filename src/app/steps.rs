@@ -71,7 +71,9 @@ impl Plan {
         }
         match self.queue.as_ref()?.routes.get(id)?.first()? {
             Phase::Checkout => Some(msg!("Prepare")),
+            Phase::GroupCheckout => Some(msg!("Prepare group")),
             Phase::Cleanup => Some(msg!("Clean up")),
+            Phase::GroupRelease => Some(msg!("Release group")),
             _ => None,
         }
     }
@@ -114,6 +116,10 @@ impl Question {
 
 pub(crate) fn generation(plan: &Plan, id: &str) -> Option<usize> {
     plan.queue.as_ref()?.generation(plan.job(id))
+}
+
+pub(crate) fn same_generation(current: Option<usize>, recorded: Option<usize>) -> bool {
+    current.is_none() || recorded == current
 }
 
 #[derive(Clone, Copy)]
@@ -206,9 +212,10 @@ impl Step<'_> {
 impl Session {
     pub fn question(&self, key: &str) -> Option<(&str, &Question)> {
         self.questions.iter().find_map(|(id, questions)| {
+            let current = generation(&self.plan, id);
             let q = questions
                 .iter()
-                .find(|q| q.id == key && q.generation == generation(&self.plan, id))?;
+                .find(|q| q.id == key && same_generation(current, q.generation))?;
             Some((id.as_str(), q))
         })
     }
@@ -271,7 +278,10 @@ impl Session {
             let Some(q) = self.questions.get_mut(id).and_then(|list| list.last_mut()) else {
                 continue;
             };
-            if q.invalidated.is_some() || q.retry || q.generation != generation(&self.plan, id) {
+            if q.invalidated.is_some()
+                || q.retry
+                || !same_generation(generation(&self.plan, id), q.generation)
+            {
                 continue;
             }
             let withdrawn = q.closed == Some(self.history.len())
@@ -393,7 +403,7 @@ impl Session {
             .get(node)
             .into_iter()
             .flatten()
-            .filter(|q| q.generation == current)
+            .filter(|q| same_generation(current, q.generation))
             .collect();
 
         let attempts = self
@@ -409,7 +419,8 @@ impl Session {
     pub fn current_attempts(&self) -> impl Iterator<Item = Attempt<'_>> {
         self.attempts().into_iter().filter(|a| {
             let id = &a.action.node_id;
-            self.plan.nodes.contains_key(id) && generation(a.plan, id) == generation(&self.plan, id)
+            self.plan.nodes.contains_key(id)
+                && same_generation(generation(&self.plan, id), generation(a.plan, id))
         })
     }
 
@@ -579,7 +590,9 @@ impl Session {
         let prior = self
             .issues()
             .take_while(|(_, _, x)| x.attempt_id != action.attempt_id)
-            .filter(|(p, _, x)| x.node_id == *node && generation(p, node) == generation(plan, node))
+            .filter(|(p, _, x)| {
+                x.node_id == *node && same_generation(generation(plan, node), generation(p, node))
+            })
             .last();
         let response = self
             .questions
@@ -588,7 +601,7 @@ impl Session {
             .flatten()
             .rev()
             .find(|q| {
-                q.generation == generation(plan, node)
+                same_generation(generation(plan, node), q.generation)
                     && q.closed.is_some_and(|index| {
                         index <= a.issued && prior.is_some_and(|(_, i, _)| i < index)
                     })

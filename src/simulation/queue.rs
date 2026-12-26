@@ -521,11 +521,15 @@ pub(super) fn send(s: &mut Session, event: Event) -> Result<(), Message> {
 fn at(s: &mut Session, time: u64, event: Event) -> Result<(), Message> {
     let mut db = Memory::snapshot(s);
     s.apply(&mut db.journal(), "run", event, time)?;
-    while !s.state.paused()
-        && let Some(a) = s.state.reservation()
-    {
-        let attempt_id = a.attempt_id.clone();
-        let site = super::site(&s.plan, a);
+    loop {
+        let Some((attempt_id, site)) = s
+            .state
+            .reservations()
+            .find(|a| s.state.can_admit(a))
+            .map(|a| (a.attempt_id.clone(), super::site(&s.plan, a)))
+        else {
+            break;
+        };
         s.apply(
             &mut db.journal(),
             "run",
@@ -854,7 +858,7 @@ fn automatic(s: &Session, a: &Action) -> Outcome {
     let w = a.work.as_ref().unwrap();
     let job = s.plan.job(&a.node_id);
     match w.phase {
-        Checkout => out("base", json!(w.base)),
+        Checkout | GroupCheckout => out("base", json!(w.base)),
         CheckCriteria => Outcome::Completed {
             message: s.plan.queue.as_ref().unwrap().editions[job].review(&w.candidate),
             outputs: Map::new(),
@@ -904,7 +908,7 @@ fn finished(a: &Action, outcome: Outcome) -> Event {
         };
         diagnostics.conflict_versions = Some(Ok([before.into(), after.into()]));
     }
-    if matches!(phase, Author | Resolve | Execute) {
+    if matches!(phase, Author | Resolve | Execute | GroupExecute) {
         if matches!(outcome, Outcome::Completed { .. }) && a.assignment.provider().is_some() {
             diagnostics.agent_fact = Some(crate::app::AgentFact::Response);
             diagnostics.program_start = Some(crate::app::ProgramStart::Confirmed);
@@ -916,12 +920,21 @@ fn finished(a: &Action, outcome: Outcome) -> Event {
                 .unwrap_or_else(|| format!("session-{}", a.attempt_id)),
         );
     }
-    if let Outcome::Completed { outputs, .. } = &outcome
-        && outputs.contains_key("attachment")
-    {
-        diagnostics
-            .artifacts
-            .insert("attachment".into(), "digest".into());
+    if let Outcome::Completed { outputs, .. } = &outcome {
+        for port in a.artifact_ports() {
+            if outputs.contains_key(port) {
+                diagnostics.artifacts.insert(
+                    port.clone(),
+                    format!("digest-{}", a.attempt_id.replace(':', "-")),
+                );
+            }
+        }
+        if outputs.contains_key("attachment") {
+            diagnostics
+                .artifacts
+                .entry("attachment".into())
+                .or_insert_with(|| "digest".into());
+        }
     }
     if matches!(outcome, Outcome::Failed { .. }) {
         diagnostics.exit_code = Some(1);
@@ -2760,6 +2773,204 @@ pub(super) fn invalid_graphs() -> Result<Session, Message> {
             .is_err(),
         "nested authority",
     )?;
+
+    // Dynamic foreach placement rules in Git queues.
+    let dyn_project = format!(
+        r#"{PROJECT}
+[operations."find@1"]
+kind = "external"
+argv = ["find"]
+outputs.items = {{ type = "array", items = {{ type = "string" }} }}
+[operations."scan@1"]
+kind = "external"
+argv = ["scan"]
+inputs.item = {{ type = "string" }}
+outputs.report = {{ type = "string", format = "artifact" }}
+[operations."scan-spec@1"]
+kind = "external"
+argv = ["scan"]
+inputs.item = {{ type = "string" }}
+inputs.spec = {{ type = "string" }}
+[operations."scan-reuse@1"]
+kind = "external"
+reuse = true
+argv = ["./bin/scan"]
+inputs.item = {{ type = "string" }}
+outputs.report = {{ type = "string" }}
+[operations."writer@1"]
+kind = "external"
+argv = ["write"]
+inputs.reports = {{ type = "array", items = {{ type = "string", format = "artifact" }} }}
+[operations."other@1"]
+kind = "command"
+argv = ["edit"]
+[operations."ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+"#
+    );
+    // 1. Dynamic foreach after snapshot / after verify / parallel to snapshot in delivery job -> rejected.
+    for (name, graph, expected) in [
+        (
+            "after-snapshot",
+            r#"version = 1
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["find"]
+[[nodes]]
+id = "scan"
+uses = "scan@1"
+foreach = { from = "find.items", as = "item" }
+after = ["ship"]
+"#,
+            "only allowed before",
+        ),
+        (
+            "parallel-to-snapshot",
+            r#"version = 1
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "scan"
+uses = "scan@1"
+foreach = { from = "find.items", as = "item" }
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["find"]
+"#,
+            "only allowed before",
+        ),
+        (
+            "parallel-writers-with-group",
+            r#"version = 1
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "scan"
+uses = "scan@1"
+foreach = { from = "find.items", as = "item" }
+[[nodes]]
+id = "write"
+uses = "writer@1"
+inputs.reports = { from = "scan.report" }
+[[nodes]]
+id = "other"
+uses = "other@1"
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["write", "other"]
+"#,
+            "unordered writers",
+        ),
+        (
+            "reuse-in-git",
+            r#"version = 1
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "scan"
+uses = "scan-reuse@1"
+foreach = { from = "find.items", as = "item" }
+"#,
+            "cannot use reuse in a Git queue",
+        ),
+    ] {
+        let mut w = workflows();
+        w.insert(name.into(), graph.into());
+        let cfg = Catalog::read(&dyn_project, &w)?;
+        let err = select(
+            &mut empty(&cfg),
+            &cfg,
+            Add {
+                workflow: Some(name.into()),
+                ..Default::default()
+            },
+        )
+        .expect_err(&format!("invalid dynamic Git graph {name} accepted"))
+        .english();
+        ensure(err.contains(expected), &format!("{name}: {err}"))?;
+    }
+    // 2. Dynamic foreach in a milestone audit (with or without delivery) -> rejected before start.
+    for audit_graph in [
+        r#"version = 1
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "scan"
+uses = "scan@1"
+foreach = { from = "find.items", as = "item" }
+"#,
+        r#"version = 1
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "scan"
+uses = "scan@1"
+foreach = { from = "find.items", as = "item" }
+[[nodes]]
+id = "write"
+uses = "writer@1"
+inputs.reports = { from = "scan.report" }
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["write"]
+"#,
+    ] {
+        let mut w = workflows();
+        w.insert("audit".into(), audit_graph.into());
+        let cfg = Catalog::read(&dyn_project, &w)?;
+        let err = select(&mut empty(&cfg), &cfg, add(&["010"]))
+            .expect_err("dynamic foreach in milestone audit accepted")
+            .english();
+        ensure(err.contains("milestone audit"), &err)?;
+    }
+    // 3. Dynamic foreach cannot replace the mandatory spec writer.
+    {
+        let mut w = workflows();
+        w.insert(
+            "spec-only-group".into(),
+            r#"version = 1
+inputs = ["spec"]
+[[nodes]]
+id = "find"
+uses = "find@1"
+[[nodes]]
+id = "scan"
+uses = "scan-spec@1"
+foreach = { from = "find.items", as = "item" }
+inputs.spec = { from = "input.spec" }
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["scan"]
+"#
+            .into(),
+        );
+        let cfg = Catalog::read(&dyn_project, &w)?;
+        let err = select(
+            &mut empty(&cfg),
+            &cfg,
+            Add {
+                workflow: Some("spec-only-group".into()),
+                ..add(&["010"])
+            },
+        )
+        .expect_err("dynamic group satisfied mandatory spec writer")
+        .english();
+        ensure(err.contains("assigned spec path"), &err)?;
+    }
     Ok(s)
 }
 

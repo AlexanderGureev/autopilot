@@ -1,6 +1,6 @@
 use super::activity::{Line, Missing, Observation, Observed, unknown};
 use super::delivery::Candidate;
-use super::steps::{Attempt, Source, generation, hidden};
+use super::steps::{Attempt, Source, generation, hidden, same_generation};
 use super::view::{Address, Advice, Artifact};
 use super::{
     Answer, Map, Material, Mode, Operation, Outcome, ProgramStart, Session, Site, Status, Turn,
@@ -636,12 +636,11 @@ impl Session {
         let plan = a.plan;
         let job = plan.job(node);
         let step = plan.step(node);
-        let workflow = plan.queue.as_ref().map_or(&plan.workflow, |q| {
-            q.owners()
-                .find(|(id, _, _)| *id == job)
-                .expect("planned owner")
-                .1
-        });
+        let workflow = plan
+            .queue
+            .as_ref()
+            .and_then(|q| q.owners().find(|(id, _, _)| *id == job).map(|(_, w, _)| w))
+            .unwrap_or(&plan.workflow);
         let needs = step
             .needs
             .iter()
@@ -679,7 +678,9 @@ impl Session {
         let next_attempt_id = self
             .issues()
             .find(|(p, i, x)| {
-                *i > a.issued && x.node_id == *node && generation(p, node) == generation(plan, node)
+                *i > a.issued
+                    && x.node_id == *node
+                    && same_generation(generation(p, node), generation(plan, node))
             })
             .map(|(_, _, x)| x.attempt_id.clone());
         let pending = if live {
@@ -718,7 +719,7 @@ impl Session {
         };
         let attention = self.attention(live);
         let current = self.plan.nodes.contains_key(node)
-            && generation(&self.plan, node) == generation(plan, node);
+            && same_generation(generation(&self.plan, node), generation(plan, node));
         let issue = attention
             .iter()
             .find(|p| current && p.progress.node_id.as_ref() == Some(node))

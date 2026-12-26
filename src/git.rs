@@ -1045,7 +1045,10 @@ impl Git {
     ) -> Result<Attempt<'a>, Message> {
         let job = &a.job_id;
         let work = a.work.as_ref().unwrap();
-        let generation = queue.generation(job).ok_or("unknown worktree owner")?;
+        let generation = queue
+            .generation(job)
+            .or(work.generation)
+            .ok_or("unknown worktree owner")?;
         let assignment = format!("{job}-{generation}");
         let folder = self.root.join("work").join(&assignment);
         let dir = folder.join(&work.slot);
@@ -1163,6 +1166,7 @@ impl Workspace for Git {
             ctx.folder.join("refs"),
             ctx.dir.clone(),
             ctx.dir.with_extension("owned"),
+            ctx.dir.with_extension("releasing"),
             ctx.reservation(),
         ] {
             if path.is_symlink() {
@@ -1246,7 +1250,7 @@ impl Workspace for Git {
             if run != self.run || attempt != a.attempt_id || phase != ctx.scope.work.phase {
                 return Err("wrong Git action receipt".into());
             }
-            if ctx.scope.work.phase == Phase::Checkout
+            if matches!(ctx.scope.work.phase, Phase::Checkout | Phase::GroupCheckout)
                 && matches!(result, Outcome::Completed { .. })
             {
                 return ctx.recover_checkout();
@@ -1397,14 +1401,17 @@ impl Attempt<'_> {
     fn create(&self, base: &str) -> Result<(), Message> {
         fs::create_dir_all(&self.folder).map_err(error)?;
         let dir = self.dir.to_str().ok_or("invalid path")?;
-        let reserved = self.scope.work.phase == Phase::Checkout
-            && self.reservation().try_exists().map_err(error)?;
+        let checkout = matches!(
+            self.scope.work.phase,
+            Phase::Checkout | Phase::GroupCheckout
+        );
+        let reserved = checkout && self.reservation().try_exists().map_err(error)?;
         if !reserved && self.dir.try_exists().map_err(error)? {
             return Err(format!("worktree collision {dir}").into());
         }
         // Git accepts an existing empty directory. Reserve its inode before
         // worktree add so a crash cannot turn a mere path into proof of ownership.
-        if self.scope.work.phase == Phase::Checkout && !reserved {
+        if checkout && !reserved {
             fs::create_dir(&self.dir).map_err(error)?;
             let reservation = Reservation {
                 identity: identity(&self.dir)?,
@@ -1550,6 +1557,25 @@ impl Attempt<'_> {
                 self.create(base)?;
                 Ok(output("base", base))
             }
+            GroupCheckout => {
+                let base = &w.base;
+                if let Some(result) = self.recover_checkout()? {
+                    return Ok(result);
+                }
+
+                if !self.reservation().try_exists().map_err(error)?
+                    && self.dir.try_exists().map_err(error)?
+                {
+                    return Ok(fact(Fact::Obstacle(format!(
+                        "worktree collision {}. Inspect git worktree list and {}, preserve foreign files, free the path and resume",
+                        self.dir.display(),
+                        self.namespace
+                    ))));
+                }
+
+                self.create(base)?;
+                Ok(output("base", base))
+            }
             Copy => {
                 // A stop may have withdrawn a finished copy. Nothing has used
                 // it yet, so only an intact one can be taken again.
@@ -1638,6 +1664,7 @@ impl Attempt<'_> {
                 )))
             }
             Cleanup => self.cleanup(),
+            GroupRelease => self.release_group(),
             _ => Err("unexpected Git phase".into()),
         }
     }
@@ -1756,8 +1783,9 @@ impl Attempt<'_> {
     fn recover(&self) -> Result<Option<Outcome>, Message> {
         let w = self.scope.work;
         match w.phase {
-            Phase::Checkout => self.recover_checkout(),
+            Phase::Checkout | Phase::GroupCheckout => self.recover_checkout(),
             Phase::Cleanup => self.cleanup().map(Some),
+            Phase::GroupRelease => self.release_group().map(Some),
             Phase::CheckTarget | Phase::CheckCriteria => self.perform().map(Some),
             Phase::Capture | Phase::Commit | Phase::Seal => {
                 let reference = self.reference();
@@ -1929,6 +1957,174 @@ impl Attempt<'_> {
         Ok(())
     }
 
+    fn release_group(&self) -> Result<Outcome, Message> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let w = self.scope.work;
+        let store = self.git.root.join("artifacts");
+        for hash in w.saved_files.values() {
+            crate::app::materials::verify(&store, hash).map_err(error)?;
+        }
+        if !w.slot.starts_with("group-") {
+            return Err(format!("refusing temporary release of non-group slot {}", w.slot).into());
+        }
+
+        let dir = &self.dir;
+        let owned = dir.with_extension("owned");
+        let releasing = dir.with_extension("releasing");
+        let reserved = self.reservation();
+        let obstacle = |reason: &str| {
+            Ok(fact(Fact::Obstacle(format!(
+                "{reason} at {}. Preserve the worktree, inspect git worktree list and status, then resume.",
+                dir.display()
+            ))))
+        };
+
+        for path in [dir.as_path(), &owned, &releasing, &reserved] {
+            if path.is_symlink() {
+                return obstacle("unexpected symlink in worktree markers");
+            }
+        }
+        if !owned.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            // An interrupted GroupCheckout before worktree add leaves at most
+            // an empty reserved directory and its reservation marker.
+            if let Some(res) = receipt::read::<Reservation>(&reserved).map_err(error)?
+                && res.base == w.base
+                && !registered(self.root, dir)?
+            {
+                match dir.symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = fs::remove_file(&reserved);
+                        return Ok(completed("released empty reserved group worktree"));
+                    }
+                    Ok(meta)
+                        if meta.is_dir()
+                            && identity(dir).as_ref() == Ok(&res.identity)
+                            && fs::read_dir(dir)?.next().is_none() =>
+                    {
+                        fs::remove_dir(dir).map_err(error)?;
+                        let _ = fs::remove_file(&reserved);
+                        return Ok(completed("released empty reserved group worktree"));
+                    }
+                    _ => {}
+                }
+            }
+            return obstacle("lost worktree ownership marker");
+        }
+        let owned_data = fs::read_to_string(&owned).map_err(error)?;
+        let mut lines = owned_data.lines();
+        let (Some(owner), Some(expected_head), Some(expected_tree), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return obstacle("unconfirmed worktree ownership marker");
+        };
+        if expected_head != w.base || expected_tree != w.base {
+            return obstacle("unexpected worktree base in ownership marker");
+        }
+
+        let resuming = match releasing.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                if fs::read_to_string(&releasing).map_err(error)? != owned_data {
+                    return obstacle("unconfirmed release marker");
+                }
+                true
+            }
+            Ok(_) => return obstacle("unexpected release marker"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(error(e).into()),
+        };
+
+        match dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !resuming {
+                    return obstacle("lost worktree ownership (directory missing)");
+                }
+                if registered(self.root, dir)? {
+                    return obstacle("dangling worktree registration after interrupted removal");
+                }
+                let _ = fs::remove_file(&reserved);
+                return Ok(completed("released temporary group worktree"));
+            }
+            Err(e) => return Err(error(e).into()),
+            Ok(meta) if !meta.is_dir() => return obstacle("unexpected non-directory worktree"),
+            Ok(_) => {}
+        }
+
+        if identity(dir)? != owner {
+            return obstacle("lost worktree ownership");
+        }
+        if !self.registered_slot(dir)? || !registered(self.root, dir)? {
+            return obstacle("unexpected worktree registration");
+        }
+        if unlocked(dir).is_err() {
+            return obstacle("locked worktree");
+        }
+        if head(dir, "HEAD")? != expected_head {
+            return obstacle("unexpected worktree HEAD");
+        }
+        if !unchanged_index(dir, "HEAD")? {
+            return obstacle("unexpected worktree index changes");
+        }
+
+        let tracked = git(dir, &["ls-files", "--stage", "-z"])?;
+        let mut has_tracked = false;
+        for entry in tracked.split_terminator('\0') {
+            has_tracked = true;
+            let (meta, path) = entry.split_once('\t').ok_or("invalid index entry")?;
+            if let Err(why) = check_module(dir, meta, path) {
+                return obstacle(&why.english());
+            }
+        }
+
+        if !resuming {
+            receipt::publish_file(&releasing, |f| {
+                use std::io::Write;
+                f.write_all(owned_data.as_bytes())
+            })
+            .map_err(error)?;
+        }
+
+        let args = ["ls-files", "-z", "--others", "--directory"];
+        let out = command(dir).args(args).output().map_err(error)?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return obstacle("incomplete untracked file listing");
+        }
+        let mut remove: Vec<PathBuf> = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+            .collect();
+        remove.sort_by_cached_key(|path| {
+            (
+                std::cmp::Reverse(path.components().count()),
+                path.ends_with(".gitignore"),
+            )
+        });
+        for path in remove {
+            if let Err(e) = discard(dir, &path) {
+                return obstacle(&format!("cannot remove {}: {e}", path.display()));
+            }
+        }
+
+        if has_tracked
+            && let Err(e) = git(dir, &["restore", "--worktree", "--source=HEAD", "--", "."])
+        {
+            return obstacle(&format!(
+                "cannot restore worktree: {}",
+                Message::from(e).english()
+            ));
+        }
+        if let Err(e) = git(self.root, &["worktree", "remove", dir.to_str().unwrap()]) {
+            return obstacle(&format!(
+                "cannot remove worktree: {}",
+                Message::from(e).english()
+            ));
+        }
+        let _ = fs::remove_file(&reserved);
+        Ok(completed("released temporary group worktree"))
+    }
+
     fn cleanup(&self) -> Result<Outcome, Message> {
         let w = self.scope.work;
         let store = self.git.root.join("artifacts");
@@ -1942,13 +2138,35 @@ impl Attempt<'_> {
             let item = item?;
             let kind = item.file_type()?;
             let dir = item.path();
+            let group_marker = kind.is_file()
+                && item.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("group-")
+                        && (name.ends_with(".reserved") || name.ends_with(".releasing"))
+                });
             if item.file_name() == "refs"
+                || group_marker
                 || (kind.is_file()
                     && (dir.extension().is_some_and(|s| s == "owned") || dir == self.reservation()))
             {
                 continue;
             }
             let marker = dir.with_extension("owned");
+            if kind.is_dir()
+                && !marker.symlink_metadata().is_ok_and(|m| m.is_file())
+                && item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("group-"))
+                && let Some(res) =
+                    receipt::read::<Reservation>(&dir.with_extension("reserved")).map_err(error)?
+                && identity(&dir).as_ref() == Ok(&res.identity)
+                && fs::read_dir(&dir)?.next().is_none()
+                && !registered(self.root, &dir)?
+            {
+                let _ = fs::remove_dir(&dir);
+                let _ = fs::remove_file(dir.with_extension("reserved"));
+                continue;
+            }
             if !kind.is_dir() || marker.is_symlink() || !marker.is_file() {
                 return Err(format!("missing ownership for {}", dir.display()).into());
             }

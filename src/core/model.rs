@@ -135,6 +135,74 @@ pub(crate) struct Group {
     pub members: Option<Vec<String>>,
 }
 
+pub(crate) fn group_prepare_node(group_id: &str, version: u64) -> String {
+    format!("{group_id}/@prepare/{version}")
+}
+
+pub(crate) fn group_release_node(group_id: &str, version: u64) -> String {
+    format!("{group_id}/@release/{version}")
+}
+
+pub(crate) fn split_group_prepare(id: &str) -> Option<(&str, u64)> {
+    let (group, version) = id.rsplit_once("/@prepare/")?;
+    let parsed = version
+        .parse::<u64>()
+        .ok()
+        .filter(|n| n.to_string() == version)?;
+    Some((group, parsed))
+}
+
+pub(crate) fn split_group_release(id: &str) -> Option<(&str, u64)> {
+    let (group, version) = id.rsplit_once("/@release/")?;
+    let parsed = version
+        .parse::<u64>()
+        .ok()
+        .filter(|n| n.to_string() == version)?;
+    Some((group, parsed))
+}
+
+pub(crate) fn group_prepare_step(
+    group_id: &str,
+    attached: bool,
+    service_retry: Option<ServiceRetry>,
+) -> Step {
+    Step {
+        uses: "@group-prepare".into(),
+        parent: attached.then(|| group_id.to_owned()),
+        internal_to: attached.then(|| group_id.to_owned()),
+        service_retry,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn group_release_step(group_id: &str, attached: bool, needs: Names) -> Step {
+    Step {
+        uses: "@group-release".into(),
+        parent: attached.then(|| group_id.to_owned()),
+        internal_to: attached.then(|| group_id.to_owned()),
+        needs,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn group_prepare_definition() -> Definition {
+    Definition::local(
+        &[],
+        &["base"],
+        msg!("Create and prepare a temporary worktree for the foreach group"),
+        None,
+    )
+}
+
+pub(crate) fn group_release_definition() -> Definition {
+    Definition::local(
+        &[],
+        &[],
+        msg!("Release the temporary worktree of the foreach group"),
+        None,
+    )
+}
+
 pub(crate) fn member_step(group_id: &str, template: &Step, index: usize) -> Step {
     let group = template.foreach.as_ref().expect("foreach template");
     let mut inputs = Map::new();
@@ -636,6 +704,10 @@ pub(crate) struct Reuse {
 }
 
 impl Action {
+    pub fn is_group_release(&self) -> bool {
+        self.work.as_ref().is_some_and(Work::group_release)
+    }
+
     pub fn can_reuse(&self) -> bool {
         matches!(
             &self.reuse,
@@ -1043,6 +1115,12 @@ impl Plan {
     pub(crate) fn step<'a>(&'a self, id: &str) -> std::borrow::Cow<'a, Step> {
         if let Some(step) = self.nodes.get(id) {
             return std::borrow::Cow::Borrowed(step);
+        }
+        if let Some((group, _)) = split_group_prepare(id) {
+            return std::borrow::Cow::Owned(group_prepare_step(group, true, None));
+        }
+        if let Some((group, _)) = split_group_release(id) {
+            return std::borrow::Cow::Owned(group_release_step(group, false, Names::new()));
         }
         let (group, index) = id.rsplit_once('/').expect("planned step");
         let index = index.parse::<usize>().expect("planned member index");

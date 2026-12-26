@@ -1,0 +1,68 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use File::Path qw(make_path);
+use JSON::PP qw(decode_json encode_json);
+
+my $mode = shift @ARGV or die "expected mode\n";
+my $request = decode_json(do { local $/; <STDIN> });
+my $inputs = $request->{inputs} // {};
+
+sub slurp {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "open $path: $!\n";
+    local $/;
+    return <$fh>;
+}
+
+sub spew {
+    my ($path, $data) = @_;
+    open my $fh, '>:raw', $path or die "write $path: $!\n";
+    print {$fh} $data;
+    close $fh or die "close $path: $!\n";
+}
+
+if ($mode eq 'discover') {
+    opendir my $dh, 'modules' or die "opendir modules: $!\n";
+    my @modules = sort map { s/\.txt\z//r } grep { /\.txt\z/ } readdir $dh;
+    closedir $dh;
+    print encode_json({
+        status  => 'completed',
+        message => 'Found ' . scalar(@modules) . ' modules',
+        outputs => { modules => \@modules },
+    }), "\n";
+} elsif ($mode eq 'analyze') {
+    -f '.prepared' or die "missing .prepared\n";
+    my $module = $inputs->{module};
+    my $scope = $inputs->{scope};
+    my $dir = $request->{artifactDir} // die "missing artifactDir\n";
+    my $source = slurp("modules/$module.txt");
+    chomp $source;
+    spew("$dir/report.md", "# $module ($scope)\n\n$source\n");
+    print encode_json({
+        status  => 'completed',
+        message => "Analysed $module",
+        outputs => { report => 'report.md' },
+    }), "\n";
+} elsif ($mode eq 'write') {
+    my $modules = $inputs->{modules};
+    my $reports = $inputs->{reports};
+    @$modules == @$reports or die "mismatched modules and reports\n";
+    make_path('reports');
+    my @lines = ("# Summary\n\n");
+    for my $i (0 .. $#$modules) {
+        my $name = $modules->[$i];
+        my $body = slurp($reports->[$i]);
+        spew("reports/$name.md", $body);
+        my ($first) = split /\n/, $body, 2;
+        push @lines, "- $name: $first\n";
+    }
+    spew('reports/summary.md', join('', @lines));
+    print encode_json({
+        status  => 'completed',
+        message => 'Wrote ' . scalar(@$modules) . ' reports and summary',
+        outputs => { summary => 'reports/summary.md' },
+    }), "\n";
+} else {
+    die "unknown mode $mode\n";
+}

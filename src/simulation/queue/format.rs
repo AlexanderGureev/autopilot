@@ -877,18 +877,27 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), Message> {
             )?;
         }
     }
-    // Dynamic foreach is rejected at Git queue planning time.
+    // Dynamic foreach is allowed in an ordinary Git job without delivery,
+    // and rejected outside allowed positions in a delivery job.
     let dyn_config = format!(
-        "{PROJECT}\n[operations.'find@1']\nkind='external'\nargv=['find']\noutputs.items={{type='array',items={{type='string'}}}}\n[operations.'work@1']\nkind='external'\nargv=['work']\ninputs.item={{type='string'}}\n"
+        "{PROJECT}\n[operations.'find@1']\nkind='external'\nargv=['find']\noutputs.items={{type='array',items={{type='string'}}}}\n[operations.'work@1']\nkind='external'\nargv=['work']\ninputs.item={{type='string'}}\n[operations.'work-spec@1']\nkind='external'\nargv=['work']\ninputs.item={{type='string'}}\ninputs.spec={{type='string'}}\n[operations.'ship@1']\nkind='workflow'\nworkflow='git-delivery'\n"
     );
     let mut dyn_graphs = graphs.clone();
     dyn_graphs.insert(
         "dynamic".into(),
         "version=1\n[[nodes]]\nid='find'\nuses='find@1'\n[[nodes]]\nid='each'\nuses='work@1'\nforeach={from='find.items',as='item'}\n".into(),
     );
+    dyn_graphs.insert(
+        "dynamic-after".into(),
+        "version=1\n[[nodes]]\nid='find'\nuses='find@1'\n[[nodes]]\nid='ship'\nuses='ship@1'\nafter=['find']\n[[nodes]]\nid='each'\nuses='work@1'\nforeach={from='find.items',as='item'}\nafter=['ship']\n".into(),
+    );
+    dyn_graphs.insert(
+        "dynamic-spec".into(),
+        "version=1\ninputs=['spec']\n[[nodes]]\nid='find'\nuses='find@1'\n[[nodes]]\nid='each'\nuses='work-spec@1'\nforeach={from='find.items',as='item'}\ninputs.spec={from='input.spec'}\n[[nodes]]\nid='ship'\nuses='ship@1'\nafter=['each']\n".into(),
+    );
     let dyn_cfg = Catalog::read(&dyn_config, &dyn_graphs)?;
     let mut dyn_session = empty(&dyn_cfg);
-    let dyn_err = change(
+    change(
         &mut dyn_session,
         &dyn_cfg,
         crate::app::Edit::Manual {
@@ -896,10 +905,43 @@ fn provenance(c: &Catalog, seed: u64) -> Result<(), Message> {
             input: vec![],
             after: Names::new(),
         },
+    )?;
+    let dyn_routes = &dyn_session.plan.queue.as_ref().unwrap().routes["J1/each"];
+    ensure(
+        dyn_routes.contains(&GroupCheckout)
+            && dyn_routes.contains(&PrepareGroup)
+            && dyn_routes.contains(&GroupExecute)
+            && dyn_routes.contains(&GroupRelease),
+        &format!("unexpected dynamic Git routes: {dyn_routes:?}"),
+    )?;
+    let mut after_session = empty(&dyn_cfg);
+    let after_err = change(
+        &mut after_session,
+        &dyn_cfg,
+        crate::app::Edit::Manual {
+            workflow: "dynamic-after".into(),
+            input: vec![],
+            after: Names::new(),
+        },
     )
-    .expect_err("expected Git queue refusal for dynamic foreach")
+    .expect_err("expected refusal for dynamic foreach after snapshot")
     .english();
-    ensure(dyn_err.contains("dynamic foreach"), &dyn_err)?;
+    ensure(after_err.contains("only allowed before"), &after_err)?;
+    let mut spec_session = empty(&dyn_cfg);
+    let spec_edit = spec_session
+        .select(
+            &dyn_cfg,
+            &mut read(&docs),
+            Add {
+                workflow: Some("dynamic-spec".into()),
+                ..add(&[KEY])
+            },
+        )?
+        .edit;
+    let spec_err = change(&mut spec_session, &dyn_cfg, spec_edit)
+        .expect_err("expected refusal when only dynamic group reads assigned spec")
+        .english();
+    ensure(spec_err.contains("assigned spec path"), &spec_err)?;
     for config in [
         PROJECT.replace(
             "from = \"path\"",

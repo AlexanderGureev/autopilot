@@ -53,6 +53,7 @@ A task, parallel reviews and a repair with local mock agents
 Development with a manual and a file input, a commit without a model
   ap get examples developer
   ap get examples generate
+  ap get examples analyze
 Work by spec with Codex or a script, a check of your own, an audit
   ap get examples implement
   ap get examples publish

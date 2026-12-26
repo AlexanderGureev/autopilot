@@ -1,0 +1,16 @@
+version = 1
+description = "Discover modules and export per-module reports without a commit"
+inputs = ["scope"]
+
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+
+[[nodes]]
+id = "analyze"
+uses = "analyze@1"
+foreach = { from = "discover.modules", as = "module" }
+inputs.scope = { from = "input.scope" }
+
+[outputs]
+reports = { from = "analyze.report" }

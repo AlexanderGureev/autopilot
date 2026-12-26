@@ -177,6 +177,22 @@ The independent variant has no git.candidate@1. Each job gives a commit of its o
   ap inspect J1 --json
 In data.delivery take candidateSha, in data.artifacts the path to the patch. There is no gitResult without a series. Save the commit with git branch NAME SHA before clean."""
 
+[analyze]
+purpose = "Analyse project modules in one temporary Git worktree and commit the combined reports without models"
+instructions = """
+You need Git with user.name and user.email set, /bin/sh and /usr/bin/perl with JSON::PP. Save the files with their paths in an empty directory.
+  chmod +x bin/analyze bin/prepare bin/verify
+  git init -b main
+  git add .
+  git commit -m Example
+  ap add --workflow analyze --input scope=security --dry-run
+  ap add --workflow analyze --input scope=security
+  ap plan
+  ap run
+  ap status
+  ap inspect J1
+discover lists modules/*.txt. For a nonempty list, analyze opens one temporary worktree from the job's pinned base commit, runs git.prepare once, and lets trusted members run in parallel with their own artifactDir for report.md. Only declared outputs leave the group; undeclared edits in the group worktree are deleted on release and may be visible to sibling members until then. write saves the accepted copies into the separate author worktree before git-delivery. Author worktree, verify and candidate keep their own preparation. For exported reports without a commit, use --workflow reports instead. Unlike separate queue jobs, a foreach group analyses items inside one job without separate worktrees or delivery chains."""
+
 [implement]
 purpose = "Development by spec with the built-in implement workflow"
 instructions = """

@@ -518,6 +518,38 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
                 ),
             ));
         }
+        if route.contains(&Phase::GroupCheckout) {
+            let q = plan.queue.as_ref().unwrap();
+            let job = plan.job(id);
+            let base = &q.git().base;
+            let series = q.chains.get(job).is_some_and(|c| c.candidate.is_some());
+            let fixed = !series
+                || q.chains.values().filter(|c| c.candidate.is_some()).count() == 1
+                    && q.audits.is_empty();
+            let area = if fixed {
+                tr!(
+                    locale,
+                    "Shared temporary worktree from pinned base {base}, separate from the job worktree. Opened only for a nonempty group; files are temporary, undeclared changes will be deleted and may be visible to sibling members until removal. Each member gets its own artifactDir for file outputs; only declared outputs leave the group.",
+                    base
+                )
+            } else {
+                tr!(
+                    locale,
+                    "Shared temporary worktree from the job's pinned base commit (queue base {base} or latest accepted commit), separate from the author worktree. Opened only for a nonempty group; files are temporary, undeclared changes will be deleted and may be visible to sibling members until removal. Each member gets its own artifactDir for file outputs; only declared outputs leave the group.",
+                    base
+                )
+            };
+            lines.push((tr!(locale, "Workspace"), area));
+            if route.contains(&Phase::PrepareGroup) {
+                lines.push((
+                    tr!(locale, "Prepare"),
+                    tr!(
+                        locale,
+                        "Prepare the shared group worktree once before the first member when the list is nonempty; skipped for an empty or skipped group. Author worktree, commit verification and integration keep their own preparation."
+                    ),
+                ));
+            }
+        }
         if route.contains(&Phase::CheckCriteria) {
             lines.push((
                 tr!(locale, "Approval"),

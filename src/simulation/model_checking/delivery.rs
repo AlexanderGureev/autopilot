@@ -1,7 +1,8 @@
 use super::{Effect, Examples, Frontier, begin, explore, probe, starts};
 use crate::app::{
-    Action, Answer, Event, Fact, Material, Mode, Operation, Outcome, Phase, Phase::*, RequestKind,
-    Session, Status, WaitKind, steps::Attempt,
+    Action, Answer, Catalog, Diagnostics, Edit, Event, Fact, Material, Mode, Names, Operation,
+    Outcome, Phase, Phase::*, Plan, ProgramStart, RequestKind, Session, Status, Target, WaitKind,
+    steps::Attempt,
 };
 use crate::message::Message;
 use crate::simulation::{
@@ -1145,8 +1146,342 @@ fn pairs(run: &str) -> Result<(), Message> {
     Ok(())
 }
 
+fn group_worktree(run: &str) -> Result<(), Message> {
+    use serde_json::json;
+
+    const DEPTH: usize = 5;
+    let project = r#"version = 2
+[execution]
+queueWorkspace = "git"
+maxParallel = 2
+[git]
+prepare = ["setup"]
+verify = ["check"]
+[operations."discover@1"]
+kind = "external"
+argv = ["discover"]
+outputs.modules = { type = "array", items = { type = "string" } }
+[operations."analyze@1"]
+kind = "external"
+argv = ["analyze"]
+inputs.module = { type = "string" }
+outputs.report = { type = "string", format = "artifact" }
+[operations."combine@1"]
+kind = "external"
+argv = ["combine"]
+inputs.reports = { type = "array", items = { type = "string", format = "artifact" } }
+"#;
+    let graph = r#"version = 1
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+[[nodes]]
+id = "analyze"
+uses = "analyze@1"
+foreach = { from = "discover.modules", as = "module" }
+[[nodes]]
+id = "combine"
+uses = "combine@1"
+inputs.reports = { from = "analyze.report" }
+"#;
+    let c = Catalog::read(
+        project,
+        &crate::app::Map::from([("analyze".into(), graph.into())]),
+    )?;
+    let initial = Session::new(Plan::empty(
+        "/virtual".into(),
+        Some(Target {
+            base: BASE.into(),
+            repository: "repo".into(),
+            repository_id: "virtual".into(),
+            branch: "refs/heads/main".into(),
+        }),
+        &c,
+    ));
+    let proposal = initial.plan.propose(
+        &initial.state,
+        &c,
+        Edit::Manual {
+            workflow: "analyze".into(),
+            input: vec![],
+            after: Names::new(),
+        },
+    )?;
+    let mut root = begin(&Session::new(proposal.plan), run)?;
+
+    let finish_step = |_s: &Session, a: &Action, outcome: Outcome| {
+        let mut diagnostics = Diagnostics {
+            workspace: Some(format!("/virtual/{}", a.work.as_ref().unwrap().slot)),
+            group_stopped: Some(true),
+            program_start: Some(ProgramStart::Confirmed),
+            ..Default::default()
+        };
+        if let Outcome::Completed { outputs, .. } = &outcome {
+            for port in a.artifact_ports() {
+                if outputs.contains_key(port) {
+                    diagnostics.artifacts.insert(
+                        port.clone(),
+                        format!("digest-{}", a.attempt_id.replace(':', "-")),
+                    );
+                }
+            }
+        }
+        Event::Finished {
+            attempt_id: a.attempt_id.clone(),
+            outcome,
+            diagnostics,
+        }
+    };
+
+    // Drive through @base, discover, and @prepare until both group members are reserved.
+    for _ in 0..8 {
+        if root.state.latest("J1/analyze/0").is_some()
+            && root.state.latest("J1/analyze/1").is_some()
+        {
+            break;
+        }
+        let a = root
+            .state
+            .reservation()
+            .ok_or("INV-030 setup: missing reservation")?
+            .clone();
+        root = record(&root, run, admit(&root, &a))?;
+        let outcome = match a.work.as_ref().unwrap().phase {
+            Checkout | GroupCheckout => queue::out("base", json!(a.work.as_ref().unwrap().base)),
+            Execute if a.node_id == "J1/discover" => queue::out("modules", json!(["a", "b"])),
+            _ => queue::ok(),
+        };
+        root = record(&root, run, finish_step(&root, &a, outcome))?;
+    }
+
+    let a0 = root
+        .state
+        .latest("J1/analyze/0")
+        .ok_or("INV-030 setup: missing member 0")?
+        .clone();
+    let a1 = root
+        .state
+        .latest("J1/analyze/1")
+        .ok_or("INV-030 setup: missing member 1")?
+        .clone();
+    let release_node = root
+        .plan
+        .nodes
+        .keys()
+        .find(|id| id.starts_with("J1/analyze/@release/"))
+        .ok_or("INV-030 setup: missing group release node")?
+        .clone();
+
+    // Admit member 0 and keep sibling member 1 as a pending reservation.
+    root = record(&root, run, admit(&root, &a0))?;
+    ensure(
+        !root.state.pending(&a0.attempt_id)
+            && root.state.pending(&a1.attempt_id)
+            && root.state.latest(&release_node).is_none(),
+        "INV-030 setup: expected one admitted member and one sibling reservation",
+    )?;
+
+    let unstarted_1 = Event::Reconciled {
+        attempt_id: a1.attempt_id.clone(),
+        outcome: Outcome::Unstarted {
+            message: "withdrawn before admission".into(),
+            temporary: false,
+        },
+        diagnostics: Diagnostics {
+            program_start: Some(ProgramStart::NotStarted),
+            ..Default::default()
+        },
+    };
+    let done_0 = finish_step(&root, &a0, queue::out("report", json!("r0")));
+    let done_1 = finish_step(&root, &a1, queue::out("report", json!("r1")));
+    let admit_1 = admit(&root, &a1);
+
+    let mut reached_complete = false;
+    let mut reached_cancel = false;
+    let mut examples = Examples {
+        required: vec![
+            (
+                &[
+                    "Admit(1)",
+                    "Finished(0)",
+                    "Finished(1)",
+                    "Admit(release)",
+                    "Finished(release)",
+                ][..],
+                Recorded,
+            ),
+            (
+                &[
+                    "Admit(1)",
+                    "Finished(1)",
+                    "Finished(0)",
+                    "Admit(release)",
+                    "Finished(release)",
+                ],
+                Recorded,
+            ),
+            (
+                &[
+                    "Cancel",
+                    "Reconcile(1)",
+                    "Finished(0)",
+                    "Admit(release)",
+                    "Finished(release)",
+                ],
+                Recorded,
+            ),
+            (
+                &[
+                    "Cancel",
+                    "Finished(0)",
+                    "Reconcile(1)",
+                    "Admit(release)",
+                    "Finished(release)",
+                ],
+                Recorded,
+            ),
+            (&["Stop", "Admit(1)"], Rejected),
+            (&["Cancel", "Admit(1)"], Rejected),
+            (&["Stop", "Finished(0)"], Recorded),
+        ],
+        report: &[
+            "Cancel",
+            "Reconcile(1)",
+            "Finished(0)",
+            "Admit(release)",
+            "Finished(release)",
+        ],
+        saved: None,
+    };
+
+    explore(
+        root,
+        run,
+        DEPTH,
+        |s| {
+            let mut reqs = vec![
+                ("Admit(1)".into(), admit_1.clone()),
+                ("Finished(0)".into(), done_0.clone()),
+                ("Finished(1)".into(), done_1.clone()),
+                ("Stop".into(), Event::Stop),
+                ("Cancel".into(), Event::Cancel),
+            ];
+            if s.state.withdrawn(&a1.attempt_id) && s.state.pending(&a1.attempt_id) {
+                reqs.push(("Reconcile(1)".into(), unstarted_1.clone()));
+            }
+            if let Some(rel) = s.state.latest(&release_node) {
+                reqs.push(("Admit(release)".into(), admit(s, rel)));
+                reqs.push(("Finished(release)".into(), finish_step(s, rel, queue::ok())));
+            }
+            (reqs.len(), reqs)
+        },
+        |path, parent, event, effect, branch| {
+            let withdrawn = parent
+                .history
+                .iter()
+                .any(|r| matches!(r.event, Event::Stop | Event::Cancel));
+            if let Event::Admit { attempt_id, .. } = event
+                && *attempt_id == a1.attempt_id
+                && withdrawn
+            {
+                ensure(
+                    effect == Rejected,
+                    "INV-030: admitted sibling reservation after Stop or Cancel",
+                )?;
+            }
+            if effect == Recorded {
+                let last = branch.history.last().unwrap();
+                let released_now =
+                    starts(last).any(|a| a.work.as_ref().is_some_and(|w| w.phase == GroupRelease));
+                let m0_running = matches!(
+                    branch.state.status("J1/analyze/0"),
+                    Some(Status::Running { .. })
+                );
+                let m1_running = matches!(
+                    branch.state.status("J1/analyze/1"),
+                    Some(Status::Running { .. })
+                );
+                if released_now {
+                    ensure(
+                        !m0_running && !m1_running,
+                        "INV-030: GroupRelease dispatched while temporary worktree is still occupied",
+                    )?;
+                    ensure(
+                        branch.state.mode() != Mode::Stopped,
+                        "INV-030: GroupRelease dispatched while stopped instead of preserving worktree",
+                    )?;
+                }
+                let release_count = branch
+                    .history
+                    .iter()
+                    .flat_map(starts)
+                    .filter(|a| a.work.as_ref().is_some_and(|w| w.phase == GroupRelease))
+                    .count();
+                ensure(
+                    release_count <= 1,
+                    "INV-030: GroupRelease dispatched more than once",
+                )?;
+
+                if let Some(Status::Succeeded { outputs }) = branch.state.status("J1/analyze") {
+                    let report = outputs
+                        .get("report")
+                        .ok_or("INV-030: missing collected report")?;
+                    let members = report
+                        .collection
+                        .as_ref()
+                        .ok_or("INV-030: missing collection metadata")?;
+                    ensure(
+                        !withdrawn
+                            && matches!(
+                                branch.state.status(&release_node),
+                                Some(Status::Succeeded { .. })
+                            )
+                            && report.value == json!(["r0", "r1"])
+                            && members.members.len() == 2
+                            && members.members[0].source == "J1/analyze/0.report"
+                            && members.members[1].source == "J1/analyze/1.report",
+                        "INV-030: partial or premature array emitted from group",
+                    )?;
+                }
+                if let Some(combine) = branch.state.latest("J1/combine") {
+                    ensure(
+                        matches!(
+                            branch.state.status("J1/analyze"),
+                            Some(Status::Succeeded { .. })
+                        ) && combine.inputs["reports"].value == json!(["r0", "r1"]),
+                        "INV-030: consumer dispatched with incomplete array",
+                    )?;
+                    reached_complete = true;
+                }
+                if branch.state.mode() == Mode::Abandon && branch.closed() {
+                    ensure(
+                        branch.state.result() == &Status::Cancelled
+                            && !m0_running
+                            && !m1_running
+                            && matches!(
+                                branch.state.status(&release_node),
+                                Some(Status::Succeeded { .. })
+                            ),
+                        "INV-030: cancelled run closed before GroupRelease completed",
+                    )?;
+                    reached_cancel = true;
+                }
+            }
+            examples.observe(path, effect, branch).map(|_| ())
+        },
+    )?;
+    ensure(
+        reached_complete && reached_cancel,
+        &format!(
+            "INV-030: missing reachable branch (complete={reached_complete}, cancel={reached_cancel})"
+        ),
+    )?;
+    examples.finish(run).map(|_| ())
+}
+
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     let run = &format!("{NAME}-{seed}");
+    group_worktree(run).map_err(|e| format!("INV-030: {}", e.english()))?;
     pairs(run)?;
     let checks = prepare(run).map_err(|e| format!("INV-028 setup: {}", e.english()))?;
     let finish = |s: &Session, job: &str| record(s, run, queue::success(s, commit(s, job)));

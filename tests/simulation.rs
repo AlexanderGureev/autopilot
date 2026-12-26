@@ -970,7 +970,7 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 15);
+    assert_eq!(list["data"].as_array().unwrap().len(), 16);
     for name in [
         "checks",
         "feature",
@@ -986,6 +986,7 @@ fn examples() {
         "page",
         "implement-heavy",
         "generate",
+        "analyze",
         "conditions",
     ] {
         let dir = Sandbox::new();
@@ -3358,6 +3359,12 @@ fn invariants(scenarios: &[serde_json::Value]) {
                 "queue-edits",
                 "queue-control",
             ],
+        ),
+        (
+            30,
+            30,
+            Some(DELIVERY),
+            &["queue-delivery", "queue-invalid-graphs", "queue-specs"],
         ),
     ] {
         let coverage = match (model, simulation) {

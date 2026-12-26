@@ -177,6 +177,22 @@ instructions = """
   ap inspect J1 --json
 В data.delivery возьмите candidateSha, в data.artifacts — путь к патчу. Без серии поля gitResult нет. До clean сохраните коммит через git branch NAME SHA."""
 
+[analyze]
+purpose = "Разбор модулей проекта в одном временном дереве Git и коммит сводки отчётов без моделей"
+instructions = """
+Нужны Git с настроенными user.name и user.email, /bin/sh и /usr/bin/perl с JSON::PP. Сохраните файлы с их путями в пустой папке.
+  chmod +x bin/analyze bin/prepare bin/verify
+  git init -b main
+  git add .
+  git commit -m Example
+  ap add --workflow analyze --input scope=security --dry-run
+  ap add --workflow analyze --input scope=security
+  ap plan
+  ap run
+  ap status
+  ap inspect J1
+discover находит modules/*.txt. Для непустого списка analyze открывает одно временное рабочее дерево от закреплённой базы задания, один раз выполняет git.prepare и запускает доверенных участников параллельно со своим artifactDir для report.md. За границу группы выходят только объявленные выходы; незаявленные правки в дереве группы удаляются при уборке и могут быть видны соседям до удаления. write сохраняет принятые копии в отдельном дереве автора перед git-delivery. Дерево автора, verify и candidate сохраняют свою подготовку. Для экспорта отчётов без коммита используйте --workflow reports. В отличие от самостоятельных заданий очереди группа foreach разбирает позиции внутри одного задания без отдельных рабочих деревьев и цепочек поставки."""
+
 [implement]
 purpose = "Разработка по спеке со встроенным процессом implement"
 instructions = """

@@ -27,7 +27,7 @@ pub(crate) struct Request<'a> {
     node_id: &'a str,
     attempt_id: &'a str,
     workspace: &'a str,
-    /// Fresh workspace-relative directory for local artifact outputs only.
+    /// Fresh workspace-relative directory for artifact outputs in direct, local and Git foreach group attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", regex(pattern = r"^\.?[a-zA-Z0-9_-]+$"))]
     pub artifact_dir: Option<String>,
@@ -100,8 +100,9 @@ pub(crate) fn object_with_envelope(text: &str, layers: usize) -> Result<Value, S
 }
 
 pub(crate) fn artifact_dir(run: &str, action: &Action) -> Option<String> {
-    // Commands have no output ports. Git captures from its worktree.
-    if action.work.is_some() {
+    // Commands have no output ports. Ordinary Git steps capture from their
+    // worktree, while temporary foreach group attempts use their own directory.
+    if action.work.as_ref().is_some_and(|w| !w.group_member()) {
         return None;
     }
     action.artifact_ports().next()?;

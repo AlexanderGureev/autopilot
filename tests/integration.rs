@@ -429,6 +429,8 @@ fn series() {
 fn worktree_release() {
     delivery::swapped_cache(&Sandbox::new());
     delivery::release(&Sandbox::new());
+    delivery::foreach_worktree(&Sandbox::new());
+    delivery::foreach_release(&Sandbox::new());
     delivery::protected_checkout(&Sandbox::new());
     delivery::retained_checkouts(&Sandbox::new());
 }

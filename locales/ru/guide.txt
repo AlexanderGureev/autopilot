@@ -53,6 +53,7 @@ data.uses перечисляет операции, вызывающие сам �
 Разработка с ручным и файловым входом, коммит без модели
   ap get examples developer
   ap get examples generate
+  ap get examples analyze
 Работа по спеке с Codex или через скрипт, своя проверка, аудит
   ap get examples implement
   ap get examples publish

@@ -3,7 +3,7 @@ use crate::contract::Phase::*;
 use crate::core::{
     Action, Assignment, Catalog, Chain, Definition, Diagnostics, Fact, Map, Material, Names, Next,
     Operation, Outcome, Phase, Plan, Project, Queue, Resolved, Role, Status, Step, Submission,
-    Task, Work, Workflow, parse,
+    Task, Work, Workflow, group_prepare_node, parse, split_group_prepare, split_group_release,
 };
 use crate::message::msg;
 use serde_json::json;
@@ -155,7 +155,16 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
         .filter(|(_, workflow, _)| catalog.requires_assignment(workflow))
         .map(|(id, _, _)| id.clone())
         .collect();
-    if jobs.is_empty() {
+    let dynamic: Vec<_> = if q.target.is_some() {
+        plan.nodes
+            .iter()
+            .filter(|(_, node)| node.foreach.as_ref().is_some_and(|g| g.members.is_none()))
+            .map(|(id, _)| id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if jobs.is_empty() && dynamic.is_empty() {
         return Ok(());
     }
 
@@ -214,6 +223,23 @@ pub(crate) fn configure(catalog: &Catalog, plan: &mut Plan, q: &mut Queue) -> Re
             .revoke_with
             .insert(chain.version().into());
         q.chains.insert(job.clone(), chain);
+    }
+    for id in &dynamic {
+        let job = plan.job(id);
+        if let Some(audit) = q.audits.get(job) {
+            return Err(format!(
+                "{id}: dynamic foreach is not allowed in milestone audit {}",
+                audit.workflow
+            ));
+        }
+        if let Some(chain) = q.chains.get(job)
+            && !before[&chain.snapshot].contains(id)
+        {
+            return Err(format!(
+                "{id}: dynamic foreach in a delivery job is only allowed before {}",
+                chain.snapshot
+            ));
+        }
     }
     if q.chains.values().any(|chain| chain.candidate.is_some())
         && let Some(resolve) = q.resolver()
@@ -461,6 +487,14 @@ pub(crate) fn routes(plan: &mut Plan) {
     let mut routes = Map::new();
     for (id, n) in &plan.nodes {
         let def = &plan.definitions[&n.uses];
+        if n.foreach.as_ref().is_some_and(|g| g.members.is_none()) {
+            let mut route = vec![GroupCheckout, PrepareGroup, GroupExecute, GroupRelease];
+            if !prepare {
+                route.retain(|p| *p != PrepareGroup);
+            }
+            routes.insert(id.clone(), route);
+            continue;
+        }
         if plan.is_call(id) || matches!(def.operation, Operation::Approval) {
             continue;
         }
@@ -518,7 +552,7 @@ pub(crate) fn routes(plan: &mut Plan) {
             let timed = phases
                 .iter()
                 .copied()
-                .filter(|p| !assignment(plan, id, Some(*p)).git())
+                .filter(|p| !assignment(plan, id, Some(*p)).git() && *p != PrepareGroup)
                 .collect();
             plan.nodes.get_mut(id).unwrap().timed_phases = timed;
         }
@@ -538,6 +572,7 @@ pub(crate) fn initial<'a>(
     let job = plan.job(id);
     let mut w = Work {
         phase,
+        generation: q.generation(job),
         pins: Map::new(),
         dependencies: Map::new(),
         saved_files: Map::new(),
@@ -590,6 +625,64 @@ pub(crate) fn initial<'a>(
         };
         return Some(w);
     }
+    if phase == GroupCheckout {
+        let (group, version) = split_group_prepare(id)?;
+        if let Status::Succeeded { outputs } = status(&format!("{job}/@base")) {
+            w.base = outputs["base"].value.as_str().unwrap().into();
+        }
+        w.slot = group_slot(group, version);
+        if let Some(each) = &plan.nodes[group].foreach {
+            w.detail = match each.from.split_once('.') {
+                Some((producer, port)) => match status(producer) {
+                    Status::Succeeded { outputs } => outputs.get(port).map_or_else(
+                        || each.from.clone(),
+                        |m| format!("{} v{}", each.from, m.version),
+                    ),
+                    _ => each.from.clone(),
+                },
+                None => each.from.clone(),
+            };
+        }
+        return Some(w);
+    }
+    if phase == GroupExecute {
+        let prep_id = plan.nodes[id]
+            .needs
+            .iter()
+            .find(|n| split_group_prepare(n).is_some())?;
+        let prep = workspace(prep_id)?;
+        w.slot.clone_from(&prep.slot);
+        w.base.clone_from(&prep.base);
+        w.generation = prep.generation;
+        w.detail.clone_from(&prep.detail);
+        return Some(w);
+    }
+    if phase == GroupRelease {
+        let (group, version) = split_group_release(id)?;
+        w.slot = group_slot(group, version);
+        let prep_id = group_prepare_node(group, version);
+        if let Some(prep) = workspace(&prep_id) {
+            w.base.clone_from(&prep.base);
+            w.generation = prep.generation;
+            w.detail.clone_from(&prep.detail);
+        } else if let Status::Succeeded { outputs } = status(&format!("{job}/@base")) {
+            w.base = outputs["base"].value.as_str().unwrap().into();
+        }
+        for member in &plan.nodes[id].needs {
+            let Status::Succeeded { outputs } = status(member) else {
+                continue;
+            };
+            for (port, material) in outputs {
+                if material.source == format!("{member}.{port}")
+                    && let Some(hash) = &material.artifact
+                {
+                    w.saved_files
+                        .insert(format!("{member}.{port}"), hash.clone());
+                }
+            }
+        }
+        return Some(w);
+    }
     // Cleanup checks even intermediate outputs, but only in the checkout
     // where the successful step produced them.
     if phase == Cleanup {
@@ -599,6 +692,9 @@ pub(crate) fn initial<'a>(
             else {
                 continue;
             };
+            if producer.group_member() {
+                continue;
+            }
             for (port, material) in outputs {
                 if material.source == format!("{node}.{port}")
                     && let Some(hash) = &material.artifact
@@ -683,6 +779,10 @@ pub(crate) fn initial<'a>(
 
 fn copy(id: &str, attempt: &str) -> String {
     format!("copy-{id}-{attempt}").replace('/', "+")
+}
+
+fn group_slot(group: &str, version: u64) -> String {
+    format!("group-{group}-{version}").replace('/', "+")
 }
 
 fn resolve(q: &Queue, job: &str, mut w: Work, why: String) -> Next {
@@ -845,6 +945,11 @@ pub(crate) fn transition(plan: &Plan, action: &Action, outcome: &Outcome, d: &Di
             next(&w, PrepareBase)
         }
         PrepareBase => completed("base", &w.base, "prepared checkout"),
+        GroupCheckout if q.routes[id].contains(&PrepareGroup) => {
+            w.base = outputs["base"].as_str().unwrap().into();
+            next(&w, PrepareGroup)
+        }
+        PrepareGroup => completed("base", &w.base, "prepared group worktree"),
         PrepareResolve => {
             let detail = w.detail.clone();
             resolve(w, detail)
@@ -944,18 +1049,20 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
     };
 
     match phase {
-        Prepare | PrepareBase | PrepareResolve => {
+        Prepare | PrepareBase | PrepareResolve | PrepareGroup => {
             command("git.prepare", settings().prepare.as_ref().unwrap())
         }
         Verify | Recheck => command("git.verify", &settings().verify),
         Resolve => declared(queue.resolver().unwrap()),
-        Execute | Author => declared(&step.uses),
+        Execute | Author | GroupExecute => declared(&step.uses),
         _ => Assignment {
             uses: step.uses.clone(),
             operation: Operation::Local,
             outputs: match phase {
                 Capture | Commit => plan.definitions[&step.uses].contract.outputs.clone(),
-                Checkout => Map::from([("base".into(), json!({"type":"string","minLength":1}))]),
+                Checkout | GroupCheckout => {
+                    Map::from([("base".into(), json!({"type":"string","minLength":1}))])
+                }
                 Integrate | Seal => {
                     Map::from([("commit".into(), json!({"type":"string","minLength":1}))])
                 }

@@ -984,6 +984,14 @@
 "Integrate with the last accepted result and verify the commit again if it is new" = "Интеграция с последним принятым результатом и повтор verify, если коммит новый"
 "Check the pair of SHAs and accept it into the run journal. The user branch stays as it was." = "Сверка и приёмка пары SHA в журнал запуска. Ветка пользователя остаётся прежней."
 "Release own worktrees after success" = "Освободить собственные рабочие деревья после успеха"
+"Create and prepare a temporary worktree for the foreach group" = "Создать и подготовить временное рабочее дерево для группы foreach"
+"Release the temporary worktree of the foreach group" = "Освободить временное рабочее дерево группы foreach"
+"Prepare group" = "Подготовка группы"
+"Release group" = "Уборка группы"
+"Workspace" = "Область"
+"Shared temporary worktree from pinned base {base}, separate from the job worktree. Opened only for a nonempty group; files are temporary, undeclared changes will be deleted and may be visible to sibling members until removal. Each member gets its own artifactDir for file outputs; only declared outputs leave the group." = "Общее временное рабочее дерево от закреплённой базы {base}, отдельно от рабочего дерева задания. Открывается только для непустой группы; файлы временные, незаявленные правки будут удалены и могут быть видны соседям до удаления. Каждый участник получает собственный artifactDir для файловых выходов; за границу группы выходят только объявленные выходы."
+"Shared temporary worktree from the job's pinned base commit (queue base {base} or latest accepted commit), separate from the author worktree. Opened only for a nonempty group; files are temporary, undeclared changes will be deleted and may be visible to sibling members until removal. Each member gets its own artifactDir for file outputs; only declared outputs leave the group." = "Общее временное рабочее дерево от закреплённой базы задания (базы очереди {base} или последнего принятого коммита), отдельно от рабочего дерева автора. Открывается только для непустой группы; файлы временные, незаявленные правки будут удалены и могут быть видны соседям до удаления. Каждый участник получает собственный artifactDir для файловых выходов; за границу группы выходят только объявленные выходы."
+"Prepare the shared group worktree once before the first member when the list is nonempty; skipped for an empty or skipped group. Author worktree, commit verification and integration keep their own preparation." = "Подготовить общее дерево группы один раз перед первым участником при непустом списке; при пустой или пропущенной группе не выполняется. Подготовка дерева автора, проверки коммита и интеграции остаётся самостоятельной."
 "Job snapshot, verification and acceptance into the run result" = "Снимок задания, проверка и приёмка в результат запуска"
 
 # Run control and cleanup

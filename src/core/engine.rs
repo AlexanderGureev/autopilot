@@ -39,9 +39,11 @@ pub(crate) struct State {
     run: Journal,
     nodes: Map<Node>,
     groups: Map<Vec<String>>,
-    // Dynamic members from a revoked composition whose attempt is still live
-    // or unresolved. Maps member path -> group path.
+    // Dynamic members or group preparations from a revoked composition whose
+    // attempt is still live or unresolved. Maps node path -> group path.
     retired: Map<String>,
+    // Temporary group worktrees opened in a Git queue, keyed by release node ID.
+    group_trees: Map<GroupTree>,
     requests: Map<Request>,
     withdrawals: Map<Replacement>,
     mode: Mode,
@@ -86,12 +88,102 @@ pub(crate) struct RepairLimit {
     pub rejected_attempt_id: Option<String>,
 }
 
+fn group_prepare_spec(plan: &Plan, group_id: &str) -> (Vec<Phase>, Option<ServiceRetry>) {
+    let route = plan
+        .queue
+        .as_ref()
+        .and_then(|q| q.routes.get(group_id))
+        .map(|phases| {
+            phases
+                .iter()
+                .copied()
+                .filter(|p| matches!(p, Phase::GroupCheckout | Phase::PrepareGroup))
+                .collect::<Vec<_>>()
+        })
+        .filter(|phases| !phases.is_empty())
+        .unwrap_or_else(|| vec![Phase::GroupCheckout]);
+    let retry = plan
+        .nodes
+        .get(group_id)
+        .and_then(|step| step.service_retry.clone());
+    (route, retry)
+}
+
+fn ensure_group_definitions(plan: &mut Plan) {
+    plan.definitions
+        .entry("@group-prepare".into())
+        .or_insert_with(group_prepare_definition);
+    plan.definitions
+        .entry("@group-release".into())
+        .or_insert_with(group_release_definition);
+}
+
+fn insert_group_prepare(
+    plan: &mut Plan,
+    base: &Plan,
+    group_id: &str,
+    prep_node: &str,
+    attached: bool,
+) {
+    ensure_group_definitions(plan);
+    let (route, retry) = group_prepare_spec(base, group_id);
+    plan.nodes.insert(
+        prep_node.to_owned(),
+        group_prepare_step(group_id, attached, retry),
+    );
+    if let Some(q) = plan.queue.as_mut() {
+        q.routes.insert(prep_node.to_owned(), route);
+    }
+}
+
+fn insert_group_member(
+    plan: &mut Plan,
+    group_id: &str,
+    template: &Step,
+    index: usize,
+    path: &str,
+    prep_node: Option<&str>,
+    git: bool,
+) {
+    let mut step = member_step(group_id, template, index);
+    if let Some(prep) = prep_node {
+        step.needs.insert(prep.to_owned());
+    }
+    if git {
+        step.timed_phases.clone_from(&template.timed_phases);
+        if let Some(q) = plan.queue.as_mut() {
+            q.routes.insert(path.to_owned(), vec![Phase::GroupExecute]);
+        }
+    }
+    plan.nodes.insert(path.to_owned(), step);
+}
+
+fn insert_group_release(
+    plan: &mut Plan,
+    group_id: &str,
+    release_node: &str,
+    attached: bool,
+    needs: Names,
+) {
+    ensure_group_definitions(plan);
+    plan.nodes.insert(
+        release_node.to_owned(),
+        group_release_step(group_id, attached, needs),
+    );
+    if let Some(q) = plan.queue.as_mut() {
+        q.routes
+            .insert(release_node.to_owned(), vec![Phase::GroupRelease]);
+    }
+}
+
 impl State {
     pub(crate) fn effective_plan(&self, base: &Plan) -> Plan {
-        if self.groups.is_empty() && self.retired.is_empty() {
+        if self.groups.is_empty() && self.retired.is_empty() && self.group_trees.is_empty() {
             return base.clone();
         }
         let mut plan = base.clone();
+        let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
+
         for (group_id, members) in &self.groups {
             let template = base.nodes[group_id].clone();
             plan.nodes
@@ -101,24 +193,225 @@ impl State {
                 .as_mut()
                 .unwrap()
                 .members = Some(members.clone());
+            let prep = self
+                .group_trees
+                .values()
+                .find(|t| t.attached && t.group_id == *group_id)
+                .map(|t| t.prepare_node.clone());
             for (index, path) in members.iter().enumerate() {
-                plan.nodes
-                    .insert(path.clone(), member_step(group_id, &template, index));
+                insert_group_member(
+                    &mut plan,
+                    group_id,
+                    &template,
+                    index,
+                    path,
+                    prep.as_deref(),
+                    prep.is_some(),
+                );
             }
         }
         for (path, group_id) in &self.retired {
+            if split_group_prepare(path).is_some() {
+                insert_group_prepare(&mut plan, base, group_id, path, false);
+                continue;
+            }
             let index = path.rsplit_once('/').unwrap().1.parse::<usize>().unwrap();
-            plan.nodes.insert(
-                path.clone(),
-                member_step(group_id, &base.nodes[group_id], index),
+            insert_group_member(
+                &mut plan,
+                group_id,
+                &base.nodes[group_id],
+                index,
+                path,
+                None,
+                git,
+            );
+        }
+        for tree in self.group_trees.values() {
+            if tree.attached {
+                insert_group_prepare(&mut plan, base, &tree.group_id, &tree.prepare_node, true);
+            }
+            let needs = if tree.attached {
+                tree.members.iter().cloned().collect()
+            } else {
+                Names::new()
+            };
+            insert_group_release(
+                &mut plan,
+                &tree.group_id,
+                &tree.release_node,
+                tree.attached,
+                needs,
             );
         }
         plan
     }
 
+    pub fn can_admit(&self, action: &Action) -> bool {
+        self.mode == Mode::Normal || self.mode == Mode::Abandon && action.is_group_release()
+    }
+
+    pub fn can_admit_attempt(&self, attempt_id: &str) -> bool {
+        self.assigned(attempt_id)
+            .is_some_and(|action| self.can_admit(action))
+    }
+
+    pub fn has_pending_group_release(&self) -> bool {
+        self.group_trees.values().any(GroupTree::unreleased)
+    }
+
+    fn has_blocked_group_release(&self) -> bool {
+        self.group_trees.iter().any(|(id, tree)| {
+            tree.stage == TreeStage::Releasing
+                && matches!(
+                    self.status(id),
+                    Some(Status::Blocked { .. } | Status::Failed { .. })
+                )
+        })
+    }
+
+    fn tree_busy(&self, tree: &GroupTree) -> bool {
+        let busy = |node: &str| {
+            matches!(self.status(node), Some(Status::Running { .. }))
+                || self.mode != Mode::Abandon && self.unresolved(node).is_some()
+        };
+        busy(&tree.prepare_node) || tree.members.iter().any(|m| busy(m))
+    }
+
+    fn release_delayed(&self, id: &str) -> bool {
+        let Some(tree) = self.group_trees.get(id) else {
+            return false;
+        };
+        if tree.attached {
+            return false;
+        }
+        tree.stage != TreeStage::Releasing || self.tree_busy(tree)
+    }
+
+    fn snapshot_release_work(&mut self, release_id: &str, source: Option<Work>) {
+        let need_work = self
+            .nodes
+            .get(release_id)
+            .is_none_or(|n| n.revision.operation.is_none());
+        if !need_work {
+            return;
+        }
+        if let Some(mut work) = source {
+            work.phase = Phase::GroupRelease;
+            work.saved_files.clear();
+            work.report = None;
+            self.revision(release_id).operation = Some(Box::new(work));
+        }
+    }
+
+    fn detach_tree(&mut self, plan: Option<&mut Plan>, release_id: &str) {
+        let Some((prep_id, opened, released)) = self.group_trees.get_mut(release_id).map(|tree| {
+            tree.attached = false;
+            let opened = tree.opened();
+            let released = tree.stage == TreeStage::Released;
+            if opened && !released {
+                tree.stage = TreeStage::Releasing;
+            }
+            (tree.prepare_node.clone(), opened, released)
+        }) else {
+            return;
+        };
+        if opened && !released {
+            let prep_work = self
+                .nodes
+                .get(&prep_id)
+                .and_then(|n| n.revision.operation.as_deref())
+                .or_else(|| self.latest(&prep_id).and_then(|a| a.work.as_ref()))
+                .cloned();
+            self.snapshot_release_work(release_id, prep_work);
+            if !matches!(
+                self.status(release_id),
+                Some(
+                    Status::Running { .. }
+                        | Status::Succeeded { .. }
+                        | Status::Blocked { .. }
+                        | Status::Failed { .. }
+                )
+            ) {
+                self.revision(release_id).status = Status::Waiting;
+            }
+        }
+        if let Some(step) = plan.and_then(|p| p.nodes.get_mut(release_id)) {
+            step.parent = None;
+            step.internal_to = None;
+            step.needs.clear();
+        }
+    }
+
+    fn drop_unopened_tree(&mut self, plan: &mut Plan, release_id: &str) {
+        self.group_trees.remove(release_id);
+        self.nodes.remove(release_id);
+        plan.nodes.remove(release_id);
+        if let Some(q) = plan.queue.as_mut() {
+            q.routes.remove(release_id);
+        }
+        self.requests.retain(|_, q| q.node_id != release_id);
+    }
+
+    fn note_tree_checkout(
+        &mut self,
+        plan: &mut Plan,
+        id: &str,
+        action: &Action,
+        completed: bool,
+        unresolved: bool,
+    ) {
+        let Some(release_id) = self
+            .group_trees
+            .values()
+            .find(|t| t.prepare_node == id)
+            .map(|t| t.release_node.clone())
+        else {
+            return;
+        };
+        if completed {
+            let attached = self.group_trees[&release_id].attached;
+            if attached && self.mode != Mode::Abandon {
+                self.group_trees.get_mut(&release_id).unwrap().stage =
+                    TreeStage::Preparing { opened: true };
+            } else {
+                self.group_trees.get_mut(&release_id).unwrap().stage = TreeStage::Releasing;
+                self.group_trees.get_mut(&release_id).unwrap().attached = false;
+                self.snapshot_release_work(&release_id, action.work.clone());
+                self.revision(&release_id).status = Status::Waiting;
+                if let Some(step) = plan.nodes.get_mut(&release_id) {
+                    step.parent = None;
+                    step.internal_to = None;
+                    step.needs.clear();
+                }
+            }
+        } else if self.mode == Mode::Abandon && unresolved {
+            self.group_trees.get_mut(&release_id).unwrap().stage = TreeStage::Releasing;
+            self.group_trees.get_mut(&release_id).unwrap().attached = false;
+            self.snapshot_release_work(&release_id, action.work.clone());
+            self.revision(&release_id).status = Status::Waiting;
+            if let Some(step) = plan.nodes.get_mut(&release_id) {
+                step.parent = None;
+                step.internal_to = None;
+                step.needs.clear();
+            }
+        } else if !unresolved
+            && (!self.group_trees[&release_id].attached || self.mode == Mode::Abandon)
+            && !self.group_trees[&release_id].opened()
+        {
+            self.drop_unopened_tree(plan, &release_id);
+        }
+    }
+
     fn dynamic_owner<'a>(&'a self, id: &'a str) -> Option<&'a str> {
         if let Some(group) = self.retired.get(id) {
             return Some(group);
+        }
+        if let Some(tree) = self
+            .group_trees
+            .values()
+            .find(|t| t.attached && (t.prepare_node == id || t.release_node == id))
+        {
+            return Some(&tree.group_id);
         }
         let (group, _) = id.rsplit_once('/')?;
         self.groups
@@ -131,6 +424,9 @@ impl State {
         self.retired.remove(id);
         self.nodes.remove(id);
         plan.nodes.remove(id);
+        if let Some(q) = plan.queue.as_mut() {
+            q.routes.remove(id);
+        }
         self.requests.retain(|_, q| q.node_id != id);
         self.release();
     }
@@ -455,23 +751,46 @@ impl State {
             }
         }
 
+        let retained_releases: Names = self
+            .group_trees
+            .iter()
+            .filter(|(_, tree)| tree.unreleased())
+            .map(|(id, _)| id.clone())
+            .collect();
         let removed: Names = self
             .nodes
             .keys()
             .filter(|id| {
-                reset.contains(old.job(id))
-                    || self.dynamic_owner(id).map_or_else(
-                        || !plan.nodes.contains_key(*id),
-                        |owner| !plan.nodes.contains_key(owner),
-                    )
+                !retained_releases.contains(*id)
+                    && (reset.contains(old.job(id))
+                        || self.dynamic_owner(id).map_or_else(
+                            || !plan.nodes.contains_key(*id),
+                            |owner| !plan.nodes.contains_key(owner),
+                        ))
             })
             .cloned()
             .collect();
         for id in &removed {
             self.can_withdraw(id)?;
+        }
+        let detach: Vec<String> = self
+            .group_trees
+            .iter()
+            .filter(|(_, tree)| {
+                tree.unreleased()
+                    && (reset.contains(&tree.job_id) || !plan.nodes.contains_key(&tree.group_id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for release_id in detach {
+            self.detach_tree(None, &release_id);
+        }
+        for id in &removed {
             self.nodes.remove(id);
             self.retired.remove(id);
         }
+        self.group_trees
+            .retain(|id, tree| tree.unreleased() || !removed.contains(id));
         self.groups.retain(|id, _| !removed.contains(id));
         self.requests.retain(|_, q| !removed.contains(&q.node_id));
         self.withdrawals
@@ -660,7 +979,10 @@ impl State {
             }
             Event::Pause => Ok(self.paused() || self.closed()),
             Event::Stop => Ok(matches!(self.mode, Mode::Stopped | Mode::Abandon) || self.closed()),
-            Event::Cancel | Event::Resume => Ok(self.mode == Mode::Abandon || self.closed()),
+            Event::Cancel => Ok(
+                self.closed() || self.mode == Mode::Abandon && !self.has_blocked_group_release()
+            ),
+            Event::Resume => Ok(self.mode == Mode::Abandon || self.closed()),
             _ => Ok(false),
         }
     }
@@ -1334,6 +1656,19 @@ impl State {
                         None => None,
                     });
                 }
+                if let Some(tree) = self
+                    .group_trees
+                    .values()
+                    .find(|t| t.group_id == id && t.stage != TreeStage::Released)
+                {
+                    return Ok(match self.status(&tree.release_node) {
+                        Some(Status::Waiting | Status::Running { .. }) => None,
+                        Some(other) => Some(Status::Held {
+                            reason: other.cause(&tree.release_node),
+                        }),
+                        None => None,
+                    });
+                }
 
                 self.inputs(plan, id)?;
                 let list = self.material(plan, &group.from)?;
@@ -1368,11 +1703,40 @@ impl State {
                 }
 
                 let template = plan.nodes[id].clone();
+                let git =
+                    !items.is_empty() && plan.queue.as_ref().is_some_and(|q| q.target.is_some());
+                let version = self.run.version;
+                let prep_node = git.then(|| group_prepare_node(id, version));
+                let rel_node = git.then(|| group_release_node(id, version));
+                if let Some(prep) = &prep_node {
+                    let snapshot = plan.clone();
+                    insert_group_prepare(plan, &snapshot, id, prep, true);
+                    let first = self.run.attempts.get(prep).map_or(0, Vec::len);
+                    self.nodes.insert(
+                        prep.clone(),
+                        Node {
+                            first,
+                            context: Context::default(),
+                            revision: Revision {
+                                batch: version,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                }
+
                 let mut members = Vec::with_capacity(items.len());
                 for index in 0..items.len() {
                     let path = format!("{id}/{index}");
-                    plan.nodes
-                        .insert(path.clone(), member_step(id, &template, index));
+                    insert_group_member(
+                        plan,
+                        id,
+                        &template,
+                        index,
+                        &path,
+                        prep_node.as_deref(),
+                        git,
+                    );
                     let first = self.run.attempts.get(&path).map_or(0, Vec::len);
                     self.nodes.insert(
                         path.clone(),
@@ -1380,12 +1744,40 @@ impl State {
                             first,
                             context: Context::default(),
                             revision: Revision {
-                                batch: self.run.version,
+                                batch: version,
                                 ..Default::default()
                             },
                         },
                     );
                     members.push(path);
+                }
+                if let (Some(prep), Some(rel)) = (prep_node, rel_node) {
+                    let needs = members.iter().cloned().collect();
+                    insert_group_release(plan, id, &rel, true, needs);
+                    let first = self.run.attempts.get(&rel).map_or(0, Vec::len);
+                    self.nodes.insert(
+                        rel.clone(),
+                        Node {
+                            first,
+                            context: Context::default(),
+                            revision: Revision {
+                                batch: version,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                    self.group_trees.insert(
+                        rel.clone(),
+                        GroupTree {
+                            job_id: plan.job(id).into(),
+                            group_id: id.to_owned(),
+                            prepare_node: prep,
+                            release_node: rel,
+                            members: members.clone(),
+                            attached: true,
+                            stage: TreeStage::Preparing { opened: false },
+                        },
+                    );
                 }
                 plan.nodes
                     .get_mut(id)
@@ -1451,7 +1843,9 @@ impl State {
             }
 
             let ready = candidates(&self.statuses(), plan, holder.as_deref(), |id| {
-                self.retired.contains_key(id) || self.delay(id, self.run.time).is_some()
+                self.retired.contains_key(id)
+                    || self.delay(id, self.run.time).is_some()
+                    || self.release_delayed(id)
             });
             if ready.is_empty() {
                 break;
@@ -1498,7 +1892,11 @@ impl State {
             (rule.initial)(
                 plan,
                 &|id| &self.nodes[id].revision.status,
-                &|id| self.nodes[id].revision.operation.as_deref(),
+                &|id| {
+                    self.nodes
+                        .get(id)
+                        .and_then(|n| n.revision.operation.as_deref())
+                },
                 &id,
                 &inputs,
                 number,
@@ -1661,7 +2059,16 @@ impl State {
 
         if self.retired.contains_key(&id) {
             let last = self.run.attempts[&id].last().unwrap();
+            let action = last.action.clone();
             let unresolved = last.unresolved();
+            let completed = matches!(
+                last.receipt.as_deref().unwrap().outcome,
+                Outcome::Completed { .. }
+            );
+            if action.work.as_ref().is_some_and(Work::group_checkout) {
+                self.note_tree_checkout(plan, &id, &action, completed, unresolved);
+            }
+            let last = self.run.attempts[&id].last().unwrap();
             if unresolved && self.mode != Mode::Abandon {
                 let message = match &last.receipt.as_deref().unwrap().outcome {
                     Outcome::Unknown { message } => message.as_str().into(),
@@ -1684,6 +2091,27 @@ impl State {
             ..
         } = last.receipt.as_deref().unwrap();
         if last.revoked() {
+            let action = last.action.clone();
+            let unresolved = last.unresolved();
+            let completed = matches!(outcome, Outcome::Completed { .. });
+            if action.work.as_ref().is_some_and(Work::group_checkout) {
+                self.note_tree_checkout(plan, &id, &action, completed, unresolved);
+            }
+            if action.is_group_release() && self.mode == Mode::Abandon {
+                if completed {
+                    if let Some(tree) = self.group_trees.get_mut(&id) {
+                        tree.stage = TreeStage::Released;
+                    }
+                    self.revision(&id).status = Status::Succeeded {
+                        outputs: Map::new(),
+                    };
+                } else {
+                    self.revision(&id).status = Status::Waiting;
+                }
+                return Ok(());
+            }
+            let last = self.run.attempts[&id].last().unwrap();
+            let Receipt { outcome, .. } = last.receipt.as_deref().unwrap();
             let expired = last.withdrawal == Some(Withdrawal::Timeout);
             let cause = if expired {
                 "attempt_timeout"
@@ -1775,6 +2203,13 @@ impl State {
             return Ok(());
         }
 
+        let checkout_completed = action.work.as_ref().is_some_and(Work::group_checkout)
+            && matches!(outcome, Outcome::Completed { .. });
+        let checkout_action = action
+            .work
+            .as_ref()
+            .is_some_and(Work::group_checkout)
+            .then(|| action.clone());
         let next = (rule.transition)(plan, action, outcome, diagnostics);
         let next = match next {
             // A final cancellation keeps what is accepted and accepts nothing
@@ -1822,8 +2257,15 @@ impl State {
             }
             other => other,
         };
+        let checkout_unresolved = last.unresolved();
+        if let Some(action) = &checkout_action {
+            self.note_tree_checkout(plan, &id, action, checkout_completed, checkout_unresolved);
+        }
         let Next::Finish(outcome) = next else {
             if self.mode == Mode::Abandon {
+                if self.group_trees.contains_key(&id) && matches!(next, Next::Wait(_)) {
+                    return self.progress(plan, &id, next);
+                }
                 self.revision(&id).status = Status::Cancelled;
                 return Ok(());
             }
@@ -1863,9 +2305,9 @@ impl State {
                     .queue
                     .as_ref()
                     .and_then(|q| q.bounds(&id, |id| self.status(id)));
-                let revision = &mut self.nodes.get_mut(&id).unwrap().revision;
-                revision.gate = Gate::Open;
-                revision.message = message.clone();
+                let last = self.run.attempts[&id].last().unwrap();
+                let action = &last.action;
+                let diagnostics = &last.receipt.as_deref().unwrap().diagnostics;
                 let schemas = &plan.definitions[&plan.nodes[&id].uses].contract.outputs;
                 let artifacts = action
                     .work
@@ -1881,6 +2323,10 @@ impl State {
                 } else {
                     Ok(())
                 };
+                let artifacts = artifacts.clone();
+                let revision = &mut self.nodes.get_mut(&id).unwrap().revision;
+                revision.gate = Gate::Open;
+                revision.message = message.clone();
                 match (bounds, check) {
                     // The action only prepares the worktree of the group. Its
                     // bounds were checked when each of them was accepted.
@@ -1910,11 +2356,26 @@ impl State {
             }
         };
 
-        let next = if self.mode == Mode::Abandon && !matches!(next, Status::Succeeded { .. }) {
+        let next = if self.mode == Mode::Abandon
+            && !matches!(next, Status::Succeeded { .. })
+            && !self.group_trees.contains_key(&id)
+        {
             Status::Cancelled
         } else {
             next
         };
+        if let Some(tree) = self.group_trees.get_mut(&id) {
+            if matches!(next, Status::Succeeded { .. }) {
+                tree.stage = TreeStage::Released;
+            }
+        } else if matches!(next, Status::Succeeded { .. })
+            && let Some(tree) = self
+                .group_trees
+                .values_mut()
+                .find(|t| t.attached && t.prepare_node == id)
+        {
+            tree.stage = TreeStage::Active;
+        }
         self.revision(&id).status = next;
         Ok(())
     }
@@ -1940,7 +2401,8 @@ impl State {
             if !input && !condition && !group_reset && step.needs.is_disjoint(revoked) {
                 continue;
             }
-            let pending = matches!(self.status(id),Some(Status::Running{attempt_id}) if self.pending(attempt_id));
+            let pending = !self.group_trees.contains_key(id)
+                && matches!(self.status(id),Some(Status::Running{attempt_id}) if self.pending(attempt_id));
             if pending {
                 self.last_mut(id).withdrawal = Some(Withdrawal::Stop);
             }
@@ -2020,7 +2482,55 @@ impl State {
                         }
                         self.nodes.remove(&member);
                         plan.nodes.remove(&member);
+                        if let Some(q) = plan.queue.as_mut() {
+                            q.routes.remove(&member);
+                        }
                         self.requests.retain(|_, q| q.node_id != member);
+                    }
+                }
+                if let Some(release_id) = self
+                    .group_trees
+                    .values()
+                    .find(|t| t.attached && t.group_id == *id)
+                    .map(|t| t.release_node.clone())
+                {
+                    let prep_id = self.group_trees[&release_id].prepare_node.clone();
+                    let prep_active = matches!(self.status(&prep_id), Some(Status::Running { .. }))
+                        || self.unresolved(&prep_id).is_some();
+                    // Detach before removing prep_id so release_id captures prep_work.
+                    let drop_tree = {
+                        let tree = &self.group_trees[&release_id];
+                        tree.stage == TreeStage::Released || !tree.opened() && !prep_active
+                    };
+                    if drop_tree {
+                        self.drop_unopened_tree(plan, &release_id);
+                    } else {
+                        self.detach_tree(Some(plan), &release_id);
+                    }
+                    if prep_active {
+                        self.retired.insert(prep_id.clone(), id.clone());
+                        if let Some(step) = plan.nodes.get_mut(&prep_id) {
+                            step.parent = None;
+                            step.internal_to = None;
+                        }
+                        if self.unresolved(&prep_id).is_none() {
+                            self.requests.retain(|_, q| q.node_id != prep_id);
+                        } else {
+                            self.requests.retain(|_, q| {
+                                q.node_id != prep_id
+                                    || matches!(q.kind, RequestKind::Approval { retry: true, .. })
+                            });
+                        }
+                    } else {
+                        if self.last(&prep_id).is_some() {
+                            self.last_mut(&prep_id).retry = Retry::None;
+                        }
+                        self.nodes.remove(&prep_id);
+                        plan.nodes.remove(&prep_id);
+                        if let Some(q) = plan.queue.as_mut() {
+                            q.routes.remove(&prep_id);
+                        }
+                        self.requests.retain(|_, q| q.node_id != prep_id);
                     }
                 }
             }
@@ -2499,7 +3009,22 @@ impl State {
             self.run.record(&id, outcome, diagnostics)?.withdrawal = Some(Withdrawal::Stop);
 
             if self.retired.contains_key(&id) {
+                let release_id = self
+                    .group_trees
+                    .values()
+                    .find(|t| t.prepare_node == id && !t.opened())
+                    .map(|t| t.release_node.clone());
+                if let Some(release_id) = release_id {
+                    self.drop_unopened_tree(plan, &release_id);
+                }
                 self.clear_retired(plan, &id);
+            } else if self.mode == Mode::Abandon
+                && self
+                    .group_trees
+                    .get(&id)
+                    .is_some_and(|t| t.stage == TreeStage::Releasing)
+            {
+                self.revision(&id).status = Status::Waiting;
             } else {
                 self.revision(&id).status = if self.mode == Mode::Abandon {
                     Status::Cancelled
@@ -2623,7 +3148,16 @@ impl State {
                 }
 
                 if self.retired.contains_key(&id) {
-                    if checking || !last.unresolved() {
+                    let action = last.action.clone();
+                    let completed = matches!(
+                        last.receipt.as_deref().unwrap().outcome,
+                        Outcome::Completed { .. }
+                    );
+                    let cleared = checking || !last.unresolved();
+                    if cleared {
+                        if action.work.as_ref().is_some_and(Work::group_checkout) {
+                            self.note_tree_checkout(plan, &id, &action, completed, false);
+                        }
                         self.clear_retired(plan, &id);
                     }
                     return Ok(());
@@ -2649,16 +3183,79 @@ impl State {
         self.accept(plan, attempt, outcome, diagnostics, rule)
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&mut self, plan: &mut Plan) {
         self.mode = Mode::Abandon;
         self.requests.clear();
         self.withdrawals.clear();
 
-        for node in self.nodes.values_mut() {
+        let releases: Vec<String> = self.group_trees.keys().cloned().collect();
+        let active_releases: Names = self
+            .group_trees
+            .iter()
+            .filter(|(_, t)| t.unreleased())
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for (id, node) in &mut self.nodes {
+            if active_releases.contains(id) {
+                continue;
+            }
             let status = &mut node.revision.status;
             if matches!(status, Status::Waiting | Status::Active) {
                 *status = Status::Cancelled;
             }
+        }
+        for release_id in releases {
+            let tree = &self.group_trees[&release_id];
+            let prep_id = tree.prepare_node.clone();
+            let prep_running = matches!(self.status(&prep_id), Some(Status::Running { .. }));
+            let prep_unresolved = self.unresolved(&prep_id).is_some();
+            if !tree.opened() && !prep_running && !prep_unresolved {
+                self.drop_unopened_tree(plan, &release_id);
+            } else {
+                if !tree.opened() && !prep_running && prep_unresolved {
+                    self.group_trees.get_mut(&release_id).unwrap().stage = TreeStage::Releasing;
+                }
+                self.detach_tree(Some(plan), &release_id);
+                if self.group_trees[&release_id].stage == TreeStage::Releasing
+                    && !matches!(
+                        self.status(&release_id),
+                        Some(Status::Running { .. } | Status::Succeeded { .. })
+                    )
+                {
+                    let revision = self.revision(&release_id);
+                    revision.gate = Gate::Open;
+                    revision.status = Status::Waiting;
+                }
+            }
+        }
+    }
+
+    fn abandon_releases(&mut self, rule: ProcessRule, plan: &Plan, actions: &mut Vec<Intent>) {
+        let mut slots = plan
+            .execution
+            .max_parallel
+            .saturating_sub(self.running().count());
+        if slots == 0 {
+            return;
+        }
+        let ready: Vec<String> = self
+            .group_trees
+            .iter()
+            .filter(|(id, tree)| {
+                !tree.attached
+                    && tree.stage == TreeStage::Releasing
+                    && self.status(id) == Some(&Status::Waiting)
+                    && !self.tree_busy(tree)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ready {
+            if slots == 0 {
+                break;
+            }
+            self.issue(rule, plan, id, Map::new(), actions);
+            slots -= 1;
         }
     }
 }
@@ -2739,7 +3336,11 @@ pub(crate) fn decide(
             if previous.withdrawn(attempt) {
                 continue;
             }
-            let id = &previous.attempt(attempt).unwrap().action.node_id;
+            let action = &previous.attempt(attempt).unwrap().action;
+            if event == Event::Cancel && action.is_group_release() {
+                continue;
+            }
+            let id = &action.node_id;
             state.last_mut(id).withdrawal = Some(Withdrawal::Stop);
             if !previous.pending(attempt) {
                 actions.push(Intent::Stop {
@@ -2772,7 +3373,7 @@ pub(crate) fn decide(
             state.revise(plan, new).map_err(Rejection::Request)?;
             effective = state.effective_plan(new);
         }
-        Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(),
+        Event::Cancel if plan.queue.is_some() || previous.begun() => state.cancel(&mut effective),
         _ if !previous.begun() => {
             return Err(Rejection::Request("queue has not started, use run".into()));
         }
@@ -2800,7 +3401,7 @@ pub(crate) fn decide(
             state.mode = Mode::Stopped;
         }
         Event::Admit { attempt_id, site }
-            if state.mode == Mode::Normal
+            if state.can_admit_attempt(attempt_id)
                 && !state.withdrawn(attempt_id)
                 && state.pending(attempt_id) =>
         {
@@ -2863,7 +3464,8 @@ pub(crate) fn decide(
     }
 
     if state.mode == Mode::Abandon {
-        if state.finished() {
+        state.abandon_releases(rule, &effective, &mut actions);
+        if state.finished() && !state.has_pending_group_release() {
             state.result = Status::Cancelled;
         }
     } else if !state.begun() {

@@ -92,6 +92,10 @@ pub(crate) enum Phase {
     Prepare,
     PrepareBase,
     PrepareResolve,
+    GroupCheckout,
+    PrepareGroup,
+    GroupExecute,
+    GroupRelease,
     Author,
     Capture,
     Copy,
@@ -114,6 +118,8 @@ pub(crate) enum Phase {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Work {
     pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<usize>,
     pub pins: Map<String>,
     pub dependencies: Map<String>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -192,7 +198,7 @@ impl Role {
 
 impl Phase {
     pub fn producer(self) -> bool {
-        matches!(self, Self::Execute | Self::Author)
+        matches!(self, Self::Execute | Self::Author | Self::GroupExecute)
     }
 }
 
@@ -208,6 +214,15 @@ impl Work {
     }
     pub fn resolving(&self) -> bool {
         self.phase == Phase::Resolve
+    }
+    pub fn group_member(&self) -> bool {
+        self.phase == Phase::GroupExecute
+    }
+    pub fn group_checkout(&self) -> bool {
+        self.phase == Phase::GroupCheckout
+    }
+    pub fn group_release(&self) -> bool {
+        self.phase == Phase::GroupRelease
     }
 }
 

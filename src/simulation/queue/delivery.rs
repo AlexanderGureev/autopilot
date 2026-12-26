@@ -402,10 +402,574 @@ pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
     returns(seed)?;
     verdicts(seed)?;
     after_acceptance(seed)?;
+    dynamic_group(seed)?;
     super::independent::nested(seed)?;
     let mut s = begin(&catalog(PROJECT_EDIT, GENERATE, &[])?, manual())?;
     settle(&mut s, seed)?;
     Ok(s)
+}
+
+fn dynamic_group(seed: u64) -> Result<(), Message> {
+    let base_project = r#"version = 2
+[execution]
+queueWorkspace = "git"
+maxParallel = 4
+[git]
+prepare = ["setup"]
+verify = ["check"]
+[operations."discover@1"]
+kind = "external"
+argv = ["discover"]
+outputs.modules = { type = "array", items = { type = "string" } }
+outputs.runGroup = { type = "boolean" }
+[operations."analyze@1"]
+kind = "external"
+argv = ["analyze"]
+inputs.module = { type = "string" }
+inputs.scope = { type = "string" }
+outputs.report = { type = "string", format = "artifact" }
+[operations."agent-analyze@1"]
+kind = "agent"
+executor = "codex"
+instruction = "Analyse module"
+inputs.module = { type = "string" }
+inputs.scope = { type = "string" }
+outputs.report = { type = "string", format = "artifact" }
+[operations."write@1"]
+kind = "external"
+argv = ["write"]
+inputs.modules = { type = "array", items = { type = "string" } }
+inputs.reports = { type = "array", items = { type = "string", format = "artifact" } }
+outputs.summary = { type = "string" }
+[operations."touch@1"]
+kind = "command"
+argv = ["touch"]
+[operations."ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+"#;
+    let delivery_graph = r#"version = 1
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+[[nodes]]
+id = "analyze"
+uses = "analyze@1"
+foreach = { from = "discover.modules", as = "module" }
+inputs.scope = { value = "audit" }
+[[nodes]]
+id = "write"
+uses = "write@1"
+inputs.modules = { from = "discover.modules" }
+inputs.reports = { from = "analyze.report" }
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["write"]
+[outputs]
+commit = { from = "ship.commit" }
+"#;
+    let skip_graph = r#"version = 1
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+[[nodes]]
+id = "analyze"
+uses = "analyze@1"
+foreach = { from = "discover.modules", as = "module" }
+inputs.scope = { value = "audit" }
+when = { from = "discover.runGroup", eq = true }
+[[nodes]]
+id = "touch"
+uses = "touch@1"
+after = ["analyze"]
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["touch"]
+[outputs]
+commit = { from = "ship.commit" }
+"#;
+    let non_delivery_graph = r#"version = 1
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+[[nodes]]
+id = "analyze"
+uses = "agent-analyze@1"
+foreach = { from = "discover.modules", as = "module" }
+inputs.scope = { value = "audit" }
+[outputs]
+reports = { from = "analyze.report" }
+"#;
+    let c = catalog(
+        base_project,
+        delivery_graph,
+        &[("skip", skip_graph), ("reports", non_delivery_graph)],
+    )?;
+    let add_wf = |name: &str| Add {
+        workflow: Some(name.into()),
+        ..Default::default()
+    };
+
+    // Plan JSON exposes dynamic foreach template and conditional group phases.
+    {
+        let mut preview = empty(&c);
+        select(&mut preview, &c, add_wf("generate"))?;
+        let plan_json = crate::simulation::public("plan", &preview.pinned)?;
+        ensure(
+            plan_json["nodes"]["J1/analyze"]["foreach"]
+                .get("members")
+                .is_none()
+                && plan_json["queue"]["routes"]["J1/analyze"]
+                    == json!([
+                        "groupCheckout",
+                        "prepareGroup",
+                        "groupExecute",
+                        "groupRelease"
+                    ]),
+            &format!(
+                "unexpected dynamic Git plan JSON: {}",
+                plan_json["queue"]["routes"]
+            ),
+        )?;
+    }
+
+    // 0, 1 and 20 items with prepare enabled -> 0, 1 and 1 group preparations respectively.
+    for (count, expected_prep) in [(0usize, 0usize), (1, 1), (20, 1)] {
+        let items: Vec<String> = (0..count).map(|i| format!("mod-{i}")).collect();
+        let mut failed_once = false;
+        let mut s = begin(&c, add_wf("generate"))?;
+        let mut run_step = |s: &Session, a: &crate::app::Action, p| match p {
+            Author if a.node_id == "J1/discover" => Outcome::Completed {
+                message: "discovered".into(),
+                outputs: Map::from([
+                    ("modules".into(), json!(items)),
+                    ("runGroup".into(), json!(true)),
+                ]),
+            },
+            GroupExecute => {
+                if count == 20 && a.node_id == "J1/analyze/6" && !failed_once {
+                    failed_once = true;
+                    failed()
+                } else {
+                    let module = a.inputs["module"].value.as_str().unwrap();
+                    out("report", json!(format!("{module}.md")))
+                }
+            }
+            Author if a.node_id == "J1/write" => out("summary", json!("done")),
+            _ => automatic(s, a),
+        };
+        drive(&mut s, seed, |s, a, p| Some(run_step(s, a, p)))?;
+        if count == 20 {
+            ensure(
+                s.exit_code() == 1
+                    && actions(&s, GroupCheckout).len() == 1
+                    && actions(&s, PrepareGroup).len() == 1
+                    && actions(&s, GroupRelease).is_empty()
+                    && actions(&s, Author).iter().all(|a| a.node_id != "J1/write")
+                    && actions(&s, Capture).is_empty(),
+                "failed member triggered early release or write before retry",
+            )?;
+            restart(&mut s)?;
+            answer(&mut s, Answer::Approve)?;
+            drive(&mut s, seed, |s, a, p| Some(run_step(s, a, p)))?;
+        }
+        let checkouts = actions(&s, GroupCheckout);
+        let preps = actions(&s, PrepareGroup);
+        let members = actions(&s, GroupExecute);
+        let releases = actions(&s, GroupRelease);
+        let writes: Vec<_> = actions(&s, Author)
+            .into_iter()
+            .filter(|a| a.node_id == "J1/write")
+            .collect();
+        let captures = actions(&s, Capture);
+        ensure(
+            s.exit_code() == 0
+                && checkouts.len() == expected_prep
+                && preps.len() == expected_prep
+                && releases.len() == expected_prep
+                && members.len() == count + usize::from(count == 20)
+                && writes.len() == 1
+                && captures.len() == 1,
+            &format!(
+                "count={count}: checkouts={} preps={} members={} releases={} writes={} captures={}",
+                checkouts.len(),
+                preps.len(),
+                members.len(),
+                releases.len(),
+                writes.len(),
+                captures.len()
+            ),
+        )?;
+        let expected_reports: Vec<Value> =
+            (0..count).map(|i| json!(format!("mod-{i}.md"))).collect();
+        ensure(
+            writes[0].inputs["reports"].value == Value::Array(expected_reports),
+            "write did not receive reports in list order",
+        )?;
+        if count > 0 {
+            let slot = &checkouts[0].work.as_ref().unwrap().slot;
+            ensure(
+                slot.starts_with("group-")
+                    && preps[0].work.as_ref().unwrap().slot == *slot
+                    && releases[0].work.as_ref().unwrap().slot == *slot
+                    && members.iter().all(|a| {
+                        a.work.as_ref().unwrap().slot == *slot
+                            && a.work.as_ref().unwrap().base == "initial"
+                    })
+                    && writes[0].work.as_ref().unwrap().slot == "author",
+                "group and author worktree slots were mixed",
+            )?;
+            let pos = |attempt_id: &str| {
+                s.history
+                    .iter()
+                    .position(|r| {
+                        r.actions.iter().any(|i| {
+                            matches!(i, crate::app::Intent::Start(a) if a.attempt_id == attempt_id)
+                        })
+                    })
+                    .unwrap()
+            };
+            ensure(
+                pos(&checkouts[0].attempt_id) < pos(&preps[0].attempt_id)
+                    && members
+                        .iter()
+                        .all(|m| pos(&preps[0].attempt_id) < pos(&m.attempt_id))
+                    && members
+                        .iter()
+                        .all(|m| pos(&m.attempt_id) < pos(&releases[0].attempt_id))
+                    && pos(&releases[0].attempt_id) < pos(&writes[0].attempt_id)
+                    && pos(&writes[0].attempt_id) < pos(&captures[0].attempt_id),
+                "unexpected order of group prepare, execute, release, write and snapshot",
+            )?;
+        }
+        super::deliveries(&s, &["J1"])?;
+        s.replay()?;
+    }
+
+    // Disabled prepare -> GroupCheckout and GroupRelease run once, zero PrepareGroup.
+    {
+        let no_prep = base_project.replace("prepare = [\"setup\"]\n", "");
+        let cfg = catalog(&no_prep, delivery_graph, &[])?;
+        let mut s = begin(&cfg, add_wf("generate"))?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(match p {
+                Author if a.node_id == "J1/discover" => Outcome::Completed {
+                    message: "discovered".into(),
+                    outputs: Map::from([
+                        ("modules".into(), json!(["a", "b", "c"])),
+                        ("runGroup".into(), json!(true)),
+                    ]),
+                },
+                GroupExecute => out("report", json!("report.md")),
+                Author if a.node_id == "J1/write" => out("summary", json!("done")),
+                _ => automatic(s, a),
+            })
+        })?;
+        ensure(
+            s.exit_code() == 0
+                && actions(&s, GroupCheckout).len() == 1
+                && actions(&s, PrepareGroup).is_empty()
+                && actions(&s, GroupExecute).len() == 3
+                && actions(&s, GroupRelease).len() == 1,
+            "disabled prepare ran PrepareGroup or missed group checkout/release",
+        )?;
+        s.replay()?;
+    }
+
+    // Skipped group opens no temporary worktree.
+    {
+        let mut s = begin(&c, add_wf("skip"))?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(match p {
+                Author if a.node_id == "J1/discover" => Outcome::Completed {
+                    message: "discovered".into(),
+                    outputs: Map::from([
+                        ("modules".into(), json!(["a", "b"])),
+                        ("runGroup".into(), json!(false)),
+                    ]),
+                },
+                _ => automatic(s, a),
+            })
+        })?;
+        ensure(
+            s.exit_code() == 0
+                && matches!(s.state.status("J1/analyze"), Some(Status::Skipped { .. }))
+                && actions(&s, GroupCheckout).is_empty()
+                && actions(&s, PrepareGroup).is_empty()
+                && actions(&s, GroupExecute).is_empty()
+                && actions(&s, GroupRelease).is_empty(),
+            "skipped group opened a worktree",
+        )?;
+        s.replay()?;
+    }
+
+    // Failed PrepareGroup blocks all members until approved retry, without repeating GroupCheckout.
+    {
+        let mut prep_failed = false;
+        let mut s = begin(&c, add_wf("generate"))?;
+        let mut step = |s: &Session, a: &crate::app::Action, p| match p {
+            Author if a.node_id == "J1/discover" => Outcome::Completed {
+                message: "discovered".into(),
+                outputs: Map::from([
+                    ("modules".into(), json!(["a", "b"])),
+                    ("runGroup".into(), json!(true)),
+                ]),
+            },
+            PrepareGroup if !prep_failed => {
+                prep_failed = true;
+                failed()
+            }
+            GroupExecute => out("report", json!("report.md")),
+            Author if a.node_id == "J1/write" => out("summary", json!("done")),
+            _ => automatic(s, a),
+        };
+        drive(&mut s, seed, |s, a, p| Some(step(s, a, p)))?;
+        ensure(
+            s.exit_code() == 1
+                && actions(&s, GroupCheckout).len() == 1
+                && actions(&s, PrepareGroup).len() == 1
+                && actions(&s, GroupExecute).is_empty()
+                && actions(&s, GroupRelease).is_empty(),
+            "PrepareGroup failure allowed member execution or early release",
+        )?;
+        restart(&mut s)?;
+        answer(&mut s, Answer::Approve)?;
+        drive(&mut s, seed, |s, a, p| Some(step(s, a, p)))?;
+        ensure(
+            s.exit_code() == 0
+                && actions(&s, GroupCheckout).len() == 1
+                && actions(&s, PrepareGroup).len() == 2
+                && actions(&s, GroupExecute).len() == 2
+                && actions(&s, GroupRelease).len() == 1,
+            "PrepareGroup retry repeated GroupCheckout or failed to complete",
+        )?;
+        s.replay()?;
+    }
+
+    // Non-delivery Git job with agent dynamic foreach + targeted agent retry of one member.
+    {
+        let mut failed_agent = false;
+        let mut s = begin(&c, add_wf("reports"))?;
+        let mut step = |s: &Session, a: &crate::app::Action, p| match p {
+            Execute if a.node_id == "J1/discover" => Outcome::Completed {
+                message: "discovered".into(),
+                outputs: Map::from([
+                    ("modules".into(), json!(["x", "y"])),
+                    ("runGroup".into(), json!(true)),
+                ]),
+            },
+            GroupExecute => {
+                if a.node_id == "J1/analyze/1" && !failed_agent {
+                    failed_agent = true;
+                    failed()
+                } else {
+                    out("report", json!("report.md"))
+                }
+            }
+            _ => automatic(s, a),
+        };
+        drive(&mut s, seed, |s, a, p| Some(step(s, a, p)))?;
+        ensure(
+            s.exit_code() == 1 && actions(&s, GroupRelease).is_empty(),
+            "non-delivery agent failure did not preserve group worktree",
+        )?;
+        let proposal = s.retry_proposal("run", "J1/analyze/1")?;
+        send(&mut s, proposal.event())?;
+        send(&mut s, Event::Wake)?;
+        drive(&mut s, seed, |s, a, p| Some(step(s, a, p)))?;
+        ensure(
+            s.exit_code() == 0
+                && actions(&s, GroupCheckout).len() == 1
+                && actions(&s, PrepareGroup).len() == 1
+                && actions(&s, GroupExecute).len() == 3
+                && actions(&s, GroupRelease).len() == 1
+                && actions(&s, Capture).is_empty()
+                && s.summary("run", false, s.time()).artifacts.len() == 2,
+            "non-delivery agent group did not export both artifacts with one prepare",
+        )?;
+        s.replay()?;
+    }
+
+    // Revoking an active dynamic group via repeat() releases the first tree
+    // without panicking, then opens and releases a fresh tree for the repaired list.
+    {
+        let revoke_project = format!(
+            r#"{base_project}
+[operations."seed@1"]
+kind = "external"
+argv = ["seed"]
+outputs.value = {{ type = "string" }}
+[operations."approve@1"]
+kind = "approval"
+[operations."compare@1"]
+kind = "external"
+argv = ["compare"]
+inputs.subject = {{ type = "array", items = {{ type = "string" }} }}
+inputs.seed = {{ type = "string" }}
+outputs.accepted = {{ type = "boolean" }}
+[operations."gate@1"]
+kind = "external"
+argv = ["gate"]
+inputs.subject = {{ type = "string" }}
+outputs.accepted = {{ type = "boolean" }}
+"#
+        );
+        let revoke_graph = r#"version = 1
+[[nodes]]
+id = "seed"
+uses = "seed@1"
+maxRepairs = 1
+[[nodes]]
+id = "discover"
+uses = "discover@1"
+[[nodes]]
+id = "compare"
+uses = "compare@1"
+check = true
+inputs.subject = { from = "discover.modules" }
+inputs.seed = { from = "seed.value" }
+[[nodes]]
+id = "gate"
+uses = "gate@1"
+check = true
+inputs.subject = { from = "seed.value" }
+after = ["compare"]
+[[nodes]]
+id = "allow"
+uses = "approve@1"
+inputs.subject = { from = "discover.modules" }
+inputs.question = { value = "Proceed?" }
+after = ["compare"]
+[[nodes]]
+id = "analyze"
+uses = "analyze@1"
+foreach = { from = "allow.subject", as = "module" }
+inputs.scope = { value = "audit" }
+[outputs]
+reports = { from = "analyze.report" }
+"#;
+        let cfg = catalog(&revoke_project, revoke_graph, &[])?;
+        let mut s = begin(&cfg, add_wf("generate"))?;
+        let mut seed_round = 0usize;
+        // Finish @base, seed (v1), discover, and compare -> gate (running) + allow (question).
+        drive(&mut s, seed, |s, a, p| match p {
+            Execute if a.node_id == "J1/seed" => {
+                seed_round += 1;
+                Some(out("value", json!(format!("s{seed_round}"))))
+            }
+            Execute if a.node_id == "J1/discover" => Some(Outcome::Completed {
+                message: "discovered".into(),
+                outputs: Map::from([
+                    ("modules".into(), json!(["a", "b"])),
+                    ("runGroup".into(), json!(true)),
+                ]),
+            }),
+            Execute if a.node_id == "J1/compare" => Some(out("accepted", json!(true))),
+            Execute if a.node_id == "J1/gate" => None,
+            _ => Some(automatic(s, a)),
+        })?;
+        // Approve allow while gate is still running -> analyze opens and prepares its tree.
+        answer(&mut s, Answer::Approve)?;
+        for _ in 0..4 {
+            let prep = s
+                .state
+                .running()
+                .filter_map(|id| s.state.assigned(id))
+                .find(|a| {
+                    matches!(
+                        a.work.as_ref().map(|w| w.phase),
+                        Some(GroupCheckout | PrepareGroup)
+                    )
+                })
+                .cloned();
+            let Some(a) = prep else { break };
+            let outcome = automatic(&s, &a);
+            super::finish(&mut s, &a, outcome)?;
+        }
+        ensure(
+            actions(&s, GroupCheckout).len() == 1
+                && actions(&s, PrepareGroup).len() == 1
+                && actions(&s, GroupExecute).len() == 2
+                && actions(&s, GroupRelease).is_empty(),
+            "expected prepared group with live members before gate rejection",
+        )?;
+        // Gate rejects seed v1 -> repeat() revokes compare, allow and active analyze
+        // while @prepare is already succeeded.
+        let gate_action = s.state.latest("J1/gate").unwrap().clone();
+        super::finish(&mut s, &gate_action, out("accepted", json!(false)))?;
+        // Complete retired v1 members and let v1 release + v2 seed/compare/gate finish.
+        drive(&mut s, seed, |s, a, p| match p {
+            Execute if a.node_id == "J1/seed" => {
+                seed_round += 1;
+                Some(out("value", json!(format!("s{seed_round}"))))
+            }
+            Execute if a.node_id == "J1/compare" || a.node_id == "J1/gate" => {
+                Some(out("accepted", json!(true)))
+            }
+            GroupExecute => Some(out("report", json!("report.md"))),
+            _ => Some(automatic(s, a)),
+        })?;
+        answer(&mut s, Answer::Approve)?;
+        drive(&mut s, seed, |s, a, p| {
+            Some(match p {
+                GroupExecute => out("report", json!("report.md")),
+                _ => automatic(s, a),
+            })
+        })?;
+        ensure(
+            s.exit_code() == 0
+                && actions(&s, GroupCheckout).len() == 2
+                && actions(&s, PrepareGroup).len() == 2
+                && actions(&s, GroupRelease).len() == 2
+                && s.summary("run", false, s.time()).artifacts.len() == 2,
+            "revoked group did not release v1 tree and complete v2 cleanly",
+        )?;
+        s.replay()?;
+    }
+
+    // Stop -> Unknown GroupCheckout -> Cancel must still dispatch GroupRelease instead of dropping.
+    {
+        let mut s = begin(&c, add_wf("reports"))?;
+        drive(&mut s, seed, |s, a, p| match p {
+            Execute if a.node_id == "J1/discover" => Some(Outcome::Completed {
+                message: "discovered".into(),
+                outputs: Map::from([
+                    ("modules".into(), json!(["a"])),
+                    ("runGroup".into(), json!(true)),
+                ]),
+            }),
+            GroupCheckout => None,
+            _ => Some(automatic(s, a)),
+        })?;
+        let checkout = actions(&s, GroupCheckout)[0].clone();
+        send(&mut s, Event::Stop)?;
+        super::finish(
+            &mut s,
+            &checkout,
+            Outcome::Unknown {
+                message: "interrupted checkout".into(),
+            },
+        )?;
+        ensure(
+            actions(&s, GroupRelease).is_empty(),
+            "GroupRelease dispatched before Cancel on stopped unknown checkout",
+        )?;
+        send(&mut s, Event::Cancel)?;
+        ensure(
+            actions(&s, GroupRelease).len() == 1 && !s.closed(),
+            "Cancel dropped unknown GroupCheckout without dispatching GroupRelease",
+        )?;
+        let rel = actions(&s, GroupRelease)[0].clone();
+        super::finish(&mut s, &rel, super::ok())?;
+        ensure(
+            s.closed() && s.state.result() == &Status::Cancelled,
+            "run did not close after GroupRelease of cancelled unknown checkout",
+        )?;
+        s.replay()?;
+    }
+    Ok(())
 }
 
 fn returns(seed: u64) -> Result<(), Message> {

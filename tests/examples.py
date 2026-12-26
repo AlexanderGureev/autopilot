@@ -314,6 +314,51 @@ def independent():
     assert git("rev-parse", "HEAD") == a and git("worktree", "list").count("\n") == 0
 
 
+def analyze():
+    unpack("analyze")
+    a = prepare()
+    preview = ap("add", "--workflow", "analyze", "--input", "scope=security", "--dry-run")["data"]["plan"]
+    assert "members" not in preview["nodes"]["J1/analyze"]["foreach"]
+    assert preview["queue"]["routes"]["J1/analyze"] == [
+        "groupCheckout",
+        "prepareGroup",
+        "groupExecute",
+        "groupRelease",
+    ]
+    run_id = ap("add", "--workflow", "analyze", "--input", "scope=security")["runId"]
+    for args in (["plan"], ["plan", "--graph"]):
+        text = call(cli, *args).decode()
+        assert "J1/analyze × N" in text, text
+        assert "Shared temporary worktree" in text and a in text, text
+        assert "undeclared changes will be deleted" in text, text
+        assert "visible to sibling members" in text, text
+        assert "Prepare the shared group worktree once" in text, text
+        assert "Author worktree, commit verification and integration keep their own preparation" in text, text
+
+    done = ap("run")["data"]
+    sha = done["status"]["gitResult"]["resultSha"]
+    assert git("rev-parse", "HEAD") == a
+    assert git("worktree", "list").count("\n") == 0
+    for name in ("auth", "billing", "search"):
+        content = git("show", f"{sha}:reports/{name}.md")
+        assert content.startswith(f"# {name} (security)"), content
+    summary = git("show", f"{sha}:reports/summary.md")
+    assert all(f"- {name}:" in summary for name in ("auth", "billing", "search")), summary
+
+    # Non-delivery workflow exports per-module reports without a commit.
+    run_reports = ap("add", "--workflow", "reports", "--input", "scope=audit")["runId"]
+    done_reports = ap("run")["data"]
+    assert "gitResult" not in done_reports["status"]
+    assert git("worktree", "list").count("\n") == 0
+    exported = ap("inspect", "J1", "--run", run_reports)["data"]["artifacts"]
+    assert len(exported) == 3, exported
+    for idx, name in enumerate(("auth", "billing", "search")):
+        assert exported[idx]["name"] == "reports" and exported[idx]["index"] == idx
+        raw = Path(exported[idx]["path"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == exported[idx]["sha256"]
+        assert raw.decode().startswith(f"# {name} (audit)")
+
+
 def compare():
     unpack("generate")
     independent()
@@ -392,7 +437,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "developer", "research", "drawings", "generate", "competitors"}:
+        if name not in {"feature", "developer", "research", "drawings", "generate", "competitors", "analyze"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -413,6 +458,7 @@ with tempfile.TemporaryDirectory() as tmp:
         print("Installed routes OK (Git result, accept-criteria, approved report, SVG and PDF artifacts)")
     else:
         compare()
+        analyze()
     if archive:
         shipped = sorted(m.name for m in archive if not m.isdir() and m.name.startswith("examples/"))
         assert shipped == sorted(name for name in files if name.startswith("examples/")), shipped

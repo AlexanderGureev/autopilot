@@ -2716,3 +2716,596 @@ pub(super) fn invalid_log(s: &Sandbox) {
     assert!(state["nodes"]["J1/impl"].to_string().contains("UTF-8"));
     assert!(state["attempts"]["J1/verify"].is_null());
 }
+
+fn setup_analyze(s: &Sandbox) {
+    s.copy("examples/analyze");
+    for dir in ["no-tools", "bin", "modules"] {
+        fs::create_dir_all(s.root.path().join(dir)).unwrap();
+    }
+    let wrapper = r#"#!/bin/sh
+if [ -f "$HOME/interrupt-group-release" ]; then
+    case " $* " in
+      *" worktree remove "*"/group-"*)
+        /bin/rm "$HOME/interrupt-group-release" || exit 1
+        kill -KILL "$PPID"; exit 1;;
+    esac
+fi
+/usr/bin/git "$@" || exit $?
+if [ -f "$HOME/interrupt-group-after-remove" ]; then
+    case " $* " in
+      *" worktree remove "*"/group-"*)
+        /bin/rm "$HOME/interrupt-group-after-remove" || exit 1
+        kill -KILL "$PPID"; exit 1;;
+    esac
+fi
+exit 0
+"#;
+    s.write("no-tools/git", wrapper);
+    fs::set_permissions(
+        s.root.path().join("no-tools/git"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    s.write(".gitignore", ".prepared\nno-tools/\n");
+    for (path, body) in [
+        (
+            "bin/analyze",
+            include_str!("../../examples/analyze/bin/analyze"),
+        ),
+        (
+            "bin/prepare",
+            include_str!("../../examples/analyze/bin/prepare"),
+        ),
+        (
+            "bin/verify",
+            include_str!("../../examples/analyze/bin/verify"),
+        ),
+    ] {
+        s.write(path, body);
+        fs::set_permissions(s.root.path().join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (path, body) in [
+        (
+            "modules/auth.txt",
+            include_str!("../../examples/analyze/modules/auth.txt"),
+        ),
+        (
+            "modules/billing.txt",
+            include_str!("../../examples/analyze/modules/billing.txt"),
+        ),
+        (
+            "modules/search.txt",
+            include_str!("../../examples/analyze/modules/search.txt"),
+        ),
+    ] {
+        s.write(path, body);
+    }
+}
+
+// Only real Git worktrees and concurrent processes prove that two members share
+// one temporary tree with isolated artifactDirs, leave dirty tracked and new
+// files behind across a mid-run retry, and never leak those edits into the
+// verified commit or leave a worktree registration behind.
+pub(super) fn foreach_worktree(s: &Sandbox) {
+    setup_analyze(s);
+    let home = s.home.path();
+    fs::remove_file(s.root.path().join("modules/auth.txt")).unwrap();
+    fs::remove_file(s.root.path().join("modules/billing.txt")).unwrap();
+    fs::remove_file(s.root.path().join("modules/search.txt")).unwrap();
+    s.write("modules/alpha.txt", "alpha base\n");
+    s.write("modules/beta.txt", "beta base\n");
+    s.write("modules/shared.txt", "pinned base content\n");
+    s.write(
+        "bin/prepare",
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$PWD\" >> \"$HOME/prepares\"\nprintf 'prepared\\n' > .prepared\n",
+    );
+    s.write(
+        "bin/analyze",
+        r##"#!/usr/bin/perl
+use strict;
+use warnings;
+use Cwd qw(getcwd);
+use File::Path qw(make_path);
+use JSON::PP qw(decode_json encode_json);
+use Time::HiRes qw(sleep);
+
+my $mode = shift @ARGV or die "expected mode\n";
+my $request = decode_json(do { local $/; <STDIN> });
+my $inputs = $request->{inputs} // {};
+my $home = $ENV{HOME};
+
+sub slurp {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "open $path: $!\n";
+    local $/;
+    return <$fh>;
+}
+sub spew {
+    my ($path, $data) = @_;
+    open my $fh, '>:raw', $path or die "write $path: $!\n";
+    print {$fh} $data;
+    close $fh or die "close $path: $!\n";
+}
+
+if ($mode eq 'discover') {
+    print encode_json({
+        status  => 'completed',
+        message => 'Found alpha and beta',
+        outputs => { modules => ['alpha', 'beta'] },
+    }), "\n";
+} elsif ($mode eq 'analyze') {
+    -f '.prepared' or die "missing .prepared\n";
+    !-e 'owner_note.txt' or die "owner draft leaked into group worktree\n";
+    my $module = $inputs->{module};
+    my $scope = $inputs->{scope};
+    my $dir = $request->{artifactDir} // die "missing artifactDir\n";
+    my $shared = slurp('modules/shared.txt');
+    $shared !~ /owner dirty/ or die "owner edit leaked into group worktree\n";
+
+    open my $trace, '>>', "$home/trace" or die $!;
+    print {$trace} join("\t", $module, $request->{attemptId}, getcwd(), $dir), "\n";
+    close $trace or die $!;
+
+    if (!-f "$home/beta-failed") {
+        spew("$home/seen-$module", "1\n");
+        my $other = $module eq 'alpha' ? 'beta' : 'alpha';
+        my $waited = 0;
+        while (!-f "$home/seen-$other" && $waited < 50) {
+            sleep(0.05);
+            $waited++;
+        }
+        -f "$home/seen-$other" or die "sibling $other did not run concurrently\n";
+    }
+
+    # Leave tracked, untracked and workspace-root report.md dirt outside artifactDir.
+    spew('modules/shared.txt', "dirty tracked from $module\n");
+    spew("dirty-$module.tmp", "untracked from $module\n");
+    spew('report.md', "WRONG ROOT\n");
+
+    if ($module eq 'beta' && !-f "$home/beta-failed") {
+        spew("$home/beta-failed", "1\n");
+        die "simulated failure of beta\n";
+    }
+
+    my $source = slurp("modules/$module.txt");
+    chomp $source;
+    spew("$dir/report.md", "report:$module:$scope:$source\n");
+    print encode_json({
+        status  => 'completed',
+        message => "Analysed $module",
+        outputs => { report => 'report.md' },
+    }), "\n";
+} elsif ($mode eq 'write') {
+    my $modules = $inputs->{modules};
+    my $reports = $inputs->{reports};
+    make_path('reports');
+    my @lines = ("# Summary\n");
+    for my $i (0 .. $#$modules) {
+        my $name = $modules->[$i];
+        my $body = slurp($reports->[$i]);
+        spew("reports/$name.md", $body);
+        push @lines, "$name=$body";
+    }
+    spew('reports/summary.md', join('', @lines));
+    print encode_json({
+        status  => 'completed',
+        message => 'Wrote reports',
+        outputs => { summary => 'reports/summary.md' },
+    }), "\n";
+} else {
+    die "unknown mode $mode\n";
+}
+"##,
+    );
+    for bin in ["bin/analyze", "bin/prepare", "bin/verify"] {
+        fs::set_permissions(s.root.path().join(bin), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(s, &["init", "-b", "main"]);
+    git(s, &["config", "user.name", "Fixture"]);
+    git(s, &["config", "user.email", "fixture@example.invalid"]);
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "base"]);
+    let base = git(s, &["rev-parse", "HEAD"]);
+
+    // Owner's uncommitted edits must never leak into the temporary group tree.
+    s.write("modules/shared.txt", "owner dirty edit\n");
+    s.write("owner_note.txt", "owner draft\n");
+
+    let added = s.cli(
+        &["add", "--workflow", "analyze", "--input", "scope=security"],
+        0,
+    );
+    let id = added["runId"].as_str().unwrap();
+
+    // First run fails on beta while alpha succeeds in parallel; group tree survives for retry.
+    let failed = s.cli(&["run"], 1);
+    assert_eq!(failed["data"]["status"]["state"], "attention");
+    assert!(
+        git(s, &["worktree", "list"]).contains("/group-"),
+        "expected temporary group worktree preserved for retry"
+    );
+
+    // Resume asks approval to retry J1/analyze/1; approve and complete.
+    let paused = s.cli(&["resume", "--run", id], 3);
+    let key = paused["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    s.cli(&["answer", key, "--run", id, "--approve"], 0);
+    let done = s.cli(&["resume", "--run", id], 0);
+    let sha = done["data"]["status"]["gitResult"]["resultSha"]
+        .as_str()
+        .unwrap();
+
+    // Verify shared group workspace, distinct artifactDirs, single group prepare.
+    let trace = fs::read_to_string(home.join("trace")).unwrap();
+    let rows: Vec<Vec<&str>> = trace.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), 3, "{trace}");
+    let shared_ws = rows[0][2];
+    assert!(shared_ws.contains("/work/J1-0/group-"), "{shared_ws}");
+    assert!(rows.iter().all(|r| r[2] == shared_ws), "{trace}");
+    let dirs: std::collections::BTreeSet<&str> = rows.iter().map(|r| r[3]).collect();
+    assert_eq!(
+        dirs.len(),
+        3,
+        "expected distinct artifactDir per attempt: {trace}"
+    );
+
+    let prepares = fs::read_to_string(home.join("prepares")).unwrap();
+    assert_eq!(
+        prepares.lines().filter(|l| *l == shared_ws).count(),
+        1,
+        "expected exactly one prepare in shared group tree: {prepares}"
+    );
+    assert!(
+        prepares.lines().any(|l| l.ends_with("/author")),
+        "expected separate prepare in author worktree: {prepares}"
+    );
+
+    // Verify accepted report bytes and absence of dirty edits in verified commit.
+    assert_eq!(
+        git(s, &["show", &format!("{sha}:reports/alpha.md")]),
+        "report:alpha:security:alpha base"
+    );
+    assert_eq!(
+        git(s, &["show", &format!("{sha}:reports/beta.md")]),
+        "report:beta:security:beta base"
+    );
+    assert_eq!(
+        git(s, &["show", &format!("{sha}:modules/shared.txt")]),
+        "pinned base content"
+    );
+    let files = git(s, &["ls-tree", "-r", "--name-only", sha]);
+    for forbidden in [
+        "dirty-alpha.tmp",
+        "dirty-beta.tmp",
+        "report.md",
+        "owner_note.txt",
+    ] {
+        assert!(
+            !files.lines().any(|f| f == forbidden),
+            "forbidden file {forbidden} entered commit: {files}"
+        );
+    }
+
+    // Owner checkout and HEAD are intact, and no worktree registration remains.
+    assert_eq!(git(s, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(s, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("modules/shared.txt")).unwrap(),
+        "owner dirty edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(s.root.path().join("owner_note.txt")).unwrap(),
+        "owner draft\n"
+    );
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+    super::terminal::clean(s, id, false);
+}
+
+// Exercise real crash recovery during group worktree release, exported
+// artifacts without a commit, lost ownership refusal, preserved author
+// protection, and remove --abandon (both clean release and obstacle visibility).
+pub(super) fn foreach_release(s: &Sandbox) {
+    setup_analyze(s);
+    let home = s.home.path();
+    s.write(
+        "bin/analyze",
+        r##"#!/usr/bin/perl
+use strict;
+use warnings;
+use JSON::PP qw(decode_json encode_json);
+
+my $mode = shift @ARGV or die "expected mode\n";
+my $request = decode_json(do { local $/; <STDIN> });
+my $inputs = $request->{inputs} // {};
+my $home = $ENV{HOME};
+
+sub slurp {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "open $path: $!\n";
+    local $/;
+    return <$fh>;
+}
+sub spew {
+    my ($path, $data) = @_;
+    open my $fh, '>:raw', $path or die "write $path: $!\n";
+    print {$fh} $data;
+    close $fh or die "close $path: $!\n";
+}
+
+if ($mode eq 'discover') {
+    opendir my $dh, 'modules' or die $!;
+    my @modules = sort map { s/\.txt\z//r } grep { /\.txt\z/ } readdir $dh;
+    closedir $dh;
+    print encode_json({
+        status  => 'completed',
+        message => 'Found modules',
+        outputs => { modules => \@modules },
+    }), "\n";
+} elsif ($mode eq 'analyze') {
+    -f '.prepared' or die "missing .prepared\n";
+    my $module = $inputs->{module};
+    my $scope = $inputs->{scope};
+    my $dir = $request->{artifactDir} // die "missing artifactDir\n";
+    spew("dirty-$module.tmp", "dirty\n");
+    spew('modules/auth.txt', "modified in group\n");
+    if ($module eq 'billing' && -f "$home/fail-billing") {
+        unlink "$home/fail-billing" or die $!;
+        die "fail billing once\n";
+    }
+    my $source = slurp("modules/$module.txt");
+    chomp $source;
+    spew("$dir/report.md", "# $module ($scope)\n$source\n");
+    if ($module eq 'search' && -f "$home/lose-owner") {
+        use Cwd qw(getcwd);
+        my $ws = getcwd();
+        my $owned = "$ws.owned";
+        spew("$home/saved-owned", slurp($owned));
+        spew("$home/lost-group-ws", $ws);
+        spew("preserve.txt", "keep-me");
+        unlink $owned or die $!;
+        unlink "$home/lose-owner" or die $!;
+    }
+    print encode_json({
+        status  => 'completed',
+        message => "Analysed $module",
+        outputs => { report => 'report.md' },
+    }), "\n";
+} else {
+    die "unknown mode $mode\n";
+}
+"##,
+    );
+    fs::set_permissions(
+        s.root.path().join("bin/analyze"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    git(s, &["init", "-b", "main"]);
+    git(s, &["config", "user.name", "Fixture"]);
+    git(s, &["config", "user.email", "fixture@example.invalid"]);
+    git(s, &["add", "."]);
+    git(s, &["commit", "-m", "base"]);
+
+    // 1. Interrupted release before and after `git worktree remove`, reopen,
+    //    and verify exported artifacts survive without a commit.
+    let added = s.cli(
+        &["add", "--workflow", "reports", "--input", "scope=audit"],
+        0,
+    );
+    let id1 = added["runId"].as_str().unwrap().to_owned();
+    fs::write(home.join("interrupt-group-release"), "").unwrap();
+    assert!(s.start(&["run"]).wait_for_exit().code().is_none());
+    assert!(!home.join("interrupt-group-release").exists());
+    let crashed = s.cli(&["status", "--run", &id1], 0);
+    assert_eq!(crashed["data"]["live"], false);
+    assert!(git(s, &["worktree", "list"]).contains("/group-"));
+
+    fs::write(home.join("interrupt-group-after-remove"), "").unwrap();
+    assert!(
+        s.start(&["resume", "--run", &id1])
+            .wait_for_exit()
+            .code()
+            .is_none()
+    );
+    assert!(!home.join("interrupt-group-after-remove").exists());
+    let done = s.cli(&["resume", "--run", &id1], 0);
+    assert_eq!(done["data"]["status"]["state"], "succeeded");
+    assert!(done["data"]["status"].get("gitResult").is_none());
+    assert_eq!(git(s, &["worktree", "list"]).lines().count(), 1);
+
+    let info = s.cli(&["inspect", "J1", "--run", &id1], 0);
+    let status = s.cli(&["status", "--run", &id1], 0);
+    let clean = s.cli(&["clean", "--dry-run", "--run", &id1], 0);
+    for row in [&status["data"], &info["data"], &clean["data"]["pending"][0]] {
+        let files = row["artifacts"].as_array().unwrap();
+        assert_eq!(files.len(), 3, "{files:?}");
+        for (idx, file) in files.iter().enumerate() {
+            assert_eq!(file["jobId"], "J1");
+            assert_eq!(file["name"], "reports");
+            assert_eq!(file["index"], idx);
+        }
+    }
+    let first_path = info["data"]["artifacts"][0]["path"].as_str().unwrap();
+    let first_bytes = fs::read(first_path).unwrap();
+    assert!(
+        String::from_utf8_lossy(&first_bytes).starts_with("# auth (audit)\n"),
+        "{first_bytes:?}"
+    );
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&first_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(info["data"]["artifacts"][0]["sha256"], digest);
+    super::terminal::clean(s, &id1, false);
+
+    // 2. Refusal to delete temporary group tree on lost ownership, while
+    //    preserving strict protection of the author worktree on unexpected edits.
+    fs::write(home.join("lose-owner"), "").unwrap();
+    let added = s.cli(
+        &["add", "--workflow", "reports", "--input", "scope=audit"],
+        0,
+    );
+    let id2 = added["runId"].as_str().unwrap().to_owned();
+    let blocked = s.cli(&["run"], 3);
+    let group_ws = fs::read_to_string(home.join("lost-group-ws")).unwrap();
+    let group_path = std::path::Path::new(&group_ws);
+    let owned_marker = group_path.with_extension("owned");
+    let saved_owned = fs::read(home.join("saved-owned")).unwrap();
+    let author_path = group_path.parent().unwrap().join("author");
+    fs::write(
+        author_path.join("modules/auth.txt"),
+        "unexpected author edit\n",
+    )
+    .unwrap();
+
+    let obstacle = &blocked["data"]["status"]["attention"][0];
+    let obstacle_node = obstacle["nodeId"].as_str().unwrap();
+    let obstacle_reason = obstacle["reason"].as_str().unwrap();
+    assert!(
+        obstacle_node.starts_with("J1/analyze/@release/")
+            && obstacle_reason.contains("lost worktree ownership marker")
+            && obstacle_reason.contains(&group_ws),
+        "{obstacle}"
+    );
+    assert_eq!(
+        fs::read_to_string(group_path.join("preserve.txt")).unwrap(),
+        "keep-me"
+    );
+    assert!(git(s, &["worktree", "list"]).contains(&group_ws));
+
+    // Restore ownership marker -> group tree releases cleanly, author tree stays protected!
+    fs::write(&owned_marker, &saved_owned).unwrap();
+    let done = s.cli(&["resume", "--run", &id2], 0);
+    assert_eq!(done["data"]["status"]["state"], "succeeded");
+    let list = git(s, &["worktree", "list"]);
+    assert!(!list.contains("/group-"), "{list}");
+    assert!(
+        list.contains("/author"),
+        "author worktree was not protected: {list}"
+    );
+    assert_eq!(
+        fs::read_to_string(author_path.join("modules/auth.txt")).unwrap(),
+        "unexpected author edit\n"
+    );
+    let pending = s.cli(&["clean", "--run", &id2], 3);
+    let trees = pending["data"]["pending"][0]["worktrees"]
+        .as_array()
+        .unwrap();
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert!(trees[0]["path"].as_str().unwrap().ends_with("/author"));
+    assert!(
+        trees[0]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str().unwrap().contains("modules/auth.txt")),
+        "{trees:?}"
+    );
+
+    // 3a. Stop, reconcile, remove --abandon -> temporary group tree releases cleanly.
+    fs::write(home.join("fail-billing"), "").unwrap();
+    let added = s.cli(
+        &["add", "--workflow", "reports", "--input", "scope=audit"],
+        0,
+    );
+    let id3 = added["runId"].as_str().unwrap().to_owned();
+    s.cli(&["run"], 1);
+    s.cli(&["stop", "--run", &id3], 0);
+    assert_eq!(
+        s.cli(&["status", "--run", &id3], 0)["data"]["mode"],
+        "stopped"
+    );
+    s.cli(&["remove", "J1", "--abandon"], 0);
+    assert!(
+        s.cli(&["queue"], 0)["data"]["jobs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let after_abandon = s.cli(&["resume", "--run", &id3], 3);
+    assert_eq!(after_abandon["data"]["status"]["state"], "attention");
+    let list = git(s, &["worktree", "list"]);
+    assert!(
+        !list.contains("/group-"),
+        "group worktree registration leaked after remove --abandon: {list}"
+    );
+    s.cli(&["cancel", "--run", &id3], 0);
+    let clean3 = s.cli(&["clean", "--dry-run", "--run", &id3], 0);
+    let trees3 = clean3["data"]["pending"][0]["worktrees"]
+        .as_array()
+        .unwrap();
+    assert!(
+        trees3
+            .iter()
+            .all(|t| !t["path"].as_str().unwrap().contains("/group-")),
+        "group worktree leaked into clean preview: {trees3:?}"
+    );
+
+    // 3b. Stop, reconcile, remove --abandon with obstacle (index changed) ->
+    //     doubtful tree preserved, reason and path visible in CLI status and inspect.
+    fs::write(home.join("fail-billing"), "").unwrap();
+    let added = s.cli(
+        &["add", "--workflow", "reports", "--input", "scope=audit"],
+        0,
+    );
+    let id4 = added["runId"].as_str().unwrap().to_owned();
+    s.cli(&["run"], 1);
+    let member_info = s.cli(&["inspect", "J1/analyze/0", "--run", &id4], 0);
+    let group_ws = member_info["data"]["nodes"]["J1/analyze/0"]["site"]["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.cli(&["stop", "--run", &id4], 0);
+    s.cli(&["remove", "J1", "--abandon"], 0);
+    git(s, &["-C", &group_ws, "add", "modules/auth.txt"]);
+
+    let held = s.cli(&["resume", "--run", &id4], 3);
+    let item = &held["data"]["status"]["attention"][0];
+    let rel_node = item["nodeId"].as_str().unwrap();
+    let why = item["reason"].as_str().unwrap();
+    assert!(
+        rel_node.starts_with("J1/analyze/@release/")
+            && why.contains("unexpected worktree index changes")
+            && why.contains(&group_ws),
+        "{item}"
+    );
+    let status_text = s.start(&["status", "--run", &id4]).wait(0);
+    assert!(
+        status_text.contains(rel_node)
+            && status_text.contains("unexpected worktree index changes")
+            && status_text.contains(&group_ws),
+        "{status_text}"
+    );
+    let inspect_text = s.start(&["inspect", rel_node, "--run", &id4]).wait(0);
+    assert!(
+        inspect_text.contains("unexpected worktree index changes")
+            && inspect_text.contains(&group_ws),
+        "{inspect_text}"
+    );
+    assert!(git(s, &["worktree", "list"]).contains(&group_ws));
+
+    // Cancel while the release obstacle persists must NOT silently close as cancelled:
+    // it preserves the doubtful worktree and keeps the obstacle visible in status.
+    s.cli(&["cancel", "--run", &id4], 1);
+    let cancel_status = s.cli(&["status", "--run", &id4], 0);
+    assert_eq!(cancel_status["data"]["mode"], "abandon");
+    assert_eq!(cancel_status["data"]["active"], true);
+    let cancel_item = &cancel_status["data"]["attention"][0];
+    assert!(
+        cancel_item["nodeId"] == rel_node
+            && cancel_item["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unexpected worktree index changes")
+            && cancel_item["reason"].as_str().unwrap().contains(&group_ws),
+        "{cancel_status}"
+    );
+    assert!(git(s, &["worktree", "list"]).contains(&group_ws));
+
+    // Once the index obstacle is cleared, repeating cancel releases the tree and closes.
+    git(s, &["-C", &group_ws, "reset", "--quiet", "HEAD"]);
+    let cancelled = s.cli(&["cancel", "--run", &id4], 0);
+    assert_eq!(cancelled["data"]["status"]["state"], "cancelled");
+    assert!(!git(s, &["worktree", "list"]).contains(&group_ws));
+}

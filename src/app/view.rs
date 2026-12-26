@@ -1,6 +1,6 @@
 use super::activity::{Missing, Observation, Observed, unknown};
 use super::delivery::{Candidate, GitResult, Stage};
-use super::steps::{Attempt, Source, generation};
+use super::steps::{Attempt, Source, generation, same_generation};
 use super::{
     Build, Origin, Phase, ProgramStart, QueueWorkspace, Site, Target, WaitKind, WaitReason,
 };
@@ -636,7 +636,7 @@ impl Session {
             return false;
         };
         matches!(self.state.status(id), Some(Status::Blocked { .. }))
-            && q.generation == generation(&self.plan, id)
+            && same_generation(generation(&self.plan, id), q.generation)
             && matches!(q.resolution(self), Some((_, Some(super::Answer::Reject))))
             && q.closed.is_some_and(|index| {
                 !self.history[index..]
@@ -771,7 +771,42 @@ impl Session {
             return vec![];
         }
         if self.state.mode() == Mode::Abandon {
-            return vec![self.issue(Progress::new(Paused, "abandoning"), None)];
+            let mut items = Vec::new();
+            for (id, status) in self.state.nodes() {
+                let kind = match status {
+                    Status::Blocked { .. } if self.primary_block(&self.plan, &self.state, id) => {
+                        NeedsAttention
+                    }
+                    Status::Failed { .. } if self.primary_failure(&self.plan, &self.state, id) => {
+                        Failed
+                    }
+                    _ => continue,
+                };
+                let attempt_id = self.state.current_attempt(id).map(|a| a.attempt_id.clone());
+                let cause = match attempt_id.as_deref().and_then(|a| self.state.receipt(a)) {
+                    Some((
+                        super::Outcome::Fact {
+                            fact: super::Fact::Obstacle(why),
+                        },
+                        _,
+                    )) => why.as_str().into(),
+                    _ if kind == Failed => msg!("The step was not accepted"),
+                    _ => msg!("Obstacle"),
+                };
+                items.push(self.issue(
+                    Progress {
+                        job_id: Some(self.plan.job(id).into()),
+                        node_id: Some(id.clone()),
+                        attempt_id,
+                        ..Progress::new(kind, cause)
+                    },
+                    None,
+                ));
+            }
+            if items.is_empty() {
+                items.push(self.issue(Progress::new(Paused, "abandoning"), None));
+            }
+            return items;
         }
         let mut items: Vec<_> = self
             .state
@@ -870,7 +905,7 @@ impl Session {
                 }
             } else if self.state.paused() {
                 Progress::new(Paused, self.state.mode().label())
-            } else if self.plan.empty_queue() {
+            } else if self.plan.empty_queue() && !self.state.has_pending_group_release() {
                 Progress::new(NeedsAttention, "empty queue")
             } else if !live {
                 Progress::new(Paused, "no driver, resume for reconciliation")
@@ -1348,6 +1383,11 @@ impl Session {
                     "The final cancellation is in progress. Wait until the dispatched actions stop. Answers are unavailable."
                 )
             } else {
+                if let Some(key) = node
+                    && Some(key) != selected
+                {
+                    data.next_read = Some(inspect_args(run, key));
+                }
                 data.next_step = Some(args(["cancel", "--run", run]));
                 msg!(
                     "The operator has to reconcile the dispatched actions to finish the cancellation. Answers are unavailable."
@@ -1355,7 +1395,7 @@ impl Session {
             };
             return data;
         }
-        if self.plan.empty_queue() {
+        if self.plan.empty_queue() && !self.state.has_pending_group_release() {
             data.next_read = Some(args(["get", "add", "--json"]));
             data.resolution = if self.state.begun() {
                 msg!(

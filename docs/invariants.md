@@ -36,6 +36,7 @@ Choose a guarantee in the table. The link in the "Check" column leads to its bou
 | `INV-027` | A job or audit is accepted at most once. The check on a clean copy, the consents and the check of the target belong to exactly this pair of commits | [Acceptance](#delivery) | Model Checked + Simulation |
 | `INV-028` | One job or audit is integrated at a time, and each accepted pair continues the last accepted one. An independent acceptance does not change the series | [Integration](#order) | Model Checked + Simulation |
 | `INV-029` | A fresh marked reservation can receive one verified transfer or a program admission. Admission alone never proves a start | [Admission](#admission) | Model Checked |
+| `INV-030` | A temporary foreach group worktree is released only after all processes using it stop, never emits a partial array, and forbids admission after withdrawal | [Group worktree](#group-worktree) | Model Checked + Simulation |
 
 Only a write moves the search forward. The plan changes only on `Revise`. A conflict, a refusal, a stale answer and a redundant command leave the plan, the journal and the state as they were. Repeated requests and closed IDs are checked too.
 
@@ -422,6 +423,34 @@ autopilot simulate --scenario queue-delivery --seed 42 --json
 autopilot simulate --scenario queue-audit --seed 42 --json
 autopilot simulate --scenario queue-edits --seed 42 --json
 autopilot simulate --scenario queue-control --seed 42 --json
+```
+
+<a name="group-worktree"></a>
+
+## INV-030. Temporary foreach group worktree
+
+The [delivery model](#delivery) also checks a prepared Git dynamic `foreach` group (`discover → analyze × N → combine`, `maxParallel = 2`) starting with `analyze/0` admitted and sibling `analyze/1` reserved (pending admission).
+
+| Start | Probes in order | Depth |
+| --- | --- | --- |
+| Prepared group with `analyze/0` admitted and `analyze/1` reserved | `Admit(1)`, `Finished(0)`, `Finished(1)`, `Stop`, `Cancel`, `Reconcile(1)` when withdrawn, plus `Admit(release)` and `Finished(release)` once `GroupRelease` is dispatched | 5 |
+
+Both orders of normal completion reach `GroupRelease` and emit the complete ordered two-element array `["r0", "r1"]` to `combine`. Both orders of cancellation with an occupied worktree stop `analyze/0`, withdraw and reconcile `analyze/1`, dispatch and admit `GroupRelease` only after both members stop, and close as `Cancelled`. Admission of `analyze/1` after `Stop` or `Cancel` is rejected, `Stop` with a late result preserves the worktree without `GroupRelease`, and no branch dispatches `GroupRelease` early or emits a partial array.
+
+```sh
+autopilot simulate --scenario model-check-delivery --seed 42 --json
+```
+
+**Simulation**
+
+- On 0, 1 and 20 items with `git.prepare` enabled, `GroupCheckout`, `PrepareGroup` and `GroupRelease` run 0, 1 and 1 times respectively, keeping the group worktree separate from `author`, running `write` after `GroupRelease` and before `snapshot`, and preserving the worktree across a failed member retry or a failed `PrepareGroup` retry.
+- Disabled `git.prepare` runs `GroupCheckout` and `GroupRelease` without `PrepareGroup`; a skipped group opens no worktree; a non-delivery Git job supports `agent` retries and artifact exports without a commit.
+- Invalid placements (milestone audits, after or parallel to `snapshot` in a delivery job, `reuse = true` in Git, parallel ordinary writers, and replacing the mandatory spec author) are rejected before launch.
+
+```sh
+autopilot simulate --scenario queue-delivery --seed 42 --json
+autopilot simulate --scenario queue-invalid-graphs --seed 42 --json
+autopilot simulate --scenario queue-specs --seed 42 --json
 ```
 
 ## How to keep the registry
