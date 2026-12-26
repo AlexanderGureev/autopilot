@@ -76,7 +76,7 @@ pub(crate) trait Storage {
     ) -> Result<(), WriteError>;
 }
 
-pub(crate) const FORMAT: u32 = 7;
+pub(crate) const FORMAT: u32 = 8;
 pub(crate) const JSON_VERSION: u8 = 2;
 
 // Starting and polling a channel never wait for acknowledgement. Dropping
@@ -258,6 +258,33 @@ pub(crate) struct Question {
 pub(crate) struct Build {
     pub version: String,
     pub sha256: String,
+}
+
+impl Build {
+    pub(crate) fn parse_version(text: &str) -> Option<(&'static str, [u64; 3])> {
+        let number = |s: &str| s.parse::<u64>().ok().filter(|n| n.to_string() == s);
+        if let Some((base, n)) = text.split_once("-nightly.") {
+            let n = number(n)?;
+            if n == 0 || Self::parse_version(base)?.0 != "stable" {
+                return None;
+            }
+            return Some(("nightly", [n, 0, 0]));
+        }
+
+        let mut parts = text.split('.');
+        let mut triple = [0; 3];
+        for part in &mut triple {
+            *part = number(parts.next()?)?;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(("stable", triple))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        Self::parse_version(&self.version).is_some() && receipt::is_digest(&self.sha256)
+    }
 }
 
 #[derive(Clone)]
@@ -1000,10 +1027,15 @@ pub(crate) fn local(relative: &str) -> std::io::Result<std::path::PathBuf> {
         _ => None,
     };
     // Runs and builds made before the variable was set stay where they are.
+    let present = |dir: &std::path::Path| match dir.join("autopilot").symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
     let chosen = moved
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .filter(|dir| dir.join("autopilot").exists() || !usual.join("autopilot").exists())
+        .filter(|dir| present(dir) || !present(&usual))
         .unwrap_or(usual);
 
     // Resolve what exists already. The rest is still to be created.

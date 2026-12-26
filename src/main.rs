@@ -127,7 +127,6 @@ fn execute(
     args: Args,
     run_id: &mut Option<String>,
     host: &Client,
-    scenarios: &[&str],
 ) -> Result<(u8, Value), Failure> {
     match args.command {
         Command::Clean { run, dry_run } => {
@@ -180,32 +179,7 @@ fn execute(
             ));
             Err(Error::io(process::demo::run(root, args.json)).into())
         }
-        Command::Help { command } => {
-            let text = cli::help::local(locale, command.as_deref(), scenarios)
-                .map_err(Failure::request)?;
-            Ok((0, Value::String(text)))
-        }
-
-        Command::Get { topic, name } => {
-            let catalog = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
-                Some(catalog()?)
-            } else {
-                None
-            };
-
-            let data = cli::help::get(
-                locale,
-                topic.as_deref(),
-                name.as_deref(),
-                catalog.as_ref(),
-                scenarios,
-                simulation::answers_schema,
-                args.json,
-            )
-            .map_err(Failure::request)?;
-
-            Ok((0, data))
-        }
+        Command::Help { .. } | Command::Get { .. } => unreachable!(),
         Command::Simulate {
             scenario: Some(name),
             seed,
@@ -348,7 +322,7 @@ fn clean_run(
 
 fn update(locale: &Locale, channel: Option<String>, machine: bool) -> Result<(u8, Value), Failure> {
     control::authorize(executor())?;
-    storage::check_format().map_err(Error::Storage)?;
+    storage::check_environment().map_err(Error::Storage)?;
     let current = installation::managed().map_err(Failure::request)?;
     let data = installation::update(current, channel.as_deref())
         .map_err(|e| Failure::execution("update", e))?;
@@ -458,7 +432,7 @@ fn main() -> ExitCode {
         }) => {
             return match control::authorize(executor())
                 .map_err(|_| std::io::Error::from(msg!("Invalid installation request")))
-                .and_then(|()| Ok(storage::check_format()?))
+                .and_then(|()| Ok(storage::check_environment()?))
                 .and_then(|()| installation::bootstrap(&tag))
             {
                 Ok(()) => ExitCode::SUCCESS,
@@ -523,6 +497,35 @@ fn main() -> ExitCode {
             command: Command::Update { channel },
             ..
         }) => update(spoken, channel, json_mode),
+        Ok(Args {
+            command: Command::Help { command },
+            ..
+        }) => cli::help::local(spoken, command.as_deref(), &scenarios)
+            .map(|text| (0, Value::String(text)))
+            .map_err(Failure::request),
+        Ok(Args {
+            command: Command::Get { topic, name },
+            json,
+        }) => {
+            let loaded = if matches!(topic.as_deref(), Some("workflows" | "operations")) {
+                catalog().map(Some)
+            } else {
+                Ok(None)
+            };
+            loaded.map_err(Failure::from).and_then(|catalog| {
+                cli::help::get(
+                    spoken,
+                    topic.as_deref(),
+                    name.as_deref(),
+                    catalog.as_ref(),
+                    &scenarios,
+                    simulation::answers_schema,
+                    json,
+                )
+                .map(|data| (0, data))
+                .map_err(Failure::request)
+            })
+        }
         Ok(args) => installation::running()
             .map_err(|e| Failure::from(Error::build(e)))
             .and_then(|invocation| {
@@ -538,7 +541,7 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                execute(spoken, args, &mut run_id, &client, &scenarios)
+                execute(spoken, args, &mut run_id, &client)
             }),
         // Clap already terminates the version line.
         Err(e) if !json_mode && e.kind() == clap::error::ErrorKind::DisplayVersion => {
@@ -583,7 +586,7 @@ impl Client {
         &self,
         db: &mut storage::Database,
         entry: &app::runs::Entry,
-    ) -> Result<app::view::Summary, Message> {
+    ) -> Result<app::history::Facts, Message> {
         let a = &entry.address;
         let access = db.bind(entry)?;
         if self.invocation.binary().is_some_and(|b| b.build == a.build) {
@@ -593,7 +596,11 @@ impl Client {
             if session.closed() {
                 self.retained(&a.id, &session)?;
             }
-            return Ok(session.summary(&a.id, db.live(&a.id)?, app::now()?));
+            return app::history::Facts::from_summary(session.summary(
+                &a.id,
+                db.live(&a.id)?,
+                app::now()?,
+            ));
         }
 
         let binary = installation::open(&a.build).map_err(|e| owner_error(&a.id, &a.build, e))?;
@@ -622,8 +629,10 @@ impl Host for Client {
     }
 
     fn pin(&self, request: Selection, previous: Option<String>) -> Error {
-        let Invocation::Local(file) = &self.invocation else {
-            unreachable!()
+        let file = match &self.invocation {
+            Invocation::Local(file) => file,
+            Invocation::Damaged(reason) => return Error::Build(reason.clone()),
+            Invocation::Managed(_) => unreachable!(),
         };
         let (copy, handoff) = match installation::pin(file) {
             Ok(pinned) => pinned,
@@ -792,6 +801,9 @@ impl Host for Client {
                     let own = match &self.invocation {
                         Invocation::Managed(binary) => binary.executable()?.to_owned(),
                         Invocation::Local(_) => std::env::current_exe()?,
+                        Invocation::Damaged(reason) => {
+                            return Err(std::io::Error::from(reason.clone()));
+                        }
                     };
                     let capture = process::capture::Capture::start(&own, program, args)?;
                     Ok(Box::new(capture))

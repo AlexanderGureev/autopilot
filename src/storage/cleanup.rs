@@ -37,7 +37,14 @@ fn pending(db: &Connection) -> Result<Vec<Target>, Message> {
         let id: String = row.get(0).map_err(error)?;
         let text: String = row.get(1).map_err(error)?;
         let Receipt { entry, results } = serde_json::from_str(&text).map_err(error)?;
-        if !valid_id(&id) || entry.address.id != id || !entry.closed {
+        if !valid_id(&id)
+            || entry.address.id != id
+            || !entry.closed
+            || entry.version == 0
+            || entry.created <= 0
+            || !std::path::Path::new(&entry.address.workspace).is_absolute()
+            || !entry.address.build.valid()
+        {
             return Err(error(msg!("The removal receipt is damaged")));
         }
         targets.push(Target {

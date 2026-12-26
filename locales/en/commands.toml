@@ -62,7 +62,7 @@ result = "Cancel the only open run in the project or select --run ID. Wait for r
 [commands.clean]
 preview = "Start with autopilot history and autopilot clean --dry-run from the project root. The plan covers only this workspace. The artifacts list shows which outputs will be lost. The size of the materials in bytes does not promise the same gain in free space."
 protection = "remove takes a job out of the queue. Even an empty open queue is protected from clean. cancel --run ID cancels a run for good and keeps its history. Close watch, check git worktree list and any changes left behind. Cleaning a closed git queue removes the service refs. Before that run git branch NAME SHA for the result of the series and for every independent commit, see preserve in clean --dry-run."
-recovery = "After a failure repeat the preview. If the record is still there, check status --run ID. For leftovers with recovery=true repeat clean --run ID. Only free builds without references in any project are released. ap update checks the builds again."
+recovery = "After a failure repeat the preview. If the record is still there, check status --run ID. For leftovers with recovery=true repeat clean --run ID. A committed cleanup receipt no longer retains a build. Idle builds without references in any project of the kit are freed automatically; busy builds are checked again on the next clean or update, even with empty history."
 result = "A single safe run needs no prompt. The common yes covers only safe runs. Check pending and use nextCommand in a terminal for each risky run. Without a terminal or with --json code 3 leaves decisions pending. Refusal returns 4. Preview never asks."
 
 [commands.demo]
@@ -223,11 +223,11 @@ result = "{{mode}} In a terminal shows the outcome and the next command for a pe
 result = "Interrupt the current steps and keep the run open. After release use ap resume --run ID to continue."
 
 [commands.update]
-channel = "Without an argument the channel of the installed version is kept. An explicit stable chooses Latest, nightly an experimental build. Both channels belong to the public alpha. Check autopilot --version and SHA-256."
-install = "Do the first installation by the README with the official install.sh. A managed ~/.local/bin/autopilot or its link ap is required. Cargo, a separate copy and the AUTOPILOT_ROLE executor cannot update the installation."
-recovery = "For the version named in the error, check the platform archive against SHA256SUMS or take the original of the local build. Check the SHA-256 of the binary itself and restore it as ~/.local/share/autopilot/versions/<version>-<sha256>/autopilot. Do not switch the current link. Details and the move to format 7 are in docs/guide.md."
+channel = "Without an argument the channel of the installed version is kept. An explicit stable chooses Latest, nightly an experimental build. Both channels belong to the public alpha. If a channel still serves an earlier shared storage format, update reports the channel, release and both formats and keeps the current installation. Check autopilot --version and SHA-256."
+install = "Do the first installation by the README with the official install.sh. A managed ~/.local/bin/autopilot or its link ap and a matching state/builds kit are required. Cargo, a separate copy and the AUTOPILOT_ROLE executor cannot update the installation."
+recovery = "For the version named in the error, check the platform archive against SHA256SUMS or take the original of the local build. Check the SHA-256 of the binary itself and restore it under the kit's versions/<version>-<sha256>/autopilot (isolate both XDG roots when recreating owner in a temporary HOME). Do not switch the current link. Details and the move to format 8 are in docs/guide.md."
 result = "channel, previousVersion, version and changed. Only a switch made by this command gives changed=true."
-runs = "The first record of run or add pins the build. A pause, answers, a repeated run and reading a closed history work with it offline. An update removes free builds without references."
+runs = "The first saving run or add pins the build until clean removes the last run referencing it across all projects in the kit (closed runs included). A committed cleanup receipt no longer retains it. Pause, answers, repeated run and reading closed history work offline with its verified SHA-256. clean and update free idle builds without references, retrying busy ones even with empty history or an unchanged version."
 
 [commands.wait]
 result = "Before a queue starts it waits for the start. After that attention covers a request, a refusal, a pause and a missing driver. After the last job is removed wait returns 3, and --for completed waits for the closing. Any terminal outcome ends the wait. --for completed keeps waiting after a refusal that can be repaired, a pause or a lost driver, up to the next resume and beyond."

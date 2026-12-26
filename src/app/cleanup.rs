@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::view::{Artifact, Summary, independent};
+use super::history::Facts;
+use super::view::Artifact;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -28,12 +29,13 @@ pub(crate) struct Results {
 }
 
 impl Results {
-    fn of(summary: &Summary) -> Self {
+    fn of(summary: &Facts) -> Self {
         let result = summary.git_result.as_ref();
         Self {
             series: result.and_then(|r| r.result_sha.clone()),
-            independent: independent(&summary.jobs)
-                .filter_map(|(job, v)| Some((job.into(), v.candidate_sha.clone()?)))
+            independent: summary
+                .independent()
+                .map(|(job, sha)| (job.into(), sha.into()))
                 .collect(),
         }
     }
@@ -114,7 +116,7 @@ pub(crate) struct Request<'a> {
 
 pub(crate) enum Check<'a> {
     Reopen,
-    Saved(&'a Summary),
+    Saved(&'a Facts),
     Recovery,
 }
 
@@ -317,7 +319,7 @@ impl Trees {
 pub(crate) fn clean<S: Store>(
     store: &mut S,
     request: Request<'_>,
-    status: impl Fn(&mut S, &Entry) -> Result<Summary, Message>,
+    status: impl Fn(&mut S, &Entry) -> Result<Facts, Message>,
     git: Git,
     builds: impl Fn(Option<&[&str]>) -> Vec<Build>,
     confirm: impl FnOnce(&Removal, Option<&Trees>) -> Result<Decision, Error>,
@@ -421,10 +423,11 @@ pub(crate) fn clean<S: Store>(
             .filter(|p| !p.risky())
             .map(Candidate::row)
             .collect();
-        let ids: Vec<_> = preview.runs.iter().map(|r| r.run_id.as_str()).collect();
-        if !ids.is_empty() {
-            preview.builds = builds(Some(&ids));
-        }
+        let ids: Vec<_> = plan
+            .iter()
+            .map(|p| p.target.entry.address.id.as_str())
+            .collect();
+        preview.builds = builds(Some(&ids));
         if dry_run {
             return Ok((0, preview));
         }
@@ -449,7 +452,6 @@ pub(crate) fn clean<S: Store>(
 
     let mut removed = Vec::new();
     let mut failures = Vec::new();
-    let mut changed = false;
     for candidate in &plan {
         let target = &candidate.target;
         let entry = &target.entry;
@@ -501,7 +503,6 @@ pub(crate) fn clean<S: Store>(
             }
             let path = if !target.recovery {
                 let path = store.commit(&guard)?;
-                changed = true;
                 check_materials(entry, &path, Check::Recovery, git.check)?;
                 path
             } else {
@@ -518,9 +519,7 @@ pub(crate) fn clean<S: Store>(
         }
     }
 
-    if changed || !removed.is_empty() {
-        result.builds = builds(None);
-    }
+    result.builds = builds(None);
     if !failures.is_empty() {
         let completed: Vec<_> = removed.iter().map(|r| r.run_id.as_str()).collect();
         let skipped: Vec<_> = result

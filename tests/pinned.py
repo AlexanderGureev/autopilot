@@ -25,8 +25,9 @@ ROOT, Releases, wait, check = (helpers[key] for key in ("ROOT", "Releases", "wai
 
 
 def variant(root, cli, version):
-    # Only in this copy, make the serialized history incompatible in BOTH
-    # directions and leave a trace from the actual private child launcher.
+    # Only in this copy, make the serialized history, summary details and
+    # private receipts incompatible in BOTH directions, and also build a second
+    # executable of the exact same version with different bytes.
     source = root / "fixture"
     source.mkdir()
     shutil.copytree(ROOT / "src", source / "src")
@@ -44,18 +45,85 @@ def variant(root, cli, version):
     for name in ("Begin", "Revise"):
         text = text.replace(f"    {name} {{", f'    #[serde(rename="other{name}")]\n    {name} {{')
     # Its plans have the former version, and its summaries name the planned
-    # order, which includes jobs that are not accepted yet.
+    # order when the series is empty and rename a non-shared detail field.
     assert text.count("PLAN_VERSION: u8 = 3;") == 1
     model.write_text(text.replace("PLAN_VERSION: u8 = 3;", "PLAN_VERSION: u8 = 2;"))
     view = source / "src/app/view.rs"
     text = view.read_text()
     assert text.count("order: self.accepted(),") == 1
-    view.write_text(text.replace("order: self.accepted(),",
-        "order: queue.map_or_else(Vec::new, |q| q.jobs.iter().map(|j| j.job_id.clone()).collect()),"))
+    assert text.count("    pub waits: Map<Vec<WaitReason>>,") == 1
+    text = text.replace(
+        "order: self.accepted(),",
+        "order: { let a = self.accepted(); if a.is_empty() { queue.map_or_else(Vec::new, |q| q.jobs.iter().map(|j| j.job_id.clone()).collect()) } else { a } },",
+    )
+    text = text.replace(
+        "    pub waits: Map<Vec<WaitReason>>,",
+        '    #[serde(rename = "waitDetails")]\n    pub waits: Map<Vec<WaitReason>>,',
+    )
+    view.write_text(text)
+
+    # Incompatible private delivery receipts in SQLite.
+    storage = source / "src/storage.rs"
+    text = storage.read_text()
+    old_read = 'serde_json::from_str(&text).map_err(error)?,'
+    old_write = 'let text = serde_json::to_string(delivery).map_err(error)?;'
+    assert text.count(old_read) == 1 and text.count(old_write) == 1
+    text = text.replace(
+        old_read,
+        '{ #[derive(serde::Deserialize)] struct Alt { v2: Delivery } serde_json::from_str::<Alt>(&text).map_err(error)?.v2 },',
+    )
+    text = text.replace(
+        old_write,
+        '#[derive(serde::Serialize)] struct Alt<\'a> { v2: &\'a Delivery } let text = serde_json::to_string(&Alt { v2: delivery }).map_err(error)?;',
+    )
+    storage.write_text(text)
+
+    # Incompatible private process receipts under attempts/*/result.
+    receipt_rs = source / "src/app/receipt.rs"
+    text = receipt_rs.read_text()
+    old_pub = 'publish(&dir.join("result"), &(run, saved)).map_err(|e| e.to_string())'
+    old_rec = 'let Some((id, result)) = read::<(String, Event)>(&dir.join("result"))'
+    assert text.count(old_pub) == 1 and text.count(old_rec) == 1
+    text = text.replace(
+        old_pub,
+        'publish(&dir.join("result"), &(run, "alt-process-receipt", saved)).map_err(|e| e.to_string())',
+    )
+    text = text.replace(
+        old_rec,
+        'let Some((id, _tag, result)) = read::<(String, String, Event)>(&dir.join("result"))',
+    )
+    receipt_rs.write_text(text)
+
+    # Incompatible private Git action receipt payload under git/<hash>, keeping
+    # the shared outer (run, attempt, payload) ownership header.
+    git_rs = source / "src/git.rs"
+    text = git_rs.read_text()
+    old_git_pub = '&(&self.run, &a.attempt_id, (ctx.scope.work.phase, &result)),'
+    old_git_rec = 'if let Some((run, attempt, (phase, result))) =\n            receipt::read::<(String, String, (Phase, Outcome))>(&ctx.receipt()).map_err(error)?'
+    assert text.count(old_git_pub) == 1 and text.count(old_git_rec) == 1
+    text = text.replace(
+        old_git_pub,
+        '&(&self.run, &a.attempt_id, serde_json::json!({"altPhase": ctx.scope.work.phase, "altOutcome": &result})),',
+    )
+    text = text.replace(
+        old_git_rec,
+        '#[derive(serde::Deserialize)] #[serde(rename_all = "camelCase")] struct AltGit { alt_phase: Phase, alt_outcome: Outcome }\n        if let Some((run, attempt, AltGit { alt_phase: phase, alt_outcome: result })) =\n            receipt::read::<(String, String, AltGit)>(&ctx.receipt()).map_err(error)?',
+    )
+    git_rs.write_text(text)
+
+    primary = cli.with_name("ap-fixture")
+    clone = cli.with_name("ap-fixture-clone")
+    # Build once without the feature for a same-version executable with
+    # different bytes, then once with pinned-fixture for the primary binary.
+    subprocess.run(["/usr/bin/nice", "-n", "19", os.environ["CARGO"], "build", "--offline", "--locked",
+                    "--bin", "ap-fixture",
+                    "--target-dir", cli.parent.parent], cwd=source, check=True)
+    shutil.move(primary, clone)
     subprocess.run(["/usr/bin/nice", "-n", "19", os.environ["CARGO"], "build", "--offline", "--locked",
                     "--features", "pinned-fixture", "--bin", "ap-fixture",
                     "--target-dir", cli.parent.parent], cwd=source, check=True)
-    return cli.with_name("ap-fixture")
+    assert hashlib.sha256(primary.read_bytes()).hexdigest() != hashlib.sha256(clone.read_bytes()).hexdigest()
+    return primary, clone
 
 
 def git(project, *args):
@@ -313,7 +381,7 @@ inputs.seq={value=[]}
     rid = local("add", *args)["runId"]
     assert local("plan")["data"] == preview["data"]["plan"]
     with sqlite3.connect(site.database) as db:
-        assert db.execute("pragma user_version").fetchone() == (7,)
+        assert db.execute("pragma user_version").fetchone() == (8,)
         assert db.execute("select count(*) from cleanups").fetchone() == (0,)
         data, = db.execute("select record from history where run=?", (rid,)).fetchone()
         assert 'a'*8192 not in data
@@ -1509,15 +1577,34 @@ def safety():
 
     assert old_path.is_file()
     original = root / "saved"
+    old_sha = hashlib.sha256(old_path.read_bytes()).hexdigest()
     old_path.rename(original)
     for fake in (False, True):
         if fake:
             old_path.symlink_to(site.cli)
-        message = run(root, "status", "--run", owner, code=1)["error"]["message"]
-        assert old in message and owner in message and hashlib.sha256(original.read_bytes()).hexdigest() in message
+        error = run(root, "status", "--run", owner, code=1)
+        assert error["error"]["code"] == "build" and error["runId"] == owner
+        message = error["error"]["message"]
+        assert old in message and owner in message and old_sha in message and "get update" in message
         if fake:
             old_path.unlink()
-    # Recover only the missing file from the immutable verified archive.
+
+    # Replacing the pinned binary with a regular executable of the same version
+    # and different bytes (unchanged owner marker) must be refused both from
+    # another build AND when that tampered copy is the currently active CLI.
+    tampered_trace = site.home / "tampered-ran"
+    tampered_trace.unlink(missing_ok=True)
+    old_path.write_text(f"#!/bin/sh\necho ran > '{tampered_trace}'\necho 'autopilot {old}'\n")
+    old_path.chmod(0o555)
+    err = run(root, "status", "--run", owner, code=1)
+    assert err["error"]["code"] == "build" and err["runId"] == owner
+    assert old in err["error"]["message"] and old_sha in err["error"]["message"] and "get update" in err["error"]["message"]
+    assert not tampered_trace.exists()
+
+    # Restore exact binary via verified archive first, then swap with a real
+    # native Autopilot executable of the exact same version (alternate_clone)
+    # while old is the currently selected CLI.
+    old_path.unlink()
     archive = root / f"v{old}" / site.archive
     assert hashlib.sha256(archive.read_bytes()).hexdigest() in (archive.parent / "install.sh").read_text()
     with tarfile.open(archive) as tar:
@@ -1528,6 +1615,36 @@ def safety():
         assert owner in message and old in message and "get update" in message
     old_path.chmod(0o555)
     assert run(root, "status", "--run", owner)["data"]["state"] == "succeeded"
+
+    tamper_proj = project("tamper-self")
+    neighbor_run = run(tamper_proj, "run", "--workflow", "checks")["runId"]
+    switch(old)
+    own_open = run(tamper_proj, "run", "--workflow", "ask", code=3)["runId"]
+    old_path.chmod(0o755)
+    shutil.copyfile(alternate_clone, old_path)
+    old_path.chmod(0o555)
+    try:
+        for cmd in (["status", "--run", own_open], ["pause", "--run", own_open]):
+            bad = run(tamper_proj, *cmd, code=1)
+            assert bad["error"]["code"] == "build" and bad["runId"] == own_open
+            msg = bad["error"]["message"]
+            assert own_open in msg and old in msg and old_sha in msg and "get update" in msg
+        assert run(tamper_proj, "run", "--workflow", "checks", code=1)["error"]["code"] == "build"
+        # Neighboring run belonging to the intact build stays accessible.
+        assert run(tamper_proj, "status", "--run", neighbor_run)["data"]["state"] == "succeeded"
+        rows = {r["runId"]: r for r in run(tamper_proj, "history")["data"]["runs"]}
+        assert rows[neighbor_run]["state"] == "succeeded"
+        assert rows[own_open]["state"] is None and rows[own_open]["reason"]
+    finally:
+        old_path.chmod(0o755)
+        shutil.copyfile(original, old_path)
+        old_path.chmod(0o555)
+    restored_open = run(tamper_proj, "status", "--run", own_open)["data"]
+    assert restored_open["mode"] == "normal" and restored_open["state"] == "attention"
+    run(tamper_proj, "cancel", "--run", own_open)
+    run(tamper_proj, "clean", "--run", own_open)
+    run(tamper_proj, "clean", "--run", neighbor_run)
+    switch(new)
     assert site.version() == new
 
     # A child has access to its output directory. Completing the attempt
@@ -1582,7 +1699,7 @@ print '{"status":"completed","message":"done","outputs":{"file":"safe"}}';
     assert check(site.update(site.channel(new)),1)[0]["error"]["code"] == "storage"
     assert old_path.is_file() and site.database.read_bytes() == saved
     with sqlite3.connect(site.database) as db:
-        db.execute("PRAGMA user_version=7")
+        db.execute("PRAGMA user_version=8")
     queue_path = project("missing-queue", True)
     queued = run(queue_path, "add", "--workflow", "checks")["runId"]
     original_db = site.database.read_bytes()
@@ -1747,8 +1864,18 @@ def history():
         rid = row["runId"]
         summary = run(path, "status", "--run", rid)["data"]
         assert row["state"] == summary["state"] and row["build"] == summary["build"]
+        assert summary["storageVersion"] == 8
         assert summary["planVersion"] == (2 if row["build"]["version"] == old else 3)
+        if row["build"]["version"] == old:
+            assert "waitDetails" in summary and "waits" not in summary
+        else:
+            assert "waits" in summary and "waitDetails" not in summary
         assert row["sizeBytes"] == sum(p.stat().st_size for p in (site.state / rid).rglob("*") if p.is_file())
+    # Both directions: old build also reads new build's runs without parsing its waits field.
+    old_view = run(path, "history", cli=alternate)["data"]
+    assert [(r["runId"], r["state"], r["nodes"], r["attempts"]) for r in old_view["runs"]] == [
+        (r["runId"], r["state"], r["nodes"], r["attempts"]) for r in state["runs"]
+    ]
     lines = subprocess.check_output([site.cli, "history"], cwd=path, env=site.env).decode().splitlines()
     assert [line.split()[0] for line in lines] == ids
     assert old in lines[-1] and new in lines[0] and "checks" in lines[-1]
@@ -2292,6 +2419,315 @@ exec /usr/bin/git "$@"
     run(path, "clean", "--run", rid)
 
 
+def cross_build_private_and_cleanup():
+    # Two-way private plans, events, delivery receipts and process receipts
+    # without rewriting foreign data; contradictory owner replies without
+    # leaking private stdout/stderr; kit mismatch & corrupt index protection;
+    # cancel --clean deferred build release on empty history; Git series and
+    # independent commits across builds with interrupted cleanup.
+    proj_a = project("cross-a")
+    proj_b = project("cross-b")
+    for p in (proj_a, proj_b):
+        with (p / "autopilot.toml").open("a") as out:
+            out.write('\n[notifications]\nchannels=["terminal"]\n')
+
+    # Run ask on old (produces otherBegin, planVersion=2, waitDetails,
+    # {"v2":...} delivery receipt and 3-tuple process receipt).
+    switch(old)
+    old_binary = site.cli.resolve()
+    old_rid = run(proj_a, "run", "--workflow", "ask", code=3)["runId"]
+    with sqlite3.connect(site.database) as db:
+        old_plan, = db.execute("SELECT plan FROM runs WHERE id=?", (old_rid,)).fetchone()
+        old_hist = db.execute("SELECT seq, record FROM history WHERE run=? ORDER BY seq", (old_rid,)).fetchall()
+        old_deliv = db.execute("SELECT key, receipt FROM deliveries WHERE run=? ORDER BY key", (old_rid,)).fetchall()
+    assert '"otherBegin"' in old_hist[0][1]
+    assert old_deliv and '"v2"' in old_deliv[0][1]
+    old_proc, = (site.state / old_rid / "attempts").glob("*/result")
+    assert '"alt-process-receipt"' in old_proc.read_text()
+
+    # Switch to new: run a separate workflow ("second" also uses ask@1) so both
+    # builds have open runs in the same project, and check old's rows are untouched.
+    switch(new)
+    new_rid = run(proj_a, "run", "--workflow", "second", code=3)["runId"]
+    assert new_rid != old_rid
+    with sqlite3.connect(site.database) as db:
+        new_deliv = db.execute("SELECT key, receipt FROM deliveries WHERE run=? ORDER BY key", (new_rid,)).fetchall()
+    assert new_deliv and '"v2"' not in new_deliv[0][1] and '"status"' in new_deliv[0][1]
+    new_proc, = (site.state / new_rid / "attempts").glob("*/result")
+    assert '"alt-process-receipt"' not in new_proc.read_text()
+
+    # Cross-build read and continuation in both directions.
+    assert {r["runId"]: r["state"] for r in run(proj_a, "history")["data"]["runs"]} == {
+        old_rid: "attention", new_rid: "attention"
+    }
+    assert {r["runId"]: r["state"] for r in run(proj_a, "history", cli=alternate)["data"]["runs"]} == {
+        old_rid: "attention", new_rid: "attention"
+    }
+    with sqlite3.connect(site.database) as db:
+        assert db.execute("SELECT plan FROM runs WHERE id=?", (old_rid,)).fetchone() == (old_plan,)
+        assert db.execute("SELECT seq, record FROM history WHERE run=? ORDER BY seq", (old_rid,)).fetchall() == old_hist
+        assert db.execute("SELECT key, receipt FROM deliveries WHERE run=? ORDER BY key", (old_rid,)).fetchall() == old_deliv
+
+    # Continue old_rid from new, and new_rid from old.
+    q_old, = run(proj_a, "inbox", "--run", old_rid)["data"]
+    run(proj_a, "answer", q_old["requestId"], "--run", old_rid, "--file", "-", data=b"continue")
+    assert run(proj_a, "resume", "--run", old_rid)["data"]["status"]["state"] == "succeeded"
+
+    q_new, = run(proj_a, "inbox", "--run", new_rid, cli=alternate)["data"]
+    run(proj_a, "answer", q_new["requestId"], "--run", new_rid, "--file", "-", data=b"continue", cli=alternate)
+    assert run(proj_a, "resume", "--run", new_rid, cli=alternate)["data"]["status"]["state"] == "succeeded"
+
+    # Contradictory owner reply on an intact index: closed run returning
+    # state=running with active=false, plus private fields and stderr secret.
+    with sqlite3.connect(site.database) as db:
+        orig_ver, orig_sha, orig_cursor = db.execute(
+            "SELECT build_version, sha256, version FROM runs WHERE id=?", (old_rid,)
+        ).fetchone()
+    fake_script = root / "bogus-owner"
+    fake_script.write_text(f"""#!/bin/sh
+echo "PRIVATE_STDERR_SECRET" >&2
+sha=$(sed -n 's/.*"sha256":"\\([0-9a-f]*\\)".*/\\1/p' "$(dirname "$0")/owner")
+cat <<JSON
+{{"version":2,"command":"status","runId":"{old_rid}","data":{{"runId":"{old_rid}","build":{{"version":"0.0.2","sha256":"$sha"}},"storageVersion":8,"state":"running","active":false,"workflow":"ask","cursor":{orig_cursor},"workspace":"{proj_a}","counts":{{"nodes":1,"attempts":2}},"unknown":{{}},"artifacts":[],"jobs":[],"audits":[],"order":[],"privateField":"PRIVATE_STDOUT_SECRET"}}}}
+JSON
+""")
+    fake_sha = hashlib.sha256(fake_script.read_bytes()).hexdigest()
+    bogus_dir = site.versions / f"0.0.2-{fake_sha}"
+    bogus_dir.mkdir()
+    shutil.copyfile(fake_script, bogus_dir / "autopilot")
+    (bogus_dir / "autopilot").chmod(0o555)
+    (bogus_dir / "owner").write_text(json.dumps(dict(version="0.0.2", sha256=fake_sha)))
+    with sqlite3.connect(site.database) as db:
+        db.execute("UPDATE runs SET build_version=?, sha256=? WHERE id=?", ("0.0.2", fake_sha, old_rid))
+    try:
+        before = snapshot()
+        hist_doc, hist_err = check(start(proj_a, "history"))
+        assert "PRIVATE_STDERR_SECRET" not in hist_err.decode()
+        assert "PRIVATE_STDOUT_SECRET" not in json.dumps(hist_doc)
+        assert "PRIVATE_STDERR_SECRET" not in json.dumps(hist_doc)
+        by_id = {r["runId"]: r for r in hist_doc["data"]["runs"]}
+        assert by_id[new_rid]["state"] == "succeeded"
+        assert by_id[old_rid]["state"] is None and by_id[old_rid]["closed"] and by_id[old_rid]["reason"]
+        assert by_id[old_rid]["sizeBytes"] > 0
+
+        dry_doc, dry_err = check(start(proj_a, "clean", "--dry-run"))
+        assert "PRIVATE_STDERR_SECRET" not in dry_err.decode()
+        assert "PRIVATE_STDOUT_SECRET" not in json.dumps(dry_doc)
+        assert old_rid in [r["runId"] for r in dry_doc["data"]["skipped"]]
+        assert old_rid not in [r["runId"] for r in dry_doc["data"]["runs"]]
+
+        err_doc, cl_err = check(start(proj_a, "clean", "--run", old_rid), 1)
+        assert err_doc["error"]["code"] == "storage"
+        assert "PRIVATE_STDERR_SECRET" not in cl_err.decode() and "PRIVATE_STDERR_SECRET" not in err_doc["error"]["message"]
+        assert "PRIVATE_STDOUT_SECRET" not in err_doc["error"]["message"]
+        assert before == snapshot()
+    finally:
+        with sqlite3.connect(site.database) as db:
+            db.execute("UPDATE runs SET build_version=?, sha256=? WHERE id=?", (orig_ver, orig_sha, old_rid))
+        shutil.rmtree(bogus_dir)
+
+    # Second project also holds a run of old. Test kit mismatch with an empty
+    # $XDG_STATE_HOME/autopilot and corrupt SHA-256 in another project's index.
+    switch(old)
+    other_old = run(proj_b, "run", "--workflow", "checks")["runId"]
+    switch(new)
+
+    other_state_root = root / "other-xdg-state"
+    (other_state_root / "autopilot").mkdir(parents=True)
+    mismatch_env = dict(site.env, XDG_STATE_HOME=str(other_state_root))
+    mismatch_doc, _ = check(site.update(env=mismatch_env), 1)
+    assert mismatch_doc["error"]["code"] == "storage"
+    assert str(other_state_root / "autopilot") in mismatch_doc["error"]["message"]
+    assert old_binary.is_file() and not list((other_state_root / "autopilot").iterdir())
+    assert run(proj_b, "status", "--run", other_old)["data"]["state"] == "succeeded"
+
+    with sqlite3.connect(site.database) as db:
+        saved_other_sha, = db.execute("SELECT sha256 FROM runs WHERE id=?", (other_old,)).fetchone()
+        db.execute("UPDATE runs SET sha256='not-a-valid-sha256' WHERE id=?", (other_old,))
+    try:
+        upd_err = site.updated(site.update(), new, new, False)
+        assert b"Builds were not cleaned" in upd_err and b"damaged run index" in upd_err
+        assert old_binary.is_file()
+    finally:
+        with sqlite3.connect(site.database) as db:
+            db.execute("UPDATE runs SET sha256=? WHERE id=?", (saved_other_sha, other_old))
+    assert run(proj_b, "status", "--run", other_old)["data"]["state"] == "succeeded"
+
+    # Clean in both directions: old cleans new_rid, new cleans old_rid (still
+    # retained by proj_b), then new cleans other_old and releases old_binary.
+    old_build = run(proj_a, "status", "--run", old_rid)["data"]["build"]
+    assert run(proj_a, "clean", "--run", new_rid, cli=alternate)["data"]["builds"] == []
+    gone(proj_a, new_rid)
+    assert run(proj_a, "clean", "--run", old_rid, "--dry-run")["data"]["builds"] == []
+    assert run(proj_a, "clean", "--run", old_rid)["data"]["builds"] == []
+    gone(proj_a, old_rid)
+    assert old_binary.is_file()
+    assert run(proj_b, "clean", "--run", other_old, "--dry-run")["data"]["builds"] == [old_build]
+    assert run(proj_b, "clean", "--run", other_old)["data"]["builds"] == [old_build]
+    gone(proj_b, other_old)
+    assert not old_binary.exists()
+
+    # Cancel --clean of the last queue belonging to old: while old executes
+    # cancel --clean its own binary is busy (cleanup.builds == []), then with
+    # empty history clean --dry-run predicts [old_build] and clean releases it.
+    switch(old)
+    old_binary = site.cli.resolve()
+    last_queue = run(proj_b, "add", "--workflow", "checks")["runId"]
+    switch(new)
+    cancelled = run(proj_b, "cancel", "--clean")["data"]
+    assert cancelled["status"]["state"] == "cancelled"
+    assert cancelled["cleanup"]["runs"][0]["runId"] == last_queue
+    assert cancelled["cleanup"]["builds"] == [] and old_binary.is_file()
+    assert run(proj_b, "history")["data"]["runs"] == []
+    assert run(proj_b, "clean", "--dry-run")["data"]["builds"] == [old_build] and old_binary.is_file()
+    assert run(proj_b, "clean")["data"]["builds"] == [old_build] and not old_binary.exists()
+
+    # Git series + independent commits across builds, private Git receipt
+    # payloads, wrong ID rejection, and interrupted cleanup before/after commit.
+    git_proj = root / "git-cross"
+    shutil.copytree(ROOT / "examples/generate", git_proj)
+    (git_proj / "workflows/apart.toml").write_text("""version = 1
+
+[[nodes]]
+id = "edit"
+uses = "project.edit@1"
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["edit"]
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "verify.commit" }
+
+[outputs]
+commit = { from = "deliver.commit" }
+""")
+    init(git_proj)
+    git(git_proj, "add", ".")
+    git(git_proj, "commit", "-qm", "init")
+
+    switch(old)
+    old_binary = site.cli.resolve()
+    git_rid = run(git_proj, "add", "--workflow", "generate")["runId"]
+    run(git_proj, "add", "--workflow", "apart")
+    done_git = run(git_proj, "run")["data"]["status"]
+    assert done_git["state"] == "succeeded"
+    series_sha = done_git["gitResult"]["resultSha"]
+    indep_sha = next(j["accepted"]["candidateSha"] for j in done_git["jobs"] if j["accepted"].get("independent"))
+    assert series_sha and indep_sha and series_sha != indep_sha
+
+    switch(new)
+    git_receipts = sorted((site.state / git_rid / "git").iterdir())
+    assert git_receipts and any('"altPhase"' in p.read_text() for p in git_receipts)
+
+    preview = run(git_proj, "clean", "--run", git_rid, "--dry-run")["data"]
+    pending_row, = preview["pending"]
+    assert f"git branch NAME {series_sha}" in pending_row["preserve"]
+    assert f"git branch NAME {indep_sha}" in pending_row["preserve"]
+    assert preview["builds"] == [old_build]
+
+    # Wrong run ID inside a Git receipt must be rejected.
+    target_receipt = git_receipts[0]
+    original_receipt = target_receipt.read_bytes()
+    parsed = json.loads(original_receipt)
+    parsed[0] = "999-999"
+    target_receipt.write_text(json.dumps(parsed))
+    assert run(git_proj, "clean", "--run", git_rid, "--dry-run", code=2)["error"]["code"] == "invalid_request"
+    target_receipt.write_bytes(original_receipt)
+
+    # Interrupt cleanup BEFORE commit: status restores access to run & materials.
+    staged = site.state / f".clean-{git_rid}"
+    with sqlite3.connect(site.database) as db:
+        db.execute("BEGIN IMMEDIATE")
+        master, slave = pty.openpty()
+        child = subprocess.Popen([site.ap, "clean", "--run", git_rid], cwd=git_proj, env=site.env,
+                                 stdin=slave, stdout=subprocess.PIPE, stderr=slave)
+        try:
+            text = b""
+            while b"Type yes" not in text:
+                assert select.select([master], [], [], 60)[0], text
+                text += os.read(master, 16384)
+            os.write(master, b"yes\n")
+            wait(staged.exists)
+            child.kill()
+            child.wait(timeout=60)
+        finally:
+            os.close(slave)
+            os.close(master)
+        db.rollback()
+    assert run(git_proj, "status", "--run", git_rid)["data"]["state"] == "succeeded"
+    assert (site.state / git_rid).is_dir() and not staged.exists()
+
+    # Interrupt cleanup AFTER commit: release old's binary via update, then
+    # finish cleanup from the shared receipt with both commit warnings intact.
+    shim = root / "git"
+    shim.write_text("""#!/bin/sh
+set -eu
+if [ -f "$HOME/barrier" ] && [ -d "$HOME/.local/state/autopilot/.clean-$(cat "$HOME/barrier")" ]; then
+    mv "$HOME/barrier" "$HOME/held"
+    while [ -e "$HOME/held" ]; do sleep .01; done
+fi
+exec /usr/bin/git "$@"
+""")
+    shim.chmod(0o755)
+    try:
+        (site.home / "barrier").write_text(git_rid)
+        master, slave = pty.openpty()
+        child = subprocess.Popen([site.ap, "clean", "--run", git_rid], cwd=git_proj, env=site.env,
+                                 stdin=slave, stdout=subprocess.PIPE, stderr=slave)
+        try:
+            text = b""
+            while b"Type yes" not in text:
+                assert select.select([master], [], [], 60)[0], text
+                text += os.read(master, 16384)
+            os.write(master, b"yes\n")
+            held = site.home / "held"
+            wait(held.exists)
+            child.kill()
+            child.wait(timeout=60)
+            held.unlink()
+        finally:
+            os.close(slave)
+            os.close(master)
+    finally:
+        shim.unlink()
+
+    switch(new)
+    assert not old_binary.exists()
+    rec_row, = run(git_proj, "clean", "--run", git_rid, "--dry-run")["data"]["runs"]
+    assert rec_row["recovery"]
+    assert f"git branch NAME {series_sha}" in rec_row["preserve"]
+    assert f"git branch NAME {indep_sha}" in rec_row["preserve"]
+    run(git_proj, "clean", "--run", git_rid)
+    gone(git_proj, git_rid)
+    assert subprocess.check_output(["/usr/bin/git", "for-each-ref", "refs/autopilot"], cwd=git_proj, env=site.env) == b""
+
+    # Reverse direction: new runs Git queue (2-tuple receipts), old previews & cleans it.
+    new_git_rid = run(git_proj, "add", "--workflow", "generate")["runId"]
+    run(git_proj, "add", "--workflow", "apart")
+    new_done = run(git_proj, "run")["data"]["status"]
+    assert new_done["state"] == "succeeded"
+    new_series = new_done["gitResult"]["resultSha"]
+    new_indep = next(j["accepted"]["candidateSha"] for j in new_done["jobs"] if j["accepted"].get("independent"))
+    new_git_receipts = sorted((site.state / new_git_rid / "git").iterdir())
+    assert new_git_receipts and all('"altPhase"' not in p.read_text() for p in new_git_receipts)
+    switch(old)
+    rev_pending, = run(git_proj, "clean", "--run", new_git_rid, "--dry-run")["data"]["pending"]
+    assert f"git branch NAME {new_series}" in rev_pending["preserve"]
+    assert f"git branch NAME {new_indep}" in rev_pending["preserve"]
+    prompt(git_proj, b"yes\n", rid=new_git_rid)
+    gone(git_proj, new_git_rid)
+    switch(new)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     osname = "macos" if sys.platform == "darwin" else "linux"
@@ -2300,10 +2736,11 @@ with tempfile.TemporaryDirectory() as tmp:
     site = Releases(root, platform_name)
     cli = Path(sys.argv[1]).resolve()
     new = site.publish(cli)
-    alternate = variant(root, cli, "0.0.1" if "-nightly." in new else "0.0.1-nightly.1")
+    alternate, alternate_clone = variant(root, cli, "0.0.1" if "-nightly." in new else "0.0.1-nightly.1")
     old = site.publish(alternate)
     site.install(old)
     history()
+    cross_build_private_and_cleanup()
     older_index()
     interrupted_creation()
     repositories()

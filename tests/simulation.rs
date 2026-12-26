@@ -4892,8 +4892,8 @@ id="audit""#)
         status["data"]["build"]["version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(dir.cli(&["get", "status"], 0)["data"]["storageVersion"], 7);
-    assert_eq!(status["data"]["storageVersion"], 7);
+    assert_eq!(dir.cli(&["get", "status"], 0)["data"]["storageVersion"], 8);
+    assert_eq!(status["data"]["storageVersion"], 8);
     let cursor = status["data"]["cursor"].to_string();
     assert_eq!(dir.cli(&["watch"], 0)["data"], status["data"]);
     validate(

@@ -23,31 +23,8 @@ const RETIRE_PREFIX: &str = ".retire-";
 const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 
 fn version(text: &str) -> io::Result<(&'static str, [u64; 3])> {
-    let invalid = || Error::from(msg!("Invalid version {text}", text = format!("{text:?}")));
-    let number = |s: &str| {
-        s.parse::<u64>()
-            .ok()
-            .filter(|n| n.to_string() == s)
-            .ok_or_else(invalid)
-    };
-
-    if let Some((base, n)) = text.split_once("-nightly.") {
-        let n = number(n)?;
-        if n == 0 || version(base)?.0 != "stable" {
-            return Err(invalid());
-        }
-        return Ok(("nightly", [n, 0, 0]));
-    }
-
-    let mut parts = text.split('.');
-    let mut triple = [0; 3];
-    for part in &mut triple {
-        *part = number(parts.next().ok_or_else(invalid)?)?;
-    }
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
-    Ok(("stable", triple))
+    Build::parse_version(text)
+        .ok_or_else(|| Error::from(msg!("Invalid version {text}", text = format!("{text:?}"))))
 }
 
 fn versions() -> io::Result<PathBuf> {
@@ -140,6 +117,13 @@ fn lease(build: &Build) -> io::Result<Binary> {
     let path = dir.join("autopilot");
     let file = regular(&path)?;
     file.lock_shared()?;
+    let actual = materials::copy(&file, io::sink())?;
+    if actual != build.sha256 {
+        return Err(Error::from(msg!(
+            "The binary SHA-256 does not match the pinned build (found {actual})",
+            actual
+        )));
+    }
     Ok(Binary::new(build.clone(), path, file))
 }
 
@@ -148,6 +132,9 @@ fn prepare(source: &File, release: &str) -> io::Result<(Build, File)> {
         version: release.into(),
         sha256: materials::copy(source, io::sink())?,
     };
+    crate::app::environment::Kit::resolve()
+        .and_then(|kit| kit.bind())
+        .map_err(Error::from)?;
     fs::create_dir_all(versions()?)?;
     Ok((build, publication()?))
 }
@@ -184,13 +171,14 @@ fn save(mut source: &File, build: &Build) -> io::Result<Binary> {
 pub(crate) enum Invocation {
     Managed(Binary),
     Local(File),
+    Damaged(Message),
 }
 
 impl Invocation {
     pub fn binary(&self) -> Option<&Binary> {
         match self {
             Self::Managed(binary) => Some(binary),
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Damaged(_) => None,
         }
     }
 }
@@ -227,13 +215,19 @@ pub(crate) fn running() -> io::Result<Invocation> {
         && let Some(dir) = path.parent()
         && dir.parent() == Some(versions()?.as_path())
     {
-        let build = owner(dir)?;
-        if build.version != env!("CARGO_PKG_VERSION") || path != dir.join("autopilot") {
-            return Err(Error::from(msg!(
-                "The version of the executable has changed"
-            )));
-        }
-        return lease(&build).map(Invocation::Managed);
+        let verified = || -> io::Result<Binary> {
+            let build = owner(dir)?;
+            if build.version != env!("CARGO_PKG_VERSION") || path != dir.join("autopilot") {
+                return Err(Error::from(msg!(
+                    "The version of the executable has changed"
+                )));
+            }
+            lease(&build)
+        };
+        return Ok(match verified() {
+            Ok(binary) => Invocation::Managed(binary),
+            Err(error) => Invocation::Damaged(Message::from(error)),
+        });
     }
 
     // Keep the original inode even if Cargo or a symlink changes while
@@ -297,32 +291,86 @@ pub(crate) fn managed() -> Result<Binary, Message> {
     })
 }
 
-fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(Build, bool)> {
+fn check_candidate(path: &Path, release: &str) -> io::Result<()> {
+    let channel = version(release)?.0;
     let probe = Command::new(path)
         .args(["get", "status", "--json"])
         .env_clear()
         .current_dir("/")
-        .output()?;
-    let data: Value = serde_json::from_slice(&probe.stdout).unwrap_or(Value::Null);
-    if !probe.status.success()
-        || data["version"] != crate::app::JSON_VERSION
-        || data["command"] != "get"
-        || data["data"]["storageVersion"] != FORMAT
-    {
+        .output()
+        .map_err(|e| {
+            Error::from(msg!(
+                "Compatibility check failed for {channel} release {release}: {error}",
+                channel,
+                release,
+                error = Message::from(e)
+            ))
+        })?;
+    if !probe.status.success() {
         return Err(Error::from(msg!(
-            "Wait for a {channel} release with storage format {format}",
-            channel = version(release)?.0,
+            "Compatibility check failed for {channel} release {release} (get status --json exited with {status})",
+            channel,
+            release,
+            status = probe.status
+        )));
+    }
+
+    let invalid = || {
+        Error::from(msg!(
+            "Compatibility check failed for {channel} release {release}: invalid get status --json reply",
+            channel,
+            release
+        ))
+    };
+    let reply: Value = serde_json::from_slice(&probe.stdout).map_err(|_| invalid())?;
+    let obj = reply.as_object().ok_or_else(invalid)?;
+    if obj.contains_key("error")
+        || obj.get("version").and_then(Value::as_u64) != Some(u64::from(crate::app::JSON_VERSION))
+        || obj.get("command").and_then(Value::as_str) != Some("get")
+        || !obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "version" | "command" | "data"))
+    {
+        return Err(invalid());
+    }
+    let found = obj
+        .get("data")
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("storageVersion"))
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    if found != u64::from(FORMAT) {
+        return Err(Error::from(msg!(
+            "The {channel} release {release} uses storage format {found}, expected {format}",
+            channel,
+            release,
+            found,
             format = FORMAT
         )));
+    }
+    Ok(())
+}
+
+fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(Build, bool)> {
+    check_candidate(path, release)?;
+
+    let dest = destination()?;
+    let replace = dest.is_symlink();
+    if !replace && (previous.is_some() || dest.try_exists()?) {
+        return Err(Error::from(msg!(
+            "{path} has to be a managed link. Keep the previous installation elsewhere.",
+            path = dest.display()
+        )));
+    }
+    if replace && !versions()?.try_exists()? {
+        return Err(Error::from(msg!("The autopilot link is not ours")));
     }
 
     let source = File::open(path)?;
     let (build, _guard) = prepare(&source, release)?;
-    let dest = destination()?;
     let bin = dest.parent().unwrap();
     fs::create_dir_all(bin)?;
 
-    let replace = dest.is_symlink();
     if replace {
         let current = selected()?;
         let (channel, order) = version(&current.build.version)?;
@@ -342,11 +390,6 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
         if channel == target && next <= order {
             return Ok((current.build, false));
         }
-    } else if previous.is_some() || dest.try_exists()? {
-        return Err(Error::from(msg!(
-            "{path} has to be a managed link. Keep the previous installation elsewhere.",
-            path = dest.display()
-        )));
     }
 
     let candidate = save(&source, &build)?;
@@ -539,10 +582,8 @@ pub(crate) fn update(current: Binary, requested: Option<&str>) -> io::Result<Upd
         .wait_with_output()?;
     if !extract.status.success() {
         return Err(Error::from(msg!(
-            "Installation of {release} failed. A {channel} release of format {format} is required. {output}",
+            "Could not unpack {release}: {output}",
             release,
-            channel,
-            format = FORMAT,
             output = String::from_utf8_lossy(&extract.stderr).trim()
         )));
     }
