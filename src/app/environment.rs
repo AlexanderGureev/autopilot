@@ -204,6 +204,10 @@ impl Kit {
             ]));
         }
 
+        // A first run stages its binding in this directory. Inspect the
+        // binding and directory contents on the same side of publication.
+        let directory = File::open(&self.builds).map_err(Message::from)?;
+        directory.lock_shared().map_err(Message::from)?;
         let kit_path = self.builds.join("kit");
         match kit_path.symlink_metadata() {
             Ok(_) => self.check_binding(&kit_path, &self.builds.display().to_string())?,
@@ -273,6 +277,8 @@ impl Kit {
             return self.check_binding(&kit_path, &dir.display().to_string());
         }
 
+        let directory = File::open(dir).map_err(Message::from)?;
+        directory.lock().map_err(Message::from)?;
         let mut temp = tempfile::Builder::new()
             .prefix(".kit-")
             .tempfile_in(dir)
@@ -281,9 +287,7 @@ impl Kit {
             .map_err(Message::from)?;
         temp.as_file().sync_all().map_err(Message::from)?;
         match temp.persist_noclobber(&kit_path) {
-            Ok(_) => File::open(dir)
-                .and_then(|f| f.sync_all())
-                .map_err(Message::from),
+            Ok(_) => directory.sync_all().map_err(Message::from),
             Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
                 self.check_binding(&kit_path, &dir.display().to_string())
             }

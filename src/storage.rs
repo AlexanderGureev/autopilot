@@ -489,24 +489,32 @@ fn inspect_environment() -> Result<(crate::app::environment::Kit, bool), Message
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(error(e)),
     };
-    let db_exists = if state_exists {
-        let db_path = kit.state.join("runs.sqlite3");
-        let exists = match db_path.symlink_metadata() {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(error(e)),
-        };
-        if exists {
+    let db_path = kit.state.join("runs.sqlite3");
+    let exists = || match db_path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(error(e)),
+    };
+    let check = |db_exists| {
+        if db_exists {
             check_sqlite_header(&db_path)?;
-        } else {
+        } else if state_exists {
             check_leftover_state(&kit.state)?;
         }
-        exists
-    } else {
-        false
+        kit.check_state(db_exists).map_err(error)?;
+        kit.check_builds(db_exists).map_err(error)
     };
-    kit.check_state(db_exists).map_err(error)?;
-    kit.check_builds(db_exists).map_err(error)?;
+
+    let mut db_exists = state_exists && exists()?;
+    if let Err(failure) = check(db_exists) {
+        // A concurrent first run publishes the database before its marker
+        // and run materials. Validate that database if it just appeared.
+        if db_exists || !exists()? {
+            return Err(failure);
+        }
+        db_exists = true;
+        check(db_exists)?;
+    }
     Ok((kit, db_exists))
 }
 
