@@ -201,8 +201,8 @@ fn markers(
             return Err(invalid());
         }
         type Skip = serde::de::IgnoredAny;
-        let (run, attempt, _, _) =
-            receipt::read::<(String, String, Skip, Skip)>(&item.path())?.ok_or_else(invalid)?;
+        let (run, attempt, _) =
+            receipt::read::<(String, String, Skip)>(&item.path())?.ok_or_else(invalid)?;
         if run != id || item.file_name().to_str() != Some(&key(&attempt)) {
             return Err(invalid());
         }

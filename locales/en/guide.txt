@@ -159,4 +159,4 @@ JSON, the plan and the journal stay in English.
 Public alpha. Use trusted programs and providers.
 They work with your rights. Answers and logs may contain secrets.
 Before the format changes, keep the previous installation, data and worktrees.
-The guide and the move to format 7 are in docs/guide.md of the release archive.
+The guide and the move to format 8 are in docs/guide.md of the release archive.

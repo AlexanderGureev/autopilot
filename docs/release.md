@@ -102,7 +102,12 @@ git tag --list "$tag" &&
 git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}"
 ```
 
-Set the same version without `v` for the package `autopilot` in `Cargo.toml` and `Cargo.lock`. If it is incompatible, describe the changes of the formats and the [move](guide.md#moving-to-format-7). Check the build and include both files in the commit. A push to `main` publishes a nightly.
+Set the same version without `v` for the package `autopilot` in `Cargo.toml` and `Cargo.lock`. Separate private run format changes from shared contract changes:
+
+- **Private formats** (plan body, event records, executor/notification/Git receipt payloads, detail fields of `status` outside the shared summary facts) stay within shared format 8. Each saved run is served by its own pinned build, so no move is needed.
+- **Shared contract** (SQLite shared index, kit binding, header version 8, command transfer protocol, shared `history`/`clean` summary facts, Git worktree/ref/receipt ownership header, cleanup receipt) requires a deliberate decision to bump the shared format and update the [move guide](guide.md#moving-to-format-8).
+
+Before publishing, verify two-way compatibility of command transfer, summary checking (`history` and `clean`), and cleanup completion (including recovery without the earlier binary) via `./tools/check`. Check the build and include both files in the commit. A push to `main` publishes a nightly.
 
 **2. Choose a tested nightly.** Put in the real Pre-release tag with three archives, `SHA256SUMS` and `install.sh`. Compare the full SHA with the description of the release.
 

@@ -11,7 +11,7 @@
 | Process several jobs | [Queue](#local-queue-and-inputs) · [Files](#sources-and-documents) · [Tracker](#a-program-as-a-source) · [Replacement](#snapshot-and-replacement) |
 | Keep changes in Git | [Setup](#local-branch-queue) · [Specs](#accepting-a-result) · [Saving the commit](#run-result) |
 | Find out what a run is doing | [State and answers](#watching-and-continuing) · [Failure](#after-a-failure) · [Cleanup](#history-and-cleanup) |
-| Update the CLI | [Moving to format 7](#moving-to-format-7) · [Restoring a build](#restoring-a-build) |
+| Update the CLI | [Moving to format 8](#moving-to-format-8) · [Restoring a build](#restoring-a-build) |
 | Automate checks | [JSON and exit codes](#operator-commands) · [Simulation](#simulation-and-checks) |
 
 **Public alpha.** There is no shared server and no sandbox. Programs work with your rights and may send data to a model. Share only checked TOML, scripts and permitted inputs. Do not share the history, answers or keys.
@@ -20,9 +20,9 @@
 
 macOS, Linux or [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install). Linux needs glibc 2.39 or later on ARM64 and 2.34 or later on x86-64. Version 2.35 may print warnings. `getconf GNU_LIBC_VERSION` shows your version. New releases have no build for Intel Macs, 1.4.0 is the last one with it. A Git queue needs Git 2.36 or later.
 
-The command goes to `~/.local/bin`, the builds to `~/.local/share/autopilot` and the runs to `~/.local/state/autopilot`. These standard directories may be links. For a new installation `XDG_DATA_HOME` and `XDG_STATE_HOME` choose other places, an existing directory in `~/.local` stays in use. Below the usual paths are given.
+The command goes to `~/.local/bin`, the builds to `~/.local/share/autopilot` and the runs to `~/.local/state/autopilot`. These standard directories may be links, while links inside Autopilot's own directories are forbidden. Both the installer and the CLI choose an absolute `XDG_DATA_HOME` or `XDG_STATE_HOME` when it already contains `autopilot` or when the corresponding `~/.local` directory does not yet exist; otherwise the standard path stays in use. State and builds form one kit and cannot be mixed across different roots. Below the usual paths are given.
 
-To install the latest stable version for the first time, run this block in Bash or Zsh. **If you already have runs, [check the storage format](#moving-to-format-7).**
+To install the latest stable version for the first time, run this block in Bash or Zsh. **If you already have runs, [check the storage format](#moving-to-format-8).**
 
 ```sh
 url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
@@ -1287,23 +1287,70 @@ ap clean --run ID --dry-run
 
 ## Updating and restoring
 
-### Moving to format 7
+### Moving to format 8
 
-Run `autopilot get status --json` with the earlier build. If `data.storageVersion = 7`, go to the [ordinary update](#updating-within-the-format).
+Run `autopilot get status --json` with the earlier build. If `data.storageVersion = 8`, go to the [ordinary update](#updating-within-the-format).
 
-**Storage formats 6 and 7 are incompatible.** There is no automatic migration. Do not update or clean anything until the environments are separate.
+**Shared format 8 is incompatible with formats 6 and 7.** There is no automatic migration. After a single clean start on format 8, later stable and nightly builds keep the same shared format when their private run formats change, and every saved run continues to be served by its own pinned build.
 
-1. With the old CLI check `history` in every project and `status --run ID`. Save the results, finish the work or call `stop`. Wait until drivers, observers and child processes have exited.
-2. Leave the earlier HOME and project where they are. A copy changes the inode and may keep the history from opening. Save everything you need to continue.
-   - the state in `~/.local/state/autopilot/` as a whole, including `runs.sqlite3`
-   - all builds from `~/.local/share/autopilot/` and the links `~/.local/bin/autopilot` and `ap`
-   - the repository, the registrations, the service references and all worktrees from `git worktree list --porcelain`. While worktrees are not reachable, do not run `git worktree prune` or garbage collection.
-3. Install a compatible release in a **separate clean HOME** and prepare the project separately. Check that `data.storageVersion = 7` and that the history is empty. To go back, stop the new environment and return to the original one. Check the worktrees, the build and `status` before you continue.
-4. Check `plan` and `add --dry-run` in the new environment before running workflows.
+1. With the earlier CLI check `history` in every project and `status --run ID`. Save the results you need, finish open runs or call `stop`. Wait until all drivers, observers and child processes have exited.
+2. In the same `HOME`, move the previous installation links, all builds and the entire state directory off the active paths on the **same filesystems** so that inodes are preserved and rollback is a rename. Account for every standard and XDG path that could become active after moving. The moved `*.pre8` paths stay outside automatic cleanup.
+
+```sh
+(
+  set -eu
+  suffix=pre8
+  move_aside() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+      test ! -e "$1.$suffix" && test ! -L "$1.$suffix" && mv "$1" "$1.$suffix"
+    fi
+  }
+  move_aside "$HOME/.local/bin/autopilot"
+  move_aside "$HOME/.local/bin/ap"
+  move_aside "$HOME/.local/share/autopilot"
+  move_aside "$HOME/.local/state/autopilot"
+  case "${XDG_DATA_HOME-}" in /*) move_aside "$XDG_DATA_HOME/autopilot" ;; esac
+  case "${XDG_STATE_HOME-}" in /*) move_aside "$XDG_STATE_HOME/autopilot" ;; esac
+)
+```
+
+3. Keep each Git repository, its service references, its live worktrees and their registrations (`git worktree list --porcelain`). While previous worktrees are unreachable at their original paths, **do not run `git worktree prune` or `git gc`** in the repository.
+4. Install a format-8 release with the official installer in the same `HOME` (with the same `XDG_STATE_HOME` and `XDG_DATA_HOME` settings if you use them). Verify `autopilot --version`, `autopilot get status --json` (`data.storageVersion = 8`) and an empty `autopilot history`. Check `plan` and `add --dry-run` before running workflows.
+5. **Rollback.** Stop all processes of the format-8 environment, move its kit aside, return the `*.pre8` kit to the exact original paths by rename, and verify `git worktree list --porcelain`, `autopilot --version` and `autopilot status --run ID --json` (including `data.build`).
+
+```sh
+(
+  set -eu
+  swap_back() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+      test ! -e "$1.fmt8" && test ! -L "$1.fmt8" && mv "$1" "$1.fmt8"
+    fi
+    if [ -e "$1.pre8" ] || [ -L "$1.pre8" ]; then
+      test ! -e "$1" && test ! -L "$1" && mv "$1.pre8" "$1"
+    fi
+  }
+  swap_back "$HOME/.local/bin/autopilot"
+  swap_back "$HOME/.local/bin/ap"
+  swap_back "$HOME/.local/share/autopilot"
+  swap_back "$HOME/.local/state/autopilot"
+  case "${XDG_DATA_HOME-}" in
+    /*) if [ "$XDG_DATA_HOME" != "$HOME/.local/share" ] && [ ! "$XDG_DATA_HOME" -ef "$HOME/.local/share" ]; then
+          swap_back "$XDG_DATA_HOME/autopilot"
+        fi ;;
+  esac
+  case "${XDG_STATE_HOME-}" in
+    /*) if [ "$XDG_STATE_HOME" != "$HOME/.local/state" ] && [ ! "$XDG_STATE_HOME" -ef "$HOME/.local/state" ]; then
+          swap_back "$XDG_STATE_HOME/autopilot"
+        fi ;;
+  esac
+)
+```
 
 ### Updating within the format
 
-`autopilot update` keeps the channel. `autopilot update nightly` chooses the experimental build and `autopilot update stable` the Latest release. Switching the channel needs compatible formats, a standard installation and the network. The history of every run is served by its own build. Check `data.build.version` and `data.build.sha256` in `status --run ID --json`.
+`autopilot update` keeps the channel. `autopilot update nightly` chooses the experimental build and `autopilot update stable` the Latest release. Updating requires a standard managed installation, a compatible kit and the network. If the requested channel still serves an earlier storage format (for example format 7 while you are on format 8), `update` reports the channel, release and both format numbers and keeps the current installation untouched.
+
+The first saving `run` or `add` pins the exact CLI binary (including a local build and an unstarted queue). Every saved run stays pinned to its binary, even after closing and across channel switches, until the last run referencing it across all projects in the kit is removed by `clean`. A committed cleanup receipt no longer retains a build. The binary's own SHA-256 is verified before use or transfer. Idle builds without references are freed automatically during `clean` and `update`; a busy build is checked again on the next `clean` or `update`, even when the project's history is empty or the installed version is unchanged. Check `data.build.version`, `data.build.sha256` and `data.storageVersion` in `status --run ID --json`.
 
 `autopilot --version` shows the installed version.
 
@@ -1327,28 +1374,34 @@ shasum -a 256 ./autopilot
 
 </details>
 
-Stop the processes of the build. Keep the damaged files separately. `~/.local/share/autopilot/versions/<version>-<sha256>/` needs both files.
+Stop the processes of the build. Keep any damaged files separately. Under the kit's builds directory (`~/.local/share/autopilot/versions/<version>-<sha256>/`, or `$XDG_DATA_HOME/autopilot/versions/<version>-<sha256>/` when XDG is active) both `autopilot` and `owner` are required.
 
-- If the `owner` file is intact, put the checked `autopilot` back with the permissions `555`.
+- If the `owner` file is intact, put the checked `autopilot` back with permissions `555`.
 - If the whole directory is gone, restore it together with `owner` as described below.
 
 <details>
 <summary>Recreate the directory of a pinned build from a checked archive</summary>
 
-In the root of the unpacked archive give the version without `v` and the full checksum of the binary from the error. The `checks` example creates the directory in a separate HOME. Move it only to a free place.
+In the root of the unpacked archive give the version without `v` and the full checksum of the binary from the error. The temporary `HOME` also clears both XDG roots so the probe does not touch your working kit. Move the build directory only to a free place.
 
 ```sh
 version=VERSION
 sha=SHA256
 store="$HOME/.local/share/autopilot/versions"
+case "${XDG_DATA_HOME-}" in
+  /*) if [ -e "$XDG_DATA_HOME/autopilot" ] || [ ! -e "$HOME/.local/share/autopilot" ]; then
+        store="$XDG_DATA_HOME/autopilot/versions"
+      fi ;;
+esac
 binary="$PWD/autopilot"
 test "$(shasum -a 256 < "$binary" | awk '{print $1}')" = "$sha" &&
 test "$("$binary" --version)" = "autopilot $version" &&
 recovery=$(mktemp -d) &&
-(cd examples/checks && HOME="$recovery" "$binary" run --workflow checks) &&
+(cd examples/checks && env -u XDG_STATE_HOME -u XDG_DATA_HOME HOME="$recovery" "$binary" run --workflow checks) &&
 mkdir -p "$store" &&
 test ! -e "$store/$version-$sha" && test ! -L "$store/$version-$sha" &&
-mv "$recovery/.local/share/autopilot/versions/$version-$sha" "$store/"
+mv "$recovery/.local/share/autopilot/versions/$version-$sha" "$store/" &&
+rm -rf "$recovery"
 ```
 
 </details>

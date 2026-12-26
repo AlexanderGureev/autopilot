@@ -24,11 +24,11 @@ CREATE TABLE runs (
 ) STRICT;
 CREATE UNIQUE INDEX open_scope ON runs(kind,root,name) WHERE closed=0;
 CREATE TABLE history (
-    run TEXT REFERENCES runs(id), seq INTEGER, record TEXT NOT NULL,
+    run TEXT NOT NULL REFERENCES runs(id), seq INTEGER NOT NULL, record TEXT NOT NULL,
     PRIMARY KEY(run, seq)
 ) STRICT;
 CREATE TABLE deliveries (
-    run TEXT REFERENCES runs(id), key TEXT, receipt TEXT NOT NULL,
+    run TEXT NOT NULL REFERENCES runs(id), key TEXT NOT NULL, receipt TEXT NOT NULL,
     PRIMARY KEY(run, key)
 ) STRICT;
 CREATE TABLE cleanups (
@@ -160,6 +160,7 @@ fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, Message> {
                 ("git", Some(base), Some(repository_id))
                     if name.starts_with("refs/heads/")
                         && Path::new(&root).is_absolute()
+                        && !repository_id.is_empty()
                         && matches!(base.len(), 40 | 64)
                         && base.bytes().all(|b| b.is_ascii_hexdigit()) =>
                 {
@@ -197,6 +198,7 @@ fn entries(db: &Connection, id: Option<&str>) -> Result<Vec<Entry>, Message> {
             || entry.created <= 0
             || !valid_id(&a.id)
             || !Path::new(&a.workspace).is_absolute()
+            || !a.build.valid()
         {
             return Err(error("damaged run index"));
         }
@@ -383,51 +385,141 @@ fn locked(
 }
 
 // Check the shared header without allowing SQLite to recover a foreign journal.
-pub(crate) fn check_format() -> Result<(), Message> {
+fn check_sqlite_header(path: &Path) -> Result<(), Message> {
     use std::os::unix::fs::FileExt;
-    let path = directory()?.join("runs.sqlite3");
-    if path.is_symlink() {
-        return Err(error("unexpected link to runs.sqlite3"));
+
+    let meta = path.symlink_metadata().map_err(error)?;
+    if !meta.is_file() {
+        return Err(error(Message::sentences([
+            msg!(
+                "{path}: unexpected link or non-regular file.",
+                path = path.display()
+            ),
+            msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+        ])));
     }
-    if path.try_exists().map_err(error)? {
-        let mut raw = [0; 4];
-        open_access(&path, false)?
-            .read_exact_at(&mut raw, 60)
-            .map_err(error)?;
-        let version = u32::from_be_bytes(raw);
-        if version != FORMAT {
-            return Err(Message::sentences([
-                format!(
-                    "{}: incompatible SQLite format {version}, expected {FORMAT}.",
-                    path.display()
-                )
-                .into(),
-                msg!("Keep the old installation and state aside, see docs/guide.md"),
-            ]));
+    let file = File::open(path).map_err(error)?;
+    let damaged = || {
+        error(Message::sentences([
+            msg!(
+                "{path}: damaged SQLite header, expected format {format}.",
+                path = path.display(),
+                format = FORMAT
+            ),
+            msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+        ]))
+    };
+    let mut header = [0u8; 100];
+    if file.read_exact_at(&mut header, 0).is_err() {
+        return Err(damaged());
+    }
+    let raw_page = u16::from_be_bytes([header[16], header[17]]);
+    let page_size: u64 = if raw_page == 1 {
+        65536
+    } else if (512..=32768).contains(&raw_page) && raw_page.is_power_of_two() {
+        u64::from(raw_page)
+    } else {
+        return Err(damaged());
+    };
+    let encoding = u32::from_be_bytes([header[56], header[57], header[58], header[59]]);
+    let valid = &header[0..16] == b"SQLite format 3\0"
+        && matches!(header[18], 1 | 2)
+        && matches!(header[19], 1 | 2)
+        && header[21] == 64
+        && header[22] == 32
+        && header[23] == 32
+        && matches!(encoding, 1..=3)
+        && header[72..92].iter().all(|&b| b == 0)
+        && meta.len() >= page_size;
+    if !valid {
+        return Err(damaged());
+    }
+    let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    if version != FORMAT {
+        return Err(error(Message::sentences([
+            msg!(
+                "{path}: incompatible SQLite format {version}, expected {format}.",
+                path = path.display(),
+                version,
+                format = FORMAT
+            ),
+            msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+        ])));
+    }
+    Ok(())
+}
+
+fn check_leftover_state(dir: &Path) -> Result<(), Message> {
+    for item in fs::read_dir(dir).map_err(error)? {
+        let path = item.map_err(error)?.path();
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+        let leftover = path.extension().is_some_and(|s| s == "access")
+            || name.is_some_and(|s| {
+                valid_id(s)
+                    || s.starts_with(".new-")
+                    || s.starts_with(".clean-")
+                    || matches!(
+                        s,
+                        "runs.sqlite3-journal" | "runs.sqlite3-wal" | "runs.sqlite3-shm"
+                    )
+            });
+        if leftover {
+            return Err(error(Message::sentences([
+                msg!(
+                    "{path}: runs.sqlite3 is missing alongside saved run materials.",
+                    path = path.display()
+                ),
+                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+            ])));
         }
     }
     Ok(())
 }
 
+fn inspect_environment() -> Result<(crate::app::environment::Kit, bool), Message> {
+    let kit = crate::app::environment::Kit::resolve().map_err(error)?;
+    let state_exists = match kit.state.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => {
+            return Err(error(Message::sentences([
+                msg!("{path}: expected a directory.", path = kit.state.display()),
+                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+            ])));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(error(e)),
+    };
+    let db_exists = if state_exists {
+        let db_path = kit.state.join("runs.sqlite3");
+        let exists = match db_path.symlink_metadata() {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(error(e)),
+        };
+        if exists {
+            check_sqlite_header(&db_path)?;
+        } else {
+            check_leftover_state(&kit.state)?;
+        }
+        exists
+    } else {
+        false
+    };
+    kit.check_state(db_exists).map_err(error)?;
+    kit.check_builds(db_exists).map_err(error)?;
+    Ok((kit, db_exists))
+}
+
+pub(crate) fn check_environment() -> Result<(), Message> {
+    inspect_environment().map(|_| ())
+}
+
 impl Database {
     pub fn open(usage: Use) -> Result<Self, Message> {
-        let dir = directory()?;
+        let (kit, db_exists) = inspect_environment()?;
+        let dir = &kit.state;
         let path = dir.join("runs.sqlite3");
-        check_format()?;
-        if !path.try_exists().map_err(error)? {
-            if dir.try_exists().map_err(error)? {
-                for item in fs::read_dir(&dir).map_err(error)? {
-                    let path = item.map_err(error)?.path();
-                    if path.extension().is_some_and(|s| s == "access")
-                        || path
-                            .file_name()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .is_some_and(valid_id)
-                    {
-                        return Err(error("runs.sqlite3 missing alongside saved runs"));
-                    }
-                }
-            }
+        if !db_exists {
             if usage != Use::Create {
                 return Ok(Self {
                     connection: None,
@@ -435,12 +527,9 @@ impl Database {
                 });
             }
 
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
-                .map_err(error)?;
-            let temp = tempfile::NamedTempFile::new_in(&dir).map_err(error)?;
+            kit.bind().map_err(error)?;
+            kit.bind_state().map_err(error)?;
+            let temp = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
             let db = Connection::open(temp.path()).map_err(error)?;
             db.execute_batch(SCHEMA).map_err(error)?;
             db.pragma_update(None, "user_version", FORMAT)
@@ -452,6 +541,7 @@ impl Database {
             {
                 return Err(error(e));
             }
+            kit.mark_database().map_err(error)?;
         }
 
         let flags = if matches!(usage, Use::Read | Use::Preview | Use::RetryPreview) {
@@ -459,13 +549,26 @@ impl Database {
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         };
-        let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        let db = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
             .map_err(error)?;
         let version: u32 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(error)?;
         if version != FORMAT {
-            return Err(format!("incompatible SQLite format {version}, expected {FORMAT}").into());
+            return Err(error(Message::sentences([
+                msg!(
+                    "{path}: incompatible SQLite format {version}, expected {format}.",
+                    path = path.display(),
+                    version,
+                    format = FORMAT
+                ),
+                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+            ])));
+        }
+        if usage == Use::Create {
+            kit.bind().map_err(error)?;
+            kit.bind_state().map_err(error)?;
+            kit.mark_database().map_err(error)?;
         }
 
         Ok(Self {

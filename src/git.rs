@@ -1237,7 +1237,7 @@ impl Workspace for Git {
         });
         receipt::publish(
             &ctx.receipt(),
-            &(&self.run, &a.attempt_id, ctx.scope.work.phase, &result),
+            &(&self.run, &a.attempt_id, (ctx.scope.work.phase, &result)),
         )
         .map_err(error)?;
         Ok(result)
@@ -1245,8 +1245,8 @@ impl Workspace for Git {
 
     fn recover(&self, root: &str, queue: &Queue, a: &Action) -> Result<Option<Outcome>, Message> {
         let ctx = self.attempt(root, queue, a)?;
-        if let Some((run, attempt, phase, result)) =
-            receipt::read::<(String, String, Phase, Outcome)>(&ctx.receipt()).map_err(error)?
+        if let Some((run, attempt, (phase, result))) =
+            receipt::read::<(String, String, (Phase, Outcome))>(&ctx.receipt()).map_err(error)?
         {
             if run != self.run || attempt != a.attempt_id || phase != ctx.scope.work.phase {
                 return Err("wrong Git action receipt".into());

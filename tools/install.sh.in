@@ -76,13 +76,23 @@ install_autopilot() {
     fi
     dir="${HOME:?}/.local/bin"
     dest="$dir/autopilot"
+    state_dir="$HOME/.local/state/autopilot"
+    case "${XDG_STATE_HOME-}" in
+        /*)
+            if [ -e "$XDG_STATE_HOME/autopilot" ] || [ -L "$XDG_STATE_HOME/autopilot" ] ||
+                { [ ! -e "$state_dir" ] && [ ! -L "$state_dir" ]; }
+            then
+                state_dir="$XDG_STATE_HOME/autopilot"
+            fi
+            ;;
+    esac
 
-    # A pre-format-7 installation may have just one copy of the old CLI.
+    # A pre-format-8 installation may have just one copy of the old CLI.
     # Do not execute it or open the database to guess its format.
-    if [ -f "$dest" ] && [ ! -L "$dest" ] && [ -e "$HOME/.local/state/autopilot/runs.sqlite3" ]; then
+    if [ -f "$dest" ] && [ ! -L "$dest" ] && { [ -e "$state_dir/runs.sqlite3" ] || [ -L "$state_dir/runs.sqlite3" ]; }; then
         echo 'The previous autopilot file and the run database were kept. Check the format with autopilot get status --json.' >&2
-        echo 'Before moving to format 7, save the previous installation, builds and state directory as the guide describes.' >&2
-        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#moving-to-format-7' >&2
+        echo 'Before moving to format 8, save the previous installation, builds and state directory as the guide describes.' >&2
+        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#moving-to-format-8' >&2
         exit 1
     fi
 
@@ -91,7 +101,13 @@ install_autopilot() {
     trap 'exit 1' HUP INT TERM
 
     prepare_autopilot
-    (cd "$tmp" && env -i HOME="$HOME" PATH="$PATH" ./autopilot internal-install "$tag")
+    (
+        cd "$tmp"
+        set -- ./autopilot internal-install "$tag"
+        if [ -n "${XDG_DATA_HOME-}" ]; then set -- "XDG_DATA_HOME=$XDG_DATA_HOME" "$@"; fi
+        if [ -n "${XDG_STATE_HOME-}" ]; then set -- "XDG_STATE_HOME=$XDG_STATE_HOME" "$@"; fi
+        env -i HOME="$HOME" PATH="$PATH" "$@"
+    )
     (cd / && env -i PATH="$PATH" "$dest" --version)
     printf 'Installed at %s\n' "$dest"
 
