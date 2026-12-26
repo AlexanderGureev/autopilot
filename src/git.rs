@@ -1,4 +1,5 @@
 pub(crate) mod cleanup;
+pub(crate) mod packages;
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;

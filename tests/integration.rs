@@ -387,10 +387,11 @@ fn main() {
 
     // Suites mostly wait for real processes and share no project or HOME.
     // The longest ones start first, at most one per available core.
-    let suites: [fn(); 11] = [
+    let suites: [fn(); 12] = [
         || pinned(&Sandbox::new()),
         managed,
         deliveries,
+        || python("tests/packages.py"),
         || python("tests/specs.py"),
         processes,
         || python("tests/examples.py"),

@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use super::{Build, Error, Plan, Session, Target};
 use crate::message::msg;
 
@@ -17,7 +19,13 @@ pub(crate) enum Scope {
 }
 
 impl Plan {
-    pub(super) fn pin_programs(&mut self) -> Result<(), Error> {
+    pub(super) fn pin_programs(
+        &mut self,
+        packages_root: Option<&Path>,
+        run_id: Option<&str>,
+    ) -> Result<(), Error> {
+        let default_vendor = Path::new(&self.workspace).join(super::packages::VENDOR_DIR);
+        let pkg_root = packages_root.unwrap_or(&default_vendor);
         for (name, definition) in &mut self.definitions {
             if let super::Operation::External {
                 reuse: true,
@@ -25,15 +33,36 @@ impl Plan {
                 program_sha256: digest @ None,
             } = &mut definition.operation
             {
-                let version = program_version(&self.workspace, name, &argv[0]).map_err(|why| {
-                    let id = self
-                        .nodes
-                        .iter()
-                        .find(|(_, step)| step.uses == *name)
-                        .unwrap()
-                        .0;
-                    Error::project(format!("{id}: {name} reuse: {why}").into())
-                })?;
+                let root = if let Some(pkg) = &definition.package {
+                    let expected = &self.packages[pkg].sha256;
+                    if let Some(id) = run_id {
+                        super::packages::verify_pinned(id, pkg_root, pkg, expected)
+                            .map_err(|e| Error::Storage(e.into()))?
+                    } else {
+                        let dir = pkg_root.join(pkg);
+                        let tree = super::packages::walk_tree(&dir).map_err(|why| {
+                            Error::project(format!("package {pkg}: {why}").into())
+                        })?;
+                        if tree.sha256 != *expected {
+                            return Err(Error::Conflict(
+                                format!("package {pkg}: changed during planning").into(),
+                            ));
+                        }
+                        dir
+                    }
+                } else {
+                    PathBuf::from(&self.workspace)
+                };
+                let version =
+                    program_version(&root.to_string_lossy(), name, &argv[0]).map_err(|why| {
+                        let id = self
+                            .nodes
+                            .iter()
+                            .find(|(_, step)| step.uses == *name)
+                            .unwrap()
+                            .0;
+                        Error::project(format!("{id}: {name} reuse: {why}").into())
+                    })?;
                 *digest = Some(version);
             }
         }
@@ -241,16 +270,19 @@ impl super::Catalog {
                 executor, settings, ..
             } = &def.operation
             {
+                let file = def.package.as_deref().map_or_else(
+                    || "autopilot.toml".to_owned(),
+                    |pkg| format!("autopilot.vendor/{pkg}/autopilot.toml"),
+                );
                 check(executor, settings)
-                    .map_err(|e| format!("autopilot.toml operations.{name} {executor}: {e}"))?;
+                    .map_err(|e| format!("{file} operations.{name} {executor}: {e}"))?;
             }
         }
-        for (name, graph) in &self.graphs {
+        for graph in self.graphs.values() {
             for node in &graph.source.nodes {
                 if let Some((_, executor)) = self.agent(&node.uses) {
-                    check(executor, &node.settings).map_err(|e| {
-                        format!("workflows/{name}.toml {} {executor}: {e}", node.id)
-                    })?;
+                    check(executor, &node.settings)
+                        .map_err(|e| format!("{} {} {executor}: {e}", graph.file, node.id))?;
                 }
             }
         }
@@ -307,7 +339,8 @@ impl super::Catalog {
                     String::new()
                 };
                 return Err(format!(
-                    "workflows/{workflow}.toml {id} {executor}: {e}{origin}"
+                    "{} {id} {executor}: {e}{origin}",
+                    self.graphs[workflow].file
                 ));
             }
         }
@@ -339,33 +372,87 @@ pub(crate) fn executable(workspace: &str, uses: &str, program: &str) -> Result<S
 
 pub(super) fn launch(
     workspace: &str,
+    run_id: &str,
+    packages_root: &Path,
     identity: String,
     action: &super::Action,
     provider: impl Fn(&str) -> Option<&'static str>,
 ) -> Result<super::Launch, String> {
     let a = &action.assignment;
     let program = program(a, &provider)?;
-    a.verify_program(workspace)?;
+    let root = a.verify_and_root(workspace, run_id, packages_root)?;
 
     Ok(super::Launch::Program {
-        program: executable(workspace, &a.uses, program)?,
+        program: executable(&root.to_string_lossy(), &a.uses, program)?,
         identity,
     })
 }
 
 fn program_version(root: &str, uses: &str, path: &str) -> Result<String, String> {
-    let (hash, _) = super::materials::snapshot(std::path::Path::new(root), path, std::io::sink())
+    let (hash, _) = super::materials::snapshot(Path::new(root), path, std::io::sink())
         .map_err(|e| format!("{path}: {e}"))?;
     executable(root, uses, path)?;
     Ok(hash)
 }
 
 impl super::Assignment {
-    pub(super) fn verify_program(&self, workspace: &str) -> Result<(), String> {
-        if let Some(pin) = PinnedProgram::new(workspace, self) {
+    pub(super) fn verify_and_root(
+        &self,
+        workspace: &str,
+        run_id: &str,
+        packages_root: &Path,
+    ) -> Result<PathBuf, String> {
+        let pkg_dir = if let Some(pin) = PinnedPackage::new(run_id, packages_root, self) {
+            Some(pin.verify()?)
+        } else {
+            None
+        };
+        let root = if let Some(dir) = pkg_dir
+            && self.provider().is_none()
+            && self.operation.argv().is_some_and(|argv| relative(&argv[0]))
+        {
+            dir
+        } else {
+            PathBuf::from(workspace)
+        };
+        if let Some(pin) = PinnedProgram::new(&root.to_string_lossy(), self) {
             pin.verify()?;
         }
+        Ok(root)
+    }
+
+    pub(super) fn verify_program(
+        &self,
+        workspace: &str,
+        run_id: &str,
+        packages_root: &Path,
+    ) -> Result<(), String> {
+        self.verify_and_root(workspace, run_id, packages_root)?;
         Ok(())
+    }
+}
+
+pub(crate) struct PinnedPackage {
+    run_id: String,
+    packages_root: PathBuf,
+    package: String,
+    hash: String,
+}
+
+impl PinnedPackage {
+    pub fn new(run_id: &str, packages_root: &Path, a: &super::Assignment) -> Option<Self> {
+        let package = a.package.as_ref()?.clone();
+        let hash = a.package_sha256.clone().unwrap_or_default();
+        Some(Self {
+            run_id: run_id.into(),
+            packages_root: packages_root.to_path_buf(),
+            package,
+            hash,
+        })
+    }
+
+    pub fn verify(&self) -> Result<PathBuf, String> {
+        super::packages::verify_pinned(&self.run_id, &self.packages_root, &self.package, &self.hash)
     }
 }
 
@@ -399,7 +486,7 @@ impl PinnedProgram {
 }
 
 fn relative(program: &str) -> bool {
-    program.contains('/') && std::path::Path::new(program).is_relative()
+    program.contains('/') && Path::new(program).is_relative()
 }
 
 fn program<'a>(
@@ -414,9 +501,13 @@ fn program<'a>(
 
 pub(crate) fn preflight(
     plan: &Plan,
+    packages_root: Option<&Path>,
+    run_id: Option<&str>,
     provider: impl Fn(&str) -> Option<&'static str>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
+    let default_vendor = Path::new(&plan.workspace).join(super::packages::VENDOR_DIR);
+    let pkg_root = packages_root.unwrap_or(&default_vendor);
     let mut checked = super::Names::new();
     for id in plan.nodes.keys().filter(|id| {
         !plan.is_call(id)
@@ -438,11 +529,45 @@ pub(crate) fn preflight(
                 continue;
             }
 
-            let program = program(&action, &provider)?;
+            let program = program(&action, &provider).map_err(|e| Error::MissingTool(e.into()))?;
+            if let Some(pkg) = &action.package {
+                let expected = action.package_sha256.as_deref().ok_or_else(|| {
+                    Error::Storage(format!("{}: missing package digest", action.uses).into())
+                })?;
+                let dir = if let Some(id) = run_id {
+                    super::packages::verify_pinned(id, pkg_root, pkg, expected)
+                        .map_err(|e| Error::Storage(e.into()))?
+                } else {
+                    let dir = pkg_root.join(pkg);
+                    let tree = super::packages::walk_tree(&dir).map_err(|why| {
+                        Error::Conflict(
+                            format!("package {pkg}: changed before run start ({why})").into(),
+                        )
+                    })?;
+                    if tree.sha256 != expected {
+                        return Err(Error::Conflict(
+                            format!("package {pkg}: changed before run start").into(),
+                        ));
+                    }
+                    dir
+                };
+                if action.operation.reusable() {
+                    continue;
+                }
+                let root = if action.provider().is_none() && relative(program) {
+                    dir.to_string_lossy().into_owned()
+                } else {
+                    plan.workspace.clone()
+                };
+                executable(&root, &action.uses, program)
+                    .map_err(|e| Error::MissingTool(e.into()))?;
+                continue;
+            }
             if action.operation.reusable() || git && relative(program) {
                 continue;
             }
-            executable(&plan.workspace, &action.uses, program)?;
+            executable(&plan.workspace, &action.uses, program)
+                .map_err(|e| Error::MissingTool(e.into()))?;
         }
     }
     Ok(())
@@ -453,18 +578,48 @@ pub(crate) enum PreparedTools {
         workspace: String,
         programs: super::Map<String>,
     },
-    Pinned(PinnedProgram),
+    Pinned {
+        package: Option<PinnedPackage>,
+        program: Option<PinnedProgram>,
+    },
 }
 
 impl PreparedTools {
+    pub(super) fn pinned(
+        workspace: &str,
+        run_id: &str,
+        packages_root: &Path,
+        a: &super::Assignment,
+    ) -> Option<Self> {
+        let package = PinnedPackage::new(run_id, packages_root, a);
+        let root = if let Some(pkg) = &a.package
+            && a.provider().is_none()
+            && a.operation.argv().is_some_and(|argv| relative(&argv[0]))
+        {
+            packages_root.join(pkg).to_string_lossy().into_owned()
+        } else {
+            workspace.to_owned()
+        };
+        let program = PinnedProgram::new(&root, a);
+        if package.is_some() || program.is_some() {
+            Some(Self::Pinned { package, program })
+        } else {
+            None
+        }
+    }
+
     pub(super) fn for_action(
         plan: &Plan,
+        run_id: &str,
+        packages_root: &Path,
         action: &super::Action,
         workspace: String,
     ) -> Option<Self> {
         use super::Phase;
-        if let Some(pin) = PinnedProgram::new(&plan.workspace, &action.assignment) {
-            return Some(Self::Pinned(pin));
+        if let Some(pinned) =
+            Self::pinned(&plan.workspace, run_id, packages_root, &action.assignment)
+        {
+            return Some(pinned);
         }
         let work = action.work.as_ref()?;
         let queue = plan.queue.as_ref()?;
@@ -485,6 +640,7 @@ impl PreparedTools {
                             .chains
                             .get(job)
                             .is_none_or(|chain| chain.writers.contains(id))
+                        && plan.definitions[&node.uses].package.is_none()
                         && let Some(argv) = plan.definitions[&node.uses].operation.argv()
                     {
                         add(&node.uses, argv);
@@ -500,7 +656,9 @@ impl PreparedTools {
             }
             Phase::Prepare => {
                 let uses = &plan.nodes[&action.node_id].uses;
-                if let Some(argv) = plan.definitions[uses].operation.argv() {
+                if plan.definitions[uses].package.is_none()
+                    && let Some(argv) = plan.definitions[uses].operation.argv()
+                {
                     add(uses, argv);
                 }
                 let chain = queue.chains.get(job)?;
@@ -520,14 +678,35 @@ impl PreparedTools {
         })
     }
 
+    pub(crate) fn verify_before_start(&self) -> Result<(), String> {
+        if let Self::Pinned { package, program } = self {
+            if let Some(pkg) = package {
+                pkg.verify()?;
+            }
+            if let Some(prog) = program {
+                prog.verify()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check(self, outcome: &mut super::Outcome, diagnostics: &mut super::Diagnostics) {
         if !matches!(outcome, super::Outcome::Completed { .. }) {
             return;
         }
 
         let (workspace, programs) = match self {
-            Self::Pinned(pin) => {
-                if let Err(message) = pin.verify() {
+            Self::Pinned { package, program } => {
+                if let Some(pkg) = package
+                    && let Err(message) = pkg.verify()
+                {
+                    diagnostics.artifacts.clear();
+                    *outcome = super::Outcome::Failed { message };
+                    return;
+                }
+                if let Some(prog) = program
+                    && let Err(message) = prog.verify()
+                {
                     diagnostics.artifacts.clear();
                     *outcome = super::Outcome::Failed { message };
                 }

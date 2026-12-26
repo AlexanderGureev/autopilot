@@ -357,8 +357,8 @@ impl Running {
             return Err(io::Error::other("workspace identity changed"));
         }
 
-        if let Some(PreparedTools::Pinned(pin)) = &self.tools
-            && let Err(message) = pin.verify()
+        if let Some(tools) = &self.tools
+            && let Err(message) = tools.verify_before_start()
         {
             self.stage = Stage::Refused(Outcome::Unstarted {
                 message,

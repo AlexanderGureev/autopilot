@@ -1,11 +1,12 @@
 //! One reply of a trusted program that only reads. It has no attempt, no
 //! directory of results and no marks. The guardian leads its group, so the
 //! group ends together with this process.
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, poll};
@@ -13,7 +14,11 @@ use nix::poll::{PollFd, PollFlags, poll};
 use super::command::isolate;
 use super::group::{Group, Limit, guardian};
 use super::signals::Signals;
-use crate::app::{Error, sources::Program};
+use crate::app::{
+    Error,
+    packages::{CaptureOutput, CommandError},
+    sources::Program,
+};
 use crate::message::msg;
 
 pub(crate) struct Capture {
@@ -119,5 +124,111 @@ impl Program for Capture {
             )));
         }
         Ok(())
+    }
+}
+
+pub(crate) fn run_guarded(
+    executable: &Path,
+    mut command: Command,
+    output: CaptureOutput,
+    deadline: Instant,
+) -> Result<Vec<u8>, CommandError> {
+    if Instant::now() >= deadline {
+        return Err(CommandError::TimedOut);
+    }
+
+    let mut signals = Signals::new().map_err(CommandError::Io)?;
+    let mut guard = guardian(executable);
+    guard.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut group = Group::new(guard).map_err(CommandError::Io)?;
+
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Err(e) = group.start(command) {
+        let _ = group.close();
+        return Err(match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => CommandError::MissingTool,
+            _ => CommandError::Io(e),
+        });
+    }
+
+    let child = group.program.as_mut().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let captured = Arc::<Mutex<Vec<u8>>>::default();
+
+    let drain_result = match output {
+        CaptureOutput::Discard => group.drain(stdout, Limit::None, |_| Ok(())),
+        CaptureOutput::Bounded(limit) => {
+            let buffer = captured.clone();
+            group.drain(stdout, Limit::None, move |bytes| {
+                let mut data = buffer.lock().unwrap();
+                if data.len().saturating_add(bytes.len()) > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "output exceeds limit",
+                    ));
+                }
+                data.extend_from_slice(bytes);
+                Ok(())
+            })
+        }
+        CaptureOutput::File(mut file) => {
+            group.drain(stdout, Limit::None, move |bytes| file.write_all(bytes))
+        }
+    };
+    if let Err(e) = drain_result {
+        let _ = group.close();
+        return Err(CommandError::Io(e));
+    }
+    // Discard stderr without buffering so transport messages or secrets never accumulate or leak.
+    if let Err(e) = group.drain(stderr, Limit::None, |_| Ok(())) {
+        let _ = group.close();
+        return Err(CommandError::Io(e));
+    }
+
+    let mut status = None;
+    loop {
+        if signals.take().into_iter().flatten().next().is_some() {
+            let _ = group.close();
+            return Err(CommandError::Interrupted);
+        }
+        group.collect().map_err(CommandError::Io)?;
+        if status.is_none() {
+            status = group.status().map_err(CommandError::Io)?;
+        }
+        if status.is_some() && group.drained().map_err(CommandError::Io)? {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = group.close();
+            return Err(CommandError::TimedOut);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let slice = if status.is_some() {
+            Duration::from_millis(5)
+        } else {
+            Duration::from_millis(50)
+        };
+        let wait_ms = remaining.min(slice).as_millis().clamp(1, u16::MAX as u128) as u16;
+        let mut fds = [PollFd::new(signals.fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, wait_ms) {
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(e) => {
+                let _ = group.close();
+                return Err(CommandError::Io(e.into()));
+            }
+        }
+    }
+
+    let errors = group.close().map_err(CommandError::Io)?;
+    if let Some(e) = errors.into_iter().next() {
+        return Err(CommandError::Io(e));
+    }
+    let status = status.unwrap();
+    if status.success() {
+        Ok(std::mem::take(&mut captured.lock().unwrap()))
+    } else {
+        Err(CommandError::Failed)
     }
 }

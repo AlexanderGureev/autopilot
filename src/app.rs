@@ -10,6 +10,7 @@ pub(crate) mod history;
 pub(crate) mod inspection;
 pub(crate) mod materials;
 mod notifications;
+pub(crate) mod packages;
 pub(crate) mod protocol;
 pub(crate) mod queue;
 pub(crate) mod reading;
@@ -126,10 +127,12 @@ pub(crate) enum Delivery {
 
 pub(crate) use crate::core::{
     Action, AgentFact, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Contract,
-    Counts, Diagnostics, Document, Edit, Edition, Event, Fact, Import, InputSchema, Intent, Job,
-    Launch, Location, Map, Material, Names, Operation, Origin, Outcome, Phase, Plan, ProgramStart,
-    Project, Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source,
-    Sources, Status, Target, Task as AgentTask, Turn, Values, Work, Workflow,
+    Counts, Diagnostics, Document, Edit, Edition, Event, Fact, GitScheme, Import, InputSchema,
+    Intent, Job, Launch, Location, Map, Material, Names, Operation, Origin, Outcome,
+    PackageBinding, PackageInfo, PackageRev, PackageSources, Phase, Plan, ProgramStart, Project,
+    Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source, Sources,
+    Status, Target, Task as AgentTask, Turn, Values, Work, Workflow, is_commit_oid,
+    validate_git_url,
 };
 
 pub(crate) trait Recovery {

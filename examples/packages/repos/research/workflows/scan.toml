@@ -1,0 +1,11 @@
+version = 1
+description = "Scan text with the research package"
+inputs = ["text"]
+
+[[nodes]]
+id = "scan"
+uses = "scan@1"
+inputs.text = { from = "input.text" }
+
+[outputs]
+summary = { from = "scan.summary" }

@@ -970,7 +970,7 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 16);
+    assert_eq!(list["data"].as_array().unwrap().len(), 17);
     for name in [
         "checks",
         "feature",
@@ -988,6 +988,7 @@ fn examples() {
         "generate",
         "analyze",
         "conditions",
+        "packages",
     ] {
         let dir = Sandbox::new();
         let guide = dir.start(&["get"]).wait(0);
@@ -1026,6 +1027,7 @@ fn examples() {
                 issues(&dir);
                 continue;
             }
+            "packages" => continue,
             "research" => research(files),
             "feature" => agents(&dir),
             "checks" => workflow_answers(&dir, "checks"),
@@ -4004,6 +4006,7 @@ fn main() {
     languages();
     schemas();
     examples();
+    packages();
     queue_guide();
     queue_scope();
     compilation();
@@ -5261,4 +5264,612 @@ fn reuse(dir: &Sandbox, config: &str) {
     let definition = &off["data"]["definitions"]["prepare@1"];
     assert!(definition.get("reuse").is_none() && definition.get("programSha256").is_none());
     dir.write("autopilot.toml", config);
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let out = std::process::Command::new("/usr/bin/perl")
+        .args([
+            "-MDigest::SHA=sha256_hex",
+            "-e",
+            "local $/; print sha256_hex(<STDIN>)",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(bytes)?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn package_digest(files: &[(&str, &str, bool)]) -> String {
+    let mut sorted: Vec<_> = files.to_vec();
+    sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut payload = Vec::new();
+    for (path, content, exec) in sorted {
+        payload.extend_from_slice(if exec { b"100755 " } else { b"100644 " });
+        payload.extend_from_slice(path.as_bytes());
+        payload.push(0);
+        let hex = sha256_hex(content.as_bytes());
+        for i in (0..64).step_by(2) {
+            payload.push(u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+        }
+    }
+    sha256_hex(&payload)
+}
+
+fn write_package(dir: &Sandbox, name: &str, files: &[(&str, &str, bool)]) -> String {
+    for &(rel, content, exec) in files {
+        let full = format!("autopilot.vendor/{name}/{rel}");
+        let path = dir.root.path().join(&full);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        dir.write(&full, content);
+        let mode = if exec { 0o755 } else { 0o644 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    package_digest(files)
+}
+
+fn packages() {
+    let dir = Sandbox::new();
+    let alpha_url = "https://git.example.org/team/alpha.git";
+    let beta_url = "file:///srv/git/beta";
+    let commit_a = "1111111111111111111111111111111111111111";
+    let commit_b = "2222222222222222222222222222222222222222";
+
+    let alpha_toml = r#"version = 2
+[execution]
+maxParallel = 99
+[resources]
+hidden = 4
+[sources.secret]
+adapter = "files"
+directory = "inbox"
+workflow = "run"
+inputs.text = { from = "text" }
+[operations."scan@1"]
+kind = "external"
+reuse = true
+description = "Scan in alpha"
+argv = ["./bin/tool"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+[operations."sub@1"]
+kind = "workflow"
+workflow = "sub"
+"#;
+    let alpha_sub = r#"version = 1
+inputs = ["text"]
+[[nodes]]
+id = "inner"
+uses = "scan@1"
+inputs.text = { from = "input.text" }
+[outputs]
+out = { from = "inner.out" }
+"#;
+    let alpha_run = r#"version = 1
+description = "Alpha ready workflow"
+inputs = ["text"]
+[[nodes]]
+id = "call"
+uses = "sub@1"
+inputs.text = { from = "input.text" }
+[outputs]
+out = { from = "call.out" }
+"#;
+    let beta_toml = r#"version = 2
+[operations."scan@1"]
+kind = "external"
+description = "Scan in beta"
+argv = ["./bin/tool"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+"#;
+    let beta_run = r#"version = 1
+inputs = ["text"]
+[[nodes]]
+id = "only"
+uses = "scan@1"
+inputs.text = { from = "input.text" }
+[outputs]
+out = { from = "only.out" }
+"#;
+    let tool = "#!/bin/sh\necho '{\"status\":\"failed\",\"message\":\"must not run\"}'\nexit 1\n";
+
+    let alpha_sha = write_package(
+        &dir,
+        "alpha",
+        &[
+            ("autopilot.toml", alpha_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/sub.toml", alpha_sub, false),
+            ("workflows/run.toml", alpha_run, false),
+        ],
+    );
+    let beta_sha = write_package(
+        &dir,
+        "beta",
+        &[
+            ("autopilot.toml", beta_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/run.toml", beta_run, false),
+        ],
+    );
+
+    let consumer_toml = format!(
+        r#"version = 2
+[packages]
+alpha = {{ git = "{alpha_url}" }}
+beta = {{ git = "{beta_url}", rev = "v1.0.0" }}
+[sources.notes]
+adapter = "files"
+directory = "inbox"
+workflow = "alpha.run"
+inputs.text = {{ from = "text" }}
+[operations."local@1"]
+kind = "external"
+argv = ["/bin/echo"]
+inputs.a = {{ type = "string" }}
+inputs.b = {{ type = "string" }}
+outputs.joined = {{ type = "string" }}
+"#
+    );
+    let consumer_wf = r#"version = 1
+inputs = ["text"]
+[[nodes]]
+id = "a"
+uses = "alpha.sub@1"
+inputs.text = { from = "input.text" }
+[[nodes]]
+id = "b"
+uses = "beta.scan@1"
+inputs.text = { from = "input.text" }
+[[nodes]]
+id = "join"
+uses = "local@1"
+inputs.a = { from = "a.out" }
+inputs.b = { from = "b.out" }
+[outputs]
+joined = { from = "join.joined" }
+"#;
+    let lock = format!(
+        r#"format = 1
+
+[packages.alpha]
+sourceSha256 = "{}"
+commit = "{commit_a}"
+sha256 = "{alpha_sha}"
+
+[packages.beta]
+sourceSha256 = "{}"
+commit = "{commit_b}"
+sha256 = "{beta_sha}"
+rev = "v1.0.0"
+"#,
+        sha256_hex(alpha_url.as_bytes()),
+        sha256_hex(beta_url.as_bytes()),
+    );
+    dir.write("autopilot.toml", &consumer_toml);
+    dir.write("workflows/combined.toml", consumer_wf);
+    dir.write("autopilot.lock", &lock);
+    fs::create_dir_all(dir.root.path().join("inbox")).unwrap();
+    dir.write("inbox/one.txt", "hello");
+
+    let schemas = dir.cli(&["get", "plan"], 0);
+    validate(
+        &schemas["data"]["schemas"]["project"],
+        &toml::from_str(&consumer_toml).unwrap(),
+    );
+    let sync_help = dir.cli(&["get", "sync"], 0);
+    validate(
+        &sync_help["data"]["resultSchema"],
+        &json!({
+            "version": 2,
+            "command": "sync",
+            "data": {
+                "changed": true,
+                "packages": {
+                    "alpha": {"commit": commit_a, "sha256": alpha_sha},
+                    "beta": {"commit": commit_b, "sha256": beta_sha, "rev": "v1.0.0"}
+                },
+                "removed": []
+            }
+        }),
+    );
+
+    // Cards and lists expose provenance only for imported definitions.
+    let wfs = dir.cli(&["get", "workflows"], 0);
+    let combined_card = dir.cli(&["get", "workflows", "combined"], 0);
+    let alpha_card = dir.cli(&["get", "workflows", "alpha.run"], 0);
+    assert!(combined_card["data"].get("package").is_none());
+    assert_eq!(
+        alpha_card["data"]["package"],
+        json!({"name": "alpha", "commit": commit_a, "sha256": alpha_sha})
+    );
+    let ops = dir.cli(&["get", "operations"], 0);
+    assert!(
+        ops["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["uses"] == "alpha.scan@1" && o["package"] == "alpha")
+    );
+    assert!(
+        ops["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["uses"] == "local@1" && o.get("package").is_none())
+    );
+    assert!(
+        wfs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["name"] == "beta.run" && w["package"] == "beta")
+    );
+    let op_card = dir.cli(&["get", "operations", "beta.scan@1"], 0);
+    assert_eq!(
+        op_card["data"]["package"],
+        json!({"name": "beta", "commit": commit_b, "sha256": beta_sha, "rev": "v1.0.0"})
+    );
+    assert!(
+        dir.cli(&["get", "operations", "local@1"], 0)["data"]
+            .get("package")
+            .is_none()
+    );
+    let op_card_text = dir.start(&["get", "operations", "beta.scan@1"]).wait(0);
+    assert!(op_card_text.contains(commit_b) && op_card_text.contains(&beta_sha));
+
+    // Plan (JSON, text, --graph) and hidden settings isolation.
+    let plan = dir.cli(&["plan", "--workflow", "combined", "--input", "text=hi"], 0);
+    validate(&schemas["data"]["resultSchema"], &plan);
+    assert_eq!(plan["data"]["execution"]["maxParallel"], 1);
+    assert_eq!(plan["data"]["resources"], json!({}));
+    assert_eq!(
+        plan["data"]["packages"],
+        json!({
+            "alpha": {"commit": commit_a, "sha256": alpha_sha},
+            "beta": {"commit": commit_b, "sha256": beta_sha, "rev": "v1.0.0"}
+        })
+    );
+    assert_eq!(
+        plan["data"]["definitions"]["alpha.scan@1"]["package"],
+        "alpha"
+    );
+    assert_eq!(
+        plan["data"]["definitions"]["beta.scan@1"]["package"],
+        "beta"
+    );
+    assert!(
+        plan["data"]["definitions"]["local@1"]
+            .get("package")
+            .is_none()
+    );
+    assert!(!plan.to_string().contains(beta_url));
+    for flag in [vec!["plan"], vec!["plan", "--graph"]] {
+        let args = [&flag[..], &["--workflow", "combined", "--input", "text=hi"]].concat();
+        let text = dir.start(&args).wait(0);
+        assert!(
+            text.contains("alpha")
+                && text.contains(commit_a)
+                && text.contains(&alpha_sha)
+                && text.contains("beta")
+                && text.contains(commit_b)
+                && text.contains(&beta_sha)
+                && text.contains("v1.0.0"),
+            "{text}"
+        );
+    }
+
+    // Direct package workflow + source + add --dry-run + simulation without starting scripts or creating state.
+    let direct = dir.cli(
+        &["plan", "--workflow", "alpha.run", "--input", "text=hi"],
+        0,
+    );
+    validate(&schemas["data"]["resultSchema"], &direct);
+    assert_eq!(
+        direct["data"]["packages"],
+        json!({"alpha": {"commit": commit_a, "sha256": alpha_sha}})
+    );
+    assert_eq!(dir.cli(&["available"], 0)["data"]["source"], "notes");
+    let preview = dir.cli(&["add", "--all", "--dry-run"], 0);
+    assert!(!preview.to_string().contains(beta_url));
+    assert!(!preview.to_string().contains(alpha_url));
+    let answers = json!({"format":1,"nodes":{"call/inner":[{"response":{"status":"completed","message":"ok","outputs":{"out":"done"}}}]}});
+    dir.write("answers.json", &answers.to_string());
+    let sim = dir.cli(
+        &[
+            "simulate",
+            "--workflow",
+            "alpha.run",
+            "--input",
+            "text=hi",
+            "--answers",
+            "answers.json",
+        ],
+        0,
+    );
+    assert_eq!(
+        sim["data"]["state"]["result"]["outputs"]["out"]["value"],
+        "done"
+    );
+    assert!(!dir.home.path().join(".local").exists());
+
+    // Invalid [packages] declarations (credentials, query, fragment, empty rev, ambiguous names).
+    let bad_dir = Sandbox::new();
+    for bad in [
+        "version = 2\n[packages]\na = { git = \"\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://user:secret@git.example.org/repo.git\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://git.example.org/repo.git?x=1\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://git.example.org/repo.git#frag\" }\n",
+        "version = 2\n[packages]\na = { git = \"http://git.example.org/repo.git\" }\n",
+        "version = 2\n[packages]\na = { git = \"file://relative/path\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://git.example.org/repo.git\", rev = \"\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://git.example.org/repo.git\", rev = \"refs/pull/1\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://git.example.org/repo.git\", rev = \"HEAD\" }\n",
+        "version = 2\n[packages]\na = { git = \"https://git.example.org/repo.git\", unknown = true }\n",
+        "version = 2\n[packages]\nAlpha = { git = \"https://git.example.org/a.git\" }\nalpha = { git = \"https://git.example.org/b.git\" }\n",
+    ] {
+        bad_dir.write("autopilot.toml", bad);
+        let err = bad_dir.cli(&["get", "workflows"], 2);
+        assert_eq!(err["error"]["code"], "invalid_project", "{bad} -> {err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+
+    // Hidden resource in package is NOT activated in consumer; error names package & resource.
+    let need_res_wf = "version = 1\n[[nodes]]\nid = 'r'\nuses = 'scan@1'\nresources = ['hidden']\ninputs.text = { value = 'x' }\n";
+    let res_sha = write_package(
+        &dir,
+        "alpha",
+        &[
+            ("autopilot.toml", alpha_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/sub.toml", alpha_sub, false),
+            ("workflows/run.toml", need_res_wf, false),
+        ],
+    );
+    dir.write("autopilot.lock", &lock.replace(&alpha_sha, &res_sha));
+    let err = dir.cli(&["get", "workflows"], 2);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("alpha") && msg.contains("hidden"), "{msg}");
+
+    // Typo in package workflow uses -> diagnostic preserves package path and does NOT suggest local/beta ops.
+    let typo_wf = "version = 1\n[[nodes]]\nid = 'r'\nuses = 'local@1'\n";
+    let typo_sha = write_package(
+        &dir,
+        "alpha",
+        &[
+            ("autopilot.toml", alpha_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/sub.toml", alpha_sub, false),
+            ("workflows/run.toml", typo_wf, false),
+        ],
+    );
+    dir.write("autopilot.lock", &lock.replace(&alpha_sha, &typo_sha));
+    let err = dir.cli(&["get", "workflows"], 2);
+    assert_eq!(
+        err["error"]["diagnostic"]["file"],
+        "autopilot.vendor/alpha/workflows/run.toml"
+    );
+    assert_eq!(err["error"]["diagnostic"]["available"], json!([]));
+
+    // Cycle inside package workflows preserves package path.
+    let cyc_a = "version = 1\n[[nodes]]\nid = 'x'\nuses = 'sub@1'\n";
+    let cyc_sub = "version = 1\n[[nodes]]\nid = 'y'\nuses = 'sub@1'\n";
+    let cyc_sha = write_package(
+        &dir,
+        "alpha",
+        &[
+            ("autopilot.toml", alpha_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/sub.toml", cyc_sub, false),
+            ("workflows/run.toml", cyc_a, false),
+        ],
+    );
+    dir.write("autopilot.lock", &lock.replace(&alpha_sha, &cyc_sha));
+    let err = dir.cli(&["get", "workflows"], 2);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("autopilot.vendor/alpha/workflows/run.toml"),
+        "{err}"
+    );
+
+    // Wrong type between package output and consumer input.
+    write_package(
+        &dir,
+        "alpha",
+        &[
+            ("autopilot.toml", alpha_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/sub.toml", alpha_sub, false),
+            ("workflows/run.toml", alpha_run, false),
+        ],
+    );
+    dir.write("autopilot.lock", &lock);
+    dir.write(
+        "autopilot.toml",
+        &consumer_toml.replace(
+            "inputs.a = { type = \"string\" }",
+            "inputs.a = { type = \"integer\" }",
+        ),
+    );
+    assert_eq!(
+        dir.cli(&["get", "workflows"], 2)["error"]["code"],
+        "invalid_project"
+    );
+
+    // Full-name collision with local operation names both sources.
+    dir.write(
+        "autopilot.toml",
+        &format!(
+            "{consumer_toml}\n[operations.\"alpha.scan@1\"]\nkind = \"command\"\nargv = [\"/bin/echo\"]\n"
+        ),
+    );
+    let err = dir.cli(&["get", "workflows"], 2);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("autopilot.toml") && msg.contains("alpha"),
+        "{msg}"
+    );
+
+    // Transitive [packages] inside a package is rejected even if vendored on disk.
+    let trans_toml = format!(
+        "{alpha_toml}\n[packages]\nnested = {{ git = \"https://git.example.org/n.git\" }}\n"
+    );
+    let trans_sha = write_package(
+        &dir,
+        "alpha",
+        &[
+            ("autopilot.toml", &trans_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/sub.toml", alpha_sub, false),
+            ("workflows/run.toml", alpha_run, false),
+        ],
+    );
+    dir.write("autopilot.toml", &consumer_toml);
+    dir.write("autopilot.lock", &lock.replace(&alpha_sha, &trans_sha));
+    let err = dir.cli(&["get", "workflows"], 2);
+    assert!(
+        err["error"]["message"].as_str().unwrap().contains("alpha"),
+        "{err}"
+    );
+
+    // Built-in git-delivery call from a package: fails without consumer [git] even with a local
+    // workflows/git-delivery.toml, succeeds with [git]. Also check built-in operation collision.
+    let ship_toml = r#"version = 2
+[operations."ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+[operations."work@1"]
+kind = "command"
+argv = ["./bin/tool"]
+"#;
+    let ship_wf = r#"version = 1
+[[nodes]]
+id = "work"
+uses = "work@1"
+[[nodes]]
+id = "ship"
+uses = "ship@1"
+after = ["work"]
+[outputs]
+commit = { from = "ship.commit" }
+"#;
+    let ship_dir = Sandbox::new();
+    let ship_sha = write_package(
+        &ship_dir,
+        "alpha",
+        &[
+            ("autopilot.toml", ship_toml, false),
+            ("bin/tool", tool, true),
+            ("workflows/deliver.toml", ship_wf, false),
+        ],
+    );
+    let ship_consumer = format!("version = 2\n[packages]\nalpha = {{ git = \"{alpha_url}\" }}\n");
+    let ship_lock = format!(
+        "format = 1\n[packages.alpha]\nsourceSha256 = \"{}\"\ncommit = \"{commit_a}\"\nsha256 = \"{ship_sha}\"\n",
+        sha256_hex(alpha_url.as_bytes())
+    );
+    ship_dir.write("autopilot.toml", &ship_consumer);
+    ship_dir.write("autopilot.lock", &ship_lock);
+    ship_dir.write(
+        "workflows/git-delivery.toml",
+        "version = 1\n[[nodes]]\nid = 'x'\nuses = 'alpha.work@1'\n",
+    );
+    let err = ship_dir.cli(&["get", "workflows"], 2);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("alpha") && msg.contains("git-delivery"),
+        "{msg}"
+    );
+    fs::remove_file(ship_dir.root.path().join("workflows/git-delivery.toml")).unwrap();
+    ship_dir.write(
+        "autopilot.toml",
+        &format!("{ship_consumer}\n[git]\nverify = [\"/bin/true\"]\n"),
+    );
+    let card = ship_dir.cli(&["get", "workflows", "alpha.deliver"], 0);
+    assert_eq!(card["data"]["direct"], false);
+    assert_eq!(card["data"]["package"]["name"], "alpha");
+
+    // Local workflow operation wrapping a package workflow that has no package operations of its
+    // own must still record that package in plan.packages (direct and queue).
+    let wrap_dir = Sandbox::new();
+    let wrap_sha = write_package(
+        &wrap_dir,
+        "team",
+        &[
+            ("autopilot.toml", "version = 2\n", false),
+            ("workflows/empty.toml", "version = 1\nnodes = []\n", false),
+        ],
+    );
+    wrap_dir.write(
+        "autopilot.toml",
+        &format!(
+            "version = 2\n[packages]\nteam = {{ git = \"{alpha_url}\" }}\n[operations.\"call_team@1\"]\nkind = \"workflow\"\nworkflow = \"team.empty\"\n"
+        ),
+    );
+    wrap_dir.write(
+        "autopilot.lock",
+        &format!(
+            "format = 1\n[packages.team]\nsourceSha256 = \"{}\"\ncommit = \"{commit_a}\"\nsha256 = \"{wrap_sha}\"\n",
+            sha256_hex(alpha_url.as_bytes())
+        ),
+    );
+    wrap_dir.write(
+        "workflows/main.toml",
+        "version = 1\n[[nodes]]\nid = 'call'\nuses = 'call_team@1'\n",
+    );
+    let wrapped_plan = wrap_dir.cli(&["plan", "--workflow", "main"], 0);
+    assert_eq!(
+        wrapped_plan["data"]["packages"],
+        json!({"team": {"commit": commit_a, "sha256": wrap_sha}})
+    );
+    let wrapped_queue = wrap_dir.cli(&["add", "--workflow", "main", "--dry-run"], 0);
+    assert_eq!(
+        wrapped_queue["data"]["plan"]["packages"],
+        json!({"team": {"commit": commit_a, "sha256": wrap_sha}})
+    );
+
+    // Package named "git" defining "snapshot@1" collides with built-in "git.snapshot@1".
+    let collide_dir = Sandbox::new();
+    let git_pkg_toml =
+        "version = 2\n[operations.\"snapshot@1\"]\nkind = \"command\"\nargv = [\"/bin/true\"]\n";
+    let git_pkg_sha = write_package(
+        &collide_dir,
+        "git",
+        &[("autopilot.toml", git_pkg_toml, false)],
+    );
+    collide_dir.write(
+        "autopilot.toml",
+        &format!("version = 2\n[git]\nverify = [\"/bin/true\"]\n[packages]\ngit = {{ git = \"{alpha_url}\" }}\n"),
+    );
+    collide_dir.write(
+        "autopilot.lock",
+        &format!(
+            "format = 1\n[packages.git]\nsourceSha256 = \"{}\"\ncommit = \"{commit_a}\"\nsha256 = \"{git_pkg_sha}\"\n",
+            sha256_hex(alpha_url.as_bytes())
+        ),
+    );
+    let err = collide_dir.cli(&["get", "operations"], 2);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("built-in") && msg.contains("git"), "{msg}");
+
+    // Plain checks without packages or Git works cleanly.
+    let plain = Sandbox::new();
+    plain.copy("examples/checks");
+    assert_eq!(
+        plain.cli(&["plan", "--workflow", "checks"], 0)["data"].get("packages"),
+        None
+    );
+    assert_eq!(
+        plain.cli(&["sync"], 0)["data"],
+        json!({"changed": false, "packages": {}, "removed": []})
+    );
 }

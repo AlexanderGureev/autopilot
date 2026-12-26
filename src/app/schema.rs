@@ -103,10 +103,12 @@ pub(crate) fn result(command: &str) -> Option<Value> {
                 "properties":{
                     "direct":{"type":"boolean"},
                     "uses":{"type":"array","items":{"type":"string"},"uniqueItems":true},
-                    "nodes":generator.subschema_for::<super::Map<String>>()
+                    "nodes":generator.subschema_for::<super::Map<String>>(),
+                    "package":generator.subschema_for::<super::PackageBinding>()
                 }
             }
         }),
+        "sync" => json!(generator.subschema_for::<super::packages::SyncResult>()),
         "simulate" => json!({
             "type":"object","required":["plan","history","state"],
             "oneOf":[{"required":["waitingFor"]},{"required":["scenario","seed"]}],

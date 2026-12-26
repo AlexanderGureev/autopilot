@@ -45,6 +45,8 @@ data.uses перечисляет операции, вызывающие сам �
   ap get examples competitors
   ap get examples research
   ap get examples drawings
+Подключаемые Git-пакеты с графами и программами (ap sync)
+  ap get examples packages
 Вложенный автор, рецензии и экспорт
   ap get examples report
 Задача, параллельное ревью и доработка с локальными моками агентов

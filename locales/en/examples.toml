@@ -217,3 +217,25 @@ instructions = "For a preview save the files on a separate local Git branch, com
 [conditions]
 purpose = "A when condition, a guarded read of an output and the after order"
 instructions = "Save the files in a separate directory. TOML is enough for the plan. The run needs the programs probe and join-findings with the external protocol (ap get run --json) and check-project in PATH. They are not supplied. The condition on gate.text guards both A and the read of A.text in B. Node C waits for B through after without passing data."
+
+[packages]
+purpose = "Two local Git packages without models, ap sync and offline handoff"
+instructions = """
+Save all files with their paths in a clean directory. You need Git with user.name and user.email set, /usr/bin/env and Python 3. Make the scripts executable and create both local package repositories (research on main, format tagged v1.0.0).
+  chmod +x repos/research/bin/scan repos/format/bin/wrap consumer/bin/export
+  git -C repos/research init -b main && git -C repos/research add . && git -C repos/research commit -m v1
+  git -C repos/format init -b main && git -C repos/format add . && git -C repos/format commit -m v1 && git -C repos/format tag v1.0.0
+Add [packages] to consumer/autopilot.toml with research tracking HEAD (no rev) and format pinned to tag v1.0.0, then synchronize twice and inspect the catalogue.
+  printf '\n[packages]\nresearch = { git = "file://%s/repos/research" }\nformat = { git = "file://%s/repos/format", rev = "v1.0.0" }\n' "$PWD" "$PWD" >> consumer/autopilot.toml
+  (cd consumer && ap sync && ap sync && ap get workflows && ap get operations research.scan@1)
+Update repos/research/templates/header.txt, commit in repos/research and repeat ap sync in consumer to see research advance while format stays at v1.0.0.
+  printf 'Updated Research\n' > repos/research/templates/header.txt
+  git -C repos/research add templates/header.txt && git -C repos/research commit -m v2
+  (cd consumer && ap sync)
+Hand off consumer/autopilot.toml, consumer/workflows/, consumer/bin/, consumer/autopilot.lock and consumer/autopilot.vendor/{research,format} into a separate directory without repos/, then run both the package workflow and the composite workflow offline.
+  mkdir -p handoff/autopilot.vendor
+  cp consumer/autopilot.toml consumer/autopilot.lock handoff/
+  cp -R consumer/workflows consumer/bin handoff/
+  cp -R consumer/autopilot.vendor/research consumer/autopilot.vendor/format handoff/autopilot.vendor/
+  (cd handoff && ap run --workflow research.scan --input 'text=One two' && ap run --workflow brief --input 'text=One two')
+Use only trusted packages: package scripts run with your user permissions and relative argv[0] resolves inside the pinned package copy, while external tools from PATH or absolute paths are outside the package hash. Operation version scan@1 is the interface contract and may stay unchanged when the package commit and sha256 change. For reuse = true both programSha256 and the whole package sha256 must match; changing a template invalidates reuse, and steps without reuse (such as export@1) run every time."""

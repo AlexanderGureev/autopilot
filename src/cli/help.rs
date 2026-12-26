@@ -432,13 +432,24 @@ fn described<'a>(locale: &'a Locale, text: &'a Option<String>) -> Option<&'a str
 fn workflows(locale: &Locale, catalog: &Catalog, name: Option<&str>) -> Result<Value, Message> {
     let Some(name) = name else {
         return Ok(Value::Array(catalog.graphs.iter().map(|(name,g)|{
-            json!({"name":name,"description":g.source.description,"inputs":g.source.inputs,"version":g.source.version})
+            let mut item = json!({"name":name,"description":g.source.description,"inputs":g.source.inputs,"version":g.source.version});
+            if let Some(pkg) = &g.package {
+                item["package"] = json!(pkg);
+            }
+            item
         }).collect()));
     };
 
     let g = catalog.workflow(name)?;
     let mut entry = json!({"name":name,"version":g.source.version,"inputs":g.contract.inputs,"outputs":g.contract.outputs,
         "permissions":tr!(locale, "The plan starts no executors. Before a run check the actions, resources and program permissions in the plan.")});
+
+    if let Some(pkg) = &g.package {
+        entry["package"] = json!(crate::app::PackageBinding::new(
+            pkg.clone(),
+            &catalog.packages[pkg]
+        ));
+    }
 
     if let Some(desc) = described(locale, &g.source.description) {
         entry["description"] = json!(desc);
@@ -627,6 +638,9 @@ fn operations(
             if def.operation.reusable() {
                 item["reuse"] = json!(true);
             }
+            if let Some(pkg) = &def.package {
+                item["package"] = json!(pkg);
+            }
             item
         }).collect()));
     };
@@ -636,6 +650,13 @@ fn operations(
     })?;
     let mut entry = json!({"uses":uses,"kind":kind(&def.operation),"inputs":def.contract.inputs,
         "outputs":def.contract.outputs,"example":node(locale,uses,&def.contract.inputs)});
+
+    if let Some(pkg) = &def.package {
+        entry["package"] = json!(crate::app::PackageBinding::new(
+            pkg.clone(),
+            &catalog.packages[pkg]
+        ));
+    }
 
     if let Some(desc) = described(locale, &def.description) {
         entry["description"] = json!(desc);

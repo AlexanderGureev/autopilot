@@ -537,7 +537,17 @@ impl Plan {
         store: &Path,
         references: Map<String>,
     ) -> Result<(), String> {
+        for (name, pkg) in &self.packages {
+            if !super::is_commit_oid(&pkg.commit) || !super::receipt::is_digest(&pkg.sha256) {
+                return Err(format!("package {name}: invalid commit or package digest"));
+            }
+        }
         for (name, definition) in &self.definitions {
+            if let Some(pkg) = &definition.package
+                && !self.packages.contains_key(pkg)
+            {
+                return Err(format!("{name}: missing package metadata for {pkg}"));
+            }
             if definition.operation.reusable()
                 && !definition
                     .operation

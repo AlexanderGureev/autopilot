@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+req = json.load(sys.stdin)
+text = req["inputs"]["text"]
+header = (Path(__file__).resolve().parent.parent / "templates" / "header.txt").read_text(encoding="utf-8").strip()
+count = len(text.split())
+print(json.dumps({
+    "status": "completed",
+    "message": "ok",
+    "outputs": {"summary": f"{header} ({count} words): {text}"},
+}))

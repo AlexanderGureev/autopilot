@@ -226,6 +226,25 @@ The newest successful run of the same build in this project supplies the last ma
 
 In `events` and `inspect --attempt`, `diagnostics.reuse.reason` explains the outcome. A confirmed start gives `decision = executed`. A transfer gives `decision = reused` and the immediate source's `runId` and `attemptId`. A reservation, an uncertain start or an interrupted copy has no decision. A preview predicts no hits and simulation answers do not consult history.
 
+### Git packages
+
+Any ordinary Autopilot project can be connected as a trusted package from a Git repository (`https://` or `file://`, without embedded credentials, query parameters or fragments). Declare sources in `[packages]` of `autopilot.toml` and run `ap sync`.
+
+```toml
+[packages]
+research = { git = "https://git.example.org/team/research.git" }
+format = { git = "file:///srv/git/format", rev = "v1.0.0" }
+```
+
+- Without `rev`, every explicit `ap sync` resolves the source `HEAD`. Between syncs the project uses the pinned commit from `autopilot.lock`.
+- With `rev`, pass a full lowercase commit SHA, a tag (`v1.0.0` or `refs/tags/v1.0.0`), or a branch (`refs/heads/main`). A short name always means a tag pointing to a commit. Explicit branches track their current tip on every `ap sync`; unchanged commits and tags reuse an intact local copy offline.
+- `ap sync` materializes verified files into `autopilot.vendor/<name>/` and writes `autopilot.lock` (format 1) with `sourceSha256`, `commit`, package `sha256` and optional `rev`. Symlinks, submodules, `.git` entries, local edits, unmanaged directories and nested `[packages]` are refused before publication. `vendor/` is untouched.
+- Only operations and workflows are imported (`research.scan@1`, `research.scan`). Package settings (`execution`, `sources`, `resources`, `git`, `notifications`, `milestones`) are not activated; required consumer resources and built-in workflows (such as `git-delivery`) must be configured in the consumer project.
+- Relative `argv[0]` values with a path separator (such as `./bin/scan`) resolve from the pinned copy of the package, while working directory, inputs and `artifactDir` belong to the consumer job. PATH commands and absolute paths remain outside the package hash.
+- Direct runs pin used packages and open queues pin the whole catalogue into run materials on first write. Updating or removing `autopilot.vendor/`, `autopilot.lock` or the upstream repo does not alter an already opened run.
+- For `reuse = true` on a package `external` operation, both `programSha256` and the whole package `sha256` must match; editing a sibling template invalidates reuse even when `scan@1` and `argv[0]` are unchanged.
+- To hand off a project offline, share `autopilot.toml`, local `workflows/`, needed local programs, `autopilot.lock` and the managed subdirectories of `autopilot.vendor/`. See `ap get examples packages` for a full reproducible example on two local repositories.
+
 ### Agents and required checks
 
 In [report](../examples/article/workflows/report.toml) two agents pass notes to a [nested author](../examples/article/workflows/submission.toml). Two reviewers check the same version. Then the owner permits the export.

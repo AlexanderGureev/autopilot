@@ -146,6 +146,8 @@ pub(crate) struct Node {
     pub waits: Vec<WaitReason>,
     pub current_turn: Option<Turn<Output>>,
     pub operation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<super::PackageBinding>,
     pub planned: Step,
     pub executor: Executor,
     pub request_id: Option<String>,
@@ -216,6 +218,8 @@ pub(crate) struct Response {
 pub(crate) struct AttemptView {
     #[serde(flatten)]
     pub address: Address,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<super::PackageBinding>,
     pub executor: Executor,
     pub duration_ms: Observed<u64>,
     pub workflow: String,
@@ -420,6 +424,18 @@ impl Session {
         for id in &ids {
             let step = &self.plan.nodes[id];
             let attempts = by_node.remove(id).unwrap_or_default();
+            let package = attempts
+                .last()
+                .and_then(|a| {
+                    let name = a.action.assignment.package.as_ref()?;
+                    let info = a.plan.packages.get(name)?;
+                    Some(super::PackageBinding::new(name.clone(), info))
+                })
+                .or_else(|| {
+                    let name = self.plan.definitions.get(&step.uses)?.package.as_ref()?;
+                    let info = self.plan.packages.get(name)?;
+                    Some(super::PackageBinding::new(name.clone(), info))
+                });
             let mut info = Node {
                 attempt_ids: attempts
                     .iter()
@@ -429,6 +445,7 @@ impl Session {
                 waits: waits.get(id).cloned().unwrap_or_default(),
                 current_turn: self.state.turn(id).map(compact_turn),
                 operation: step.uses.clone(),
+                package,
                 planned: step.clone(),
                 executor: attempts.last().map_or_else(
                     || Executor::Operation(self.plan.assignment(id, None).operation),
@@ -724,8 +741,13 @@ impl Session {
             .iter()
             .find(|p| current && p.progress.node_id.as_ref() == Some(node))
             .or_else(|| attention.first());
+        let package = action.assignment.package.as_ref().and_then(|name| {
+            let info = plan.packages.get(name)?;
+            Some(super::PackageBinding::new(name.clone(), info))
+        });
         AttemptView {
             address: a.address(live, now),
+            package,
             executor: a.executor(),
             duration_ms: a.elapsed(live, now),
             workflow: workflow.clone(),

@@ -1222,6 +1222,20 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
                     issued(locale, n.attempt_ids.len())
                 )
                 .unwrap();
+                if let Some(pkg) = &n.package {
+                    write!(
+                        text,
+                        "\n{}",
+                        package_line(
+                            locale,
+                            &pkg.name,
+                            &pkg.commit,
+                            &pkg.sha256,
+                            pkg.rev.as_deref()
+                        )
+                    )
+                    .unwrap();
+                }
                 if let Some(last) = n.attempt_ids.last() {
                     let attempts = n.attempt_ids.join(", ");
                     write!(
@@ -1288,7 +1302,7 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
                 writeln!(text, "{}", candidate(locale, v, usize::MAX, true)).unwrap();
             }
             macro_rules! fields {($($key:literal=>$v:expr),*)=>{$(if let Some(v)=&$v{writeln!(text,"{}  {}",$key,serde_json::json!(v)).unwrap();})*};}
-            fields!("reuse"=>d.diagnostics.as_ref().and_then(|v| v.facts.reuse.as_ref()));
+            fields!("package"=>d.package,"reuse"=>d.diagnostics.as_ref().and_then(|v| v.facts.reuse.as_ref()));
             fields!("workflow"=>Some(&d.workflow),"generation"=>a.generation,"operation"=>Some(&a.operation),"phase"=>a.phase,"site"=>a.site,"timeoutMs"=>a.timeout_ms,"stopReason"=>a.stop_reason,"programStart"=>a.program_start,"groupStopped"=>a.group_stopped,"resultKnown"=>a.result_known,"requestedSession"=>d.requested_session,"requestedOutputs"=>Some(&d.requested_outputs),"issuedAt"=>Some(a.issued_at),"reason"=>Some(&d.reason),"retry"=>d.retry,"retryCause"=>d.retry_cause,"retryBlock"=>d.retry_block,"previousAttemptId"=>d.previous_attempt_id,"previousOutcome"=>d.previous_outcome,"previousDecision"=>d.previous_decision,"response"=>d.response,"needs"=>Some(&d.needs),"resources"=>Some(&d.resources),"inputs"=>Some(&d.inputs),"turn"=>Some(&d.turn),"recovery"=>d.recovery,"problem"=>d.problem,"recordedAt"=>d.recorded_at,"nextAttemptId"=>d.next_attempt_id);
             if let Executor::Operation(Operation::Agent { task, .. }) = &d.executor {
                 writeln!(text, "{}", serde_json::json!(task)).unwrap();
@@ -1450,6 +1464,26 @@ pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
         write!(text, "  {}", locale.text(notice)).unwrap();
     }
     safe(&text)
+}
+
+pub(super) fn package_line(
+    locale: &Locale,
+    name: &str,
+    commit: &str,
+    sha256: &str,
+    rev: Option<&str>,
+) -> String {
+    let mut line = tr!(
+        locale,
+        "Package {name}  ·  commit {commit}  ·  SHA-256 {sha256}",
+        name,
+        commit,
+        sha256
+    );
+    if let Some(rev) = rev {
+        write!(line, "  ·  rev {rev}").unwrap();
+    }
+    line
 }
 
 pub(super) fn command_line(argv: &[String]) -> String {

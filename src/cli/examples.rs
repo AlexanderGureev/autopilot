@@ -209,6 +209,22 @@ const EXAMPLES: &[Example] = &[
         "workflows/review.toml",
         "workflows/pair.toml",
     ),
+    example!(
+        "packages",
+        "examples/packages",
+        "ap sync",
+        "repos/research/autopilot.toml",
+        "repos/research/bin/scan",
+        "repos/research/templates/header.txt",
+        "repos/research/workflows/scan.toml",
+        "repos/format/autopilot.toml",
+        "repos/format/bin/wrap",
+        "repos/format/templates/frame.txt",
+        "repos/format/workflows/wrap.toml",
+        "consumer/autopilot.toml",
+        "consumer/bin/export",
+        "consumer/workflows/brief.toml",
+    ),
 ];
 
 pub(super) fn examples(

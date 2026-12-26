@@ -45,6 +45,8 @@ Conditions, files, dynamic lists, approval of a report and replacement of a dama
   ap get examples competitors
   ap get examples research
   ap get examples drawings
+Connectable Git packages with workflows and programs (ap sync)
+  ap get examples packages
 A nested author, reviews and an export
   ap get examples report
 A task, parallel reviews and a repair with local mock agents

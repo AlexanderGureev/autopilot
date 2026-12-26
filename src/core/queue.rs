@@ -194,9 +194,9 @@ impl Queue {
             } => {
                 let graph = catalog.workflow(&workflow).map_err(Rejection::Request)?;
                 let id = self.push(workflow.clone(), None, after);
-                let bound = graph.bind(&id, &input).map_err(|e| {
-                    Rejection::Request(format!("workflows/{workflow}.toml: {e}").into())
-                })?;
+                let bound = graph
+                    .bind(&id, &input)
+                    .map_err(|e| Rejection::Request(format!("{}: {e}", graph.file).into()))?;
                 self.jobs.last_mut().unwrap().inputs = bound.keys().cloned().collect();
                 values.insert(id, bound);
             }
@@ -563,6 +563,7 @@ impl Plan {
             execution: catalog.execution.clone(),
             notifications: catalog.notifications.clone(),
             resources: cfg.resources.clone(),
+            packages: Map::new(),
             definitions: Map::new(),
             nodes: Map::new(),
             reviews: Map::new(),
@@ -770,6 +771,12 @@ impl Plan {
             return Err(format!("{id}: {} cannot use reuse in a Git queue", step.uses).into());
         }
         (catalog.configure)(catalog, self, &mut q)?;
+        for def in self.definitions.values() {
+            if let Some(pkg) = &def.package {
+                self.packages
+                    .insert(pkg.clone(), catalog.packages[pkg].clone());
+            }
+        }
         for (id, audit) in &q.audits {
             // Any member can be the first or last accepted in the group.
             let base = self.nodes.get_mut(&format!("{id}/@base")).unwrap();
@@ -844,6 +851,7 @@ impl Plan {
         self.definitions.insert(
             uses.clone(),
             Definition {
+                package: graph.package.clone(),
                 role: None,
                 description: graph.source.description.clone(),
                 operation: Operation::Workflow {

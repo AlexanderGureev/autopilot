@@ -1,0 +1,8 @@
+version = 2
+
+[operations."export@1"]
+kind = "external"
+description = "Save the formatted report to an artifact file"
+argv = ["./bin/export"]
+inputs.report = { type = "string" }
+outputs.file = { type = "string", format = "artifact" }

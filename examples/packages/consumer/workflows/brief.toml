@@ -1,0 +1,22 @@
+version = 1
+description = "Compose research.scan@1, format.wrap@1 and local export@1"
+inputs = ["text"]
+
+[[nodes]]
+id = "scan"
+uses = "research.scan@1"
+inputs.text = { from = "input.text" }
+
+[[nodes]]
+id = "wrap"
+uses = "format.wrap@1"
+inputs.body = { from = "scan.summary" }
+
+[[nodes]]
+id = "export"
+uses = "export@1"
+inputs.report = { from = "wrap.report" }
+
+[outputs]
+report = { from = "wrap.report" }
+file = { from = "export.file" }

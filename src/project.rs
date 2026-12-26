@@ -41,33 +41,38 @@ pub(crate) fn queue_workspace() -> Result<QueueWorkspace, Error> {
         .queue_workspace)
 }
 
-pub(crate) fn sources() -> Result<Sources, Error> {
+pub(crate) fn raw_sources() -> Result<(String, Map<String>), Error> {
     let project = read(Path::new("autopilot.toml"))?;
     let mut workflows = Map::new();
 
     let entries = match fs::read_dir("workflows") {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(Sources { project, workflows });
-        }
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(Error::Io(format!("workflows: {e}").into())),
     };
 
-    for entry in entries {
-        let path = entry
-            .map_err(|e| Error::Io(format!("workflows: {e}").into()))?
-            .path();
+    if let Some(entries) = entries {
+        for entry in entries {
+            let path = entry
+                .map_err(|e| Error::Io(format!("workflows: {e}").into()))?
+                .path();
 
-        if path.extension().is_some_and(|ext| ext == "toml") {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| Error::project("expected UTF-8 workflow name".into()))?;
-            workflows.insert(name.into(), read(&path)?);
+            if path.extension().is_some_and(|ext| ext == "toml") {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| Error::project("expected UTF-8 workflow name".into()))?;
+                workflows.insert(name.into(), read(&path)?);
+            }
         }
     }
 
-    Ok(Sources { project, workflows })
+    Ok((project, workflows))
+}
+
+pub(crate) fn sources() -> Result<Sources, Error> {
+    let (project, workflows) = raw_sources()?;
+    crate::app::packages::load_project_sources(Path::new("."), project, workflows)
 }
 
 // Git pathspecs compare the stored spelling even on case-insensitive volumes.

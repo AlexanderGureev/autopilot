@@ -785,6 +785,145 @@ def standard_directories():
         env.pop("XDG_STATE_HOME", None)
 
 
+def package_reuse():
+    """Distinguish exact reuse, template-only edit, sibling package update and mandatory export."""
+    project_for("package-reuse")
+    git_env = dict(
+        env,
+        GIT_AUTHOR_NAME="Test",
+        GIT_AUTHOR_EMAIL="test@example.invalid",
+        GIT_COMMITTER_NAME="Test",
+        GIT_COMMITTER_EMAIL="test@example.invalid",
+    )
+
+    def git_in(repo, *args):
+        subprocess.run(["/usr/bin/git", *args], cwd=repo, env=git_env, check=True, capture_output=True)
+
+    trace = home / "pkg-reuse-trace"
+    alpha = base / "pkg-alpha"
+    (alpha / "bin").mkdir(parents=True)
+    (alpha / "templates").mkdir()
+    (alpha / "templates/prefix.txt").write_text("P1:")
+    prep = alpha / "bin/prepare"
+    prep.write_text(f"""#!/usr/bin/perl
+use JSON::PP;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+local $/;
+my $req = decode_json(<STDIN>);
+open my $tr, ">>", {str(trace)!r} or die $!;
+print $tr "called\\n";
+close $tr;
+my $root = dirname(dirname(abs_path($0)));
+open my $tf, "<", "$root/templates/prefix.txt" or die $!;
+my $prefix = <$tf>;
+close $tf;
+open my $in, "<", $req->{{inputs}}{{document}} or die $!;
+my $body = <$in>;
+close $in;
+open my $out, ">", "$req->{{artifactDir}}/ready.txt" or die $!;
+print $out $prefix . $body;
+close $out;
+print encode_json({{status => "completed", message => "ok", outputs => {{ready => "ready.txt"}}}});
+""")
+    prep.chmod(0o755)
+    (alpha / "autopilot.toml").write_text("""version = 2
+[operations."prepare@1"]
+kind = "external"
+reuse = true
+argv = ["./bin/prepare"]
+inputs.document = { type = "string", format = "artifact" }
+outputs.ready = { type = "string", format = "artifact" }
+""")
+    git_in(alpha, "init", "-q", "-b", "main")
+    git_in(alpha, "add", ".")
+    git_in(alpha, "commit", "-qm", "alpha v1")
+
+    beta = base / "pkg-beta"
+    beta.mkdir()
+    (beta / "autopilot.toml").write_text("""version = 2
+[operations."noop@1"]
+kind = "command"
+argv = ["/bin/echo", "v1"]
+""")
+    git_in(beta, "init", "-q", "-b", "main")
+    git_in(beta, "add", ".")
+    git_in(beta, "commit", "-qm", "beta v1")
+
+    (project / "inbox/sample.txt").write_text("hello")
+    (project / "autopilot.toml").write_text(f"""version = 2
+[packages]
+alpha = {{ git = "file://{alpha}" }}
+beta = {{ git = "file://{beta}" }}
+[operations."export@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "-MJSON::PP", "-e", '''
+local $/;
+my $req = decode_json(<STDIN>);
+open my $in, "<", $req->{{inputs}}{{ready}} or die $!;
+my $data = <$in>;
+close $in;
+open my $out, ">>", "outbox" or die $!;
+print $out $data . "\\n";
+close $out;
+print encode_json({{status => "completed", message => "exported", outputs => {{}}}});
+''']
+inputs.ready = {{ type = "string", format = "artifact" }}
+""")
+    (project / "workflows/send.toml").write_text("""version = 1
+inputs = ["document"]
+[[nodes]]
+id = "prep"
+uses = "alpha.prepare@1"
+inputs.document = { from = "input.document" }
+[[nodes]]
+id = "send"
+uses = "export@1"
+inputs.ready = { from = "prep.ready" }
+""")
+    ap("sync")
+    args = ("run", "--workflow", "send", "--input", "document=inbox/sample.txt")
+
+    # 1) Initial run computes alpha.prepare@1 and exports.
+    r1 = ap(*args)["runId"]
+    assert trace.read_text().splitlines() == ["called"]
+    assert (project / "outbox").read_text().splitlines() == ["P1:hello"]
+
+    # 2) Exact repeat reuses alpha.prepare@1, still runs export@1.
+    r2 = ap(*args)["runId"]
+    assert trace.read_text().splitlines() == ["called"]
+    step2 = ap("inspect", "--run", r2, "--attempt", "1:prep:1")["data"]
+    assert step2["diagnostics"]["reuse"]["decision"] == "reused"
+    assert step2["diagnostics"]["reuse"]["runId"] == r1
+    assert (project / "outbox").read_text().splitlines() == ["P1:hello", "P1:hello"]
+
+    # 3) Updating only unrelated sibling package beta does NOT invalidate alpha.prepare@1 reuse!
+    (beta / "autopilot.toml").write_text("""version = 2
+[operations."noop@1"]
+kind = "command"
+argv = ["/bin/echo", "v2"]
+""")
+    git_in(beta, "add", ".")
+    git_in(beta, "commit", "-qm", "beta v2")
+    assert ap("sync")["data"]["changed"] is True
+    r3 = ap(*args)["runId"]
+    assert trace.read_text().splitlines() == ["called"]
+    step3 = ap("inspect", "--run", r3, "--attempt", "1:prep:1")["data"]
+    assert step3["diagnostics"]["reuse"]["decision"] == "reused"
+    assert (project / "outbox").read_text().splitlines() == ["P1:hello", "P1:hello", "P1:hello"]
+
+    # 4) Updating ONLY sibling template in alpha (program unchanged!) invalidates reuse and recomputes!
+    (alpha / "templates/prefix.txt").write_text("P2:")
+    git_in(alpha, "add", ".")
+    git_in(alpha, "commit", "-qm", "alpha template v2")
+    assert ap("sync")["data"]["changed"] is True
+    r4 = ap(*args)["runId"]
+    assert trace.read_text().splitlines() == ["called", "called"]
+    step4 = ap("inspect", "--run", r4, "--attempt", "1:prep:1")["data"]
+    assert step4["diagnostics"]["reuse"]["decision"] == "executed"
+    assert (project / "outbox").read_text().splitlines() == ["P1:hello", "P1:hello", "P1:hello", "P2:hello"]
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp).resolve()
     home = base / "home"
@@ -804,6 +943,7 @@ with tempfile.TemporaryDirectory() as tmp:
         failed_document(mode)
     montage(False)
     montage(True)
+    package_reuse()
     file_list()
     dynamic_list()
     binary_documents()

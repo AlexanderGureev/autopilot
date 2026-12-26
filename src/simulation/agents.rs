@@ -3387,8 +3387,165 @@ file={from="merge.file"}
     Ok(())
 }
 
+fn package_material() -> Result<(), Message> {
+    use crate::app::{Operation, PackageSources, ProgramStart, Sources};
+
+    let build_plan =
+        |pkg_sha: &str, pkg_rev: Option<&str>, other_sha: &str| -> Result<Plan, Message> {
+            let sources = Sources {
+                project: "version = 2\n".into(),
+                workflows: Map::from([(
+                    "main".into(),
+                    r#"version = 1
+inputs = ["text"]
+[[nodes]]
+id = "prep"
+uses = "pkg.prepare@1"
+inputs.text = { from = "input.text" }
+[[nodes]]
+id = "send"
+uses = "other.emit@1"
+inputs.text = { from = "prep.out" }
+[outputs]
+done = { from = "send.out" }
+"#
+                    .into(),
+                )]),
+                packages: Map::from([
+                    (
+                        "pkg".into(),
+                        PackageSources {
+                            source_sha256: "a".repeat(64),
+                            commit: "1".repeat(40),
+                            sha256: pkg_sha.into(),
+                            rev: pkg_rev.map(str::to_owned),
+                            project: r#"version = 2
+[operations."prepare@1"]
+kind = "external"
+reuse = true
+argv = ["./bin/prepare"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+"#
+                            .into(),
+                            workflows: Map::new(),
+                        },
+                    ),
+                    (
+                        "other".into(),
+                        PackageSources {
+                            source_sha256: "b".repeat(64),
+                            commit: "2".repeat(40),
+                            sha256: other_sha.into(),
+                            rev: Some("v1.0.0".into()),
+                            project: r#"version = 2
+[operations."emit@1"]
+kind = "external"
+argv = ["./bin/emit"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+"#
+                            .into(),
+                            workflows: Map::new(),
+                        },
+                    ),
+                ]),
+            };
+            let catalog = Catalog::read_sources(&sources)?;
+            let mut plan = catalog.plan("/simulation".into(), "main", &["text=hello".into()])?;
+            if let Operation::External { program_sha256, .. } =
+                &mut plan.definitions.get_mut("pkg.prepare@1").unwrap().operation
+            {
+                *program_sha256 = Some("f".repeat(64));
+            }
+            Ok(plan)
+        };
+
+    let sha_v1 = "c".repeat(64);
+    let sha_v2 = "d".repeat(64);
+    let other_v1 = "e".repeat(64);
+    let other_v2 = "9".repeat(64);
+
+    let plan_v1 = build_plan(&sha_v1, None, &other_v1)?;
+    let mut original = Session::new(plan_v1.clone());
+    send(
+        &mut original,
+        Event::Begin {
+            run_id: "pkg-prev".into(),
+        },
+    )?;
+    let prep = action(&original, "prep")?.clone();
+    require!(
+        prep.assignment.package.as_deref() == Some("pkg")
+            && prep.assignment.package_sha256.as_deref() == Some(sha_v1.as_str())
+    );
+    send(
+        &mut original,
+        Event::Finished {
+            attempt_id: prep.attempt_id.clone(),
+            outcome: Outcome::Completed {
+                message: "ok".into(),
+                outputs: Map::from([("out".into(), json!("ready"))]),
+            },
+            diagnostics: Diagnostics {
+                program_start: Some(ProgramStart::Confirmed),
+                ..super::stopped()
+            },
+        },
+    )?;
+    let emit = action(&original, "send")?.clone();
+    // Non-reusable package operation still pins its package identity in Assignment.
+    require!(
+        emit.assignment.package.as_deref() == Some("other")
+            && emit.assignment.package_sha256.as_deref() == Some(other_v1.as_str())
+            && !emit.can_reuse()
+    );
+    send(
+        &mut original,
+        Event::Finished {
+            attempt_id: emit.attempt_id.clone(),
+            outcome: Outcome::Completed {
+                message: "sent".into(),
+                outputs: Map::from([("out".into(), json!("done"))]),
+            },
+            diagnostics: Diagnostics {
+                program_start: Some(ProgramStart::Confirmed),
+                ..super::stopped()
+            },
+        },
+    )?;
+    restart(&mut original)?;
+
+    let attempt = original.attempt(&prep.attempt_id)?;
+    let view = json!(original.inspect_attempt(&attempt, "pkg-prev", false, original.time()));
+    require!(view["package"] == json!({"name": "pkg", "commit": "1".repeat(40), "sha256": sha_v1}));
+
+    // Same package digest with updated sibling package and added rev -> reuse matches.
+    let same_pkg = build_plan(&sha_v1, Some("v1.0.0"), &other_v2)?;
+    let mut next_same = reserved(same_pkg)?;
+    let req_same = action(&next_same, "prep")?;
+    let contract = &original.plan.definitions["pkg.prepare@1"].contract;
+    let (_, transferred) = original
+        .matching("pkg-prev", contract, req_same)
+        .ok_or("expected package reuse match")?;
+    send(&mut next_same, transferred)?;
+    restart(&mut next_same)?;
+
+    // Changed package digest with identical programSha256 and inputs -> reuse MUST NOT match.
+    let changed_pkg = build_plan(&sha_v2, None, &other_v1)?;
+    let next_changed = reserved(changed_pkg)?;
+    let req_changed = action(&next_changed, "prep")?;
+    require!(
+        original
+            .matching("pkg-prev", contract, req_changed)
+            .is_none()
+    );
+    Ok(())
+}
+
 pub(super) fn material(seed: u64) -> Result<Session, Message> {
     transferred_material()?;
+    package_material()?;
     ordered_materials()?;
     let mut s = Session::new(plan(2, 1)?);
     send(&mut s, Event::Begin { run_id: "r".into() })?;

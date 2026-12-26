@@ -1,0 +1,9 @@
+version = 2
+
+[operations."scan@1"]
+kind = "external"
+reuse = true
+description = "Count words using the package header template"
+argv = ["./bin/scan"]
+inputs.text = { type = "string", minLength = 1 }
+outputs.summary = { type = "string" }

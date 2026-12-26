@@ -57,13 +57,13 @@ CLI/TUI             → locale → message
 | --- | --- | --- |
 | Interfaces | Arguments, keys, confirmations, output | `cli.rs`, `cli/commands.rs`, `cli/watch.rs` |
 | Messages and language | Text for people in English, its wording in another language | `message.rs`, `locale.rs`, `cli/manual.rs`, `../locales/` |
-| Application | The address of a run, the driver process, commands, reading | `app/control.rs`, `app/runs.rs`, `app/reading.rs` |
+| Application | The address of a run, the driver process, commands, packages, reading | `app/control.rs`, `app/runs.rs`, `app/packages.rs`, `app/reading.rs` |
 | Sources | Files, headers of specs, replies of programs, bindings and the batch of changes | `project/files.rs`, `project/external.rs`, `app/specs.rs`, `app/sources.rs`, `app/queue.rs` |
 | Compiler | Expansion, ports, cycles, the full plan of the queue | `core/compiler.rs`, `core/ports.rs`, `core/queue.rs` |
 | Scheduler | Ready steps and reasons for waiting | `core/scheduler.rs` |
 | Engine | All transitions, reservations, attempts and questions | `core/engine.rs`, `core/engine/` |
 | Development process | The catalogue, the delivery chain and the proposal of the next action | `development.rs`, `development/`, `contract.rs` |
-| Runtime | Actions, processes, worktrees, materials and receipts | `app/work.rs`, `process.rs`, `git.rs`, `app/materials.rs`, `app/reuse.rs`, `app/receipt.rs` |
+| Runtime | Actions, processes, worktrees, package fetch, materials and receipts | `app/work.rs`, `process.rs`, `git.rs`, `git/packages.rs`, `app/materials.rs`, `app/reuse.rs`, `app/receipt.rs` |
 | Storage | Atomic writes, versions and integrity | `storage.rs`, `storage/` |
 | Views | The summary, attempts, deliveries, reply schemas | `app/view.rs`, `app/inspection.rs`, `app/delivery.rs`, `app/schema.rs` |
 
@@ -143,6 +143,8 @@ For a stopped run, the application offers a combined decision only for the last 
 When the child takes over, it opens the driver's screen and creates a separate OS session before the executors start. On `q` it restores the terminal, disconnects the standard streams and passes the ID to the starting process through a private pipe. The shell gets control back. The driver keeps its right to drive and handles answers from other clients without starting steps again.
 
 **Storage** checks the SHA-256 hashes of required graph artifacts before it locks SQLite. The whole shared database is checked only for a decision about all runs: a new run, a control command, a removal and the collection of builds. The application waits for a program or a person outside the transaction.
+
+**Packages.** `project.rs` and `app/packages.rs` verify declared `[packages]` locally against `autopilot.lock` and `autopilot.vendor/` without Git or network access and strip raw `git` URLs from `Sources` before planning or saving a queue. Only explicit `ap sync` invokes `git/packages.rs` through a guarded process group (`process/capture.rs`) with a 120-second per-package limit, checks the whole unified catalog, and publishes atomically under `.sync.lock` and `.sync.journal`. On first write Storage copies verified packages into `<run>/packages/` (used packages for direct runs, the whole catalog for queues); the runtime checks package integrity before admission, before spawn, on completion, on reconciliation and during reuse transfers, and resolves package-relative `argv[0]` inside that pinned copy. Core receives only verified sources and package digests with no filesystem, network or Git access.
 
 **Notifications** are sent by the client that wrote the event. Sending begins after the commit. A delivery receipt does not change the result of the graph.
 

@@ -816,7 +816,7 @@ impl Host for Client<'_> {
 
     fn catalog(&self) -> Result<Catalog, Error> {
         let source = self.sources()?;
-        Catalog::read(&source.project, &source.workflows).map_err(Error::Project)
+        Catalog::read_sources(&source).map_err(Error::Project)
     }
 
     fn queue_workspace(&self) -> Result<crate::app::QueueWorkspace, Error> {
