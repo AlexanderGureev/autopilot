@@ -1,4 +1,5 @@
 """Process, TTY and SQLite invariants that the virtual runtime cannot observe."""
+import errno
 import fcntl
 import hashlib
 import json
@@ -749,9 +750,13 @@ print encode_json({status=>"completed", message=>"saved", outputs=>{file=>"resul
     def stopped():
         try:
             os.killpg(group, 0)
-            return False
         except ProcessLookupError:
             return True
+        except PermissionError as error:
+            # macOS can report EPERM until the last zombie is reaped.
+            if sys.platform != "darwin" or error.errno != errno.EPERM:
+                raise
+        return False
 
     wait(stopped)
     run(path, "resume", "--run", rid, code=3)

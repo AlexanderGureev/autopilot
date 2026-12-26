@@ -516,6 +516,7 @@ with tempfile.TemporaryDirectory() as tmp:
     packages_example()
     if installed_home:
         unpack("generate")
+        unpack("analyze")
         assert not list(base.glob("home-*/.local"))
         print("Installed routes OK (Git result, accept-criteria, approved report, SVG and PDF artifacts)")
     else:

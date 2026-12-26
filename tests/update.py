@@ -307,13 +307,14 @@ fi
     assert not (xdg_home / ".local/share/autopilot").exists()
     assert not (xdg_home / ".local/state/autopilot").exists()
     assert not (real_state / "autopilot").exists()
-    # Update before the first run in the XDG kit.
-    pre_next = "998.0.1-nightly.1" if "-nightly." in origin else "998.0.1"
+    # Advance the stable patch or the nightly run number within the same channel.
+    prefix, number = origin.rsplit(".", 1)
+    pre_next = f"{prefix}.{int(number) + 1}"
     site.publish(None, pre_next, storage=8)
     upd, _ = check(subprocess.Popen([xdg_ap, "update", "--json"], env=xdg_env, cwd=root,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE))
     assert upd["data"] == dict(channel="nightly" if "-nightly." in pre_next else "stable",
-                               previousVersion=origin, version=pre_next, changed=True)
+                               previousVersion=origin, version=pre_next, changed=True), upd
     assert not (real_state / "autopilot").exists()
     assert len(list((real_data / "autopilot/versions").iterdir())) == 1
     # Reinstall origin in the XDG kit and verify CLI writes to the exact same XDG state path.
