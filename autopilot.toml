@@ -16,6 +16,21 @@ inputs.spec = { from = "path" }
 verify = ["./tools/verify"]
 maxRepairs = 2
 
+[integration]
+resolve = "project.resolve@1"
+
+[operations."project.resolve@1"]
+kind = "agent"
+executor = "agy"
+args = ["--dangerously-skip-permissions"]
+model = "gemini-4-neon"
+effort = "xhigh"
+instruction = """
+Resolve merge conflicts and integration check failures in request.workspace.
+Preserve the intent of both changes and keep all required checks in place.
+Leave the index and HEAD unchanged. Ask the owner if the changes require a decision.
+"""
+
 [operations."project.implement@1"]
 kind = "agent"
 description = "Run $impl with independent subagent review and hand over the checked spec and log"
