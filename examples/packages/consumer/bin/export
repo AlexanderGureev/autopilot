@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+req = json.load(sys.stdin)
+out = Path(req["artifactDir"]) / "report.txt"
+out.write_text(req["inputs"]["report"], encoding="utf-8")
+print(json.dumps({
+    "status": "completed",
+    "message": "ok",
+    "outputs": {"file": "report.txt"},
+}))

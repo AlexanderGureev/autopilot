@@ -3,7 +3,10 @@ use std::fmt::Write;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use super::{command_line, observation::single_line};
+use super::{
+    command_line,
+    observation::{package_line, single_line},
+};
 use crate::app::{AgentTask, Condition, Map, Names, Operation, Phase, Plan, Queue, Resolved};
 use crate::locale::{Locale, tr};
 
@@ -244,6 +247,20 @@ fn header(locale: &Locale, plan: &Plan) -> String {
         );
         writeln!(text, "{line}").unwrap();
     }
+    for (name, info) in &plan.packages {
+        writeln!(
+            text,
+            "{}",
+            package_line(
+                locale,
+                name,
+                &info.commit,
+                &info.sha256,
+                info.rev.as_deref()
+            )
+        )
+        .unwrap();
+    }
     if let Some(q) = &plan.queue {
         if let Some(target) = &q.target {
             let base = tr!(locale, "Source base  {base}", base = &target.base);
@@ -363,6 +380,14 @@ pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
 pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, String)> {
     let step = &plan.nodes[id];
     let mut lines = Vec::new();
+    if let Some(pkg) = &plan.definitions[&step.uses].package
+        && let Some(info) = plan.packages.get(pkg)
+    {
+        lines.push((
+            tr!(locale, "Package"),
+            package_line(locale, pkg, &info.commit, &info.sha256, info.rev.as_deref()),
+        ));
+    }
     if step.foreach.is_some() {
         lines.push((
             tr!(locale, "Dependency"),

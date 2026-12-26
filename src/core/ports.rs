@@ -5,12 +5,7 @@ use serde::{
 use serde_json::Value;
 
 use super::model::{InputSchema, Values};
-
-pub(super) fn segment(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
-}
+use super::source::segment;
 
 // The validator's Display includes the rejected value. Only expose the
 // keyword and numeric bounds, never literals from enum, pattern or const.

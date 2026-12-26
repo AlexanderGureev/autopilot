@@ -90,6 +90,16 @@ impl Session {
             .state
             .receipt(attempt_id)
             .ok_or("missing source result")?;
+        let program_root = if let Some(pkg) = &prior.assignment.package {
+            let expected_sha = prior
+                .assignment
+                .package_sha256
+                .as_deref()
+                .ok_or("missing source package digest")?;
+            super::packages::verify_pinned(run, &source.join("packages"), pkg, expected_sha)?
+        } else {
+            Path::new(&self.plan.workspace).to_path_buf()
+        };
         if !facts.transferred() {
             let dir = receipt::attempt_dir(source, attempt_id);
             receipt::identity(&dir).map_err(|e| e.to_string())?;
@@ -102,8 +112,7 @@ impl Session {
                 return Err("missing process receipt".into());
             };
             diagnostics.reuse.clone_from(&facts.reuse);
-            let program = Path::new(&self.plan.workspace)
-                .join(&prior.assignment.operation.argv().unwrap()[0]);
+            let program = program_root.join(&prior.assignment.operation.argv().unwrap()[0]);
             if !matches!(
                 self.admission(attempt_id).map(|(_,s)| &s.launch),
                 Some(Launch::Program { program: recorded, .. }) if Path::new(recorded) == program

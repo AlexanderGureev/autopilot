@@ -40,10 +40,17 @@ impl app::Session {
 
 impl app::Catalog {
     pub(crate) fn read(project: &str, files: &app::Map<String>) -> Result<Self, app::ProjectError> {
+        Self::read_sources(&app::Sources {
+            project: project.into(),
+            workflows: files.clone(),
+            packages: app::Map::new(),
+        })
+    }
+
+    pub(crate) fn read_sources(sources: &app::Sources) -> Result<Self, app::ProjectError> {
         let providers = providers();
         let mut catalog = Self::compile(
-            project,
-            files,
+            sources,
             providers
                 .iter()
                 .map(|(key, p)| (key.clone(), p.retry_causes().to_vec()))
@@ -152,6 +159,33 @@ fn execute(
                     serde_json::json!(data)
                 } else {
                     Value::String(cli::history(locale, &data))
+                },
+            ))
+        }
+        Command::Sync => {
+            control::authorize(executor())?;
+            let own = match &host.invocation {
+                Invocation::Managed(binary) => {
+                    binary.executable().map_err(Error::build)?.to_owned()
+                }
+                Invocation::Local(_) => std::env::current_exe().map_err(Error::io)?,
+            };
+            let data = app::packages::sync(
+                std::path::Path::new("."),
+                project::raw_sources,
+                |name, url, target, dest| {
+                    git::packages::fetch(name, url, target, dest, &|cmd, out, deadline| {
+                        process::capture::run_guarded(&own, cmd, out, deadline)
+                    })
+                },
+                |sources| validate_catalog(sources).map(|_| ()),
+            )?;
+            Ok((
+                0,
+                if args.json {
+                    serde_json::json!(data)
+                } else {
+                    Value::String(cli::sync(locale, &data))
                 },
             ))
         }
@@ -772,6 +806,7 @@ impl Host for Client {
         .map_err(|e| Error::Runtime(e.into()))?;
         Ok(app::work::Environment::new(
             processes,
+            id.into(),
             root.clone(),
             git::Git {
                 run: id.into(),
@@ -898,10 +933,8 @@ fn channels() -> app::Map<app::Channel> {
     channels
 }
 
-fn catalog() -> Result<app::Catalog, Error> {
-    let sources = project::sources()?;
-    let catalog =
-        app::Catalog::read(&sources.project, &sources.workflows).map_err(Error::Project)?;
+fn validate_catalog(sources: &app::Sources) -> Result<app::Catalog, Error> {
+    let catalog = app::Catalog::read_sources(sources).map_err(Error::Project)?;
     project::check_paths(&catalog.protected)?;
     catalog
         .check_channels(&channels())
@@ -911,9 +944,13 @@ fn catalog() -> Result<app::Catalog, Error> {
         if let app::Operation::Agent { executor, .. } = &def.operation
             && !providers.contains_key(executor)
         {
+            let file = def.package.as_deref().map_or_else(
+                || "autopilot.toml".to_owned(),
+                |pkg| format!("autopilot.vendor/{pkg}/autopilot.toml"),
+            );
             return Err(Error::project(
                 format!(
-                    "autopilot.toml {name}: unknown executor {executor}, choose {:?}",
+                    "{file} {name}: unknown executor {executor}, choose {:?}",
                     providers.keys()
                 )
                 .into(),
@@ -921,4 +958,8 @@ fn catalog() -> Result<app::Catalog, Error> {
         }
     }
     Ok(catalog)
+}
+
+fn catalog() -> Result<app::Catalog, Error> {
+    validate_catalog(&project::sources()?)
 }

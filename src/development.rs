@@ -26,8 +26,14 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
         }
     }
     let mut add = |key: &str, def: Definition| {
-        if defs.insert(key.into(), def).is_some() {
-            Err(format!("operation {key} already registered"))
+        if let Some(existing) = defs.insert(key.into(), def) {
+            let source = existing.package.as_deref().map_or_else(
+                || "autopilot.toml".to_owned(),
+                |pkg| format!("package {pkg} (autopilot.vendor/{pkg}/autopilot.toml)"),
+            );
+            Err(format!(
+                "operation {key} already registered by built-in and {source}"
+            ))
         } else {
             Ok(())
         }
@@ -923,8 +929,14 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
             },
             other => other.clone(),
         };
+        let package = def.package.clone();
+        let package_sha256 = package
+            .as_ref()
+            .map(|name| plan.packages[name].sha256.clone());
         Assignment {
             uses: uses.into(),
+            package,
+            package_sha256,
             operation,
             outputs: def.contract.outputs.clone(),
         }
@@ -937,6 +949,8 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
     let settings = || &queue.settings.as_ref().unwrap().git;
     let command = |uses: &str, argv: &[String]| Assignment {
         uses: uses.into(),
+        package: None,
+        package_sha256: None,
         operation: Operation::Command {
             argv: argv.to_vec(),
         },
@@ -952,6 +966,8 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
         Execute | Author => declared(&step.uses),
         _ => Assignment {
             uses: step.uses.clone(),
+            package: None,
+            package_sha256: None,
             operation: Operation::Local,
             outputs: match phase {
                 Capture | Commit => plan.definitions[&step.uses].contract.outputs.clone(),

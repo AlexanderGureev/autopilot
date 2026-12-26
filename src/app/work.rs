@@ -71,6 +71,7 @@ pub(crate) trait Programs {
 // tear down its program groups before waiting for protected Git to finish.
 pub(crate) struct Environment<R, G> {
     processes: R,
+    run_id: String,
     root: std::path::PathBuf,
     git: G,
     queue: Option<Arc<super::Queue>>,
@@ -88,9 +89,10 @@ struct Workers {
 }
 
 impl<R, G> Environment<R, G> {
-    pub fn new(processes: R, root: std::path::PathBuf, git: G) -> Self {
+    pub fn new(processes: R, run_id: String, root: std::path::PathBuf, git: G) -> Self {
         Self {
             processes,
+            run_id,
             root,
             git,
             queue: None,
@@ -195,12 +197,23 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
                 .provider()
                 .and_then(|key| self.processes.program(key));
             let handed = previous.is_some();
+            let run_id = self.run_id.clone();
+            let packages_root = self.root.join("packages");
             let lookup = self.spawn_git(plan, action, move |git, root, queue, action| {
                 Ok(Poll::Prepared {
                     attempt_id: action.attempt_id.clone(),
-                    result: git_site(git, root, queue, action, handed, program)
-                        .map(Preparation::Launch)
-                        .map_err(super::Error::Runtime),
+                    result: git_site(
+                        git,
+                        root,
+                        &run_id,
+                        &packages_root,
+                        queue,
+                        action,
+                        handed,
+                        program,
+                    )
+                    .map(Preparation::Launch)
+                    .map_err(super::Error::Runtime),
                 })
             })?;
             self.worker.locating = Some(lookup);
@@ -217,9 +230,15 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
                 .map_err(|e| e.to_string())?;
             (plan.workspace.clone(), identity)
         };
-        let launch = runs::launch(&plan.workspace, identity, action, |key| {
-            self.processes.program(key)
-        })
+        let packages_root = self.root.join("packages");
+        let launch = runs::launch(
+            &plan.workspace,
+            &self.run_id,
+            &packages_root,
+            identity,
+            action,
+            |key| self.processes.program(key),
+        )
         .unwrap_or_else(|message| Launch::Unavailable { message });
         let mut site = Site { workspace, launch };
         if let Some(lookup) = lookup
@@ -229,11 +248,15 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
             // while the lookup holds shared access to another run.
             let action = action.clone();
             let root = plan.workspace.clone();
+            let run_id = self.run_id.clone();
             self.worker.locating = Some(std::thread::Builder::new().spawn(move || {
                 let result = lookup(&action)
                     .map(|event| {
                         if let Some(event) = event {
-                            match action.assignment.verify_program(&root) {
+                            match action
+                                .assignment
+                                .verify_program(&root, &run_id, &packages_root)
+                            {
                                 Ok(()) => return Preparation::Copied(Box::new(event)),
                                 Err(message) => site.launch = Launch::Unavailable { message },
                             }
@@ -266,7 +289,14 @@ impl<R: Programs, G: Workspace> Runtime for Environment<R, G> {
         previous: impl FnOnce() -> Option<crate::app::protocol::TurnAddress>,
     ) -> Result<(), Message> {
         if !action.assignment.git() {
-            let tools = runs::PreparedTools::for_action(plan, action, site.workspace.clone());
+            let packages_root = self.root.join("packages");
+            let tools = runs::PreparedTools::for_action(
+                plan,
+                &self.run_id,
+                &packages_root,
+                action,
+                site.workspace.clone(),
+            );
             let env = &plan.execution.env;
             self.processes
                 .start(action, site, env, tools, admitted, previous)?;
@@ -324,9 +354,12 @@ impl Drop for Workers {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn git_site(
     git: &impl Workspace,
     root: &str,
+    run_id: &str,
+    packages_root: &std::path::Path,
     queue: &super::Queue,
     action: &Action,
     handed: bool,
@@ -353,7 +386,14 @@ fn git_site(
                         )
                     })?;
             }
-            Ok(runs::launch(&workspace, identity, action, |_| program)?)
+            Ok(runs::launch(
+                &workspace,
+                run_id,
+                packages_root,
+                identity,
+                action,
+                |_| program,
+            )?)
         };
         prepare().unwrap_or_else(|e: Message| Launch::Unavailable {
             message: e.english(),
@@ -507,9 +547,14 @@ impl<R: Programs, G: Workspace> Recovery for Environment<R, G> {
                 diagnostics,
                 ..
             }) = &mut result
-                && let Some(pin) = runs::PinnedProgram::new(&plan.workspace, &action.assignment)
+                && let Some(tools) = runs::PreparedTools::pinned(
+                    &plan.workspace,
+                    &self.run_id,
+                    &self.root.join("packages"),
+                    &action.assignment,
+                )
             {
-                runs::PreparedTools::Pinned(pin).check(outcome, diagnostics);
+                tools.check(outcome, diagnostics);
             }
             return Ok(result);
         }

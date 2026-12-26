@@ -14,6 +14,7 @@ pub(crate) use model::*;
 pub(crate) use ports::{json_located, json_value, json_with_envelope};
 pub(crate) use queue::{Edit, Import, Proposal};
 pub(crate) use scheduler::{WaitKind, WaitReason, waits};
-pub(crate) use source::parse;
-
-pub(crate) use source::{Binding, Location, Project, QueueWorkspace, Source, Workflow};
+pub(crate) use source::{
+    Binding, GitScheme, Location, PackageRev, Project, QueueWorkspace, Source, Workflow,
+    is_commit_oid, parse, parse_rev, segment, validate_git_url,
+};

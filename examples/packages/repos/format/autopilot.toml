@@ -1,0 +1,8 @@
+version = 2
+
+[operations."wrap@1"]
+kind = "external"
+description = "Wrap a summary into a formatted report"
+argv = ["./bin/wrap"]
+inputs.body = { type = "string", minLength = 1 }
+outputs.report = { type = "string" }

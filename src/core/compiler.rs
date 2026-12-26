@@ -1,9 +1,10 @@
 use serde_json::{Value, json};
 
 use super::model::*;
-use super::ports::{segment, validate_schema, validate_value};
+use super::ports::{validate_schema, validate_value};
 use super::source::{
     Binding, Declaration, Execution, NodeInput, Project, RetryConfig, Workflow, check_argv, parse,
+    segment,
 };
 use crate::message::{Message, msg};
 
@@ -57,6 +58,7 @@ impl Definition {
     ) -> Self {
         let schema = json!({"type":"string","minLength":1});
         Self {
+            package: None,
             role,
             description: Some(description.english()),
             operation: Operation::Local,
@@ -124,6 +126,13 @@ impl RetryConfig {
     }
 }
 
+pub(crate) fn workflow_file(name: &str) -> String {
+    match name.split_once('.') {
+        Some((pkg, wf)) => format!("autopilot.vendor/{pkg}/workflows/{wf}.toml"),
+        None => format!("workflows/{name}.toml"),
+    }
+}
+
 pub(crate) struct Catalog {
     pub(super) execution: Execution<RetryPolicy>,
     capabilities: Map<Vec<RetryCause>>,
@@ -133,6 +142,7 @@ pub(crate) struct Catalog {
     pub protected: Names,
     pub notifications: Notifications,
     pub sources: Sources,
+    pub packages: Map<PackageInfo>,
     pub definitions: Map<Definition>,
     pub graphs: Map<Graph>,
 }
@@ -141,6 +151,8 @@ pub(crate) struct Graph {
     timeouts: Map<u64>,
     retries: Map<RetryPolicy>,
     agents: Map<AgentSettings>,
+    pub package: Option<String>,
+    pub file: String,
     pub source: Workflow,
     pub contract: Contract,
     order: Vec<usize>,
@@ -279,11 +291,15 @@ impl Graph {
 
 impl Project {
     pub(crate) fn read(project: &str) -> Result<Self, String> {
-        let project: Project = parse("autopilot.toml", project)?;
+        Self::read_file("autopilot.toml", project)
+    }
+
+    pub(crate) fn read_file(file: &str, project: &str) -> Result<Self, String> {
+        let project: Project = parse(file, project)?;
 
         if project.version != 2 || project.execution.max_parallel == 0 {
             return Err(format!(
-                "autopilot.toml: expected version 2 and positive maxParallel, got {} and {}",
+                "{file}: expected version 2 and positive maxParallel, got {} and {}",
                 project.version, project.execution.max_parallel
             ));
         }
@@ -294,15 +310,17 @@ impl Project {
             // It can be a whole NAME=secret by mistake, so do not repeat it.
             if !valid {
                 return Err(format!(
-                    "autopilot.toml execution.env[{index}]: expected only the name of a variable, without its value"
+                    "{file} execution.env[{index}]: expected only the name of a variable, without its value"
                 ));
             }
             if name.starts_with("AUTOPILOT_") {
                 return Err(format!(
-                    "autopilot.toml execution.env[{index}]: names beginning with AUTOPILOT_ are reserved"
+                    "{file} execution.env[{index}]: names beginning with AUTOPILOT_ are reserved"
                 ));
             }
         }
+
+        super::source::validate_packages(&project.packages, file)?;
 
         Ok(project)
     }
@@ -310,18 +328,13 @@ impl Project {
 
 impl Catalog {
     pub(crate) fn compile(
-        project: &str,
-        files: &Map<String>,
+        sources: &Sources,
         capabilities: Map<Vec<RetryCause>>,
         register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
         configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
         routes: fn(&mut Plan),
     ) -> Result<Self, ProjectError> {
-        let sources = Sources {
-            project: project.into(),
-            workflows: files.clone(),
-        };
-        let mut project = Project::read(project)?;
+        let mut project = Project::read(&sources.project)?;
 
         for (name, count) in &project.resources {
             if !segment(name) || *count == 0 {
@@ -352,11 +365,13 @@ impl Catalog {
                 .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
             config: project,
             protected: Names::new(),
-            sources,
+            sources: sources.clone(),
+            packages: Map::new(),
             definitions: Map::new(),
             graphs: Map::new(),
         };
 
+        let mut op_origins = Map::<String>::new();
         for (uses, decl) in declarations {
             let Some((name, version)) = uses.split_once('@') else {
                 return Err(format!("autopilot.toml: expected name@version, got {uses}").into());
@@ -366,14 +381,121 @@ impl Catalog {
                 return Err(format!("autopilot.toml: expected name@version, got {uses}").into());
             }
 
-            let def =
-                definition(decl).map_err(|e| format!("autopilot.toml operations.{uses}: {e}"))?;
+            let def = definition(decl, None)
+                .map_err(|e| format!("autopilot.toml operations.{uses}: {e}"))?;
 
+            op_origins.insert(uses.clone(), "autopilot.toml".into());
             catalog.definitions.insert(uses, def);
         }
 
-        let mut pending = register(&catalog.config, &mut catalog.definitions)?;
-        for (name, text) in files {
+        let mut seen_packages = Map::<String>::new();
+        let mut pkg_local_ops = Map::<Map<String>>::new();
+        let mut pkg_workflows = Map::<Map<(String, String, Workflow)>>::new();
+        for (pkg_name, pkg_src) in &sources.packages {
+            if !segment(pkg_name) {
+                return Err(format!("packages.{pkg_name}: expected package name segment").into());
+            }
+            let lower = pkg_name.to_lowercase();
+            if let Some(other) = seen_packages.insert(lower, pkg_name.clone()) {
+                return Err(format!(
+                    "packages: ambiguous package names {other:?} and {pkg_name:?}"
+                )
+                .into());
+            }
+
+            let pkg_file = format!("autopilot.vendor/{pkg_name}/autopilot.toml");
+            let pkg_project = Project::read_file(&pkg_file, &pkg_src.project)?;
+            if !pkg_project.packages.is_empty() {
+                return Err(format!(
+                    "{pkg_file}: package {pkg_name} cannot declare its own [packages]"
+                )
+                .into());
+            }
+
+            catalog.packages.insert(pkg_name.clone(), pkg_src.info());
+            let mut local_ops = Map::new();
+            let origin = format!("package {pkg_name} ({pkg_file})");
+            for (raw_uses, decl) in pkg_project.operations {
+                let Some((name, version)) = raw_uses.split_once('@') else {
+                    return Err(format!("{pkg_file}: expected name@version, got {raw_uses}").into());
+                };
+                if !name.split('.').all(segment) || !version.split('.').all(segment) {
+                    return Err(format!("{pkg_file}: expected name@version, got {raw_uses}").into());
+                }
+
+                let def = definition(decl, Some(pkg_name))
+                    .map_err(|e| format!("{pkg_file} operations.{raw_uses}: {e}"))?;
+                let qualified = format!("{pkg_name}.{raw_uses}");
+                if let Some(previous) = op_origins.insert(qualified.clone(), origin.clone()) {
+                    return Err(format!(
+                        "operation {qualified} conflicts between {previous} and {origin}"
+                    )
+                    .into());
+                }
+                local_ops.insert(raw_uses, qualified.clone());
+                catalog.definitions.insert(qualified, def);
+            }
+            pkg_local_ops.insert(pkg_name.clone(), local_ops);
+
+            let mut workflows = Map::new();
+            for (raw_wf, text) in &pkg_src.workflows {
+                let wf_file = format!("autopilot.vendor/{pkg_name}/workflows/{raw_wf}.toml");
+                let wf: Workflow = parse(&wf_file, text)?;
+                if !segment(raw_wf) || wf.version != 1 {
+                    return Err(format!(
+                        "{wf_file}: expected workflow name and version 1, got {raw_wf}@{}",
+                        wf.version
+                    )
+                    .into());
+                }
+                workflows.insert(
+                    raw_wf.clone(),
+                    (format!("{pkg_name}.{raw_wf}"), wf_file, wf),
+                );
+            }
+            pkg_workflows.insert(pkg_name.clone(), workflows);
+        }
+
+        let non_builtin_ops: Names = catalog.definitions.keys().cloned().collect();
+        let builtin_wfs = register(&catalog.config, &mut catalog.definitions)?;
+        let builtin_ops: Names = catalog
+            .definitions
+            .keys()
+            .filter(|k| !non_builtin_ops.contains(*k))
+            .cloned()
+            .collect();
+        let builtin_wf_names: Names = builtin_wfs.keys().cloned().collect();
+
+        for (pkg_name, local_ops) in &pkg_local_ops {
+            let pkg_file = format!("autopilot.vendor/{pkg_name}/autopilot.toml");
+            let own_wfs = &pkg_workflows[pkg_name];
+            for (raw_uses, qualified) in local_ops {
+                if let Operation::Workflow { workflow } =
+                    &mut catalog.definitions.get_mut(qualified).unwrap().operation
+                {
+                    if let Some((qualified_wf, ..)) = own_wfs.get(workflow.as_str()) {
+                        *workflow = qualified_wf.clone();
+                    } else if !builtin_wf_names.contains(workflow.as_str()) {
+                        return Err(format!(
+                            "{pkg_file} operations.{raw_uses}: package {pkg_name} requires workflow {workflow:?}, which is missing from package {pkg_name} and consumer built-in workflows"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+
+        let mut wf_origins = Map::<String>::new();
+        let mut pending = Map::<(Option<String>, String, Workflow)>::new();
+        for (name, source) in builtin_wfs {
+            wf_origins.insert(name.clone(), "built-in".into());
+            pending.insert(
+                name.clone(),
+                (None, format!("workflows/{name}.toml"), source),
+            );
+        }
+
+        for (name, text) in &sources.workflows {
             let file = format!("workflows/{name}.toml");
             let source: Workflow = parse(&file, text)?;
             if !segment(name) || source.version != 1 {
@@ -384,16 +506,57 @@ impl Catalog {
                 .into());
             }
 
-            if pending.insert(name.clone(), source).is_some() {
-                return Err(format!("{file}: workflow name already registered").into());
+            if let Some(previous) = wf_origins.insert(name.clone(), file.clone()) {
+                return Err(format!(
+                    "{file}: workflow name {name} already registered by {previous}"
+                )
+                .into());
+            }
+            pending.insert(name.clone(), (None, file, source));
+        }
+
+        for (pkg_name, workflows) in pkg_workflows {
+            let own_ops = &pkg_local_ops[&pkg_name];
+            for (_, (qualified_wf, wf_file, mut wf)) in workflows {
+                for node in &mut wf.nodes {
+                    if let Some(qualified_op) = own_ops.get(&node.uses) {
+                        node.uses = qualified_op.clone();
+                    } else if !builtin_ops.contains(&node.uses) {
+                        let stem = node.uses.split('@').next().unwrap();
+                        let available = own_ops
+                            .keys()
+                            .chain(builtin_ops.iter())
+                            .filter(|key| key.split('@').next() == Some(stem))
+                            .cloned()
+                            .collect();
+                        return Err(ProjectError::Reference(Box::new(ReferenceError {
+                            kind: ReferenceKind::Operation,
+                            file: wf_file,
+                            node: node.id.clone(),
+                            field: "uses".into(),
+                            received: node.uses.clone(),
+                            available,
+                        })));
+                    }
+                }
+                let origin = format!("package {pkg_name} ({wf_file})");
+                if let Some(previous) = wf_origins.insert(qualified_wf.clone(), origin.clone()) {
+                    return Err(format!(
+                        "workflow {qualified_wf} conflicts between {previous} and {origin}"
+                    )
+                    .into());
+                }
+                pending.insert(qualified_wf, (Some(pkg_name.clone()), wf_file, wf));
             }
         }
+
         for (uses, def) in &catalog.definitions {
-            if let Operation::Workflow { workflow } = &def.operation
+            if def.package.is_none()
+                && let Operation::Workflow { workflow } = &def.operation
                 && !pending.contains_key(workflow)
             {
                 return Err(
-                    format!("autopilot.toml {uses}: missing workflows/{workflow}.toml").into(),
+                    format!("autopilot.toml {uses}: missing {}", workflow_file(workflow)).into(),
                 );
             }
         }
@@ -409,14 +572,14 @@ impl Catalog {
 
             let ready = pending
                 .iter()
-                .find(|(_, g)| g.nodes.iter().all(|n| !unresolved(&n.uses)));
+                .find(|(_, (_, _, g))| g.nodes.iter().all(|n| !unresolved(&n.uses)));
 
             let Some((name, _)) = ready else {
-                let (name, g) = pending.first_key_value().unwrap();
+                let (_, (_, file, g)) = pending.first_key_value().unwrap();
                 let node = g.nodes.iter().find(|n| unresolved(&n.uses)).unwrap();
 
                 return Err(format!(
-                    "workflows/{name}.toml {}: expected acyclic calls, recursion via {} among {:?}",
+                    "{file} {}: expected acyclic calls, recursion via {} among {:?}",
                     node.id,
                     node.uses,
                     pending.keys()
@@ -425,9 +588,9 @@ impl Catalog {
             };
 
             let name = name.clone();
-            let file = format!("workflows/{name}.toml");
+            let (package, file, source) = pending.remove(&name).unwrap();
             let graph = catalog
-                .check(&file, pending.remove(&name).unwrap())
+                .check(&file, package, source)
                 .map_err(|error| match error {
                     ProjectError::Message(message) => {
                         ProjectError::Message(Message::joined(" ", [file.as_str().into(), message]))
@@ -449,7 +612,12 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn check(&self, file: &str, source: Workflow) -> Result<Graph, ProjectError> {
+    fn check(
+        &self,
+        file: &str,
+        package: Option<String>,
+        source: Workflow,
+    ) -> Result<Graph, ProjectError> {
         let unknown = |kind, node: &str, field: &str, received: &str, available| {
             ProjectError::Reference(Box::new(ReferenceError {
                 kind,
@@ -501,10 +669,17 @@ impl Catalog {
 
             for r in &node.resources {
                 if !self.config.resources.contains_key(r) {
-                    return Err(format!(
-                        "{id}: expected resource with capacity >= 1, got undeclared {r}"
-                    )
-                    .into());
+                    let message = match &package {
+                        Some(pkg) => format!(
+                            "{id}: package {pkg} requires consumer resource {r} with capacity >= 1"
+                        ),
+                        None => {
+                            format!(
+                                "{id}: expected resource with capacity >= 1, got undeclared {r}"
+                            )
+                        }
+                    };
+                    return Err(message.into());
                 }
             }
         }
@@ -1017,6 +1192,8 @@ impl Catalog {
         }
 
         Ok(Graph {
+            package,
+            file: file.into(),
             lists,
             repeats,
             collected,
@@ -1072,7 +1249,7 @@ impl Catalog {
 
     pub fn plan(&self, workspace: String, name: &str, input: &[String]) -> Result<Plan, Rejection> {
         let graph = self.workflow(name).map_err(Rejection::Request)?;
-        let file = format!("workflows/{name}.toml");
+        let file = &graph.file;
         let values = graph
             .bind("1", input)
             .map_err(|e| Rejection::Request(format!("{file}: {e}").into()))?;
@@ -1089,6 +1266,7 @@ impl Catalog {
             execution: self.execution.clone(),
             notifications: self.notifications.clone(),
             resources: self.config.resources.clone(),
+            packages: Map::new(),
             definitions: Map::new(),
             nodes: Map::new(),
             reviews: Map::new(),
@@ -1096,6 +1274,12 @@ impl Catalog {
 
         let bindings = graph.assign(&mut plan, "1", None, values, &mut 0)?;
         plan.outputs = self.expand(graph, None, None, &bindings, &Names::new(), &mut plan);
+        for def in plan.definitions.values() {
+            if let Some(pkg) = &def.package {
+                plan.packages
+                    .insert(pkg.clone(), self.packages[pkg].clone());
+            }
+        }
         approvals(&plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
         reviews(&mut plan).map_err(|e| Rejection::Project(format!("{file} {e}").into()))?;
         if self.requires_assignment(name) {
@@ -1115,6 +1299,10 @@ impl Catalog {
         inherited: &Names,
         plan: &mut Plan,
     ) -> Map<String> {
+        if let Some(pkg) = &graph.package {
+            plan.packages
+                .insert(pkg.clone(), self.packages[pkg].clone());
+        }
         let path = |id: &str| match parent {
             Some(p) => format!("{p}/{id}"),
             None => id.into(),
@@ -1299,7 +1487,7 @@ fn owner(reference: &str) -> &str {
     reference.split_once('.').unwrap().0
 }
 
-fn definition(decl: Declaration) -> Result<Definition, String> {
+fn definition(decl: Declaration, package: Option<&str>) -> Result<Definition, String> {
     let (description, operation, contract) = match decl {
         Declaration::Command { description, argv } => (
             description,
@@ -1375,6 +1563,31 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
     };
 
     operation.argv().map_or(Ok(()), check_argv)?;
+    if package.is_some()
+        && let Some(argv) = operation.argv()
+    {
+        let path = &argv[0];
+        if path.contains('/') && !path.starts_with('/') {
+            let mut seen = false;
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        return Err(
+                            "argv[0]: relative package program cannot leave package root".into(),
+                        );
+                    }
+                    p if p.eq_ignore_ascii_case(".git") => {
+                        return Err("argv[0]: invalid package path".into());
+                    }
+                    _ => seen = true,
+                }
+            }
+            if !seen {
+                return Err("argv[0]: expected relative file inside package".into());
+            }
+        }
+    }
     if let Operation::External {
         reuse: true, argv, ..
     } = &operation
@@ -1390,6 +1603,7 @@ fn definition(decl: Declaration) -> Result<Definition, String> {
     }
 
     Ok(Definition {
+        package: package.map(str::to_owned),
         role: None,
         description,
         operation,
@@ -1516,7 +1730,8 @@ pub(super) fn reviews(plan: &mut Plan) -> Result<(), String> {
                             workflow
                         });
                         return Err(format!(
-                            "workflows/{workflow}.toml {id}.inputs.{name}.rejections: {source} must check {from}"
+                            "{} {id}.inputs.{name}.rejections: {source} must check {from}",
+                            workflow_file(workflow)
                         ));
                     }
                 }

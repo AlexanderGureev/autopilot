@@ -44,6 +44,10 @@ pub(crate) trait Registry: Storage {
     fn live(&self, id: &str) -> Result<bool, Message>;
 
     fn refresh(&self, id: &str, session: &mut Session) -> Result<bool, Message>;
+
+    fn packages_dir(&self, _id: &str) -> Result<Option<std::path::PathBuf>, Message> {
+        Ok(None)
+    }
 }
 
 pub(crate) trait Host {
@@ -1185,8 +1189,14 @@ impl<H: Host> Operator<'_, H> {
         };
 
         let mut runtime = self.host.runtime(id)?;
-        runs::preflight(&session.plan, |key| self.host.program(key))
-            .map_err(|e| Error::MissingTool(e.into()))?;
+        let (packages_root, run_id) = if session.history.is_empty() {
+            (None, None)
+        } else {
+            (db.packages_dir(id).map_err(Error::Storage)?, Some(id))
+        };
+        runs::preflight(&session.plan, packages_root.as_deref(), run_id, |key| {
+            self.host.program(key)
+        })?;
         observe(id, &session);
 
         let started = session.execute_observed(
@@ -1241,7 +1251,7 @@ impl<H: Host> Operator<'_, H> {
         let compile = |root| {
             let catalog = self.host.catalog()?;
             let mut plan = catalog.plan(root, &name, &input)?;
-            plan.pin_programs()?;
+            plan.pin_programs(None, None)?;
             catalog
                 .check_assignments(&plan)
                 .map_err(|e| Error::project(e.into()))?;
@@ -1355,8 +1365,7 @@ impl<H: Host> Operator<'_, H> {
         let selected = self.route(&mut db, incoming, request, usage, read)?;
         let (id, session, catalog) = if let Some((id, s)) = selected.current {
             let frozen = &s.plan.queue.as_ref().unwrap().catalog;
-            let catalog = Catalog::read(&frozen.project, &frozen.workflows)
-                .map_err(|e| Error::Storage(e.into()))?;
+            let catalog = Catalog::read_sources(frozen).map_err(|e| Error::Storage(e.into()))?;
             (id, s, catalog)
         } else {
             let current = self.host.catalog()?;
@@ -1488,7 +1497,17 @@ impl<H: Host> Operator<'_, H> {
                 ])),
                 other => other,
             })?;
-        proposal.plan.pin_programs()?;
+        let (packages_root, pinned_run) = if session.history.is_empty() {
+            (None, None)
+        } else {
+            (
+                db.packages_dir(&id).map_err(Error::Storage)?,
+                Some(id.as_str()),
+            )
+        };
+        proposal
+            .plan
+            .pin_programs(packages_root.as_deref(), pinned_run)?;
         proposal.plan = proposal.plan.inspect_inputs()?;
         let plan = &proposal.plan;
         let after = plan.queue.as_ref().unwrap();
@@ -1553,8 +1572,9 @@ impl<H: Host> Operator<'_, H> {
         let cursor = session.history.len();
         let changed = after.revision != q.revision;
         if adding && started && changed && review.is_none() {
-            runs::preflight(plan, |key| self.host.program(key))
-                .map_err(|e| Error::MissingTool(e.into()))?;
+            runs::preflight(plan, packages_root.as_deref(), pinned_run, |key| {
+                self.host.program(key)
+            })?;
             if !paused {
                 notify();
             }

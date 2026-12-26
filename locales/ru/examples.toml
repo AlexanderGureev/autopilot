@@ -190,3 +190,25 @@ instructions = "Для предпросмотра сохраните файлы 
 [conditions]
 purpose = "Условие when, защищённое чтение выхода и порядок after"
 instructions = "Сохраните файлы в отдельной папке. Для плана достаточно TOML. Для запуска нужны программы probe и join-findings с протоколом external (ap get run --json), а также check-project в PATH. Они не поставляются. Условие на gate.text защищает и A, и чтение A.text в B. Узел C ждёт B через after без передачи данных."
+
+[packages]
+purpose = "Два локальных Git-пакета без моделей, ap sync и офлайн-передача"
+instructions = """
+Сохраните все файлы по их путям в чистом каталоге. Нужны Git с заданными user.name и user.email, /usr/bin/env и Python 3. Сделайте скрипты исполняемыми и создайте оба локальных репозитория пакетов (research на ветке main, format с тегом v1.0.0).
+  chmod +x repos/research/bin/scan repos/format/bin/wrap consumer/bin/export
+  git -C repos/research init -b main && git -C repos/research add . && git -C repos/research commit -m v1
+  git -C repos/format init -b main && git -C repos/format add . && git -C repos/format commit -m v1 && git -C repos/format tag v1.0.0
+Добавьте [packages] в consumer/autopilot.toml: research по HEAD (без rev) и format по тегу v1.0.0, затем выполните sync дважды и проверьте каталог.
+  printf '\n[packages]\nresearch = { git = "file://%s/repos/research" }\nformat = { git = "file://%s/repos/format", rev = "v1.0.0" }\n' "$PWD" "$PWD" >> consumer/autopilot.toml
+  (cd consumer && ap sync && ap sync && ap get workflows && ap get operations research.scan@1)
+Измените repos/research/templates/header.txt, сделайте коммит в repos/research и повторите ap sync в consumer: research обновится, а format останется на v1.0.0.
+  printf 'Updated Research\n' > repos/research/templates/header.txt
+  git -C repos/research add templates/header.txt && git -C repos/research commit -m v2
+  (cd consumer && ap sync)
+Передайте consumer/autopilot.toml, consumer/workflows/, consumer/bin/, consumer/autopilot.lock и consumer/autopilot.vendor/{research,format} в отдельный каталог без repos/ и запустите готовый и составной графы офлайн.
+  mkdir -p handoff/autopilot.vendor
+  cp consumer/autopilot.toml consumer/autopilot.lock handoff/
+  cp -R consumer/workflows consumer/bin handoff/
+  cp -R consumer/autopilot.vendor/research consumer/autopilot.vendor/format handoff/autopilot.vendor/
+  (cd handoff && ap run --workflow research.scan --input 'text=One two' && ap run --workflow brief --input 'text=One two')
+Подключайте только доверенные пакеты: скрипты пакета выполняются с правами пользователя, относительный argv[0] разрешается внутри закреплённой копии пакета, а внешние инструменты из PATH и абсолютные пути не входят в хеш пакета. Версия операции scan@1 задаёт контракт интерфейса и может сохраниться при смене коммита и sha256 пакета. Для reuse = true должны совпасть programSha256 и sha256 всего пакета; изменение шаблона сбрасывает совпадение, а шаги без reuse (например export@1) выполняются каждый раз."""

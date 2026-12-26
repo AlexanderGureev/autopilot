@@ -1,0 +1,11 @@
+version = 1
+description = "Format a body with the format package"
+inputs = ["body"]
+
+[[nodes]]
+id = "wrap"
+uses = "wrap@1"
+inputs.body = { from = "input.body" }
+
+[outputs]
+report = { from = "wrap.report" }

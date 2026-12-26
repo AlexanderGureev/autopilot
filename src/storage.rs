@@ -620,6 +620,10 @@ impl crate::app::control::Registry for Database {
         self.sync(id, session)?;
         Ok(active)
     }
+
+    fn packages_dir(&self, id: &str) -> Result<Option<PathBuf>, Message> {
+        Ok(Some(self.run_path(id)?.join("packages")))
+    }
 }
 
 impl Database {
@@ -909,6 +913,70 @@ impl Storage for Database {
         } else {
             None
         };
+
+        if version == 0 {
+            let mut pin_packages = crate::app::Map::<String>::new();
+            if let Some(q) = &plan.queue {
+                for (name, pkg) in &q.catalog.packages {
+                    pin_packages.insert(name.clone(), pkg.sha256.clone());
+                }
+            } else {
+                for (name, pkg) in &plan.packages {
+                    pin_packages.insert(name.clone(), pkg.sha256.clone());
+                }
+            }
+            if !pin_packages.is_empty() {
+                let workspace = Path::new(&plan.workspace);
+                let _sync_lock = crate::app::packages::open_shared_sync_lock(workspace)
+                    .map_err(|e| WriteError::Conflict(e.into()))?;
+                let vendor = workspace.join(crate::app::packages::VENDOR_DIR);
+                let packages_dir = directory()?.join(preparing(id)).join("packages");
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&packages_dir)
+                    .map_err(error)?;
+                for (name, expected_sha256) in &pin_packages {
+                    crate::app::packages::copy_package_verified(
+                        &vendor.join(name),
+                        &packages_dir.join(name),
+                        expected_sha256,
+                    )
+                    .map_err(|reason| {
+                        WriteError::Conflict(
+                            format!("package {name}: changed before run creation ({reason})")
+                                .into(),
+                        )
+                    })?;
+                }
+                let defs = match &record.event {
+                    crate::app::Event::Revise { plan, .. } => &plan.definitions,
+                    _ => &plan.definitions,
+                };
+                for (uses, def) in defs {
+                    if let Some(pkg) = &def.package
+                        && let Some(expected_prog) = def.operation.pin()
+                        && let Some(argv) = def.operation.argv()
+                    {
+                        let pkg_dir = packages_dir.join(pkg);
+                        let (actual_prog, _) =
+                            inputs::snapshot(&pkg_dir, &argv[0], std::io::sink()).map_err(|e| {
+                                WriteError::Conflict(
+                                    format!("{uses}: pinned program changed before creation: {e}")
+                                        .into(),
+                                )
+                            })?;
+                        if actual_prog != expected_prog {
+                            return Err(WriteError::Conflict(
+                                format!("{uses}: pinned program changed before creation").into(),
+                            ));
+                        }
+                    }
+                }
+                File::open(&packages_dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(error)?;
+            }
+        }
 
         let publishing = !staged.files.is_empty();
         let mut pending = Vec::new();

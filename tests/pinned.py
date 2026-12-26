@@ -2352,6 +2352,344 @@ with tempfile.TemporaryDirectory() as tmp:
     print("Notification receivers OK")
 
 
+def sync_timeout(fixture_cli):
+    """Criterion 3 timeout check using pinned-fixture's 2-second FETCH_LIMIT."""
+    path = root / "sync-timeout"
+    path.mkdir()
+    shim_dir = root / "timeout-bin"
+    shim_dir.mkdir()
+    pid_file = root / "timeout-pids"
+    secret = "TIMEOUT-STDERR-SECRET-062"
+    shim = shim_dir / "git"
+    shim.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+from pathlib import Path
+if "fetch" in sys.argv:
+    helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    Path({str(pid_file)!r}).write_text(f"{{os.getpid()}} {{helper.pid}}\\n")
+    chunk = ({secret!r} + "\\n") * 2048
+    for _ in range(64):
+        sys.stderr.write(chunk)
+    sys.stderr.flush()
+    time.sleep(300)
+    sys.exit(1)
+os.execve("/usr/bin/git", ["/usr/bin/git", *sys.argv[1:]], os.environ)
+""")
+    shim.chmod(0o755)
+    (path / "autopilot.toml").write_text('version = 2\n[packages]\nslow = { git = "https://git.example.org/slow.git" }\n')
+    env = dict(site.env, PATH=f"{shim_dir}:{Path(sys.executable).parent}:/usr/bin:/bin")
+    started = time.monotonic()
+    proc = subprocess.run([fixture_cli, "sync", "--json"], cwd=path, env=env, capture_output=True, text=True, timeout=30)
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 1 and elapsed < 15, (proc.returncode, elapsed, proc.stdout, proc.stderr)
+    doc = json.loads(proc.stdout)
+    assert doc["error"]["code"] == "git", doc
+    assert secret not in proc.stdout and secret not in proc.stderr
+    for pid in [int(x) for x in pid_file.read_text().split()]:
+        wait(lambda p=pid: _pid_gone(p))
+    assert not list((path / "autopilot.vendor").glob(".sync-stage-*"))
+
+
+def _pid_gone(pid):
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+
+
+def pinned_packages():
+    """Criterion 4: open queue V1/V2 isolation, direct stopped on question, Git shadowing, no file:// leak, mid-run template damage."""
+    marker = "UNIQUE-FILE-MARKER-062"
+    repo = root / marker / "pkg"
+    (repo / "bin").mkdir(parents=True)
+    (repo / "templates").mkdir()
+    (repo / "workflows").mkdir()
+    (repo / "templates/version.txt").write_text("V1")
+    runner = repo / "bin/run"
+    runner.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+req = json.load(sys.stdin)
+op = sys.argv[1]
+pkg_root = Path(__file__).resolve().parent.parent
+if os.environ.get("WAIT_BARRIER"):
+    Path(os.environ["WAIT_BARRIER"] + ".entered").write_text("yes")
+    while not Path(os.environ["WAIT_BARRIER"] + ".go").exists():
+        time.sleep(0.02)
+version = (pkg_root / "templates/version.txt").read_text().strip()
+has_repo_marker = Path("repo-marker.txt").is_file()
+out = f"{op}:{version}:{has_repo_marker}:{req['inputs']['text']}"
+print(json.dumps({"status": "completed", "message": "ok", "outputs": {"out": out}}))
+""")
+    runner.chmod(0o755)
+    (repo / "autopilot.toml").write_text("""version = 2
+[operations."op1@1"]
+kind = "external"
+reuse = true
+argv = ["./bin/run", "op1"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+[operations."op2@1"]
+kind = "external"
+reuse = true
+argv = ["./bin/run", "op2"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+[operations."op3@1"]
+kind = "external"
+argv = ["./bin/run", "op3"]
+inputs.text = { type = "string" }
+outputs.out = { type = "string" }
+[operations."approve@1"]
+kind = "approval"
+""")
+    (repo / "workflows/w1.toml").write_text("""version = 1
+inputs = ["text"]
+[[nodes]]
+id = "step"
+uses = "op1@1"
+inputs.text = { from = "input.text" }
+[outputs]
+out = { from = "step.out" }
+""")
+    (repo / "workflows/w2.toml").write_text("""version = 1
+inputs = ["text"]
+[[nodes]]
+id = "step"
+uses = "op2@1"
+inputs.text = { from = "input.text" }
+[outputs]
+out = { from = "step.out" }
+""")
+    (repo / "workflows/approval.toml").write_text("""version = 1
+inputs = ["text"]
+[[nodes]]
+id = "first"
+uses = "op1@1"
+inputs.text = { from = "input.text" }
+[[nodes]]
+id = "gate"
+uses = "approve@1"
+inputs.subject = { from = "first.out" }
+inputs.question = { value = "Proceed?" }
+[[nodes]]
+id = "second"
+uses = "op2@1"
+inputs.text = { from = "gate.subject" }
+[outputs]
+out = { from = "second.out" }
+""")
+    init(repo)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "V1")
+    v1_commit = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=repo, env=site.env, capture_output=True, text=True, check=True).stdout.strip()
+
+    # Case A: Open queue at V1 -> sync to V2 -> delete source/vendor/lock -> add unused op2 -> old queue gets V1, new queue gets V2!
+    qpath = root / "pkg-queue"
+    qpath.mkdir()
+    (qpath / "autopilot.toml").write_text(f'version = 2\n[packages]\npkg = {{ git = "file://{repo}" }}\n')
+    sync_v1 = run(qpath, "sync")["data"]
+    assert sync_v1["packages"]["pkg"]["commit"] == v1_commit
+
+    rid_v1 = run(qpath, "add", "--workflow", "pkg.w1", "--input", "text=job1")["runId"]
+
+    # Advance source to V2, sync, keep V2 backup for later, then DELETE source, vendor and lock!
+    (repo / "templates/version.txt").write_text("V2")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "V2")
+    v2_commit = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=repo, env=site.env, capture_output=True, text=True, check=True).stdout.strip()
+    sync_v2 = run(qpath, "sync")["data"]
+    assert sync_v2["packages"]["pkg"]["commit"] == v2_commit
+
+    v2_lock_saved = (qpath / "autopilot.lock").read_text()
+    v2_vendor_saved = root / "saved-v2-vendor"
+    shutil.copytree(qpath / "autopilot.vendor/pkg", v2_vendor_saved)
+
+    shutil.rmtree(root / marker)
+    shutil.rmtree(qpath / "autopilot.vendor")
+    (qpath / "autopilot.lock").unlink()
+
+    # Add Job J2 with previously unused pkg.op2@1 to the OPEN V1 queue!
+    add_j2 = run(qpath, "add", "--workflow", "pkg.w2", "--input", "text=job2")
+    assert add_j2["runId"] == rid_v1
+    q_plan = run(qpath, "plan")
+    q_run = run(qpath, "run")
+    assert q_run["data"]["state"]["nodes"]["J1/step"]["outputs"]["out"]["value"] == "op1:V1:False:job1"
+    assert q_run["data"]["state"]["nodes"]["J2/step"]["outputs"]["out"]["value"] == "op2:V1:False:job2"
+    att = run(qpath, "inspect", "--run", rid_v1, "--attempt", "J2:J2/step:1")
+    assert att["data"]["package"]["commit"] == v1_commit
+    assert att["data"]["package"]["sha256"] == sync_v1["packages"]["pkg"]["sha256"]
+    events = subprocess.run([site.ap, "events", "--run", rid_v1, "--json"], cwd=qpath, env=site.env, capture_output=True, text=True, check=True).stdout
+    for blob in (json.dumps(q_plan), json.dumps(q_run), json.dumps(att), events):
+        assert marker not in blob, "file:// URL marker leaked into JSON or events"
+    with sqlite3.connect(site.database) as db:
+        for table, col in (("runs", "plan"), ("history", "record")):
+            for (text,) in db.execute(f"SELECT {col} FROM {table} WHERE {'id' if table == 'runs' else 'run'}=?", (rid_v1,)):
+                assert marker not in text, f"file:// URL marker leaked into SQLite {table}"
+
+    # Restore V2 on disk -> new queue gets V2!
+    (qpath / "autopilot.vendor").mkdir()
+    shutil.copytree(v2_vendor_saved, qpath / "autopilot.vendor/pkg")
+    (qpath / "autopilot.lock").write_text(v2_lock_saved)
+    rid_v2 = run(qpath, "add", "--workflow", "pkg.w2", "--input", "text=new")["runId"]
+    assert rid_v2 != rid_v1
+    assert run(qpath, "run")["data"]["state"]["nodes"]["J1/step"]["outputs"]["out"]["value"] == "op2:V2:False:new"
+
+    # Independent cleanup of old V1 run keeps V2 run and project's autopilot.vendor intact!
+    run(qpath, "clean", "--run", rid_v1)
+    assert not (site.state / rid_v1).exists()
+    assert (site.state / rid_v2 / "packages/pkg").is_dir()
+    assert (qpath / "autopilot.vendor/pkg/templates/version.txt").read_text() == "V2"
+
+    # Damaging a pinned package before run starts on an open queue must fail with storage (not missing_tool).
+    pre_path = root / "pkg-preflight-damage"
+    pre_path.mkdir()
+    (pre_path / "autopilot.toml").write_text(f'version = 2\n[packages]\npkg = {{ git = "file://{repo}" }}\n')
+    (pre_path / "autopilot.lock").write_text(v2_lock_saved)
+    (pre_path / "autopilot.vendor").mkdir()
+    shutil.copytree(v2_vendor_saved, pre_path / "autopilot.vendor/pkg")
+    (pre_path / "workflows").mkdir()
+    (pre_path / "workflows/plain.toml").write_text('version = 1\ninputs = ["text"]\n[[nodes]]\nid = "step"\nuses = "pkg.op3@1"\ninputs.text = { from = "input.text" }\n')
+    pre_rid = run(pre_path, "add", "--workflow", "plain", "--input", "text=check")["runId"]
+    (site.state / pre_rid / "packages/pkg/templates/version.txt").write_text("CORRUPT-BEFORE-RUN")
+    pre_err = run(pre_path, "run", code=1)
+    assert pre_err["error"]["code"] == "storage", pre_err
+    assert pre_rid in pre_err["error"]["message"] and "pkg" in pre_err["error"]["message"], pre_err
+    run(pre_path, "cancel", "--run", pre_rid)
+    run(pre_path, "clean", "--run", pre_rid)
+
+    # Case B: Direct run stopped on approval at V1 -> switch to V2 & delete source -> answer & resume gets V1, new run gets V2!
+    repo_b = root / "repo-b"
+    shutil.copytree(v2_vendor_saved, repo_b)
+    (repo_b / "templates/version.txt").write_text("V1")
+    init(repo_b)
+    git(repo_b, "add", ".")
+    git(repo_b, "commit", "-qm", "V1")
+    dpath = root / "pkg-direct"
+    dpath.mkdir()
+    (dpath / "autopilot.toml").write_text(f'version = 2\n[packages]\npkg = {{ git = "file://{repo_b}" }}\n')
+    run(dpath, "sync")
+    stopped = run(dpath, "run", "--workflow", "pkg.approval", "--input", "text=dir", code=3)
+    dir_rid = stopped["runId"]
+    req_id = run(dpath, "inbox", "--run", dir_rid)["data"][0]["requestId"]
+    (repo_b / "templates/version.txt").write_text("V2")
+    git(repo_b, "add", ".")
+    git(repo_b, "commit", "-qm", "V2")
+    run(dpath, "sync")
+    shutil.rmtree(repo_b)
+    run(dpath, "answer", req_id, "--run", dir_rid, "--approve")
+    resumed = run(dpath, "resume", "--run", dir_rid)["data"]
+    assert resumed["state"]["result"]["outputs"]["out"]["value"] == "op2:V1:False:op1:V1:False:dir"
+    fresh_direct = run(dpath, "run", "--workflow", "pkg.w2", "--input", "text=dir2")["data"]
+    assert fresh_direct["state"]["result"]["outputs"]["out"]["value"] == "op2:V2:False:dir2"
+
+    # Case C: Git queue with shadowed ./bin/run inside Git worktree!
+    gpath = root / "pkg-git"
+    (gpath / "bin").mkdir(parents=True)
+    (gpath / "workflows").mkdir()
+    shadow = gpath / "bin/run"
+    shadow.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"status":"completed","message":"shadow","outputs":{"out":"SHADOWED-WORKTREE"}}))\n')
+    shadow.chmod(0o755)
+    (gpath / "repo-marker.txt").write_text("present")
+    (gpath / "autopilot.toml").write_text(f"""version = 2
+[execution]
+queueWorkspace = "git"
+[git]
+verify = ["/bin/true"]
+[packages]
+pkg = {{ git = "file://{repo_b}" }}
+""")
+    (gpath / "autopilot.lock").write_text((dpath / "autopilot.lock").read_text())
+    shutil.copytree(dpath / "autopilot.vendor/pkg", gpath / "autopilot.vendor/pkg")
+    (gpath / "workflows/usepkg.toml").write_text("""version = 1
+inputs = ["text"]
+[[nodes]]
+id = "step"
+uses = "pkg.op3@1"
+inputs.text = { from = "input.text" }
+[outputs]
+out = { from = "step.out" }
+""")
+    init(gpath)
+    git(gpath, "add", ".")
+    git(gpath, "commit", "-qm", "consumer")
+    head_before = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=gpath, env=site.env, capture_output=True, text=True, check=True).stdout.strip()
+    git_rid = run(gpath, "add", "--workflow", "usepkg", "--input", "text=gitjob")["runId"]
+    git_res = run(gpath, "run")["data"]
+    assert git_res["state"]["nodes"]["J1/step"]["outputs"]["out"]["value"] == "op3:V2:True:gitjob"
+    head_after = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=gpath, env=site.env, capture_output=True, text=True, check=True).stdout.strip()
+    assert head_before == head_after
+    run(gpath, "clean", "--run", git_rid)
+    assert not (site.state / git_rid).exists()
+    assert (gpath / "autopilot.vendor/pkg/templates/version.txt").read_text() == "V2"
+
+    # Case D1: Modify saved template DURING execution (normal finish) -> rejected with failed + programStart=confirmed, names run & pkg, NOT reusable!
+    cpath = root / "pkg-corrupt"
+    cpath.mkdir()
+    (cpath / "autopilot.toml").write_text(f'version = 2\n[execution]\nenv = ["WAIT_BARRIER"]\n[packages]\npkg = {{ git = "file://{repo_b}" }}\n')
+    (cpath / "autopilot.lock").write_text((dpath / "autopilot.lock").read_text())
+    shutil.copytree(dpath / "autopilot.vendor/pkg", cpath / "autopilot.vendor/pkg")
+
+    barrier1 = root / "barrier1"
+    env1 = dict(site.env, WAIT_BARRIER=str(barrier1))
+    p1 = start(cpath, "run", "--workflow", "pkg.w1", "--input", "text=corrupt1", env=env1)
+    try:
+        wait(lambda: barrier1.with_name("barrier1.entered").exists())
+        with sqlite3.connect(site.database) as db:
+            corrupt_rid, = db.execute("SELECT id FROM runs WHERE workspace=? ORDER BY created DESC LIMIT 1", (str(cpath),)).fetchone()
+        (site.state / corrupt_rid / "packages/pkg/templates/version.txt").write_text("TAMPERED")
+        barrier1.with_name("barrier1.go").touch()
+        doc1, _ = check(p1, 1)
+    finally:
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait()
+    att1 = run(cpath, "inspect", "--run", corrupt_rid, "--attempt", "1:step:1")["data"]
+    assert att1["outcome"]["status"] == "failed", att1
+    assert att1["programStart"] == "confirmed", att1
+    assert corrupt_rid in att1["outcome"]["message"] and "pkg" in att1["outcome"]["message"], att1
+    run(cpath, "cancel", "--run", corrupt_rid)
+
+    # Case D2: Crash AFTER result receipt is written (before journal acceptance) + damaged template -> resume reconciles as failed + programStart=confirmed, NOT reusable!
+    barrier2 = root / "barrier2"
+    env2 = dict(site.env, WAIT_BARRIER=str(barrier2))
+    p2 = start(cpath, "run", "--workflow", "pkg.w1", "--input", "text=corrupt2", env=env2)
+    try:
+        wait(lambda: barrier2.with_name("barrier2.entered").exists())
+        with sqlite3.connect(site.database) as db:
+            crash_rid, = db.execute("SELECT id FROM runs WHERE workspace=? ORDER BY created DESC LIMIT 1", (str(cpath),)).fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            barrier2.with_name("barrier2.go").touch()
+            wait(lambda: list((site.state / crash_rid).glob("attempts/*/result")))
+            p2.kill()
+            p2.wait()
+            db.rollback()
+    finally:
+        if p2.poll() is None:
+            p2.kill()
+            p2.wait()
+    (site.state / crash_rid / "packages/pkg/templates/version.txt").write_text("TAMPERED-CRASH")
+    resumed_crash = run(cpath, "resume", "--run", crash_rid, code=3)
+    assert resumed_crash["data"]["status"]["state"] == "attention", resumed_crash
+    att2 = run(cpath, "inspect", "--run", crash_rid, "--attempt", "1:step:1")["data"]
+    assert att2["outcome"]["status"] == "failed", att2
+    assert att2["programStart"] == "confirmed", att2
+    assert crash_rid in att2["outcome"]["message"] and "pkg" in att2["outcome"]["message"], att2
+    run(cpath, "cancel", "--run", crash_rid)
+
+    # Neither damaged run may be reused by a subsequent clean run with the same input!
+    clean_run = run(cpath, "run", "--workflow", "pkg.w1", "--input", "text=corrupt1")
+    clean_att = run(cpath, "inspect", "--run", clean_run["runId"], "--attempt", "1:step:1")["data"]
+    assert clean_att["diagnostics"]["reuse"]["decision"] == "executed", clean_att
+    assert clean_run["data"]["state"]["result"]["outputs"]["out"]["value"] == "op1:V2:False:corrupt1"
+    clean_run2 = run(cpath, "run", "--workflow", "pkg.w1", "--input", "text=corrupt2")
+    clean_att2 = run(cpath, "inspect", "--run", clean_run2["runId"], "--attempt", "1:step:1")["data"]
+    assert clean_att2["diagnostics"]["reuse"]["decision"] == "executed", clean_att2
+    assert clean_run2["data"]["state"]["result"]["outputs"]["out"]["value"] == "op1:V2:False:corrupt2"
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     site = Releases(root, platform_name)
@@ -2359,4 +2697,7 @@ with tempfile.TemporaryDirectory() as tmp:
     site.publish(alternate)
     site.install(old)
     reused_artifacts()
-    print("Reused artifacts OK")
+    site.install(new)
+    sync_timeout(alternate)
+    pinned_packages()
+    print("Reused artifacts and pinned packages OK")

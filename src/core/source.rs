@@ -24,8 +24,186 @@ pub(crate) struct Project {
     pub milestones: Vec<Milestone>,
     #[serde(default)]
     pub resources: Map<usize>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub packages: Map<Package>,
     #[serde(default)]
     pub operations: Map<Declaration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Package {
+    #[schemars(length(min = 1))]
+    pub git: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1), extend("type" = "string"))]
+    pub rev: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitScheme {
+    Https,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PackageRev<'a> {
+    Head,
+    Commit(&'a str),
+    Branch(&'a str),
+    Tag(String),
+}
+
+pub(crate) fn segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+pub(crate) fn is_commit_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_ref_part(rest: &str) -> bool {
+    if rest.is_empty()
+        || rest.starts_with(['/', '-'])
+        || rest.ends_with(['/', '.'])
+        || rest.contains("//")
+        || rest.contains("..")
+        || rest.contains("@{")
+    {
+        return false;
+    }
+    if rest.chars().any(|c| {
+        c <= ' '
+            || c == '\x7f'
+            || c.is_control()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    rest.split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+pub(crate) fn parse_rev(rev: Option<&str>) -> Result<PackageRev<'_>, String> {
+    let Some(raw) = rev else {
+        return Ok(PackageRev::Head);
+    };
+    if raw.is_empty() {
+        return Err("rev: expected nonempty string".into());
+    }
+    if let Some(rest) = raw.strip_prefix("refs/heads/") {
+        if valid_ref_part(rest) {
+            return Ok(PackageRev::Branch(raw));
+        }
+        return Err(format!("rev: invalid branch reference {raw:?}"));
+    }
+    if let Some(rest) = raw.strip_prefix("refs/tags/") {
+        if valid_ref_part(rest) {
+            return Ok(PackageRev::Tag(raw.into()));
+        }
+        return Err(format!("rev: invalid tag reference {raw:?}"));
+    }
+    if raw.starts_with("refs/") {
+        return Err(format!(
+            "rev: unsupported reference {raw:?}, expected commit, tag, refs/tags/NAME or refs/heads/NAME"
+        ));
+    }
+    if is_commit_oid(raw) {
+        return Ok(PackageRev::Commit(raw));
+    }
+    if matches!(raw.len(), 40 | 64) && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("rev: commit hashes must use lowercase hexadecimal digits".into());
+    }
+    if matches!(raw, "HEAD" | "@") {
+        return Err(format!("rev: invalid revision {raw:?}"));
+    }
+    if valid_ref_part(raw) {
+        return Ok(PackageRev::Tag(format!("refs/tags/{raw}")));
+    }
+    Err(format!("rev: invalid revision {raw:?}"))
+}
+
+pub(crate) fn validate_git_url(url: &str) -> Result<GitScheme, String> {
+    if url.is_empty() || url.contains('\0') || url.chars().any(|c| c.is_control()) {
+        return Err("git: expected nonempty URL without control characters".into());
+    }
+    if url.contains('?') || url.contains('#') {
+        return Err("git: query parameters and URL fragments are not allowed".into());
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        if rest.chars().any(|c| c.is_whitespace() || c == '\\') {
+            return Err("git: invalid https:// URL".into());
+        }
+        let Some((authority, path)) = rest.split_once('/') else {
+            return Err("git: expected https:// repository URL with path".into());
+        };
+        if authority.is_empty() {
+            return Err("git: expected host in https:// URL".into());
+        }
+        if authority.contains('@') {
+            return Err("git: embedded credentials are not allowed".into());
+        }
+        let valid_authority = if let Some(after) = authority.strip_prefix('[') {
+            let Some((host, tail)) = after.split_once(']') else {
+                return Err("git: invalid host in https:// URL".into());
+            };
+            !host.is_empty()
+                && (tail.is_empty()
+                    || tail
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+        } else {
+            match authority.split_once(':') {
+                Some((host, port)) => {
+                    !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                }
+                None => true,
+            }
+        };
+        if !valid_authority || path.is_empty() {
+            return Err("git: invalid https:// repository URL".into());
+        }
+        return Ok(GitScheme::Https);
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        if !rest.starts_with('/') {
+            let authority = rest.split('/').next().unwrap_or_default();
+            if authority.contains('@') {
+                return Err("git: embedded credentials are not allowed".into());
+            }
+            return Err("git: local file:// URL must be an absolute path".into());
+        }
+        if rest.len() <= 1 || rest.split('/').any(|part| part == "..") {
+            return Err("git: invalid local file:// repository path".into());
+        }
+        return Ok(GitScheme::File);
+    }
+    Err("git: expected https:// or file:// URL".into())
+}
+
+pub(crate) fn validate_packages(packages: &Map<Package>, file: &str) -> Result<(), String> {
+    let mut seen = Map::<String>::new();
+    for (name, pkg) in packages {
+        if !segment(name) {
+            return Err(format!(
+                "{file} packages.{name}: expected package name segment"
+            ));
+        }
+        let lower = name.to_lowercase();
+        if let Some(other) = seen.insert(lower, name.clone()) {
+            return Err(format!(
+                "{file} packages: ambiguous package names {other:?} and {name:?}"
+            ));
+        }
+        validate_git_url(&pkg.git).map_err(|e| format!("{file} packages.{name}.{e}"))?;
+        parse_rev(pkg.rev.as_deref()).map_err(|e| format!("{file} packages.{name}.{e}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -266,7 +444,7 @@ pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, St
             )
         })?;
 
-    if file == "autopilot.toml"
+    if file.ends_with("autopilot.toml")
         && let Some(old) = raw.get("execution").and_then(|e| e.get("maxRetries"))
     {
         let hint = match old.as_integer() {

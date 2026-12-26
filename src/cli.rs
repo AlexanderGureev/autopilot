@@ -28,7 +28,7 @@ pub(crate) fn active_queue() -> Message {
 }
 
 use clap::{CommandFactory, Parser, Subcommand};
-use observation::{command_line, safe, single_line, size};
+use observation::{command_line, package_line, safe, single_line, size};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -71,6 +71,10 @@ pub(crate) enum Command {
         #[arg(value_parser = ["stable", "nightly"])]
         channel: Option<String>,
     },
+
+    /// Synchronize declared Git packages into autopilot.vendor and autopilot.lock
+    #[command(after_help = "ap sync")]
+    Sync,
 
     /// Create a sample project in ./autopilot-demo and run it. Needs Python 3, calls no models
     #[command(after_help = "ap demo")]
@@ -749,6 +753,40 @@ pub(crate) fn print_result(
         return 1;
     }
     exit
+}
+
+pub(crate) fn sync(locale: &Locale, data: &crate::app::packages::SyncResult) -> String {
+    let mut text = if !data.changed {
+        if data.packages.is_empty() {
+            tr!(locale, "No packages are declared. Nothing changed.")
+        } else {
+            tr!(locale, "Packages are up to date. Nothing changed.")
+        }
+    } else if data.packages.is_empty() {
+        tr!(locale, "Removed all managed packages.")
+    } else {
+        tr!(locale, "Packages synchronized.")
+    };
+    for (name, info) in &data.packages {
+        let line = package_line(
+            locale,
+            name,
+            &info.commit,
+            &info.sha256,
+            info.rev.as_deref(),
+        );
+        write!(text, "\n{line}").unwrap();
+    }
+    if !data.removed.is_empty() {
+        let names = data.removed.join(", ");
+        write!(
+            text,
+            "\n{}",
+            tr!(locale, "Removed packages  {names}", names)
+        )
+        .unwrap();
+    }
+    text
 }
 
 pub(crate) fn history(locale: &Locale, data: &crate::app::history::History) -> String {

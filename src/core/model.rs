@@ -73,6 +73,56 @@ fn plan_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u8, D::Err
     Ok(version)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct PackageInfo {
+    pub commit: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct PackageBinding {
+    pub name: String,
+    pub commit: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+impl PackageBinding {
+    pub fn new(name: String, info: &PackageInfo) -> Self {
+        Self {
+            name,
+            commit: info.commit.clone(),
+            sha256: info.sha256.clone(),
+            rev: info.rev.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PackageSources {
+    pub source_sha256: String,
+    pub commit: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    pub project: String,
+    pub workflows: Map<String>,
+}
+
+impl PackageSources {
+    pub fn info(&self) -> PackageInfo {
+        PackageInfo {
+            commit: self.commit.clone(),
+            sha256: self.sha256.clone(),
+            rev: self.rev.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +141,8 @@ pub(crate) struct Plan {
     pub execution: Execution<RetryPolicy>,
     pub notifications: Notifications,
     pub resources: Map<usize>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub packages: Map<PackageInfo>,
     pub definitions: Map<Definition>,
     pub nodes: Map<Step>,
     pub reviews: Map<Review>,
@@ -173,6 +225,8 @@ pub(crate) struct Step {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Definition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
     #[serde(flatten)]
@@ -298,6 +352,10 @@ pub(crate) struct Material {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Assignment {
     pub uses: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_sha256: Option<String>,
     pub operation: Operation,
     pub outputs: Values,
 }
@@ -862,6 +920,8 @@ pub(crate) struct Chain {
 pub(crate) struct Sources {
     pub project: String,
     pub workflows: Map<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub packages: Map<PackageSources>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
