@@ -27,7 +27,7 @@ Autopilot — локальный CLI на Rust для запуска коман�
 - **Дочерние процессы и провайдеры** — `src/process.rs`, `src/process/provider/`. Группа процессов с потоками и пределом ответа — `src/process/group.rs`, ответ программы источника — `src/process/capture.rs`. Регистрация в `src/main.rs`.
 - **Материалы, каталоги local, квитанции и очистка** — `src/app/materials.rs`, `src/app/receipt.rs`, `src/app/cleanup.rs`. Деревья, объекты, получение пакетов и служебные ссылки запуска — `src/git.rs`, `src/git/packages.rs`, `src/git/cleanup.rs`. SQLite и сохранность материалов — `src/storage.rs`, `src/storage/`.
 - **Симуляция и тесты** — `src/simulation/`, `scenarios/`, `tests/`. [Реестр инвариантов](docs/invariants.md) и проверка модели — `src/simulation/model_checking.rs`, `src/simulation/model_checking/`.
-- **Примеры и руководство** — `examples/`, `docs/`, `src/cli/examples.rs`, `src/cli/help.rs`, `src/cli/keys.rs`.
+- **Встроенные примеры и демо** — `examples/`, каталог, подготовка и выбор запуска в `src/app/demo.rs`, `src/app/demo/`. Карточки и галерея — `src/cli/examples.rs`, `src/cli/examples/`. Руководство — `docs/`, `src/cli/help.rs`, `src/cli/keys.rs`.
 - **Проверки, сборка и публикация** — `tools/`, `.github/workflows/`.
 
 ## Статус

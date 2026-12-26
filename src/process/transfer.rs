@@ -20,6 +20,31 @@ fn selected(path: &Path, target: Destination, handoff: Option<&str>) -> io::Resu
     Ok(command)
 }
 
+pub(crate) fn client(
+    path: &Path,
+    root: &Path,
+    args: &[&str],
+    transfer: Option<&Entry>,
+) -> io::Result<Command> {
+    let mut cmd = if let Some(entry) = transfer {
+        let mut cmd = selected(path, Destination::Saved(entry.clone()), None)?;
+        cmd.arg("--");
+        cmd
+    } else {
+        Command::new(path)
+    };
+    cmd.current_dir(root)
+        .args(args)
+        .env_clear()
+        .envs(crate::app::environment::inherited());
+    for name in ["TERM", "NO_COLOR", "AUTOPILOT_LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    Ok(cmd)
+}
+
 pub(crate) fn send(path: &Path, target: Destination, handoff: Option<&str>) -> io::Error {
     match selected(path, target, handoff) {
         Ok(mut command) => command.arg("--").args(std::env::args_os().skip(1)).exec(),

@@ -32,7 +32,14 @@ def variant(root, cli, version):
     source = root / "fixture"
     source.mkdir()
     shutil.copytree(ROOT / "src", source / "src")
-    for path in ("examples", "locales", "scenarios", "tools", "tests"):
+    # The older demo reads another key and has its own tool requirements.
+    shutil.copytree(ROOT / "examples", source / "examples")
+    tasks = source / "examples/feature/tasks"
+    (tasks / "010-json.txt").rename(tasks / "old-json.txt")
+    demos = source / "src/app/demo/catalog.rs"
+    demos.write_text(demos.read_text().replace("010-json.txt", "old-json.txt")
+                     .replace('tools: &["python3"]', 'tools: &["python3", "sh"]', 1))
+    for path in ("locales", "scenarios", "tools", "tests"):
         (source / path).symlink_to(ROOT / path)
     for path in ("Cargo.toml", "Cargo.lock"):
         data = (ROOT / path).read_text()
@@ -208,9 +215,13 @@ def free(run_id):
 
 
 def watch(path, run_id, expected, columns=110, keys=b""):
+    return screen(path, ["watch", "--run", run_id], expected, columns, keys)
+
+
+def screen(path, args, expected, columns=110, keys=b""):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
-    process = subprocess.Popen([site.ap, "watch", "--run", run_id], cwd=path,
+    process = subprocess.Popen([site.ap, *args], cwd=path,
                                env=dict(site.env, TERM="xterm"), stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     deadline = time.monotonic() + 60
@@ -1340,6 +1351,50 @@ def first_commit():
     switch(old)
     (site.home / "launcher").write_text("")
     (site.home / "effects").unlink()
+
+
+def gallery():
+    # The prepared queue and its sources belong to the old installation.
+    saved = site.cli.resolve()
+    tty, master = screen(root, ["demo"], "Checked plan", keys=b"p")
+    os.write(master, b"\x1b")
+    try:
+        wait(lambda: select.select([master], [], [], 0.1)[0] and b"Live demos" in os.read(master, 16384))
+        os.write(master, b"q")
+        assert tty.wait(timeout=60) == 0
+    finally:
+        os.close(master)
+    [path] = (site.versions.parent / "demos/feature").iterdir()
+    queued = run(path, "status")
+    rid = queued["runId"]
+    assert queued["data"]["state"] == "queued" and queued["data"]["build"]["version"] == old
+    assert queued["data"]["jobs"][0]["source"]["key"] == "old-json.txt"
+    assert run(root, "get", "demo")["data"]["demos"]["feature"]["tools"] == ["python3", "sh"]
+    switch(new)
+    assert run(root, "demo", "feature", code=2)["runId"] == rid
+    unavailable = saved.with_suffix(".away")
+    saved.rename(unavailable)
+    try:
+        failed = subprocess.run([site.ap, "status", "--run", rid, "--json"], cwd=root, env=site.env,
+                                capture_output=True, timeout=60)
+        assert failed.returncode == 1 and rid in json.loads(failed.stdout)["error"]["message"]
+        tty, master = screen(root, ["demo"], rid)
+        os.write(master, b"q")
+        assert tty.wait(timeout=60) == 0
+        os.close(master)
+    finally:
+        unavailable.rename(saved)
+    tty, master = screen(root, ["demo", "feature"], "implement")
+    os.write(master, b"q")
+    assert tty.wait(timeout=60) == 0
+    os.close(master)
+    wait(lambda: run(path, "status")["data"]["state"] == "succeeded")
+    assert run(path, "status")["runId"] == rid
+    current, _ = check(start(root, "demo", "feature"))
+    assert current["command"] == "run" and current["runId"] != rid
+    assert current["data"]["status"]["build"]["version"] == new
+    assert Path(current["data"]["status"]["workspace"]) != path
+    assert run(path, "status", "--run", rid)["data"]["build"]["version"] == old
 
 
 def direct():
@@ -2768,6 +2823,15 @@ with tempfile.TemporaryDirectory() as tmp:
     transfer()
     safety()
     print("Pinned runs OK", old, new)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp).resolve()
+    site = Releases(root, platform_name)
+    site.publish(cli)
+    site.install(site.publish(alternate))
+    gallery()
+    print("Pinned demo OK")
 
 
 with tempfile.TemporaryDirectory() as tmp:

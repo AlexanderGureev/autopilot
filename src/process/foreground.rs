@@ -96,7 +96,6 @@ pub(crate) fn start(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     after: Option<usize>,
 ) -> io::Result<Launch> {
-    let mut signals = Signals::new()?;
     let dir = super::socket::tempdir()?;
     let path = dir.path().join("s");
     let listener = UnixListener::bind(&path)?;
@@ -112,9 +111,22 @@ pub(crate) fn start(
     } else {
         cmd.env_remove(AFTER);
     }
-    let mut child = cmd.spawn()?;
+    launch_client(cmd, Some(&listener))
+}
 
-    let result = wait(&mut child, &listener, &mut signals);
+// The parent has handed over the terminal. The child can be an observer
+// or the regular foreground launcher with its own detachable driver.
+pub(crate) fn attached(command: Command) -> io::Result<u8> {
+    match launch_client(command, None)? {
+        Launch::Exited(code) => Ok(code),
+        _ => unreachable!("no detach socket"),
+    }
+}
+
+fn launch_client(mut cmd: Command, listener: Option<&UnixListener>) -> io::Result<Launch> {
+    let mut signals = Signals::new()?;
+    let mut child = cmd.spawn()?;
+    let result = wait(&mut child, listener, &mut signals);
     if result.is_err() {
         let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM);
         child.wait()?;
@@ -122,14 +134,18 @@ pub(crate) fn start(
     result
 }
 
-fn wait(child: &mut Child, listener: &UnixListener, signals: &mut Signals) -> io::Result<Launch> {
+fn wait(
+    child: &mut Child,
+    listener: Option<&UnixListener>,
+    signals: &mut Signals,
+) -> io::Result<Launch> {
     let mut peers: Vec<(UnixStream, Vec<u8>)> = Vec::new();
     loop {
-        let listen = peers.len() < MAX_PEERS;
+        let listen = listener.filter(|_| peers.len() < MAX_PEERS);
         let ready = {
             let mut fds = Vec::with_capacity(2 + peers.len());
             fds.push(PollFd::new(signals.fd(), PollFlags::POLLIN));
-            if listen {
+            if let Some(listener) = listen {
                 fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
             }
             for (stream, _) in &peers {
@@ -145,7 +161,7 @@ fn wait(child: &mut Child, listener: &UnixListener, signals: &mut Signals) -> io
             }
         };
 
-        let offset = 1 + usize::from(listen);
+        let offset = 1 + usize::from(listen.is_some());
         for i in (0..peers.len()).rev() {
             if ready[offset + i] {
                 let (stream, buf) = &mut peers[i];
@@ -159,7 +175,9 @@ fn wait(child: &mut Child, listener: &UnixListener, signals: &mut Signals) -> io
             }
         }
 
-        if listen && ready[1] {
+        if let Some(listener) = listen
+            && ready[1]
+        {
             // The driver sends its short generated ID only after restoring
             // the terminal and redirecting stdio to /dev/null.
             while peers.len() < MAX_PEERS {

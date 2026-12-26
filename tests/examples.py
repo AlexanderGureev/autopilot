@@ -207,14 +207,93 @@ def feature():
     # Only a real run exercises the shipped script, its execute bit and file handoff.
     shipped, project = project, base / "demo"
     project.mkdir()
-    reply = ap("demo")
-    attempts = reply["data"]["state"]["attempts"]
-    assert attempts == {"J1/implement": 2, "J1/review-json": 2, "J1/review-text": 2, "J1/test": 1}
-    assert ap("demo", code=2)["error"]["code"] == "invalid_request"
+    legacy = project / "autopilot-demo"
+    legacy.mkdir()
+    (legacy / "keep").write_text("owner")
+    first = ap("demo")
+    assert first["command"] == "run"
+    assert first["data"]["state"]["attempts"] == {
+        "J1/implement": 2, "J1/review-json": 2, "J1/review-text": 2, "J1/test": 1,
+    }
+    raw = call(cli, "demo", "--json")
+    second = json.loads(raw)
+    assert b"\x1b" not in raw and second["command"] == "run"
+    assert first["runId"] != second["runId"]
+    assert contents(project) == {"autopilot-demo/keep": b"owner"}
 
-    project /= "autopilot-demo"
-    assert contents(project) == contents(shipped)
-    assert artifact("J1", reply["runId"])
+    root = Path(first["data"]["status"]["workspace"])
+    assert root == Path(second["data"]["status"]["workspace"])
+    assert root.is_relative_to(home / ".local/share/autopilot/demos")
+    assert contents(root) == contents(shipped)
+    script = root / "bin/agent"
+    assert script.stat().st_mode == (shipped / "bin/agent").stat().st_mode
+    checked = artifact("J1", first["runId"])
+    program = home / "tasks.py"
+    program.write_bytes(checked)
+    tasks = b"Fix login\nWrite docs\n"
+    for flags, expected in (([], tasks), (["--json"], b'["Fix login", "Write docs"]\n')):
+        actual = subprocess.check_output([sys.executable, program, "list", *flags], input=tasks, env=env)
+        assert actual == expected
+    output = ap("inspect", "J1", "--run", first["runId"])["data"]["result"]["outputs"]
+    assert '["Fix login", "Write docs"]' in output["modes"]["value"]
+
+    script.write_text("#!/bin/sh\nexit 56\n")
+    assert ap("demo", "feature", code=2)["error"]["code"] == "invalid_request"
+    assert "exit 56" in script.read_text()
+    script.unlink()
+    script.symlink_to(shipped / "bin/agent")
+    assert ap("demo", code=2)["error"]["code"] == "invalid_request"
+    assert script.is_symlink()
+    assert len(ap("history")["data"]["runs"]) == 0
+
+
+def issues():
+    global project
+    unpack("issues")
+    if installed_home:
+        return
+    # The printable instructions must produce the same queue as the gallery.
+    instructions = ap("get", "examples", "issues")["data"]["instructions"]
+    commands = [shlex.split(line)[1:] for line in instructions.splitlines()
+                if line.strip().startswith("ap add ")]
+    assert commands == [["add", "Z-101"], ["add", "QA-7", "--after", "J1"], ["add", "--all"]]
+    for args in commands:
+        ap(*args)
+    manual = ap("plan")["data"]
+    project = base
+    # Separate terminals contend for the same name. Only one can prepare the queue.
+    args = [cli, "demo", "issues", "--json"]
+    children = [subprocess.Popen(args, cwd=project, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE) for _ in range(2)]
+    replies = {}
+    for child in children:
+        out, err = child.communicate(timeout=120)
+        assert child.returncode in (0, 2), (out[-500:], err[-500:])
+        replies[child.returncode] = json.loads(out)
+    reply = replies[0]
+    assert replies[2]["command"] == "demo" and replies[2]["error"]["code"] == "invalid_request"
+    assert replies[2]["runId"] == reply["runId"]
+    assert reply["command"] == "run"
+    data = reply["data"]
+    plan = data["plan"]
+    manual["workspace"] = plan["workspace"]
+    assert plan == manual
+    jobs = plan["queue"]["jobs"]
+    keys = ["Z-101", "QA-7", "A-20", "UI-4", "DOC-3"]
+    assert [j["source"]["key"] for j in jobs] == keys
+    assert [j["after"] for j in jobs] == [[], ["J1"], [], [], []]
+    assert plan["execution"]["maxParallel"] == 2
+    issued = [a["nodeId"] for event in data["history"] for a in event["actions"] if a["type"] == "start"]
+    assert issued[:2] == ["J1/note", "J3/note"] and len(issued) == 5
+    paths = set()
+    for job, key, observed in zip(jobs, keys, ["costs 90", "costs 100", "Lamp 42", "enabled = False", "14 days"]):
+        job_id = job["jobId"]
+        note = artifact(job_id, reply["runId"]).decode()
+        assert plan["inputs"][job_id + "/prompt"] in note and key in note
+        assert observed in note and "Check passed" in note
+        [item] = ap("inspect", job_id, "--run", reply["runId"])["data"]["artifacts"]
+        paths.add(item["path"])
+    assert len(paths) == 5
 
 
 def manual_inputs():
@@ -498,7 +577,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "developer", "research", "drawings", "generate", "competitors", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -509,6 +588,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert step["diagnostics"]["reuse"]["runId"] == first
                 assert (project / "outbox").read_bytes() == 2 * (project / "inbox/sample.txt").read_bytes()
     feature()
+    issues()
     competitors()
     research()
     drawings()

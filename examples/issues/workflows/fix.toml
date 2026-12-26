@@ -9,3 +9,4 @@ inputs.prompt = { from = "input.prompt" }
 
 [outputs]
 note = { from = "note.note" }
+observation = { from = "note.observation" }

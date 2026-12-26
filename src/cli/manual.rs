@@ -15,8 +15,20 @@ struct Reference {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Example {
+    #[serde(default)]
+    pub story: Option<Story>,
+    #[serde(default)]
+    pub steps: Map<String>,
     pub purpose: String,
     pub instructions: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Story {
+    pub task: String,
+    pub flow: String,
+    pub result: String,
 }
 
 pub(super) struct Manual {

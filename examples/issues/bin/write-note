@@ -1,16 +1,60 @@
 #!/usr/bin/env python3
-"""Stand in for the program or the agent that does the work."""
+"""Check one store ticket against local sample data."""
 import json
 import sys
+import time
 from pathlib import Path
+
+
+def checkout(amount, discount=0):
+    return amount - amount * discount // 100
+
+
+def search(query):
+    products = {"desk lamp": "Lamp 42"}
+    return products.get(" ".join(query.casefold().split()))
+
+
+def cart(items):
+    return ("Your cart is empty" if not items else "", bool(items))
+
 
 request = json.load(sys.stdin)
 inputs = request["inputs"]
-note = Path(request["artifactDir"]) / "note.txt"
-note.write_text(f"{inputs['issue']}: {inputs['prompt']}\n", encoding="utf-8")
+key = inputs["issue"]
+if key == "Z-101":
+    time.sleep(3)
+    total = checkout(100, 10)
+    observation = f"100 with 10% off costs {total}."
+    passed = total == 90
+elif key == "QA-7":
+    time.sleep(2)
+    total = checkout(100)
+    observation = f"100 without a coupon costs {total}."
+    passed = total == 100
+elif key == "A-20":
+    time.sleep(2)
+    product = search("  DeSk   LAMP ")
+    observation = f"Searching for '  DeSk   LAMP ' found {product}."
+    passed = product == search("desk lamp") == "Lamp 42"
+elif key == "UI-4":
+    time.sleep(2)
+    hint, enabled = cart([])
+    observation = f"Empty cart shows '{hint}'. Checkout enabled = {enabled}."
+    passed = bool(hint) and not enabled
+elif key == "DOC-3":
+    time.sleep(2)
+    policy_days = 14
+    example = "You can request a refund within 14 days."
+    observation = f"Help says '{example}' Policy allows {policy_days} days."
+    passed = f"within {policy_days} days" in example
+else:
+    sys.exit(f"Unknown ticket {key}")
 
-print(json.dumps({
-    "status": "completed",
-    "message": f"The note for {inputs['issue']} is ready",
-    "outputs": {"note": "note.txt"},
-}))
+if not passed:
+    sys.exit(f"{key} failed. {observation}")
+message = f"{key} · {observation} Check passed."
+name = key + ".txt"
+note = Path(request["artifactDir"]) / name
+note.write_text(f"{inputs['prompt']}\n{message}\n", encoding="utf-8")
+print(json.dumps({"status": "completed", "message": message, "outputs": {"note": name, "observation": f"{key:<6}  {observation}"}}))

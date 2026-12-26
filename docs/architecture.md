@@ -58,6 +58,7 @@ CLI/TUI             → locale → message
 | Interfaces | Arguments, keys, confirmations, output | `cli.rs`, `cli/commands.rs`, `cli/watch.rs` |
 | Messages and language | Text for people in English, its wording in another language | `message.rs`, `locale.rs`, `cli/manual.rs`, `../locales/` |
 | Application | The address of a run, the driver process, commands, packages, reading | `app/control.rs`, `app/runs.rs`, `app/packages.rs`, `app/reading.rs` |
+| Examples and demos | Embedded catalogue, preparation, copies, selection of saved runs | `app/demo.rs`, `app/demo/` and the screen in `cli/examples/` |
 | Sources | Files, headers of specs, replies of programs, bindings and the batch of changes | `project/files.rs`, `project/external.rs`, `app/specs.rs`, `app/sources.rs`, `app/queue.rs` |
 | Compiler | Expansion, ports, cycles, the full plan of the queue | `core/compiler.rs`, `core/ports.rs`, `core/queue.rs` |
 | Scheduler | Ready steps and reasons for waiting | `core/scheduler.rs` |
@@ -66,6 +67,10 @@ CLI/TUI             → locale → message
 | Runtime | Actions, processes, worktrees, package fetch, materials and receipts | `app/work.rs`, `process.rs`, `git.rs`, `git/packages.rs`, `app/materials.rs`, `app/reuse.rs`, `app/receipt.rs` |
 | Storage | Atomic writes, versions and integrity | `storage.rs`, `storage/` |
 | Views | The summary, attempts, deliveries, reply schemas | `app/view.rs`, `app/inspection.rs`, `app/delivery.rs`, `app/schema.rs` |
+
+**Built-in projects.** Only the assembly root and `cli::examples` use the public surface of `app::demo`. Its catalogue supplies `get examples`, release archives, demo help and the gallery. Mark a project for offline playback in its catalogue entry and keep the work itself in the example's TOML and programs. The CLI owns the display and input. The application chooses the project by name and exact build, checks its files and serializes preparation per name. The regular queue, version check, driver lease and history own the run. The gallery releases the terminal to the ordinary client and reads results through status and inspect. Only clean removes a saved result.
+
+The [architecture check](../tools/architecture.rs) enforces import directions, private submodules and the absence of direct dependencies from demos to the engine, adapters and journal. Review the registration and command flow for special cases based on names. The import graph cannot detect those decisions.
 
 The core is synchronous. The time, IDs and facts come in as inputs. A process rule returns a `Next` proposal. Only the Engine changes the state. Execution, replay and Simulation use the same transitions.
 

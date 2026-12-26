@@ -30,7 +30,7 @@ In [sources.NAME] set adapter, workflow, inputs and either directory (files, spe
 program = """
 A program as a source
 external runs argv from the project root without a shell, with an empty stdin and only PATH and HOME. Every available and add starts it once, a preview and the confirmation in watch too. It may use the network. It must only read. On success it exits with 0 and prints one JSON document up to 8 MiB
-  {"version":1,"items":[{"key":"Z-101","text":"Fix checkout"},{"key":"A-20","text":"Fix search"}]}
+  {"version":1,"items":[{"key":"Z-101","text":"Check a 10% coupon on a 100 order."},{"key":"QA-7","text":"Check the same order without a coupon."},{"key":"A-20","text":"Find the same product with spaces and mixed case."},{"key":"UI-4","text":"Check the hint and checkout button for an empty cart."},{"key":"DOC-3","text":"Compare the refund example with the 14-day policy."}]}
 The fields are key and text. --all keeps the order of items. The queue pins the command, but a local script may change later. The program sets the timeouts of its own requests. Its helpers have to stay in its process group. Do not put secrets in the TOML, argv or records. See ap get examples issues."""
 specs = """
 Specs
@@ -66,8 +66,18 @@ recovery = "After a failure repeat the preview. If the record is still there, ch
 result = "A single safe run needs no prompt. The common yes covers only safe runs. Check pending and use nextCommand in a terminal for each risky run. Without a terminal or with --json code 3 leaves decisions pending. Refusal returns 4. Preview never asks."
 
 [commands.demo]
-files = "The files are those of ap get examples feature. Edit them to go on with your own task. The command never writes into an existing autopilot-demo."
-result = "Creates autopilot-demo in the current directory, then does ap add 010-json.txt and ap run there. The screen, the output and the exit code are those of ap run, with --json too. A run takes about 25 seconds."
+names = "Available demos — {{demos}}. Requires Python 3. All roles and Jira run locally without models or network."
+files = """
+In the gallery
+ ↑↓ select     Enter start or return    q quit
+ p plan        h history                c editable copy
+Previewing a plan creates a training project and queue.
+In the result, f opens files, i shows paths and w opens the graph.
+During a run, q returns to the list and leaves work in the background."""
+result = """
+ap demo NAME opens one demo directly. Repeating keeps the previous result.
+Without a terminal or with --json the default is feature.
+An open queue prevents a duplicate. A new start returns the output and exit code of ap run."""
 
 [commands.events]
 cursor = "JSONL, one document of version 2 per record. data.cursor is strictly greater than N, the first cursor is 1. Keep the last cursor. N = 0 by default."

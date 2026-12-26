@@ -1,7 +1,6 @@
 pub(crate) mod cleanup;
 pub(crate) mod commands;
-mod examples;
-pub(crate) use examples::DEMO;
+pub(crate) mod examples;
 pub(crate) mod help;
 pub(crate) use cleanup::confirm;
 
@@ -76,9 +75,12 @@ pub(crate) enum Command {
     #[command(after_help = "ap sync")]
     Sync,
 
-    /// Create a sample project in ./autopilot-demo and run it. Needs Python 3, calls no models
+    /// Open the live gallery or run one offline example by name
     #[command(after_help = "ap demo")]
-    Demo,
+    Demo {
+        /// Exact name from ap get demo
+        name: Option<String>,
+    },
 
     /// Show the root help or the help of a command
     #[command(after_help = "ap help plan")]

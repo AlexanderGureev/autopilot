@@ -26,3 +26,4 @@ outputs.accepted = { type = "boolean" }
 kind = "external"
 argv = ["./bin/agent", "test"]
 inputs.script = { type = "string", format = "artifact" }
+outputs.modes = { type = "string" }

@@ -1,5 +1,8 @@
 version = 2
 
+[execution]
+maxParallel = 2
+
 [sources.jira]
 adapter = "external"
 argv = ["./bin/read-issues", "ready"]
@@ -13,3 +16,4 @@ argv = ["./bin/write-note"]
 inputs.issue = { type = "string", minLength = 1 }
 inputs.prompt = { type = "string", minLength = 1 }
 outputs.note = { type = "string", format = "artifact" }
+outputs.observation = { type = "string" }

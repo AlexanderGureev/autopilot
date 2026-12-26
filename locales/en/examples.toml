@@ -5,16 +5,18 @@ purpose = "Two commands in order, without Git or models"
 instructions = "In an empty directory create workflows and save both TOML files. Check the plan. The run needs /bin/echo. When asked, run ap run --workflow checks and look at ap status --workflow checks."
 
 [feature]
-purpose = "Add --json with mock agents, parallel reviews, a repair and tests"
+purpose = "Add JSON and preserve plain text"
+story.task = "Add --json to tasks.py list for ticket 010-json.txt."
+story.flow = "A local script plays the author and two reviewers.\nBoth recheck the fix before tests can start."
+story.result = "A tested tasks.py and both output formats."
+steps = { implement = "Writing the script", review-json = "Checking JSON", review-text = "Checking text", test = "Running tests" }
 instructions = """
 Save the files in an empty directory. You need Python 3 and /usr/bin/env.
   chmod +x bin/agent
-  ap add 010-json.txt
-  ap plan
-  ap run
-Open ap watch in a second terminal in the same directory. Each turn takes five seconds. The first version breaks plain text output. After the repair both reviewers run again. The tests run once.
+  {{commands}}
+Open ap watch in a second terminal in the same directory. Compare the first parallel reviews with the reviews after the repair. The tests run once.
   ap inspect J1
-The script artifact is the checked tasks.py. Save it before clean."""
+The script artifact is the checked tasks.py. The modes output shows both formats. Save the file before clean."""
 
 [developer]
 purpose = "One graph for a manual prompt and texts, a review and a submission by spec"
@@ -121,18 +123,19 @@ The preview shows research × N without members. maxItems = 20 in search@1's out
 Omitting an answer stops with code 3 before the first missing step, including search."""
 
 [issues]
-purpose = "Assignments from a program that reads a tracker, without files in between"
+purpose = "Work through a store queue"
+story.task = "Check five store tickets from a local Jira stand-in."
+story.flow = "Coupon Z-101 and search A-20 start together.\nQA-7 checks full price after Z-101 passes."
+story.result = "Five notes with the findings."
 instructions = """
 Save the files with their paths in an empty directory. You need /bin/sh, and for the run Python 3.
   chmod +x bin/read-issues bin/write-note
   ./bin/read-issues ready
   ap available
-  ap add --all --dry-run
-The program prints its records in the order of their priority. Z-101 becomes J1 and A-20 becomes J2. available and every add start the program again, a preview too.
-  ap add --all
-  ap run
+In an empty project Z-101 gets J1. If the ID differs, use it after --after. Running ap add --all alone omits that dependency.
+  {{commands}}
   ap inspect J1
-From here on the jobs use the saved text, the tracker is not needed. To connect your own service change only bin/read-issues. Keep passwords out of the TOML, the arguments and the records."""
+The last add takes A-20, UI-4 and DOC-3. Each of J1–J5 has a note. Every available and add reads the source again. To connect your own service change bin/read-issues. Keep passwords out of the TOML, the arguments and the records."""
 
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"

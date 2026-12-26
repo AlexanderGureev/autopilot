@@ -47,7 +47,9 @@ JSON, the plan and the run journal are the same in every language, so scripts an
 
 ### First run
 
-`ap demo` runs a ready example. It creates the directory `autopilot-demo`, where a script plays the developer and two reviewers. You need Python 3. [Replacing the script with Codex and Claude](../README.md#connect-codex-and-claude).
+`ap demo` opens the gallery. Press Enter to develop a feature with two reviews (`feature`), or select the store queue (`issues`) with the arrow keys. Both use Python 3 and run offline without models. `ap demo NAME` opens a demo directly. Without a terminal or with `--json`, the default is `feature`. An open queue prevents a duplicate and the error gives its ID.
+
+In `ap get demo --json`, `data.demos` lists the names, required programs and expected jobs. Press `p` to create a training project, read local sources and save a queue. Review `ap plan`, use `g` for the full plan, `j` for the complete JSON or Esc to leave without starting. Projects live under `demos/NAME/VERSION-SHA256` in the Autopilot data directory. Press `q` to leave work in the background. Reopen `ap demo` from any directory. History (`h`) keeps results until you clean that run. In the result, `f` opens verified files, `i` shows paths and the run ID, and `w` opens the graph and attempts. Save a separate copy with `c` before editing. [Replacing the script with Codex and Claude](../README.md#connect-codex-and-claude).
 
 To build a graph yourself, go to [examples/checks](../examples/checks), or save both TOML files from `autopilot get examples checks` in an empty directory without the marker lines.
 
@@ -665,20 +667,23 @@ inputs.prompt = { from = "text" }
 The program prints one JSON document and exits with 0.
 
 ```json
-{"version":1,"items":[{"key":"Z-101","text":"Fix checkout"},{"key":"A-20","text":"Fix search"}]}
+{"version":1,"items":[{"key":"Z-101","text":"Check a 10% coupon on a 100 order."},{"key":"QA-7","text":"Check the same order without a coupon."},{"key":"A-20","text":"Find the same product with spaces and mixed case."},{"key":"UI-4","text":"Check the hint and checkout button for an empty cart."},{"key":"DOC-3","text":"Compare the refund example with the 14-day policy."}]}
 ```
 
 ```text
 $ ap available
-Source jira · local · records 2
-Available 2 · assigned 0 · obstacles or changes 0
+Source jira · local · records 5
+Available 5 · assigned 0 · obstacles or changes 0
 
 Key    State
 Z-101  Available
+QA-7   Available
 A-20   Available
+UI-4   Available
+DOC-3  Available
 ```
 
-Check the batch with `ap add --all --dry-run`. `Z-101` becomes J1 and `A-20` becomes J2, as in the reply. With explicit keys your order is kept. Jobs that are already in the queue never move when the program changes the order later. A changed text shows as `changed`, a record that is gone withdraws nothing. After dispatch a record cannot be replaced.
+In a fresh copy run `ap add Z-101`, `ap add QA-7 --after J1`, `ap add --all` and `ap plan`. Use the ID from the first reply after `--after`. The last add takes the three free records. A single `ap add --all` would preserve the order of all five without making QA-7 depend on Z-101. With explicit keys your order is kept. Jobs that are already in the queue never move when the program changes the order later. A changed text shows as `changed`, a record that is gone withdraws nothing. After dispatch a record cannot be replaced.
 
 **When it starts.** Every `available` and `add` starts the program of the chosen source once. So do a preview and the confirmation of `:add` in `watch`. `plan`, `run`, `resume` and other commands never do. A preview may therefore use the network. The program must only read.
 

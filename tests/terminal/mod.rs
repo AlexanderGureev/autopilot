@@ -101,6 +101,30 @@ impl Terminal {
         self.assert_restored();
     }
 
+    fn fill_output(&mut self, during: impl Fn()) {
+        // The PTY can move queued bytes to the master after EAGAIN. Fill any
+        // new space until output stays blocked across the status read.
+        rustix::io::ioctl_fionbio(&self.output, true).unwrap();
+        until(|| {
+            loop {
+                match self.output.write(&[b' '; 1024]) {
+                    Ok(n) => assert!(n > 0),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+
+            during();
+            let mut fds = [PollFd::new(self.output.as_fd(), PollFlags::POLLOUT)];
+            if poll(&mut fds, 0u16).unwrap() == 0 {
+                return true;
+            }
+            assert_eq!(fds[0].revents(), Some(PollFlags::POLLOUT));
+            false
+        });
+        rustix::io::ioctl_fionbio(&self.output, false).unwrap();
+    }
+
     fn assert_restored(&self) {
         let flags = tcgetattr(&self.output).unwrap().local_modes;
         assert!(flags.contains(LocalModes::ICANON | LocalModes::ECHO));
@@ -1124,27 +1148,7 @@ after=["one"]
     until(|| dir.root.path().join("first").exists());
     let status = || dir.cli(&["status", "--workflow", "flow"], 0)["data"].clone();
 
-    // The PTY can move queued bytes to the master after EAGAIN. Fill any
-    // new space until output stays blocked across the status read.
-    rustix::io::ioctl_fionbio(&run.output, true).unwrap();
-    until(|| {
-        loop {
-            match run.output.write(&[b' '; 1024]) {
-                Ok(n) => assert!(n > 0),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("{e}"),
-            }
-        }
-
-        assert_eq!(status()["executors"][0]["nodeId"], "one");
-        let mut fds = [PollFd::new(run.output.as_fd(), PollFlags::POLLOUT)];
-        if poll(&mut fds, 0u16).unwrap() == 0 {
-            return true;
-        }
-        assert_eq!(fds[0].revents(), Some(PollFlags::POLLOUT));
-        false
-    });
-    rustix::io::ioctl_fionbio(&run.output, false).unwrap();
+    run.fill_output(|| assert_eq!(status()["executors"][0]["nodeId"], "one"));
 
     dir.write("release", "");
     until(|| dir.root.path().join("second").exists());
@@ -2036,4 +2040,258 @@ pub(super) fn agent(dir: &Sandbox, id: &str) {
     assert_eq!(loaded.matches("ready in full").count(), 1, "{seen}");
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
+}
+// A real PTY is needed to prove that the gallery, foreground launcher and
+// observer take turns reading the same descriptor and restore its flags.
+pub(super) fn gallery() {
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+
+    let mut dir = Sandbox::new();
+    let data = dir.home.path().join(".local/share/autopilot/demos");
+    let project = |name: &str| {
+        let mut builds = fs::read_dir(data.join(name)).unwrap();
+        let path = builds.next().unwrap().unwrap().path();
+        assert!(builds.next().is_none());
+        path
+    };
+    let cli = |root: &Path, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+            .args(args)
+            .arg("--json")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", dir.home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{reply}");
+        reply
+    };
+    let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
+        tty.input.write_all(keys).unwrap();
+        tty.expect(expected)
+    };
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    assert!(!data.exists());
+    assert!(!dir.home.path().join(".local/state/autopilot").exists());
+    key(&mut tty, b"c", "autopilot-feature");
+    key(&mut tty, b"\r", "Copy ready");
+    let copy = dir.root.path().join("autopilot-feature");
+    assert!(!copy.join(".git").exists());
+    assert!(!data.exists());
+    key(&mut tty, b"q", "Live demos");
+    key(&mut tty, b"c", "autopilot-feature");
+    key(&mut tty, b"\r", "Keep your files");
+    key(&mut tty, b"\x1b", "Live demos");
+    cli(&copy, &["add", "010-json.txt"]);
+    assert_eq!(
+        cli(&copy, &["plan"])["data"]["reviews"]["J1/implement"]["maxRepairs"],
+        1
+    );
+
+    let plan = key(&mut tty, b"p", "Repair limit");
+    assert!(
+        plan.contains("review-json") && plan.contains("review-text"),
+        "{plan}"
+    );
+    let feature = project("feature");
+    assert!(!data.join("issues").exists());
+    let first = cli(&feature, &["plan"]);
+    let id = first["runId"].as_str().unwrap();
+    assert_eq!(first["data"]["reviews"]["J1/implement"]["maxRepairs"], 1);
+    key(&mut tty, b"\x1b", "Live demos");
+    key(&mut tty, b"p", "Repair limit");
+    key(&mut tty, b"g", "maxRepairs");
+    key(&mut tty, b"j", "definitions");
+    assert_eq!(cli(&feature, &["status"])["data"]["counts"]["attempts"], 0);
+    key(&mut tty, b"\r", "Detach");
+    tty.input.write_all(b"p").unwrap();
+    until(|| cli(&feature, &["status"])["data"]["state"] == "paused");
+    key(&mut tty, b"q", "Live demos");
+    assert_eq!(cli(&feature, &["status"])["runId"], id);
+
+    key(&mut tty, b"\x1b[B", "› issues");
+    // One Enter, without a preview, starts the second project.
+    key(&mut tty, b"\r", "Z-101");
+    key(&mut tty, b"q", "Live demos");
+    let issues = project("issues");
+    let other = cli(&issues, &["status"]);
+    assert_ne!(other["runId"], id);
+    key(&mut tty, b"\x1b[A", "› feature");
+    key(&mut tty, b"\r", "Quit");
+    tty.input.write_all(b"p").unwrap();
+    until(|| cli(&feature, &["status"])["data"]["state"] == "running");
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut tty = Terminal::at(&dir, &["demo"], elsewhere.path());
+    let list = tty.expect("i Paths");
+    assert!(!list.contains(id) && !list.contains("/autopilot/demos/"));
+    key(&mut tty, b"i", id);
+    key(&mut tty, b"\x1b", "Live demos");
+    until(|| cli(&feature, &["status"])["data"]["state"] == "succeeded");
+    assert_eq!(
+        cli(&feature, &["history"])["data"]["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(cli(&feature, &["status"])["data"]["counts"]["attempts"], 7);
+    tty.expect("Repeat");
+    key(&mut tty, b"h", "History");
+    let summary = key(&mut tty, b"\r", "f View files");
+    assert!(summary.contains("tasks.py list --json") && summary.contains("Write docs"));
+    assert!(!summary.contains("import argparse") && !summary.contains("/artifacts/"));
+    key(&mut tty, b"f", "import argparse");
+    key(&mut tty, b"\x1b", "f View files");
+    key(&mut tty, b"i", "/artifacts/");
+    key(&mut tty, b"\x1b", "f View files");
+    key(&mut tty, b"w", "Quit");
+    key(&mut tty, b"q", "Live demos");
+    key(&mut tty, b"\r", "Detach");
+    key(&mut tty, b"q", "Live demos");
+    let again = cli(&feature, &["status"]);
+    assert_ne!(again["runId"], id);
+    let second = again["runId"].as_str().unwrap();
+    until(|| cli(&feature, &["status"])["data"]["state"] == "succeeded");
+    key(&mut tty, b"h", second);
+    key(&mut tty, b"d", "Enter Clean");
+    key(&mut tty, b"\r", "Type yes");
+    key(&mut tty, b"yes\n", "Live demos");
+    let remaining = cli(&feature, &["history"]);
+    let runs = remaining["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["runId"], id);
+
+    let inspected = cli(&feature, &["inspect", "J1", "--run", id]);
+    let file = inspected["data"]["artifacts"][0]["path"].as_str().unwrap();
+    fs::write(file, "DO NOT DISPLAY").unwrap();
+    key(&mut tty, b"h", "History");
+    let shown = key(&mut tty, b"\r", "Artifact unavailable");
+    assert!(!shown.contains("DO NOT DISPLAY"));
+    key(&mut tty, b"q", "Live demos");
+    tty.fill_output(std::thread::yield_now);
+    tty.input.write_all(b"\x1b[B\x03").unwrap();
+    tty.finish(1);
+
+    // Restoring the project files cannot replace a different pinned plan.
+    let config = issues.join("autopilot.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        original.replace("maxParallel = 2", "maxParallel = 1"),
+    )
+    .unwrap();
+    let queued = cli(&issues, &["add", "Z-101"]);
+    cli(&issues, &["add", "QA-7", "--after", "J1"]);
+    cli(&issues, &["add", "--all"]);
+    fs::write(&config, original).unwrap();
+    let mut rejected = Terminal::open(&dir, &["demo", "issues"]);
+    rejected.expect("different project files");
+    rejected.finish(2);
+    assert_eq!(cli(&issues, &["status"])["data"]["counts"]["attempts"], 0);
+    cli(
+        &issues,
+        &["cancel", "--run", queued["runId"].as_str().unwrap()],
+    );
+
+    // A restored file cannot make a different stored input eligible.
+    let task = feature.join("tasks/010-json.txt");
+    let original = fs::read(&task).unwrap();
+    fs::write(&task, "Different input").unwrap();
+    let queued = cli(&feature, &["add", "010-json.txt"]);
+    fs::write(&task, original).unwrap();
+    let mut rejected = Terminal::open(&dir, &["demo", "feature"]);
+    rejected.expect("Incomplete queue");
+    rejected.input.write_all(b"q").unwrap();
+    rejected.finish(0);
+    assert_eq!(cli(&feature, &["status"])["data"]["counts"]["attempts"], 0);
+    cli(
+        &feature,
+        &["cancel", "--run", queued["runId"].as_str().unwrap()],
+    );
+
+    // A stale plan must not authorize a smaller queue.
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    key(&mut tty, b"\x1b[B", "› issues");
+    // Drain the first plan through its footer before checking the new one.
+    let shown = key(&mut tty, b"p", "Enter Start");
+    assert!(
+        shown.contains("QA-7") && shown.contains("QA-7   ←   Z-101"),
+        "{shown}"
+    );
+    let before = cli(&issues, &["plan"]);
+    assert_eq!(before["data"]["queue"]["jobs"][1]["after"][0], "J1");
+    cli(&issues, &["remove", "J5"]);
+    let updated = key(&mut tty, b"\r", "Review cancellation");
+    assert!(
+        updated.contains("The queue changed") && !updated.contains("Enter Start"),
+        "{updated}"
+    );
+    let list = key(&mut tty, b"\x1b", "Enter Open");
+    assert!(list.contains("Incomplete queue") && !list.contains("ap run"));
+    key(&mut tty, b"\r", "Incomplete queue");
+    let partial = cli(&issues, &["status"]);
+    assert_eq!(partial["data"]["counts"]["attempts"], 0);
+    assert_eq!(partial["data"]["counts"]["jobs"], 4);
+    key(&mut tty, b"x", "Live demos");
+    assert_eq!(
+        cli(
+            &issues,
+            &["status", "--run", before["runId"].as_str().unwrap()]
+        )["data"]["state"],
+        "cancelled"
+    );
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Both widths use the same translated controls and the same saved data.
+    for language in [None, Some("ru")] {
+        dir.language = language;
+        let local = |text: &str| {
+            if language.is_some() {
+                russian(text)
+            } else {
+                text.to_owned()
+            }
+        };
+        let mut tty = Terminal::open(&dir, &["demo"]);
+        tty.expect(&local("AUTOPILOT   /   Live demos"));
+        let mut size = rustix::termios::tcgetwinsize(&tty.output).unwrap();
+        size.ws_col = 38;
+        size.ws_row = 14;
+        rustix::termios::tcsetwinsize(&tty.output, size).unwrap();
+        let narrow = tty.expect("PgUp/PgDn");
+        assert!(
+            narrow.contains("› feature") && narrow.contains("p "),
+            "{narrow}"
+        );
+        key(&mut tty, b"\x1b[B", "› issues");
+        key(&mut tty, b"h", "issues");
+        let previous = other["runId"].as_str().unwrap();
+        key(&mut tty, b"\x1b[A", &format!("› {previous}"));
+        key(&mut tty, b"\r", &local("Completed"));
+        key(&mut tty, b"f", "Z-101");
+        key(&mut tty, b"]", "QA-7");
+        key(&mut tty, b"\x1b", &local("Completed"));
+        key(&mut tty, b"q", "› issues");
+        key(
+            &mut tty,
+            b"p",
+            local("Checked plan  /  {name}")
+                .trim_end_matches("{name}")
+                .trim_end(),
+        );
+        key(&mut tty, b"\x1b", "› issues");
+        tty.input.write_all(b"q").unwrap();
+        tty.finish(0);
+    }
 }

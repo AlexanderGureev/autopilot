@@ -15,7 +15,9 @@ parser.add_argument("command", choices=["list"])
 parser.add_argument("--json", action="store_true")
 args = parser.parse_args()
 text = sys.stdin.read()
+print(json.dumps(text.splitlines()))
 '''
+tasks = "Fix login\nWrite docs\n"
 
 
 def run(script, text, *flags):
@@ -27,38 +29,45 @@ def run(script, text, *flags):
 request = json.load(sys.stdin)
 inputs = request["inputs"]
 role = sys.argv[1]
-time.sleep(5)  # Keep each turn visible in ap watch.
 
 if role == "implement":
-    message = inputs["task"].strip()
+    time.sleep(2)
+    message = "Added a JSON array to tasks.py list. " + inputs["task"].strip()
     if request.get("repair"):
-        program += """if args.json:
+        previous = Path(request["previousOutputs"]["script"]["value"]).read_text(encoding="utf-8")
+        feedback = request["repair"][0]["message"]
+        program = previous.replace("print(json.dumps(text.splitlines()))", """if args.json:
     print(json.dumps(text.splitlines()))
 else:
-    sys.stdout.write(text)
-"""
-        message = "Restored plain text output without --json."
-    else:
-        # The first version adds JSON but breaks callers that omit the flag.
-        program += "print(json.dumps(text.splitlines()))\n"
+    sys.stdout.write(text)""")
+        message = f"Review: {feedback} Restored plain text when --json is absent."
     (Path(request["artifactDir"]) / "tasks.py").write_text(program, encoding="utf-8")
     outputs = {"script": "tasks.py"}
 elif role == "review":
-    tasks = "Fix login\nWrite docs\n"
     if inputs["mode"] == "json":
-        ok = json.loads(run(inputs["subject"], tasks, "--json")) == tasks.splitlines()
-        message = "JSON array looks good." if ok else "Return all tasks in a JSON array."
+        time.sleep(1)
+        actual = run(inputs["subject"], tasks, "--json")
+        ok = json.loads(actual) == tasks.splitlines()
+        message = f"list --json returned {actual.strip()}. " + (
+            "Both tasks are in the array." if ok else "Include both tasks in the array."
+        )
     else:
-        ok = run(inputs["subject"], tasks) == tasks
-        message = "Plain text preserved." if ok else "Without --json keep one task per line."
+        time.sleep(3)
+        actual = run(inputs["subject"], tasks)
+        ok = actual == tasks
+        message = ("list kept Fix login and Write docs on separate lines." if ok else
+                   f"list returned {actual.strip()} instead of two lines. Keep plain text without --json.")
     outputs = {"accepted": ok}
 elif role == "test":
-    for text in ("", 'Fix "list"\nWrite docs'):
-        if (run(inputs["script"], text) != text or
-                json.loads(run(inputs["script"], text, "--json")) != text.splitlines()):
+    time.sleep(2)
+    script = inputs["script"]
+    for text in ("", 'Fix "list"\nWrite docs', tasks):
+        plain = run(script, text)
+        array = run(script, text, "--json")
+        if plain != text or json.loads(array) != text.splitlines():
             sys.exit("Unexpected output for " + repr(text))
     message = "Both modes passed with empty input, quotes and no trailing newline."
-    outputs = {}
+    outputs = {"modes": f"$ tasks.py list\n{plain}\n$ tasks.py list --json\n{array}"}
 else:
     sys.exit("Unknown role")
 

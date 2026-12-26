@@ -3,7 +3,7 @@ pub(crate) mod files;
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::app::{Error, Map, Project, QueueWorkspace, Sources};
@@ -19,13 +19,13 @@ pub(crate) fn create(root: &Path, files: &[(&str, &str)]) -> io::Result<()> {
     let written = files.iter().try_for_each(|(name, text)| {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
-        let mode = if text.starts_with("#!") { 0o777 } else { 0o666 };
+        let mode = crate::app::materials::file_mode(text);
         let mut file = fs::File::options()
             .write(true)
             .create_new(true)
-            .mode(mode)
             .open(path)?;
-        file.write_all(text.as_bytes())
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
     });
     if written.is_err() {
         fs::remove_dir_all(root)?;

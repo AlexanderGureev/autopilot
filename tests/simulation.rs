@@ -790,8 +790,9 @@ fn issues(dir: &Sandbox) {
         text.split_once("```").unwrap().0
     };
     let config = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();
-    let script = fs::read_to_string(dir.root.path().join("bin/read-issues")).unwrap();
-    assert!(config.contains(block("toml")) && script.contains(block("json").trim()));
+    let records = fs::read_to_string(dir.root.path().join("ready.json")).unwrap();
+    assert!(config.contains(block("toml")));
+    assert_eq!(records.trim(), block("json").trim());
     for name in ["bin/read-issues", "bin/write-note"] {
         let path = dir.root.path().join(name);
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -818,10 +819,12 @@ fn issues(dir: &Sandbox) {
     let rows = listing["data"]["items"].as_array().unwrap();
     let jobs = plan["queue"]["jobs"].as_array().unwrap();
     assert_eq!(listing["data"]["provenance"], "external:jira");
-    assert_eq!((rows.len(), jobs.len()), (2, 2));
+    assert_eq!((rows.len(), jobs.len()), (5, 5));
+    assert_eq!(reply["items"].as_array().unwrap().len(), jobs.len());
     for (i, item) in reply["items"].as_array().unwrap().iter().enumerate() {
         use sha2::{Digest, Sha256};
         let text = item["text"].as_str().unwrap();
+        assert!(!listing.to_string().contains(text));
         let revision: String = Sha256::digest(text)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -836,7 +839,6 @@ fn issues(dir: &Sandbox) {
         assert_eq!(source["provenance"], "external:jira");
         assert_eq!(plan["inputs"][format!("J{}/prompt", i + 1)], text);
     }
-    assert!(!listing.to_string().contains("Fix checkout"));
     let text = dir.start(&["add", "--all", "--dry-run"]).wait(0);
     assert!(
         text.find("jira/Z-101").unwrap() < text.find("jira/A-20").unwrap(),
@@ -970,7 +972,29 @@ fn examples() {
     dir.cli(&["get", "operations", "project.collect@1"], 0);
     let list = dir.cli(&["get", "examples"], 0);
 
-    assert_eq!(list["data"].as_array().unwrap().len(), 17);
+    let names = list["data"].as_array().unwrap();
+    let dir = Sandbox::new();
+    let help = dir.start(&["demo", "feature", "--help"]).wait(0);
+    let reference = dir.cli(&["get", "demo"], 0);
+    assert_eq!(reference["data"]["help"], help.trim_end());
+    let demos = reference["data"]["demos"].as_object().unwrap();
+    assert!(demos.contains_key("feature") && demos.contains_key("issues"));
+    for name in demos.keys() {
+        assert!(help.contains(name) && names.contains(&json!(name)));
+    }
+    assert!(dir.home.path().read_dir().unwrap().next().is_none());
+    assert_eq!(dir.root.path().read_dir().unwrap().count(), 1);
+    for name in ["implement", "missing", "Feature"] {
+        assert_eq!(
+            dir.cli(&["demo", name], 2)["error"]["code"],
+            "invalid_request"
+        );
+    }
+    assert_eq!(
+        dir.cli(&["demo", "feature"], 1)["error"]["code"],
+        "missing_tool"
+    );
+    assert!(!dir.home.path().join(".local").exists());
     for name in [
         "checks",
         "feature",
@@ -990,11 +1014,14 @@ fn examples() {
         "conditions",
         "packages",
     ] {
+        assert!(names.contains(&json!(name)));
+    }
+    for name in names {
+        let name = name.as_str().unwrap();
         let dir = Sandbox::new();
         let guide = dir.start(&["get"]).wait(0);
         assert!(guide.contains(concat!("Autopilot ", env!("CARGO_PKG_VERSION"))));
         assert!(guide.contains("get watch") && guide.contains(&format!("get examples {name}")));
-        assert!(list["data"].as_array().unwrap().contains(&json!(name)));
 
         let sample = dir.cli(&["get", "examples", name], 0);
         let files = sample["data"]["files"].as_object().unwrap();

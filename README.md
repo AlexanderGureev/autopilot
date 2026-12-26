@@ -6,9 +6,9 @@
 
 Autopilot runs commands and AI agents on your machine. In TOML you say which steps go one after another, which can run in parallel and where your consent is needed.
 
-![A recording of ap demo: a reviewer returns the work with an issue, the developer fixes it, the checks pass](docs/assets/demo.gif)
+![A recording of ap demo showing feature development and the store queue](docs/assets/demo.gif)
 
-The recording adds a `--json` flag to a script. Two reviewers check it in parallel, and one of them notices that the plain output is broken. The developer fixes the bug, both reviewers check the new version, and only then do the tests run. The recording plays at 1.5× speed.
+In `feature`, the author adds a `--json` flag. Two reviewers check the file in parallel. One spots broken plain text output. The author fixes it and both reviewers check the new version before tests run. In the recording we leave this work in the background, start the store queue and return to the checked script through history. Playback is at 1.5× speed.
 
 **Public alpha.** Programs work with your rights and may send data to a model. Use only trusted projects and providers. Before an update check that the [storage is compatible](docs/guide.md#moving-to-format-8).
 
@@ -22,15 +22,17 @@ export PATH="$HOME/.local/bin:$PATH"
 ap demo
 ```
 
-`ap demo` creates the directory `autopilot-demo` and runs the example from the recording in it. It takes about 25 seconds. A [script](examples/feature/bin/agent) plays the developer and the reviewers, so no model or API key is needed.
+`ap demo` opens the gallery from any directory. Press `Enter` for `feature` or use the down arrow to try `issues`. In the first demo a [script](examples/feature/bin/agent) plays the author and two reviewers. In the second, two workers check five tickets from a local Jira stand-in. Both demos run offline without models or API keys.
 
-`Enter` opens the messages of a step, `q` leaves the work in the background. To return, run `ap watch` in `autopilot-demo`. When it is done, `ap inspect J1` shows all the attempts and the path to the checked script.
+Press `p` in the gallery to prepare a training project and queue for a plan preview. During a run, `q` returns to the list and leaves work in the background. Reopen it with `Enter`, `ap demo feature` or `ap demo issues`. Once it finishes, `Enter` repeats the demo and `h` opens history and results. Press `f` in a result to view the files or `i` for their paths.
 
 If the name `ap` is taken, write `autopilot`. [Requirements and a stricter installation](docs/guide.md#installation-and-first-run).
 
 ## Connect Codex and Claude
 
-Install [Codex CLI](https://github.com/openai/codex) and [Claude Code](https://github.com/anthropics/claude-code) and sign in to both. In `autopilot-demo/autopilot.toml` replace the blocks `implement@1` and `review@1`. Now Codex writes the code and Claude reviews it.
+Select `feature` in the gallery, press `c` and confirm the copy to `autopilot-feature`. Make the changes below only in that copy.
+
+Install [Codex CLI](https://github.com/openai/codex) and [Claude Code](https://github.com/anthropics/claude-code) and sign in to both. In `autopilot-feature/autopilot.toml` replace the blocks `implement@1` and `review@1`. Now Codex writes the code and Claude reviews it.
 
 ```toml
 [operations."implement@1"]
@@ -60,8 +62,9 @@ outputs.accepted = { type = "boolean" }
 The [graph](examples/feature/workflows/feature.toml) and the tests stay the same. The flag `--sandbox workspace-write` lets Codex create files in the working directory of the task. It is separate from your project.
 
 ```sh
-cd autopilot-demo
+cd autopilot-feature
 ap add 010-json.txt
+ap plan
 ap run
 ```
 

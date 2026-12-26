@@ -36,15 +36,57 @@ struct Imports<'a> {
     modules: &'a BTreeSet<String>,
     edges: BTreeSet<String>,
     aliases: BTreeMap<String, Vec<String>>,
+    reexport: bool,
 }
 
 impl Imports<'_> {
+    fn demo_boundary(&self, base: &[&str], parts: &[String], execution: bool) {
+        let inside = |root: &str| {
+            self.module == root
+                || self
+                    .module
+                    .strip_prefix(root)
+                    .is_some_and(|tail| tail.starts_with("::"))
+        };
+        let demo = inside("app::demo");
+        if !demo && base.starts_with(&["app", "demo"]) {
+            let private = base
+                .get(2)
+                .is_some_and(|item| self.modules.contains(&format!("app::demo::{item}")));
+            assert!(
+                (self.module == "main" || inside("cli::examples")) && !self.reexport && !private,
+                "forbidden demo access {} -> {}",
+                self.module,
+                base.join("::")
+            );
+        }
+
+        if demo {
+            let process = parts.first().is_some_and(|p| p == "std")
+                && parts.get(1).is_some_and(|p| p == "process");
+            let internal = execution || matches!(base, ["app", "State" | "decide" | "Session", ..]);
+            assert!(
+                !process && !internal && matches!(base.first(), Some(&"app" | &"message")),
+                "forbidden demo dependency {} -> {}",
+                self.module,
+                if process {
+                    parts.join("::")
+                } else {
+                    base.join("::")
+                }
+            );
+        }
+    }
+
     fn path(&mut self, parts: &[String], import: bool) {
         if !import && parts.len() < 2 {
             return;
         }
         let mut expanded;
-        let mut parts = parts;
+        let mut parts = match parts {
+            [root, name, ..] if root == "self" && self.aliases.contains_key(name) => &parts[1..],
+            _ => parts,
+        };
         let mut seen = BTreeSet::new();
         while let Some(name) = parts.first()
             && let Some(prefix) = self.aliases.get(name)
@@ -52,6 +94,22 @@ impl Imports<'_> {
         {
             expanded = [prefix.as_slice(), &parts[1..]].concat();
             parts = &expanded;
+        }
+        // A glob can hide any member of a layer, including a module that
+        // has narrower access than the layer. Check its resolved parent.
+        if let [parent @ .., star] = parts
+            && star == "*"
+        {
+            assert!(
+                !matches!(
+                    parent.last().map(String::as_str),
+                    Some("app" | "provider" | "project" | "core")
+                ),
+                "{}: use named adapter contracts instead of {}::*",
+                self.module,
+                parent.join("::")
+            );
+            parts = parent;
         }
         let Some(first) = parts.first().map(String::as_str) else {
             return;
@@ -151,6 +209,23 @@ impl Imports<'_> {
 
         base.extend(rest.iter().map(String::as_str));
 
+        let execution = matches!(
+            base.as_slice(),
+            [
+                "app",
+                "Storage"
+                    | "Journal"
+                    | "Runtime"
+                    | "Recovery"
+                    | "Intent"
+                    | "Commit"
+                    | "WriteCheck"
+                    | "WriteError",
+                ..
+            ]
+        );
+        self.demo_boundary(&base, parts, execution);
+
         if owner != "main" {
             assert!(
                 base.first()
@@ -211,21 +286,6 @@ impl Imports<'_> {
             );
         }
 
-        let execution = matches!(
-            base.as_slice(),
-            [
-                "app",
-                "Storage"
-                    | "Journal"
-                    | "Runtime"
-                    | "Recovery"
-                    | "Intent"
-                    | "Commit"
-                    | "WriteCheck"
-                    | "WriteError",
-                ..
-            ]
-        );
         if owner == "process" {
             assert!(
                 !matches!(base.as_slice(), ["app", "steps", "Attempt", ..]),
@@ -339,9 +399,20 @@ impl Imports<'_> {
     // groups, keeping string literals out of the dependency graph.
     fn tokens(&mut self, stream: TokenStream) {
         let mut tokens = stream.into_iter().peekable();
+        let mut public = false;
 
         while let Some(token) = tokens.next() {
             match token {
+                TokenTree::Ident(ident) if ident == "pub" => {
+                    public = true;
+                    continue;
+                }
+                TokenTree::Group(group)
+                    if public && group.delimiter() == proc_macro2::Delimiter::Parenthesis =>
+                {
+                    self.tokens(group.stream());
+                    continue;
+                }
                 TokenTree::Group(group) => self.tokens(group.stream()),
                 TokenTree::Ident(ident) if ident == "use" => {
                     let mut item = TokenStream::from(TokenTree::Ident(ident));
@@ -352,7 +423,10 @@ impl Imports<'_> {
                             break;
                         }
                     }
-                    if let Ok(import) = syn::parse2::<ItemUse>(item.clone()) {
+                    if let Ok(mut import) = syn::parse2::<ItemUse>(item.clone()) {
+                        if public {
+                            import.vis = syn::Visibility::Public(Default::default());
+                        }
                         self.visit_item_use(&import);
                     } else {
                         self.tokens(item.into_iter().skip(1).collect());
@@ -385,6 +459,7 @@ impl Imports<'_> {
                 }
                 _ => {}
             }
+            public = false;
         }
     }
 
@@ -401,15 +476,9 @@ impl Imports<'_> {
                 prefix.pop();
             }
             UseTree::Glob(_) => {
-                assert!(
-                    !matches!(
-                        prefix.last().map(String::as_str),
-                        Some("app" | "provider" | "project" | "core")
-                    ),
-                    "{}: use named adapter contracts",
-                    self.module
-                );
+                prefix.push("*".into());
                 self.path(prefix, true);
+                prefix.pop();
             }
             _ => {
                 prefix.push(match tree {
@@ -498,7 +567,9 @@ impl<'ast> Visit<'ast> for Imports<'_> {
     }
 
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        self.reexport = !matches!(node.vis, syn::Visibility::Inherited);
         self.tree(&mut Vec::new(), &node.tree);
+        self.reexport = false;
     }
 
     fn visit_path(&mut self, path: &'ast RustPath) {
@@ -521,6 +592,13 @@ impl<'ast> Visit<'ast> for Imports<'_> {
 fn main() {
     let mut files = BTreeMap::new();
     sources(Path::new("src"), &mut files);
+    assert!(
+        files.contains_key("app::demo")
+            && files["app"].items.iter().any(
+                |item| matches!(item, syn::Item::Mod(m) if m.ident=="demo" && m.content.is_none())
+            ),
+        "missing app::demo module"
+    );
     let modules = files.keys().cloned().collect();
     let mut graph = Graph::new();
 
@@ -530,6 +608,7 @@ fn main() {
             modules: &modules,
             edges: BTreeSet::new(),
             aliases: BTreeMap::new(),
+            reexport: false,
         };
         // A use item also applies above its declaration.
         for item in &file.items {

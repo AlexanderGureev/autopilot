@@ -17,7 +17,7 @@ pub(super) const RED: &str = "38;5;203";
 pub(super) const BLUE: &str = "38;5;75";
 pub(super) const VIOLET: &str = "38;5;141";
 
-pub(super) fn colored() -> bool {
+pub(in crate::cli) fn colored() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
 }
 
@@ -38,7 +38,7 @@ fn cut(text: &str, width: usize) -> usize {
     text.len()
 }
 
-pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(in crate::cli) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for raw in text.split('\n') {
         let line = clean(raw);

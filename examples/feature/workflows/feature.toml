@@ -30,3 +30,4 @@ after = ["review-json", "review-text"]
 
 [outputs]
 script = { from = "implement.script" }
+modes = { from = "test.modes" }

@@ -175,6 +175,21 @@ pub(crate) enum Invocation {
 }
 
 impl Invocation {
+    pub fn identity(&self) -> io::Result<Build> {
+        match self {
+            Self::Managed(binary) => Ok(binary.build.clone()),
+            Self::Damaged(reason) => Err(reason.clone().into()),
+            Self::Local(file) => {
+                let sha256 = materials::copy(file, io::sink())?;
+                Seek::rewind(&mut &*file)?;
+                Ok(Build {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    sha256,
+                })
+            }
+        }
+    }
+
     pub fn binary(&self) -> Option<&Binary> {
         match self {
             Self::Managed(binary) => Some(binary),

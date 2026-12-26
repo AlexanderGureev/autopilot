@@ -34,6 +34,7 @@ fn notes(locale: &Locale) -> Notes {
     let active = locale.text(&super::active_queue());
     Manual::new(locale).notes(&[
         ("keys", &keys),
+        ("demos", &super::examples::names()),
         ("active", &active),
         ("checks", CHECKS),
         ("article", ARTICLE),
@@ -277,6 +278,7 @@ pub(crate) fn get(
         data["resultSchema"] = schema;
     }
     match topic {
+        "demo" => data["demos"] = super::examples::demos(),
         "plan" => {
             let adapters = crate::app::sources::Adapter::ALL;
             let mut project = json!(schema_for!(Project));

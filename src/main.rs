@@ -189,30 +189,9 @@ fn execute(
                 },
             ))
         }
-        Command::Demo => {
+        Command::Demo { name } => {
             control::authorize(executor())?;
-            let (directory, key) = (cli::DEMO.directory, cli::DEMO.key);
-            let root = std::path::Path::new(directory);
-            project::create(root, cli::DEMO.files()).map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => Failure::request(msg!(
-                    "{directory} already exists. To repeat the demo there, run cd {directory}, ap add {key} and ap run",
-                    directory,
-                    key
-                )),
-                _ => Error::io(e).into(),
-            })?;
-
-            let added = process::demo::add(root, key).map_err(Error::io)?;
-            if !added.status.success() {
-                let reason = String::from_utf8_lossy(&added.stderr).into_owned();
-                return Err(Failure::execution("demo", reason));
-            }
-            app::diagnostic(tr!(
-                locale,
-                "The project is in {directory}. A script plays the agents, no model is called.",
-                directory
-            ));
-            Err(Error::io(process::demo::run(root, args.json)).into())
+            cli::examples::demo(locale, host, name.as_deref(), args.json, run_id)
         }
         Command::Help { .. } | Command::Get { .. } => unreachable!(),
         Command::Simulate {
@@ -975,4 +954,65 @@ fn validate_catalog(sources: &app::Sources) -> Result<app::Catalog, Error> {
 
 fn catalog() -> Result<app::Catalog, Error> {
     validate_catalog(&project::sources()?)
+}
+
+impl app::demo::Host for Client {
+    fn build_id(&self) -> Result<app::Build, Error> {
+        self.invocation.identity().map_err(Error::build)
+    }
+
+    fn catalog_entries(&self) -> Result<Vec<Entry>, Error> {
+        storage::Database::open(Use::Read)
+            .and_then(|db| db.catalog())
+            .map_err(Error::Storage)
+    }
+
+    fn create(&self, root: &std::path::Path, files: &[(&str, &str)]) -> std::io::Result<()> {
+        project::create(root, files)
+    }
+
+    fn invoke(
+        &self,
+        root: &std::path::Path,
+        owner: Option<&Entry>,
+        args: &[&str],
+        io: app::demo::Io,
+    ) -> Result<(u8, String), Error> {
+        use app::demo::Io;
+        use std::os::unix::process::CommandExt;
+
+        let binary;
+        let current;
+        let path = if let Some(entry) = owner {
+            let a = &entry.address;
+            binary = installation::open(&a.build)
+                .map_err(|e| Error::build(owner_error(&a.id, &a.build, e)))?;
+            &binary.path
+        } else {
+            current = std::env::current_exe().map_err(Error::io)?;
+            &current
+        };
+        let mut command =
+            process::transfer::client(path, root, args, owner.filter(|_| io.transfer()))
+                .map_err(Error::io)?;
+        match io {
+            Io::Replace => Err(Error::io(command.exec())),
+            Io::Terminal { .. } => process::foreground::attached(command)
+                .map(|code| (code, String::new()))
+                .map_err(Error::io),
+            Io::Capture => {
+                let out = command.output().map_err(Error::io)?;
+                let code = out.status.code().ok_or(Error::Interrupted)? as u8;
+                let bytes = if !out.status.success() && out.stdout.is_empty() {
+                    out.stderr
+                } else {
+                    out.stdout
+                };
+                Ok((
+                    code,
+                    String::from_utf8(bytes).map_err(|e| Error::Runtime(e.to_string().into()))?,
+                ))
+            }
+        }
+    }
 }

@@ -341,6 +341,9 @@ fn controls() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("gallery") {
+        return terminal::gallery();
+    }
     if std::env::args().nth(1).as_deref() == Some("audits") {
         delivery::regroup(&Sandbox::new());
         return delivery::audits(&Sandbox::new());
@@ -509,6 +512,7 @@ fn terminals() {
     observation::streams(&Sandbox::new());
     terminal::interactive(&Sandbox::new());
     terminal::source();
+    terminal::gallery();
     terminal::language(Sandbox::new());
     terminal::background(&Sandbox::new());
     terminal::backpressure(&Sandbox::new());

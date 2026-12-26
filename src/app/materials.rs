@@ -10,6 +10,10 @@ use super::{
 };
 use crate::message::msg;
 
+pub(crate) fn file_mode(body: &str) -> u32 {
+    if body.starts_with("#!") { 0o755 } else { 0o644 }
+}
+
 pub(crate) fn copy(mut source: impl Read, mut dest: impl Write) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];

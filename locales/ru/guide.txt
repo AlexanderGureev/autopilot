@@ -49,8 +49,10 @@ data.uses перечисляет операции, вызывающие сам �
   ap get examples packages
 Вложенный автор, рецензии и экспорт
   ap get examples report
-Задача, параллельное ревью и доработка с локальными моками агентов
+Галерея локальных демо с Python 3. Enter запускает, p показывает план, c сохраняет копию
   ap demo
+  ap demo feature
+  ap demo issues
   ap get examples feature
 Разработка с ручным и файловым входом, коммит без модели
   ap get examples developer

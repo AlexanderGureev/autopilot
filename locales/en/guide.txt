@@ -49,8 +49,10 @@ Connectable Git packages with workflows and programs (ap sync)
   ap get examples packages
 A nested author, reviews and an export
   ap get examples report
-A task, parallel reviews and a repair with local mock agents
+Offline gallery with Python 3. Enter starts a demo, p previews the plan, c saves a copy
   ap demo
+  ap demo feature
+  ap demo issues
   ap get examples feature
 Development with a manual and a file input, a commit without a model
   ap get examples developer

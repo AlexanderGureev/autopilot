@@ -4,22 +4,21 @@ mod frame;
 mod graph;
 mod marks;
 mod pages;
-mod paint;
+pub(super) mod paint;
 mod preview;
 mod queue;
 mod session;
 mod view;
 mod voice;
 
-use super::terminal::{interactive, report, terminal};
-use std::fs::File;
+use super::terminal::{Display, interactive, report, terminal};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::time::Instant;
 
 use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::signal::{Signal, raise};
-use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
+use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
 use signal_hook::{consts::signal::*, iterator::Signals};
 
 use super::{Command, Control, Failure};
@@ -153,7 +152,7 @@ pub(super) fn launch<'a>(
         match view.update(s, id, true, &mut |cmd, rev| apply(id, cmd, rev)) {
             Ok(true) => {
                 return Monitor::Terminal {
-                    output: !view.pending.is_empty() || view.last.is_none(),
+                    output: !view.display.ready() || view.last.is_none(),
                 };
             }
             Ok(false) => {
@@ -307,10 +306,7 @@ pub(super) fn confirm(locale: &Locale, text: &str) -> Result<bool, Failure> {
 }
 
 struct Screen {
-    terminal: File,
-    pending: Vec<u8>,
-    written: usize,
-    saved: Termios,
+    display: Display,
     open: Open,
     ui: Browser,
     previous: Vec<String>,
@@ -357,10 +353,7 @@ impl Screen {
         termios::tcsetattr(io::stdin(), OptionalActions::Now, &mode).map_err(io_error)?;
 
         let screen = Self {
-            terminal,
-            pending: b"\x1b[?1049h\x1b[?25l".to_vec(),
-            written: 0,
-            saved,
+            display: Display::new(terminal, saved),
             open,
             ui: Browser {
                 locale: locale.clone(),
@@ -396,49 +389,19 @@ impl Screen {
         }
     }
 
-    fn flush_frame(&mut self) -> Result<(), Failure> {
-        while self.written < self.pending.len() {
-            match self.terminal.write(&self.pending[self.written..]) {
-                Ok(0) => return Err(io_error(io::ErrorKind::WriteZero)),
-                Ok(n) => self.written += n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    return Ok(());
-                }
-                Err(e) => return Err(io_error(e)),
-            }
-        }
-        self.pending.clear();
-        self.written = 0;
-        Ok(())
-    }
-
     // A PTY may only accept a fraction of a frame. Drain it as soon as
     // space is available, without delaying input or restarting the clock.
     fn wait_for_input(&mut self, tick: usize) -> Result<(), Failure> {
-        let stdin = io::stdin();
         let deadline = (tick as u128 + 1) * paint::FRAME_MS;
         loop {
             let timeout = deadline.saturating_sub(self.start.elapsed().as_millis());
             if timeout == 0 {
                 return Ok(());
             }
-            let mut fds = [
-                PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
-                PollFd::new(self.terminal.as_fd(), PollFlags::POLLOUT),
-            ];
-            let count = if self.pending.is_empty() { 1 } else { 2 };
-            match poll(&mut fds[..count], timeout as u16) {
-                Ok(0) | Err(nix::errno::Errno::EINTR) => return Ok(()),
-                Err(e) => return Err(io_error(e)),
-                Ok(_) if fds[0].any() == Some(true) => return Ok(()),
-                Ok(_) => self.flush_frame()?,
+            if self.display.wait(timeout as u16).map_err(io_error)? {
+                return Ok(());
             }
-            if self.pending.is_empty() && self.last.is_none() {
+            if self.display.ready() && self.last.is_none() {
                 return Ok(());
             }
         }
@@ -483,14 +446,14 @@ impl Screen {
             result => result.map_err(io_error),
         };
         let queued = if self.ui.confirming()
-            && (changed || reset || self.last.is_none() || !self.pending.is_empty())
+            && (changed || reset || self.last.is_none() || !self.display.ready())
         {
             read(&mut keys)?
         } else {
             0
         };
-        self.flush_frame()?;
-        if self.pending.is_empty() && (reset || self.last != Some(stamp)) {
+        self.display.flush().map_err(io_error)?;
+        if self.display.ready() && (reset || self.last != Some(stamp)) {
             let mut output = Vec::new();
             if reset {
                 output.extend_from_slice(b"\x1b[2J");
@@ -511,8 +474,7 @@ impl Screen {
                 output.extend_from_slice(b"\x1b[?25l\x1b[H");
             }
 
-            self.pending = output;
-            self.flush_frame()?;
+            self.display.send(output).map_err(io_error)?;
             self.previous = rows;
             self.last = Some(stamp);
         }
@@ -529,7 +491,7 @@ impl Screen {
         } else {
             queued
         };
-        let mut shown = queued == 0 && self.pending.is_empty() && self.last.is_some();
+        let mut shown = queued == 0 && self.display.ready() && self.last.is_some();
         if n != 0 {
             self.last = None;
         } else if self.ui.escape != Escape::None {
@@ -601,25 +563,6 @@ impl Screen {
             }
         }
         Ok(true)
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let restored = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.saved);
-        let leave = b"\x1b[0m\x1b[?25h\x1b[?1049l";
-        if let Err(e) = self.terminal.write_all(leave)
-            && e.kind() == io::ErrorKind::WouldBlock
-        {
-            // The terminal cannot display the last frame. Discard the
-            // pending screen bytes to leave room for cursor restoration.
-            if termios::tcflush(&self.terminal, termios::QueueSelector::OFlush).is_ok() {
-                let _ = self.terminal.write_all(leave);
-            }
-        }
-        if let Err(e) = restored {
-            let _ = writeln!(self.terminal, "Autopilot · {e}");
-        }
     }
 }
 

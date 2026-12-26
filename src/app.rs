@@ -2,6 +2,7 @@ pub(crate) mod activity;
 pub(crate) mod cleanup;
 pub(crate) mod control;
 pub(crate) mod delivery;
+pub(crate) mod demo;
 pub(crate) mod environment;
 mod error;
 pub(crate) mod events;
