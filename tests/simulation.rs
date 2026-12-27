@@ -915,10 +915,11 @@ fn issues(dir: &Sandbox) {
     assert!(!dir.home.path().join(".local").exists());
 }
 
-// The README replaces the mocks with these two operations and keeps the graph.
+// The guide replaces the mocks with these two operations and keeps the graph.
 fn agents(dir: &Sandbox) {
-    let readme = include_str!("../README.md");
-    let (_, block) = readme.split_once("```toml\n").unwrap();
+    let guide = include_str!("../docs/guide.md");
+    let (_, section) = guide.split_once("### Connect Codex and Claude").unwrap();
+    let (_, block) = section.split_once("```toml\n").unwrap();
     let block = block.split_once("```").unwrap().0;
 
     let mocks = fs::read_to_string(dir.root.path().join("autopilot.toml")).unwrap();

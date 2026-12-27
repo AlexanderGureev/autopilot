@@ -128,7 +128,7 @@ impl Kit {
                     "{path}: unexpected link or non-regular file.",
                     path = path.display()
                 ),
-                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                msg!("Preserve the state directory and builds. See docs/guide.md"),
             ]));
         }
         let saved: Binding = serde_json::from_reader(File::open(path).map_err(Message::from)?)
@@ -139,7 +139,7 @@ impl Kit {
                         path = path.display(),
                         format = FORMAT
                     ),
-                    msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                    msg!("Preserve the state directory and builds. See docs/guide.md"),
                 ])
             })?;
         if saved.format != FORMAT {
@@ -150,7 +150,7 @@ impl Kit {
                     found = saved.format,
                     format = FORMAT
                 ),
-                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                msg!("Preserve the state directory and builds. See docs/guide.md"),
             ]));
         }
         if Path::new(&saved.state) != self.state || Path::new(&saved.builds) != self.builds {
@@ -163,9 +163,7 @@ impl Kit {
                     state = self.state.display(),
                     builds = self.builds.display()
                 ),
-                msg!(
-                    "Use matching XDG_STATE_HOME and XDG_DATA_HOME or keep the old installation, builds and state aside, see docs/guide.md"
-                ),
+                msg!("Use matching XDG_STATE_HOME and XDG_DATA_HOME. See docs/guide.md"),
             ]));
         }
         Ok(())
@@ -183,9 +181,7 @@ impl Kit {
                             path = self.state.display(),
                             format = FORMAT
                         ),
-                        msg!(
-                            "Keep the old installation, builds and state aside, see docs/guide.md"
-                        ),
+                        msg!("Preserve the state directory and builds. See docs/guide.md"),
                     ]));
                 }
                 Ok(())
@@ -206,7 +202,7 @@ impl Kit {
                     "{path}: expected a directory.",
                     path = self.builds.display()
                 ),
-                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                msg!("Preserve the state directory and builds. See docs/guide.md"),
             ]));
         }
 
@@ -231,9 +227,7 @@ impl Kit {
                             path = self.builds.display(),
                             format = FORMAT
                         ),
-                        msg!(
-                            "Keep the old installation, builds and state aside, see docs/guide.md"
-                        ),
+                        msg!("Preserve the state directory and builds. See docs/guide.md"),
                     ]));
                 }
                 return Ok(());
@@ -249,7 +243,7 @@ impl Kit {
                         "{path}: unexpected link or non-regular file.",
                         path = marker.display()
                     ),
-                    msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                    msg!("Preserve the state directory and builds. See docs/guide.md"),
                 ]));
             }
             Ok(_) if !db_exists => {
@@ -259,9 +253,7 @@ impl Kit {
                         path = self.state.join("runs.sqlite3").display(),
                         builds = self.builds.display()
                     ),
-                    msg!(
-                        "Restore the original state directory or keep the old installation, builds and state aside, see docs/guide.md"
-                    ),
+                    msg!("Restore the original state directory. See docs/guide.md"),
                 ]));
             }
             Ok(_) => {}

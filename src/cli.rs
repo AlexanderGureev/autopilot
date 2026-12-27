@@ -36,7 +36,7 @@ use std::fmt::Write;
     version,
     disable_help_subcommand = true,
     before_help = "Agents, start with autopilot get",
-    about = "Public alpha for local projects. Everyone runs a TOML graph on their own machine.\nUse trusted programs and providers. Foreign code is not isolated.\nThe formats may change. The conditions of a move and of keeping results — autopilot get."
+    about = "Run TOML workflows with commands and AI agents locally. Public alpha.\nUse trusted programs and providers. They run with your permissions."
 )]
 pub(crate) struct Args {
     /// JSON on stdout, JSONL for events, watch and logs --follow
@@ -89,7 +89,7 @@ pub(crate) enum Command {
         command: Option<String>,
     },
 
-    /// Open the guide of the installed version. The examples need no project
+    /// Open the guide, command help or examples
     #[command(after_help = "ap get examples checks")]
     Get {
         /// commands, a command name, examples, workflows or operations. Without a topic, the guide

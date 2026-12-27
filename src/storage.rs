@@ -395,7 +395,7 @@ fn check_sqlite_header(path: &Path) -> Result<(), Message> {
                 "{path}: unexpected link or non-regular file.",
                 path = path.display()
             ),
-            msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+            msg!("Preserve the state directory and builds. See docs/guide.md"),
         ])));
     }
     let file = File::open(path).map_err(error)?;
@@ -406,7 +406,7 @@ fn check_sqlite_header(path: &Path) -> Result<(), Message> {
                 path = path.display(),
                 format = FORMAT
             ),
-            msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+            msg!("Preserve the state directory and builds. See docs/guide.md"),
         ]))
     };
     let mut header = [0u8; 100];
@@ -443,7 +443,7 @@ fn check_sqlite_header(path: &Path) -> Result<(), Message> {
                 version,
                 format = FORMAT
             ),
-            msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+            msg!("Preserve the state directory and builds. See docs/guide.md"),
         ])));
     }
     Ok(())
@@ -469,7 +469,7 @@ fn check_leftover_state(dir: &Path) -> Result<(), Message> {
                     "{path}: runs.sqlite3 is missing alongside saved run materials.",
                     path = path.display()
                 ),
-                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                msg!("Preserve the state directory and builds. See docs/guide.md"),
             ])));
         }
     }
@@ -483,7 +483,7 @@ fn inspect_environment() -> Result<(crate::app::environment::Kit, bool), Message
         Ok(_) => {
             return Err(error(Message::sentences([
                 msg!("{path}: expected a directory.", path = kit.state.display()),
-                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                msg!("Preserve the state directory and builds. See docs/guide.md"),
             ])));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -570,7 +570,7 @@ impl Database {
                     version,
                     format = FORMAT
                 ),
-                msg!("Keep the old installation, builds and state aside, see docs/guide.md"),
+                msg!("Preserve the state directory and builds. See docs/guide.md"),
             ])));
         }
         if usage == Use::Create {

@@ -426,10 +426,6 @@ def quickstart(language, page_html, tag):
     readme_text = Path(readme_name).read_text(encoding="utf-8")
     readme_match = re.search(r"```sh\n(.*?)\n```", readme_text, re.DOTALL)
     assert readme_match and readme_match[1].strip() == commands.strip(), readme_name
-    for legacy in ("archive/refs/tags", "examples/checks", "run.json"):
-        assert legacy not in commands, (language, legacy)
-    assert "demo feature --help" in commands
-
     expected_url = "https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh"
     shells = [shutil.which("bash") or "/bin/bash"]
     zsh = shutil.which("zsh")
@@ -444,6 +440,7 @@ def quickstart(language, page_html, tag):
             urls_log = box / "urls"
             foreign_log = box / "foreign"
             lang_log = box / "lang"
+            calls = box / "calls"
 
             # Foreign autopilot and taken ap on PATH must never be called.
             for taken in ("autopilot", "ap"):
@@ -468,38 +465,28 @@ def quickstart(language, page_html, tag):
             )
             mock_curl.chmod(0o755)
 
-            def write_installer(name, cli_body):
-                script = box / f"installer-{name}.sh"
-                script.write_text(
-                    "#!/bin/sh\n"
-                    "set -eu\n"
-                    'mkdir -p "$HOME/.local/bin"\n'
-                    'cat > "$HOME/.local/bin/autopilot" <<\'CLI\'\n'
-                    f"{cli_body}"
-                    "CLI\n"
-                    'chmod 755 "$HOME/.local/bin/autopilot"\n'
-                    'echo "autopilot 9.8.7"\n'
-                    'echo "Installed at $HOME/.local/bin/autopilot"\n'
-                )
-                return script
-
-            # 1. Happy path in a read-only cwd with clean PATH, taken ap, foreign autopilot and real PTY input.
             home = box / "home-ok"
             home.mkdir()
             ro_cwd = box / "ro-cwd"
             ro_cwd.mkdir()
             ro_cwd.chmod(0o555)
-            installer_ok = write_installer(
-                "ok",
+            installer_ok = box / "installer.sh"
+            installer_ok.write_text(
                 "#!/bin/sh\n"
-                'if [ "$*" = "demo feature --help" ]; then exit 0; fi\n'
-                'if [ "$*" = "--version" ]; then echo "autopilot 9.8.7"; exit 0; fi\n'
+                "set -eu\n"
+                'mkdir -p "$HOME/.local/bin"\n'
+                'cat > "$HOME/.local/bin/autopilot" <<\'CLI\'\n'
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f'printf "%s\\n" "$*" >> {calls!s}\n'
                 'test "$*" = "demo"\n'
                 "test -t 0\n"
                 f'printf "%s" "${{AUTOPILOT_LANG:-}}" > {lang_log!s}\n'
                 'echo "GALLERY_READY"\n'
                 "IFS= read -r key\n"
-                'echo "GOT_KEY:$key"\n',
+                'echo "GOT_KEY:$key"\n'
+                "CLI\n"
+                'chmod 755 "$HOME/.local/bin/autopilot"\n'
             )
             base_env = {
                 "HOME": str(home),
@@ -515,11 +502,12 @@ def quickstart(language, page_html, tag):
             assert "GOT_KEY:k" in out, (shell, language, out)
             assert urls_log.read_text().splitlines() == [expected_url]
             assert not foreign_log.exists()
+            assert calls.read_text().splitlines() == ["demo"]
             assert lang_log.read_text() == ("ru" if language == "ru" else "")
             for rc in (".bashrc", ".bash_profile", ".zshrc", ".profile"):
                 assert not (home / rc).exists(), rc
 
-            # 2. Download error and installer failure stop before invoking any existing or foreign CLI.
+            # Download error and installer failure stop before invoking any existing or foreign CLI.
             for fail_mode, needle in (("curl_fail", "simulated download error"), ("install_fail", "SHA-256 check failed")):
                 fail_home = box / f"home-{fail_mode}"
                 (fail_home / ".local/bin").mkdir(parents=True)
@@ -531,57 +519,6 @@ def quickstart(language, page_html, tag):
                 assert res.returncode != 0, (shell, fail_mode, res)
                 assert needle in res.stderr, (shell, fail_mode, res.stderr)
                 assert not foreign_log.exists(), (shell, fail_mode)
-
-            # 3. Old Latest (pre-063) fails demo feature --help, does NOT invoke legacy demo or create ./autopilot-demo.
-            old_home = box / "home-old"
-            old_home.mkdir()
-            old_cwd = box / "old-cwd"
-            old_cwd.mkdir()
-            (old_cwd / "keep.txt").write_text("unchanged\n")
-            installer_old = write_installer(
-                "old",
-                "#!/bin/sh\n"
-                'if [ "$*" = "demo feature --help" ]; then echo "unexpected argument feature" >&2; exit 2; fi\n'
-                'if [ "$*" = "--version" ]; then echo "autopilot 1.6.0"; exit 0; fi\n'
-                'if [ "$*" = "demo" ]; then mkdir -p ./autopilot-demo && : > ./autopilot-demo/created; exit 0; fi\n'
-                "exit 1\n",
-            )
-            old_env = dict(base_env, HOME=str(old_home), MOCK_INSTALLER=str(installer_old))
-            res = subprocess.run([shell, "-c", commands], cwd=old_cwd, env=old_env, capture_output=True, text=True)
-            assert res.returncode != 0, (shell, language, res)
-            assert not (old_cwd / "autopilot-demo").exists()
-            assert [p.name for p in old_cwd.iterdir()] == ["keep.txt"]
-            assert "--version" in res.stderr, (shell, language, res.stderr)
-            if language == "ru":
-                site_ru = Path("locales/ru/site.toml").read_text(encoding="utf-8")
-                expected_msg = json.loads(
-                    next(
-                        line.split(" = ", 1)[1]
-                        for line in site_ru.splitlines()
-                        if line.startswith('"The installed release does not include the demo gallery yet." = ')
-                    )
-                )
-                assert expected_msg in res.stderr, (shell, res.stderr)
-            else:
-                assert "demo gallery" in res.stderr, (shell, res.stderr)
-            assert not foreign_log.exists()
-
-            # 4. Latest with gallery support but a smaller demo subset opens that release's gallery.
-            sub_home = box / "home-subset"
-            sub_home.mkdir()
-            installer_sub = write_installer(
-                "subset",
-                "#!/bin/sh\n"
-                'if [ "$*" = "demo feature --help" ]; then echo "Available demos — feature, issues"; exit 0; fi\n'
-                'test "$*" = "demo"\n'
-                'echo "SUBSET_GALLERY:feature,issues"\n'
-                "IFS= read -r key\n"
-                'echo "SUBSET_EXIT:$key"\n',
-            )
-            sub_env = dict(base_env, HOME=str(sub_home), MOCK_INSTALLER=str(installer_sub))
-            code, out = run_pty(shell, commands, cwd=old_cwd, env=sub_env, prompt="SUBSET_GALLERY:feature,issues", reply="q\n")
-            assert code == 0 and "SUBSET_EXIT:q" in out, (shell, language, code, out)
-            assert not foreign_log.exists()
 
 
 def scenario():

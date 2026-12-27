@@ -1,182 +1,83 @@
-How to check a graph without starting programs
-ap is the short name of autopilot. If it is taken, write autopilot.
+Automate repeatable workflows locally. Public alpha.
 
-In an empty directory you have the help, the schemas and the examples
+Get started
+  ap demo
   ap get commands
-  ap get watch
   ap get examples
-  ap get examples research --json
+  ap get watch
+ap is short for autopilot. Set AUTOPILOT_LANG=ru for Russian.
+Demos run offline with Python 3. Use ./bin/demo-env in agents and
+conflict copies to keep using the simulators.
+
+Check a graph
+  ap get examples checks
+Save the files from the example in an empty directory. In JSON they
+are in data.files. autopilot.toml defines operations. The workflow in
+workflows/checks.toml uses after to run format before test.
+  ap plan --workflow checks
+  ap simulate --workflow checks --json
+  ap get simulate
+Simulation waits for missing replies with exit code 3.
+Run trusted programs only. They have your permissions.
+  ap run --workflow checks
+
+Build your own
+  ap get workflows
+  ap get operations
   ap get plan --json
   ap get run --json
-Save data.files of one example with the given paths. To check research,
-autopilot.toml and workflows/research.toml are enough. The schemas of the
-project, the graph and the plan are in data.schemas of the plan help, the
-executor protocol is in the run help. For a command, ap get NAME and
-ap NAME --help are the same.
+Use data.nodes on a workflow card to find operations. Check data.schemas
+for project and workflow fields, and the run help for executor replies.
+Pass strings literally with --input name=value and other types as JSON.
+An agent node overrides the whole argument list. Use args = [] to clear
+it. Flags such as --settings can change permissions. Keep secrets out.
 
-In a valid project go from the list to the contract of a step
-  ap get workflows
-  ap get workflows research --json
-  ap get operations
-  ap get operations words@1 --json
-A graph card links local IDs with operations in data.nodes. data.uses
-lists the operations that call the graph itself. For a nested call the
-name of the graph is in data.workflow of the operation card. The catalogue
-checks every TOML on disk. A queue may have other definitions pinned. If a
-reference is unknown, see error.diagnostic in --json with the fields kind,
-file, node, field, received and available. Correct the TOML and repeat
-plan. For details see ap get plan.
+Queue and results
+  ap available
+  ap add --all --dry-run
+  ap queue
+  ap plan
+An external source runs even during preview. Once approved, use ap add
+without --dry-run and ap run to start the queue. A running queue may
+start a new job immediately. Use --after J1 to wait for job J1.
 
-A direct call without Git or models
-  ap plan --workflow research --input text=Notes
-  ap simulate --workflow research --input text=Notes --json
-  ap get simulate
-Give --input name=value for each input. Pass strings literally and other
-types as JSON. A simulation without answers waits for the result of a
-program (code 3). For details and examples see ap get simulate.
+  ap history
+  ap status --run ID
+  ap inspect J1 --run ID
+  ap inbox --run ID
+  ap show Q --run ID
+  ap resume --run ID
+Get ID from history and Q from inbox. Check the subject and version
+before answering. Only the owner can approve. Verify unknown effects
+before retrying. See ap get answer and ap get retry.
+Before cleanup copy files and save each commit with git branch NAME SHA.
+  ap clean --run ID --dry-run
 
-Other examples, one per directory
-  ap get examples checks
-  ap plan --workflow checks
-The after link sets the order format → test.
-Conditions, files, dynamic lists, approval of a report and replacement of a damaged PDF
+Examples by task
   ap get examples conditions
-  ap get examples documents
-  ap get examples competitors
   ap get examples research
+  ap get examples documents
   ap get examples drawings
-Connectable Git packages with workflows and programs (ap sync)
   ap get examples packages
-A nested author, reviews and an export
   ap get examples report
-Offline gallery with Python 3 (Git only for git and conflict). Local simulators, no models.
-Enter starts, p previews plan, h opens history, c saves a copy. Use ./bin/demo-env in agents/conflict copies.
-  ap get demo
-  ap demo
-  ap demo feature
-  ap demo agents
-  ap demo issues
-  ap demo team
-  ap demo competitors
-  ap demo newsroom
-  ap demo invoices
-  ap demo recovery
-  ap demo git
-  ap demo conflict
+
+Offline demos
   ap get examples feature
   ap get examples agents
   ap get examples issues
   ap get examples team
+  ap get examples competitors
   ap get examples newsroom
   ap get examples invoices
   ap get examples recovery
   ap get examples git
   ap get examples conflict
-Development with a manual and a file input, a commit without a model
+
+Development
   ap get examples developer
   ap get examples generate
   ap get examples analyze
-Work by spec with Codex or a script, a check of your own, an audit
   ap get examples implement
   ap get examples publish
   ap get examples page
   ap get examples implement-heavy
-In an empty directory with jq you can save a minimal project at once
-  ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]' > autopilot.toml
-
-A graph of your own
-  autopilot.toml, version 2         operations, sources and limits
-  workflows/NAME.toml, version 1    [[nodes]] steps with id and uses
-  after = ["A"]                     wait for A
-  inputs.left = { from = "A.text" } take an output of A
-  inputs.topic = { value = "Topic" } pass a string
-  ap plan --workflow NAME --graph   check the links in Markdown
-
-Agent arguments
-In autopilot.toml put args next to executor in an operation or in
-[implementation]. An example for codex
-  args = ["--sandbox", "read-only"]
-A [[nodes]] entry inherits the list or replaces it as a whole. args = []
-resets it. Each string is passed literally as one argument. The plan checks
-the form and direct conflicts with the service keys. The CLI checks all
-other parameters and combinations at the start. Use only trusted arguments.
-They can widen the permissions and change the place of work, including
-remote execution. Do not put secrets in args. They are visible in the TOML,
-the plan, the history and the process list.
-For agy, args = ["--dangerously-skip-permissions"] approves every tool
-automatically, including file writes and commands. Autopilot passes this
-flag and --settings only when they are configured explicitly.
-
-Automatic retries are off by default. For a temporary refusal before the
-start, [execution] accepts retry = { limit = 2, on = ["unstarted"] }.
-On a step retry replaces the whole rule. A retry after the start may repeat
-an external effect and costs. For causes and the delay see ap get plan.
-
-A preview in a Git project from the developer example
-  ap add --workflow developer --input prompt=Manual --dry-run
-  ap available --source prompts              source records and problems
-  ap add --source prompts --all --dry-run    check a batch before the write
-  ap queue                                   check IDs and dependencies
-  ap plan                                    check the whole queue
-
-Execution, only when asked
-  ap run --workflow checks          run both commands of the checks example
-  ap add --workflow checks          add one manual job
-  ap run                            start the queue
-With several sources give --source. In local each job has its own directory.
-Assignments from a tracker or another service: ap get examples issues.
-For Git worktrees set queueWorkspace = "git" in [execution].
-A separate add checks the proposal again. The first write pins the
-definitions. Repeating a manual add creates a new job. A working driver may
-dispatch the added job at once.
-For replacement rules, the spec format and dependencies see ap get add.
-
-Watching and deciding
-  ap history                        find the run ID in its directory
-  ap status --run ID                live, waits, attention and nextRead
-  ap inspect J1 --run ID            the result and the path to the file
-  ap logs J1 --run ID               the last messages
-  ap inbox --run ID                 the list of questions
-  ap show Q --run ID                check the subject and the version
-  ap answer Q --run ID --file -     pass text up to Ctrl+D
-  ap retry STEP --run ID --json     check the retry of one agent failure
-  ap resume --run ID                reconcile outcomes and continue
-Put the runId in place of ID and the requestId in place of Q. For approval
-pass only an explicit owner decision with --approve or --reject. Check
-remainingRequests, then needsResume. After approving a withdrawal repeat
-add --replace before resume. On unknown check the external effects first.
-
-For STEP take the full path from status. On the graph R opens a question
-or a retry proposal for a failed agent. For --confirm see ap get retry.
-
-On the driver's screen q leaves the work in the background and frees the
-terminal. In ap watch --run ID, q closes the view. Ctrl+C stops the run
-for the driver and closes the view for an observer. On the queue or graph
-p pauses new steps. With a driver, s asks before stopping the whole run.
-Enter interrupts current steps. Esc goes back. Esc and q keep any pause.
-
-After a stop, open ap watch --run ID in the project and press ? or R on
-the step. Check the attempt, version and external effects. The combined
-choice applies when the driver has exited and the only question is about
-an attempt interrupted by the stop with an unknown outcome. No assignment
-withdrawal can be pending or approved. Enter (or a then Enter) allows one
-retry and resumes the run. Effects may repeat and other work may start.
-You now drive the run. Esc leaves without answering. Use r then Enter
-to reject. Separate answers leave a stopped run stopped.
-
-On the queue or graph c opens the cancellation choices.
-Keep history with ap cancel --run ID and start again,
-or run ap cancel --clean && ap add --all && ap run.
-Before clean copy the files and save gitResult.resultSha as your own branch
-with git branch NAME SHA. Do the same with every independent commit, see
-ap clean --dry-run. The owner decides whether to apply it to a working
-branch.
-
-Language
-The terminal speaks English. AUTOPILOT_LANG=ru switches it to Russian.
-JSON, the plan and the journal stay in English.
-
-Public alpha. Use trusted programs and providers.
-They work with your rights. Answers and logs may contain secrets.
-Before the format changes, keep the previous installation, data and worktrees.
-The guide and the move to format 8 are in docs/guide.md of the release archive.

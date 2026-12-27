@@ -87,12 +87,10 @@ install_autopilot() {
             ;;
     esac
 
-    # A pre-format-8 installation may have just one copy of the old CLI.
-    # Do not execute it or open the database to guess its format.
+    # Preserve a standalone binary when a run database already exists.
     if [ -f "$dest" ] && [ ! -L "$dest" ] && { [ -e "$state_dir/runs.sqlite3" ] || [ -L "$state_dir/runs.sqlite3" ]; }; then
-        echo 'The previous autopilot file and the run database were kept. Check the format with autopilot get status --json.' >&2
-        echo 'Before moving to format 8, save the previous installation, builds and state directory as the guide describes.' >&2
-        echo 'https://github.com/@REPOSITORY@/blob/main/docs/guide.md#moving-to-format-8' >&2
+        echo 'Found a standalone autopilot and a run database. Both were kept.' >&2
+        echo 'Check the installation with autopilot get status --json.' >&2
         exit 1
     fi
 

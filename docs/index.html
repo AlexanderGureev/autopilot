@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050505">
   <title>{{Autopilot — one graph, every step}}</title>
-  <meta name="description" content="{{Autopilot runs scripts and AI agents by a TOML graph. Check the plan, follow the queue in the terminal and decide on an exact version of the result.}}">
+  <meta name="description" content="{{Autopilot is a local CLI for automating repeatable workflows. Define commands, AI agents, checks and approvals in TOML.}}">
   <link rel="alternate" hreflang="en" href="%{site}">
   <link rel="alternate" hreflang="ru" href="%{site}ru/">
   <link rel="alternate" hreflang="x-default" href="%{site}">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="%{locale}">
   <meta property="og:title" content="{{Autopilot — one graph, every step}}">
-  <meta property="og:description" content="{{Describe your development workflow in TOML. Autopilot runs the agents, the reviews and the tests and keeps a checked commit on your machine.}}">
+  <meta property="og:description" content="{{Define a workflow once and reuse it to process invoices, prepare reports or take a bug fix through review and tests to a verified commit.}}">
   <meta property="og:image" content="%{site}assets/og-%{language}.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -440,14 +440,14 @@ inputs.document = { from = "approve.subject" }</code></pre>
       <div class="lesson">
         <p class="eyebrow">{{Quick start}}</p>
         <h2 id="quick-start">{{First run<i>.</i>}}</h2>
-        <p class="lead">{{Copy the block into Bash or Zsh, run it and press Enter in the gallery. It installs the latest stable release and opens local offline demos with no source archive, models or API keys.}}</p>
-        <p class="prereqs">{{Needs macOS, Linux or Windows (WSL&nbsp;2) and Python&nbsp;3; Git is only needed for <code>git</code> and <code>conflict</code>. Demos run local simulators and save real training files under <code>~/.local/share/autopilot/demos</code> and <code>~/.local/state/autopilot</code>. The script checks gallery support first; available demos depend on the installed version (<code>ap get demo</code>). Updating from an old format? Check the <a href="%{root}%{guide}" download="%{document}">guide</a> first.}}</p>
+        <p class="lead">{{Paste the commands into Bash or Zsh. Press Enter in the gallery to run a demo offline without models or API keys.}}</p>
+        <p class="prereqs">{{Use macOS (Apple Silicon), Linux or Windows (WSL&nbsp;2) with Python&nbsp;3. Only <code>git</code> and <code>conflict</code> need Git&nbsp;2.36+.}}</p>
         <div class="training">
           <div class="chapters">
             <ol>
-              <li><button type="button" data-chapter="0"><span>01</span>{{Install the CLI}}<i></i></button><p>{{Downloads the stable installer over HTTPS with a SHA-256 check. Verifies gallery support before opening it and leaves your shell profile untouched.}}</p></li>
-              <li><button type="button" data-chapter="1"><span>02</span>{{Open the gallery}}<i></i></button><p>{{Starts the installed <code>autopilot demo</code> in the same terminal. Browse with arrows, press <code>p</code> to inspect a checked plan before running, or <code>c</code> to save a copy.}}</p></li>
-              <li><button type="button" data-chapter="2"><span>03</span>{{Run the first demo}}<i></i></button><p>{{Press Enter on <code>feature</code>. A local script plays the author and two reviewers; one catches a bug, the author fixes it and real tests pass. Press <code>q</code> to browse other demos while it runs.}}</p></li>
+              <li><button type="button" data-chapter="0"><span>01</span>{{Install the CLI}}<i></i></button><p>{{The installer checks the archive’s SHA-256 and installs the stable release in <code>~/.local/bin</code>.}}</p></li>
+              <li><button type="button" data-chapter="1"><span>02</span>{{Open the gallery}}<i></i></button><p>{{Choose a demo with the arrows. Press <code>p</code> for the plan or <code>c</code> to save an editable copy.}}</p></li>
+              <li><button type="button" data-chapter="2"><span>03</span>{{Run the first demo}}<i></i></button><p>{{Press Enter on <code>feature</code>. Two reviewers check a fix before tests run. Press <code>q</code> to return to the gallery while work continues.}}</p></li>
             </ol>
             <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases/latest"><svg><use href="#download"/></svg>{{Stable release}} <small>GitHub</small></a>
           </div>
@@ -461,19 +461,10 @@ inputs.document = { from = "approve.subject" }</code></pre>
             </div>
             <div class="session" aria-live="off">
               <pre class="script" hidden><kbd id="quickstart">(
-  set -eu
-  url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
-  installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' \
-    --connect-timeout 10 --max-time 60 "$url")
-  printf '%s\n' "$installer" | sh
-  cli="$HOME/.local/bin/autopilot"
-  if ! "$cli" demo feature --help &gt;/dev/null 2&gt;&amp;1; then
-    printf '%s\n' \
-      '{{The installed release does not include the demo gallery yet.}}' \
-      '{{Check the version with: "$HOME/.local/bin/autopilot" --version}}' &gt;&amp;2
-    exit 1
-  fi
-  %{setup}"$cli" demo
+  installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+    https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh) &amp;&amp;
+  printf '%s\n' "$installer" | sh &amp;&amp;
+  %{setup}"$HOME/.local/bin/autopilot" demo
 )</kbd>
 <samp data-run="sh install.sh">
 autopilot %{version}
@@ -496,16 +487,16 @@ Created the link ~/.local/bin/ap → autopilot</samp>
               <pre class="screenful"><code></code></pre>
             </div>
           </div>
-          <p class="footnote">{{The Copy button copies the full Bash/Zsh block with HTTPS, timeout and SHA-256 checks. Already installed? Run <code>ap demo</code> and press Enter. Reopen the gallery later with <code>ap demo</code>, with <code>autopilot demo</code> if <code>ap</code> is taken, or by full path<code class="whole">"$HOME/.local/bin/autopilot" demo</code>Add <code>~/.local/bin</code> to <code>PATH</code> if you want to keep the short command in new shells.}}</p>
+          <p class="footnote">{{To reopen the gallery in any terminal, run <code>~/.local/bin/autopilot demo</code>.}}</p>
         </div>
 
         <div class="handover">
           <div class="handover-copy">
             <h3><span>04</span>{{Choose your own workflow}}</h3>
-            <p>{{Explore the rest from your installed CLI or ask your agent to build a graph for your project.}}</p>
-            <p><code>ap get demo</code> · <code>ap demo NAME</code><br>{{See every demo in your version or launch one directly, such as <code>ap demo agents</code>. Press <code>p</code> for the plan, <code>h</code> for history and results, or <code>c</code> for a standalone copy.}}</p>
-            <p><code>ap get examples NAME</code> · <code>ap plan</code><br>{{Read the files and commands of any example. In copies of <code>agents</code> or <code>conflict</code>, run commands through <code>./bin/demo-env</code> so local simulators stay isolated; connect real models only in a copy you choose (real model calls incur usage costs).}}</p>
-            <p>{{Run only programs you trust: they work with your rights.}}</p>
+            <p>{{Start with an example or ask an agent to build a graph for your project.}}</p>
+            <p><code>ap get demo</code> · <code>ap demo NAME</code><br>{{List demos or open one directly, for example <code>ap demo agents</code>. Press <code>h</code> for results.}}</p>
+            <p><code>ap get examples NAME</code> · <code>ap plan</code><br>{{Inspect the files and check the plan. In copies of <code>agents</code> and <code>conflict</code>, prefix commands with <code>./bin/demo-env</code> to use local simulators.}}</p>
+            <p>{{Use trusted programs. They run with your permissions. Real model calls can incur charges.}}</p>
           </div>
           <figure class="brief">
             <blockquote id="brief">{{Read <code>autopilot get</code>. Set up a graph for this repository. Codex writes the code, Claude Code reviews it, then come the tests and the acceptance of the commit. Check the plan and queue the agreed tasks from <code>spec/actual</code>.}}</blockquote>
@@ -552,7 +543,7 @@ Created the link ~/.local/bin/ap → autopilot</samp>
           </svg>
           <div>
             <p class="finale-name">Autopilot</p>
-            <p class="finale-about">{{A local CLI that runs scripts and AI agents by a TOML graph.}}</p>
+            <p class="finale-about">{{A local CLI for automating repeatable workflows.}}</p>
           </div>
         </div>
         <nav class="finale-links" aria-label="{{Sections}}">

@@ -22,7 +22,7 @@ From the root of the repository run `make landing` and open [127.0.0.1:8000](htt
 
 - Turn on reduced motion. In the sandbox `checks` has to end with `✓ Completed`. If you change the first line to `version = 2`, the run is blocked.
 - Compare the sandbox examples with the CLI. In `examples/checks` run `autopilot plan --workflow checks`. For `implement-heavy`, in the development example with Git set up, use `autopilot add 010 --workflow implement-heavy --dry-run`. A queue starts without `--workflow`.
-- After [publishing](../docs/release.md) check the copied quick-start block from `/` and `/ru/` in a clean HOME (Bash and Zsh, Python 3 on PATH). It downloads only the Latest installer (no source archive), checks `"$HOME/.local/bin/autopilot" demo feature --help`, opens the live gallery in the matching language without editing the shell profile, and runs `feature` to completion on `Enter`.
+- After publishing, [verify the quick start in both languages](../docs/release.md#verification-and-recovery).
 
 ## Graphics
 

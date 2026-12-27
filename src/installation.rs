@@ -373,7 +373,7 @@ fn install(path: &Path, release: &str, previous: Option<&Build>) -> io::Result<(
     let replace = dest.is_symlink();
     if !replace && (previous.is_some() || dest.try_exists()?) {
         return Err(Error::from(msg!(
-            "{path} has to be a managed link. Keep the previous installation elsewhere.",
+            "{path} has to be a managed link. Keep a backup of the existing file.",
             path = dest.display()
         )));
     }

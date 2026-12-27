@@ -257,29 +257,6 @@ fn samples<'a>(text: &'a str, indent: &str) -> Vec<&'a str> {
         .collect()
 }
 
-// The Russian README quick-start block sets AUTOPILOT_LANG=ru and prints its
-// fallback notice in Russian. Check that every command line still agrees.
-fn normalize_readme_quickstart(block: &str, russian: bool) -> String {
-    block
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim();
-            if trimmed.starts_with('\'')
-                && (trimmed.ends_with("' \\") || trimmed.ends_with("' >&2"))
-            {
-                let suffix = if trimmed.ends_with('\\') { "\\" } else { ">&2" };
-                return format!("'MSG' {suffix}");
-            }
-            if russian {
-                line.replacen("AUTOPILOT_LANG=ru \"$cli\" demo", "\"$cli\" demo", 1)
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 // Commands and files in the fences are the same in both editions. Drawings in
 // ```text are for people.
 fn blocks(text: &str) -> Vec<&str> {
@@ -366,8 +343,9 @@ fn main() {
         for i in 0..english.len().max(russian.len()) {
             let matches = match (english.get(i), russian.get(i)) {
                 (Some(en), Some(ru)) if path == "README.md" && i == 0 => {
-                    normalize_readme_quickstart(en, false) == normalize_readme_quickstart(ru, true)
-                        && ru.contains("AUTOPILOT_LANG=ru \"$cli\" demo")
+                    let demo = "\"$HOME/.local/bin/autopilot\" demo";
+                    en.contains(demo)
+                        && en.replacen(demo, &format!("AUTOPILOT_LANG=ru {demo}"), 1) == *ru
                 }
                 (en, ru) => en == ru,
             };

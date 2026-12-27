@@ -1,181 +1,84 @@
-Как проверить граф без запуска программ
-ap — короткое имя autopilot. Если оно занято, пишите autopilot.
+Автоматизация повторяющихся процессов на вашей машине. Публичная альфа.
 
-В пустой папке доступны справка, схемы и примеры
+Начало работы
+  ap demo
   ap get commands
-  ap get watch
   ap get examples
-  ap get examples research --json
+  ap get watch
+ap — короткое имя autopilot. AUTOPILOT_LANG=ru включает русский интерфейс.
+Демо работают офлайн на Python 3. В копиях agents и conflict запускайте
+команды через ./bin/demo-env, чтобы использовать имитаторы.
+
+Проверка графа
+  ap get examples checks
+Сохраните файлы примера в пустой папке. В JSON они лежат в data.files.
+В autopilot.toml описаны операции. В workflows/checks.toml связь after
+задаёт порядок format → test.
+  ap plan --workflow checks
+  ap simulate --workflow checks --json
+  ap get simulate
+При нехватке ответов симуляция останавливается с кодом 3.
+Запускайте только доверенные программы. Они работают с вашими правами.
+  ap run --workflow checks
+
+Свой граф
+  ap get workflows
+  ap get operations
   ap get plan --json
   ap get run --json
-Сохраните data.files из одного примера по указанным путям. Для проверки
-research достаточно autopilot.toml и workflows/research.toml.
-Схемы проекта, графа и плана — в data.schemas справки plan, протокол
-исполнителей — в справке run. Для команды ap get NAME и ap NAME --help
-равнозначны.
+Ищите операции графа в data.nodes, поля проекта и графа в data.schemas,
+протокол исполнителей в справке run. Через --input name=value передавайте
+строки буквально, другие типы в JSON. Узел агента заменяет весь список
+аргументов. Для сброса укажите args = []. Флаги вроде --settings могут
+изменить права. Не передавайте секреты.
 
-В корректном проекте пройдите от списка к контракту шага
-  ap get workflows
-  ap get workflows research --json
-  ap get operations
-  ap get operations words@1 --json
-Карточка графа связывает локальные ID с операциями в data.nodes.
-data.uses перечисляет операции, вызывающие сам граф. У вложенного
-вызова имя графа есть в data.workflow карточки операции. Каталог
-проверяет все TOML на диске. У очереди могут быть закреплены другие
-определения. При неизвестной ссылке в --json смотрите error.diagnostic
-с полями kind, file, node, field, received и available. Исправьте TOML
-и повторите plan. Подробности — ap get plan.
+Очередь и результаты
+  ap available
+  ap add --all --dry-run
+  ap queue
+  ap plan
+Внешний источник запускается даже при предпросмотре. После согласования
+добавьте задачи через ap add без --dry-run и запустите очередь через
+ap run. Работающая очередь может сразу начать новую задачу.
+Чтобы дождаться задачи J1, укажите --after J1.
 
-Прямой вызов без Git и моделей
-  ap plan --workflow research --input text=Notes
-  ap simulate --workflow research --input text=Notes --json
-  ap get simulate
-Для каждого входа укажите --input name=value. Строки передавайте
-буквально, прочие типы в JSON. Симуляция без ответов ждёт результат
-программы (код 3). Подробности и примеры — ap get simulate.
+  ap history
+  ap status --run ID
+  ap inspect J1 --run ID
+  ap inbox --run ID
+  ap show Q --run ID
+  ap resume --run ID
+Возьмите ID из history, Q из inbox. Перед ответом сверьте предмет и версию.
+Одобряет только владелец. При неизвестном исходе проверьте последствия
+до повтора. Подробнее в ap get answer и ap get retry.
+До очистки скопируйте файлы и сохраните каждый коммит через git branch NAME SHA.
+  ap clean --run ID --dry-run
 
-Другие примеры, по одному на папку
-  ap get examples checks
-  ap plan --workflow checks
-Связь after задаёт порядок format → test.
-Условия, файлы, динамические списки, согласование отчёта и замена повреждённого PDF
+Примеры по задачам
   ap get examples conditions
-  ap get examples documents
-  ap get examples competitors
   ap get examples research
+  ap get examples documents
   ap get examples drawings
-Подключаемые Git-пакеты с графами и программами (ap sync)
   ap get examples packages
-Вложенный автор, рецензии и экспорт
   ap get examples report
-Галерея локальных демо с Python 3 (Git только для git и conflict). Локальные имитаторы, без моделей.
-Enter запускает, p показывает план, h — историю, c сохраняет копию. В копиях agents/conflict используйте ./bin/demo-env.
-  ap get demo
-  ap demo
-  ap demo feature
-  ap demo agents
-  ap demo issues
-  ap demo team
-  ap demo competitors
-  ap demo newsroom
-  ap demo invoices
-  ap demo recovery
-  ap demo git
-  ap demo conflict
+
+Офлайн-демо
   ap get examples feature
   ap get examples agents
   ap get examples issues
   ap get examples team
+  ap get examples competitors
   ap get examples newsroom
   ap get examples invoices
   ap get examples recovery
   ap get examples git
   ap get examples conflict
-Разработка с ручным и файловым входом, коммит без модели
+
+Разработка
   ap get examples developer
   ap get examples generate
   ap get examples analyze
-Работа по спеке с Codex или через скрипт, своя проверка, аудит
   ap get examples implement
   ap get examples publish
   ap get examples page
   ap get examples implement-heavy
-В пустой папке с jq можно сразу сохранить минимальный проект
-  ap get examples implement --json | jq -erj '.data.files["autopilot.toml"]' > autopilot.toml
-
-Свой граф
-  autopilot.toml версии 2           операции, источники и лимиты
-  workflows/NAME.toml версии 1       шаги [[nodes]] с id и uses
-  after = ["A"]                     дождаться A
-  inputs.left = { from = "A.text" } получить выход A
-  inputs.topic = { value = "Тема" } передать строку
-  ap plan --workflow NAME --graph    проверить связи в Markdown
-
-Аргументы агента
-В autopilot.toml укажите args рядом с executor у операции или в
-[implementation]. Пример для codex
-  args = ["--sandbox", "read-only"]
-Узел [[nodes]] наследует список или заменяет его целиком. Сброс — args = [].
-Каждая строка передаётся буквально одним аргументом. План проверяет форму
-и прямые конфликты со служебными ключами. Остальные параметры и сочетания
-проверяет CLI при запуске. Используйте только доверенные аргументы. Они
-могут расширить полномочия и изменить место работы, включая удалённое
-исполнение. Не помещайте секреты в args. Они видны в TOML, плане, истории
-и списке процессов.
-У agy флаг args = ["--dangerously-skip-permissions"] автоматически одобряет
-все инструменты, включая запись файлов и запуск команд. Autopilot передаёт
-этот флаг и --settings только по явной настройке.
-
-Автоповторы по умолчанию выключены. Для временного отказа до старта
-в [execution] можно задать retry = { limit = 2, on = ["unstarted"] }.
-У шага retry заменяет правило целиком. Повтор после старта может вновь
-вызвать внешний эффект и расходы. Причины и задержка — ap get plan.
-
-Предпросмотр в проекте Git из примера developer
-  ap add --workflow developer --input prompt=Manual --dry-run
-  ap available --source prompts              записи источника и проблемы
-  ap add --source prompts --all --dry-run    проверить пакет до записи
-  ap queue                                   сверить ID и зависимости
-  ap plan                                    проверить всю очередь
-
-Выполнение только по поручению
-  ap run --workflow checks          выполнить обе команды примера checks
-  ap add --workflow checks          добавить одно ручное задание
-  ap run                            начать выполнение очереди
-При нескольких источниках укажите --source. В local у задания своя папка.
-Задания из трекера или другого сервиса — ap get examples issues.
-Для деревьев Git задайте queueWorkspace = "git" в [execution].
-Отдельный add проверяет предложение заново. Первая запись закрепляет
-определения. Повторный ручной add создаёт новую задачу. Работающий
-ведущий может сразу выдать добавленное задание.
-Правила замены, формат спек и зависимости — ap get add.
-
-Наблюдение и решения
-  ap history                        найти ID запуска в исходной папке
-  ap status --run ID                live, waits, attention и nextRead
-  ap inspect J1 --run ID            результат и путь к файлу
-  ap logs J1 --run ID               последние сообщения
-  ap inbox --run ID                 список вопросов
-  ap show Q --run ID                проверить предмет и версию
-  ap answer Q --run ID --file -     передать текст до Ctrl+D
-  ap retry STEP --run ID --json     проверить повтор одного сбоя агента
-  ap resume --run ID                сверить исходы и продолжить
-Замените ID на runId, Q на requestId. Для approval передайте только
-явное решение владельца через --approve или --reject. Проверьте
-remainingRequests, затем needsResume. После согласия на отзыв повторите
-add --replace до resume. При unknown сначала проверьте внешние эффекты.
-
-Для STEP берите полный путь из status. На графе R открывает вопрос
-или предложение повтора сбойного агента. Про --confirm см. ap get retry.
-
-На экране ведущего q оставляет работу в фоне и освобождает терминал.
-В ap watch --run ID клавиша q закрывает просмотр. Ctrl+C у ведущего
-выполняет stop, у наблюдателя закрывает просмотр. На очереди и графе
-p ставит на паузу новые шаги. Пока есть ведущий, s запрашивает остановку
-всего запуска. Enter прерывает текущие шаги. Esc возвращает к просмотру.
-Esc и q сохраняют паузу.
-
-После остановки откройте ap watch --run ID из проекта и нажмите ? или R
-на шаге. Сверьте попытку, версию и внешние последствия. Совместный выбор
-доступен, когда ведущий вышел, а единственный вопрос касается прерванной
-остановкой попытки с неизвестным исходом. Открытого или одобренного отзыва
-назначения быть не должно. Enter (или a и Enter) разрешает один повтор
-и продолжает запуск. Действие может повториться, могут начаться другие шаги.
-Теперь вы ведёте запуск. Esc — выйти без ответа. Для отказа нажмите r
-и Enter. Отдельный ответ не возобновляет остановленный запуск.
-
-На очереди и графе c открывает выбор отмены. Для нового запуска с сохранением
-истории достаточно ap cancel --run ID. Путь с очисткой — ap cancel --clean && ap add --all && ap run.
-До clean скопируйте файлы и сохраните gitResult.resultSha своей веткой
-через git branch NAME SHA. Так же сохраните каждый независимый коммит,
-см. ap clean --dry-run. Применение к рабочей ветке решает владелец.
-
-Язык
-По умолчанию терминал говорит по-английски. AUTOPILOT_LANG=ru включает
-русский. JSON, план и журнал остаются на английском.
-
-Публичная альфа. Используйте доверенные программы и провайдеров.
-Они работают с вашими правами. Ответы и журналы могут содержать секреты.
-До смены формата сохраните прежнюю установку, данные и рабочие деревья.
-Руководство и переход на формат 8 — docs/guide.ru.md в архиве выпуска.

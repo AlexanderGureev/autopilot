@@ -1,7 +1,7 @@
 # Reference notes of the commands. {{name}} is filled in by src/cli/help.rs.
 
 [shared]
-build = "The help describes the installed CLI. The build of a run is in data.build of ap status --run ID --json. Older builds may show agent stderr in the log."
+build = "See data.build in ap status --run ID --json for the pinned CLI."
 mode = "mode controls the dispatch of actions. The usual mode normal is possible before the start, at work, while waiting and after success. The other modes are paused, stopped and abandon."
 edit = """
 Limits
@@ -62,11 +62,11 @@ result = "Cancel the only open run in the project or select --run ID. Wait for r
 [commands.clean]
 preview = "Start with autopilot history and autopilot clean --dry-run from the project root. The plan covers only this workspace. The artifacts list shows which outputs will be lost. The size of the materials in bytes does not promise the same gain in free space."
 protection = "remove takes a job out of the queue. Even an empty open queue is protected from clean. cancel --run ID cancels a run for good and keeps its history. Close watch, check git worktree list and any changes left behind. Cleaning a closed git queue removes the service refs. Before that run git branch NAME SHA for the result of the series and for every independent commit, see preserve in clean --dry-run."
-recovery = "After a failure repeat the preview. If the record is still there, check status --run ID. For leftovers with recovery=true repeat clean --run ID. A committed cleanup receipt no longer retains a build. Idle builds without references in any project of the kit are freed automatically; busy builds are checked again on the next clean or update, even with empty history."
+recovery = "After an error preview again. Check status --run ID for saved runs. With recovery=true repeat clean --run ID."
 result = "A single safe run needs no prompt. The common yes covers only safe runs. Check pending and use nextCommand in a terminal for each risky run. Without a terminal or with --json code 3 leaves decisions pending. Refusal returns 4. Preview never asks."
 
 [commands.demo]
-names = "Available demos in this version — {{demos}}. Requires Python 3 (and Git 2.36+ only for git and conflict). All roles run locally without models or network, saving training files under the Autopilot data and state directories."
+names = "Demos — {{demos}}. Offline with Python 3. Only git and conflict need Git 2.36+. Training files stay in the Autopilot data and state directories."
 files = """
 In the gallery
  ↑↓ select     Enter start, return or repeat    q quit
@@ -202,7 +202,7 @@ terminal = "On the graph press R, then Enter to confirm or Esc to cancel (code 4
 errors = "Trusted programs work with the user's rights and have to stay in their own group. Check PATH and the execute permission. The timeout of a node includes the CLI check and a dispatch pause. longRunningAfter only notifies. When the run stops, open the request with show or the cause with inspect. To continue see autopilot get resume. While a driver works, resume returns a summary. After a resume of its own the result and the summary come in the full report."
 keys = "{{keys}}"
 queue = "Without --workflow starts the queue on the build of the first saving add. A repeated run shows the state of a started queue even after its last job is removed. To continue after filling it without a driver use resume --run ID. A new direct graph uses the current version. To look before the start use autopilot plan. For direct, local and Git foreach group artifact outputs, external and agent get a fresh artifactDir per attempt. Write artifactDir/result.txt and return \"result.txt\". Read inputs and previousOutputs relative to workspace. Other Git steps use worktree paths. AUTOPILOT_OUTPUT_DIR holds logs and receipts."
-result = "In a terminal opens the queue with the progress of all jobs, or the graph of a single job. Outside a TTY prints text. With --json writes the plan to stderr and one final document to stdout. Success is visible in data.status.state=succeeded, active=false and data.state.result.status=succeeded. In both objects mode=normal means normal dispatch. An old run is served by the build pinned to it. See ap get status."
+result = "In a terminal opens the queue or graph. With --json the plan goes to stderr, the final report to stdout. Check data.status.state=succeeded, active=false and data.state.result.status=succeeded. See ap get status."
 
 [commands.simulate]
 answers = """
@@ -240,11 +240,11 @@ packages = "Declare trusted Git repositories in [packages] of autopilot.toml wit
 result = "In --json returns changed, packages (commit, sha256 and optional rev) and removed (sorted). Checks the whole unified catalog before replacing files. Exits with 2 on invalid_project, version_conflict or executor invalid_request; 1 on git, missing_tool, io or runtime (interruption). Normal reads (plan, run, get, simulate) verify autopilot.lock and autopilot.vendor locally without network or Git."
 
 [commands.update]
-channel = "Without an argument the channel of the installed version is kept. An explicit stable chooses Latest, nightly an experimental build. Both channels belong to the public alpha. If a channel still serves an earlier shared storage format, update reports the channel, release and both formats and keeps the current installation. Check autopilot --version and SHA-256."
-install = "Do the first installation by the README with the official install.sh. A managed ~/.local/bin/autopilot or its link ap and a matching state/builds kit are required. Cargo, a separate copy and the AUTOPILOT_ROLE executor cannot update the installation."
-recovery = "For the version named in the error, check the platform archive against SHA256SUMS or take the original of the local build. Check the SHA-256 of the binary itself and restore it under the kit's versions/<version>-<sha256>/autopilot (isolate both XDG roots when recreating owner in a temporary HOME). Do not switch the current link. Details and the move to format 8 are in docs/guide.md."
+channel = "Keep the current channel or select stable (Latest) or nightly (experimental). Check autopilot --version."
+install = "Use the official installer from the README, then run update through ~/.local/bin/autopilot or its ap link."
+recovery = "To restore a missing build, check the binary’s SHA-256 and follow docs/guide.md. Keep the current link intact."
 result = "channel, previousVersion, version and changed. Only a switch made by this command gives changed=true."
-runs = "The first saving run or add pins the build until clean removes the last run referencing it across all projects in the kit (closed runs included). A committed cleanup receipt no longer retains it. Pause, answers, repeated run and reading closed history work offline with its verified SHA-256. clean and update free idle builds without references, retrying busy ones even with empty history or an unchanged version."
+runs = "Saved runs keep their pinned build until cleanup. clean and update free unused builds across projects."
 
 [commands.wait]
 result = "Before a queue starts it waits for the start. After that attention covers a request, a refusal, a pause and a missing driver. After the last job is removed wait returns 3, and --for completed waits for the closing. Any terminal outcome ends the wait. --for completed keeps waiting after a refusal that can be repaired, a pause or a lost driver, up to the next resume and beyond."
