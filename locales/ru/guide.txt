@@ -56,6 +56,8 @@ data.uses перечисляет операции, вызывающие сам �
   ap demo competitors
   ap demo newsroom
   ap demo invoices
+  ap demo git
+  ap get examples git
   ap get examples invoices
   ap get examples newsroom
   ap get examples feature

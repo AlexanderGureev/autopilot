@@ -173,6 +173,27 @@ Save the files in an empty directory. You need Python 3 and /usr/bin/env.
 Each line holds the item, quantity, unit price and supplier total in USD. Read the report artifact for each job. Only INV-102 needs review. It lists 95 USD for two cartridges at 45 USD each.
 Repeat the commands from ap add --all in the same directory. Open ap inspect J2/prepare --json and compare diagnostics.reuse.decision with the first run. Each check and export runs again. In a copy, change 95.00 to 90.00 in inbox/INV-102.txt and repeat. Only that file needs fresh preparation."""
 
+[git]
+purpose = "Git series and a separate patch"
+story.task = "Fix two store bugs in a separate demo Git repo and patch help.txt separately.\nLocal scripts play the authors. Your own projects and branches stay untouched."
+story.flow = "Two real commits merge in order and re-verify before a group audit.\nA third job updates help.txt from base A and exports support.patch."
+story.result = "Real series and independent SHAs, diff and save commands, and support.patch (f).\nThe demo main branch stays at A."
+steps = { author = "Fixing store bug", patch = "Updating help.txt", export = "Exporting support.patch", audit = "Auditing combined commit" }
+instructions = """
+Save the files with their paths in an empty directory without .git. You need Python 3 and Git 2.36 or later. No models, Node.js, packages or network are needed.
+  chmod +x bin/store bin/verify
+  {{commands}}
+  ap status
+  ap inspect J1
+  ap inspect J2
+  ap inspect J3
+  ap inspect M1-1
+The two spec jobs from spec/actual join one Git series, re-verify the merged commit and pass the milestone audit M1-1. The manual independent job updates only help.txt from commit A and exports support.patch. Local scripts play the authors and leave your own repositories untouched.
+Check gitResult.resultSha for the combined commit and jobs[].accepted.candidateSha for the independent commit. Before clean save the commits you need as separate branches in this copy.
+  git branch series-result SERIES_SHA
+  git branch support-hotfix INDEPENDENT_SHA
+  ap clean --dry-run"""
+
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"
 instructions = """

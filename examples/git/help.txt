@@ -1,0 +1,4 @@
+Store buyer help
+Free shipping starts at 50.00 USD (5000 cents).
+Items with zero stock cannot be purchased.
+Support: help-old@example.invalid

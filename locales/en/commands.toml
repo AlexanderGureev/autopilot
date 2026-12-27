@@ -66,7 +66,7 @@ recovery = "After a failure repeat the preview. If the record is still there, ch
 result = "A single safe run needs no prompt. The common yes covers only safe runs. Check pending and use nextCommand in a terminal for each risky run. Without a terminal or with --json code 3 leaves decisions pending. Refusal returns 4. Preview never asks."
 
 [commands.demo]
-names = "Available demos — {{demos}}. Requires Python 3. All roles and Jira run locally without models or network."
+names = "Available demos — {{demos}}. Requires Python 3 (and Git for Git demos). All roles run locally without models or network."
 files = """
 In the gallery
  ↑↓ select     Enter start or return    q quit

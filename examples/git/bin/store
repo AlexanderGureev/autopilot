@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Local author, support hotfix, patch exporter and milestone audit for the Git demo."""
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path.cwd()
+sys.path.insert(0, str(ROOT))
+
+SHIPPING_TEST = '''import unittest
+
+from store.shipping import shipping_cost
+
+
+class ShippingTest(unittest.TestCase):
+    def test_free_shipping_threshold(self):
+        self.assertEqual(shipping_cost(4999), 500)
+        self.assertEqual(shipping_cost(5000), 0)
+        self.assertEqual(shipping_cost(5001), 0)
+'''
+
+STOCK_TEST = '''import unittest
+
+from store.stock import can_purchase
+
+
+class StockTest(unittest.TestCase):
+    def test_out_of_stock_blocks_purchase(self):
+        self.assertFalse(can_purchase(0))
+        self.assertTrue(can_purchase(1))
+'''
+
+
+def git_env():
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "TMPDIR"}}
+    env.update(
+        LC_ALL="C",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    return env
+
+
+def parse_header(text):
+    lines = text.splitlines()
+    if not lines or lines[0] != "+++":
+        return None
+    fields = {}
+    for line in lines[1:]:
+        if line == "+++":
+            return fields
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            return None
+        key, value = (part.strip() for part in stripped.split("=", 1))
+        fields[key] = value
+    return None
+
+
+def archive_spec(spec_rel, log_body):
+    src = ROOT / spec_rel
+    archive = ROOT / "spec/archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    dst = archive / src.name
+    if src.exists():
+        os.rename(src, dst)
+    if not dst.exists():
+        sys.exit(f"Missing spec {spec_rel}")
+    log_path = archive / f"{dst.stem}-log.md"
+    log_path.write_text(log_body, encoding="utf-8")
+
+
+def run_author(inputs):
+    spec_rel = inputs["spec"]
+    name = Path(spec_rel).name
+    if name.startswith("010-r4t3s-"):
+        import store.shipping as shipping
+
+        before = shipping.shipping_cost(5000)
+        time.sleep(2)
+        module = ROOT / "store/shipping.py"
+        original = module.read_text(encoding="utf-8")
+        updated = original.replace(
+            "if subtotal_cents > FREE_SHIPPING_CENTS:",
+            "if subtotal_cents >= FREE_SHIPPING_CENTS:",
+            1,
+        )
+        module.write_text(updated, encoding="utf-8")
+        (ROOT / "tests/test_shipping.py").write_text(SHIPPING_TEST, encoding="utf-8")
+        shipping = importlib.reload(shipping)
+        after = (
+            shipping.shipping_cost(4999),
+            shipping.shipping_cost(5000),
+            shipping.shipping_cost(5001),
+        )
+        log = (
+            "+++\n"
+            "format = 1\n"
+            'state = "completed"\n'
+            "+++\n\n"
+            "# 010-r4t3s. Free shipping from 50 USD: log\n\n"
+            f"- Before: `shipping_cost(5000) == {before}`.\n"
+            "- Change: updated `store/shipping.py` and added `tests/test_shipping.py`.\n"
+            f"- After: `shipping_cost(4999) == {after[0]}`, "
+            f"`shipping_cost(5000) == {after[1]}`, `shipping_cost(5001) == {after[2]}`.\n"
+            "- Verification: `./bin/verify` checks base and shipping tests on a clean commit copy.\n"
+        )
+        archive_spec(spec_rel, log)
+        return (
+            f"010-r4t3s: before shipping_cost(5000)={before}; "
+            f"after 4999->{after[0]}, 5000->{after[1]}, 5001->{after[2]}; "
+            "archived spec and log."
+        )
+
+    if name.startswith("011-r4t3s-"):
+        import store.stock as stock
+
+        before = stock.can_purchase(0)
+        time.sleep(1)
+        module = ROOT / "store/stock.py"
+        original = module.read_text(encoding="utf-8")
+        updated = original.replace("return stock >= 0", "return stock > 0", 1)
+        module.write_text(updated, encoding="utf-8")
+        (ROOT / "tests/test_stock.py").write_text(STOCK_TEST, encoding="utf-8")
+        stock = importlib.reload(stock)
+        after = (stock.can_purchase(0), stock.can_purchase(1))
+        log = (
+            "+++\n"
+            "format = 1\n"
+            'state = "completed"\n'
+            "+++\n\n"
+            "# 011-r4t3s. Out-of-stock product: log\n\n"
+            f"- Before: `can_purchase(0) == {before}`.\n"
+            "- Change: updated `store/stock.py` and added `tests/test_stock.py`.\n"
+            f"- After: `can_purchase(0) == {after[0]}`, `can_purchase(1) == {after[1]}`.\n"
+            "- Verification: `./bin/verify` checks base and stock tests on a clean commit copy.\n"
+        )
+        archive_spec(spec_rel, log)
+        return (
+            f"011-r4t3s: before can_purchase(0)={before}; "
+            f"after 0->{after[0]}, 1->{after[1]}; archived spec and log."
+        )
+
+    sys.exit(f"Unknown spec {spec_rel}")
+
+
+def run_support():
+    help_file = ROOT / "help.txt"
+    text = help_file.read_text(encoding="utf-8")
+    old = "help-old@example.invalid"
+    new = "help@example.invalid"
+    if old not in text:
+        sys.exit(f"Expected {old} in help.txt")
+    time.sleep(1)
+    help_file.write_text(text.replace(old, new, 1), encoding="utf-8")
+    return f"Updated help.txt: {old} -> {new}."
+
+
+def run_export(inputs):
+    commit = inputs["commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        sys.exit(f"Invalid commit SHA {commit!r}")
+    time.sleep(1)
+    proc = subprocess.run(
+        ["git", "format-patch", "--stdout", "-1", commit],
+        cwd=ROOT,
+        env=git_env(),
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout.startswith(f"From {commit}".encode()):
+        sys.exit(proc.stderr.decode(errors="replace").strip() or "git format-patch failed")
+    (ROOT / "support.patch").write_bytes(proc.stdout)
+    return f"Exported support.patch for {commit[:8]}.", {"patch": "support.patch"}
+
+
+def run_audit(inputs):
+    base = inputs["base"]
+    head = inputs["commit"]
+    time.sleep(1)
+    problems = []
+
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        env=git_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or proc.stdout.strip() != head:
+        problems.append(f"worktree HEAD {proc.stdout.strip()!r} != {head!r}")
+
+    for spec_name in ("010-r4t3s-free-shipping", "011-r4t3s-out-of-stock"):
+        actual = ROOT / "spec/actual" / f"{spec_name}.md"
+        archived = ROOT / "spec/archive" / f"{spec_name}.md"
+        log = ROOT / "spec/archive" / f"{spec_name}-log.md"
+        if actual.exists():
+            problems.append(f"{actual.relative_to(ROOT)} still exists in spec/actual")
+        if not archived.is_file():
+            problems.append(f"missing {archived.relative_to(ROOT)}")
+        if not log.is_file():
+            problems.append(f"missing {log.relative_to(ROOT)}")
+        else:
+            header = parse_header(log.read_text(encoding="utf-8"))
+            if not header or header.get("format") != "1" or header.get("state") != '"completed"':
+                problems.append(f"{log.relative_to(ROOT)} is not a completed format 1 log")
+
+    from store.order import quote_order
+
+    in_stock = quote_order("Backpack", 5000, 1)
+    if (
+        in_stock.get("available") is not True
+        or in_stock.get("shipping_cents") != 0
+        or in_stock.get("total_cents") != 5000
+    ):
+        problems.append(
+            f"50.00 USD in-stock quote failed: available={in_stock.get('available')}, "
+            f"shipping_cents={in_stock.get('shipping_cents')}, total_cents={in_stock.get('total_cents')}"
+        )
+
+    out_of_stock = quote_order("Backpack", 5000, 0)
+    if (
+        out_of_stock.get("available") is not False
+        or out_of_stock.get("shipping_cents") is not None
+        or out_of_stock.get("total_cents") is not None
+    ):
+        problems.append(
+            f"out-of-stock quote failed: available={out_of_stock.get('available')}, "
+            f"shipping_cents={out_of_stock.get('shipping_cents')}"
+        )
+
+    if problems:
+        return "failed", f"Audit failed for {base}..{head}: {'; '.join(problems)}", {}
+
+    return (
+        "completed",
+        (
+            f"Audit passed for {base}..{head}: 010-r4t3s and 011-r4t3s archived; "
+            "50.00 USD in-stock order ships free (total 5000 cents); "
+            "out-of-stock order cannot be purchased."
+        ),
+        {},
+    )
+
+
+request = json.load(sys.stdin)
+inputs = request.get("inputs", {})
+action = sys.argv[1]
+
+if action == "author":
+    reply = dict(status="completed", message=run_author(inputs), outputs={})
+elif action == "support":
+    reply = dict(status="completed", message=run_support(), outputs={})
+elif action == "export":
+    message, outputs = run_export(inputs)
+    reply = dict(status="completed", message=message, outputs=outputs)
+elif action == "audit":
+    status, message, outputs = run_audit(inputs)
+    reply = dict(status=status, message=message)
+    if status == "completed":
+        reply["outputs"] = outputs
+else:
+    sys.exit(f"Unknown action {action!r}")
+
+print(json.dumps(reply))

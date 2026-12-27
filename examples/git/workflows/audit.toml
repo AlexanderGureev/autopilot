@@ -1,0 +1,9 @@
+version = 1
+description = "Audit the accepted series range base..head"
+inputs = ["base", "head"]
+
+[[nodes]]
+id = "audit"
+uses = "store.audit@1"
+inputs.base = { from = "input.base" }
+inputs.commit = { from = "input.head" }

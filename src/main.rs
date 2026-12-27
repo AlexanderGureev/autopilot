@@ -971,11 +971,39 @@ impl app::demo::Host for Client {
         project::create(root, files)
     }
 
+    fn check_git(&self) -> Result<(), Error> {
+        git::check_supported()
+    }
+
+    fn init_git(&self, root: &std::path::Path, repo: &app::demo::Repository) -> Result<(), Error> {
+        git::init_repository(
+            root,
+            repo.branch,
+            (repo.author_name, repo.author_email),
+            repo.message,
+        )
+    }
+
+    fn verify_git(
+        &self,
+        root: &std::path::Path,
+        repo: &app::demo::Repository,
+        files: &[(&str, &str)],
+    ) -> Result<(), Error> {
+        git::verify_repository(
+            root,
+            repo.branch,
+            (repo.author_name, repo.author_email),
+            files,
+        )
+    }
+
     fn invoke(
         &self,
         root: &std::path::Path,
         owner: Option<&Entry>,
         args: &[&str],
+        env: &[(&str, &str)],
         io: app::demo::Io<'_>,
     ) -> Result<(u8, String), Error> {
         use app::demo::Io;
@@ -992,7 +1020,7 @@ impl app::demo::Host for Client {
             &current
         };
         let mut command =
-            process::transfer::client(path, root, args, owner.filter(|_| io.transfer()))
+            process::transfer::client(path, root, args, owner.filter(|_| io.transfer()), env)
                 .map_err(Error::io)?;
         match io {
             Io::Terminal | Io::Start(_) => {

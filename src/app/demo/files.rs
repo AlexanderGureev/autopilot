@@ -1,6 +1,6 @@
 use super::{
-    Add, Artifact, Error, Example, Gallery, Job, Outputs, Status, bad_reply, changed, materials,
-    occupied,
+    Add, Artifact, AuditResult, Error, Example, Gallery, Job, Outputs, Status, bad_reply, changed,
+    materials, occupied,
 };
 use crate::app::Sources;
 use crate::app::runs::Entry;
@@ -13,10 +13,22 @@ use std::path::{Component, Path, PathBuf};
 
 // Compare the entire tree, including unexpected entries and empty folders.
 // Check each component before descending into it.
-fn intact(root: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
-    fn visit(root: &Path, path: &Path, files: &[(&str, &str)]) -> io::Result<usize> {
+fn intact(root: &Path, files: &[(&str, &str)], allow_git: bool) -> Result<(), Error> {
+    fn visit(
+        root: &Path,
+        path: &Path,
+        files: &[(&str, &str)],
+        allow_git: bool,
+    ) -> io::Result<usize> {
         let meta = path.symlink_metadata()?;
         let relative = path.strip_prefix(root).unwrap();
+        if relative == Path::new(".git") {
+            return if allow_git && meta.is_dir() {
+                Ok(0)
+            } else {
+                Err(io::Error::other(path.display().to_string()))
+            };
+        }
         if meta.is_dir()
             && files
                 .iter()
@@ -24,7 +36,7 @@ fn intact(root: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
         {
             let mut count = 0;
             for entry in fs::read_dir(path)? {
-                count += visit(root, &entry?.path(), files)?;
+                count += visit(root, &entry?.path(), files, allow_git)?;
             }
             return Ok(count);
         }
@@ -39,7 +51,7 @@ fn intact(root: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
         Err(io::Error::other(path.display().to_string()))
     }
 
-    if visit(root, root, files).is_ok_and(|count| count == files.len()) {
+    if visit(root, root, files, allow_git).is_ok_and(|count| count == files.len()) {
         Ok(())
     } else {
         Err(occupied(root))
@@ -79,7 +91,12 @@ impl Gallery<'_> {
             example.files
         } else {
             // Compare with the original files of the release that owns the run.
-            card = self.json(root, Some(entry), &["get", "examples", example.name])?;
+            card = self.json(
+                example,
+                root,
+                Some(entry),
+                &["get", "examples", example.name],
+            )?;
             previous = card["data"]["files"]
                 .as_object()
                 .ok_or_else(changed)?
@@ -88,7 +105,11 @@ impl Gallery<'_> {
                 .collect::<Result<Vec<_>, Error>>()?;
             &previous
         };
-        intact(root, files)?;
+        let repo = example.repository();
+        intact(root, files, repo.is_some())?;
+        if let Some(repo) = repo {
+            self.host.verify_git(root, &repo, files)?;
+        }
 
         let mut sources = Sources::default();
         for &(name, body) in files {
@@ -109,7 +130,7 @@ impl Gallery<'_> {
     pub(super) fn checked_plan(&self, example: &Example, entry: &Entry) -> Result<Value, Error> {
         let sources = self.originals(example, entry)?;
         let a = &entry.address;
-        let mut plan = self.json(Path::new(&a.workspace), Some(entry), &["plan"])?;
+        let mut plan = self.json(example, Path::new(&a.workspace), Some(entry), &["plan"])?;
         if plan["runId"] != a.id {
             return Err(changed());
         }
@@ -124,13 +145,23 @@ impl Gallery<'_> {
     }
 
     pub(super) fn prepare_project(&self, example: &Example, root: &Path) -> Result<bool, Error> {
+        let repo = example.repository();
         Ok(match root.symlink_metadata() {
             Ok(_) => {
-                intact(root, example.files)?;
+                intact(root, example.files, repo.is_some())?;
+                if let Some(repo) = repo {
+                    self.host.verify_git(root, &repo, example.files)?;
+                }
                 false
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.host.create(root, example.files).map_err(Error::io)?;
+                if let Some(repo) = repo
+                    && let Err(err) = self.host.init_git(root, &repo)
+                {
+                    let _ = fs::remove_dir_all(root);
+                    return Err(err);
+                }
                 true
             }
             Err(e) => return Err(Error::io(e)),
@@ -145,6 +176,7 @@ impl Gallery<'_> {
         run_id: &mut Option<String>,
     ) -> Result<Entry, Error> {
         let created = self.prepare_project(example, root)?;
+        let repo = example.repository();
         let mut import = || -> Result<(), Error> {
             let mut jobs: Vec<Job> = Vec::new();
             for add in adds {
@@ -159,15 +191,18 @@ impl Gallery<'_> {
                     .collect();
                 let args = add.args(&ids)?;
                 let before = self.current(example)?;
-                let mut reply = match self.json(root, None, &args) {
+                let mut reply = match self.json(example, root, None, &args) {
                     // Another project may have held the SQLite writer. Only
                     // reconsider a refused write with an unchanged queue and
                     // intact local inputs. Never replay an unknown outcome.
                     Err(Error::Conflict(_))
                         if !(self.interrupted)() && self.current(example)? == before =>
                     {
-                        intact(root, example.files)?;
-                        self.json(root, None, &args)?
+                        intact(root, example.files, repo.is_some())?;
+                        if let Some(repo) = repo {
+                            self.host.verify_git(root, &repo, example.files)?;
+                        }
+                        self.json(example, root, None, &args)?
                     }
                     other => other?,
                 };
@@ -189,32 +224,41 @@ impl Gallery<'_> {
         if let Some(entry) = &current {
             *run_id = Some(entry.address.id.clone());
         } else if created && run_id.is_none() && result.is_err() {
-            intact(root, example.files)?;
+            intact(root, example.files, repo.is_some())?;
             fs::remove_dir_all(root).map_err(Error::io)?;
         }
         result?;
         current.ok_or_else(changed)
     }
 
-    pub fn outputs(&self, entry: &Entry, status: &Status) -> Result<Outputs, Error> {
+    pub fn outputs(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        status: &Status,
+    ) -> Result<Outputs, Error> {
         let a = &entry.address;
         let root = Path::new(&a.workspace);
         let mut outputs = Outputs::default();
         let mut reusable = false;
         for job in &status.jobs {
             let id = &job.job_id;
-            let inspected = match self.json(root, Some(entry), &["inspect", id, "--run", &a.id]) {
-                Ok(reply) => reply,
-                Err(Error::Storage(error)) => {
-                    outputs
-                        .text
-                        .push(msg!("Artifact unavailable. {error}", error).within(id.clone()));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            let inspected =
+                match self.json(example, root, Some(entry), &["inspect", id, "--run", &a.id]) {
+                    Ok(reply) => reply,
+                    Err(Error::Storage(error)) => {
+                        outputs
+                            .text
+                            .push(msg!("Artifact unavailable. {error}", error).within(id.clone()));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             let data = &inspected["data"];
             let nodes = data["nodes"].as_object().ok_or_else(changed)?;
+            let is_git_delivery = status.git_result.is_some()
+                || job.accepted.is_some()
+                || data["delivery"].is_object();
             if nodes
                 .values()
                 .any(|n| n["diagnostics"]["reuse"]["decision"].is_string())
@@ -257,6 +301,7 @@ impl Gallery<'_> {
                         let file_name = value.as_str().unwrap_or(name);
                         match artifact(&a.id, path, digest) {
                             Ok(contents) => outputs.files.push(Artifact {
+                                job_id: id.clone(),
                                 name: file_name.to_owned(),
                                 path: path.to_owned(),
                                 contents,
@@ -269,7 +314,7 @@ impl Gallery<'_> {
                                 .within(file_name.to_owned()),
                             ),
                         }
-                    } else {
+                    } else if !is_git_delivery || !matches!(name.as_str(), "base" | "commit") {
                         let text = match value {
                             Value::String(text) => text.clone(),
                             other => other.to_string(),
@@ -278,6 +323,49 @@ impl Gallery<'_> {
                     }
                 }
             }
+        }
+        for audit in &status.audits {
+            let id = &audit.job_id;
+            let inspected =
+                match self.json(example, root, Some(entry), &["inspect", id, "--run", &a.id]) {
+                    Ok(reply) => reply,
+                    Err(Error::Storage(error)) => {
+                        outputs
+                            .text
+                            .push(msg!("Artifact unavailable. {error}", error).within(id.clone()));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            let data = &inspected["data"];
+            let state = data["result"]["status"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            let mut messages = Vec::new();
+            if let Some(nodes) = data["nodes"].as_object() {
+                for (step, node) in nodes {
+                    if step == id
+                        || step.ends_with("/@base")
+                        || node["planned"]["internalTo"].is_string()
+                    {
+                        continue;
+                    }
+                    if let Some(message) = node["message"].as_str().filter(|m| !m.is_empty()) {
+                        messages.push(message.to_owned());
+                    } else if let Some(reason) =
+                        node["state"]["reason"].as_str().filter(|m| !m.is_empty())
+                    {
+                        messages.push(reason.to_owned());
+                    }
+                }
+            }
+            outputs.audits.push(AuditResult {
+                job_id: id.clone(),
+                group: audit.group.clone(),
+                state,
+                messages,
+            });
         }
         if reusable && status.state == super::RunState::Succeeded {
             outputs.text.push(msg!(

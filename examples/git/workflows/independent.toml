@@ -1,0 +1,31 @@
+version = 1
+description = "Update help.txt on the queue base and export support.patch outside the series"
+
+[[nodes]]
+id = "patch"
+uses = "store.support@1"
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["patch"]
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "verify.commit" }
+
+[[nodes]]
+id = "export"
+uses = "store.export@1"
+inputs.commit = { from = "deliver.commit" }
+
+[outputs]
+base = { from = "deliver.base" }
+commit = { from = "deliver.commit" }
+patch = { from = "export.patch" }
