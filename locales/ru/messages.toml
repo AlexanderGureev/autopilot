@@ -1174,3 +1174,5 @@
 "Source branch {branch} stayed at {base}" = "Исходная ветка {branch} осталась на {base}"
 "Patch  {name}  ·  {path}" = "Патч  {name}  ·  {path}"
 "Audit {id} ({group}) · {state}" = "Аудит {id} ({group}) · {state}"
+"g Steps   " = "g Шаги   "
+"Steps  /  {name}" = "Порядок действий  /  {name}"

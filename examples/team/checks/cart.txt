@@ -1,0 +1,4 @@
+Scenario: cart
+Build: 42
+Subject: Add two items to the cart and verify the item count.
+Items: Canvas Tote, Travel Mug

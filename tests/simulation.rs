@@ -988,6 +988,19 @@ fn examples() {
     assert_eq!(demos["recovery"]["jobs"][0]["key"], "2.4.txt");
     assert_eq!(demos["git"]["tools"], json!(["python3", "git"]));
     assert_eq!(demos["git"]["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(demos["team"]["approval"], true);
+    assert_eq!(demos["team"]["tools"], json!(["python3"]));
+    let team_jobs = demos["team"]["jobs"].as_array().unwrap();
+    assert_eq!(team_jobs.len(), 4);
+    assert_eq!(team_jobs[0]["key"], "start.txt");
+    assert_eq!(team_jobs[0]["workflow"], "start");
+    assert_eq!(team_jobs[1]["key"], "login.txt");
+    assert_eq!(team_jobs[1]["after"], "start.txt");
+    assert_eq!(team_jobs[2]["key"], "cart.txt");
+    assert_eq!(team_jobs[2]["after"], "start.txt");
+    assert_eq!(team_jobs[3]["key"], "manual.txt");
+    assert_eq!(team_jobs[3]["workflow"], "manual");
+    assert_eq!(team_jobs[3]["after"], "start.txt");
     for name in demos.keys() {
         assert!(help.contains(name) && names.contains(&json!(name)));
     }
@@ -1013,6 +1026,7 @@ fn examples() {
         "competitors",
         "issues",
         "git",
+        "team",
         "report",
         "implement",
         "publish",
@@ -1106,6 +1120,69 @@ fn examples() {
                         .as_str()
                         .unwrap()
                         .contains("milestones")
+                );
+                continue;
+            }
+            "team" => {
+                let program = dir.root.path().join("bin/team");
+                fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+                let available = dir.cli(&["available"], 0);
+                let keys: Vec<_> = available["data"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["key"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec![
+                        "cart.txt",
+                        "login.txt",
+                        "manual.txt",
+                        "start.txt",
+                        "urgent.txt"
+                    ]
+                );
+                dir.cli(&["add", "start.txt", "--workflow", "start"], 0);
+                dir.cli(&["add", "login.txt", "cart.txt", "--after", "J1"], 0);
+                dir.cli(
+                    &["add", "manual.txt", "--workflow", "manual", "--after", "J1"],
+                    0,
+                );
+                let plan = dir.cli(&["plan"], 0)["data"].take();
+                assert_eq!(plan["execution"]["maxParallel"], 2);
+                assert_eq!(plan["resources"], json!({"phone": 1}));
+                let jobs = plan["queue"]["jobs"].as_array().unwrap();
+                assert_eq!(jobs.len(), 4);
+                assert_eq!(
+                    jobs.iter()
+                        .map(|j| (
+                            j["source"]["key"].as_str().unwrap(),
+                            j["workflow"].as_str().unwrap()
+                        ))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        ("start.txt", "start"),
+                        ("login.txt", "team"),
+                        ("cart.txt", "team"),
+                        ("manual.txt", "manual"),
+                    ]
+                );
+                assert_eq!(jobs[0]["after"], json!([]));
+                assert_eq!(jobs[1]["after"], json!(["J1"]));
+                assert_eq!(jobs[2]["after"], json!(["J1"]));
+                assert_eq!(jobs[3]["after"], json!(["J1"]));
+                assert_eq!(plan["nodes"]["J1/request"]["resources"], json!([]));
+                assert_eq!(plan["nodes"]["J1/approve"]["resources"], json!([]));
+                assert_eq!(plan["nodes"]["J2/check"]["resources"], json!(["phone"]));
+                assert_eq!(plan["nodes"]["J3/check"]["resources"], json!(["phone"]));
+                assert_eq!(plan["nodes"]["J4/check"]["resources"], json!([]));
+                let text = dir.start(&["plan"]).wait(0);
+                assert!(
+                    text.contains("maxParallel = 2")
+                        && text.contains("Resource phone  ·  limit 1")
+                        && text.contains("resources phone"),
+                    "{text}"
                 );
                 continue;
             }

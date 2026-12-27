@@ -1,0 +1,18 @@
+version = 1
+description = "Prepare the build 42 release test request and ask approval to start"
+inputs = ["name", "task"]
+
+[[nodes]]
+id = "request"
+uses = "request@1"
+inputs.name = { from = "input.name" }
+inputs.task = { from = "input.task" }
+
+[[nodes]]
+id = "approve"
+uses = "approve@1"
+inputs.subject = { from = "request.request" }
+inputs.question = { value = "Approve starting the mobile store build 42 checks?" }
+
+[outputs]
+request = { from = "approve.subject" }

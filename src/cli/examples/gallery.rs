@@ -241,11 +241,14 @@ impl Browser<'_> {
                     )
                     .unwrap();
                 }
-                let info = if selected.is_some() {
-                    tr!(l, "i Paths   ")
-                } else {
-                    String::new()
-                };
+                let guide = story.guide.as_deref();
+                let mut info = String::new();
+                if guide.is_some() {
+                    info.push_str(&tr!(l, "g Steps   "));
+                }
+                if selected.is_some() {
+                    info.push_str(&tr!(l, "i Paths   "));
+                }
                 let preview = if requirements.inputs.is_some() {
                     tr!(l, "Plan saves the project without starting a run.")
                 } else {
@@ -265,6 +268,7 @@ impl Browser<'_> {
                         screen.scroll = 0;
                     }
                     Key::Esc | Key::Char('q') => return Ok(()),
+                    Key::Char('g') if guide.is_some() => break (key, selected),
                     Key::Char('i') if selected.is_some() => break (key, selected),
                     Key::Enter | Key::Char('h' | 'c' | 'p') => break (key, selected),
                     _ => {}
@@ -276,6 +280,14 @@ impl Browser<'_> {
             let mut id = None;
             let result = match key {
                 Key::Char('c') => self.copy(e),
+                Key::Char('g') => self.note(
+                    &tr!(l, "Steps  /  {name}", name = e.name),
+                    cards[e.name]
+                        .story
+                        .as_ref()
+                        .and_then(|s| s.guide.as_deref())
+                        .expect("card guide"),
+                ),
                 Key::Char('h') => self.history(e),
                 Key::Char('i') => self.paths(selected.as_ref().expect("selected run"), &[]),
                 Key::Char('p') => self.open(e, Choice::Plan, &mut id),
@@ -607,12 +619,19 @@ impl Browser<'_> {
         } else {
             body = self.gallery.summary(example, entry)?;
         }
+        let guide = self.cards[example.name]
+            .story
+            .as_ref()
+            .and_then(|s| s.guide.as_deref());
         let mut hints = String::new();
         if !files.is_empty() {
             hints.push_str(&tr!(l, "f View files   "));
         }
         if !closed && !status.live {
             hints.push_str(&tr!(l, "r Resume   "));
+        }
+        if guide.is_some() {
+            hints.push_str(&tr!(l, "g Steps   "));
         }
         hints.push_str(&tr!(
             l,
@@ -625,12 +644,19 @@ impl Browser<'_> {
                 Key::Esc | Key::Char('q') => return Ok(()),
                 Key::Char('w') => Command::Watch,
                 Key::Char('r') if !closed && !status.live => Command::Resume,
-                Key::Char(c @ ('i' | 'f')) if c == 'i' || !files.is_empty() => {
+                Key::Char(c @ ('i' | 'f' | 'g'))
+                    if c == 'i'
+                        || (c == 'f' && !files.is_empty())
+                        || (c == 'g' && guide.is_some()) =>
+                {
                     drop(screen);
-                    if c == 'i' {
-                        self.paths(entry, &files)?;
-                    } else {
-                        self.files(&files)?;
+                    match c {
+                        'i' => self.paths(entry, &files)?,
+                        'f' => self.files(&files)?,
+                        _ => self.note(
+                            &tr!(l, "Steps  /  {name}", name = example.name),
+                            guide.unwrap(),
+                        )?,
                     }
                     screen = Screen::open(self.stopped)?;
                     continue;
@@ -738,6 +764,21 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
             limit = plan["execution"]["maxParallel"].to_string()
         )
     );
+    if let Some(resources) = plan["resources"].as_object() {
+        for (resource, capacity) in resources {
+            writeln!(
+                text,
+                "  {}",
+                tr!(
+                    locale,
+                    "Resource {resource}  ·  limit {capacity}",
+                    resource,
+                    capacity = capacity.to_string()
+                )
+            )
+            .unwrap();
+        }
+    }
     let key = |job: &Value| {
         job["source"]["key"]
             .as_str()
@@ -827,6 +868,20 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
                 step.push_str(" × N");
             }
             write!(text, "    {step:<15} {command}").unwrap();
+            let resources: Vec<_> = node["resources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !resources.is_empty() {
+                write!(
+                    text,
+                    "   ·   {}",
+                    tr!(locale, "resources {names}", names = resources.join(", "))
+                )
+                .unwrap();
+            }
             if !needs.is_empty() {
                 write!(text, "   ←   {}", needs.join(" + ")).unwrap();
             }

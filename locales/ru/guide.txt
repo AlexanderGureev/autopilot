@@ -58,6 +58,8 @@ data.uses перечисляет операции, вызывающие сам �
   ap demo invoices
   ap demo recovery
   ap demo git
+  ap demo team
+  ap get examples team
   ap get examples git
   ap get examples recovery
   ap get examples invoices

@@ -1,0 +1,44 @@
+version = 2
+
+[execution]
+maxParallel = 2
+
+[resources]
+phone = 1
+
+[sources.checks]
+adapter = "files"
+directory = "checks"
+workflow = "team"
+inputs.name = { from = "path" }
+inputs.task = { from = "text" }
+
+[operations."request@1"]
+kind = "external"
+argv = ["./bin/team", "start"]
+description = "Prepare the release test request for build 42"
+inputs.name = { type = "string", minLength = 1 }
+inputs.task = { type = "string", minLength = 1 }
+outputs.request = { type = "string", minLength = 1 }
+
+[operations."approve@1"]
+kind = "approval"
+description = "Approve starting the build 42 test queue"
+
+[operations."phone@1"]
+kind = "external"
+argv = ["./bin/team", "phone"]
+description = "Run one store check on the shared training phone"
+inputs.name = { type = "string", minLength = 1 }
+inputs.task = { type = "string", minLength = 1 }
+outputs.report = { type = "string", format = "artifact" }
+outputs.result = { type = "string", minLength = 1 }
+
+[operations."manual@1"]
+kind = "external"
+argv = ["./bin/team", "manual"]
+description = "Verify build 42 in the store manual without the phone"
+inputs.name = { type = "string", minLength = 1 }
+inputs.task = { type = "string", minLength = 1 }
+outputs.report = { type = "string", format = "artifact" }
+outputs.result = { type = "string", minLength = 1 }

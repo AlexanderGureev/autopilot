@@ -29,6 +29,8 @@ pub(super) struct Story {
     pub task: String,
     pub flow: String,
     pub result: String,
+    #[serde(default)]
+    pub guide: Option<String>,
 }
 
 pub(super) struct Manual {

@@ -1,0 +1,6 @@
+Release: Mobile Store build 42
+Build: 42
+Subject: Approve starting the build 42 test queue.
+Limits: maxParallel = 2, shared training phone = 1 (no physical device, real accounts, or payments).
+Queued: login.txt (phone), cart.txt (phone), manual.txt (no phone).
+Optional: urgent.txt (phone) is available in checks/.
