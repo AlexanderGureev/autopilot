@@ -73,6 +73,10 @@ impl Terminal {
     }
 
     fn expect(&mut self, text: &str) -> String {
+        self.expect_matching(text, |seen| seen.contains(text))
+    }
+
+    fn expect_matching(&mut self, label: &str, matched: impl Fn(&str) -> bool) -> String {
         let mut bytes = Vec::new();
         let start = Instant::now();
         while start.elapsed() < super::PATIENCE {
@@ -88,11 +92,14 @@ impl Terminal {
             let n = self.input.read(&mut buf).unwrap();
             bytes.extend_from_slice(&buf[..n]);
             let seen = String::from_utf8_lossy(&bytes);
-            if seen.contains(text) {
+            if matched(&seen) {
                 return seen.into_owned();
             }
         }
-        panic!("Expected {text:?} in {:?}", String::from_utf8_lossy(&bytes));
+        panic!(
+            "Expected {label:?} in {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
     }
 
     fn finish(&mut self, code: i32) {
@@ -2427,6 +2434,7 @@ pub(super) fn gallery() {
     gallery_git();
     gallery_agents();
     gallery_team();
+    gallery_conflict();
 }
 
 // Only a real PTY and live child process group can verify s -> Esc,
@@ -2465,11 +2473,13 @@ fn gallery_recovery() {
         tty.expect(expected)
     };
     let select = |tty: &mut Terminal, tail: &str| {
-        let mut frame = key(tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› recovery");
-        if !frame.split_once("› recovery").unwrap().1.contains(tail) {
-            frame.push_str(&tty.expect(tail));
-        }
-        frame
+        tty.input
+            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
+            .unwrap();
+        tty.expect_matching(&format!("› recovery .. {tail}"), |seen| {
+            seen.split_once("› recovery")
+                .is_some_and(|(_, rest)| rest.contains(tail))
+        })
     };
 
     // Scenario 1: confirmed HTTP 503 -> resume opens question -> switch screens
@@ -3181,15 +3191,13 @@ fn gallery_agents() {
         tty.expect(expected)
     };
     let select = |tty: &mut Terminal, tail: &str| {
-        let mut frame = key(
-            tty,
-            b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
-            "› agents",
-        );
-        if !frame.split_once("› agents").unwrap().1.contains(tail) {
-            frame.push_str(&tty.expect(tail));
-        }
-        frame
+        tty.input
+            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
+            .unwrap();
+        tty.expect_matching(&format!("› agents .. {tail}"), |seen| {
+            seen.split_once("› agents")
+                .is_some_and(|(_, rest)| rest.contains(tail))
+        })
     };
 
     let mut tty = Terminal::open(&dir, &["demo"]);
@@ -3484,15 +3492,13 @@ fn gallery_team() {
         tty.expect(expected)
     };
     let select = |tty: &mut Terminal, tail: &str| {
-        let mut frame = key(
-            tty,
-            b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
-            "› team",
-        );
-        if !frame.split_once("› team").unwrap().1.contains(tail) {
-            frame.push_str(&tty.expect(tail));
-        }
-        frame
+        tty.input
+            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
+            .unwrap();
+        tty.expect_matching(&format!("› team .. {tail}"), |seen| {
+            seen.split_once("› team")
+                .is_some_and(|(_, rest)| rest.contains(tail))
+        })
     };
 
     // Open gallery, inspect team card, separate step guide (g), and checked plan (p).
@@ -3846,4 +3852,316 @@ fn gallery_team() {
     key(&mut tty, b"q", "q Quit");
     tty.input.write_all(b"q").unwrap();
     tty.finish(0);
+}
+
+// Only a real PTY can exercise opening the conflict graph, resolution session,
+// expanded Claude tool calls, MergeConflict attempt and Recheck of the new SHA
+// from the gallery alongside EN/RU rendering and degraded --attr-source display.
+fn gallery_conflict() {
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let mut dir = Sandbox::new();
+    let canary_log = dir.home.path().join("canary-conflict-called");
+    let canary = dir.root.path().join("no-tools/claude");
+    fs::create_dir_all(canary.parent().unwrap()).unwrap();
+    fs::write(
+        &canary,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            canary_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&canary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let data = dir.home.path().join(".local/share/autopilot/demos");
+    let project = |root: &Path| {
+        let mut builds = fs::read_dir(root.join("conflict")).unwrap();
+        let path = builds.next().unwrap().unwrap().path();
+        assert!(builds.next().is_none());
+        path
+    };
+    let invoke = |home: &Path, root: &Path, args: &[&str], code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+            .args(args)
+            .arg("--json")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{reply}");
+        reply
+    };
+    let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
+        tty.input.write_all(keys).unwrap();
+        tty.expect(expected)
+    };
+    let plain = |raw: &str| {
+        let mut out = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                out.push(' ');
+            } else {
+                out.push(c);
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let select = |tty: &mut Terminal, tail: &str| {
+        tty.input
+            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
+            .unwrap();
+        tty.expect_matching(&format!("› conflict .. {tail}"), |seen| {
+            seen.split_once("› conflict")
+                .is_some_and(|(_, rest)| rest.contains(tail))
+        })
+    };
+
+    // 1. Card, copy warning, checked plan, live run and finished result in EN.
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    let card = select(&mut tty, "q Quit");
+    assert!(
+        card.contains("Python 3, Git")
+            && card.contains("Local simulator")
+            && card.contains("No answer needed")
+            && card.contains("channels.json")
+            && card.contains("[\"email\"]")
+            && card.contains("no notifications are sent"),
+        "{card}"
+    );
+
+    let copy_prompt = key(&mut tty, b"c", "Esc Cancel");
+    assert!(
+        copy_prompt.contains("Outside the training environment")
+            && copy_prompt.contains("./bin/demo-env"),
+        "{copy_prompt}"
+    );
+    key(&mut tty, b"\x1b", "Live demos");
+
+    let mut plan = key(&mut tty, b"p", "Esc Back");
+    while !plain(&plan).contains("Conflict resolution resolve@1") {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        plan.push_str(&tty.expect("Esc Back"));
+    }
+    let flat_plan = plain(&plan);
+    assert!(
+        flat_plan.contains("Parallel limit 2")
+            && flat_plan.contains("Local simulator runs claude")
+            && flat_plan.contains("push.txt")
+            && flat_plan.contains("sms.txt")
+            && flat_plan.contains("project repair limit 1")
+            && flat_plan.contains("Conflict resolution resolve@1 · claude"),
+        "{flat_plan}"
+    );
+
+    key(&mut tty, b"\r", "Detach");
+    let mut shown = tty.expect("Series · complete");
+    while !plain(&shown).contains("Local simulator runs claude") {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        shown.push_str(&tty.expect("q Back"));
+    }
+
+    let repo = project(&data);
+    let first = invoke(dir.home.path(), &repo, &["status"], 0);
+    let run_id = first["runId"].as_str().unwrap().to_owned();
+    let base_sha = first["data"]["gitResult"]["baseSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let result_sha = first["data"]["gitResult"]["resultSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let order = first["data"]["order"].as_array().unwrap();
+    let conflicted_job = order[1].as_str().unwrap().to_owned();
+
+    let flat = plain(&shown);
+    assert!(
+        flat.contains(&base_sha)
+            && flat.contains(&result_sha)
+            && flat.contains(&format!("Source branch main stayed at {base_sha}"))
+            && flat.contains("--attr-source=")
+            && flat.contains(&format!("git branch NAME {result_sha}"))
+            && flat.contains("Merge conflict resolved by an agent · files 1")
+            && flat.contains("channels.json")
+            && flat.contains("[\"email\",\"sms\",\"push\"]"),
+        "{flat}"
+    );
+
+    // 2. Open graph & attempts from the result screen, find the conflicted job,
+    //    open ship/candidate, inspect Recheck of the new SHA, expanded Resolve
+    //    tool calls and the MergeConflict attempt.
+    key(&mut tty, b"w", "Quit");
+    if conflicted_job == "J2" {
+        key(&mut tty, b"j", "sms.txt");
+    }
+    key(&mut tty, b"\r", "candidate");
+    // Cursor starts on show; two steps up reach ship/candidate, which opens on Recheck.
+    key(&mut tty, b"kk", "ship/candidate");
+    let opened = key(&mut tty, b"\r", "OK");
+    let flat_recheck = plain(&opened);
+    assert!(
+        flat_recheck.contains(&format!("Verifying commit {result_sha}"))
+            && flat_recheck.contains("Ran 3 tests"),
+        "{flat_recheck}"
+    );
+
+    // Walk back with [ from Recheck (5) -> InspectCandidate (4) -> Seal (3) -> Resolve (2).
+    key(&mut tty, b"[", "InspectCandidate");
+    key(&mut tty, b"[", "is ready");
+    let resolve_collapsed = key(&mut tty, b"[", "1 edit");
+    assert!(
+        plain(&resolve_collapsed).contains("2 file reads"),
+        "{resolve_collapsed}"
+    );
+    let resolve_expanded = key(&mut tty, b"\r", "[\"email\",\"sms\",\"push\"]");
+    let flat_resolve = plain(&resolve_expanded);
+    assert!(
+        flat_resolve.contains("#call-read-conflict")
+            && flat_resolve.contains("<<<<<<<")
+            && flat_resolve.contains("#call-read-versions")
+            && flat_resolve.contains("#call-write-channels")
+            && flat_resolve.contains("[\"email\",\"sms\",\"push\"]"),
+        "{flat_resolve}"
+    );
+
+    // Walk back once more to Integrate (1) to confirm the merge conflict path and sides.
+    let merge_attempt = key(&mut tty, b"[", "merge conflict");
+    assert!(
+        plain(&merge_attempt).contains("channels.json"),
+        "{merge_attempt}"
+    );
+
+    key(&mut tty, b"\x1b", "candidate");
+    key(&mut tty, b"\x1b", "Quit");
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // 3. Russian card and result screen.
+    let ru_examples: toml::Value =
+        toml::from_str(include_str!("../../locales/ru/examples.toml")).unwrap();
+    let ru_purpose = ru_examples["conflict"]["purpose"].as_str().unwrap();
+    let ru_task = ru_examples["conflict"]["story"]["task"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap();
+    let ru_back = russian("i Paths   w Graph and attempts   ↑↓ Scroll   q Back");
+    let ru_back_tail = ru_back.split("   ").last().unwrap();
+    dir.language = Some("ru");
+    let mut ru = Terminal::open(&dir, &["demo"]);
+    ru.expect(&russian("AUTOPILOT   /   Live demos"));
+    let ru_card = select(&mut ru, ru_task);
+    assert!(
+        ru_card.contains("Python 3, Git")
+            && ru_card.contains(ru_purpose)
+            && ru_card.contains("channels.json")
+            && ru_card.contains("[\"email\"]"),
+        "{ru_card}"
+    );
+    key(&mut ru, b"h", &run_id);
+    let mut ru_result = key(&mut ru, b"\r", &russian("Series · complete"));
+    while !plain(&ru_result).contains("[\"email\",\"sms\",\"push\"]") {
+        ru.input.write_all(b"\x1b[6~").unwrap();
+        ru_result.push_str(&ru.expect(ru_back_tail));
+    }
+    let flat_ru = plain(&ru_result);
+    assert!(
+        flat_ru.contains(
+            &russian("Source branch {branch} stayed at {base}")
+                .replace("{branch}", "main")
+                .replace("{base}", &base_sha)
+        ) && flat_ru.contains(&russian("Merge conflict resolved by an agent"))
+            && flat_ru.contains("channels.json")
+            && flat_ru.contains("[\"email\",\"sms\",\"push\"]"),
+        "{flat_ru}"
+    );
+    key(&mut ru, b"q", "› conflict");
+    ru.input.write_all(b"q").unwrap();
+    ru.finish(0);
+
+    // 4. Degraded Git refusing --attr-source still shows reason, bounds, final line and save command.
+    let no_attr = Sandbox::new();
+    let fake_bin = no_attr.root.path().join("no-tools");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_git = fake_bin.join("git");
+    fs::write(
+        &fake_git,
+        r#"#!/bin/sh
+case " $* " in
+  *" --attr-source="*)
+    echo 'unsupported --attr-source' >&2
+    exit 129;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_canary = fake_bin.join("claude");
+    fs::write(
+        &fake_canary,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            canary_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_canary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut tty = Terminal::open(&no_attr, &["demo"]);
+    tty.expect("Live demos");
+    select(&mut tty, "q Quit");
+    key(&mut tty, b"\r", "Detach");
+    let mut degraded = tty.expect("Series · complete");
+    let no_attr_repo = project(&no_attr.home.path().join(".local/share/autopilot/demos"));
+    let st = invoke(no_attr.home.path(), &no_attr_repo, &["status"], 0)["data"].take();
+    assert_eq!(st["gitResult"]["diff"], Value::Null);
+    assert!(
+        st["gitResult"]["unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported --attr-source")
+    );
+    let b_sha = st["gitResult"]["baseSha"].as_str().unwrap();
+    let s_sha = st["gitResult"]["resultSha"].as_str().unwrap();
+    while !plain(&degraded).contains("[\"email\",\"sms\",\"push\"]") {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        degraded.push_str(&tty.expect("q Back"));
+    }
+    let flat_degraded = plain(&degraded);
+    assert!(
+        flat_degraded.contains("unsupported --attr-source")
+            && flat_degraded.contains("An external diff needs Git with --attr-source support.")
+            && flat_degraded.contains(b_sha)
+            && flat_degraded.contains(s_sha)
+            && flat_degraded.contains(&format!("git branch NAME {s_sha}"))
+            && flat_degraded.contains("channels.json")
+            && flat_degraded.contains("[\"email\",\"sms\",\"push\"]"),
+        "{flat_degraded}"
+    );
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    assert!(
+        !canary_log.exists(),
+        "canary claude must never run during gallery_conflict"
+    );
 }

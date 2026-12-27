@@ -60,6 +60,8 @@ data.uses перечисляет операции, вызывающие сам �
   ap demo git
   ap demo agents
   ap demo team
+  ap demo conflict
+  ap get examples conflict
   ap get examples team
   ap get examples agents
   ap get examples git

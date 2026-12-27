@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Local author and verified-commit reader for the Git conflict demo."""
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path.cwd()
+ALLOWED_ADDITIONS = ("sms", "push")
+
+REGRESSION_TESTS = {
+    "sms": '''import json
+import os
+from pathlib import Path
+import stat
+import unittest
+
+
+class SmsChannelTest(unittest.TestCase):
+    def test_sms_channel_enabled(self):
+        path = Path(__file__).resolve().parent.parent / "channels.json"
+        self.assertTrue(stat.S_ISREG(os.lstat(path).st_mode))
+        channels = json.loads(path.read_bytes().decode("utf-8"))
+        self.assertIn("email", channels)
+        self.assertIn("sms", channels)
+''',
+    "push": '''import json
+import os
+from pathlib import Path
+import stat
+import unittest
+
+
+class PushChannelTest(unittest.TestCase):
+    def test_push_channel_enabled(self):
+        path = Path(__file__).resolve().parent.parent / "channels.json"
+        self.assertTrue(stat.S_ISREG(os.lstat(path).st_mode))
+        channels = json.loads(path.read_bytes().decode("utf-8"))
+        self.assertIn("email", channels)
+        self.assertIn("push", channels)
+''',
+}
+
+
+def read_regular_utf8(path, label):
+    try:
+        st = os.lstat(path)
+    except OSError as error:
+        sys.exit(f"{label} is unavailable: {error}")
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"{label} must be a regular file, not a symlink")
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        sys.exit(f"{label} is not valid UTF-8")
+
+
+def git_env():
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "TMPDIR"}}
+    env.update(
+        LC_ALL="C",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    return env
+
+
+def parse_requested_channel(text):
+    found = [
+        name
+        for name in ALLOWED_ADDITIONS
+        if re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE)
+    ]
+    if len(found) != 1:
+        sys.exit(f"Expected a request for one allowed channel (sms or push), found {found!r}")
+    return found[0]
+
+
+def run_author(inputs):
+    channel = parse_requested_channel(inputs["request"])
+    channels_path = ROOT / "channels.json"
+    before = read_regular_utf8(channels_path, "channels.json").strip()
+    current = json.loads(before)
+    if current != ["email"]:
+        sys.exit(f"Expected base channels.json to be ['email'], found {current!r}")
+
+    # Stagger the two parallel authors so concurrent work is visible without fixing order.
+    time.sleep(1.0 if channel == "push" else 2.0)
+
+    updated = ["email", channel]
+    after = json.dumps(updated, separators=(",", ":"))
+    channels_path.write_text(after + "\n", encoding="utf-8")
+    test_path = ROOT / "tests" / f"test_{channel}.py"
+    test_path.write_text(REGRESSION_TESTS[channel], encoding="utf-8")
+    return (
+        f"Added {channel} to channels.json ({before} -> {after}) "
+        f"and added tests/test_{channel}.py."
+    )
+
+
+def run_show(inputs):
+    commit = inputs["commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        sys.exit(f"Invalid commit SHA {commit!r}")
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        env=git_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or proc.stdout.strip() != commit:
+        sys.exit(f"Worktree HEAD {proc.stdout.strip()!r} != {commit!r}")
+    line = read_regular_utf8(ROOT / "channels.json", "channels.json").strip()
+    summary = f"Verified {commit[:8]} · channels.json = {line}"
+    return summary, {"channels": summary}
+
+
+def main():
+    packet = json.load(sys.stdin)
+    inputs = packet.get("inputs", {})
+    action = sys.argv[1] if len(sys.argv) > 1 else ""
+    if action == "author":
+        reply = {"status": "completed", "message": run_author(inputs), "outputs": {}}
+    elif action == "show":
+        message, outputs = run_show(inputs)
+        reply = {"status": "completed", "message": message, "outputs": outputs}
+    else:
+        sys.exit(f"Unknown action {action!r}")
+    print(json.dumps(reply))
+
+
+if __name__ == "__main__":
+    main()

@@ -60,6 +60,8 @@ Offline gallery with Python 3. Enter starts a demo, p previews the plan, c saves
   ap demo git
   ap demo agents
   ap demo team
+  ap demo conflict
+  ap get examples conflict
   ap get examples team
   ap get examples agents
   ap get examples git

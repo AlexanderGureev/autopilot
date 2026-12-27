@@ -1,0 +1,23 @@
+version = 1
+description = "Add one notification channel to channels.json (initial [\"email\"]), resolve any merge conflict with the local Claude simulator, and re-verify the combined commit before acceptance"
+inputs = ["request"]
+
+[[nodes]]
+id = "author"
+uses = "channels.author@1"
+inputs.request = { from = "input.request" }
+
+[[nodes]]
+id = "ship"
+uses = "channels.ship@1"
+after = ["author"]
+
+[[nodes]]
+id = "show"
+uses = "channels.show@1"
+inputs.commit = { from = "ship.commit" }
+
+[outputs]
+base = { from = "ship.base" }
+commit = { from = "ship.commit" }
+channels = { from = "show.channels" }

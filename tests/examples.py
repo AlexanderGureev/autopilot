@@ -625,9 +625,8 @@ def agents():
     #    and stops publish without retrying author.
     copy_bad = base / "agents-bad-price"
     shutil.copytree(original, copy_bad)
-    bad_sim = copy_bad / "bin/claude"
-    bad_sim.write_text(bad_sim.read_text().replace("f\"- Price: {brief['price']}\\n\"", '"- Price: 35 USD\\n"'))
-    bad_sim.chmod(0o755)
+    bad_story = copy_bad / "bin/story.py"
+    bad_story.write_text(bad_story.read_text().replace("f\"- Price: {brief['price']}\\n\"", '"- Price: 35 USD\\n"'))
     project = copy_bad
     bad_run = demo_env_ap("add", "workshop.txt")["runId"]
     demo_env_ap("run", code=3)
@@ -648,9 +647,8 @@ def agents():
     # 4b. Confirmed manual agent retry through ./bin/demo-env also uses the local simulator.
     copy_retry = base / "agents-retry"
     shutil.copytree(original, copy_retry)
-    retry_sim = copy_retry / "bin/claude"
-    retry_sim.write_text(retry_sim.read_text().replace("if attempt == 1:", "if attempt <= 2:"))
-    retry_sim.chmod(0o755)
+    retry_story = copy_retry / "bin/story.py"
+    retry_story.write_text(retry_story.read_text().replace("if attempt == 1:", "if attempt <= 2:"))
     project = copy_retry
     retry_run = demo_env_ap("add", "workshop.txt")["runId"]
     demo_env_ap("run", code=3)
@@ -681,6 +679,432 @@ def agents():
     assert ap("run", "--workflow", "check")["data"]["status"]["state"] == "succeeded"
     canary_calls = canary_log.read_text(encoding="utf-8").splitlines()
     assert any("--help" in line for line in canary_calls) and any("-p" in line for line in canary_calls)
+
+
+def conflict_demo():
+    global project, env
+    unpack("conflict")
+    shipped = project
+    if installed_home:
+        return
+
+    # Canary claude on caller PATH alongside dummy proxy and API key markers.
+    canary_log = home / "canary-conflict-claude.log"
+    canary = home / "bin/claude"
+    canary.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        f"with open({str(canary_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if '--help' in sys.argv[1:]:\n"
+        "    print('Options:\\n  -p, --print\\n      --output-format <FMT> (stream-json)\\n      --verbose\\n      --json-schema <JSON>\\n      --resume <ID>')\n"
+        "    sys.exit(0)\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'real-canary', 'structured_output': {'response': {'status': 'completed', 'message': 'canary', 'outputs': {}}}}))\n"
+    )
+    canary.chmod(0o755)
+    ap_link = home / "bin/ap"
+    ap_link.symlink_to(cli)
+    (home / "bin/python3").symlink_to(sys.executable)
+    env = dict(
+        env,
+        PATH=f"{home}/bin:/usr/bin:/bin",
+        HTTPS_PROXY="http://proxy.invalid:8080",
+        HTTP_PROXY="http://proxy.invalid:8080",
+        ANTHROPIC_API_KEY="dummy-conflict-anthropic-secret",
+        CLAUDE_API_KEY="dummy-conflict-claude-secret",
+    )
+
+    clean_git = {
+        "HOME": str(base / "conflict-foreign-home"),
+        "TMPDIR": str(base),
+        "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+    (base / "conflict-foreign-home").mkdir()
+
+    # Foreign user repository with uncommitted changes must stay untouched.
+    foreign = base / "conflict-foreign-repo"
+    foreign.mkdir()
+    def fgit(*args):
+        return subprocess.check_output(["git", *args], cwd=foreign, env=clean_git).decode().strip()
+
+    fgit("init", "-q", "-b", "owner-work")
+    fgit("config", "user.name", "Foreign Owner")
+    fgit("config", "user.email", "owner@foreign.invalid")
+    (foreign / "owner.txt").write_text("original\n")
+    fgit("add", "owner.txt")
+    fgit("commit", "-qm", "Owner base")
+    (foreign / "owner.txt").write_text("dirty\n")
+    before_foreign = (
+        fgit("branch", "--show-current"),
+        fgit("rev-parse", "HEAD"),
+        (foreign / ".git/index").read_bytes(),
+        {k: v for k, v in contents(foreign).items() if not k.startswith(".git/")},
+    )
+
+    def demo_env_ap(*args, code=0, cwd=None, run_env=None):
+        p = subprocess.run(
+            ["./bin/demo-env", "ap", *args, "--json"],
+            env=run_env or env,
+            cwd=cwd or project,
+            capture_output=True,
+            timeout=120,
+        )
+        assert p.returncode == code, (args, p.returncode, p.stdout[-1400:], p.stderr[-700:])
+        return json.loads(p.stdout)
+
+    # Criterion 1: Real Git conflict, agent resolution and verification of final SHA
+    # without calling the canary system client.
+    project = foreign
+    raw = call(cli, "demo", "conflict", "--json")
+    assert b"\x1b" not in raw
+    first = json.loads(raw)
+    assert first["command"] == "run"
+    assert not canary_log.exists()
+    assert (
+        fgit("branch", "--show-current"),
+        fgit("rev-parse", "HEAD"),
+        (foreign / ".git/index").read_bytes(),
+        {k: v for k, v in contents(foreign).items() if not k.startswith(".git/")},
+    ) == before_foreign
+
+    data = first["data"]
+    status = data["status"]
+    assert status["state"] == "succeeded"
+    series = status["gitResult"]
+    assert series["complete"] is True and series["partial"] is False
+    a = series["baseSha"]
+    result_sha = series["resultSha"]
+    assert series["observedHead"] == a
+
+    demo_root = Path(status["workspace"])
+    assert demo_root.is_relative_to(home / ".local/share/autopilot/demos/conflict")
+    assert not demo_root.is_relative_to(home / ".local/share/autopilot/demos/git")
+    demo_git_env = dict(env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    def dgit(*args):
+        return subprocess.check_output(["git", *args], cwd=demo_root, env=demo_git_env).decode().strip()
+
+    order = status["order"]
+    assert len(order) == 2 and set(order) == {"J1", "J2"}, order
+    first_job, second_job = order
+
+    project = demo_root
+    insp1 = demo_env_ap("inspect", first_job, "--run", first["runId"])["data"]
+    insp2 = demo_env_ap("inspect", second_job, "--run", first["runId"])["data"]
+    j_first = insp1["delivery"]
+    j_second = insp2["delivery"]
+    assert j_first["baseSha"] == a
+    assert j_first["resolution"] == "none" and j_first["conflictPaths"] == []
+    assert j_first["checks"][f"{first_job}/ship/verify"] == "succeeded"
+
+    first_sha = j_first["candidateSha"]
+    assert j_second["baseSha"] == first_sha
+    assert j_second["candidateSha"] == result_sha and result_sha != first_sha
+    assert j_second["resolution"] == "agent"
+    assert j_second["conflictedFiles"] == 1 and j_second["conflictPaths"] == ["channels.json"]
+    assert j_second["checks"][f"{second_job}/ship/verify"] == "succeeded"
+    assert j_second["checks"][f"{second_job}/ship/candidate"] == "succeeded"
+
+    # Inspect attempts of second_job/ship/candidate: real MergeConflict, agent Resolve, Seal and Recheck of final SHA.
+    cand_attempts = insp2["nodes"][f"{second_job}/ship/candidate"]["attemptIds"]
+    views = [
+        demo_env_ap("inspect", "--run", first["runId"], "--attempt", aid)["data"]
+        for aid in cand_attempts
+    ]
+    integrate = [v for v in views if v["work"]["phase"] == "integrate"][0]
+    assert integrate["outcome"]["fact"]["mergeConflict"]["paths"] == ["channels.json"]
+
+    verify_commit = demo_env_ap(
+        "inspect", "--run", first["runId"], "--attempt",
+        insp2["nodes"][f"{second_job}/ship/verify"]["attemptIds"][0],
+    )["data"]
+    second_author_sha = verify_commit["outcome"]["fact"]["candidate"]["commit"]
+    [resolve_attempt] = [v for v in views if v["work"]["phase"] == "resolve"]
+    assert resolve_attempt["executor"]["executor"] == "claude"
+    assert resolve_attempt["inputs"]["source"]["value"] == second_author_sha
+    assert resolve_attempt["work"]["target"] == first_sha
+    assert resolve_attempt["work"]["source"] == second_author_sha
+    assert resolve_attempt["outcome"]["status"] == "completed"
+    cv = resolve_attempt["diagnostics"]["conflictVersions"]["Ok"]
+    assert cv[0] != cv[1]
+
+    [recheck_attempt] = [v for v in views if v["work"]["phase"] == "recheck"]
+    assert recheck_attempt["work"]["candidate"] == result_sha
+    assert recheck_attempt["outcome"]["status"] == "completed"
+    assert recheck_attempt["diagnostics"]["exitCode"] == 0
+    assert result_sha in recheck_attempt["diagnostics"]["stdout"]
+    assert "Ran 3 tests" in recheck_attempt["diagnostics"]["stdout"]
+
+    # Verify both bases, author edits, merge parents and final channels.json via git show.
+    assert dgit("show", f"{a}:channels.json") == '["email"]'
+    author_lines = {
+        dgit("show", f"{first_sha}:channels.json"),
+        dgit("show", f"{second_author_sha}:channels.json"),
+    }
+    assert author_lines == {'["email","push"]', '["email","sms"]'}, author_lines
+    for author_sha in (first_sha, second_author_sha):
+        author_files = set(dgit("ls-tree", "-r", "--name-only", author_sha).splitlines())
+        has_sms = "tests/test_sms.py" in author_files
+        has_push = "tests/test_push.py" in author_files
+        assert has_sms != has_push, (author_sha, author_files)
+
+    parents = dgit("rev-list", "--parents", "--max-count=1", result_sha).split()
+    assert parents == [result_sha, first_sha, second_author_sha], parents
+    assert dgit("show", f"{result_sha}:channels.json") == '["email","sms","push"]'
+    final_files = set(dgit("ls-tree", "-r", "--name-only", result_sha).splitlines())
+    assert {"tests/test_channels.py", "tests/test_sms.py", "tests/test_push.py"} <= final_files
+    assert '["email","sms","push"]' in insp2["result"]["outputs"]["channels"]["value"]
+    assert result_sha[:8] in insp2["result"]["outputs"]["channels"]["value"]
+
+    # Demo main branch stayed cleanly on A with no leftover worktrees.
+    assert dgit("branch", "--show-current") == "main"
+    assert dgit("rev-parse", "HEAD") == a
+    assert dgit("status", "--porcelain", "--untracked-files=all") == ""
+    assert dgit("worktree", "list").count("\n") == 0
+
+    # Repeat creates a new queue and reproduces the conflict without deleting the first result.
+    project = foreign
+    second = ap("demo", "conflict")
+    assert second["runId"] != first["runId"]
+    assert second["data"]["status"]["state"] == "succeeded"
+    assert second["data"]["status"]["gitResult"]["baseSha"] == a
+    second_order = second["data"]["status"]["order"]
+    assert len(second_order) == 2 and set(second_order) == {"J1", "J2"}
+    assert demo_env_ap("inspect", second_order[1], "--run", second["runId"], cwd=demo_root)["data"]["delivery"]["resolution"] == "agent"
+    assert dgit("cat-file", "-t", result_sha) == "commit"
+    assert demo_env_ap("inspect", second_job, "--run", first["runId"], cwd=demo_root)["data"]["delivery"]["candidateSha"] == result_sha
+    assert not canary_log.exists()
+
+    # Missing, symlinked, non-executable or tampered bin/claude fails clearly without calling canary.
+    sim = demo_root / "bin/claude"
+    sim_bytes = sim.read_bytes()
+    for kind, mutate, needle in [
+        ("missing", lambda: sim.unlink(), "missing"),
+        ("symlink", lambda: sim.symlink_to(canary), "not a link"),
+        ("non-exec", lambda: (sim.unlink(), sim.write_bytes(sim_bytes), sim.chmod(0o644)), "not executable"),
+        ("modified", lambda: (sim.write_text("#!/bin/sh\nexit 56\n"), sim.chmod(0o755)), "was changed"),
+    ]:
+        mutate()
+        rejected = ap("demo", "conflict", code=2)
+        assert rejected["error"]["code"] == "invalid_request", (kind, rejected)
+        assert needle in rejected["error"]["message"], (kind, rejected)
+        assert not canary_log.exists(), kind
+    if sim.is_symlink() or sim.exists():
+        sim.unlink()
+    sim.write_bytes(sim_bytes)
+    sim.chmod(0o755)
+
+    # Missing Git fails before creating state or project.
+    saved_env = env
+    nogit_home = base / "conflict-nogit"
+    (nogit_home / "bin").mkdir(parents=True)
+    (nogit_home / "bin/python3").symlink_to(sys.executable)
+    env = dict(HOME=str(nogit_home), TMPDIR=str(nogit_home), PATH=str(nogit_home / "bin"))
+    missing = ap("demo", "conflict", code=1)
+    assert missing["error"]["code"] == "missing_tool"
+    assert not (nogit_home / ".local/state/autopilot").exists()
+    assert not (nogit_home / ".local/share/autopilot/demos/conflict").exists()
+    env = saved_env
+
+    # Criterion 3 (copy): Follow get examples conflict instructions without external model,
+    # check probe+exec env cleanliness, and verify ./bin/demo-env rejects missing/bad simulator.
+    card_instructions = ap("get", "examples", "conflict")["data"]["instructions"]
+    for phrase in (
+        "git init -b main",
+        "./bin/demo-env ap available",
+        "./bin/demo-env ap add --all --dry-run",
+        "./bin/demo-env ap add --all",
+        "./bin/demo-env ap plan",
+        "./bin/demo-env ap run",
+    ):
+        assert phrase in card_instructions, phrase
+
+    copy_dir = base / "conflict-copy-instructions"
+    shutil.copytree(shipped, copy_dir)
+    env_audit = home / "conflict-probe-exec.log"
+    copy_sim = copy_dir / "bin/claude"
+    marker_code = (
+        "def check_clean_environment():\n"
+        "    assert 'HTTPS_PROXY' not in os.environ and 'ANTHROPIC_API_KEY' not in os.environ\n"
+        f"    with open({str(env_audit)!r}, 'a', encoding='utf-8') as f:\n"
+        "        f.write(('probe' if '--help' in sys.argv[1:] else 'exec') + ':clean\\n')\n"
+    )
+    copy_sim.write_text(
+        copy_sim.read_text().replace("def check_clean_environment():\n", marker_code + "def _orig_check():\n")
+    )
+    copy_sim.chmod(0o755)
+    project = copy_dir
+    for line in card_instructions.splitlines():
+        s = line.strip()
+        if s.startswith(("git init ", "git config ", "git add ", "git commit ")):
+            subprocess.run(shlex.split(s), cwd=project, env=clean_git, check=True)
+        elif s.startswith("./bin/demo-env ap "):
+            args = shlex.split(s)[2:]
+            if any(token in args for token in ("ID", "STEP")):
+                continue
+            demo_env_ap(*args)
+    copy_status = demo_env_ap("status")["data"]
+    assert copy_status["state"] == "succeeded" and copy_status["gitResult"]["complete"] is True
+    audit_lines = env_audit.read_text(encoding="utf-8").splitlines()
+    assert "probe:clean" in audit_lines and "exec:clean" in audit_lines
+    assert not canary_log.exists()
+
+    # Missing, symlinked or non-executable bin/claude in copy never falls back to system client.
+    for mutate in (
+        lambda: copy_sim.unlink(),
+        lambda: copy_sim.symlink_to(canary),
+        lambda: (copy_sim.unlink(), copy_sim.write_bytes(sim_bytes), copy_sim.chmod(0o644)),
+    ):
+        mutate()
+        bad = subprocess.run(
+            ["./bin/demo-env", "ap", "run", "--json"],
+            cwd=copy_dir,
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+        assert bad.returncode != 0 and b"Local simulator claude" in bad.stderr
+        assert not canary_log.exists()
+
+    # Criterion 2: Green agent response leaving only one addition in valid JSON must NOT
+    # be accepted; preserve first contribution, exhaust maxRepairs=1, no infinite calls.
+    copy_drop = base / "conflict-drop-channel"
+    shutil.copytree(shipped, copy_drop)
+    drop_story = copy_drop / "bin/story.py"
+    drop_story.write_text(
+        drop_story.read_text().replace(
+            'merged_line = json.dumps(merged, separators=(",", ":"))',
+            "merged_line = target_line",
+        )
+    )
+    project = copy_drop
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "config", "user.name", "Autopilot Demo"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "config", "user.email", "demo@example.invalid"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "commit", "-qm", "Initial"], cwd=project, env=clean_git, check=True)
+    drop_run_id = demo_env_ap("add", "--all")["runId"]
+    drop_run = demo_env_ap("run", code=1)["data"]
+    drop_status = drop_run["status"]
+    assert drop_status["state"] == "attention"
+    assert drop_status["gitResult"]["complete"] is False
+    assert drop_status["gitResult"]["partial"] is True
+    assert len(drop_status["order"]) == 1
+    kept_job = drop_status["order"][0]
+    failed_job = "J2" if kept_job == "J1" else "J1"
+    kept_sha = drop_status["gitResult"]["resultSha"]
+    assert subprocess.check_output(
+        ["git", "cat-file", "-t", kept_sha], cwd=project, env=clean_git, text=True
+    ).strip() == "commit"
+    failed_entry = [j for j in drop_status["jobs"] if j["jobId"] == failed_job][0]
+    assert failed_entry.get("accepted") is None
+
+    failed_insp = demo_env_ap("inspect", failed_job, "--run", drop_run_id)["data"]
+    assert failed_insp["nodes"][f"{failed_job}/ship/deliver"]["attemptIds"] == []
+    cand_node = failed_insp["nodes"][f"{failed_job}/ship/candidate"]
+    assert cand_node["state"]["status"] == "failed"
+    assert "maxRepairs=1 exhausted" in cand_node["state"]["reason"]
+    drop_views = [
+        demo_env_ap("inspect", "--run", drop_run_id, "--attempt", aid)["data"]
+        for aid in cand_node["attemptIds"]
+    ]
+    resolve_runs = [v for v in drop_views if v["work"]["phase"] == "resolve"]
+    recheck_runs = [v for v in drop_views if v["work"]["phase"] == "recheck"]
+    assert len(resolve_runs) == 1 and resolve_runs[0]["outcome"]["status"] == "completed"
+    assert len(recheck_runs) == 1 and recheck_runs[0]["diagnostics"]["exitCode"] == 1
+    assert not canary_log.exists()
+
+    # Requirement 4: Unknown content in channels.json is rejected by the local simulator with explanation.
+    copy_unknown = base / "conflict-unknown-channel"
+    shutil.copytree(shipped, copy_unknown)
+    unknown_ch = copy_unknown / "bin/channels"
+    unknown_ch.write_text(
+        unknown_ch.read_text().replace(
+            'updated = ["email", channel]',
+            'updated = ["email", "fax"] if channel == "sms" else ["email", channel]',
+        )
+    )
+    unknown_ch.chmod(0o755)
+    unknown_test = copy_unknown / "tests/test_channels.py"
+    unknown_test.write_text(
+        unknown_test.read_text()
+        .replace('ALLOWED_ORDER = ("email", "sms", "push")', 'ALLOWED_ORDER = ("email", "fax", "sms", "push")')
+        .replace('self.assertEqual(channels, ["email", "sms"])', 'self.assertEqual(channels, ["email", "fax"])')
+    )
+    unknown_ch.write_text(
+        unknown_ch.read_text().replace('self.assertIn("sms", channels)', 'self.assertIn("fax", channels)')
+    )
+    unknown_ch.chmod(0o755)
+    project = copy_unknown
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "config", "user.name", "Autopilot Demo"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "config", "user.email", "demo@example.invalid"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=project, env=clean_git, check=True)
+    subprocess.run(["git", "commit", "-qm", "Initial"], cwd=project, env=clean_git, check=True)
+    unk_run_id = demo_env_ap("add", "--all")["runId"]
+    unk_run = demo_env_ap("run", code=1)["data"]
+    unk_status = unk_run["status"]
+    assert unk_status["state"] == "attention" and unk_status["gitResult"]["complete"] is False
+    assert len(unk_status["order"]) == 1
+    unk_failed = "J2" if unk_status["order"][0] == "J1" else "J1"
+    unk_insp = demo_env_ap("inspect", unk_failed, "--run", unk_run_id)["data"]
+    unk_views = [
+        demo_env_ap("inspect", "--run", unk_run_id, "--attempt", aid)["data"]
+        for aid in unk_insp["nodes"][f"{unk_failed}/ship/candidate"]["attemptIds"]
+    ]
+    [unk_resolve] = [v for v in unk_views if v["work"]["phase"] == "resolve"]
+    assert unk_resolve["outcome"]["status"] == "failed"
+    assert "unknown channels: fax" in unk_resolve["outcome"]["message"]
+    assert not canary_log.exists()
+
+    # Regression check for review finding: resolver must refuse symlinked or non-UTF-8
+    # channels.json with structured failed response without reading/modifying symlink target.
+    for kind, setup, needle in [
+        (
+            "symlink",
+            lambda ws, secret: (ws / "channels.json").symlink_to(secret),
+            "symlink",
+        ),
+        (
+            "non-utf8",
+            lambda ws, _secret: (ws / "channels.json").write_bytes(b"\xff\xfe"),
+            "UTF-8",
+        ),
+    ]:
+        probe_ws = base / f"conflict-bad-{kind}"
+        probe_ws.mkdir()
+        secret = base / f"secret-{kind}.txt"
+        secret.write_text('["email"]\n', encoding="utf-8")
+        setup(probe_ws, secret)
+        packet = json.dumps({
+            "request": {
+                "runId": "r1",
+                "jobId": "J2",
+                "attemptId": "J2:J2/ship/candidate:2",
+                "workspace": str(probe_ws),
+            },
+            "work": {"target": "0" * 40, "source": "1" * 40, "diagnostic": "channels.json"},
+            "outputs": {},
+        })
+        proc = subprocess.run(
+            [str(shipped / "bin/claude"), "-p", "--output-format", "stream-json", "--verbose"],
+            input=packet,
+            text=True,
+            capture_output=True,
+            env={"PATH": env["PATH"], "HOME": str(home)},
+            timeout=30,
+        )
+        assert proc.returncode == 0, (kind, proc.returncode, proc.stdout, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        result_ev = [e for e in events if e.get("type") == "result"][-1]
+        resp = result_ev["structured_output"]["response"]
+        assert resp["status"] == "failed" and needle in resp["message"], (kind, resp)
+        assert secret.read_text(encoding="utf-8") == '["email"]\n'
+        assert not any(e.get("type") == "user" for e in events), (kind, events)
+    assert not canary_log.exists()
 
 
 def research():
@@ -1626,7 +2050,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "agents", "team", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "agents", "team", "conflict", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -1645,6 +2069,7 @@ with tempfile.TemporaryDirectory() as tmp:
     git_demo()
     agents()
     team()
+    conflict_demo()
     research()
     drawings()
     developer()

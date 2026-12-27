@@ -1,0 +1,41 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+maxParallel = 2
+
+[sources.requests]
+adapter = "files"
+directory = "requests"
+workflow = "conflict"
+inputs.request = { from = "text" }
+
+[git]
+verify = ["./bin/verify"]
+maxRepairs = 1
+
+[integration]
+resolve = "resolve@1"
+
+[operations."channels.author@1"]
+kind = "external"
+description = "Add the requested notification channel to channels.json and add its regression test"
+argv = ["./bin/channels", "author"]
+inputs.request = { type = "string", minLength = 1 }
+
+[operations."channels.ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+
+[operations."channels.show@1"]
+kind = "external"
+description = "Read channels.json from a clean copy of the accepted commit"
+argv = ["./bin/channels", "show"]
+inputs.commit = { type = "string", minLength = 1 }
+outputs.channels = { type = "string", minLength = 1 }
+
+[operations."resolve@1"]
+kind = "agent"
+executor = "claude"
+description = "Local Claude simulator resolves the merge conflict in channels.json"
+instruction = "Read the conflict context in work (target, source, diagnostic) and channels.json in the integration worktree. Keep email and combine allowed channel additions without duplicates in the fixed order email, sms, push. Reject unknown content with an explanation. Do not commit or change the index or branch."

@@ -332,6 +332,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "inbox/workshop.txt",
         "bin/claude",
         "bin/demo-env",
+        "bin/story.py",
         "bin/publish",
     ),
     example!(
@@ -376,6 +377,39 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "checks/manual.txt",
         "checks/urgent.txt",
         "bin/team",
+    ),
+    example!(
+        "conflict",
+        "examples/conflict",
+        "./bin/demo-env ap add --all --dry-run",
+        demo = Demo {
+            start: Start::Queue(
+                Inputs::Files("requests"),
+                &[Add::Remaining(&["push.txt", "sms.txt"])]
+            ),
+            repository: Some(Repository {
+                branch: "main",
+                author_name: "Autopilot Demo",
+                author_email: "demo@example.invalid",
+                message: "Initial notification channels",
+            }),
+            seconds: 10,
+            tools: &["python3", "git"],
+            clients: &["claude"],
+            approval: false,
+            answer: false,
+        },
+        "autopilot.toml",
+        "workflows/conflict.toml",
+        "channels.json",
+        "requests/push.txt",
+        "requests/sms.txt",
+        "tests/test_channels.py",
+        "bin/claude",
+        "bin/demo-env",
+        "bin/story.py",
+        "bin/channels",
+        "bin/verify",
     ),
     example!(
         "report",

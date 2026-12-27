@@ -289,6 +289,30 @@ instructions = """
   ap inspect J1 --run ID
   ap events --run ID --timeline"""
 
+[conflict]
+purpose = "Агент разрешает конфликт в Git"
+story.task = "Добавить каналы sms и push (requests/sms.txt, requests/push.txt) в channels.json с исходной строкой [\"email\"] в отдельном учебном репозитории Git.\nРаботает локальный имитатор агента Claude; уведомления не отправляются."
+story.flow = "Два параллельных автора правят одну строку и получают реальный конфликт в channels.json.\nИмитатор объединяет email, sms и push; новый коммит попадает в серию только после повторной проверки обоих тестов."
+story.result = "Две принятые задачи, разрешение агентом на channels.json, строка [\"email\",\"sms\",\"push\"], команды diff и сохранения.\nУчебная ветка main остаётся на A. В w → Enter → [ ] видны конфликт, сессия и повторная проверка."
+steps = { author = "Добавление канала", show = "Чтение channels.json" }
+instructions = """
+Сохраните файлы с их путями в пустой папке без .git. Нужны Python 3, Git 2.36 или новее и /usr/bin/env. Установка Claude Code, ключи, прокси, сеть и настоящая отправка уведомлений не используются.
+Предупреждение: вне ./bin/demo-env обычный граф agent с executor = "claude" может вызвать установленный клиент Claude Code из вашего PATH. Запускайте команды в этой копии через ./bin/demo-env:
+  chmod +x bin/claude bin/demo-env bin/channels bin/verify
+  {{commands}}
+  ./bin/demo-env ap status
+  ./bin/demo-env ap inspect J1
+  ./bin/demo-env ap inspect J2
+Обе заявки (requests/push.txt и requests/sms.txt) стартуют от коммита A, где channels.json содержит ["email"]. Каждый автор правит ту же строку и добавляет свой регрессионный тест (tests/test_push.py или tests/test_sms.py). Первый коммит входит в серию без конфликта, второй при интеграции получает реальный конфликт в channels.json.
+integration.resolve вызывает локальный имитатор Claude (resolve@1) с пределом git.maxRepairs = 1. Имитатор читает конфликтующий channels.json и обе версии, сохраняет email, объединяет разрешённые каналы в ["email","sms","push"] и отклоняет неизвестное содержимое. Autopilot создаёт коммит слияния и заново запускает ./bin/verify на чистой копии до приёмки.
+Для просмотра конфликта, сессии исправления и повторной проверки, а также для продолжения или повтора из другой оболочки без системного клиента используйте:
+  ./bin/demo-env ap watch --run ID
+  ./bin/demo-env ap resume --run ID
+  ./bin/demo-env ap retry STEP --run ID
+До clean сохраните проверенный итоговый коммит отдельной веткой в этой копии:
+  git branch conflict-result RESULT_SHA
+  ./bin/demo-env ap clean --dry-run"""
+
 [report]
 purpose = "Два исследования, вложенный автор, проверка и экспорт статьи"
 instructions = """
