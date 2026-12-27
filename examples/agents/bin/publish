@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Emit the approved flyer.md as the final local flyer artifact."""
+import json
+import sys
+import time
+from pathlib import Path
+
+request = json.load(sys.stdin)
+draft_bytes = Path(request["inputs"]["draft"]).read_bytes()
+draft_text = draft_bytes.decode("utf-8")
+lines = [line.strip() for line in draft_text.splitlines() if line.strip()]
+headline = lines[0][2:].strip() if lines and lines[0].startswith("# ") else "Flyer"
+facts = [line[2:].strip() for line in lines if line.startswith("- ")]
+
+time.sleep(0.5)
+(Path(request["artifactDir"]) / "flyer.md").write_bytes(draft_bytes)
+summary = f"Flyer ready: {headline}"
+if facts:
+    summary += "\n" + " · ".join(facts)
+print(
+    json.dumps(
+        {
+            "status": "completed",
+            "message": f"Published approved flyer.md locally ({headline}).",
+            "outputs": {"flyer": "flyer.md", "summary": summary},
+        }
+    )
+)

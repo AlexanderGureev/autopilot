@@ -1,15 +1,355 @@
 use super::{
-    Add, Artifact, Error, Example, Gallery, Job, Outputs, Status, bad_reply, changed, materials,
-    occupied,
+    Add, Artifact, Error, Example, Gallery, Job, Outputs, Requirements, Status, bad_reply, changed,
+    materials, occupied,
 };
 use crate::app::Sources;
-use crate::app::runs::Entry;
+use crate::app::environment;
+use crate::app::receipt;
+use crate::app::runs::{self, Entry};
 use crate::message::{Message, msg};
 use serde_json::Value;
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+
+fn metadata_env(strip_path: bool) -> Vec<(OsString, OsString)> {
+    let mut env = environment::offline();
+    if strip_path {
+        env.retain(|(name, _)| name != "PATH");
+    }
+    for name in ["TERM", "NO_COLOR", "AUTOPILOT_LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            env.push((name.into(), value));
+        }
+    }
+    env
+}
+
+fn verify_clients(
+    root: &Path,
+    clients: &[String],
+    expected_files: Option<&[(&str, &str)]>,
+) -> Result<(), Error> {
+    if clients.is_empty() {
+        return Ok(());
+    }
+    let bin_dir = root.join("bin");
+    match bin_dir.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            let client = &clients[0];
+            return Err(Error::Request(msg!(
+                "Local simulator {client} at {path} must be a regular executable file, not a link.",
+                client,
+                path = bin_dir.join(client).display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let client = &clients[0];
+            return Err(Error::Request(msg!(
+                "Local simulator {client} is missing at {path}. Restore the original demo files instead of using a system client.",
+                client,
+                path = bin_dir.join(client).display()
+            )));
+        }
+        Err(e) => return Err(Error::io(e)),
+    }
+
+    for client in clients {
+        let path = bin_dir.join(client);
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::Request(msg!(
+                    "Local simulator {client} is missing at {path}. Restore the original demo files instead of using a system client.",
+                    client,
+                    path = path.display()
+                )));
+            }
+            Err(e) => return Err(Error::io(e)),
+        };
+        if !meta.is_file() {
+            return Err(Error::Request(msg!(
+                "Local simulator {client} at {path} must be a regular executable file, not a link.",
+                client,
+                path = path.display()
+            )));
+        }
+        if rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_err() {
+            return Err(Error::Request(msg!(
+                "Local simulator {client} at {path} is not executable. Restore permissions instead of using a system client.",
+                client,
+                path = path.display()
+            )));
+        }
+        if let Some(files) = expected_files {
+            let rel = format!("bin/{client}");
+            let Some((_, body)) = files.iter().find(|(name, _)| *name == rel) else {
+                return Err(Error::Request(msg!(
+                    "Local simulator {client} is missing at {path}. Restore the original demo files instead of using a system client.",
+                    client,
+                    path = path.display()
+                )));
+            };
+            if meta.permissions().mode() & 0o7777 != materials::file_mode(body)
+                || meta.len() != body.len() as u64
+                || fs::read(&path).map_err(Error::io)? != body.as_bytes()
+            {
+                return Err(Error::Request(msg!(
+                    "Local simulator {client} at {path} was changed. Restore the original demo files instead of using a system client.",
+                    client,
+                    path = path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_path(path: &Path) -> io::Result<PathBuf> {
+    let mut current = PathBuf::new();
+    let mut on_disk = true;
+    for part in path.components() {
+        match part {
+            Component::RootDir => current.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+                if on_disk {
+                    current = current.canonicalize()?;
+                }
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if on_disk {
+                    match current.canonicalize() {
+                        Ok(real) => current = real,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => on_disk = false,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Component::Prefix(_) => current.push(part),
+        }
+    }
+    Ok(current)
+}
+
+fn cache_root() -> Result<PathBuf, Error> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| Error::io(io::Error::other("expected absolute HOME")))?;
+    let home_real = home.canonicalize().map_err(Error::io)?;
+    let state = crate::app::local("state/autopilot").map_err(Error::io)?;
+    let data = crate::app::local("share/autopilot").map_err(Error::io)?;
+    let separate = |candidate: &Path| {
+        let target = candidate.join("autopilot");
+        !target.starts_with(&state)
+            && !state.starts_with(&target)
+            && !target.starts_with(&data)
+            && !data.starts_with(&target)
+    };
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let resolved = canonical_path(&xdg).map_err(Error::io)?;
+        if separate(&resolved) {
+            return Ok(resolved);
+        }
+    }
+    let fallback = canonical_path(&home_real.join(".cache")).map_err(Error::io)?;
+    if separate(&fallback) {
+        return Ok(fallback);
+    }
+    Err(Error::Request(msg!(
+        "Choose separate XDG cache, data and state directories."
+    )))
+}
+
+fn ensure_dir_no_symlinks(base: &Path, parts: &[&str]) -> io::Result<PathBuf> {
+    let mut current = base.to_path_buf();
+    for part in parts {
+        current.push(part);
+        match current.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{}: expected a directory without symlinks",
+                    current.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if !current.symlink_metadata()?.is_dir() {
+                            return Err(io::Error::other(format!(
+                                "{}: expected a directory without symlinks",
+                                current.display()
+                            )));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(current)
+}
+
+fn prepare_tools_dir(
+    name: &str,
+    root: &Path,
+    tools: &[String],
+    clients: &[String],
+    strict: bool,
+) -> Result<Option<PathBuf>, Error> {
+    let mut resolved = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if clients.iter().any(|c| c == tool) {
+            return Err(Error::Request(msg!(
+                "Local simulator {client} at {path} does not have exclusive priority in the demo environment.",
+                client = tool,
+                path = root.join("bin").join(tool).display()
+            )));
+        }
+        match runs::executable(&root.to_string_lossy(), name, tool) {
+            Ok(path) => resolved.push((tool.as_str(), path)),
+            Err(_) if strict => {
+                return Err(Error::MissingTool(msg!(
+                    "Install {tool} on PATH to run {name}.",
+                    tool,
+                    name
+                )));
+            }
+            Err(_) => {}
+        }
+    }
+    if resolved.is_empty() {
+        return Ok(None);
+    }
+    resolved.sort_unstable();
+
+    let key = resolved
+        .iter()
+        .map(|(tool, path)| format!("{tool}={path}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let digest = receipt::digest(key.as_bytes());
+    let base = cache_root()?;
+    fs::create_dir_all(&base).map_err(Error::io)?;
+    let dir =
+        ensure_dir_no_symlinks(&base, &["autopilot", "demo-tools", &digest]).map_err(Error::io)?;
+
+    for (tool, abs_path) in resolved {
+        let escaped = abs_path.replace('\'', "'\\''");
+        let body = format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n");
+        let target = dir.join(tool);
+        let check = || -> io::Result<()> {
+            let meta = target.symlink_metadata()?;
+            if meta.is_file()
+                && meta.permissions().mode() & 0o7777 == 0o755
+                && fs::read(&target)? == body.as_bytes()
+            {
+                return Ok(());
+            }
+            Err(io::Error::other(format!(
+                "{}: unexpected demo tool wrapper",
+                target.display()
+            )))
+        };
+        match target.symlink_metadata() {
+            Ok(_) => check().map_err(Error::io)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut temp = tempfile::Builder::new()
+                    .prefix(".tool-")
+                    .tempfile_in(&dir)
+                    .map_err(Error::io)?;
+                temp.write_all(body.as_bytes()).map_err(Error::io)?;
+                temp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(Error::io)?;
+                temp.as_file().sync_all().map_err(Error::io)?;
+                match temp.persist_noclobber(&target) {
+                    Ok(_) => {}
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                        check().map_err(Error::io)?;
+                    }
+                    Err(e) => return Err(Error::io(e.error)),
+                }
+            }
+            Err(e) => return Err(Error::io(e)),
+        }
+    }
+    Ok(Some(dir))
+}
+
+fn tool_only_env(
+    name: &str,
+    root: &Path,
+    requirements: &Requirements,
+) -> Result<Vec<(OsString, OsString)>, Error> {
+    if requirements.clients.is_empty() {
+        return Ok(metadata_env(false));
+    }
+    let mut env = metadata_env(true);
+    if let Some(dir) = prepare_tools_dir(
+        name,
+        root,
+        &requirements.tools,
+        &requirements.clients,
+        false,
+    )? {
+        env.push(("PATH".into(), dir.into_os_string()));
+    }
+    Ok(env)
+}
+
+fn client_env(
+    name: &str,
+    root: &Path,
+    requirements: &Requirements,
+    expected_files: Option<&[(&str, &str)]>,
+) -> Result<Vec<(OsString, OsString)>, Error> {
+    if requirements.clients.is_empty() {
+        return Ok(metadata_env(false));
+    }
+    verify_clients(root, &requirements.clients, expected_files)?;
+    let bin_dir = root.join("bin");
+    let mut paths = vec![bin_dir.as_path()];
+    let tools_dir =
+        prepare_tools_dir(name, root, &requirements.tools, &requirements.clients, true)?;
+    if let Some(dir) = &tools_dir {
+        paths.push(dir.as_path());
+    }
+    let child_path =
+        std::env::join_paths(paths).map_err(|e| Error::Runtime(e.to_string().into()))?;
+    for client in &requirements.clients {
+        let expected = bin_dir.join(client);
+        let matches: Vec<_> = std::env::split_paths(&child_path)
+            .map(|dir| dir.join(client))
+            .filter(|p| {
+                p.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok()
+            })
+            .collect();
+        if !bin_dir.is_absolute() || matches != [expected.clone()] {
+            return Err(Error::Request(msg!(
+                "Local simulator {client} at {path} does not have exclusive priority in the demo environment.",
+                client,
+                path = expected.display()
+            )));
+        }
+    }
+    let mut env = metadata_env(true);
+    env.push(("PATH".into(), child_path));
+    Ok(env)
+}
 
 // Compare the entire tree, including unexpected entries and empty folders.
 // Check each component before descending into it.
@@ -47,6 +387,29 @@ fn intact(root: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
 }
 
 impl Gallery<'_> {
+    pub(super) fn metadata_env(&self, strip_path: bool) -> Vec<(OsString, OsString)> {
+        metadata_env(strip_path)
+    }
+
+    pub(super) fn tool_only_env(
+        &self,
+        name: &str,
+        root: &Path,
+        requirements: &Requirements,
+    ) -> Result<Vec<(OsString, OsString)>, Error> {
+        tool_only_env(name, root, requirements)
+    }
+
+    pub(super) fn client_env(
+        &self,
+        name: &str,
+        root: &Path,
+        requirements: &Requirements,
+        expected_files: Option<&[(&str, &str)]>,
+    ) -> Result<Vec<(OsString, OsString)>, Error> {
+        client_env(name, root, requirements, expected_files)
+    }
+
     pub fn destination(&self, name: &str) -> Result<PathBuf, Error> {
         let path = Path::new(name);
         if !matches!(path.components().next(), Some(Component::Normal(_)))
@@ -71,7 +434,12 @@ impl Gallery<'_> {
         Ok(path)
     }
 
-    pub(super) fn originals(&self, example: &Example, entry: &Entry) -> Result<Sources, Error> {
+    pub(super) fn originals(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        clients: &[String],
+    ) -> Result<Sources, Error> {
         let root = Path::new(&entry.address.workspace);
         let card;
         let previous;
@@ -79,7 +447,8 @@ impl Gallery<'_> {
             example.files
         } else {
             // Compare with the original files of the release that owns the run.
-            card = self.json(root, Some(entry), &["get", "examples", example.name])?;
+            let env = metadata_env(example.has_clients());
+            card = self.json(root, Some(entry), &["get", "examples", example.name], &env)?;
             previous = card["data"]["files"]
                 .as_object()
                 .ok_or_else(changed)?
@@ -88,6 +457,7 @@ impl Gallery<'_> {
                 .collect::<Result<Vec<_>, Error>>()?;
             &previous
         };
+        verify_clients(root, clients, Some(files))?;
         intact(root, files)?;
 
         let mut sources = Sources::default();
@@ -106,10 +476,17 @@ impl Gallery<'_> {
 
     // A manual add can pin changed definitions even if the owner restores
     // the original files before returning to the gallery.
-    pub(super) fn checked_plan(&self, example: &Example, entry: &Entry) -> Result<Value, Error> {
-        let sources = self.originals(example, entry)?;
+    pub(super) fn checked_plan(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        requirements: &Requirements,
+    ) -> Result<Value, Error> {
+        let sources = self.originals(example, entry, &requirements.clients)?;
         let a = &entry.address;
-        let mut plan = self.json(Path::new(&a.workspace), Some(entry), &["plan"])?;
+        let root = Path::new(&a.workspace);
+        let env = tool_only_env(example.name, root, requirements)?;
+        let mut plan = self.json(root, Some(entry), &["plan"], &env)?;
         if plan["runId"] != a.id {
             return Err(changed());
         }
@@ -124,13 +501,16 @@ impl Gallery<'_> {
     }
 
     pub(super) fn prepare_project(&self, example: &Example, root: &Path) -> Result<bool, Error> {
+        let clients = example.requirements().clients;
         Ok(match root.symlink_metadata() {
             Ok(_) => {
+                verify_clients(root, &clients, Some(example.files))?;
                 intact(root, example.files)?;
                 false
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.host.create(root, example.files).map_err(Error::io)?;
+                verify_clients(root, &clients, Some(example.files))?;
                 true
             }
             Err(e) => return Err(Error::io(e)),
@@ -145,6 +525,7 @@ impl Gallery<'_> {
         run_id: &mut Option<String>,
     ) -> Result<Entry, Error> {
         let created = self.prepare_project(example, root)?;
+        let env = tool_only_env(example.name, root, &example.requirements())?;
         let mut import = || -> Result<(), Error> {
             let mut jobs: Vec<Job> = Vec::new();
             for add in adds {
@@ -159,7 +540,7 @@ impl Gallery<'_> {
                     .collect();
                 let args = add.args(&ids)?;
                 let before = self.current(example)?;
-                let mut reply = match self.json(root, None, &args) {
+                let mut reply = match self.json(root, None, &args, &env) {
                     // Another project may have held the SQLite writer. Only
                     // reconsider a refused write with an unchanged queue and
                     // intact local inputs. Never replay an unknown outcome.
@@ -167,7 +548,7 @@ impl Gallery<'_> {
                         if !(self.interrupted)() && self.current(example)? == before =>
                     {
                         intact(root, example.files)?;
-                        self.json(root, None, &args)?
+                        self.json(root, None, &args, &env)?
                     }
                     other => other?,
                 };
@@ -196,23 +577,30 @@ impl Gallery<'_> {
         current.ok_or_else(changed)
     }
 
-    pub fn outputs(&self, entry: &Entry, status: &Status) -> Result<Outputs, Error> {
+    pub fn outputs(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        status: &Status,
+    ) -> Result<Outputs, Error> {
         let a = &entry.address;
         let root = Path::new(&a.workspace);
+        let env = metadata_env(example.has_clients());
         let mut outputs = Outputs::default();
         let mut reusable = false;
         for job in &status.jobs {
             let id = &job.job_id;
-            let inspected = match self.json(root, Some(entry), &["inspect", id, "--run", &a.id]) {
-                Ok(reply) => reply,
-                Err(Error::Storage(error)) => {
-                    outputs
-                        .text
-                        .push(msg!("Artifact unavailable. {error}", error).within(id.clone()));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            let inspected =
+                match self.json(root, Some(entry), &["inspect", id, "--run", &a.id], &env) {
+                    Ok(reply) => reply,
+                    Err(Error::Storage(error)) => {
+                        outputs
+                            .text
+                            .push(msg!("Artifact unavailable. {error}", error).within(id.clone()));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             let data = &inspected["data"];
             let nodes = data["nodes"].as_object().ok_or_else(changed)?;
             if nodes

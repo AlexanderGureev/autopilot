@@ -986,6 +986,11 @@ fn examples() {
     assert_eq!(demos["recovery"]["approval"], true);
     assert_eq!(demos["recovery"]["jobs"].as_array().unwrap().len(), 1);
     assert_eq!(demos["recovery"]["jobs"][0]["key"], "2.4.txt");
+    assert_eq!(demos["agents"]["approval"], false);
+    assert_eq!(demos["agents"]["answer"], true);
+    assert_eq!(demos["agents"]["clients"], json!(["claude"]));
+    assert_eq!(demos["agents"]["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(demos["agents"]["jobs"][0]["key"], "workshop.txt");
     for name in demos.keys() {
         assert!(help.contains(name) && names.contains(&json!(name)));
     }
@@ -1090,6 +1095,35 @@ fn examples() {
                     json!(["J1/build", "J1/check", "J1/publish"])
                 );
                 assert!(plan["execution"].get("retry").is_none());
+                assert!(nodes["J1/publish"].get("retry").is_none());
+                continue;
+            }
+            "agents" => {
+                for script in ["bin/claude", "bin/demo-env", "bin/publish"] {
+                    let program = dir.root.path().join(script);
+                    fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let preview = dir.cli(&["add", "workshop.txt", "--dry-run"], 0);
+                let plan = &preview["data"]["plan"];
+                let nodes = plan["nodes"].as_object().unwrap();
+                assert_eq!(
+                    nodes.keys().collect::<Vec<_>>(),
+                    vec!["J1", "J1/author", "J1/publish", "J1/review"]
+                );
+                assert_eq!(plan["definitions"]["author@1"]["executor"], "claude");
+                assert_eq!(plan["definitions"]["review@1"]["executor"], "claude");
+                assert_eq!(nodes["J1/review"]["check"], true);
+                assert_eq!(
+                    nodes["J1/review"]["retry"],
+                    json!({"limit": 1, "delayMs": 3000, "on": ["transient"]})
+                );
+                assert_eq!(plan["reviews"]["J1/author"]["maxRepairs"], 0);
+                assert_eq!(
+                    nodes["J1/publish"]["needs"],
+                    json!(["J1/author", "J1/review"])
+                );
+                assert!(plan["execution"].get("retry").is_none());
+                assert!(nodes["J1/author"].get("retry").is_none());
                 assert!(nodes["J1/publish"].get("retry").is_none());
                 continue;
             }

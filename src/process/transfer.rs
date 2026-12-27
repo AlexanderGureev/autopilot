@@ -25,6 +25,7 @@ pub(crate) fn client(
     root: &Path,
     args: &[&str],
     transfer: Option<&Entry>,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> io::Result<Command> {
     let mut cmd = if let Some(entry) = transfer {
         let mut cmd = selected(path, Destination::Saved(entry.clone()), None)?;
@@ -36,12 +37,7 @@ pub(crate) fn client(
     cmd.current_dir(root)
         .args(args)
         .env_clear()
-        .envs(crate::app::environment::inherited());
-    for name in ["TERM", "NO_COLOR", "AUTOPILOT_LANG"] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
+        .envs(env.iter().map(|(k, v)| (k, v)));
     Ok(cmd)
 }
 

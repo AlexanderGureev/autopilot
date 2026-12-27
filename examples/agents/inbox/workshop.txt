@@ -1,0 +1,7 @@
+Event: Open Pottery Workshop
+Studio: Clay Yard
+Day: Saturday
+Time: 11:00
+Seats: 8
+Price: 25 USD
+Note: Ask the owner for a headline only, for example Saturday in Clay.

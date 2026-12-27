@@ -1,0 +1,24 @@
+version = 1
+description = "Draft and check a Clay Yard pottery workshop flyer with a local Claude simulator; Autopilot handles calls, waits and decisions. Choose only a headline, e.g. Saturday in Clay."
+inputs = ["brief"]
+outputs.flyer = { from = "publish.flyer" }
+outputs.summary = { from = "publish.summary" }
+
+[[nodes]]
+id = "author"
+uses = "author@1"
+inputs.brief = { from = "input.brief" }
+
+[[nodes]]
+id = "review"
+uses = "review@1"
+check = true
+retry = { limit = 1, delay = "3s", on = ["transient"] }
+inputs.brief = { from = "input.brief" }
+inputs.subject = { from = "author.draft" }
+
+[[nodes]]
+id = "publish"
+uses = "publish@1"
+after = ["review"]
+inputs.draft = { from = "author.draft" }

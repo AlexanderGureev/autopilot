@@ -218,11 +218,11 @@ def watch(path, run_id, expected, columns=110, keys=b""):
     return screen(path, ["watch", "--run", run_id], expected, columns, keys)
 
 
-def screen(path, args, expected, columns=110, keys=b""):
+def screen(path, args, expected, columns=110, keys=b"", env=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
     process = subprocess.Popen([site.ap, *args], cwd=path,
-                               env=dict(site.env, TERM="xterm"), stdin=slave, stdout=slave, stderr=slave)
+                               env=dict(env or site.env, TERM="xterm"), stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     deadline = time.monotonic() + 60
     seen = b""
@@ -1404,6 +1404,45 @@ def gallery():
     assert current["data"]["status"]["build"]["version"] == new
     assert Path(current["data"]["status"]["workspace"]) != path
     assert run(path, "status", "--run", rid)["data"]["build"]["version"] == old
+
+    # An agents demo prepared on the old build stays bound to its pinned build's
+    # local simulator across an update, even with a canary claude and proxy/API
+    # key markers in the caller environment.
+    canary_log = site.home / "pinned-canary-claude.log"
+    canary = root / "claude"
+    canary.write_text(f"#!/bin/sh\necho \"$*\" >> '{canary_log}'\nexit 99\n")
+    canary.chmod(0o755)
+    dirty_env = dict(
+        site.env,
+        PATH=f"{root}:{site.env['PATH']}",
+        HTTPS_PROXY="http://proxy.invalid:8080",
+        ANTHROPIC_API_KEY="dummy-pinned-secret",
+    )
+    switch(old)
+    started, _ = check(start(root, "demo", "agents", env=dirty_env), 3)
+    agents_id = started["runId"]
+    agents_root = Path(started["data"]["status"]["workspace"])
+    assert started["data"]["status"]["build"]["version"] == old
+    assert started["data"]["state"]["attempts"] == {"J1/author": 1}
+    assert not canary_log.exists()
+    switch(new)
+    [q_item] = run(agents_root, "inbox", "--run", agents_id, env=dirty_env)["data"]
+    run(agents_root, "answer", q_item["requestId"], "--run", agents_id, "--text", "Pinned Clay", env=dirty_env)
+    tty, master = screen(root, ["demo", "agents"], "r Resume", env=dirty_env)
+    os.write(master, b"r")
+    try:
+        wait(lambda: run(agents_root, "status", "--run", agents_id)["data"]["state"] == "succeeded")
+        os.write(master, b"q")
+        assert tty.wait(timeout=60) == 0
+    finally:
+        os.close(master)
+    final_agents = run(agents_root, "status", "--run", agents_id)["data"]
+    assert final_agents["build"]["version"] == old
+    assert final_agents["counts"]["attempts"] == 5
+    [flyer] = run(agents_root, "inspect", "J1", "--run", agents_id)["data"]["artifacts"]
+    assert "# Pinned Clay\n" in Path(flyer["path"]).read_text(encoding="utf-8")
+    canary.unlink()
+    assert not canary_log.exists()
 
 
 def direct():

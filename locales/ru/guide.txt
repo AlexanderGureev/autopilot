@@ -57,6 +57,8 @@ data.uses перечисляет операции, вызывающие сам �
   ap demo newsroom
   ap demo invoices
   ap demo recovery
+  ap demo agents
+  ap get examples agents
   ap get examples recovery
   ap get examples invoices
   ap get examples newsroom

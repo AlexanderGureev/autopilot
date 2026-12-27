@@ -976,6 +976,7 @@ impl app::demo::Host for Client {
         root: &std::path::Path,
         owner: Option<&Entry>,
         args: &[&str],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
         io: app::demo::Io<'_>,
     ) -> Result<(u8, String), Error> {
         use app::demo::Io;
@@ -992,7 +993,7 @@ impl app::demo::Host for Client {
             &current
         };
         let mut command =
-            process::transfer::client(path, root, args, owner.filter(|_| io.transfer()))
+            process::transfer::client(path, root, args, owner.filter(|_| io.transfer()), env)
                 .map_err(Error::io)?;
         match io {
             Io::Terminal | Io::Start(_) => {
