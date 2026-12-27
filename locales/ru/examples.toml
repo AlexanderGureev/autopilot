@@ -223,6 +223,27 @@ instructions = """
   git branch support-hotfix INDEPENDENT_SHA
   ap clean --dry-run"""
 
+[agents]
+purpose = "Команда агентов готовит афишу"
+story.task = "Выпустить афишу занятия в студии Clay Yard (workshop.txt). Придумайте только заголовок, например Saturday in Clay."
+story.flow = "Локальный имитатор Claude играет обоих агентов; вызовы, ожидания и решения обрабатывает Autopilot.\nАвтор читает workshop.txt (Enter открывает сессию и раскрывает инструменты) и спрашивает заголовок (? → Enter).\nПроверка ловит HTTP 429, Autopilot повторяет через 3 с и сверяет факты (Enter → [ ])."
+story.result = "Принятая афиша flyer.md с вашим заголовком (f). Через w → Enter видны сессии, по [ ] — попытки."
+steps = { author = "Черновик flyer.md", review = "Проверка фактов", publish = "Выпуск flyer.md" }
+instructions = """
+Сохраните файлы с их путями в пустой папке. Нужны Python 3 и /usr/bin/env. Установка Claude Code, подписка, ключи, прокси и сеть не требуются.
+Предупреждение: вне ./bin/demo-env обычный граф agent с executor = "claude" может вызвать установленный клиент Claude Code из вашего PATH. Запускайте команды в этой копии через ./bin/demo-env:
+  chmod +x bin/claude bin/demo-env bin/publish
+  {{commands}}
+Локальный имитатор обслуживает claude внутри ./bin/demo-env, а сессии, события инструментов, вопросы и повторы ведёт Autopilot. Автор читает workshop.txt и останавливается с вопросом о заголовке (например, Saturday in Clay). Для наблюдения, ответа, продолжения или повтора из другой оболочки без системного клиента используйте:
+  ./bin/demo-env ap watch --run ID
+  ./bin/demo-env ap inbox --run ID
+  ./bin/demo-env ap show Q --run ID
+  ./bin/demo-env ap answer Q --run ID --text "Saturday in Clay"
+  ./bin/demo-env ap resume --run ID
+  ./bin/demo-env ap retry J1/review --run ID
+  ./bin/demo-env ap inspect J1 --run ID
+В терминале нажмите Enter на author или review, чтобы открыть сессию, ещё раз Enter для раскрытия чтения и записи файлов, а в review — [ и ] для сравнения попытки с HTTP 429 и автоматического повтора. Проверка сверяет студию (Clay Yard), день (Saturday), время (11:00), число мест (8) и цену (25 USD). При искажении факта в flyer.md проверка вернёт конкретное замечание и остановит выпуск без доработки автора. До clean скопируйте flyer.md по пути из inspect."""
+
 [report]
 purpose = "Два исследования, вложенный автор, проверка и экспорт статьи"
 instructions = """

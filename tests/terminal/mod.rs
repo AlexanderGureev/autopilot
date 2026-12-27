@@ -2115,7 +2115,15 @@ pub(super) fn gallery() {
     key(&mut tty, b"q", "Live demos");
     assert_eq!(cli(&feature, &["status"])["runId"], id);
 
-    key(&mut tty, b"\x1b[B", "› issues");
+    let issues_card = key(&mut tty, b"\x1b[B", "› issues");
+    if !issues_card
+        .split_once("› issues")
+        .unwrap()
+        .1
+        .contains("q Quit")
+    {
+        tty.expect("q Quit");
+    }
     // One Enter, without a preview, starts the second project.
     key(&mut tty, b"\r", "Z-101");
     key(&mut tty, b"q", "Live demos");
@@ -2271,7 +2279,10 @@ pub(super) fn gallery() {
     key(&mut tty, b"p", "research × N");
     key(&mut tty, b"\x1b", "Live demos");
     key(&mut tty, b"h", "No runs yet");
-    key(&mut tty, b"q", "Live demos");
+    let list = key(&mut tty, b"q", "Live demos");
+    if !list.split_once("Live demos").unwrap().1.contains("q Quit") {
+        tty.expect("q Quit");
+    }
 
     key(&mut tty, b"\r", "research/0");
     key(&mut tty, b"\r", "cli-alpha | 60 USD/month | 5 x 12");
@@ -2414,6 +2425,7 @@ pub(super) fn gallery() {
 
     gallery_recovery();
     gallery_git();
+    gallery_agents();
 }
 
 // Only a real PTY and live child process group can verify s -> Esc,
@@ -2734,7 +2746,15 @@ fn gallery_recovery() {
         cli(&root, &["inspect", "J1/publish", "--run", &id2])["data"]["nodes"]["J1/publish"]["attemptIds"],
         serde_json::json!(["J1:J1/publish:1"])
     );
-    key(&mut tty, b"?", "Leave without answering");
+    let confirm = key(&mut tty, b"?", "Leave without answering");
+    if !confirm
+        .split_once("Leave without answering")
+        .unwrap()
+        .1
+        .contains("\x1b[?25l\x1b[H")
+    {
+        tty.expect("\x1b[?25l\x1b[H");
+    }
     key(&mut tty, b"\r", "Repeat demo");
 
     let final_status = cli(&root, &["status", "--run", &id2])["data"].clone();
@@ -3108,4 +3128,320 @@ exec /usr/bin/git "$@"
     key(&mut tty, b"q", "Live demos");
     tty.input.write_all(b"q").unwrap();
     tty.finish(0);
+}
+
+// Only a real PTY can exercise expanding Claude tool calls with Enter, leaving
+// and returning to the same blocked session, typing a quoted headline via ?,
+// opening the reviewer session from the graph and flipping attempts with [ ].
+fn gallery_agents() {
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let mut dir = Sandbox::new();
+    // Place a canary claude on the caller PATH used by Terminal::at_with_tmp.
+    let canary_log = dir.home.path().join("canary-called");
+    let canary = dir.root.path().join("no-tools/claude");
+    fs::create_dir_all(canary.parent().unwrap()).unwrap();
+    fs::write(
+        &canary,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+            canary_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&canary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let data = dir.home.path().join(".local/share/autopilot/demos");
+    let project = || {
+        let mut builds = fs::read_dir(data.join("agents")).unwrap();
+        let path = builds.next().unwrap().unwrap().path();
+        assert!(builds.next().is_none());
+        path
+    };
+    let cli = |root: &Path, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+            .args(args)
+            .arg("--json")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", dir.home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{reply}");
+        reply
+    };
+    let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
+        tty.input.write_all(keys).unwrap();
+        tty.expect(expected)
+    };
+    let select = |tty: &mut Terminal, tail: &str| {
+        let mut frame = key(
+            tty,
+            b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+            "› agents",
+        );
+        if !frame.split_once("› agents").unwrap().1.contains(tail) {
+            frame.push_str(&tty.expect(tail));
+        }
+        frame
+    };
+
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    let card = select(&mut tty, "q Quit");
+    assert!(
+        card.contains("Local simulator")
+            && card.contains("Your answer required")
+            && card.contains("Clay Yard")
+            && card.contains("Saturday in Clay")
+            && card.contains("HTTP 429"),
+        "{card}"
+    );
+
+    // Copy prompt warns about installed clients outside ./bin/demo-env before confirmation.
+    let copy_prompt = key(&mut tty, b"c", "Esc Cancel");
+    assert!(
+        copy_prompt.contains("Outside the training environment")
+            && copy_prompt.contains("installed")
+            && copy_prompt.contains("./bin/demo-env"),
+        "{copy_prompt}"
+    );
+    key(&mut tty, b"\x1b", "Live demos");
+
+    // Checked plan shows the local simulator notice, steps and 3 s transient retry.
+    let plan = key(&mut tty, b"p", "Esc Back");
+    assert!(
+        plan.contains("Local simulator runs claude")
+            && plan.contains("workshop.txt")
+            && plan.contains("author")
+            && plan.contains("review")
+            && plan.contains("publish")
+            && plan.contains("3 s (transient)"),
+        "{plan}"
+    );
+    let root = project();
+    key(&mut tty, b"\x1b", "Live demos");
+    assert_eq!(cli(&root, &["status"])["data"]["counts"]["attempts"], 0);
+
+    // Start the demo and wait for author's blocked question.
+    key(&mut tty, b"\r", "Waiting for an answer");
+    let run_id = cli(&root, &["status"])["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inbox = cli(&root, &["inbox", "--run", &run_id])["data"].clone();
+    assert_eq!(inbox.as_array().unwrap().len(), 1);
+    let q1 = inbox[0]["requestId"].as_str().unwrap().to_owned();
+    let before_job = cli(&root, &["inspect", "J1", "--run", &run_id])["data"].clone();
+    assert_eq!(before_job["artifacts"], serde_json::json!([]));
+    assert_eq!(
+        before_job["nodes"]["J1/review"]["attemptIds"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        before_job["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!([])
+    );
+    let author1 = cli(
+        &root,
+        &["inspect", "--run", &run_id, "--attempt", "J1:J1/author:1"],
+    )["data"]
+        .clone();
+    let sid1 = author1["diagnostics"]["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Enter opens author's session; Enter again expands the Read tool call and its actual output.
+    let collapsed = key(&mut tty, b"\r", "Read file workshop.txt");
+    assert!(collapsed.contains("1 file read"), "{collapsed}");
+    let expanded = key(&mut tty, b"\r", "Seats: 8");
+    assert!(
+        expanded.contains(&sid1)
+            && expanded.contains("#call-read-workshop")
+            && expanded.contains("Studio: Clay Yard")
+            && expanded.contains("Price: 25 USD"),
+        "{expanded}"
+    );
+    key(&mut tty, b"\r", "1 file read");
+    key(&mut tty, b"\x1b", "Waiting for an answer");
+
+    // Leave from the question without answering and exit gallery.
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Return from another directory to the exact same run ID and open question.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut tty = Terminal::at(&dir, &["demo"], elsewhere.path());
+    tty.expect("Live demos");
+    select(&mut tty, "q Quit");
+    key(&mut tty, b"\r", "Waiting for an answer");
+    assert_eq!(cli(&root, &["inbox", "--run", &run_id])["data"], inbox);
+
+    // Type a custom headline with spaces and quotes via ?, Enter (reply), text, Enter.
+    let headline = "Clay & \"Coffee\" Morning";
+    let mut question_screen = key(&mut tty, b"?", "inbox/workshop.txt");
+    if !question_screen
+        .split_once("inbox/workshop.txt")
+        .unwrap()
+        .1
+        .contains("Quit")
+    {
+        question_screen.push_str(&tty.expect("Quit"));
+    }
+    assert!(
+        question_screen.contains("Clay Yard") && question_screen.contains("Saturday in Clay"),
+        "{question_screen}"
+    );
+    tty.input.write_all(b"\r").unwrap();
+    tty.input.write_all(headline.as_bytes()).unwrap();
+    tty.input.write_all(b"\r").unwrap();
+
+    // Watch the live run through author continuation, reviewer HTTP 429 + 3 s
+    // automatic retry and publish until completion.
+    tty.expect("3 of 3 steps");
+    until(|| cli(&root, &["status", "--run", &run_id])["data"]["state"] == "succeeded");
+
+    // Verify exact attempt facts, session continuation, HTTP 429 transient retry and flyer bytes.
+    let final_status = cli(&root, &["status", "--run", &run_id])["data"].clone();
+    assert_eq!(final_status["state"], "succeeded");
+    let final_job = cli(&root, &["inspect", "J1", "--run", &run_id])["data"].clone();
+    assert_eq!(
+        final_job["nodes"]["J1/author"]["attemptIds"],
+        serde_json::json!(["J1:J1/author:1", "J1:J1/author:2"])
+    );
+    assert_eq!(
+        final_job["nodes"]["J1/review"]["attemptIds"],
+        serde_json::json!(["J1:J1/review:1", "J1:J1/review:2"])
+    );
+    assert_eq!(
+        final_job["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!(["J1:J1/publish:1"])
+    );
+
+    let author2 = cli(
+        &root,
+        &["inspect", "--run", &run_id, "--attempt", "J1:J1/author:2"],
+    )["data"]
+        .clone();
+    assert_eq!(author2["requestedSession"], sid1);
+    assert_eq!(author2["diagnostics"]["session"], sid1);
+    assert_eq!(author2["turn"]["requestId"], q1);
+    assert_eq!(author2["turn"]["answer"], headline);
+
+    let review1 = cli(
+        &root,
+        &["inspect", "--run", &run_id, "--attempt", "J1:J1/review:1"],
+    )["data"]
+        .clone();
+    let review2 = cli(
+        &root,
+        &["inspect", "--run", &run_id, "--attempt", "J1:J1/review:2"],
+    )["data"]
+        .clone();
+    assert_eq!(review1["outcome"]["status"], "failed");
+    assert_eq!(review1["diagnostics"]["exitCode"], 1);
+    assert!(
+        review1["outcome"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 429")
+    );
+    assert_eq!(review1["retryCause"], "transient");
+    assert_eq!(review2["retry"]["kind"], "automatic");
+    assert_eq!(review2["retry"]["attemptId"], "J1:J1/review:1");
+    assert!(review2["retry"]["dueAt"].is_u64());
+    assert_ne!(review2["diagnostics"]["session"].as_str().unwrap(), sid1);
+    assert_eq!(
+        review1["inputs"]["brief"]["artifact"],
+        review2["inputs"]["brief"]["artifact"]
+    );
+    assert_eq!(
+        review1["inputs"]["subject"]["artifact"],
+        review2["inputs"]["subject"]["artifact"]
+    );
+
+    let artifacts = final_job["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0]["name"], "flyer");
+    let expected_flyer = format!(
+        "# {headline}\n\nOpen Pottery Workshop at Clay Yard\n\n- Studio: Clay Yard\n- Day: Saturday\n- Time: 11:00\n- Seats: 8\n- Price: 25 USD\n"
+    );
+    let flyer_path = artifacts[0]["path"].as_str().unwrap();
+    assert_eq!(fs::read(flyer_path).unwrap(), expected_flyer.as_bytes());
+
+    // On the completed graph focus is on publish; move up to review,
+    // enter its session and compare both attempts with [ and ].
+    key(&mut tty, b"k", "Verified flyer.md");
+    let rev_attempt2 = key(&mut tty, b"\r", "2 file reads");
+    assert!(rev_attempt2.contains("attempt 2 of 2"), "{rev_attempt2}");
+    let rev_attempt1 = key(&mut tty, b"[", "attempt 1 of 2");
+    assert!(rev_attempt1.contains("HTTP 429"), "{rev_attempt1}");
+    key(&mut tty, b"]", "attempt 2 of 2");
+    let rev_expanded = key(&mut tty, b"\r", "#call-review-draft");
+    assert!(
+        rev_expanded.contains("Note: Ask the owner") && rev_expanded.contains(headline),
+        "{rev_expanded}"
+    );
+    key(&mut tty, b"\x1b", "3 of 3 steps");
+    key(&mut tty, b"q", "Repeat demo");
+
+    // Open the result from history and view flyer.md with f.
+    key(&mut tty, b"h", &run_id);
+    let mut finished = key(&mut tty, b"\r", "f View files");
+    if !finished
+        .split_once("f View files")
+        .unwrap()
+        .1
+        .contains("q Back")
+    {
+        finished.push_str(&tty.expect("q Back"));
+    }
+    assert!(
+        finished.contains(headline) && finished.contains("Local simulator runs claude"),
+        "{finished}"
+    );
+    let file_view = key(&mut tty, b"f", "Esc Back");
+    assert!(
+        file_view.contains(headline) && file_view.contains("Price: 25 USD"),
+        "{file_view}"
+    );
+    key(&mut tty, b"\x1b", "f View files");
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Russian card keeps the local simulator notice, answer requirement and retry visible.
+    let ru_examples: toml::Value =
+        toml::from_str(include_str!("../../locales/ru/examples.toml")).unwrap();
+    let ru_purpose = ru_examples["agents"]["purpose"].as_str().unwrap();
+    let ru_flow = ru_examples["agents"]["story"]["flow"]
+        .as_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    dir.language = Some("ru");
+    let mut ru = Terminal::open(&dir, &["demo"]);
+    ru.expect(&russian("AUTOPILOT   /   Live demos"));
+    let ru_card = select(&mut ru, "HTTP 429");
+    assert!(
+        ru_card.contains(ru_purpose)
+            && ru_card.contains(&russian("Your answer required"))
+            && ru_card.contains(ru_flow),
+        "{ru_card}"
+    );
+    ru.input.write_all(b"q").unwrap();
+    ru.finish(0);
+
+    assert!(
+        !canary_log.exists(),
+        "canary claude must never run during gallery_agents"
+    );
 }

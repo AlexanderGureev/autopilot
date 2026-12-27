@@ -174,7 +174,9 @@ impl Browser<'_> {
                             if i == index {
                                 if let Ok(s) = &state {
                                     requirements.inputs.clone_from(&s.requirements.inputs);
+                                    requirements.clients.clone_from(&s.requirements.clients);
                                     requirements.approval = s.requirements.approval;
+                                    requirements.answer = s.requirements.answer;
                                     requirements.tools.clone_from(&s.requirements.tools);
                                     requirements.seconds = s.requirements.seconds;
                                 }
@@ -218,16 +220,28 @@ impl Browser<'_> {
                     .join(", ");
                 let answer = if requirements.approval {
                     tr!(l, "Your approval required")
+                } else if requirements.answer {
+                    tr!(l, "Your answer required")
                 } else {
                     tr!(l, "No answer needed")
                 };
-                let timing = tr!(
-                    l,
-                    "≈ {seconds} s   ·   {tools}   ·   Offline   ·   {answer}",
-                    answer,
-                    seconds = requirements.seconds,
-                    tools
-                );
+                let timing = if requirements.clients.is_empty() {
+                    tr!(
+                        l,
+                        "≈ {seconds} s   ·   {tools}   ·   Offline   ·   {answer}",
+                        answer,
+                        seconds = requirements.seconds,
+                        tools
+                    )
+                } else {
+                    tr!(
+                        l,
+                        "≈ {seconds} s   ·   {tools}   ·   Offline   ·   Local simulator   ·   {answer}",
+                        answer,
+                        seconds = requirements.seconds,
+                        tools
+                    )
+                };
                 writeln!(text, "\n  {timing}\n").unwrap();
                 for (label, value) in [
                     (tr!(l, "Task"), &story.task),
@@ -277,7 +291,7 @@ impl Browser<'_> {
             let result = match key {
                 Key::Char('c') => self.copy(e),
                 Key::Char('h') => self.history(e),
-                Key::Char('i') => self.paths(selected.as_ref().expect("selected run"), &[]),
+                Key::Char('i') => self.paths(e, selected.as_ref().expect("selected run"), &[]),
                 Key::Char('p') => self.open(e, Choice::Plan, &mut id),
                 _ => self.open(e, Choice::Open(selected.as_ref()), &mut id),
             };
@@ -311,11 +325,12 @@ impl Browser<'_> {
                     entry,
                     text,
                     plan,
+                    clients,
                     action: plan_action,
                     changed,
                 } => {
                     let mut screen = Screen::open(self.stopped)?;
-                    let overview = overview(l, &plan)?;
+                    let overview = overview(l, &plan, &clients)?;
                     let json = serde_json::to_string_pretty(&plan)
                         .map_err(|e| Error::Runtime(e.to_string().into()))?;
                     let mut view = &overview;
@@ -410,7 +425,7 @@ impl Browser<'_> {
                 key @ (Key::Up | Key::Down) => navigate(&mut index, entries.len(), key),
                 Key::Char('i') => {
                     drop(screen);
-                    return self.paths(entry, &[]);
+                    return self.paths(example, entry, &[]);
                 }
                 Key::Char('w') if entry.closed => {
                     drop(screen);
@@ -491,13 +506,26 @@ impl Browser<'_> {
         }
     }
 
-    fn paths(&self, entry: &Entry, files: &[demo::Artifact]) -> Result<(), Error> {
+    fn paths(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        files: &[demo::Artifact],
+    ) -> Result<(), Error> {
         let a = &entry.address;
         let mut text = format!(
             "\n{}\n\ncd {}\n",
             tr!(self.locale, "Run {run}", run = &a.id),
             shlex::try_quote(&a.workspace).unwrap()
         );
+        if example.has_clients() {
+            writeln!(
+                text,
+                "\nap demo {}\n./bin/demo-env ap watch --run {}\n./bin/demo-env ap resume --run {}",
+                example.name, a.id, a.id
+            )
+            .unwrap();
+        }
         for file in files {
             writeln!(text, "\n{}\n{}", file.name, file.path).unwrap();
         }
@@ -604,8 +632,41 @@ impl Browser<'_> {
                     .join("   ");
                 write!(body, "\n  {}", tr!(l, "Files   {names}", names)).unwrap();
             }
+            if !status.requirements.clients.is_empty() {
+                write!(
+                    body,
+                    "\n\n  {}\n  {}",
+                    tr!(
+                        l,
+                        "Local simulator runs {clients}. Autopilot handles calls, waits and decisions.",
+                        clients = status.requirements.clients.join(", ")
+                    ),
+                    tr!(
+                        l,
+                        "Open w → Enter to view sessions, Enter to expand tool calls, and [ ] to compare attempts."
+                    )
+                )
+                .unwrap();
+            }
         } else {
-            body = self.gallery.summary(example, entry)?;
+            if !status.requirements.clients.is_empty() {
+                writeln!(
+                    body,
+                    "{}\n{}\n",
+                    tr!(
+                        l,
+                        "Local simulator runs {clients}. Return with ap demo {name}, or run commands from this directory through ./bin/demo-env.",
+                        clients = status.requirements.clients.join(", "),
+                        name = example.name
+                    ),
+                    tr!(
+                        l,
+                        "Open w → Enter to view sessions, Enter to expand tool calls, and [ ] to compare attempts."
+                    )
+                )
+                .unwrap();
+            }
+            body.push_str(&self.gallery.summary(example, entry)?);
         }
         let mut hints = String::new();
         if !files.is_empty() {
@@ -628,7 +689,7 @@ impl Browser<'_> {
                 Key::Char(c @ ('i' | 'f')) if c == 'i' || !files.is_empty() => {
                     drop(screen);
                     if c == 'i' {
-                        self.paths(entry, &files)?;
+                        self.paths(example, entry, &files)?;
                     } else {
                         self.files(&files)?;
                     }
@@ -663,8 +724,19 @@ impl Browser<'_> {
             let dest = path
                 .as_ref()
                 .map_or_else(|_| name.clone(), |p| p.display().to_string());
+            let warning = if example.has_clients() {
+                format!(
+                    "\n\n{}",
+                    tr!(
+                        l,
+                        "Outside the training environment, a regular agent workflow may invoke an installed client. Run copy commands through ./bin/demo-env."
+                    )
+                )
+            } else {
+                String::new()
+            };
             let text = format!(
-                "{}\n\n{dest}{}\n\n{reason}",
+                "{}{warning}\n\n{dest}{}\n\n{reason}",
                 tr!(l, "Copy only the original files. No commands will run."),
                 if editing { "▏" } else { "" }
             );
@@ -694,10 +766,18 @@ impl Browser<'_> {
                     Ok(path) => {
                         let path = path.display().to_string();
                         let commands = example.commands().expect("demo");
+                        let extra = if example.has_clients() {
+                            format!(
+                                "\n\n{}\n./bin/demo-env ap watch --run ID\n./bin/demo-env ap answer Q --run ID --text \"...\"\n./bin/demo-env ap resume --run ID\n./bin/demo-env ap retry STEP --run ID",
+                                tr!(l, "Use ./bin/demo-env for the rest of the cycle:")
+                            )
+                        } else {
+                            String::new()
+                        };
                         drop(screen);
                         return self.note(
                             &tr!(l, "Copy ready"),
-                            &format!("cd {}\n{commands}", shlex::try_quote(&path).unwrap()),
+                            &format!("cd {}\n{commands}{extra}", shlex::try_quote(&path).unwrap()),
                         );
                     }
                     Err(e) => reason = l.text(&e.into()),
@@ -727,7 +807,7 @@ impl Browser<'_> {
 
 // A brief view of ap plan --json. Keep the owner's full text and JSON
 // available for the complete bindings, conditions and program arguments.
-fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
+fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String, Error> {
     let invalid = || Error::Runtime(msg!("Cannot read the checked plan."));
     let nodes = plan["nodes"].as_object().ok_or_else(invalid)?;
     let mut text = format!(
@@ -738,6 +818,18 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
             limit = plan["execution"]["maxParallel"].to_string()
         )
     );
+    if !clients.is_empty() {
+        writeln!(
+            text,
+            "  {}",
+            tr!(
+                locale,
+                "Local simulator runs {clients}. Autopilot handles calls, waits and decisions.",
+                clients = clients.join(", ")
+            )
+        )
+        .unwrap();
+    }
     let key = |job: &Value| {
         job["source"]["key"]
             .as_str()
@@ -806,7 +898,11 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
             let uses = node["uses"].as_str().ok_or_else(invalid)?;
             let definition = &plan["definitions"][uses];
             let command = definition["argv"].as_array().map_or_else(
-                || uses.to_owned(),
+                || {
+                    definition["executor"]
+                        .as_str()
+                        .map_or_else(|| uses.to_owned(), str::to_owned)
+                },
                 |args| {
                     args.iter()
                         .filter_map(Value::as_str)
@@ -829,6 +925,30 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
             write!(text, "    {step:<15} {command}").unwrap();
             if !needs.is_empty() {
                 write!(text, "   ←   {}", needs.join(" + ")).unwrap();
+            }
+            if let Some(retry) = node.get("retry").filter(|r| r.is_object())
+                && let Some(limit) = retry["limit"].as_u64().filter(|&n| n > 0)
+            {
+                let seconds = retry["delayMs"].as_u64().unwrap_or_default() / 1000;
+                let causes = retry["on"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    text,
+                    "   ·   {}",
+                    tr!(
+                        locale,
+                        "retry {limit} × {seconds} s ({causes})",
+                        limit,
+                        seconds,
+                        causes
+                    )
+                )
+                .unwrap();
             }
             text.push('\n');
         }

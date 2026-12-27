@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Local offline Claude Code protocol simulator for the workshop flyer demo."""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+FORBIDDEN_ENV = {
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO",
+    "NIX_SSL_CERT_FILE",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "OPENAI_API_KEY",
+}
+
+
+def check_clean_environment():
+    for name in os.environ:
+        upper = name.upper()
+        if name in FORBIDDEN_ENV or upper.endswith("_PROXY") or upper.endswith("_API_KEY"):
+            sys.exit(
+                "Local simulator refused to run with proxy or credential environment variables."
+            )
+
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+
+def parse_args(argv):
+    resume_session = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-p", "--print", "--verbose"):
+            i += 1
+        elif arg in ("--output-format", "--json-schema", "--model", "--effort", "--resume"):
+            if i + 1 >= len(argv):
+                sys.exit(f"Missing value for {arg}")
+            if arg == "--resume":
+                resume_session = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    return resume_session
+
+
+def attempt_number(attempt_id):
+    _, _, tail = attempt_id.rpartition(":")
+    if not tail.isdecimal() or int(tail) < 1:
+        sys.exit(f"Unexpected attemptId: {attempt_id!r}")
+    return int(tail)
+
+
+def parse_brief(text):
+    fields = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        fields[key.strip().lower()] = value.strip()
+    required = ("event", "studio", "day", "time", "seats", "price")
+    missing = [k for k in required if not fields.get(k)]
+    if missing:
+        sys.exit(f"Missing workshop brief fields: {', '.join(missing)}")
+    return fields
+
+
+def check_draft(brief, draft_text):
+    lines = [line.strip() for line in draft_text.splitlines() if line.strip()]
+    issues = []
+    if not lines or not lines[0].startswith("# ") or not lines[0][2:].strip():
+        issues.append("missing non-empty Markdown headline")
+
+    found = {}
+    duplicates = set()
+    for line in lines:
+        if not line.startswith("- ") or ":" not in line:
+            continue
+        key, _, value = line[2:].partition(":")
+        label = key.strip().lower()
+        value = value.strip()
+        if label in found:
+            duplicates.add(label)
+        found[label] = value
+
+    for label, title in (
+        ("studio", "Studio"),
+        ("day", "Day"),
+        ("time", "Time"),
+        ("seats", "Seats"),
+        ("price", "Price"),
+    ):
+        expected = brief[label]
+        if label in duplicates:
+            issues.append(f"duplicate {title} entry in flyer.md")
+        elif label not in found:
+            issues.append(f"missing {title} (expected {expected})")
+        elif found[label] != expected:
+            issues.append(f"{title} mismatch: expected {expected}, found {found[label]}")
+    return issues
+
+
+def run_author(request, resume_session):
+    brief_path = request["inputs"]["brief"]
+    brief_text = Path(brief_path).read_text(encoding="utf-8")
+    brief = parse_brief(brief_text)
+
+    if "answer" not in request:
+        sid = f"demo-author-{request['runId']}-{request['jobId']}"
+        emit({"type": "system", "subtype": "init", "session_id": sid})
+        emit(
+            {
+                "type": "assistant",
+                "session_id": sid,
+                "message": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Local Claude simulator (offline): reading workshop.txt before "
+                                "drafting flyer.md. Autopilot handles calls, waits and decisions."
+                            ),
+                        }
+                    ]
+                },
+            }
+        )
+        time.sleep(0.5)
+        emit(
+            {
+                "type": "assistant",
+                "session_id": sid,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call-read-workshop",
+                            "name": "Read",
+                            "input": {"file_path": "workshop.txt"},
+                        }
+                    ]
+                },
+            }
+        )
+        emit(
+            {
+                "type": "user",
+                "session_id": sid,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call-read-workshop",
+                            "is_error": False,
+                            "content": brief_text,
+                        }
+                    ]
+                },
+            }
+        )
+        time.sleep(0.5)
+        question = (
+            f"Read workshop.txt ({brief['studio']}, {brief['day']}, {brief['time']}, "
+            f"{brief['seats']} seats, {brief['price']}). "
+            "What headline should open flyer.md? For example: Saturday in Clay"
+        )
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": sid,
+                "structured_output": {
+                    "response": {
+                        "status": "blocked",
+                        "message": question,
+                    }
+                },
+            }
+        )
+        return
+
+    request_id = request.get("requestId")
+    if not isinstance(request_id, str) or not request_id:
+        sys.exit("Missing requestId on continuation turn")
+    if not resume_session:
+        sys.exit("Expected --resume session ID on continuation turn")
+
+    sid = resume_session
+    raw_answer = request["answer"].rstrip("\r\n")
+    headline = " ".join(part for part in raw_answer.splitlines() if part)
+    if not headline.strip():
+        emit({"type": "system", "subtype": "init", "session_id": sid})
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": sid,
+                "structured_output": {
+                    "response": {
+                        "status": "blocked",
+                        "message": (
+                            "Headline cannot be empty. Enter a headline for flyer.md, "
+                            "for example: Saturday in Clay"
+                        ),
+                    }
+                },
+            }
+        )
+        return
+
+    flyer_text = (
+        f"# {headline}\n\n"
+        f"{brief['event']} at {brief['studio']}\n\n"
+        f"- Studio: {brief['studio']}\n"
+        f"- Day: {brief['day']}\n"
+        f"- Time: {brief['time']}\n"
+        f"- Seats: {brief['seats']}\n"
+        f"- Price: {brief['price']}\n"
+    )
+    (Path(request["artifactDir"]) / "flyer.md").write_text(flyer_text, encoding="utf-8")
+
+    emit({"type": "system", "subtype": "init", "session_id": sid})
+    emit(
+        {
+            "type": "assistant",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Resumed session {sid} with owner answer ({request_id}). "
+                            "Writing flyer.md with the chosen headline and workshop facts."
+                        ),
+                    }
+                ]
+            },
+        }
+    )
+    time.sleep(0.5)
+    emit(
+        {
+            "type": "assistant",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call-write-flyer",
+                        "name": "Write",
+                        "input": {"file_path": "flyer.md"},
+                    }
+                ]
+            },
+        }
+    )
+    emit(
+        {
+            "type": "user",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-write-flyer",
+                        "is_error": False,
+                        "content": flyer_text,
+                    }
+                ]
+            },
+        }
+    )
+    time.sleep(0.5)
+    emit(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": sid,
+            "structured_output": {
+                "response": {
+                    "status": "completed",
+                    "message": "Wrote flyer.md with the chosen headline and all workshop facts.",
+                    "outputs": {"draft": "flyer.md"},
+                }
+            },
+        }
+    )
+
+
+def run_review(request):
+    attempt = attempt_number(request["attemptId"])
+    if attempt == 1:
+        time.sleep(0.5)
+        emit(
+            {
+                "type": "result",
+                "is_error": True,
+                "api_error_status": 429,
+                "result": "Simulated HTTP 429 rate limit before reading files.",
+            }
+        )
+        sys.exit(1)
+
+    sid = f"demo-review-{request['runId']}-{request['jobId']}"
+    brief_text = Path(request["inputs"]["brief"]).read_text(encoding="utf-8")
+    draft_text = Path(request["inputs"]["subject"]).read_text(encoding="utf-8")
+    brief = parse_brief(brief_text)
+
+    emit({"type": "system", "subtype": "init", "session_id": sid})
+    emit(
+        {
+            "type": "assistant",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Local Claude simulator (offline): reading workshop.txt and flyer.md "
+                            "to verify studio, schedule, seats and price."
+                        ),
+                    }
+                ]
+            },
+        }
+    )
+    time.sleep(0.5)
+    emit(
+        {
+            "type": "assistant",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call-review-brief",
+                        "name": "Read",
+                        "input": {"file_path": "workshop.txt"},
+                    }
+                ]
+            },
+        }
+    )
+    emit(
+        {
+            "type": "user",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-review-brief",
+                        "is_error": False,
+                        "content": brief_text,
+                    }
+                ]
+            },
+        }
+    )
+    time.sleep(0.5)
+    emit(
+        {
+            "type": "assistant",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call-review-draft",
+                        "name": "Read",
+                        "input": {"file_path": "flyer.md"},
+                    }
+                ]
+            },
+        }
+    )
+    emit(
+        {
+            "type": "user",
+            "session_id": sid,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-review-draft",
+                        "is_error": False,
+                        "content": draft_text,
+                    }
+                ]
+            },
+        }
+    )
+    time.sleep(0.5)
+
+    issues = check_draft(brief, draft_text)
+    if not issues:
+        accepted = True
+        message = (
+            f"Verified flyer.md against workshop.txt: {brief['studio']}, {brief['day']}, "
+            f"{brief['time']}, {brief['seats']} seats, {brief['price']}."
+        )
+    else:
+        accepted = False
+        message = "Rejected flyer.md: " + "; ".join(issues) + "."
+
+    emit(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": sid,
+            "structured_output": {
+                "response": {
+                    "status": "completed",
+                    "message": message,
+                    "outputs": {"accepted": accepted},
+                }
+            },
+        }
+    )
+
+
+def main():
+    check_clean_environment()
+    if "--help" in sys.argv[1:]:
+        print(
+            "Usage: claude [OPTIONS]\n"
+            "\n"
+            "Local Claude protocol simulator for Autopilot demos (offline).\n"
+            "\n"
+            "Options:\n"
+            "  -p, --print                Print response and exit\n"
+            "      --output-format <FMT>  Output format (stream-json)\n"
+            "      --verbose              Include full stream events\n"
+            "      --json-schema <JSON>   Structured response JSON schema\n"
+            "      --resume <SESSION_ID>  Resume an existing session\n"
+            "      --model <MODEL>        Model name\n"
+            "      --effort <LEVEL>       Reasoning effort"
+        )
+        return
+
+    resume_session = parse_args(sys.argv[1:])
+    packet = json.load(sys.stdin)
+    request = packet["request"]
+    outputs = packet.get("outputs", {})
+    if "draft" in outputs:
+        run_author(request, resume_session)
+    elif "accepted" in outputs:
+        run_review(request)
+    else:
+        sys.exit(f"Unsupported demo agent outputs: {sorted(outputs)}")
+
+
+if __name__ == "__main__":
+    main()

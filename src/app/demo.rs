@@ -12,6 +12,7 @@ use super::{
 use crate::message::{Message, msg};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -63,6 +64,10 @@ pub(crate) fn select(name: Option<&str>) -> Result<&'static Example, Error> {
 }
 
 impl Example {
+    pub fn has_clients(&self) -> bool {
+        self.demo.as_ref().is_some_and(|d| !d.clients.is_empty())
+    }
+
     pub fn copy_name(&self) -> String {
         format!("autopilot-{}", self.name)
     }
@@ -89,6 +94,11 @@ impl Example {
     // the IDs returned by add, even for the very first dependency.
     pub fn commands(&self) -> Option<String> {
         let demo = self.demo.as_ref()?;
+        let prefix = if demo.clients.is_empty() {
+            ""
+        } else {
+            "./bin/demo-env "
+        };
         let mut lines = Vec::new();
         if let Some(repo) = &demo.repository {
             lines.push(format!("git init -b {}", repo.branch));
@@ -109,8 +119,8 @@ impl Example {
         if let Start::Queue(_, adds) = demo.start {
             if demo.repository.is_some() && adds.iter().any(|add| !matches!(add, Add::Workflow(_)))
             {
-                lines.push("ap available".into());
-                lines.push("ap add --all --dry-run".into());
+                lines.push(format!("{prefix}ap available"));
+                lines.push(format!("{prefix}ap add --all --dry-run"));
             }
             let mut jobs = Vec::new();
             for add in adds {
@@ -119,7 +129,7 @@ impl Example {
                     .map(|(k, id): &(&str, String)| (*k, id.as_str()))
                     .collect();
                 lines.push(format!(
-                    "ap {}",
+                    "{prefix}ap {}",
                     add.args(&ids).expect("catalog order").join(" ")
                 ));
                 match add {
@@ -134,7 +144,10 @@ impl Example {
         }
         let requirements = self.requirements();
         for command in ["plan", "run"] {
-            lines.push(requirements.command(self.name, command));
+            lines.push(format!(
+                "{prefix}{}",
+                requirements.command(self.name, command)
+            ));
         }
         Some(lines.join("\n"))
     }
@@ -170,7 +183,7 @@ pub(crate) trait Host {
         root: &Path,
         owner: Option<&Entry>,
         args: &[&str],
-        env: &[(&str, &str)],
+        env: &[(OsString, OsString)],
         io: Io<'_>,
     ) -> Result<(u8, String), Error>;
 }
@@ -273,6 +286,7 @@ pub(crate) enum Action {
         entry: Option<Entry>,
         text: String,
         plan: Value,
+        clients: Vec<String>,
         action: PlanAction,
         changed: bool,
     },
@@ -379,16 +393,14 @@ impl<'a> Gallery<'a> {
 
     fn json(
         &self,
-        example: &Example,
         root: &Path,
         owner: Option<&Entry>,
         args: &[&str],
+        env: &[(OsString, OsString)],
     ) -> Result<Value, Error> {
         let mut args = args.to_vec();
         args.push("--json");
-        let (code, text) = self
-            .host
-            .invoke(root, owner, &args, example.env(), Io::Capture)?;
+        let (code, text) = self.host.invoke(root, owner, &args, env, Io::Capture)?;
         let reply: Value = serde_json::from_str(&text).map_err(|_| bad_reply(text.trim()))?;
         if code != 0 {
             return Err(failure(code, &reply));
@@ -400,11 +412,12 @@ impl<'a> Gallery<'a> {
         if self.build == entry.address.build {
             return Ok(example.requirements());
         }
+        let env = self.metadata_env(example);
         let mut help = self.json(
-            example,
             Path::new(&entry.address.workspace),
             Some(entry),
             &["get", "demo"],
+            &env,
         )?;
         serde_json::from_value(help["data"]["demos"][example.name].take()).map_err(bad_reply)
     }
@@ -415,12 +428,8 @@ impl<'a> Gallery<'a> {
         if !root.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             return Err(occupied(root));
         }
-        let mut reply = self.json(
-            example,
-            Path::new(&a.workspace),
-            Some(entry),
-            &["status", "--run", &a.id],
-        )?;
+        let env = self.read_env(example, entry)?;
+        let mut reply = self.json(root, Some(entry), &["status", "--run", &a.id], &env)?;
         let mut status: Status = serde_json::from_value(reply["data"].take()).map_err(bad_reply)?;
         status.requirements = if entry.closed {
             example.requirements()
@@ -432,14 +441,12 @@ impl<'a> Gallery<'a> {
 
     fn text(
         &self,
-        example: &Example,
         root: &Path,
         entry: Option<&Entry>,
         args: &[&str],
+        env: &[(OsString, OsString)],
     ) -> Result<String, Error> {
-        let (code, text) = self
-            .host
-            .invoke(root, entry, args, example.env(), Io::Capture)?;
+        let (code, text) = self.host.invoke(root, entry, args, env, Io::Capture)?;
         if code != 0 {
             return Err(Error::Request(text.into()));
         }
@@ -507,11 +514,19 @@ impl<'a> Gallery<'a> {
             match &demo.start {
                 Start::Queue(_, adds) => self.prepare_queue(example, adds, &root, run_id)?,
                 Start::Direct(_) => {
+                    let requirements = example.requirements();
                     self.prepare_project(example, &root)?;
                     if matches!(choice, Choice::Plan) {
-                        return self.direct_plan(example, &root, current, &example.requirements());
+                        return self.direct_plan(example, &root, current, &requirements);
                     }
-                    return self.launch(example, &root, current.as_ref(), choice, lock);
+                    return self.launch(
+                        example,
+                        &root,
+                        current.as_ref(),
+                        &requirements,
+                        choice,
+                        lock,
+                    );
                 }
             }
         };
@@ -540,14 +555,15 @@ impl<'a> Gallery<'a> {
             });
         }
 
-        let plan = self.checked_plan(example, &entry)?;
+        let plan = self.checked_plan(example, &entry, &status.requirements)?;
         if plan["queue"]["revision"] != status.revision.ok_or_else(changed)? {
             return Err(changed());
         }
         let stale =
             previous.is_some_and(|e| e.address == entry.address && e.version != entry.version);
         if matches!(choice, Choice::Plan) || stale {
-            let text = self.text(example, root, Some(&entry), &["plan"])?;
+            let env = self.tool_only_env(example, root, &status.requirements)?;
+            let text = self.text(root, Some(&entry), &["plan"], &env)?;
             if queued && self.current(example)?.as_ref() != Some(&entry) {
                 return Err(changed());
             }
@@ -555,6 +571,7 @@ impl<'a> Gallery<'a> {
                 entry: Some(entry),
                 text,
                 plan,
+                clients: status.requirements.clients.clone(),
                 action: if !queued {
                     PlanAction::ReadOnly
                 } else if status.incomplete() {
@@ -574,7 +591,14 @@ impl<'a> Gallery<'a> {
             }
             status.requirements.check_tools(example.name, root)?;
         }
-        self.launch(example, root, Some(&entry), choice, lock)
+        self.launch(
+            example,
+            root,
+            Some(&entry),
+            &status.requirements,
+            choice,
+            lock,
+        )
     }
 
     // With a Saved destination the ordinary run command can only report
@@ -586,17 +610,15 @@ impl<'a> Gallery<'a> {
         entry: &Entry,
         requirements: &Requirements,
     ) -> Result<(), Error> {
-        self.originals(example, entry)?;
+        self.originals(example, entry, &requirements.clients)?;
         let a = &entry.address;
+        let root = Path::new(&a.workspace);
+        let env = self.tool_only_env(example, root, requirements)?;
         let mut args = requirements.args(example.name, "run");
         args.push("--json");
-        let (code, text) = self.host.invoke(
-            Path::new(&a.workspace),
-            Some(entry),
-            &args,
-            example.env(),
-            Io::SavedReport,
-        )?;
+        let (code, text) = self
+            .host
+            .invoke(root, Some(entry), &args, &env, Io::SavedReport)?;
         let reply: Value = serde_json::from_str(&text).map_err(|_| bad_reply(text.trim()))?;
         // A waiting or failed run also returns a report with a nonzero code.
         if reply.get("error").is_some() {
@@ -621,13 +643,15 @@ impl<'a> Gallery<'a> {
         } else {
             PlanAction::Start
         };
+        let env = self.tool_only_env(example, root, requirements)?;
         let args = requirements.args(example.name, "plan");
-        let mut reply = self.json(example, root, owner, &args)?;
-        let text = self.text(example, root, owner, &args)?;
+        let mut reply = self.json(root, owner, &args, &env)?;
+        let text = self.text(root, owner, &args, &env)?;
         Ok(Action::Plan {
             entry: previous,
             text,
             plan: reply["data"].take(),
+            clients: requirements.clients.clone(),
             action,
             changed: false,
         })
@@ -638,13 +662,13 @@ impl<'a> Gallery<'a> {
         example: &Example,
         root: &Path,
         previous: Option<&Entry>,
+        requirements: &Requirements,
         choice: Choice<'_>,
         lock: File,
     ) -> Result<Action, Error> {
         if (self.interrupted)() {
             return Err(Error::Interrupted);
         }
-        let requirements = example.requirements();
         let mut args = requirements.args(example.name, "run");
         if matches!(choice, Choice::Batch { json: true }) {
             args.push("--json");
@@ -654,6 +678,10 @@ impl<'a> Gallery<'a> {
         // serialize starts across builds until the new ID appears or the
         // client exits. Never hold the name lock for an owner's answer.
         let owner = previous.filter(|e| !e.closed);
+        let expected = owner
+            .is_none_or(|e| e.address.build == self.build)
+            .then_some(example.files);
+        let env = self.client_env(example, root, requirements, expected)?;
         let mut lock = owner.is_none().then_some(lock);
         let mut selected = owner.map(|e| Ok(e.address.clone()));
         let mut published = || {
@@ -677,7 +705,7 @@ impl<'a> Gallery<'a> {
         };
         let (code, _) = self
             .host
-            .invoke(root, owner, &args, example.env(), Io::Start(observe))?;
+            .invoke(root, owner, &args, &env, Io::Start(observe))?;
         if matches!(choice, Choice::Batch { .. }) {
             return Ok(Action::Forwarded(code));
         }
@@ -708,47 +736,59 @@ impl<'a> Gallery<'a> {
         {
             return Err(changed());
         }
-        if !entry.closed && matches!(action, Command::Watch | Command::Resume) {
+        let requirements = if entry.closed {
+            example.requirements()
+        } else {
+            self.requirements(example, entry)?
+        };
+        let env = if !entry.closed && matches!(action, Command::Watch | Command::Resume) {
             if matches!(entry.address.scope, Scope::Direct(_)) {
-                self.check_direct(example, entry, &self.requirements(example, entry)?)?;
+                self.check_direct(example, entry, &requirements)?;
             } else {
-                self.checked_plan(example, entry)?;
+                self.checked_plan(example, entry, &requirements)?;
             }
-        }
-        let args = match action {
-            Command::Watch => vec!["watch", "--run", id],
-            Command::Resume => {
+            if matches!(action, Command::Resume) {
                 if example.repository().is_some() {
                     self.host.check_git()?;
                 }
-                self.requirements(example, entry)?
-                    .check_tools(example.name, root)?;
-                vec!["resume", "--run", id]
+                requirements.check_tools(example.name, root)?;
             }
+            let expected = (entry.address.build == self.build).then_some(example.files);
+            self.client_env(example, root, &requirements, expected)?
+        } else if !matches!(entry.address.scope, Scope::Git(_)) {
+            self.metadata_env(example)
+        } else {
+            self.tool_only_env(example, root, &requirements)?
+        };
+        let args = match action {
+            Command::Watch => vec!["watch", "--run", id],
+            Command::Resume => vec!["resume", "--run", id],
             Command::Cancel => vec!["cancel", "--run", id],
             Command::Clean => vec!["clean", "--run", id],
         };
         let (code, _) = self
             .host
-            .invoke(root, Some(entry), &args, example.env(), Io::Terminal)?;
+            .invoke(root, Some(entry), &args, &env, Io::Terminal)?;
         Ok(code)
     }
 
     pub fn summary(&self, example: &Example, entry: &Entry) -> Result<String, Error> {
+        let env = self.read_env(example, entry)?;
         self.text(
-            example,
             Path::new(&entry.address.workspace),
             Some(entry),
             &["status", "--run", &entry.address.id],
+            &env,
         )
     }
 
     pub fn cleanup_preview(&self, example: &Example, entry: &Entry) -> Result<String, Error> {
+        let env = self.read_env(example, entry)?;
         self.text(
-            example,
             Path::new(&entry.address.workspace),
             Some(entry),
             &["clean", "--run", &entry.address.id, "--dry-run"],
+            &env,
         )
     }
 }
@@ -759,8 +799,12 @@ impl<'a> Gallery<'a> {
 pub(crate) struct Requirements {
     pub seconds: u32,
     pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<String>,
     #[serde(default)]
     pub approval: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
     jobs: Vec<Expected>,
@@ -828,7 +872,9 @@ impl Example {
         let mut requirements = Requirements {
             seconds: demo.seconds,
             tools: demo.tools.iter().map(|s| (*s).into()).collect(),
+            clients: demo.clients.iter().map(|s| (*s).into()).collect(),
             approval: demo.approval,
+            answer: demo.answer,
             ..Requirements::default()
         };
         match demo.start {

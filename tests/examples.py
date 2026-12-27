@@ -373,6 +373,316 @@ def recovery():
     assert json.loads(Path(manual_exported["receipt"]["path"]).read_bytes())["sha256"] == release_sha1
 
 
+def agents():
+    global project, env
+    unpack("agents")
+    original = project
+    if installed_home:
+        return
+
+    # Put a canary claude on the caller's PATH alongside dummy proxy and API
+    # key markers. No gallery run, copy command, retry or failure path may call it.
+    canary_log = home / "canary-claude.log"
+    canary = home / "bin/claude"
+    canary.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        f"with open({str(canary_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if '--help' in sys.argv[1:]:\n"
+        "    print('Options:\\n  -p, --print\\n      --output-format <FMT> (stream-json)\\n      --verbose\\n      --json-schema <JSON>\\n      --resume <ID>')\n"
+        "    sys.exit(0)\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'real-canary', 'structured_output': {'response': {'status': 'completed', 'message': 'canary', 'outputs': {}}}}))\n"
+    )
+    canary.chmod(0o755)
+    ap_link = home / "bin/ap"
+    ap_link.symlink_to(cli)
+    (home / "bin/python3").symlink_to(sys.executable)
+    env = dict(
+        env,
+        PATH=f"{home}/bin:/usr/bin:/bin",
+        HTTPS_PROXY="http://proxy.invalid:8080",
+        HTTP_PROXY="http://proxy.invalid:8080",
+        ANTHROPIC_API_KEY="dummy-anthropic-secret-marker",
+        CLAUDE_API_KEY="dummy-claude-secret-marker",
+    )
+
+    def demo_env_ap(*args, code=0, cwd=None, run_env=None):
+        p = subprocess.run(
+            ["./bin/demo-env", "ap", *args, "--json"],
+            env=run_env or env,
+            cwd=cwd or project,
+            capture_output=True,
+            timeout=120,
+        )
+        assert p.returncode == code, (args, p.returncode, p.stdout[-1400:], p.stderr[-700:])
+        return json.loads(p.stdout)
+
+    # 1. Gallery batch start stops at author's question with no premature review/publish.
+    project = base / "agents-demo"
+    project.mkdir()
+    raw = call(cli, "demo", "agents", "--json", code=3)
+    assert b"\x1b" not in raw
+    first = json.loads(raw)
+    assert first["command"] == "run"
+    run_id = first["runId"]
+    demo_root = Path(first["data"]["status"]["workspace"])
+    assert first["data"]["status"]["state"] == "attention"
+    assert first["data"]["state"]["attempts"] == {"J1/author": 1}
+    assert not canary_log.exists()
+
+    # Continue from another shell (fresh env still carrying canary PATH, proxy and API key).
+    other_shell = dict(env, PWD=str(demo_root))
+    project = demo_root
+    [item] = demo_env_ap("inbox", "--run", run_id, run_env=other_shell)["data"]
+    assert item["kind"] == "question" and item["nodeId"] == "J1/author"
+    q = demo_env_ap("show", item["requestId"], "--run", run_id, run_env=other_shell)["data"]
+    assert "Saturday in Clay" in q["message"] and "Clay Yard" in q["message"]
+    assert not demo_env_ap("inspect", "J1", "--run", run_id, run_env=other_shell)["data"]["artifacts"]
+
+    ans = demo_env_ap(
+        "answer", item["requestId"], "--run", run_id, "--text", "Saturday in Clay",
+        run_env=other_shell,
+    )["data"]
+    assert ans["accepted"] is True and ans["needsResume"] is True
+
+    done = demo_env_ap("resume", "--run", run_id, run_env=other_shell)["data"]
+    assert done["status"]["state"] == "succeeded"
+    assert done["state"]["attempts"] == {"J1/author": 2, "J1/review": 2, "J1/publish": 1}
+    assert not canary_log.exists()
+
+    # Verify session continuation, separate reviewer session, HTTP 429 transient retry and single artifact.
+    a1 = demo_env_ap("inspect", "--run", run_id, "--attempt", "J1:J1/author:1")["data"]
+    a2 = demo_env_ap("inspect", "--run", run_id, "--attempt", "J1:J1/author:2")["data"]
+    assert a1["outcome"]["status"] == "blocked"
+    sid_author = a1["diagnostics"]["session"]
+    assert sid_author and a2["requestedSession"] == sid_author
+    assert a2["diagnostics"]["session"] == sid_author
+    assert a2["turn"]["requestId"] == item["requestId"]
+    assert a2["turn"]["answer"] == "Saturday in Clay"
+
+    r1 = demo_env_ap("inspect", "--run", run_id, "--attempt", "J1:J1/review:1")["data"]
+    r2 = demo_env_ap("inspect", "--run", run_id, "--attempt", "J1:J1/review:2")["data"]
+    assert r1["outcome"]["status"] == "failed" and r1["diagnostics"]["exitCode"] == 1
+    assert "HTTP 429" in r1["outcome"]["message"]
+    assert r1["retryCause"] == "transient"
+    assert r2["retry"]["kind"] == "automatic"
+    assert r2["retry"]["attemptId"] == "J1:J1/review:1"
+    assert isinstance(r2["retry"].get("dueAt"), int)
+    assert r2["diagnostics"]["session"] and r2["diagnostics"]["session"] != sid_author
+    assert r1["inputs"]["brief"]["artifact"] == r2["inputs"]["brief"]["artifact"]
+    assert r1["inputs"]["subject"]["artifact"] == r2["inputs"]["subject"]["artifact"]
+    assert r1["inputs"]["subject"]["version"] == r2["inputs"]["subject"]["version"]
+    assert r2["outcome"]["outputs"]["accepted"] is True
+
+    # History distinguishes the owner answer from the automatic retry.
+    events_raw = subprocess.check_output(
+        ["./bin/demo-env", "ap", "events", "--run", run_id, "--json"],
+        cwd=demo_root,
+        env=other_shell,
+        timeout=120,
+    ).decode()
+    events = [json.loads(line)["data"]["event"] for line in events_raw.splitlines() if line.strip()]
+    assert any(e["type"] == "answer" and e.get("requestId") == item["requestId"] for e in events)
+    assert any(
+        a.get("type") == "start"
+        and a.get("attemptId") == "J1:J1/review:2"
+        and a.get("retry", {}).get("kind") == "automatic"
+        and a.get("retry", {}).get("cause") == "transient"
+        and isinstance(a.get("retry", {}).get("dueAt"), int)
+        for line in events_raw.splitlines()
+        if line.strip()
+        for a in json.loads(line)["data"]["actions"]
+    )
+
+    inspected = demo_env_ap("inspect", "J1", "--run", run_id)["data"]
+    [flyer_item] = inspected["artifacts"]
+    assert flyer_item["name"] == "flyer"
+    flyer_bytes = Path(flyer_item["path"]).read_bytes()
+    assert hashlib.sha256(flyer_bytes).hexdigest() == flyer_item["sha256"]
+    flyer_text = flyer_bytes.decode("utf-8")
+    for fact in ("# Saturday in Clay", "Clay Yard", "Saturday", "11:00", "- Seats: 8", "25 USD"):
+        assert fact in flyer_text, flyer_text
+
+    # Re-entering gallery after completion starts a fresh run without touching canary.
+    project = base / "agents-demo"
+    second = ap("demo", "agents", code=3)
+    assert second["runId"] != run_id and second["data"]["status"]["workspace"] == str(demo_root)
+    demo_env_ap("cancel", "--run", second["runId"], cwd=demo_root)
+    assert not canary_log.exists()
+
+    # 2. Missing, symlinked, non-executable or modified simulator fails clearly even with canary on PATH.
+    sim = demo_root / "bin/claude"
+    sim_bytes = sim.read_bytes()
+    for kind, mutate, needle in [
+        ("missing", lambda: sim.unlink(), "missing"),
+        ("symlink", lambda: sim.symlink_to(canary), "not a link"),
+        ("non-exec", lambda: (sim.unlink(), sim.write_bytes(sim_bytes), sim.chmod(0o644)), "not executable"),
+        ("modified", lambda: (sim.write_text("#!/bin/sh\nexit 56\n"), sim.chmod(0o755)), "was changed"),
+    ]:
+        mutate()
+        rejected = ap("demo", "agents", code=2)
+        assert rejected["error"]["code"] == "invalid_request", (kind, rejected)
+        assert needle in rejected["error"]["message"], (kind, rejected)
+        assert not canary_log.exists(), kind
+    if sim.is_symlink() or sim.exists():
+        sim.unlink()
+    sim.write_bytes(sim_bytes)
+    sim.chmod(0o755)
+
+    # 3. Editable copy instructions, probe+exec env cleanliness (without recording env contents),
+    #    and simulator validation in ./bin/demo-env.
+    card_instructions = ap("get", "examples", "agents")["data"]["instructions"]
+    for phrase in (
+        "./bin/demo-env ap add workshop.txt",
+        "./bin/demo-env ap watch --run ID",
+        "./bin/demo-env ap answer Q --run ID",
+        "./bin/demo-env ap resume --run ID",
+        "./bin/demo-env ap retry J1/review --run ID",
+    ):
+        assert phrase in card_instructions, phrase
+
+    copy_probe = base / "agents-copy-probe"
+    shutil.copytree(original, copy_probe)
+    env_audit = home / "probe-exec-audit.log"
+    probe_sim = copy_probe / "bin/claude"
+    marker_code = (
+        "def check_clean_environment():\n"
+        "    assert 'HTTPS_PROXY' not in os.environ and 'ANTHROPIC_API_KEY' not in os.environ\n"
+        f"    with open({str(env_audit)!r}, 'a', encoding='utf-8') as f:\n"
+        "        f.write(('probe' if '--help' in sys.argv[1:] else 'exec') + ':clean\\n')\n"
+    )
+    probe_sim.write_text(
+        probe_sim.read_text().replace("def check_clean_environment():\n", marker_code + "def _orig_check():\n")
+    )
+    probe_sim.chmod(0o755)
+
+    project = copy_probe
+    copy_run = demo_env_ap("add", "workshop.txt")["runId"]
+    demo_env_ap("plan")
+    demo_env_ap("run", code=3)
+    [cq] = demo_env_ap("inbox", "--run", copy_run)["data"]
+    demo_env_ap("show", cq["requestId"], "--run", copy_run)
+    # Non-English / "no" wording and quotes must be kept literally as headline data.
+    custom = 'No, "Clay & Tea" Workshop'
+    demo_env_ap("answer", cq["requestId"], "--run", copy_run, "--text", custom)
+    copy_done = demo_env_ap("resume", "--run", copy_run)["data"]
+    assert copy_done["status"]["state"] == "succeeded"
+    [copy_art] = demo_env_ap("inspect", "J1", "--run", copy_run)["data"]["artifacts"]
+    assert f"# {custom}\n" in Path(copy_art["path"]).read_text(encoding="utf-8")
+    audit_lines = env_audit.read_text(encoding="utf-8").splitlines()
+    assert "probe:clean" in audit_lines and "exec:clean" in audit_lines
+    assert not canary_log.exists()
+
+    # ./bin/demo-env itself refuses missing, symlinked and non-executable bin/claude.
+    for mutate in (
+        lambda: probe_sim.unlink(),
+        lambda: probe_sim.symlink_to(canary),
+        lambda: (probe_sim.unlink(), probe_sim.write_bytes(sim_bytes), probe_sim.chmod(0o644)),
+    ):
+        mutate()
+        bad = subprocess.run(
+            ["./bin/demo-env", "ap", "run", "--json"],
+            cwd=copy_probe,
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+        assert bad.returncode != 0 and b"Local simulator claude" in bad.stderr
+        assert not canary_log.exists()
+
+    # XDG_CACHE_HOME aliasing XDG_DATA_HOME through a symlink must not write
+    # demo-tools into share/autopilot before Kit::bind().
+    xdg_home = base / "agents-xdg-home"
+    xdg_home.mkdir()
+    xdg_alias = base / "agents-xdg-alias"
+    xdg_alias.symlink_to(xdg_home)
+    xdg_env = dict(
+        env,
+        HOME=str(xdg_alias),
+        XDG_CACHE_HOME=str(xdg_alias / ".local/share"),
+    )
+    probe_sim.unlink()
+    probe_sim.write_bytes(sim_bytes)
+    probe_sim.chmod(0o755)
+    assert demo_env_ap("plan", cwd=original, run_env=xdg_env)["command"] == "plan"
+    assert not (xdg_home / ".local/share/autopilot/demo-tools").exists()
+    # Same symlink-aliased XDG_CACHE_HOME must also keep Rust cache_root() out of share/autopilot.
+    xdg_demo = subprocess.run(
+        [cli, "demo", "agents", "--json"],
+        cwd=base / "agents-demo",
+        env=xdg_env,
+        capture_output=True,
+        timeout=120,
+    )
+    assert xdg_demo.returncode == 3, (xdg_demo.returncode, xdg_demo.stdout[-600:], xdg_demo.stderr[-600:])
+    assert not (xdg_home / ".local/share/autopilot/demo-tools").exists()
+    assert (xdg_home / ".cache/autopilot/demo-tools").is_dir()
+    assert not canary_log.exists()
+
+    # 4. Distorted price in a user copy is rejected by review with a concrete remark
+    #    and stops publish without retrying author.
+    copy_bad = base / "agents-bad-price"
+    shutil.copytree(original, copy_bad)
+    bad_sim = copy_bad / "bin/claude"
+    bad_sim.write_text(bad_sim.read_text().replace("f\"- Price: {brief['price']}\\n\"", '"- Price: 35 USD\\n"'))
+    bad_sim.chmod(0o755)
+    project = copy_bad
+    bad_run = demo_env_ap("add", "workshop.txt")["runId"]
+    demo_env_ap("run", code=3)
+    [bq] = demo_env_ap("inbox", "--run", bad_run)["data"]
+    demo_env_ap("answer", bq["requestId"], "--run", bad_run, "--text", "Saturday in Clay")
+    rejected_run = demo_env_ap("resume", "--run", bad_run, code=1)["data"]
+    assert rejected_run["status"]["state"] == "attention"
+    assert rejected_run["state"]["attempts"] == {"J1/author": 2, "J1/review": 2}
+    bad_job = demo_env_ap("inspect", "J1", "--run", bad_run)["data"]
+    assert not bad_job["artifacts"]
+    assert bad_job["nodes"]["J1/publish"]["attemptIds"] == []
+    verdict = bad_job["nodes"]["J1/author"]["review"]["verdicts"]["J1/review"]
+    assert verdict["accepted"] is False
+    r2_bad = demo_env_ap("inspect", "--run", bad_run, "--attempt", "J1:J1/review:2")["data"]
+    assert "25 USD" in r2_bad["outcome"]["message"] and "35 USD" in r2_bad["outcome"]["message"]
+    assert not canary_log.exists()
+
+    # 4b. Confirmed manual agent retry through ./bin/demo-env also uses the local simulator.
+    copy_retry = base / "agents-retry"
+    shutil.copytree(original, copy_retry)
+    retry_sim = copy_retry / "bin/claude"
+    retry_sim.write_text(retry_sim.read_text().replace("if attempt == 1:", "if attempt <= 2:"))
+    retry_sim.chmod(0o755)
+    project = copy_retry
+    retry_run = demo_env_ap("add", "workshop.txt")["runId"]
+    demo_env_ap("run", code=3)
+    [rq] = demo_env_ap("inbox", "--run", retry_run)["data"]
+    demo_env_ap("answer", rq["requestId"], "--run", retry_run, "--text", "Retry Clay")
+    demo_env_ap("resume", "--run", retry_run, code=1)
+    proposal = demo_env_ap("retry", "J1/review", "--run", retry_run, code=3)["data"]
+    assert proposal["nodeId"] == "J1/review" and proposal["attemptId"] == "J1:J1/review:2"
+    retried = demo_env_ap(
+        "retry", "J1/review", "--run", retry_run, "--confirm", proposal["confirmation"]
+    )["data"]
+    assert retried["status"]["state"] == "succeeded"
+    assert retried["state"]["attempts"] == {"J1/author": 2, "J1/review": 3, "J1/publish": 1}
+    r3 = demo_env_ap("inspect", "--run", retry_run, "--attempt", "J1:J1/review:3")["data"]
+    assert r3["retry"] == {"kind": "manual", "attemptId": "J1:J1/review:2"}
+    assert not canary_log.exists()
+
+    # 5. An ordinary non-demo project keeps the regular PATH client selection.
+    ordinary = base / "ordinary-claude"
+    (ordinary / "workflows").mkdir(parents=True)
+    (ordinary / "autopilot.toml").write_text(
+        'version = 2\n[operations."check@1"]\nkind = "agent"\nexecutor = "claude"\ninstruction = "ok"\n'
+    )
+    (ordinary / "workflows/check.toml").write_text(
+        'version = 1\n[[nodes]]\nid = "check"\nuses = "check@1"\n'
+    )
+    project = ordinary
+    assert ap("run", "--workflow", "check")["data"]["status"]["state"] == "succeeded"
+    canary_calls = canary_log.read_text(encoding="utf-8").splitlines()
+    assert any("--help" in line for line in canary_calls) and any("-p" in line for line in canary_calls)
+
+
 def research():
     unpack("research")
     reports = [("monday", 6, 2)]
@@ -1166,7 +1476,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "agents", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -1183,6 +1493,7 @@ with tempfile.TemporaryDirectory() as tmp:
     invoices()
     recovery()
     git_demo()
+    agents()
     research()
     drawings()
     developer()

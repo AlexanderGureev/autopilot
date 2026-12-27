@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Run Autopilot commands with only the local Claude simulator and stripped env."""
+import hashlib
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+KEEP = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "TERM",
+    "NO_COLOR",
+    "AUTOPILOT_LANG",
+)
+
+
+def fail(message, code=2):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def check_no_symlinks(base, parts):
+    current = base
+    for part in parts:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            try:
+                current.mkdir(mode=0o700)
+                continue
+            except FileExistsError:
+                st = os.lstat(current)
+        if not stat.S_ISDIR(st.st_mode):
+            fail(f"{current}: expected a directory without symlinks")
+    return current
+
+
+def cache_root():
+    home = os.environ.get("HOME")
+    if not home or not os.path.isabs(home):
+        fail("HOME must be set to an absolute path.")
+    home_real = Path(os.path.realpath(home))
+    state_raw = os.environ.get("XDG_STATE_HOME", "")
+    state = (
+        Path(os.path.realpath(state_raw))
+        if state_raw and os.path.isabs(state_raw)
+        else home_real / ".local" / "state"
+    ) / "autopilot"
+    data_raw = os.environ.get("XDG_DATA_HOME", "")
+    data = (
+        Path(os.path.realpath(data_raw))
+        if data_raw and os.path.isabs(data_raw)
+        else home_real / ".local" / "share"
+    ) / "autopilot"
+
+    def separate(candidate):
+        target = candidate / "autopilot"
+        for protected in (state, data):
+            if target == protected or protected in target.parents or target in protected.parents:
+                return False
+        return True
+
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "")
+    if xdg_cache and os.path.isabs(xdg_cache):
+        candidate = Path(os.path.realpath(xdg_cache))
+        if separate(candidate):
+            return candidate
+    fallback = Path(os.path.realpath(home_real / ".cache"))
+    if separate(fallback):
+        return fallback
+    fail("Choose separate XDG cache, data and state directories.")
+
+
+def prepare_tools(tools):
+    key = "\n".join(f"{name}={path}" for name, path in sorted(tools.items()))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    base = cache_root()
+    base.mkdir(parents=True, exist_ok=True)
+    directory = check_no_symlinks(base, ("autopilot", "demo-tools", digest))
+    for name, path in tools.items():
+        escaped = path.replace("'", "'\\''")
+        body = f"#!/bin/sh\nexec '{escaped}' \"$@\"\n".encode("utf-8")
+        target = directory / name
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            fd, tmp = tempfile.mkstemp(prefix=".tool-", dir=directory)
+            try:
+                os.write(fd, body)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(tmp, 0o755)
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                pass
+            finally:
+                os.unlink(tmp)
+            st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o7777) != 0o755 or target.read_bytes() != body:
+            fail(f"{target}: unexpected demo tool wrapper")
+    return directory
+
+
+def main():
+    if len(sys.argv) < 2:
+        fail("Usage: ./bin/demo-env <ap|autopilot> [args...]")
+
+    script = os.path.abspath(__file__)
+    bin_dir = os.path.dirname(script)
+    try:
+        dir_stat = os.lstat(bin_dir)
+    except OSError as error:
+        fail(f"{bin_dir}: {error}")
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        fail(f"{bin_dir}: expected a regular directory")
+
+    simulator = os.path.join(bin_dir, "claude")
+    try:
+        sim_stat = os.lstat(simulator)
+    except FileNotFoundError:
+        fail(
+            f"Local simulator claude is missing at {simulator}. "
+            "Restore bin/claude instead of using a system client."
+        )
+    except OSError as error:
+        fail(f"Local simulator claude at {simulator} is unavailable: {error}")
+    if not stat.S_ISREG(sim_stat.st_mode):
+        fail(
+            f"Local simulator claude at {simulator} must be a regular executable file, "
+            "not a link."
+        )
+    if not os.access(simulator, os.X_OK):
+        fail(
+            f"Local simulator claude at {simulator} is not executable. "
+            "Restore execute permissions instead of using a system client."
+        )
+
+    command = sys.argv[1]
+    if "/" in command:
+        resolved_cmd = os.path.abspath(command)
+        if not (os.path.isfile(resolved_cmd) and os.access(resolved_cmd, os.X_OK)):
+            fail(f"Executable {command!r} is unavailable.", code=1)
+    else:
+        resolved_cmd = shutil.which(command)
+        if not resolved_cmd:
+            fail(f"Executable {command!r} is unavailable on PATH.", code=1)
+
+    python_exe = sys.executable
+    if not (python_exe and os.path.isabs(python_exe) and os.access(python_exe, os.X_OK)):
+        fail("Python 3 executable is unavailable.", code=1)
+
+    tools_dir = str(prepare_tools({"python3": python_exe}))
+    if ":" in bin_dir or ":" in tools_dir:
+        fail("Directory paths containing ':' are not supported in PATH.")
+    child_path = f"{bin_dir}:{tools_dir}"
+    if shutil.which("claude", path=child_path) != simulator:
+        fail(f"Local simulator {simulator} does not have exclusive priority in PATH.")
+
+    clean_env = {}
+    for name in KEEP:
+        value = os.environ.get(name)
+        if value is not None:
+            clean_env[name] = value
+    for name, value in os.environ.items():
+        if name.startswith("LC_"):
+            clean_env[name] = value
+    clean_env["PATH"] = child_path
+
+    os.execve(resolved_cmd, [command, *sys.argv[2:]], clean_env)
+
+
+if __name__ == "__main__":
+    main()

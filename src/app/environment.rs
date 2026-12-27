@@ -48,12 +48,18 @@ fn values<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<(OsString, OsStri
         .collect()
 }
 
-pub(crate) fn inherited() -> Vec<(OsString, OsString)> {
+pub(crate) fn offline() -> Vec<(OsString, OsString)> {
     let names = BASIC.iter().chain(&LANGUAGE).chain(&DIRECTORIES);
-    let mut found = values(names.chain(&NETWORK).copied());
+    let mut found = values(names.copied());
     found.extend(
         std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|s| s.starts_with("LC_"))),
     );
+    found
+}
+
+pub(crate) fn inherited() -> Vec<(OsString, OsString)> {
+    let mut found = offline();
+    found.extend(network());
     found
 }
 

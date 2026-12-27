@@ -223,6 +223,27 @@ Check gitResult.resultSha for the combined commit and jobs[].accepted.candidateS
   git branch support-hotfix INDEPENDENT_SHA
   ap clean --dry-run"""
 
+[agents]
+purpose = "Agent team prepares a workshop flyer"
+story.task = "Publish a flyer for Clay Yard's pottery workshop (workshop.txt). Choose only a headline, e.g. Saturday in Clay."
+story.flow = "Local Claude simulator runs both agents; Autopilot handles calls, waits and decisions.\nAuthor reads workshop.txt (Enter opens session and expands tools) and asks for a headline (? → Enter).\nReviewer hits HTTP 429, Autopilot retries after 3 s, then verifies facts (Enter → [ ])."
+story.result = "Approved flyer.md with your headline (press f). Open w → Enter for sessions and [ ] for attempts."
+steps = { author = "Drafting flyer.md", review = "Checking facts", publish = "Publishing flyer.md" }
+instructions = """
+Save the files with their paths in an empty directory. You need Python 3 and /usr/bin/env. No Claude Code installation, subscription, keys, proxies or network are used.
+Warning: outside ./bin/demo-env, a regular agent workflow with executor = "claude" may invoke an installed Claude Code client on your PATH. Always run commands in this copy through ./bin/demo-env:
+  chmod +x bin/claude bin/demo-env bin/publish
+  {{commands}}
+The local simulator handles claude inside ./bin/demo-env while Autopilot handles sessions, tool events, questions and retries. Author reads workshop.txt and pauses with a question for the headline (for example, Saturday in Clay). To watch, answer, resume or retry from another shell without calling a system client:
+  ./bin/demo-env ap watch --run ID
+  ./bin/demo-env ap inbox --run ID
+  ./bin/demo-env ap show Q --run ID
+  ./bin/demo-env ap answer Q --run ID --text "Saturday in Clay"
+  ./bin/demo-env ap resume --run ID
+  ./bin/demo-env ap retry J1/review --run ID
+  ./bin/demo-env ap inspect J1 --run ID
+In the terminal press Enter on author or review to open the session, Enter again to expand tool reads and writes, and [ ] in review to compare the HTTP 429 attempt with the automatic retry. Reviewer checks studio (Clay Yard), day (Saturday), time (11:00), seats (8) and price (25 USD). Distorting a fact in flyer.md causes review to reject with a specific remark and stops publish without retrying author. Copy flyer.md from the path in inspect before clean."""
+
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"
 instructions = """

@@ -1003,7 +1003,7 @@ impl app::demo::Host for Client {
         root: &std::path::Path,
         owner: Option<&Entry>,
         args: &[&str],
-        env: &[(&str, &str)],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
         io: app::demo::Io<'_>,
     ) -> Result<(u8, String), Error> {
         use app::demo::Io;
