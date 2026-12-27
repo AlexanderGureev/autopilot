@@ -1,0 +1,17 @@
+version = 1
+description = "Fix a store bug, archive the spec pair and deliver into the Git series"
+inputs = ["spec"]
+
+[[nodes]]
+id = "author"
+uses = "store.author@1"
+inputs.spec = { from = "input.spec" }
+
+[[nodes]]
+id = "ship"
+uses = "store.ship@1"
+after = ["author"]
+
+[outputs]
+base = { from = "ship.base" }
+commit = { from = "ship.commit" }

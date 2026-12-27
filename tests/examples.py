@@ -533,6 +533,358 @@ def issues():
     assert len(paths) == 5
 
 
+def git_demo():
+    global project, home, env
+    unpack("git")
+    shipped = project
+    if installed_home:
+        return
+
+    # Criterion 1: Run from a foreign repository with uncommitted changes,
+    # empty HOME (no personal git config), and then hostile redirecting env
+    # vars and personal git config.
+    foreign = base / "foreign-repo"
+    foreign.mkdir()
+    clean_git = {
+        "HOME": str(base / "foreign-home"),
+        "TMPDIR": str(base),
+        "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+    (base / "foreign-home").mkdir()
+    def fgit(*args):
+        return subprocess.check_output(["git", *args], cwd=foreign, env=clean_git).decode().strip()
+
+    fgit("init", "-q", "-b", "owner-work")
+    fgit("config", "user.name", "Foreign Owner")
+    fgit("config", "user.email", "owner@foreign.invalid")
+    (foreign / "owner.txt").write_text("original\n")
+    fgit("add", "owner.txt")
+    fgit("commit", "-qm", "Owner base")
+    (foreign / "staged.txt").write_text("staged\n")
+    fgit("add", "staged.txt")
+    (foreign / "owner.txt").write_text("dirty edit\n")
+    (foreign / "scratch.txt").write_text("untracked\n")
+
+    def foreign_snapshot():
+        return (
+            fgit("branch", "--show-current"),
+            fgit("rev-parse", "HEAD"),
+            (foreign / ".git/index").read_bytes(),
+            (foreign / ".git/config").read_bytes(),
+            {k: v for k, v in contents(foreign).items() if not k.startswith(".git/")},
+        )
+
+    before_foreign = foreign_snapshot()
+
+    # Start with no personal git config in HOME.
+    project = foreign
+    first = ap("demo", "git")
+    assert first["command"] == "run"
+    assert foreign_snapshot() == before_foreign
+
+    data = first["data"]
+    status = data["status"]
+    assert status["state"] == "succeeded"
+    series = status["gitResult"]
+    assert series["complete"] is True and series["partial"] is False
+    a = series["baseSha"]
+    result_sha = series["resultSha"]
+    assert series["observedHead"] == a
+
+    demo_root = Path(status["workspace"])
+    assert demo_root.is_relative_to(home / ".local/share/autopilot/demos/git")
+    demo_env = dict(env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    def dgit(*args):
+        return subprocess.check_output(["git", *args], cwd=demo_root, env=demo_env).decode().strip()
+
+    # Criterion 2: Inspect both series jobs, verification history, recheck,
+    # archived spec pairs, audit of exact bounds, and untouched main at A.
+    order = status["order"]
+    assert len(order) == 2 and set(order) == {"J1", "J2"}, order
+    first_job, second_job = order
+    j_first = ap("inspect", first_job, "--run", first["runId"])["data"]["delivery"]
+    j_second = ap("inspect", second_job, "--run", first["runId"])["data"]["delivery"]
+    assert j_first["baseSha"] == a
+    assert j_second["baseSha"] == j_first["candidateSha"]
+    assert j_second["candidateSha"] == result_sha
+    assert j_first["checks"][f"{first_job}/ship/verify"] == "succeeded"
+    assert j_second["checks"][f"{second_job}/ship/verify"] == "succeeded"
+    assert j_second["checks"][f"{second_job}/ship/candidate"] == "succeeded"
+
+    phases = [
+        (act.get("nodeId"), act["work"]["phase"], act["work"].get("base"), act["work"].get("candidate"))
+        for ev in data["history"]
+        for act in ev["actions"]
+        if act.get("type") == "start" and act.get("work")
+    ]
+    assert any(n == f"{first_job}/ship/verify" and p == "verify" for n, p, _, _ in phases)
+    assert any(n == f"{second_job}/ship/verify" and p == "verify" for n, p, _, _ in phases)
+    assert any(
+        n == f"{second_job}/ship/candidate" and p == "recheck" and c == result_sha
+        for n, p, _, c in phases
+    ), phases
+
+    # Both archived spec pairs match original bytes, and both fixes work in resultSha.
+    for spec_name in ("010-r4t3s-free-shipping.md", "011-r4t3s-out-of-stock.md"):
+        orig_bytes = (shipped / "spec/actual" / spec_name).read_bytes()
+        archived = subprocess.check_output(
+            ["git", "cat-file", "blob", f"{result_sha}:spec/archive/{spec_name}"],
+            cwd=demo_root,
+            env=demo_env,
+        )
+        assert archived == orig_bytes
+        log_text = dgit("show", f"{result_sha}:spec/archive/{spec_name[:-3]}-log.md")
+        assert 'state = "completed"' in log_text
+    assert ">= FREE_SHIPPING_CENTS" in dgit("show", f"{result_sha}:store/shipping.py")
+    assert "return stock > 0" in dgit("show", f"{result_sha}:store/stock.py")
+    assert "help-old@example.invalid" in dgit("show", f"{result_sha}:help.txt")
+    assert "help@example.invalid" not in dgit("show", f"{result_sha}:help.txt")
+
+    # Audit covers exact group range A..resultSha without creating a third commit.
+    assert len(status["audits"]) == 1
+    audit = status["audits"][0]
+    assert audit["jobId"] == "M1-1" and sorted(audit["group"]) == ["J1", "J2"]
+    assert audit["base"]["outputs"]["base"]["value"] == a
+    assert audit["base"]["outputs"]["head"]["value"] == result_sha
+    audit_inspect = ap("inspect", "M1-1", "--run", first["runId"])["data"]
+    assert audit_inspect["result"]["status"] == "succeeded"
+    audit_msg = audit_inspect["nodes"]["M1-1/audit"]["message"]
+    assert a in audit_msg and result_sha in audit_msg and "Audit passed" in audit_msg
+
+    # Demo main branch stayed cleanly on A with no leftover linked worktrees.
+    assert dgit("branch", "--show-current") == "main"
+    assert dgit("rev-parse", "HEAD") == a
+    assert dgit("status", "--porcelain", "--untracked-files=all") == ""
+    assert dgit("worktree", "list").count("\n") == 0
+    assert dgit("config", "--local", "--get", "user.email").endswith(".invalid")
+
+    # Criterion 4: Independent commit and support.patch stay isolated from series.
+    j3 = [j for j in status["jobs"] if j["jobId"] == "J3"][0]
+    ind = j3["accepted"]
+    assert ind["independent"] is True and ind["baseSha"] == a
+    ind_sha = ind["candidateSha"]
+    assert ind_sha != result_sha
+    assert dgit("rev-list", "--parents", "--max-count=1", ind_sha) == f"{ind_sha} {a}"
+    assert set(dgit("diff", "--no-renames", "--name-only", a, ind_sha).splitlines()) == {"help.txt"}
+    series_files = set(dgit("diff", "--no-renames", "--name-only", a, result_sha).splitlines())
+    assert "help.txt" not in series_files
+    assert series_files == {
+        "store/shipping.py",
+        "store/stock.py",
+        "tests/test_shipping.py",
+        "tests/test_stock.py",
+        "spec/actual/010-r4t3s-free-shipping.md",
+        "spec/actual/011-r4t3s-out-of-stock.md",
+        "spec/archive/010-r4t3s-free-shipping.md",
+        "spec/archive/010-r4t3s-free-shipping-log.md",
+        "spec/archive/011-r4t3s-out-of-stock.md",
+        "spec/archive/011-r4t3s-out-of-stock-log.md",
+    }, series_files
+    assert "help@example.invalid" in dgit("show", f"{ind_sha}:help.txt")
+    assert "help-old@example.invalid" not in dgit("show", f"{ind_sha}:help.txt")
+    for unchanged in (
+        "store/shipping.py",
+        "store/stock.py",
+        "spec/actual/010-r4t3s-free-shipping.md",
+        "spec/actual/011-r4t3s-out-of-stock.md",
+    ):
+        assert dgit("show", f"{ind_sha}:{unchanged}") == dgit("show", f"{a}:{unchanged}")
+
+    patch_bytes = artifact("J3", first["runId"])
+    assert patch_bytes.startswith(b"From " + ind_sha.encode()) and b"help@example.invalid" in patch_bytes
+    patch_check = base / "patch-apply"
+    patch_check.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=patch_check, env=clean_git, check=True)
+    for rel in dgit("ls-tree", "-r", "--name-only", a).splitlines():
+        target = patch_check / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob = subprocess.check_output(["git", "cat-file", "blob", f"{a}:{rel}"], cwd=demo_root, env=demo_env)
+        target.write_bytes(blob)
+        mode = dgit("ls-tree", a, "--", rel).split()[0]
+        target.chmod(0o755 if mode == "100755" else 0o644)
+    subprocess.run(["git", "add", "-A"], cwd=patch_check, env=clean_git, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Check", "-c", "user.email=c@example.invalid", "commit", "-qm", "base"],
+        cwd=patch_check,
+        env=clean_git,
+        check=True,
+    )
+    subprocess.run(["git", "apply", "--index"], input=patch_bytes, cwd=patch_check, env=clean_git, check=True)
+    applied_tree = subprocess.check_output(["git", "write-tree"], cwd=patch_check, env=clean_git, text=True).strip()
+    assert applied_tree == dgit("rev-parse", f"{ind_sha}^{{tree}}")
+
+    # Repeat run starts cleanly from A and preserves first run results.
+    second = ap("demo", "git")
+    assert second["runId"] != first["runId"]
+    assert second["data"]["status"]["gitResult"]["baseSha"] == a
+    assert dgit("cat-file", "-t", result_sha) == "commit"
+    assert dgit("cat-file", "-t", ind_sha) == "commit"
+    assert ap("inspect", "J3", "--run", first["runId"])["data"]["delivery"]["candidateSha"] == ind_sha
+
+    # Criterion 1: Hostile redirecting env vars and personal git config on a
+    # fresh HOME (covers both init_repository and execution).
+    hostile_home = base / "home-git-hostile"
+    hostile_home.mkdir()
+    evil_dir = base / "evil-git"
+    evil_dir.mkdir()
+    (evil_dir / "ignore").write_text("*.py\n*.md\nhelp.txt\n")
+    (evil_dir / "hooks").mkdir()
+    (evil_dir / "hooks/pre-commit").write_text("#!/bin/sh\nexit 99\n")
+    (evil_dir / "hooks/pre-commit").chmod(0o755)
+    (evil_dir / "templates").mkdir()
+    (evil_dir / "templates/injected").write_text("bad\n")
+    evil_cfg = hostile_home / ".gitconfig"
+    evil_cfg.write_text(
+        "[user]\n\tname = Personal User\n\temail = personal@corp.invalid\n"
+        "[commit]\n\tgpgsign = true\n"
+        "[gpg]\n\tprogram = /nonexistent-gpg\n"
+        f"[init]\n\tdefaultBranch = trunk\n\ttemplateDir = {evil_dir / 'templates'}\n"
+        f"[core]\n\thooksPath = {evil_dir / 'hooks'}\n\tautocrlf = true\n\texcludesfile = {evil_dir / 'ignore'}\n"
+        "[diff]\n\texternal = /nonexistent-diff\n"
+    )
+    saved_env = env
+    env = dict(
+        HOME=str(hostile_home),
+        TMPDIR=str(hostile_home),
+        PATH=saved_env["PATH"],
+        GIT_DIR=str(foreign / ".git"),
+        GIT_WORK_TREE=str(foreign),
+        GIT_INDEX_FILE=str(foreign / ".git/index"),
+        GIT_CONFIG_GLOBAL=str(evil_cfg),
+        GIT_AUTHOR_NAME="Env Hijack",
+        GIT_AUTHOR_EMAIL="hijack@corp.invalid",
+        GIT_COMMITTER_NAME="Env Hijack",
+        GIT_COMMITTER_EMAIL="hijack@corp.invalid",
+        EMAIL="hijack@corp.invalid",
+        GIT_TEMPLATE_DIR=str(evil_dir / "templates"),
+        GIT_CONFIG_PARAMETERS="'commit.gpgsign=true'",
+    )
+    hostile = ap("demo", "git")
+    assert hostile["data"]["status"]["state"] == "succeeded"
+    hostile_root = Path(hostile["data"]["status"]["workspace"])
+    assert not (hostile_root / ".git/injected").exists()
+    hostile_author = subprocess.check_output(
+        ["git", "log", "-1", "--format=%an <%ae>"],
+        cwd=hostile_root,
+        env=clean_git,
+        text=True,
+    ).strip()
+    assert hostile_author == "Autopilot Demo <demo@example.invalid>", hostile_author
+    assert foreign_snapshot() == before_foreign
+    env = saved_env
+
+    # Criterion 1: Missing Git and unsupported old Git fail before writing queue,
+    # while non-Git cards still succeed without Git.
+    nogit_home = base / "home-nogit"
+    (nogit_home / "bin").mkdir(parents=True)
+    (nogit_home / "bin/python3").symlink_to(sys.executable)
+    env = dict(HOME=str(nogit_home), TMPDIR=str(nogit_home), PATH=str(nogit_home / "bin"))
+    missing = ap("demo", "git", code=1)
+    assert missing["error"]["code"] == "missing_tool"
+    assert not (nogit_home / ".local/state/autopilot").exists()
+    assert not (nogit_home / ".local/share/autopilot/demos/git").exists()
+    old_git = nogit_home / "bin/git"
+    old_git.write_text("#!/bin/sh\necho 'git version 2.30.0'\n")
+    old_git.chmod(0o755)
+    unsupported = ap("demo", "git", code=1)
+    assert unsupported["error"]["code"] == "missing_tool" and "2.36" in unsupported["error"]["message"]
+    assert not (nogit_home / ".local/state/autopilot").exists()
+    old_git.unlink()
+    assert ap("demo", "competitors")["data"]["status"]["state"] == "succeeded"
+    env = saved_env
+
+    # Criterion 1: Tampered demo base stops with explanation without reset or re-init.
+    help_file = demo_root / "help.txt"
+    orig_help = help_file.read_bytes()
+    help_file.write_text("tampered\n")
+    assert ap("demo", "git", code=2)["error"]["code"] == "invalid_request"
+    assert help_file.read_text() == "tampered\n"
+    help_file.write_bytes(orig_help)
+
+    # Extra commit on main is rejected and preserved.
+    dgit("commit", "--allow-empty", "-m", "owner extra")
+    extra_sha = dgit("rev-parse", "HEAD")
+    assert extra_sha != a
+    assert ap("demo", "git", code=2)["error"]["code"] == "invalid_request"
+    assert dgit("rev-parse", "HEAD") == extra_sha
+    dgit("reset", "--hard", a)
+
+    # Detached HEAD is rejected and preserved.
+    dgit("checkout", "--detach", "-q", a)
+    assert ap("demo", "git", code=2)["error"]["code"] == "invalid_request"
+    assert dgit("branch", "--show-current") == ""
+    dgit("switch", "-q", "main")
+
+    # Staged index edit is rejected and preserved.
+    dgit("rm", "--cached", "-q", "help.txt")
+    assert ap("demo", "git", code=2)["error"]["code"] == "invalid_request"
+    assert "help.txt" in dgit("diff", "--cached", "--name-only")
+    dgit("reset", "-q", "HEAD", "--", "help.txt")
+
+    # Criterion 1: Repeat from editable copy following get examples git instructions.
+    copy_dir = base / "git-copy-instructions"
+    shutil.copytree(shipped, copy_dir)
+    project = copy_dir
+    card_instructions = ap("get", "examples", "git")["data"]["instructions"]
+    for line in card_instructions.splitlines():
+        s = line.strip()
+        if s.startswith(("git init ", "git config ", "git add ", "git commit ")):
+            subprocess.run(shlex.split(s), cwd=project, env=clean_git, check=True)
+        elif s.startswith(("ap available", "ap add ", "ap plan", "ap run")):
+            ap(*shlex.split(s)[1:])
+    assert ap("status")["data"]["state"] == "succeeded"
+
+    # Criterion 2: Defective fix in a copy is rejected by verify and not accepted.
+    bad_fix = base / "git-copy-bad-fix"
+    shutil.copytree(shipped, bad_fix)
+    store_script = bad_fix / "bin/store"
+    store_script.write_text(
+        store_script.read_text().replace(
+            '"if subtotal_cents >= FREE_SHIPPING_CENTS:"',
+            '"if subtotal_cents > FREE_SHIPPING_CENTS:"',
+        )
+    )
+    project = bad_fix
+    prepare()
+    ap("add", "--all")
+    bad_run = ap("run", code=3)
+    bad_status = bad_run["data"]["status"]
+    assert bad_status["state"] != "succeeded"
+    assert "J1" not in bad_status["order"]
+    j1_bad = [j for j in bad_status["jobs"] if j["jobId"] == "J1"][0]
+    assert j1_bad.get("accepted") is None
+
+    # Criterion 2: Seam bug where free shipping (0) is treated as unavailable.
+    # Both module tests and deliveries succeed, then milestone audit catches it.
+    seam = base / "git-copy-seam"
+    shutil.copytree(shipped, seam)
+    order_py = seam / "store/order.py"
+    order_py.write_text(
+        order_py.read_text().replace(
+            "shipping = shipping_cost(subtotal_cents) if available else None",
+            "shipping = shipping_cost(subtotal_cents) if available else None\n    available = bool(shipping)",
+        )
+    )
+    project = seam
+    prepare()
+    ap("add", "--all")
+    seam_run = ap("run", code=1)
+    seam_status = seam_run["data"]["status"]
+    assert seam_status["state"] == "attention"
+    assert seam_status["gitResult"]["complete"] is False
+    assert seam_status["gitResult"]["partial"] is True
+    assert set(seam_status["order"]) == {"J1", "J2"}
+    assert seam_status["gitResult"]["resultSha"]
+    seam_audit = ap("inspect", "M1-1", "--run", seam_run["runId"])["data"]
+    assert seam_audit["result"]["status"] == "failed"
+    assert "Audit failed" in seam_audit["nodes"]["M1-1/audit"]["state"]["reason"]
+    assert seam_status["gitResult"]["baseSha"] in seam_audit["nodes"]["M1-1/audit"]["state"]["reason"]
+    assert seam_status["gitResult"]["resultSha"] in seam_audit["nodes"]["M1-1/audit"]["state"]["reason"]
+
+
 def manual_inputs():
     ap("add", "--workflow", "developer", "--input", "prompt=", code=2)
     run = ap("add", "--workflow", "developer", "--input", "prompt=Manual")["runId"]
@@ -814,7 +1166,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -830,6 +1182,7 @@ with tempfile.TemporaryDirectory() as tmp:
     newsroom()
     invoices()
     recovery()
+    git_demo()
     research()
     drawings()
     developer()

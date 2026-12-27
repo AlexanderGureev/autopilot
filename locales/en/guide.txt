@@ -57,6 +57,8 @@ Offline gallery with Python 3. Enter starts a demo, p previews the plan, c saves
   ap demo newsroom
   ap demo invoices
   ap demo recovery
+  ap demo git
+  ap get examples git
   ap get examples recovery
   ap get examples invoices
   ap get examples newsroom

@@ -1,10 +1,12 @@
 use super::screen::{Key, Screen};
-use crate::app::demo::{self, Action, Choice, Command, Example, Gallery, Host, PlanAction, Status};
+use crate::app::demo::{
+    self, Action, AuditResult, Choice, Command, Example, Gallery, Host, PlanAction, Status,
+};
 use crate::app::{Error, Map, runs::Entry, view::RunState};
 use crate::cli::{
     Failure,
     manual::{self, Manual},
-    terminal,
+    observation, terminal,
 };
 use crate::locale::{Locale, tr};
 use crate::message::{Message, msg};
@@ -119,6 +121,17 @@ impl Browser<'_> {
                         .map_or(id, String::as_str),
                 )
             })
+            .chain(status.audits.iter().filter_map(|audit| {
+                let step = audit.progress.as_ref()?;
+                step.attempt_id.as_ref()?;
+                let id = step.node_id.as_deref()?;
+                let steps = &self.cards[example.name].steps;
+                Some(
+                    id.rsplit('/')
+                        .find_map(|name| steps.get(name))
+                        .map_or(id, String::as_str),
+                )
+            }))
             .collect::<Vec<_>>();
         if !steps.is_empty() {
             write!(text, " · {}", steps.join(" + ")).unwrap();
@@ -198,6 +211,7 @@ impl Browser<'_> {
                     .iter()
                     .map(|tool| match tool.as_str() {
                         "python3" => "Python 3",
+                        "git" => "Git",
                         other => other,
                     })
                     .collect::<Vec<_>>()
@@ -404,7 +418,7 @@ impl Browser<'_> {
                     return Ok(());
                 }
                 Key::Char('d') if entry.closed => {
-                    let preview = self.gallery.cleanup_preview(entry)?;
+                    let preview = self.gallery.cleanup_preview(example, entry)?;
                     screen.scroll = 0;
                     loop {
                         match screen.key(
@@ -442,7 +456,9 @@ impl Browser<'_> {
                 text,
                 "\n{}  {}",
                 job.job_id,
-                job.source.as_ref().map_or("", |s| &s.key)
+                job.source
+                    .as_ref()
+                    .map_or(job.workflow.as_str(), |s| s.key.as_str())
             )
             .unwrap();
         }
@@ -530,7 +546,9 @@ impl Browser<'_> {
         let closed = matches!(status.state, RunState::Succeeded | RunState::Cancelled);
         let mut body = String::new();
         let mut files = Vec::new();
-        if closed {
+        let has_git =
+            status.git_result.is_some() || status.jobs.iter().any(|job| job.accepted.is_some());
+        if closed || has_git {
             let steps = &status.counts.steps;
             let repairs = status.counts.repairs.values().sum::<usize>();
             let checked = tr!(
@@ -557,7 +575,11 @@ impl Browser<'_> {
                 .unwrap();
             }
             body.push_str("\n\n");
-            let outputs = self.gallery.outputs(entry, &status)?;
+            let outputs = self.gallery.outputs(example, entry, &status)?;
+            files = outputs.files;
+            if has_git {
+                render_git(l, &mut body, &status, &files, &outputs.audits);
+            }
             for value in outputs.text {
                 writeln!(
                     body,
@@ -566,7 +588,14 @@ impl Browser<'_> {
                 )
                 .unwrap();
             }
-            files = outputs.files;
+            if !closed && !status.attention.is_empty() {
+                for item in &status.attention {
+                    if let Some(node) = item.node_id.as_deref().or(item.job_id.as_deref()) {
+                        let reason = item.reason.as_ref().map(|r| l.text(r)).unwrap_or_default();
+                        writeln!(body, "\n  ! {node}  {reason}").unwrap();
+                    }
+                }
+            }
             if !files.is_empty() {
                 let names = files
                     .iter()
@@ -576,7 +605,7 @@ impl Browser<'_> {
                 write!(body, "\n  {}", tr!(l, "Files   {names}", names)).unwrap();
             }
         } else {
-            body = self.gallery.summary(entry)?;
+            body = self.gallery.summary(example, entry)?;
         }
         let mut hints = String::new();
         if !files.is_empty() {
@@ -718,9 +747,18 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
     };
     let mut sections = Vec::new();
     if let Some(jobs) = plan["queue"]["jobs"].as_array() {
+        let chains = plan["queue"]["chains"].as_object();
         for job in jobs {
             let id = job["jobId"].as_str().ok_or_else(invalid)?;
             let mut label = key(job);
+            if let Some(chain) = chains.and_then(|c| c.get(id)) {
+                let role = if chain.get("candidate").and_then(Value::as_str).is_some() {
+                    tr!(locale, "Series")
+                } else {
+                    tr!(locale, "Independent commit")
+                };
+                write!(label, "   ·   {role}").unwrap();
+            }
             for dep in job["after"].as_array().ok_or_else(invalid)? {
                 let parent = jobs
                     .iter()
@@ -729,6 +767,28 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
                 write!(label, "   ←   {}", key(parent)).unwrap();
             }
             sections.push((format!("{id}/"), label));
+        }
+        if let Some(audits) = plan["queue"]["audits"].as_object() {
+            for (audit_id, audit) in audits {
+                let workflow = audit["workflow"].as_str().unwrap_or("audit");
+                let mut label = format!("{audit_id} ({workflow})");
+                if let Some(group) = audit["group"].as_array() {
+                    let members = group
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|member| {
+                            jobs.iter()
+                                .find(|j| j["jobId"].as_str() == Some(member))
+                                .map_or_else(|| member.to_owned(), key)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" + ");
+                    if !members.is_empty() {
+                        write!(label, "   ←   {members}").unwrap();
+                    }
+                }
+                sections.push((format!("{audit_id}/"), label));
+            }
         }
     } else {
         let mut label = plan["workflow"].as_str().ok_or_else(invalid)?.to_owned();
@@ -739,7 +799,10 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
     }
     for (prefix, label) in sections {
         writeln!(text, "\n  {label}").unwrap();
-        for (name, node) in nodes.iter().filter(|(name, _)| name.starts_with(&prefix)) {
+        for (name, node) in nodes
+            .iter()
+            .filter(|(name, node)| name.starts_with(&prefix) && node["internalTo"].is_null())
+        {
             let uses = node["uses"].as_str().ok_or_else(invalid)?;
             let definition = &plan["definitions"][uses];
             let command = definition["argv"].as_array().map_or_else(
@@ -786,4 +849,136 @@ fn overview(locale: &Locale, plan: &Value) -> Result<String, Error> {
         }
     }
     Ok(text)
+}
+
+fn render_git(
+    locale: &Locale,
+    body: &mut String,
+    status: &Status,
+    files: &[demo::Artifact],
+    audits: &[AuditResult],
+) {
+    let mut push_block = |text: &str| {
+        writeln!(body, "  {}\n", text.trim_end().replace('\n', "\n  ")).unwrap();
+    };
+    if let Some(result) = &status.git_result {
+        let c = &result.comparison;
+        let block = if let Some(sha) = &result.result_sha {
+            let kind = if result.complete {
+                tr!(locale, "Series · complete")
+            } else if result.partial {
+                tr!(locale, "Series · partial result")
+            } else {
+                tr!(locale, "Series · intermediate result")
+            };
+            let mut text = format!(
+                "{kind} · {} · {:.8} → {sha:.8}",
+                c.source_branch, c.base_sha
+            );
+            if let Some(warning) = &result.branch_warning {
+                write!(text, "\n{}", locale.text(warning)).unwrap();
+            } else if result.observed_head.as_deref() == Some(c.base_sha.as_str()) {
+                write!(
+                    text,
+                    "\n{}",
+                    tr!(
+                        locale,
+                        "Source branch {branch} stayed at {base}",
+                        branch = c.branch(),
+                        base = &c.base_sha
+                    )
+                )
+                .unwrap();
+            }
+            write!(
+                text,
+                "\n{}\n{}",
+                observation::stats(locale, c),
+                observation::comparison(locale, c, sha)
+            )
+            .unwrap();
+            if let Some(save) = &result.save {
+                write!(text, "\n{}", observation::save(locale, save)).unwrap();
+            }
+            text
+        } else {
+            tr!(
+                locale,
+                "Series · {branch} · base {base} · nothing accepted yet",
+                branch = &c.source_branch,
+                base = &c.base_sha
+            )
+        };
+        push_block(&block);
+    }
+
+    for job in status
+        .jobs
+        .iter()
+        .filter(|job| job.accepted.as_ref().is_some_and(|v| v.independent))
+    {
+        let accepted = job.accepted.as_ref().unwrap();
+        let mut text = format!("{} ({})", job.job_id, job.workflow);
+        write!(
+            text,
+            "\n{}",
+            observation::candidate(locale, accepted, 8, true)
+        )
+        .unwrap();
+        for file in files.iter().filter(|f| f.job_id == job.job_id) {
+            write!(
+                text,
+                "\n{}",
+                tr!(
+                    locale,
+                    "Patch  {name}  ·  {path}",
+                    name = &file.name,
+                    path = &file.path
+                )
+            )
+            .unwrap();
+        }
+        push_block(&text);
+    }
+
+    let ordered = |job_id: &str| {
+        status
+            .order
+            .iter()
+            .position(|id| id == job_id)
+            .unwrap_or(usize::MAX)
+    };
+    let mut series_jobs: Vec<_> = status
+        .jobs
+        .iter()
+        .filter(|job| job.accepted.as_ref().is_some_and(|v| !v.independent))
+        .collect();
+    series_jobs.sort_by_key(|job| ordered(&job.job_id));
+    for job in series_jobs {
+        let accepted = job.accepted.as_ref().unwrap();
+        let label = match &job.source {
+            Some(source) => format!("{} · {}", job.job_id, source.key),
+            None => job.job_id.clone(),
+        };
+        let text = format!(
+            "{label}\n{}",
+            observation::candidate(locale, accepted, 8, true)
+        );
+        push_block(&text);
+    }
+
+    for audit in audits {
+        let group = audit.group.join(", ");
+        let mut text = tr!(
+            locale,
+            "Audit {id} ({group}) · {state}",
+            id = &audit.job_id,
+            group,
+            state = &audit.state
+        );
+        for message in &audit.messages {
+            write!(text, "\n{message}").unwrap();
+        }
+        push_block(&text);
+    }
 }

@@ -2413,6 +2413,7 @@ pub(super) fn gallery() {
     }
 
     gallery_recovery();
+    gallery_git();
 }
 
 // Only a real PTY and live child process group can verify s -> Esc,
@@ -2826,4 +2827,285 @@ fn gallery_recovery() {
     );
     ru.input.write_all(b"q").unwrap();
     ru.finish(0);
+}
+
+// Criterion 3: real PTY view of the Git demo queue, contributions, audit
+// conclusion, diff hints (with and without --attr-source), preservation and
+// targeted cleanup.
+fn gallery_git() {
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let mut dir = Sandbox::new();
+    let data = dir.home.path().join(".local/share/autopilot/demos");
+    let project = |root: &Path| {
+        let mut builds = fs::read_dir(root.join("git")).unwrap();
+        let path = builds.next().unwrap().unwrap().path();
+        assert!(builds.next().is_none());
+        path
+    };
+    let invoke = |home: &Path, root: &Path, args: &[&str], code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+            .args(args)
+            .arg("--json")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{reply}");
+        reply
+    };
+    let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
+        tty.input.write_all(keys).unwrap();
+        tty.expect(expected)
+    };
+    let git = |root: &Path, args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+
+    let plain = |raw: &str| {
+        let mut out = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                out.push(' ');
+            } else {
+                out.push(c);
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    // Navigate to git, inspect checked plan, start, wait for completion, and
+    // verify comparison hints, audit conclusion, patch viewer and paths in EN and RU.
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
+    let plan = key(&mut tty, b"p", "M1-1 (audit)");
+    assert!(
+        plan.contains("010-r4t3s")
+            && plan.contains("011-r4t3s")
+            && plan.contains("Independent commit"),
+        "{plan}"
+    );
+    let queue = key(&mut tty, b"\r", "Detach");
+    assert!(
+        queue.contains("010-r4t3s")
+            && queue.contains("011-r4t3s")
+            && queue.contains("M1-1")
+            && queue.contains("J3"),
+        "{queue}"
+    );
+    let mut shown = tty.expect("Series · complete");
+
+    let repo = project(&data);
+    let first = invoke(dir.home.path(), &repo, &["status"], 0);
+    let run1 = first["runId"].as_str().unwrap().to_owned();
+    let series_sha = first["data"]["gitResult"]["resultSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let base_sha = first["data"]["gitResult"]["baseSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diff_cmd = first["data"]["gitResult"]["diff"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ind_sha = first["data"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["accepted"]["independent"] == true)
+        .unwrap()["accepted"]["candidateSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Scroll through the finished result in EN and verify every section, patch and paths.
+    while !shown.contains("Audit passed") {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        shown.push_str(&tty.expect("f View files"));
+    }
+    let flat = plain(&shown);
+    assert!(
+        flat.contains(&series_sha)
+            && flat.contains(&base_sha)
+            && flat.contains(&ind_sha)
+            && flat.contains("--attr-source=")
+            && flat.contains(&format!("git branch NAME {series_sha}"))
+            && flat.contains(&format!("git branch NAME {ind_sha}"))
+            && flat.contains("support.patch")
+            && flat.contains("Audit passed"),
+        "{flat}"
+    );
+    // Confirm the shown diff command runs in the demo repository.
+    let diff_args: Vec<&str> = diff_cmd.split_whitespace().skip(1).collect();
+    let diff_out = git(&repo, &diff_args);
+    assert!(diff_out.contains("store/shipping.py") && diff_out.contains("store/stock.py"));
+
+    key(&mut tty, b"f", "help@example.invalid");
+    key(&mut tty, b"\x1b", "f View files");
+    key(&mut tty, b"i", "/artifacts/");
+    key(&mut tty, b"\x1b", "f View files");
+    key(&mut tty, b"w", "Quit");
+    key(&mut tty, b"q", "Live demos");
+
+    // Repeat to create a second run, then inspect clean --dry-run and preserve
+    // both SHAs before targeted cleanup.
+    key(&mut tty, b"\r", "010-r4t3s");
+    key(&mut tty, b"q", "Live demos");
+    until(|| invoke(dir.home.path(), &repo, &["status"], 0)["data"]["state"] == "succeeded");
+    let second = invoke(dir.home.path(), &repo, &["status"], 0);
+    let run2 = second["runId"].as_str().unwrap().to_owned();
+    assert_ne!(run1, run2);
+
+    // Preview cleanup of run1 in gallery and verify both SHAs are listed.
+    key(&mut tty, b"h", &run2);
+    key(&mut tty, b"\x1b[B", &format!("› {run1}"));
+    let mut preview = key(&mut tty, b"d", "Enter Clean");
+    while !plain(&preview).contains(&format!("git branch NAME {ind_sha}")) {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        preview.push_str(&tty.expect("Enter Clean"));
+    }
+    let flat_preview = plain(&preview);
+    assert!(
+        flat_preview.contains(&format!("git branch NAME {series_sha}"))
+            && flat_preview.contains(&format!("git branch NAME {ind_sha}")),
+        "{flat_preview}"
+    );
+    // Save both results in the demo repository before targeted cleanup.
+    git(&repo, &["branch", "saved-series", &series_sha]);
+    git(&repo, &["branch", "saved-support", &ind_sha]);
+    key(&mut tty, b"\r", "Type yes");
+    key(&mut tty, b"yes\n", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Both saved branches remain accessible and sibling run2 stays intact.
+    assert_eq!(git(&repo, &["rev-parse", "saved-series"]), series_sha);
+    assert_eq!(git(&repo, &["rev-parse", "saved-support"]), ind_sha);
+    assert_eq!(
+        invoke(dir.home.path(), &repo, &["history"], 0)["data"]["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        invoke(dir.home.path(), &repo, &["status", "--run", &run2], 0)["data"]["state"],
+        "succeeded"
+    );
+
+    // Check Russian rendering of the git demo result screen.
+    dir.language = Some("ru");
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect(&russian("AUTOPILOT   /   Live demos"));
+    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
+    key(&mut tty, b"h", &run2);
+    let ru_result = key(&mut tty, b"\r", &russian("Series · complete"));
+    let flat_ru = plain(&ru_result);
+    assert!(
+        flat_ru.contains(
+            &russian("Source branch {branch} stayed at {base}")
+                .replace("{branch}", "main")
+                .replace("{base}", &base_sha)
+        ),
+        "{flat_ru}"
+    );
+    key(&mut tty, b"q", "› git");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // With a Git that refuses --attr-source, verify the unavailable reason is
+    // displayed while keeping both SHAs, bounds and save commands.
+    let no_attr = Sandbox::new();
+    let fake_bin = no_attr.root.path().join("no-tools");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_git = fake_bin.join("git");
+    fs::write(
+        &fake_git,
+        r#"#!/bin/sh
+case " $* " in
+  *" --attr-source="*)
+    echo 'unsupported --attr-source' >&2
+    exit 129;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut tty = Terminal::open(&no_attr, &["demo"]);
+    tty.expect("Live demos");
+    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
+    key(&mut tty, b"\r", "010-r4t3s");
+    let mut degraded = tty.expect("Series · complete");
+    let no_attr_repo = project(&no_attr.home.path().join(".local/share/autopilot/demos"));
+    let st = invoke(no_attr.home.path(), &no_attr_repo, &["status"], 0)["data"].take();
+    assert_eq!(st["gitResult"]["diff"], Value::Null);
+    assert!(
+        st["gitResult"]["unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported --attr-source")
+    );
+    let s_sha = st["gitResult"]["resultSha"].as_str().unwrap();
+    let b_sha = st["gitResult"]["baseSha"].as_str().unwrap();
+    let i_sha = st["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["accepted"]["independent"] == true)
+        .unwrap()["accepted"]["candidateSha"]
+        .as_str()
+        .unwrap();
+
+    while !degraded.contains("Audit passed") {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        degraded.push_str(&tty.expect("f View files"));
+    }
+    let flat_degraded = plain(&degraded);
+    assert!(
+        flat_degraded.contains("unsupported --attr-source")
+            && flat_degraded.contains("An external diff needs Git with --attr-source support.")
+            && flat_degraded.contains(b_sha)
+            && flat_degraded.contains(s_sha)
+            && flat_degraded.contains(i_sha)
+            && flat_degraded.contains(&format!("git branch NAME {s_sha}"))
+            && flat_degraded.contains(&format!("git branch NAME {i_sha}"))
+            && flat_degraded.contains("Audit passed"),
+        "{flat_degraded}"
+    );
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
 }

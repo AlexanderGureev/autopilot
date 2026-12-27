@@ -6,8 +6,17 @@ pub(crate) struct Example {
     pub(super) demo: Option<Demo>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Repository {
+    pub branch: &'static str,
+    pub author_name: &'static str,
+    pub author_email: &'static str,
+    pub message: &'static str,
+}
+
 pub(super) struct Demo {
     pub(super) start: Start,
+    pub(super) repository: Option<Repository>,
     pub(super) seconds: u32,
     pub(super) tools: &'static [&'static str],
     pub(super) approval: bool,
@@ -20,6 +29,7 @@ pub(super) enum Start {
 
 pub(super) enum Inputs {
     Files(&'static str),
+    Specs(&'static [(&'static str, &'static str)]),
     Records(&'static str),
 }
 
@@ -27,6 +37,7 @@ pub(super) enum Add {
     Key(&'static str),
     After(&'static str, &'static str),
     Remaining(&'static [&'static str]),
+    Workflow(&'static str),
 }
 
 macro_rules! example {
@@ -59,6 +70,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "ap add 010-json.txt --dry-run",
         demo = Demo {
             start: Start::Queue(Inputs::Files("tasks"), &[Add::Key("010-json.txt")]),
+            repository: None,
             seconds: 13,
             tools: &["python3"],
             approval: false,
@@ -121,6 +133,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "ap add --all --dry-run",
         demo = Demo {
             approval: false,
+            repository: None,
             seconds: 7,
             tools: &["python3"],
             start: Start::Queue(
@@ -144,6 +157,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
         direct,
         demo = Demo {
             start: Start::Direct(&["topic=cli"]),
+            repository: None,
             seconds: 6,
             tools: &["python3"],
             approval: false,
@@ -159,6 +173,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
         direct,
         demo = Demo {
             start: Start::Direct(&[]),
+            repository: None,
             seconds: 8,
             tools: &["python3"],
             approval: true,
@@ -183,6 +198,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
                     "INV-103.txt"
                 ])]
             ),
+            repository: None,
             seconds: 9,
             tools: &["python3"],
             approval: false,
@@ -200,6 +216,7 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "ap add 2.4.txt --dry-run",
         demo = Demo {
             start: Start::Queue(Inputs::Files("changes"), &[Add::Key("2.4.txt")]),
+            repository: None,
             seconds: 10,
             tools: &["python3"],
             approval: true,
@@ -208,6 +225,46 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "workflows/recovery.toml",
         "bin/recovery",
         "changes/2.4.txt",
+    ),
+    example!(
+        "git",
+        "examples/git",
+        "ap add --all --dry-run",
+        demo = Demo {
+            start: Start::Queue(
+                Inputs::Specs(&[
+                    ("010-r4t3s", "spec/actual/010-r4t3s-free-shipping.md"),
+                    ("011-r4t3s", "spec/actual/011-r4t3s-out-of-stock.md"),
+                ]),
+                &[
+                    Add::Remaining(&["010-r4t3s", "011-r4t3s"]),
+                    Add::Workflow("independent"),
+                ]
+            ),
+            repository: Some(Repository {
+                branch: "main",
+                author_name: "Autopilot Demo",
+                author_email: "demo@example.invalid",
+                message: "Initial store project",
+            }),
+            seconds: 10,
+            tools: &["python3", "git"],
+            approval: false,
+        },
+        "autopilot.toml",
+        "workflows/git.toml",
+        "workflows/independent.toml",
+        "workflows/audit.toml",
+        "help.txt",
+        "store/__init__.py",
+        "store/shipping.py",
+        "store/stock.py",
+        "store/order.py",
+        "tests/test_order.py",
+        "spec/actual/010-r4t3s-free-shipping.md",
+        "spec/actual/011-r4t3s-out-of-stock.md",
+        "bin/verify",
+        "bin/store",
     ),
     example!(
         "report",

@@ -309,7 +309,7 @@ pub(super) fn stats(locale: &Locale, c: &Comparison) -> String {
     }
 }
 
-fn comparison(locale: &Locale, c: &Comparison, sha: &str) -> String {
+pub(super) fn comparison(locale: &Locale, c: &Comparison, sha: &str) -> String {
     let command = c.diff.clone().unwrap_or_else(|| {
         tr!(
             locale,
@@ -389,7 +389,7 @@ pub(super) fn candidate(locale: &Locale, v: &Candidate, limit: usize, details: b
     text
 }
 
-fn save(locale: &Locale, command: &str) -> String {
+pub(super) fn save(locale: &Locale, command: &str) -> String {
     tr!(
         locale,
         "Save it before clean, or the result may be lost · {command}",

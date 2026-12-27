@@ -986,6 +986,8 @@ fn examples() {
     assert_eq!(demos["recovery"]["approval"], true);
     assert_eq!(demos["recovery"]["jobs"].as_array().unwrap().len(), 1);
     assert_eq!(demos["recovery"]["jobs"][0]["key"], "2.4.txt");
+    assert_eq!(demos["git"]["tools"], json!(["python3", "git"]));
+    assert_eq!(demos["git"]["jobs"].as_array().unwrap().len(), 3);
     for name in demos.keys() {
         assert!(help.contains(name) && names.contains(&json!(name)));
     }
@@ -997,10 +999,9 @@ fn examples() {
             "invalid_request"
         );
     }
-    assert_eq!(
-        dir.cli(&["demo", "feature"], 1)["error"]["code"],
-        "missing_tool"
-    );
+    for name in ["feature", "git"] {
+        assert_eq!(dir.cli(&["demo", name], 1)["error"]["code"], "missing_tool");
+    }
     assert!(!dir.home.path().join(".local").exists());
     for name in [
         "checks",
@@ -1011,6 +1012,7 @@ fn examples() {
         "documents",
         "competitors",
         "issues",
+        "git",
         "report",
         "implement",
         "publish",
@@ -1091,6 +1093,20 @@ fn examples() {
                 );
                 assert!(plan["execution"].get("retry").is_none());
                 assert!(nodes["J1/publish"].get("retry").is_none());
+                continue;
+            }
+            "git" => {
+                let main = dir.cli(&["get", "workflows", "git"], 0);
+                assert_eq!(main["data"]["direct"], false);
+                let indep = dir.cli(&["get", "workflows", "independent"], 0);
+                assert_eq!(indep["data"]["direct"], false);
+                let audit = dir.cli(&["get", "workflows", "audit"], 0);
+                assert!(
+                    audit["data"]["assignment"]
+                        .as_str()
+                        .unwrap()
+                        .contains("milestones")
+                );
                 continue;
             }
             "research" => research(files),

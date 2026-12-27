@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Run base tests and all present regression tests without writing bytecode."""
+import sys
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root))
+
+suite = unittest.defaultTestLoader.discover(
+    start_dir=str(root / "tests"),
+    pattern="test_*.py",
+)
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+if result.testsRun == 0 or not result.wasSuccessful():
+    sys.exit(1)

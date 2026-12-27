@@ -2,7 +2,7 @@
 mod catalog;
 mod files;
 use catalog::{Add, Inputs, Start};
-pub(crate) use catalog::{EXAMPLES, Example};
+pub(crate) use catalog::{EXAMPLES, Example, Repository};
 
 use super::{
     Build, Error, materials,
@@ -15,11 +15,17 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+const GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
+
 impl Add {
     fn keys(&self) -> &[&str] {
         match self {
             Self::Key(key) | Self::After(key, _) => std::slice::from_ref(key),
             Self::Remaining(keys) => keys,
+            Self::Workflow(_) => &[],
         }
     }
 
@@ -36,6 +42,7 @@ impl Add {
                 vec!["add", key, "--after", id]
             }
             Self::Remaining(_) => vec!["add", "--all"],
+            Self::Workflow(workflow) => vec!["add", "--workflow", workflow],
         })
     }
 }
@@ -66,12 +73,45 @@ impl Example {
             .unwrap_or_else(|| self.requirements().command(self.name, "plan"))
     }
 
+    pub(super) fn repository(&self) -> Option<Repository> {
+        self.demo.as_ref().and_then(|d| d.repository)
+    }
+
+    pub(super) fn env(&self) -> &'static [(&'static str, &'static str)] {
+        if self.repository().is_some() {
+            GIT_ENV
+        } else {
+            &[]
+        }
+    }
+
     // In a fresh copy the queue assigns J1, J2, ... . A live import uses
     // the IDs returned by add, even for the very first dependency.
     pub fn commands(&self) -> Option<String> {
         let demo = self.demo.as_ref()?;
         let mut lines = Vec::new();
+        if let Some(repo) = &demo.repository {
+            lines.push(format!("git init -b {}", repo.branch));
+            lines.push(format!(
+                "git config user.name {}",
+                shlex::try_quote(repo.author_name).expect("author name")
+            ));
+            lines.push(format!(
+                "git config user.email {}",
+                shlex::try_quote(repo.author_email).expect("author email")
+            ));
+            lines.push("git add .".into());
+            lines.push(format!(
+                "git commit -m {}",
+                shlex::try_quote(repo.message).expect("commit message")
+            ));
+        }
         if let Start::Queue(_, adds) = demo.start {
+            if demo.repository.is_some() && adds.iter().any(|add| !matches!(add, Add::Workflow(_)))
+            {
+                lines.push("ap available".into());
+                lines.push("ap add --all --dry-run".into());
+            }
             let mut jobs = Vec::new();
             for add in adds {
                 let ids: Vec<_> = jobs
@@ -82,8 +122,13 @@ impl Example {
                     "ap {}",
                     add.args(&ids).expect("catalog order").join(" ")
                 ));
-                for &key in add.keys() {
-                    jobs.push((key, format!("J{}", jobs.len() + 1)));
+                match add {
+                    Add::Workflow(wf) => jobs.push((wf, format!("J{}", jobs.len() + 1))),
+                    other => {
+                        for &key in other.keys() {
+                            jobs.push((key, format!("J{}", jobs.len() + 1)));
+                        }
+                    }
                 }
             }
         }
@@ -112,11 +157,20 @@ pub(crate) trait Host {
     fn build_id(&self) -> Result<Build, Error>;
     fn catalog_entries(&self) -> Result<Vec<Entry>, Error>;
     fn create(&self, root: &Path, files: &[(&str, &str)]) -> std::io::Result<()>;
+    fn check_git(&self) -> Result<(), Error>;
+    fn init_git(&self, root: &Path, repo: &Repository) -> Result<(), Error>;
+    fn verify_git(
+        &self,
+        root: &Path,
+        repo: &Repository,
+        files: &[(&str, &str)],
+    ) -> Result<(), Error>;
     fn invoke(
         &self,
         root: &Path,
         owner: Option<&Entry>,
         args: &[&str],
+        env: &[(&str, &str)],
         io: Io<'_>,
     ) -> Result<(u8, String), Error>;
 }
@@ -136,6 +190,11 @@ pub(crate) struct Status {
     pub attention: Vec<super::view::Progress>,
 
     pub jobs: Vec<Job>,
+    #[serde(default)]
+    pub audits: Vec<Audit>,
+    #[serde(default)]
+    pub order: Vec<String>,
+    pub git_result: Option<super::delivery::GitResult>,
     #[serde(skip)]
     pub requirements: Requirements,
     revision: Option<usize>,
@@ -152,9 +211,21 @@ pub(crate) struct Counts {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Job {
     pub job_id: String,
+    #[serde(default)]
+    pub workflow: String,
     pub source: Option<Source>,
     pub progress: Option<super::view::Progress>,
+    pub accepted: Option<super::delivery::Candidate>,
     after: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Audit {
+    pub job_id: String,
+    #[serde(default)]
+    pub group: Vec<String>,
+    pub progress: Option<super::view::Progress>,
 }
 
 #[derive(Deserialize)]
@@ -174,12 +245,21 @@ pub(crate) enum Choice<'a> {
 pub(crate) struct Outputs {
     pub text: Vec<Message>,
     pub files: Vec<Artifact>,
+    pub audits: Vec<AuditResult>,
 }
 
 pub(crate) struct Artifact {
+    pub job_id: String,
     pub name: String,
     pub path: String,
     pub contents: Message,
+}
+
+pub(crate) struct AuditResult {
+    pub job_id: String,
+    pub group: Vec<String>,
+    pub state: String,
+    pub messages: Vec<String>,
 }
 
 pub(crate) enum PlanAction {
@@ -196,7 +276,7 @@ pub(crate) enum Action {
         action: PlanAction,
         changed: bool,
     },
-    Incomplete(Entry, Status),
+    Incomplete(Entry, Box<Status>),
     Result(Entry),
     Detached,
     Forwarded(u8),
@@ -271,14 +351,17 @@ impl<'a> Gallery<'a> {
 
     pub fn history(&self, example: &Example) -> Result<Vec<Entry>, Error> {
         let base = directory(example)?;
-        let start = &example.demo.as_ref().expect("selected demo").start;
+        let demo = example.demo.as_ref().expect("selected demo");
         let mut entries = self.host.catalog_entries()?;
         entries.retain(|entry| {
             let a = &entry.address;
             project(&base, &a.build) == Path::new(&a.workspace)
-                && match (start, &a.scope) {
-                    (Start::Queue(..), Scope::Local) => true,
-                    (Start::Direct(_), Scope::Direct(name)) => name == example.name,
+                && match (&demo.start, &demo.repository, &a.scope) {
+                    (Start::Queue(..), Some(repo), Scope::Git(target)) => {
+                        target.branch == format!("refs/heads/{}", repo.branch)
+                    }
+                    (Start::Queue(..), None, Scope::Local) => true,
+                    (Start::Direct(_), None, Scope::Direct(name)) => name == example.name,
                     _ => false,
                 }
         });
@@ -294,10 +377,18 @@ impl<'a> Gallery<'a> {
             .cloned())
     }
 
-    fn json(&self, root: &Path, owner: Option<&Entry>, args: &[&str]) -> Result<Value, Error> {
+    fn json(
+        &self,
+        example: &Example,
+        root: &Path,
+        owner: Option<&Entry>,
+        args: &[&str],
+    ) -> Result<Value, Error> {
         let mut args = args.to_vec();
         args.push("--json");
-        let (code, text) = self.host.invoke(root, owner, &args, Io::Capture)?;
+        let (code, text) = self
+            .host
+            .invoke(root, owner, &args, example.env(), Io::Capture)?;
         let reply: Value = serde_json::from_str(&text).map_err(|_| bad_reply(text.trim()))?;
         if code != 0 {
             return Err(failure(code, &reply));
@@ -310,6 +401,7 @@ impl<'a> Gallery<'a> {
             return Ok(example.requirements());
         }
         let mut help = self.json(
+            example,
             Path::new(&entry.address.workspace),
             Some(entry),
             &["get", "demo"],
@@ -324,6 +416,7 @@ impl<'a> Gallery<'a> {
             return Err(occupied(root));
         }
         let mut reply = self.json(
+            example,
             Path::new(&a.workspace),
             Some(entry),
             &["status", "--run", &a.id],
@@ -337,8 +430,16 @@ impl<'a> Gallery<'a> {
         Ok(status)
     }
 
-    fn text(&self, root: &Path, entry: Option<&Entry>, args: &[&str]) -> Result<String, Error> {
-        let (code, text) = self.host.invoke(root, entry, args, Io::Capture)?;
+    fn text(
+        &self,
+        example: &Example,
+        root: &Path,
+        entry: Option<&Entry>,
+        args: &[&str],
+    ) -> Result<String, Error> {
+        let (code, text) = self
+            .host
+            .invoke(root, entry, args, example.env(), Io::Capture)?;
         if code != 0 {
             return Err(Error::Request(text.into()));
         }
@@ -356,10 +457,15 @@ impl<'a> Gallery<'a> {
         // Validate an existing kit before publishing anything under its
         // data root. On a first local invocation even the binding is new.
         let seen = self.current(example)?;
-        if !matches!(choice, Choice::Plan) && seen.as_ref().is_none_or(|entry| entry.closed) {
-            example
-                .requirements()
-                .check_tools(example.name, &project(&base, &self.build))?;
+        if seen.as_ref().is_none_or(|entry| entry.closed) {
+            if demo.repository.is_some() {
+                self.host.check_git()?;
+            }
+            if !matches!(choice, Choice::Plan) {
+                example
+                    .requirements()
+                    .check_tools(example.name, &project(&base, &self.build))?;
+            }
         }
         super::environment::Kit::resolve()
             .and_then(|kit| kit.bind())
@@ -441,7 +547,7 @@ impl<'a> Gallery<'a> {
         let stale =
             previous.is_some_and(|e| e.address == entry.address && e.version != entry.version);
         if matches!(choice, Choice::Plan) || stale {
-            let text = self.text(root, Some(&entry), &["plan"])?;
+            let text = self.text(example, root, Some(&entry), &["plan"])?;
             if queued && self.current(example)?.as_ref() != Some(&entry) {
                 return Err(changed());
             }
@@ -460,9 +566,12 @@ impl<'a> Gallery<'a> {
             });
         }
         if status.incomplete() {
-            return Ok(Action::Incomplete(entry, status));
+            return Ok(Action::Incomplete(entry, Box::new(status)));
         }
         if seen.is_some_and(|e| !e.closed) {
+            if demo.repository.is_some() {
+                self.host.check_git()?;
+            }
             status.requirements.check_tools(example.name, root)?;
         }
         self.launch(example, root, Some(&entry), choice, lock)
@@ -481,9 +590,13 @@ impl<'a> Gallery<'a> {
         let a = &entry.address;
         let mut args = requirements.args(example.name, "run");
         args.push("--json");
-        let (code, text) =
-            self.host
-                .invoke(Path::new(&a.workspace), Some(entry), &args, Io::SavedReport)?;
+        let (code, text) = self.host.invoke(
+            Path::new(&a.workspace),
+            Some(entry),
+            &args,
+            example.env(),
+            Io::SavedReport,
+        )?;
         let reply: Value = serde_json::from_str(&text).map_err(|_| bad_reply(text.trim()))?;
         // A waiting or failed run also returns a report with a nonzero code.
         if reply.get("error").is_some() {
@@ -509,8 +622,8 @@ impl<'a> Gallery<'a> {
             PlanAction::Start
         };
         let args = requirements.args(example.name, "plan");
-        let mut reply = self.json(root, owner, &args)?;
-        let text = self.text(root, owner, &args)?;
+        let mut reply = self.json(example, root, owner, &args)?;
+        let text = self.text(example, root, owner, &args)?;
         Ok(Action::Plan {
             entry: previous,
             text,
@@ -562,7 +675,9 @@ impl<'a> Gallery<'a> {
         } else {
             None
         };
-        let (code, _) = self.host.invoke(root, owner, &args, Io::Start(observe))?;
+        let (code, _) = self
+            .host
+            .invoke(root, owner, &args, example.env(), Io::Start(observe))?;
         if matches!(choice, Choice::Batch { .. }) {
             return Ok(Action::Forwarded(code));
         }
@@ -603,6 +718,9 @@ impl<'a> Gallery<'a> {
         let args = match action {
             Command::Watch => vec!["watch", "--run", id],
             Command::Resume => {
+                if example.repository().is_some() {
+                    self.host.check_git()?;
+                }
                 self.requirements(example, entry)?
                     .check_tools(example.name, root)?;
                 vec!["resume", "--run", id]
@@ -610,20 +728,24 @@ impl<'a> Gallery<'a> {
             Command::Cancel => vec!["cancel", "--run", id],
             Command::Clean => vec!["clean", "--run", id],
         };
-        let (code, _) = self.host.invoke(root, Some(entry), &args, Io::Terminal)?;
+        let (code, _) = self
+            .host
+            .invoke(root, Some(entry), &args, example.env(), Io::Terminal)?;
         Ok(code)
     }
 
-    pub fn summary(&self, entry: &Entry) -> Result<String, Error> {
+    pub fn summary(&self, example: &Example, entry: &Entry) -> Result<String, Error> {
         self.text(
+            example,
             Path::new(&entry.address.workspace),
             Some(entry),
             &["status", "--run", &entry.address.id],
         )
     }
 
-    pub fn cleanup_preview(&self, entry: &Entry) -> Result<String, Error> {
+    pub fn cleanup_preview(&self, example: &Example, entry: &Entry) -> Result<String, Error> {
         self.text(
+            example,
             Path::new(&entry.address.workspace),
             Some(entry),
             &["clean", "--run", &entry.address.id, "--dry-run"],
@@ -646,8 +768,12 @@ pub(crate) struct Requirements {
 
 #[derive(Serialize, Deserialize)]
 struct Expected {
-    key: String,
-    revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workflow: Option<String>,
     after: Option<String>,
 }
 
@@ -663,6 +789,17 @@ impl Example {
                 .filter_map(|(path, body)| {
                     let (folder, key) = path.rsplit_once('/')?;
                     (folder == *dir).then(|| (key.to_owned(), digest(body.as_bytes())))
+                })
+                .collect(),
+            Inputs::Specs(specs) => specs
+                .iter()
+                .map(|(key, path)| {
+                    let (_, body) = self
+                        .files
+                        .iter()
+                        .find(|(name, _)| name == path)
+                        .expect("embedded spec");
+                    ((*key).to_owned(), digest(body.as_bytes()))
                 })
                 .collect(),
             Inputs::Records(path) => {
@@ -701,19 +838,31 @@ impl Example {
             Start::Queue(ref inputs, adds) => {
                 let originals = self.revisions(inputs);
                 let revisions = &originals;
-                requirements.jobs = adds
-                    .iter()
-                    .flat_map(|add| {
-                        add.keys().iter().map(move |&key| Expected {
-                            key: key.into(),
-                            revision: revisions[key].clone(),
-                            after: match add {
-                                Add::After(_, parent) => Some((*parent).into()),
-                                _ => None,
-                            },
-                        })
-                    })
-                    .collect();
+                let mut jobs = Vec::new();
+                for add in adds {
+                    match add {
+                        Add::Workflow(wf) => jobs.push(Expected {
+                            key: None,
+                            revision: None,
+                            workflow: Some((*wf).into()),
+                            after: None,
+                        }),
+                        other => {
+                            for &key in other.keys() {
+                                jobs.push(Expected {
+                                    key: Some(key.into()),
+                                    revision: Some(revisions[key].clone()),
+                                    workflow: None,
+                                    after: match add {
+                                        Add::After(_, parent) => Some((*parent).into()),
+                                        _ => None,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+                requirements.jobs = jobs;
             }
         }
         requirements
@@ -747,11 +896,17 @@ impl Requirements {
         let has_key = |job: &Job, key: &str| job.source.as_ref().is_some_and(|s| s.key == key);
         self.jobs.len() == jobs.len()
             && self.jobs.iter().zip(jobs).all(|(expected, job)| {
-                has_key(job, &expected.key)
-                    && job
-                        .source
-                        .as_ref()
-                        .is_some_and(|s| s.revision == expected.revision)
+                let matches_item = match (&expected.key, &expected.revision, &expected.workflow) {
+                    (Some(key), Some(revision), None) => {
+                        has_key(job, key)
+                            && job.source.as_ref().is_some_and(|s| s.revision == *revision)
+                    }
+                    (None, None, Some(workflow)) => {
+                        job.source.is_none() && job.workflow == *workflow
+                    }
+                    _ => false,
+                };
+                matches_item
                     && match &expected.after {
                         Some(key) => jobs.iter().any(|parent| {
                             has_key(parent, key)

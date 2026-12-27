@@ -1,0 +1,47 @@
+version = 2
+
+[execution]
+queueWorkspace = "git"
+maxParallel = 2
+
+[sources.specs]
+adapter = "specs"
+directory = "spec/actual"
+workflow = "git"
+inputs.spec = { from = "path" }
+
+[git]
+verify = ["./bin/verify"]
+
+[[milestones]]
+every = 2
+workflow = "audit"
+
+[operations."store.author@1"]
+kind = "external"
+description = "Reproduce one store bug, fix its module, add its regression test and archive the spec"
+argv = ["./bin/store", "author"]
+inputs.spec = { type = "string" }
+
+[operations."store.ship@1"]
+kind = "workflow"
+workflow = "git-delivery"
+
+[operations."store.support@1"]
+kind = "external"
+description = "Replace the outdated support address in help.txt for the released version"
+argv = ["./bin/store", "support"]
+
+[operations."store.export@1"]
+kind = "external"
+description = "Export support.patch for the accepted independent commit"
+argv = ["./bin/store", "export"]
+inputs.commit = { type = "string" }
+outputs.patch = { type = "string", format = "artifact" }
+
+[operations."store.audit@1"]
+kind = "external"
+description = "Check both archived spec pairs and the end-to-end store scenario on the combined commit"
+argv = ["./bin/store", "audit"]
+inputs.base = { type = "string" }
+inputs.commit = { type = "string" }

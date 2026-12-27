@@ -25,6 +25,7 @@ pub(crate) fn client(
     root: &Path,
     args: &[&str],
     transfer: Option<&Entry>,
+    extra_env: &[(&str, &str)],
 ) -> io::Result<Command> {
     let mut cmd = if let Some(entry) = transfer {
         let mut cmd = selected(path, Destination::Saved(entry.clone()), None)?;
@@ -42,6 +43,7 @@ pub(crate) fn client(
             cmd.env(name, value);
         }
     }
+    cmd.envs(extra_env.iter().copied());
     Ok(cmd)
 }
 

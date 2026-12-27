@@ -47,18 +47,49 @@ fn command(dir: &Path) -> Command {
     cmd
 }
 
+fn isolated_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.process_group(0)
+        .current_dir(dir)
+        .env_clear()
+        .envs(crate::app::environment::inherited())
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AUTOPILOT_ROLE", "executor")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.excludesfile=/dev/null",
+            "-c",
+            "core.attributesfile=/dev/null",
+        ]);
+    cmd
+}
+
+fn run_git(mut cmd: Command, args: &[&str]) -> Result<Output, Error> {
+    cmd.args(args).output().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => Error::MissingTool(
+            msg!("Git is unavailable. Check PATH and the execute permission"),
+        ),
+        _ => Error::Git(format!("git {args:?}: {e}").into()),
+    })
+}
+
 fn invoke(dir: &Path, args: &[&str]) -> Result<Output, Error> {
-    command(dir)
-        .args(args)
-        .output()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
-                Error::MissingTool(msg!(
-                    "Git is unavailable. Check PATH and the execute permission"
-                ))
-            }
-            _ => Error::Git(format!("git {args:?}: {e}").into()),
-        })
+    run_git(command(dir), args)
+}
+
+fn invoke_isolated(dir: &Path, args: &[&str]) -> Result<Output, Error> {
+    run_git(isolated_command(dir), args)
 }
 
 fn checked_bytes(out: Output, args: &[&str]) -> Result<Vec<u8>, Message> {
@@ -87,6 +118,13 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
         .to_string())
 }
 
+fn git_isolated(dir: &Path, args: &[&str]) -> Result<String, Error> {
+    Ok(check(invoke_isolated(dir, args)?, args)
+        .map_err(Error::Git)?
+        .trim_end_matches('\n')
+        .to_string())
+}
+
 // Older versions refuse "worktree list -z" and would stop a run halfway.
 fn supported(version: &str) -> Result<(), Error> {
     const LEAST: (u32, u32) = (2, 36);
@@ -101,6 +139,222 @@ fn supported(version: &str) -> Result<(), Error> {
             minor = LEAST.1,
             number
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_supported() -> Result<(), Error> {
+    supported(&git_isolated(Path::new("/"), &["version"])?)
+}
+
+pub(crate) fn init_repository(
+    root: &Path,
+    branch: &str,
+    author: (&str, &str),
+    message: &str,
+) -> Result<(), Error> {
+    check_supported()?;
+    if root.join(".git").symlink_metadata().is_ok() {
+        return Err(Error::Request(msg!(
+            "A Git repository already exists in {path}.",
+            path = root.display()
+        )));
+    }
+
+    git_isolated(root, &["init", "--quiet", "--template=", "-b", branch])?;
+    for (key, value) in [
+        ("user.name", author.0),
+        ("user.email", author.1),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.autocrlf", "false"),
+        ("core.eol", "lf"),
+        ("core.excludesfile", "/dev/null"),
+        ("core.attributesfile", "/dev/null"),
+        ("core.fsmonitor", "false"),
+    ] {
+        git_isolated(root, &["config", "--local", key, value])?;
+    }
+    git_isolated(root, &["add", "-A", "--", "."])?;
+    git_isolated(
+        root,
+        &[
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_repository(
+    root: &Path,
+    branch: &str,
+    author: (&str, &str),
+    files: &[(&str, &str)],
+) -> Result<(), Error> {
+    use std::io::{BufRead, Seek, Write};
+
+    check_supported()?;
+    let mismatch = |detail: &str| {
+        Error::Request(msg!(
+            "Keep your files in {path} safe. The Git repository on branch {branch} does not match the original base ({detail}). Restore or remove it before repeating.",
+            path = root.display(),
+            branch,
+            detail
+        ))
+    };
+
+    if !root
+        .join(".git")
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(mismatch("missing .git directory"));
+    }
+
+    let canon = fs::canonicalize(root).map_err(Error::io)?;
+    let Some(canon_str) = canon.to_str() else {
+        return Err(Error::Request("expected UTF-8 workspace".into()));
+    };
+    let expected_git = canon.join(".git");
+    let Some(expected_git) = expected_git.to_str() else {
+        return Err(Error::Request("expected UTF-8 workspace".into()));
+    };
+
+    let top =
+        git_isolated(root, &["rev-parse", "--show-toplevel"]).map_err(|_| mismatch("root"))?;
+    let common = git_isolated(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_err(|_| mismatch("common dir"))?;
+    if top != canon_str || common != expected_git {
+        return Err(mismatch("repository root"));
+    }
+
+    let expected_ref = format!("refs/heads/{branch}");
+    let current = git_isolated(root, &["symbolic-ref", "-q", "HEAD"])
+        .map_err(|_| mismatch("detached HEAD or branch"))?;
+    if current != expected_ref {
+        return Err(mismatch("branch"));
+    }
+
+    let head_sha = git_isolated(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{expected_ref}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| mismatch("HEAD commit"))?;
+    let parents = git_isolated(root, &["rev-list", "--parents", "--max-count=1", &head_sha])
+        .map_err(|_| mismatch("commit history"))?;
+    if parents != head_sha {
+        return Err(mismatch("extra commits"));
+    }
+
+    let name = git_isolated(root, &["config", "--local", "--get", "user.name"])
+        .map_err(|_| mismatch("local user.name"))?;
+    let email = git_isolated(root, &["config", "--local", "--get", "user.email"])
+        .map_err(|_| mismatch("local user.email"))?;
+    if name != author.0 || email != author.1 {
+        return Err(mismatch("local author identity"));
+    }
+    for var in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+        git_isolated(root, &["var", var]).map_err(|_| mismatch("author identity"))?;
+    }
+
+    let staged = git_isolated(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--ita-visible-in-index",
+            "--ignore-submodules=none",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            &head_sha,
+            "--",
+        ],
+    )
+    .map_err(|_| mismatch("index"))?;
+    if !staged.is_empty() {
+        return Err(mismatch("staged changes"));
+    }
+
+    let listing_args = ["--literal-pathspecs", "ls-tree", "-r", "-z", &head_sha];
+    let listing = checked_bytes(invoke_isolated(root, &listing_args)?, &listing_args)
+        .map_err(|_| mismatch("base tree"))?;
+    let mut selected = Vec::new();
+    for entry in entries(&listing) {
+        if matches!(entry, std::borrow::Cow::Owned(_)) {
+            return Err(mismatch("base tree"));
+        }
+        let Some((meta, path)) = entry.split_once('\t') else {
+            return Err(mismatch("base tree"));
+        };
+        let Some((_, body)) = files.iter().find(|(expected, _)| *expected == path) else {
+            return Err(mismatch("base files"));
+        };
+        let expected_mode = if crate::app::materials::file_mode(body) & 0o100 != 0 {
+            "100755 blob "
+        } else {
+            "100644 blob "
+        };
+        let Some(blob) = meta.strip_prefix(expected_mode) else {
+            return Err(mismatch("base file modes"));
+        };
+        selected.push((blob.to_owned(), *body));
+    }
+    if selected.len() != files.len() {
+        return Err(mismatch("base file count"));
+    }
+
+    let mut input = tempfile::tempfile().map_err(Error::io)?;
+    for (blob, _) in &selected {
+        writeln!(input, "{blob}").map_err(Error::io)?;
+    }
+    input.rewind().map_err(Error::io)?;
+    let output = isolated_command(root)
+        .args(["cat-file", "--batch"])
+        .stdin(input)
+        .output()
+        .map_err(Error::io)?;
+    if !output.status.success() {
+        return Err(mismatch("base objects"));
+    }
+    let mut data = output.stdout.as_slice();
+    for (blob, body) in selected {
+        let mut header = String::new();
+        data.read_line(&mut header).map_err(Error::io)?;
+        let Some(len) = header
+            .trim_end()
+            .strip_prefix(&format!("{blob} blob "))
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return Err(mismatch("base objects"));
+        };
+        let Some((bytes, rest)) = data.split_at_checked(len) else {
+            return Err(mismatch("base objects"));
+        };
+        let Some(rest) = rest.strip_prefix(b"\n") else {
+            return Err(mismatch("base objects"));
+        };
+        data = rest;
+        if bytes != body.as_bytes() {
+            return Err(mismatch("base file contents"));
+        }
+    }
+    if !data.is_empty() {
+        return Err(mismatch("base objects"));
     }
     Ok(())
 }
