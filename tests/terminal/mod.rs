@@ -2401,7 +2401,20 @@ pub(super) fn gallery() {
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect("Live demos");
     key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› newsroom");
-    key(&mut tty, b"p", "conflict with active run");
+    // The workspace path and build name can push any word onto the next row.
+    let conflict = format!(
+        "conflict with active run {}",
+        manual["runId"].as_str().unwrap()
+    );
+    tty.input.write_all(b"p").unwrap();
+    tty.expect_matching(&conflict, |seen| {
+        seen.split("\x1b[")
+            .filter_map(|part| part.split_once(|c: char| c.is_ascii_alphabetic()))
+            .flat_map(|(_, text)| text.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains(&conflict)
+    });
     key(&mut tty, b"q", "Live demos");
     tty.input.write_all(b"q").unwrap();
     tty.finish(0);
