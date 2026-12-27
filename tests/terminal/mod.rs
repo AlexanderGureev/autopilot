@@ -1726,6 +1726,15 @@ if(!exists $req->{answer}){
         "--json",
     ]);
     assert!(!external.contains("blocked") && !external.contains("Continue?"));
+
+    // The first turn must contribute at least one displayed second to the total.
+    until(|| {
+        let status = dir.cli(&["status", "--run", run_id], 0);
+        status["data"]["executors"][0]["durationMs"]
+            .as_u64()
+            .unwrap()
+            >= 1000
+    });
     dir.write("answer", "");
     watch.expect("Continue?");
     watch.input.write_all(b"[?\r[]Gjk\r").unwrap();
@@ -1735,6 +1744,20 @@ if(!exists $req->{answer}){
     let seen = first_turn.wait(0);
     assert!(seen.contains("external-live") && !seen.contains("external-retry"));
     assert!(retry.contains("attempt 2 of 2") && !retry.contains("hidden-json-value"));
+
+    watch.input.write_all(b"\x1b").unwrap();
+    let graph = watch.expect("Open");
+    let (before, total) = graph.split_once("total ").expect("missing step total");
+    let attempt = before.rsplit_once("external").unwrap().1;
+    fn clock(s: &str) -> &str {
+        s.split(|c: char| !c.is_ascii_digit() && c != ':')
+            .find(|v| v.contains(':'))
+            .unwrap()
+    }
+    assert!(clock(attempt) < clock(total), "{graph}");
+
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("external-retry");
     watch.input.write_all(b"[k").unwrap();
     let previous = watch.expect("external-live");
     assert!(previous.contains("attempt 1 of 2") && !previous.contains("external-retry"));

@@ -13,8 +13,6 @@ use super::voice::headline;
 use crate::app::steps::Source;
 use crate::app::{Map, Session, Status, WaitKind, WaitReason};
 
-const GAP: usize = 3;
-
 // The wall time of each task from its first step, frozen once it is done.
 pub(super) fn spans(s: &Session, now: u64) -> Map<(u64, u64)> {
     let mut spans = Map::<(u64, u64)>::new();
@@ -310,14 +308,24 @@ impl Frame<'_> {
         }
 
         let active = self.active(graph);
-        let names: Vec<_> = active
+        let rows: Vec<_> = active
             .iter()
-            .map(|id| label(self.locale, self.s, id, Some(&graph.id)))
+            .map(|&id| {
+                let name = label(self.locale, self.s, id, Some(&graph.id));
+                (id, name, self.row_clock(id))
+            })
             .collect();
-        let width = names.iter().map(|n| n.width()).max().unwrap_or_default();
-        let times: Vec<_> = active.iter().map(|id| self.time(id)).collect();
-        let clock = times.iter().map(|t| t.width()).max().unwrap_or_default();
-        for (&id, name) in active.iter().zip(&names).take(height.saturating_sub(2)) {
+        let width = rows
+            .iter()
+            .map(|(_, n, _)| n.width())
+            .max()
+            .unwrap_or_default();
+        let clock = rows
+            .iter()
+            .map(|(_, _, t)| t.main.width())
+            .max()
+            .unwrap_or_default();
+        for (id, name, time) in rows.into_iter().take(height.saturating_sub(2)) {
             let mut line = c.line();
             line.spaces(2);
             let who = actor(self.locale, self.s, id, false);
@@ -325,9 +333,9 @@ impl Frame<'_> {
                 Some(mark) => mark.put(&mut line, Some(self.tick), false),
                 None => line.column(SLOT, ORANGE, spinner(self.tick)),
             }
-            line.column(width.min(24), PLAIN, name);
+            line.column(width.min(24), PLAIN, &name);
             line.spaces(GAP);
-            line.column(clock, MUTED, &self.time(id));
+            time.put(&mut line, clock, MUTED, 0);
             line.spaces(GAP);
             let words = self.voices.latest(id).or_else(|| {
                 let step = &self.s.plan.definitions[&self.s.plan.nodes[id].uses];

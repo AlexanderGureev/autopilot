@@ -301,8 +301,6 @@ impl Size {
     }
 }
 
-const GAP: usize = 3;
-
 struct Columns {
     rails: usize,
     name: usize,
@@ -326,7 +324,7 @@ impl Columns {
             }
             name = name.max(used);
             actors = actors.max(actor(frame.locale, s, &row.id, false).width());
-            time = time.max(frame.time(&row.id).width());
+            time = time.max(frame.row_clock(&row.id).main.width());
         }
 
         let mut columns = Self {
@@ -420,23 +418,32 @@ impl Columns {
                 }
             });
         }
-        if self.time > 0 {
-            line.spaces(GAP);
-            line.column(self.time, if busy { PLAIN } else { MUTED }, &frame.time(id));
-        }
 
         // The icons tell the routine states. Words are for what needs a person.
         let repairs = frame.status.counts.repairs.get(id).copied();
-        line.spaces(GAP);
-        if matches!(tone, GOLD | RED) {
-            line.put(tone, &status);
+        let note = if matches!(tone, GOLD | RED) {
+            Some((tone, status))
         } else if let Some(n) = repairs.filter(|n| *n > 0) {
-            line.put(MUTED, &tr!(frame.locale, "repair {n}", n));
+            Some((MUTED, tr!(frame.locale, "repair {n}", n)))
         } else if let Some(group) = &s.plan.nodes[id].foreach
             && let Some(members) = &group.members
         {
             let counts = s.member_counts(members);
-            line.put(MUTED, &format!("{}/{}", counts.ready(), counts.total));
+            Some((MUTED, format!("{}/{}", counts.ready(), counts.total)))
+        } else {
+            None
+        };
+        if self.time > 0 {
+            line.spaces(GAP);
+            let reserve = note.as_ref().map_or(0, |(_, text)| GAP + text.width());
+            let style = if busy { PLAIN } else { MUTED };
+            frame
+                .row_clock(id)
+                .put(&mut line, self.time, style, reserve);
+        }
+        if let Some((style, text)) = note {
+            line.spaces(GAP);
+            line.put(style, &text);
         }
         line.finish()
     }

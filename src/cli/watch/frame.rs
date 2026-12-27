@@ -10,6 +10,7 @@ use crate::app::{Map, Operation, Session, Status, Turn};
 use crate::cli::command_line;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(super) const GAP: usize = 3;
 
 pub(super) fn spinner(tick: usize) -> &'static str {
     SPINNER[tick % SPINNER.len()]
@@ -238,6 +239,23 @@ pub(super) struct Frame<'a> {
     pub(super) voices: &'a Voices,
 }
 
+pub(super) struct StepClock {
+    pub main: String,
+    total: Option<String>,
+}
+
+impl StepClock {
+    pub fn put(&self, line: &mut Line, width: usize, style: &str, reserve: usize) {
+        line.column(width, style, &self.main);
+        if let Some(total) = &self.total
+            && GAP + total.width() + reserve <= line.left
+        {
+            line.spaces(GAP);
+            line.put(MUTED, total);
+        }
+    }
+}
+
 impl Frame<'_> {
     pub(super) fn kind(&self) -> Kind {
         self.status.progress.kind
@@ -256,5 +274,19 @@ impl Frame<'_> {
             .get(id)
             .filter(|ms| running || **ms >= 1000)
             .map_or(String::new(), |ms| elapsed(*ms))
+    }
+
+    pub(super) fn row_clock(&self, id: &str) -> StepClock {
+        if let Some(prior) = self.s.active_before_attempt(id) {
+            let total = self.durations.get(id).copied().unwrap_or_default();
+            return StepClock {
+                main: elapsed(total - prior),
+                total: Some(tr!(self.locale, "total {time}", time = elapsed(total))),
+            };
+        }
+        StepClock {
+            main: self.time(id),
+            total: None,
+        }
     }
 }

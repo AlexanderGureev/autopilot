@@ -301,6 +301,7 @@ pub(crate) struct Session {
     pub history: Vec<Record>,
     questions: Map<Vec<Question>>,
     active_ms: Map<u64>,
+    active_before_attempt: Map<u64>,
     busy_ms: u64,
     pub receipts: Map<Delivery>,
 }
@@ -316,6 +317,7 @@ impl Session {
             history: Vec::new(),
             questions: Map::new(),
             active_ms: Map::new(),
+            active_before_attempt: Map::new(),
             busy_ms: 0,
             receipts: Map::new(),
         }
@@ -391,6 +393,10 @@ impl Session {
         durations
     }
 
+    pub(crate) fn active_before_attempt(&self, node: &str) -> Option<u64> {
+        self.active_before_attempt.get(node).copied()
+    }
+
     fn commit(
         &mut self,
         time: u64,
@@ -420,6 +426,17 @@ impl Session {
             state: &state,
         })?;
         let committed = Instant::now();
+
+        // A new phase can replace a running attempt in the same record.
+        // Use the step's active clock so pauses and pending admission count for neither.
+        for (id, status) in &record.changes {
+            if matches!(status, Status::Running { .. }) && self.state.latest(id).is_some() {
+                self.active_before_attempt
+                    .insert(id.clone(), durations.get(id).copied().unwrap_or_default());
+            } else {
+                self.active_before_attempt.remove(id);
+            }
+        }
 
         self.active_ms = durations;
         self.busy_ms = busy_ms;

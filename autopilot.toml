@@ -28,6 +28,9 @@ effort = "xhigh"
 instruction = """
 Resolve merge conflicts and integration check failures in request.workspace.
 Preserve the intent of both changes and keep all required checks in place.
+Prefer focused checks of the affected behavior. Run ./tools/check yourself
+if you need the full suite to diagnose a problem or verify a fix.
+Autopilot runs the required ./tools/check on the resulting merge commit via ./tools/verify.
 Leave the index and HEAD unchanged. Ask the owner if the changes require a decision.
 """
 

@@ -957,6 +957,7 @@
 "of {total} jobs" = ["из {total} задачи", "из {total} задач", "из {total} задач"]
 "of {total} steps" = ["из {total} шага", "из {total} шагов", "из {total} шагов"]
 "repair {n}" = "доработка {n}"
+"total {time}" = "всего {time}"
 "…  {n} more  ·  details in" = "…  ещё {n}  ·  подробнее"
 "The graph has no steps yet" = "В графе пока нет шагов"
 "Steps inside: {n}" = "Шагов внутри: {n}"
