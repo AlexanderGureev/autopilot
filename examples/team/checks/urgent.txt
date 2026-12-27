@@ -1,0 +1,5 @@
+Scenario: urgent
+Build: 42
+Subject: Check double-tap payment fix so two taps create one order in the local model.
+Order: order-42
+Taps: 2

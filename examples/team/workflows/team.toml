@@ -1,0 +1,14 @@
+version = 1
+description = "Run one store check on the shared training phone"
+inputs = ["name", "task"]
+
+[[nodes]]
+id = "check"
+uses = "phone@1"
+resources = ["phone"]
+inputs.name = { from = "input.name" }
+inputs.task = { from = "input.task" }
+
+[outputs]
+report = { from = "check.report" }
+result = { from = "check.result" }

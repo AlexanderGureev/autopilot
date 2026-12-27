@@ -50,7 +50,7 @@ def unpack(name):
                PATH=f"{home}/bin:{Path(sys.executable).parent}:/usr/bin:/bin")
     if name == "empty":
         return
-    if not installed_home and name in {"competitors", "newsroom", "invoices", "recovery"}:
+    if not installed_home and name in {"competitors", "newsroom", "invoices", "recovery", "team"}:
         (home / "bin/python3").symlink_to(sys.executable)
         env["PATH"] = str(home / "bin")
     card = ap("get", "examples", name)["data"]
@@ -1195,6 +1195,156 @@ def git_demo():
     assert seam_status["gitResult"]["resultSha"] in seam_audit["nodes"]["M1-1/audit"]["state"]["reason"]
 
 
+def team():
+    global project
+    unpack("team")
+    shipped = project
+    if installed_home:
+        return
+
+    def timeline_spans(run_id):
+        raw = call(cli, "events", "--run", run_id, "--timeline", "--json").decode()
+        records = [json.loads(line)["data"] for line in raw.splitlines() if line.strip()]
+        starts, ends = {}, {}
+        for rec in records:
+            cursor = rec.get("cursor")
+            if cursor is None:
+                continue
+            for act in rec.get("actions", []):
+                if act.get("type") == "start":
+                    starts[act["nodeId"]] = cursor
+            ev = rec.get("event", {})
+            if ev.get("type") == "finished":
+                node = ev["attemptId"].split(":")[1]
+                ends[node] = cursor
+        return starts, ends
+
+    # Card instructions must reproduce the exact 3 initial add commands.
+    instructions = ap("get", "examples", "team")["data"]["instructions"]
+    commands = [
+        shlex.split(line)[1:]
+        for line in instructions.splitlines()
+        if line.strip().startswith("ap add ")
+    ]
+    assert commands[:3] == [
+        ["add", "start.txt", "--workflow", "start"],
+        ["add", "login.txt", "cart.txt", "--after", "J1"],
+        ["add", "manual.txt", "--workflow", "manual", "--after", "J1"],
+    ], commands
+    assert "ap resume --run ID" in instructions and "ap events --run ID --timeline" in instructions
+
+    # Criterion 3: Non-interactive batch `ap demo team --json` stops at J1 approval
+    # with code 3 and no live driver; duplicate batch start is refused; returning via
+    # CLI commands without a live driver completes the 4-job run with J2 first on phone.
+    project = base / "team-batch"
+    project.mkdir()
+    raw = call(cli, "demo", "team", "--json", code=3)
+    assert b"\x1b" not in raw
+    batch = json.loads(raw)
+    assert batch["command"] == "run"
+    batch_id = batch["runId"]
+    demo_root = Path(batch["data"]["status"]["workspace"])
+    assert batch["data"]["status"]["state"] == "attention"
+    assert batch["data"]["status"]["live"] is False
+    assert batch["data"]["state"]["attempts"] == {"J1/request": 1}
+
+    dup = ap("demo", "team", code=2)
+    assert dup["command"] == "demo" and dup["error"]["code"] == "invalid_request"
+    assert dup["runId"] == batch_id
+
+    project = demo_root
+    q = question(batch_id)
+    assert "Mobile Store build 42" in q["inputs"]["subject"]["value"]
+    ans = ap("answer", q["requestId"], "--run", batch_id, "--approve")["data"]
+    assert ans["accepted"] is True and ans["needsResume"] is True
+    done = ap("resume", "--run", batch_id)["data"]
+    assert done["status"]["state"] == "succeeded"
+    assert [j["source"]["key"] for j in done["plan"]["queue"]["jobs"]] == [
+        "start.txt",
+        "login.txt",
+        "cart.txt",
+        "manual.txt",
+    ]
+    starts, ends = timeline_spans(batch_id)
+    assert set(starts) == {"J1/request", "J2/check", "J3/check", "J4/check"}
+    assert starts["J2/check"] < ends["J2/check"] <= starts["J3/check"] < ends["J3/check"]
+    assert starts["J4/check"] < ends["J2/check"] and starts["J2/check"] < ends["J4/check"]
+    for job_id, expected_text in [
+        ("J2", "demo-buyer@shop.invalid"),
+        ("J3", "count = 2"),
+        ("J4", "Build 42 verified"),
+    ]:
+        report = artifact(job_id, batch_id).decode()
+        assert expected_text in report and "Verdict: Passed" in report
+
+    # Criterion 3: In an editable copy, approving start without priority changes runs
+    # the 4 queued jobs with J2 first on phone and no urgent check.
+    plain_copy = base / "team-plain"
+    shutil.copytree(shipped, plain_copy)
+    project = plain_copy
+    for args in commands[:3]:
+        ap(*args)
+    manual_plan = ap("plan")["data"]
+    gallery_plan = batch["data"]["plan"]
+    manual_plan["workspace"] = gallery_plan["workspace"]
+    assert manual_plan == gallery_plan
+    plain_run = ap("run", code=3)["runId"]
+    plain_done = approve(plain_run, question(plain_run))
+    assert plain_done["status"]["state"] == "succeeded"
+    assert [j["source"]["key"] for j in plain_done["plan"]["queue"]["jobs"]] == [
+        "start.txt",
+        "login.txt",
+        "cart.txt",
+        "manual.txt",
+    ]
+    p_starts, p_ends = timeline_spans(plain_run)
+    assert "J5/check" not in p_starts
+    assert p_starts["J2/check"] < p_ends["J2/check"] <= p_starts["J3/check"]
+
+    # Req 5: Adding urgent.txt without moving it preserves real priority order (J2 -> J3 -> J5).
+    unmoved_copy = base / "team-unmoved"
+    shutil.copytree(shipped, unmoved_copy)
+    project = unmoved_copy
+    for args in commands[:3]:
+        ap(*args)
+    ap("add", "urgent.txt", "--after", "J1")
+    unmoved_run = ap("run", code=3)["runId"]
+    unmoved_done = approve(unmoved_run, question(unmoved_run))
+    assert unmoved_done["status"]["state"] == "succeeded"
+    u_starts, u_ends = timeline_spans(unmoved_run)
+    assert (
+        u_starts["J2/check"]
+        < u_ends["J2/check"]
+        <= u_starts["J3/check"]
+        < u_ends["J3/check"]
+        <= u_starts["J5/check"]
+        < u_ends["J5/check"]
+    ), (u_starts, u_ends)
+    urgent_report = artifact("J5", unmoved_run).decode()
+    assert "2 payment taps for order-42 created 1 order" in urgent_report
+
+    # Criterion 3 / Req 5: Rejecting J1 start approval holds all dependent jobs.
+    reject_copy = base / "team-reject"
+    shutil.copytree(shipped, reject_copy)
+    project = reject_copy
+    for args in commands[:3]:
+        ap(*args)
+    rej_run = ap("run", code=3)["runId"]
+    q1 = question(rej_run)
+    ap("answer", q1["requestId"], "--run", rej_run, "--reject")
+    status_after_reject = ap("status", "--run", rej_run)["data"]
+    assert status_after_reject["state"] == "attention"
+    assert status_after_reject["counts"]["attempts"] == 1
+    assert not status_after_reject["artifacts"]
+    for job_id in ("J2", "J3", "J4"):
+        assert not ap("inspect", job_id, "--run", rej_run)["data"]["nodes"][f"{job_id}/check"]["attemptIds"]
+    ap("resume", "--run", rej_run, code=3)
+    q2 = question(rej_run)
+    assert q2["requestId"] != q1["requestId"]
+    assert ap("status", "--run", rej_run)["data"]["counts"]["attempts"] == 1
+    ap("cancel", "--run", rej_run)
+
+
 def manual_inputs():
     ap("add", "--workflow", "developer", "--input", "prompt=", code=2)
     run = ap("add", "--workflow", "developer", "--input", "prompt=Manual")["runId"]
@@ -1476,7 +1626,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "agents", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "git", "agents", "team", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -1494,6 +1644,7 @@ with tempfile.TemporaryDirectory() as tmp:
     recovery()
     git_demo()
     agents()
+    team()
     research()
     drawings()
     developer()

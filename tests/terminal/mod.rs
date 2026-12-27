@@ -2426,6 +2426,7 @@ pub(super) fn gallery() {
     gallery_recovery();
     gallery_git();
     gallery_agents();
+    gallery_team();
 }
 
 // Only a real PTY and live child process group can verify s -> Esc,
@@ -3444,4 +3445,405 @@ fn gallery_agents() {
         !canary_log.exists(),
         "canary claude must never run during gallery_agents"
     );
+}
+
+// Criteria 1 & 2: real PTY exercise of the team demo (card guide separate from
+// watch, plan with maxParallel=2 and resource phone=1, pause, preview + Esc,
+// confirmed :add, :move --first, approve while paused, detach/reopen across
+// gallery, live resource-wait observation with a free slot, rejected move of
+// the running phone owner, timeline check, Russian UI, and batch return).
+fn gallery_team() {
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+
+    let mut dir = Sandbox::new();
+    let data = dir.home.path().join(".local/share/autopilot/demos");
+    let project = |root: &Path| {
+        let mut builds = fs::read_dir(root.join("team")).unwrap();
+        let path = builds.next().unwrap().unwrap().path();
+        assert!(builds.next().is_none());
+        path
+    };
+    let invoke = |home: &Path, root: &Path, args: &[&str], code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+            .args(args)
+            .arg("--json")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{reply}");
+        reply
+    };
+    let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
+        tty.input.write_all(keys).unwrap();
+        tty.expect(expected)
+    };
+    let select = |tty: &mut Terminal, tail: &str| {
+        let mut frame = key(
+            tty,
+            b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+            "› team",
+        );
+        if !frame.split_once("› team").unwrap().1.contains(tail) {
+            frame.push_str(&tty.expect(tail));
+        }
+        frame
+    };
+
+    // Open gallery, inspect team card, separate step guide (g), and checked plan (p).
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("q Quit");
+    let card = select(&mut tty, "q Quit");
+    assert!(
+        card.contains("Your approval required")
+            && card.contains("g Steps")
+            && card.contains(":add urgent.txt --after J1")
+            && card.contains("? → a → Enter"),
+        "{card}"
+    );
+    let guide = key(&mut tty, b"g", "Esc Back");
+    assert!(
+        guide.contains("Steps  /  team")
+            && guide.contains(":add urgent.txt --after J1")
+            && guide.contains(":move J5 --first")
+            && guide.contains("ap resume --run ID"),
+        "{guide}"
+    );
+    key(&mut tty, b"\x1b", "q Quit");
+
+    let plan = key(&mut tty, b"p", "Esc Back");
+    assert!(
+        plan.contains("Enter Start")
+            && plan.contains("Parallel limit  2")
+            && plan.contains("Resource phone  ·  limit 1")
+            && plan.contains("start.txt")
+            && plan.contains("login.txt   ←   start.txt")
+            && plan.contains("cart.txt   ←   start.txt")
+            && plan.contains("manual.txt   ←   start.txt")
+            && plan.contains("resources phone")
+            && !plan.contains("urgent.txt"),
+        "{plan}"
+    );
+    let root = project(&data);
+    let planned = invoke(dir.home.path(), &root, &["plan"], 0)["data"].take();
+    assert_eq!(planned["execution"]["maxParallel"], 2);
+    assert_eq!(planned["resources"], serde_json::json!({"phone": 1}));
+    assert_eq!(
+        planned["nodes"]["J2/check"]["resources"],
+        serde_json::json!(["phone"])
+    );
+    assert_eq!(
+        planned["nodes"]["J3/check"]["resources"],
+        serde_json::json!(["phone"])
+    );
+    assert_eq!(
+        planned["nodes"]["J4/check"]["resources"],
+        serde_json::json!([])
+    );
+
+    // Start from plan -> J1 reaches approval -> detach to gallery to view g Steps -> return.
+    key(&mut tty, b"\r", "An answer is needed");
+    let initial = invoke(dir.home.path(), &root, &["status"], 0);
+    let run_id = initial["runId"].as_str().unwrap().to_owned();
+    assert_eq!(initial["data"]["state"], "attention");
+    assert_eq!(initial["data"]["live"], true);
+    let q1 = invoke(dir.home.path(), &root, &["inbox", "--run", &run_id], 0)["data"][0].clone();
+
+    key(&mut tty, b"q", "q Quit");
+    let mid_guide = key(&mut tty, b"g", "Esc Back");
+    assert!(mid_guide.contains(":move J5 --first"), "{mid_guide}");
+    key(&mut tty, b"\x1b", "q Quit");
+    key(&mut tty, b"\r", "An answer is needed");
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["inbox", "--run", &run_id], 0)["data"][0],
+        q1
+    );
+
+    // Pause, preview :add + Esc (nothing added), then confirm with y, then :move J5 --first.
+    tty.input.write_all(b"p").unwrap();
+    until(|| {
+        invoke(dir.home.path(), &root, &["status", "--run", &run_id], 0)["data"]["mode"] == "paused"
+    });
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["inbox", "--run", &run_id], 0)["data"][0],
+        q1
+    );
+
+    let preview = key(&mut tty, b":add urgent.txt --after J1\r", "y confirm");
+    assert!(
+        preview.contains("urgent.txt") && preview.contains("J1"),
+        "{preview}"
+    );
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["queue"], 0)["data"]["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    key(&mut tty, b"\x1b", "Select");
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["queue"], 0)["data"]["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    key(&mut tty, b":add urgent.txt --after J1\r", "y confirm");
+    key(&mut tty, b"y", "The queue is updated");
+    let after_add = invoke(dir.home.path(), &root, &["queue"], 0)["data"].take();
+    let jobs = after_add["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 5);
+    assert_eq!(jobs[4]["jobId"], "J5");
+    assert_eq!(jobs[4]["source"]["key"], "urgent.txt");
+    assert_eq!(jobs[4]["after"], serde_json::json!(["J1"]));
+
+    key(&mut tty, b":move J5 --first\r", "The queue is updated");
+    let after_move = invoke(dir.home.path(), &root, &["queue"], 0)["data"].take();
+    assert_eq!(after_move["jobs"][0]["jobId"], "J5");
+    assert_eq!(after_move["jobs"][0]["after"], serde_json::json!(["J1"]));
+
+    // Approve J1 while paused -> no new checks start -> exit to gallery and return.
+    let question_view = key(&mut tty, b"?", "Mobile Store build 42");
+    assert!(question_view.contains("Version"), "{question_view}");
+    key(&mut tty, b"a\r", "is recorded");
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["inbox", "--run", &run_id], 0)["data"],
+        serde_json::json!([])
+    );
+    let paused = invoke(dir.home.path(), &root, &["status", "--run", &run_id], 0)["data"].take();
+    assert_eq!(paused["mode"], "paused");
+    assert_eq!(paused["counts"]["attempts"], 1);
+
+    key(&mut tty, b"q", "q Quit");
+    let still_paused = invoke(dir.home.path(), &root, &["status", "--run", &run_id], 0);
+    assert_eq!(still_paused["runId"], run_id);
+    assert_eq!(still_paused["data"]["counts"]["attempts"], 1);
+
+    key(&mut tty, b"\r", "Paused · no steps running");
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["status", "--run", &run_id], 0)["data"]["counts"]["attempts"],
+        1
+    );
+
+    // Resume with p -> J5 (urgent) takes phone first alongside J4 (manual).
+    // Once J4 finishes while a phone check holds phone, one slot is free and
+    // remaining phone checks wait solely for resource phone (without fixing the
+    // completion winner between independent J4 and J5).
+    tty.input.write_all(b"p").unwrap();
+    until(|| {
+        let st = invoke(dir.home.path(), &root, &["status", "--run", &run_id], 0)["data"].take();
+        assert_ne!(
+            st["state"], "succeeded",
+            "finished before observing resource wait: {st}"
+        );
+        let running = st["running"].as_array().unwrap();
+        let j4_done = st["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["jobId"] == "J4" && j["progress"]["kind"] == "completed");
+        if j4_done && running.len() == 1 {
+            let owner = running[0].as_str().unwrap();
+            let (owner_job, owner_node, waiting_nodes, target_job): (&str, &str, &[&str], &str) =
+                match owner {
+                    "J5:J5/check:1" => ("J5", "J5/check", &["J2/check", "J3/check"], "J2"),
+                    "J2:J2/check:1" => ("J2", "J2/check", &["J3/check"], "J3"),
+                    _ => return false,
+                };
+            assert_eq!(st["executors"][0]["nodeId"], owner_node);
+            for waiting in waiting_nodes {
+                let waits = st["waits"][waiting].as_array().unwrap();
+                assert_eq!(waits.len(), 1, "{waiting}: {waits:?}");
+                assert_eq!(waits[0]["kind"], "resource");
+                assert_eq!(waits[0]["name"], "phone");
+                assert_eq!(waits[0]["attemptIds"], serde_json::json!([owner]));
+            }
+
+            // Req 5: Moving a dispatched job must not release phone or change the queue.
+            let rev_before = st["revision"].as_u64().unwrap();
+            let rejected = invoke(
+                dir.home.path(),
+                &root,
+                &["move", owner_job, "--before", target_job],
+                2,
+            );
+            assert_eq!(rejected["error"]["code"], "invalid_request");
+            assert_eq!(
+                invoke(dir.home.path(), &root, &["queue"], 0)["data"]["revision"].as_u64(),
+                Some(rev_before)
+            );
+            return true;
+        }
+        false
+    });
+
+    // Watch displays the resource wait and finishes cleanly; inspect result and reports in gallery.
+    tty.expect("Waits for resource phone");
+    tty.expect("✓ Completed");
+    assert_eq!(
+        invoke(dir.home.path(), &root, &["status", "--run", &run_id], 0)["data"]["state"],
+        "succeeded"
+    );
+    key(&mut tty, b"q", "q Quit");
+    key(&mut tty, b"h", &run_id);
+    let mut result_screen = key(&mut tty, b"\r", "f View files");
+    while !result_screen.contains("manual.txt") {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        result_screen.push_str(&tty.expect("f View files"));
+    }
+    assert!(
+        result_screen.contains("urgent.txt")
+            && result_screen.contains("login.txt")
+            && result_screen.contains("cart.txt")
+            && result_screen.contains("manual.txt"),
+        "{result_screen}"
+    );
+    let report = key(&mut tty, b"f", "Esc Back");
+    assert!(
+        report.contains("order-42") && report.contains("Verdict: Passed"),
+        "{report}"
+    );
+    key(&mut tty, b"\x1b", "q Back");
+    key(&mut tty, b"q", "q Quit");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Criterion 2: Cross-check events --timeline against plan and live status:
+    // J5 gets phone first, then J2, then J3; never two phone owners; J4 overlaps J5.
+    let raw_timeline = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+        .args(["events", "--run", &run_id, "--timeline", "--json"])
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", dir.home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(raw_timeline.status.success());
+    let mut starts = std::collections::BTreeMap::<String, u64>::new();
+    let mut ends = std::collections::BTreeMap::<String, u64>::new();
+    let mut phone_order = Vec::<String>::new();
+    for line in String::from_utf8(raw_timeline.stdout).unwrap().lines() {
+        let doc: Value = serde_json::from_str(line).unwrap();
+        let data = &doc["data"];
+        let Some(cursor) = data["cursor"].as_u64() else {
+            continue;
+        };
+        if let Some(actions) = data["actions"].as_array() {
+            for act in actions {
+                if act["type"] == "start" {
+                    let node = act["nodeId"].as_str().unwrap().to_owned();
+                    if matches!(node.as_str(), "J5/check" | "J2/check" | "J3/check") {
+                        phone_order.push(node.clone());
+                    }
+                    starts.insert(node, cursor);
+                }
+            }
+        }
+        if data["event"]["type"] == "finished" {
+            let attempt = data["event"]["attemptId"].as_str().unwrap();
+            let node = attempt.split(':').nth(1).unwrap().to_owned();
+            ends.insert(node, cursor);
+        }
+    }
+    assert_eq!(phone_order, vec!["J5/check", "J2/check", "J3/check"]);
+    assert!(starts["J5/check"] < ends["J5/check"]);
+    assert!(ends["J5/check"] <= starts["J2/check"]);
+    assert!(starts["J2/check"] < ends["J2/check"]);
+    assert!(ends["J2/check"] <= starts["J3/check"]);
+    assert!(starts["J3/check"] < ends["J3/check"]);
+    assert!(starts["J4/check"] < ends["J5/check"] && starts["J5/check"] < ends["J4/check"]);
+
+    // Russian card, guide (g), and plan (p) show localized instructions and resource limits.
+    dir.language = Some("ru");
+    let ru_list_end =
+        russian("p {preview}\n↑↓ Select   Enter {action}   h History   c Copy   {info}q Quit")
+            .rsplit("{info}")
+            .next()
+            .unwrap()
+            .to_owned();
+    let ru_plan_end = russian("Enter Start   g Full plan   j JSON   ↑↓ Scroll   Esc Back");
+    let mut ru = Terminal::open(&dir, &["demo"]);
+    ru.expect(&ru_list_end);
+    let ru_steps_hint = russian("g Steps   ");
+    let ru_card = select(&mut ru, &ru_list_end);
+    assert!(
+        ru_card.contains(ru_steps_hint.trim_end())
+            && ru_card.contains(&russian("Your approval required"))
+            && ru_card.contains(":add urgent.txt --after J1"),
+        "{ru_card}"
+    );
+    let ru_guide = key(&mut ru, b"g", &russian("↑↓ Scroll   Esc Back"));
+    assert!(
+        ru_guide.contains(&russian("Steps  /  {name}").replace("{name}", "team"))
+            && ru_guide.contains(":add urgent.txt --after J1")
+            && ru_guide.contains(":move J5 --first"),
+        "{ru_guide}"
+    );
+    key(&mut ru, b"\x1b", &ru_list_end);
+    let ru_resource = russian("Resource {resource}  ·  limit {capacity}")
+        .replace("{resource}", "phone")
+        .replace("{capacity}", "1");
+    let ru_plan = key(&mut ru, b"p", &ru_plan_end);
+    assert!(
+        ru_plan.contains(&ru_resource)
+            && ru_plan.contains(&russian("resources {names}").replace("{names}", "phone")),
+        "{ru_plan}"
+    );
+    key(&mut ru, b"\x1b", &ru_list_end);
+    ru.input.write_all(b"q").unwrap();
+    ru.finish(0);
+
+    // Returning through the gallery after a batch run (code 3, no live driver)
+    // opens details with r Resume and g Steps, then resumes and finishes cleanly.
+    let batch_dir = Sandbox::new();
+    let batch = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+        .args(["demo", "team", "--json"])
+        .current_dir(batch_dir.root.path())
+        .env_clear()
+        .env("HOME", batch_dir.home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(batch.status.code(), Some(3));
+    let batch_reply: Value = serde_json::from_slice(&batch.stdout).unwrap();
+    let batch_id = batch_reply["runId"].as_str().unwrap().to_owned();
+    let batch_root = Path::new(batch_reply["data"]["status"]["workspace"].as_str().unwrap());
+
+    let mut tty = Terminal::open(&batch_dir, &["demo"]);
+    tty.expect("q Quit");
+    let batch_card = select(&mut tty, "q Quit");
+    assert!(batch_card.contains("Enter Open"), "{batch_card}");
+    let details = key(&mut tty, b"\r", "q Back");
+    assert!(
+        details.contains("r Resume")
+            && details.contains("g Steps")
+            && details.contains("w Graph and attempts"),
+        "{details}"
+    );
+    let guide_back = key(&mut tty, b"g", "Esc Back");
+    assert!(guide_back.contains("ap resume --run ID"), "{guide_back}");
+    key(&mut tty, b"\x1b", "q Back");
+    key(&mut tty, b"r", "An answer is needed");
+    key(&mut tty, b"?", "Mobile Store build 42");
+    let finished = key(&mut tty, b"a\r", "q Back");
+    assert!(finished.contains("f View files"), "{finished}");
+    assert_eq!(
+        invoke(
+            batch_dir.home.path(),
+            batch_root,
+            &["status", "--run", &batch_id],
+            0
+        )["data"]["state"],
+        "succeeded"
+    );
+    key(&mut tty, b"q", "q Quit");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
 }

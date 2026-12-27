@@ -1,0 +1,4 @@
+Scenario: login
+Build: 42
+Subject: Check sign-in using the local test buyer record.
+Buyer: demo-buyer@shop.invalid

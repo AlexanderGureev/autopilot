@@ -59,6 +59,8 @@ data.uses перечисляет операции, вызывающие сам �
   ap demo recovery
   ap demo git
   ap demo agents
+  ap demo team
+  ap get examples team
   ap get examples agents
   ap get examples git
   ap get examples recovery

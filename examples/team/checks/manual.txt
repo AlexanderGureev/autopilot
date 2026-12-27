@@ -1,0 +1,4 @@
+Scenario: manual
+Build: 42
+Subject: Verify build 42 in the store release manual.
+Manual: Mobile Store Release Guide - Build 42 (local training copy)

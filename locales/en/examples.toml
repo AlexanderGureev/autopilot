@@ -244,6 +244,51 @@ The local simulator handles claude inside ./bin/demo-env while Autopilot handles
   ./bin/demo-env ap inspect J1 --run ID
 In the terminal press Enter on author or review to open the session, Enter again to expand tool reads and writes, and [ ] in review to compare the HTTP 429 attempt with the automatic retry. Reviewer checks studio (Clay Yard), day (Saturday), time (11:00), seats (8) and price (25 USD). Distorting a fact in flyer.md causes review to reject with a specific remark and stops publish without retrying author. Copy flyer.md from the path in inspect before clean."""
 
+[team]
+purpose = "Manage a queue with one test phone"
+story.task = "Release checks for mobile store build 42 (no real device or payments).\nTwo parallel slots, one shared training phone."
+story.flow = "Start approval on J1 is required. Press g for the step-by-step list.\nPause (p), :add urgent.txt --after J1, :move J5 --first, approve, p.\nOr just approve J1 (? → a → Enter) to run the four checks as-is."
+story.result = "Reordered: urgent.txt takes phone first alongside manual.txt.\nWithout edits: login.txt takes phone first with four jobs."
+story.guide = """
+Enter queue commands on the queue screen (q returns here without stopping the run; Enter opens it again).
+
+Reordering experience while J1 waits for start approval:
+1. Press p — dispatch pauses, the approval question stays open.
+2. Type the command and press Enter (Esc cancels without adding):
+  :add urgent.txt --after J1
+3. Press y — adds one new job (J5 in a clean run) after J1.
+4. Raise its priority (use the real ID if it differs) and press Enter:
+  :move J5 --first
+5. Press ?, then a and Enter — approves this build 42 request; while paused no checks start.
+6. Return to the queue (Esc if needed) and press p — dispatch resumes.
+urgent.txt takes phone first while manual.txt runs in parallel; login.txt and cart.txt wait for resource phone.
+If the driver has exited, press r on the details screen or run ap resume --run ID in the project directory.
+
+Without editing the queue:
+- Press ?, then a and Enter — login.txt takes phone first and the run finishes with four jobs.
+- Press ?, then r and Enter — rejecting start holds all dependent checks."""
+steps = { request = "Preparing start request", approve = "Awaiting start approval", check = "Running check" }
+instructions = """
+Save the files with their paths in an empty directory. You need Python 3 and /usr/bin/env. No physical phone, real accounts or payments are needed.
+  chmod +x bin/team
+  ap available
+In a fresh copy start.txt gets J1. If the ID differs, pass the real ID after --after. urgent.txt stays available in checks/ and is not queued initially.
+  {{commands}}
+The plan shows maxParallel = 2 and resource phone with limit 1. Only phone checks require phone; manual.txt runs without it.
+In a terminal, while J1 waits for approval, either approve right away (? then a and Enter for four jobs starting with login.txt) or try live queue edits: press p to pause, run :add urgent.txt --after J1 and press y (Esc cancels), run :move J5 --first (using the real new ID), approve J1 with ? then a and Enter, return to the queue and press p to resume.
+Outside an interactive terminal, ap run stops at J1's approval with exit code 3 and no driver stays running. Return to that run ID from this directory with ap resume --run ID in a terminal, or manage it directly with CLI commands:
+  ap status --run ID
+  ap pause --run ID
+  ap add urgent.txt --after J1
+  ap move J5 --first
+  ap inbox --run ID
+  ap show Q --run ID
+  ap answer Q --run ID --approve
+  ap resume --run ID
+Rejecting with --reject holds dependent jobs. After completion check each job's report and the order of phone ownership and parallel manual work:
+  ap inspect J1 --run ID
+  ap events --run ID --timeline"""
+
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"
 instructions = """

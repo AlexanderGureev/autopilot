@@ -36,8 +36,11 @@ pub(super) enum Inputs {
 }
 
 pub(super) enum Add {
-    Key(&'static str),
-    After(&'static str, &'static str),
+    Keys {
+        keys: &'static [&'static str],
+        workflow: Option<&'static str>,
+        after: Option<&'static str>,
+    },
     Remaining(&'static [&'static str]),
     Workflow(&'static str),
 }
@@ -71,7 +74,14 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "examples/feature",
         "ap add 010-json.txt --dry-run",
         demo = Demo {
-            start: Start::Queue(Inputs::Files("tasks"), &[Add::Key("010-json.txt")]),
+            start: Start::Queue(
+                Inputs::Files("tasks"),
+                &[Add::Keys {
+                    keys: &["010-json.txt"],
+                    workflow: None,
+                    after: None,
+                }],
+            ),
             repository: None,
             seconds: 13,
             tools: &["python3"],
@@ -145,8 +155,16 @@ pub(crate) const EXAMPLES: &[Example] = &[
             start: Start::Queue(
                 Inputs::Records("ready.json"),
                 &[
-                    Add::Key("Z-101"),
-                    Add::After("QA-7", "Z-101"),
+                    Add::Keys {
+                        keys: &["Z-101"],
+                        workflow: None,
+                        after: None,
+                    },
+                    Add::Keys {
+                        keys: &["QA-7"],
+                        workflow: None,
+                        after: Some("Z-101"),
+                    },
                     Add::Remaining(&["A-20", "UI-4", "DOC-3"]),
                 ]
             ),
@@ -227,7 +245,14 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "examples/recovery",
         "ap add 2.4.txt --dry-run",
         demo = Demo {
-            start: Start::Queue(Inputs::Files("changes"), &[Add::Key("2.4.txt")]),
+            start: Start::Queue(
+                Inputs::Files("changes"),
+                &[Add::Keys {
+                    keys: &["2.4.txt"],
+                    workflow: None,
+                    after: None,
+                }],
+            ),
             repository: None,
             seconds: 10,
             tools: &["python3"],
@@ -287,7 +312,14 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "examples/agents",
         "./bin/demo-env ap add workshop.txt --dry-run",
         demo = Demo {
-            start: Start::Queue(Inputs::Files("inbox"), &[Add::Key("workshop.txt")]),
+            start: Start::Queue(
+                Inputs::Files("inbox"),
+                &[Add::Keys {
+                    keys: &["workshop.txt"],
+                    workflow: None,
+                    after: None,
+                }],
+            ),
             repository: None,
             seconds: 8,
             tools: &["python3"],
@@ -301,6 +333,49 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "bin/claude",
         "bin/demo-env",
         "bin/publish",
+    ),
+    example!(
+        "team",
+        "examples/team",
+        "ap add start.txt --workflow start --dry-run",
+        demo = Demo {
+            start: Start::Queue(
+                Inputs::Files("checks"),
+                &[
+                    Add::Keys {
+                        keys: &["start.txt"],
+                        workflow: Some("start"),
+                        after: None,
+                    },
+                    Add::Keys {
+                        keys: &["login.txt", "cart.txt"],
+                        workflow: None,
+                        after: Some("start.txt"),
+                    },
+                    Add::Keys {
+                        keys: &["manual.txt"],
+                        workflow: Some("manual"),
+                        after: Some("start.txt"),
+                    },
+                ]
+            ),
+            repository: None,
+            seconds: 9,
+            tools: &["python3"],
+            clients: &[],
+            approval: true,
+            answer: false,
+        },
+        "autopilot.toml",
+        "workflows/start.toml",
+        "workflows/team.toml",
+        "workflows/manual.toml",
+        "checks/start.txt",
+        "checks/login.txt",
+        "checks/cart.txt",
+        "checks/manual.txt",
+        "checks/urgent.txt",
+        "bin/team",
     ),
     example!(
         "report",

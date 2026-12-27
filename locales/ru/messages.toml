@@ -1188,3 +1188,5 @@
 "Local simulator runs {clients}. Return with ap demo {name}, or run commands from this directory through ./bin/demo-env." = "Локальный имитатор запускает {clients}. Вернитесь через ap demo {name} или запускайте команды из этой папки через ./bin/demo-env."
 "Open w → Enter to view sessions, Enter to expand tool calls, and [ ] to compare attempts." = "Нажмите w → Enter для входа в сессию, Enter для раскрытия инструментов и [ ] для сравнения попыток."
 "retry {limit} × {seconds} s ({causes})" = "повтор {limit} × {seconds} с ({causes})"
+"g Steps   " = "g Шаги   "
+"Steps  /  {name}" = "Порядок действий  /  {name}"

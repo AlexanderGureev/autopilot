@@ -24,23 +24,33 @@ const GIT_ENV: &[(&str, &str)] = &[
 impl Add {
     fn keys(&self) -> &[&str] {
         match self {
-            Self::Key(key) | Self::After(key, _) => std::slice::from_ref(key),
-            Self::Remaining(keys) => keys,
+            Self::Keys { keys, .. } | Self::Remaining(keys) => keys,
             Self::Workflow(_) => &[],
         }
     }
 
     fn args<'a>(&'a self, jobs: &[(&str, &'a str)]) -> Result<Vec<&'a str>, Error> {
         Ok(match self {
-            Self::Key(key) => vec!["add", key],
-            Self::After(key, previous) => {
-                let (_, id) = jobs
-                    .iter()
-                    .find(|(name, _)| name == previous)
-                    .ok_or_else(|| {
-                        Error::Request(msg!("Missing prerequisite {key}", key = previous))
-                    })?;
-                vec!["add", key, "--after", id]
+            Self::Keys {
+                keys,
+                workflow,
+                after,
+            } => {
+                let mut args = vec!["add"];
+                args.extend(*keys);
+                if let Some(workflow) = workflow {
+                    args.extend(["--workflow", *workflow]);
+                }
+                if let Some(previous) = after {
+                    let (_, id) =
+                        jobs.iter()
+                            .find(|(name, _)| name == previous)
+                            .ok_or_else(|| {
+                                Error::Request(msg!("Missing prerequisite {key}", key = previous))
+                            })?;
+                    args.extend(["--after", id]);
+                }
+                args
             }
             Self::Remaining(_) => vec!["add", "--all"],
             Self::Workflow(workflow) => vec!["add", "--workflow", workflow],
@@ -893,16 +903,27 @@ impl Example {
                             workflow: Some((*wf).into()),
                             after: None,
                         }),
-                        other => {
-                            for &key in other.keys() {
+                        Add::Keys {
+                            keys,
+                            workflow,
+                            after,
+                        } => {
+                            for &key in *keys {
+                                jobs.push(Expected {
+                                    key: Some(key.into()),
+                                    revision: Some(revisions[key].clone()),
+                                    workflow: workflow.map(Into::into),
+                                    after: after.map(Into::into),
+                                });
+                            }
+                        }
+                        Add::Remaining(keys) => {
+                            for &key in *keys {
                                 jobs.push(Expected {
                                     key: Some(key.into()),
                                     revision: Some(revisions[key].clone()),
                                     workflow: None,
-                                    after: match add {
-                                        Add::After(_, parent) => Some((*parent).into()),
-                                        _ => None,
-                                    },
+                                    after: None,
                                 });
                             }
                         }
@@ -943,9 +964,10 @@ impl Requirements {
         self.jobs.len() == jobs.len()
             && self.jobs.iter().zip(jobs).all(|(expected, job)| {
                 let matches_item = match (&expected.key, &expected.revision, &expected.workflow) {
-                    (Some(key), Some(revision), None) => {
+                    (Some(key), Some(revision), workflow) => {
                         has_key(job, key)
                             && job.source.as_ref().is_some_and(|s| s.revision == *revision)
+                            && workflow.as_deref().is_none_or(|wf| job.workflow == wf)
                     }
                     (None, None, Some(workflow)) => {
                         job.source.is_none() && job.workflow == *workflow

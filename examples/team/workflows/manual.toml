@@ -1,0 +1,13 @@
+version = 1
+description = "Check the build number in the release manual without the phone"
+inputs = ["name", "task"]
+
+[[nodes]]
+id = "check"
+uses = "manual@1"
+inputs.name = { from = "input.name" }
+inputs.task = { from = "input.task" }
+
+[outputs]
+report = { from = "check.report" }
+result = { from = "check.result" }

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Local training checks for the mobile store build 42 release queue."""
+import json
+import sys
+import time
+from pathlib import Path
+
+LOCAL_BUYERS = {
+    "demo-buyer@shop.invalid": {"name": "Demo Buyer", "active": True},
+}
+
+
+def parse_fields(text):
+    fields = {}
+    for line in text.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            fields[key.strip().lower()] = value.strip()
+    return fields
+
+
+def write_report(artifact_dir, name, subject, resource, observation):
+    stem = Path(name).stem
+    report_name = f"{stem}-report.txt"
+    body = (
+        f"File: {name}\n"
+        f"Subject: {subject}\n"
+        f"Resource: {resource}\n"
+        f"Result: {observation}\n"
+        f"Verdict: Passed\n"
+    )
+    (Path(artifact_dir) / report_name).write_text(body, encoding="utf-8")
+    return report_name
+
+
+def run_start(name, task):
+    fields = parse_fields(task)
+    release = fields.get("release", "")
+    build = fields.get("build", "")
+    if not release or not build:
+        return {
+            "status": "failed",
+            "message": f"{name}: missing Release or Build in start request.",
+        }
+
+    request_text = (
+        f"{release} (from {name})\n"
+        f"{fields.get('limits', 'Limits: maxParallel = 2, phone = 1')}\n"
+        f"{fields.get('queued', 'Queued checks await start approval.')}\n"
+        f"{fields.get('optional', '')}"
+    ).strip()
+    return {
+        "status": "completed",
+        "message": f"Prepared release test request for build {build}.",
+        "outputs": {"request": request_text},
+    }
+
+
+def run_phone(name, task, artifact_dir):
+    fields = parse_fields(task)
+    scenario = fields.get("scenario", Path(name).stem).lower()
+    build = fields.get("build", "")
+    subject = fields.get("subject", name)
+
+    print(f"Running {name} on training phone: {subject}", file=sys.stderr, flush=True)
+    time.sleep(3.0)
+
+    if scenario == "login":
+        buyer = fields.get("buyer", "")
+        record = LOCAL_BUYERS.get(buyer)
+        passed = bool(record and record["active"] and build == "42")
+        observation = (
+            f"Build {build}: local buyer {buyer} signed in on training phone."
+            if passed
+            else f"Build {build}: unknown or inactive local buyer {buyer!r}."
+        )
+    elif scenario == "cart":
+        items = [item.strip() for item in fields.get("items", "").split(",") if item.strip()]
+        cart = list(items)
+        passed = len(cart) == 2 and build == "42"
+        observation = (
+            f"Build {build}: added 2 items ({', '.join(cart)}) to local cart; count = {len(cart)}."
+            if passed
+            else f"Build {build}: expected 2 cart items, got {len(cart)}."
+        )
+    elif scenario == "urgent":
+        order_key = fields.get("order", "")
+        try:
+            taps = int(fields.get("taps", "2"))
+        except ValueError:
+            taps = 0
+        orders = {}
+        for tap in range(1, taps + 1):
+            orders.setdefault(order_key, {"first_tap": tap, "charges": 1})
+        passed = bool(order_key) and taps >= 2 and len(orders) == 1 and build == "42"
+        observation = (
+            f"Build {build}: {taps} payment taps for {order_key} created 1 order in local model."
+            if passed
+            else f"Build {build}: double-tap check failed for order={order_key!r}, taps={taps}."
+        )
+    else:
+        passed = bool(build and subject)
+        observation = f"Build {build}: custom phone check passed for {name}."
+
+    if not passed:
+        return {"status": "failed", "message": f"{name} · {observation}"}
+
+    report = write_report(artifact_dir, name, subject, "phone", observation)
+    message = f"{name} · {observation} Check passed."
+    return {
+        "status": "completed",
+        "message": message,
+        "outputs": {
+            "report": report,
+            "result": f"{name:<11} {subject} -> {observation}",
+        },
+    }
+
+
+def run_manual(name, task, artifact_dir):
+    fields = parse_fields(task)
+    build = fields.get("build", "")
+    subject = fields.get("subject", name)
+    manual = fields.get("manual", "")
+
+    print(f"Checking {name} without phone: {subject}", file=sys.stderr, flush=True)
+    time.sleep(1.0)
+
+    passed = bool(build) and f"Build {build}" in manual
+    observation = (
+        f"Build {build} verified in '{manual}' without phone."
+        if passed
+        else f"Build {build!r} not found in manual text {manual!r}."
+    )
+    if not passed:
+        return {"status": "failed", "message": f"{name} · {observation}"}
+
+    report = write_report(artifact_dir, name, subject, "none (parallel with phone)", observation)
+    message = f"{name} · {observation} Check passed."
+    return {
+        "status": "completed",
+        "message": message,
+        "outputs": {
+            "report": report,
+            "result": f"{name:<11} {subject} -> {observation}",
+        },
+    }
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in {"start", "phone", "manual"}:
+        sys.exit("Usage: team <start|phone|manual>")
+
+    mode = sys.argv[1]
+    request = json.load(sys.stdin)
+    inputs = request["inputs"]
+    name = inputs["name"]
+    task = inputs["task"]
+
+    if mode == "start":
+        reply = run_start(name, task)
+    elif mode == "phone":
+        reply = run_phone(name, task, request["artifactDir"])
+    else:
+        reply = run_manual(name, task, request["artifactDir"])
+
+    print(json.dumps(reply))
+
+
+if __name__ == "__main__":
+    main()
