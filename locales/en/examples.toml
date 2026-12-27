@@ -6,9 +6,10 @@ instructions = "In an empty directory create workflows and save both TOML files.
 
 [feature]
 purpose = "Add JSON and preserve plain text"
-story.task = "Add --json to tasks.py list for ticket 010-json.txt."
-story.flow = "A local script plays the author and two reviewers.\nBoth recheck the fix before tests can start."
-story.result = "A tested tasks.py and both output formats."
+story.task = "Add --json to tasks.py list and keep plain text working."
+story.flow = "One script plays the author and both reviewers.\nBoth recheck the fix before tests run."
+story.result = "A tested tasks.py and both output formats (f)."
+story.exercise = "Open workflows/feature.toml. Follow implement.script into both checks and test.after. Run the commands on the copy screen. In watch, compare the two reviews before and after the fix. The tests run once."
 steps = { implement = "Writing the script", review-json = "Checking JSON", review-text = "Checking text", test = "Running tests" }
 instructions = """
 Save the files in an empty directory. You need Python 3 and /usr/bin/env.
@@ -114,8 +115,9 @@ prepare@1 can reuse its file. send@1 appends to outbox every time. Never mark a 
 [competitors]
 purpose = "Choose a plan for the team"
 story.task = "Compare monthly prices in USD for five CLI users."
-story.flow = "Search local offers. Price two at a time.\nSelect research/0 and press Enter for the calculation.\nCompare all matches in catalogue order."
-story.result = "Open h → Enter for the cheapest offer and savings."
+story.flow = "Search, then price up to two offers at once.\nOpen research/0 with Enter to see a calculation."
+story.result = "The cheapest offer and monthly savings."
+story.exercise = "Append cli,cli-delta,0,8,0 to offers.csv. Run the same plan and workflow with topic=cli. The search now creates four research steps. cli-delta wins at 40 USD per month."
 steps = {search = "Finding offers", research = "Pricing five seats", combine = "Comparing quotes"}
 instructions = """
 Save the files in an empty directory. You need Python 3 and /usr/bin/env.
@@ -130,9 +132,10 @@ Omitting an answer stops with code 3 before the first missing step, including se
 
 [issues]
 purpose = "Work through a store queue"
-story.task = "Check five store tickets from a local Jira stand-in."
-story.flow = "Coupon Z-101 and search A-20 start together.\nQA-7 checks full price after Z-101 passes."
-story.result = "Five notes with the findings."
+story.task = "Check five tickets from a local Jira stand-in."
+story.flow = "Z-101 and A-20 start together. QA-7 waits for Z-101."
+story.result = "Five notes with the findings (f)."
+story.exercise = "Before adding jobs, append {\"key\":\"DOC-4\",\"text\":\"Check returns.\"} to items in ready.json. Run {{cli}} available to see it. Add DOC-4 to the DOC-3 condition in bin/write-note so the new ticket runs the same check. Expect six notes."
 instructions = """
 Save the files with their paths in an empty directory. You need /bin/sh, and for the run Python 3.
   chmod +x bin/read-issues bin/write-note
@@ -145,9 +148,10 @@ The last add takes A-20, UI-4 and DOC-3. Each of J1–J5 has a note. Every avail
 
 [newsroom]
 purpose = "Prepare a library announcement"
-story.task = "Turn two local notices into news about opening day."
-story.flow = "Editor and fact checker review the same draft.\nPress ? then a to approve or r to reject, then Enter."
-story.result = "Approval saves news.md locally. Open it with f.\nReject to stop export. Resume to reconsider."
+story.task = "Write a library announcement from two sources."
+story.flow = "An editor and a fact checker review one draft.\nPress ? then a to approve or r to reject, then Enter."
+story.result = "Only approval saves news.md locally (f)."
+story.exercise = "Read opening.json and visits.json. Reject with ? → r → Enter. Export stays blocked. Resume with {{cli}} resume and approve the new request with ? → a → Enter. Check news.md for 40 seats."
 steps = {opening = "Reading opening hours", visits = "Checking capacity", headline = "Writing the headline", write = "Writing the story", editor = "Editing", facts = "Checking facts", approve = "Awaiting approval", export = "Saving news.md"}
 instructions = """
 Save the files in an empty directory. You need Python 3 and /usr/bin/env.
@@ -160,9 +164,10 @@ The news artifact gives the local path to news.md. No external publication. In t
 
 [invoices]
 purpose = "Reconcile a folder of invoices"
-story.task = "Check three local invoices in USD, two steps at a time."
-story.flow = "Prepare each file and check the total in cents.\nOnly a difference needs a flag. All three get reports."
-story.result = "Open reports with f. Return with q and press Enter\nto reuse unchanged files and check the totals again."
+story.task = "Check three invoice totals in USD."
+story.flow = "Flag differences and save a report for each file."
+story.result = "Open reports with f. Repeat to see work reused."
+story.exercise = "After the first run, change 95.00 to 90.00 in inbox/INV-102.txt. Repeat from {{cli}} add --all. Only that file needs preparing again. All three totals now match."
 instructions = """
 Save the files in an empty directory. You need Python 3 and /usr/bin/env.
   chmod +x bin/invoices
@@ -175,9 +180,10 @@ Repeat the commands from ap add --all in the same directory. Open ap inspect J2/
 
 [recovery]
 purpose = "Stop a release and recover"
-story.task = "Build Notes 2.4 from 2.4.txt, check it, and publish locally (no network)."
-story.flow = "Wait ~6 s on publish for HTTP 503, then press r to review one retry.\nOr press s → Enter during publish to stop (q detaches, Esc cancels stop).\nAfter a stop, open w then ? or R to check unknown effects and approve retry."
-story.result = "One approved retry publishes release.md locally and verifies receipt.json\nwithout redoing build or check. Repeat after completion for the other path."
+story.task = "Build and publish Notes 2.4 locally."
+story.flow = "After HTTP 503, press r to review a retry.\nOr stop during publish with s → Enter, then w → ?."
+story.result = "Retry publish and verify receipt.json without rebuilding."
+story.exercise = "In workflows/recovery.toml find publish. Stop it with s → Enter. Inspect the attempt before retrying. In {{cli}} watch press ? to review the unknown effect. Confirm only after checking. Verify that build and check ran once."
 steps = { build = "Building release.md", check = "Checking release.md", publish = "Publishing Notes 2.4", verify = "Verifying receipt" }
 instructions = """
 Save the files in an empty directory. You need Python 3 and /usr/bin/env. No network or real hosting is used.
@@ -204,9 +210,10 @@ After approval, publish retries the same release.md without repeating build or c
 
 [git]
 purpose = "Git series and a separate patch"
-story.task = "Fix two store bugs in a separate demo Git repo and patch help.txt separately.\nLocal scripts play the authors. Your own projects and branches stay untouched."
-story.flow = "Two real commits merge in order and re-verify before a group audit.\nA third job updates help.txt from base A and exports support.patch."
-story.result = "Real series and independent SHAs, diff and save commands, and support.patch (f).\nThe demo main branch stays at A."
+story.task = "Fix two store bugs and update help.txt separately."
+story.flow = "Local scripts make real commits. The series is audited."
+story.result = "Two commits to save and support.patch (f). Main stays put."
+story.exercise = "After running, use {{cli}} status --json. Compare gitResult.resultSha with the independent job’s accepted.candidateSha. Run git diff --stat main SHA for each. Only the separate commit changes help.txt. Save both before clean."
 steps = { author = "Fixing store bug", patch = "Updating help.txt", export = "Exporting support.patch", audit = "Auditing combined commit" }
 instructions = """
 Save the files with their paths in an empty directory without .git. You need Python 3 and Git 2.36 or later. No models, Node.js, packages or network are needed.
@@ -225,9 +232,10 @@ Check gitResult.resultSha for the combined commit and jobs[].accepted.candidateS
 
 [agents]
 purpose = "Agent team prepares a workshop flyer"
-story.task = "Publish a flyer for Clay Yard's pottery workshop (workshop.txt). Choose only a headline, e.g. Saturday in Clay."
-story.flow = "Local Claude simulator runs both agents; Autopilot handles calls, waits and decisions.\nAuthor reads workshop.txt (Enter opens session and expands tools) and asks for a headline (? → Enter).\nReviewer hits HTTP 429, Autopilot retries after 3 s, then verifies facts (Enter → [ ])."
-story.result = "Approved flyer.md with your headline (press f). Open w → Enter for sessions and [ ] for attempts."
+story.task = "Give a Clay Yard flyer a title, e.g. Saturday in Clay."
+story.flow = "Press ? → Enter, type the title, then Enter.\nAfter HTTP 429 the reviewer retries in 3 s."
+story.result = "Your title in flyer.md (f). Compare attempts with [ ]."
+story.exercise = "Before running, change Seats in inbox/workshop.txt to 6. Run through ./bin/demo-env. Answer with ? → Enter, type a title and press Enter. Open review and use [ ] to compare attempts. Verify 6 seats in flyer.md."
 steps = { author = "Drafting flyer.md", review = "Checking facts", publish = "Publishing flyer.md" }
 instructions = """
 Save the files with their paths in an empty directory. You need Python 3 and /usr/bin/env. No Claude Code installation, subscription, keys, proxies or network are used.
@@ -246,9 +254,10 @@ In the terminal press Enter on author or review to open the session, Enter again
 
 [team]
 purpose = "Manage a queue with one test phone"
-story.task = "Release checks for mobile store build 42 (no real device or payments).\nTwo parallel slots, one shared training phone."
-story.flow = "Start approval on J1 is required. Press g for the step-by-step list.\nPause (p), :add urgent.txt --after J1, :move J5 --first, approve, p.\nOr just approve J1 (? → a → Enter) to run the four checks as-is."
-story.result = "Reordered: urgent.txt takes phone first alongside manual.txt.\nWithout edits: login.txt takes phone first with four jobs."
+story.task = "Share one test phone across two parallel slots."
+story.flow = "Approve build 42 with ? → a → Enter. For priority use g.\nWhile paused, enter :add urgent.txt --after J1"
+story.result = "See who gets the phone while manual.txt runs in parallel."
+story.exercise = "In checks/urgent.txt read the urgent request. Start the queue and press p while J1 awaits approval. Type :add urgent.txt --after J1, Enter, y. Run :move J5 --first (use the new ID). Approve with ? → a → Enter. Return to the queue and press p. The urgent job gets the phone first."
 story.guide = """
 Enter queue commands on the queue screen (q returns here without stopping the run; Enter opens it again).
 
@@ -262,7 +271,7 @@ Reordering experience while J1 waits for start approval:
 5. Press ?, then a and Enter — approves this build 42 request; while paused no checks start.
 6. Return to the queue (Esc if needed) and press p — dispatch resumes.
 urgent.txt takes phone first while manual.txt runs in parallel; login.txt and cart.txt wait for resource phone.
-If the driver has exited, press r on the details screen or run ap resume --run ID in the project directory.
+If the driver has exited, press r on the details screen or run {{cli}} resume --run ID in the project directory.
 
 Without editing the queue:
 - Press ?, then a and Enter — login.txt takes phone first and the run finishes with four jobs.
@@ -291,9 +300,10 @@ Rejecting with --reject holds dependent jobs. After completion check each job's 
 
 [conflict]
 purpose = "Agent resolves a Git merge conflict"
-story.task = "Add sms and push (requests/sms.txt, requests/push.txt) to channels.json starting from [\"email\"] in a separate demo Git repo.\nLocal Claude simulator resolves the conflict; no notifications are sent."
-story.flow = "Two parallel authors edit the same line and hit a real Git conflict on channels.json.\nThe simulator combines email, sms and push; the new merge commit is accepted only after re-verification passes both regression tests."
-story.result = "Two accepted jobs, agent resolution on channels.json, final [\"email\",\"sms\",\"push\"], diff and save commands.\nDemo branch main stays at A. Open w → Enter → [ ] for conflict, session and recheck."
+story.task = "Add sms and push to channels.json, starting at [\"email\"]."
+story.flow = "Two edits conflict. Claude merges them and tests rerun.\nLocal only, no notifications are sent."
+story.result = "Verified channels and a merge commit. See i for diffs."
+story.exercise = "Read channels.json and both files in requests/. After the run, use ./bin/demo-env {{cli}} status --json. Substitute gitResult.resultSha for SHA in git show SHA:channels.json. Check email, sms and push. Compare with git show main:channels.json."
 steps = { author = "Adding channel", show = "Reading channels.json" }
 instructions = """
 Save the files with their paths in an empty directory without .git. You need Python 3, Git 2.36 or later, and /usr/bin/env. No Claude Code installation, keys, proxies, network or real notification delivery are used.

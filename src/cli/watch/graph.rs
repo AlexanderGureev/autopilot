@@ -1,6 +1,6 @@
 use crate::app::{Map, Names, Plan};
 
-pub(super) struct Graph {
+pub(in crate::cli) struct Graph {
     pub id: String,
     pub key: String,
     pub title: String,
@@ -10,7 +10,7 @@ pub(super) struct Graph {
     pub width: usize,
 }
 
-pub(super) struct Row {
+pub(in crate::cli) struct Row {
     pub id: String,
     pub lane: usize,
     pub rails: String,
@@ -80,7 +80,7 @@ impl Graph {
             .expect("task in the current plan")
     }
 
-    fn build(
+    pub(in crate::cli) fn build(
         plan: &Plan,
         task: &str,
         mut order: Vec<&String>,

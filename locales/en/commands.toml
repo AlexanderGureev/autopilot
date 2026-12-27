@@ -72,7 +72,8 @@ In the gallery
  ↑↓ select     Enter start, return or repeat    q quit
  p plan        h history and results            c editable copy
 Preview saves a training project. For queues it also adds the local tasks.
-In the result, f opens verified files, i shows paths and w opens the graph and sessions.
+Use g for an exercise in the gallery or result. In a preview g shows the full plan and j shows JSON.
+Open a live run from history to follow it. In the result, f opens verified files, i shows paths and Git commands, and w opens the graph and sessions.
 During a run, q returns to the list and leaves work in the background.
 If ~/.local/bin is not on PATH, run "$HOME/.local/bin/autopilot" demo (or autopilot demo if ap is taken)."""
 result = """

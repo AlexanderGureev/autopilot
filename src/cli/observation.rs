@@ -358,6 +358,22 @@ pub(super) fn candidate(locale: &Locale, v: &Candidate, limit: usize, details: b
     for (name, state) in &v.checks {
         write!(text, "\n{name} · {state}").unwrap();
     }
+    conflict(locale, v, limit, &mut text);
+    if details && let Some(sha) = &v.candidate_sha {
+        write!(text, "\n{}", comparison(locale, c, sha)).unwrap();
+        if v.independent && v.stage == Stage::Included {
+            write!(
+                text,
+                "\n{}",
+                save(locale, &format!("git branch NAME {sha}"))
+            )
+            .unwrap();
+        }
+    }
+    text
+}
+
+pub(super) fn conflict(locale: &Locale, v: &Candidate, limit: usize, text: &mut String) {
     if v.resolution != Resolution::None {
         let how = match v.resolution {
             Resolution::None => unreachable!(),
@@ -375,18 +391,6 @@ pub(super) fn candidate(locale: &Locale, v: &Candidate, limit: usize, details: b
             write!(text, "\n{more}").unwrap();
         }
     }
-    if details && let Some(sha) = &v.candidate_sha {
-        write!(text, "\n{}", comparison(locale, c, sha)).unwrap();
-        if v.independent && v.stage == Stage::Included {
-            write!(
-                text,
-                "\n{}",
-                save(locale, &format!("git branch NAME {sha}"))
-            )
-            .unwrap();
-        }
-    }
-    text
 }
 
 pub(super) fn save(locale: &Locale, command: &str) -> String {

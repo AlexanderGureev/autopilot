@@ -48,12 +48,26 @@ impl Frame<'_> {
         let clock = format!("   {}", self.elapsed);
         let state = [(tone, status.as_str()), (BOLD, clock.as_str())];
         let place = |line: &mut Line| {
-            line.put(BOLD, plan.project());
-            line.put(FAINT, "  /  ");
+            // A build-specific workspace is named for its binary. Show
+            // the enclosing project's name instead of its version and digest.
+            let mut project = plan.project();
+            if let Some(build) = &self.s.build
+                && project.rsplit_once('-') == Some((&build.version, &build.sha256))
+                && let Some(parent) = std::path::Path::new(&plan.workspace)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|p| p.to_str())
+            {
+                project = parent;
+            }
+            line.put(BOLD, project);
             let name = plan.queue.as_ref().map_or(plan.workflow.as_str(), |q| {
                 q.label().trim_start_matches("refs/heads/")
             });
-            line.put(MUTED, name);
+            if name != project {
+                line.put(FAINT, "  /  ");
+                line.put(MUTED, name);
+            }
         };
         let facts = self.outcome(graphs);
 

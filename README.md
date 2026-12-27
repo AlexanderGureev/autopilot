@@ -25,7 +25,9 @@ Press `Enter` on `feature`. Two reviewers check a new `--json` option. One catch
 
 ![Running feature and inspecting the result in the demo gallery](docs/assets/demo.gif)
 
-Press `p` to preview a plan, `q` during a run to return to the gallery, `h` for results or `c` to save an editable copy.
+Press `p` for the plan or `g` for a hands-on exercise. During a run, `q` returns to the gallery and leaves the work running. Open results with `h` → `Enter`.
+
+Try `invoices` next. Press `c` to save a copy and follow the commands on screen. Correct one invoice and run again to see which steps Autopilot reuses.
 
 To reopen the gallery, run `~/.local/bin/autopilot demo`. You can also [set up the shortcut `ap demo`](docs/guide.md#the-ap-shortcut).
 

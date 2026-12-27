@@ -2071,6 +2071,26 @@ pub(super) fn agent(dir: &Sandbox, id: &str) {
     watch.input.write_all(b"q").unwrap();
     watch.finish(0);
 }
+
+fn plain(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 // A real PTY is needed to prove that the gallery, foreground launcher and
 // observer take turns reading the same descriptor and restore its flags.
 pub(super) fn gallery() {
@@ -2109,8 +2129,28 @@ pub(super) fn gallery() {
     tty.expect("Live demos");
     assert!(!data.exists());
     assert!(!dir.home.path().join(".local/state/autopilot").exists());
+    // The installer need not own either short name. The shown commands
+    // must work after changing directory, even outside the caller's PATH.
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    let bin = dir.home.path().join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_autopilot"), bin.join("autopilot")).unwrap();
+    dir.write("no-tools/ap", "#!/bin/sh\nexit 91\n");
+    fs::set_permissions(
+        dir.root.path().join("no-tools/ap"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     key(&mut tty, b"c", "autopilot-feature");
-    key(&mut tty, b"\r", "Copy ready");
+    let copied = key(&mut tty, b"\r", "Esc Back");
+    assert!(copied.contains("Copy ready") && copied.contains("Try it in this copy"));
+    assert!(copied.contains("cd ./autopilot-feature"), "{copied}");
+    assert!(
+        copied.contains(r#""$HOME/.local/bin/autopilot" add 010-json.txt"#),
+        "{copied}"
+    );
+    assert!(copied.contains("workflows/feature.toml") && !copied.contains("ap add 010-json.txt"));
     let copy = dir.root.path().join("autopilot-feature");
     assert!(!copy.join(".git").exists());
     assert!(!data.exists());
@@ -2187,6 +2227,11 @@ pub(super) fn gallery() {
     key(&mut tty, b"h", "History");
     let summary = key(&mut tty, b"\r", "f View files");
     assert!(summary.contains("tasks.py list --json") && summary.contains("Write docs"));
+    assert!(
+        summary.contains("J1/review-text requested a fix")
+            && summary.contains("Checks passed · J1/review-json + J1/review-text"),
+        "{summary}"
+    );
     assert!(!summary.contains("import argparse") && !summary.contains("/artifacts/"));
     key(&mut tty, b"f", "import argparse");
     key(&mut tty, b"\x1b", "f View files");
@@ -2297,8 +2342,17 @@ pub(super) fn gallery() {
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect("Live demos");
     key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B", "› competitors");
-    let preview = key(&mut tty, b"p", "research × N");
+    let preview = key(&mut tty, b"p", "Esc Back");
     assert!(preview.contains("topic=\"cli\""), "{preview}");
+    let (_, research) = preview.split_once("search").unwrap();
+    assert!(
+        research
+            .split_once("research × N")
+            .unwrap()
+            .1
+            .contains("combine"),
+        "{preview}"
+    );
     let plans = project("competitors");
     let offers = plans.join("offers.csv");
     let saved = fs::read(&offers).unwrap();
@@ -2317,11 +2371,26 @@ pub(super) fn gallery() {
     key(&mut tty, b"\r", "research/0");
     key(&mut tty, b"\r", "cli-alpha | 60 USD/month | 5 x 12");
     key(&mut tty, b"q", "Pricing five seats");
+    // Opening history mid-run must stay live through the final result.
+    key(&mut tty, b"h", "History");
+    tty.input.write_all(b"\r").unwrap();
+    let live = tty.expect_matching("5 of 5 steps", |seen| plain(seen).contains("5 of 5 steps"));
+    assert!(
+        !live.contains(concat!(env!("CARGO_PKG_VERSION"), "-")) && live.contains("competitors"),
+        "{live}"
+    );
+    key(&mut tty, b"q", "Live demos");
 
     // The driver keeps the question while the gallery previews another
     // project. Only a new decision after explicit resume may release export.
     key(&mut tty, b"\x1b[B", "Your approval required");
-    key(&mut tty, b"p", "author/write");
+    let preview = key(&mut tty, b"p", "Esc Back");
+    assert!(
+        preview.contains("author/write")
+            && preview.contains("No automatic repair")
+            && !preview.contains("On rejection, return"),
+        "{preview}"
+    );
     let prompt = "Export this edition to news.md locally?";
     key(&mut tty, b"\r", prompt);
     let news = project("newsroom");
@@ -2571,6 +2640,7 @@ fn gallery_recovery() {
     let failed_frame = failed.rsplit("\x1b[2J").next().unwrap_or(&failed);
     assert!(
         failed_frame.contains("J1/publish")
+            && failed_frame.contains("HTTP 503")
             && failed_frame.contains("The step was not accepted")
             && failed_frame.contains("J1:J1/publish:1")
             && failed_frame.contains("w Graph and attempts"),
@@ -2918,6 +2988,32 @@ fn gallery_recovery() {
     ru.finish(0);
 }
 
+// The run command prints its own handover before the gallery takes the
+// terminal back. Check only the final, fully rendered gallery screen.
+fn git_result(tty: &mut Terminal) -> String {
+    let seen = tty.expect_matching("Git result", |seen| {
+        let frame = seen.rsplit("\x1b[2J").next().unwrap();
+        frame.contains("Series · complete") && frame.contains("q Back")
+    });
+    seen.rsplit("\x1b[2J").next().unwrap().to_owned()
+}
+
+// Full SHAs and preservation commands are in the secondary view.
+fn git_details(tty: &mut Terminal, sha: &str) -> String {
+    tty.input.write_all(b"i").unwrap();
+    let mut details = tty.expect("Esc Back");
+    while !plain(&details).contains(&format!("git branch NAME {sha}"))
+        || !(details.contains("--attr-source=")
+            || plain(&details).contains("An external diff needs Git with --attr-source support."))
+    {
+        tty.input.write_all(b"\x1b[6~").unwrap();
+        details.push_str(&tty.expect("Esc Back"));
+    }
+    tty.input.write_all(b"\x1b").unwrap();
+    tty.expect("q Back");
+    details
+}
+
 // Criterion 3: real PTY view of the Git demo queue, contributions, audit
 // conclusion, diff hints (with and without --attr-source), preservation and
 // targeted cleanup.
@@ -2972,25 +3068,6 @@ fn gallery_git() {
         String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
     };
 
-    let plain = |raw: &str| {
-        let mut out = String::new();
-        let mut chars = raw.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                out.push(' ');
-            } else {
-                out.push(c);
-            }
-        }
-        out.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
-
     // Navigate to git, inspect checked plan, start, wait for completion, and
     // verify comparison hints, audit conclusion, patch viewer and paths in EN and RU.
     let mut tty = Terminal::open(&dir, &["demo"]);
@@ -3015,7 +3092,7 @@ fn gallery_git() {
             && queue.contains("J3"),
         "{queue}"
     );
-    let mut shown = tty.expect("Series · complete");
+    let mut shown = git_result(&mut tty);
 
     let repo = project(&data);
     let first = invoke(dir.home.path(), &repo, &["status"], 0);
@@ -3042,11 +3119,15 @@ fn gallery_git() {
         .unwrap()
         .to_owned();
 
-    // Scroll through the finished result in EN and verify every section, patch and paths.
-    while !shown.contains("Audit passed") {
-        tty.input.write_all(b"\x1b[6~").unwrap();
-        shown.push_str(&tty.expect("f View files"));
-    }
+    assert!(
+        shown.contains("Audit passed")
+            && shown.contains("support.patch")
+            && shown.contains(&ind_sha[..8])
+            && !shown.contains(&series_sha)
+            && !shown.contains("--attr-source="),
+        "{shown}"
+    );
+    shown.push_str(&git_details(&mut tty, &ind_sha));
     let flat = plain(&shown);
     assert!(
         flat.contains(&series_sha)
@@ -3133,7 +3214,7 @@ fn gallery_git() {
         flat_ru.contains(
             &russian("Source branch {branch} stayed at {base}")
                 .replace("{branch}", "main")
-                .replace("{base}", &base_sha)
+                .replace("{base}", &base_sha[..8])
         ),
         "{flat_ru}"
     );
@@ -3169,7 +3250,7 @@ exec /usr/bin/git "$@"
         "› git",
     );
     key(&mut tty, b"\r", "010-r4t3s");
-    let mut degraded = tty.expect("Series · complete");
+    let mut degraded = git_result(&mut tty);
     let no_attr_repo = project(&no_attr.home.path().join(".local/share/autopilot/demos"));
     let st = invoke(no_attr.home.path(), &no_attr_repo, &["status"], 0)["data"].take();
     assert_eq!(st["gitResult"]["diff"], Value::Null);
@@ -3190,10 +3271,7 @@ exec /usr/bin/git "$@"
         .as_str()
         .unwrap();
 
-    while !degraded.contains("Audit passed") {
-        tty.input.write_all(b"\x1b[6~").unwrap();
-        degraded.push_str(&tty.expect("f View files"));
-    }
+    degraded.push_str(&git_details(&mut tty, i_sha));
     let flat_degraded = plain(&degraded);
     assert!(
         flat_degraded.contains("unsupported --attr-source")
@@ -3583,7 +3661,7 @@ fn gallery_team() {
         guide.contains("Steps  /  team")
             && guide.contains(":add urgent.txt --after J1")
             && guide.contains(":move J5 --first")
-            && guide.contains("ap resume --run ID"),
+            && guide.contains("resume --run ID"),
         "{guide}"
     );
     key(&mut tty, b"\x1b", "q Quit");
@@ -3900,7 +3978,7 @@ fn gallery_team() {
         "{details}"
     );
     let guide_back = key(&mut tty, b"g", "Esc Back");
-    assert!(guide_back.contains("ap resume --run ID"), "{guide_back}");
+    assert!(guide_back.contains("resume --run ID"), "{guide_back}");
     key(&mut tty, b"\x1b", "q Back");
     key(&mut tty, b"r", "An answer is needed");
     key(&mut tty, b"?", "Mobile Store build 42");
@@ -3968,24 +4046,6 @@ fn gallery_conflict() {
         tty.input.write_all(keys).unwrap();
         tty.expect(expected)
     };
-    let plain = |raw: &str| {
-        let mut out = String::new();
-        let mut chars = raw.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                out.push(' ');
-            } else {
-                out.push(c);
-            }
-        }
-        out.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
     let select = |tty: &mut Terminal, tail: &str| {
         tty.input
             .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
@@ -4035,11 +4095,11 @@ fn gallery_conflict() {
     );
 
     key(&mut tty, b"\r", "Detach");
-    let mut shown = tty.expect("Series · complete");
-    while !plain(&shown).contains("Local simulator runs claude") {
-        tty.input.write_all(b"\x1b[6~").unwrap();
-        shown.push_str(&tty.expect("q Back"));
-    }
+    let mut shown = git_result(&mut tty);
+    assert!(
+        plain(&shown).contains("Local simulator runs claude"),
+        "{shown}"
+    );
 
     let repo = project(&data);
     let first = invoke(dir.home.path(), &repo, &["status"], 0);
@@ -4055,11 +4115,16 @@ fn gallery_conflict() {
     let order = first["data"]["order"].as_array().unwrap();
     let conflicted_job = order[1].as_str().unwrap().to_owned();
 
+    assert!(
+        shown.contains("[\"email\",\"sms\",\"push\"]") && !shown.contains("--attr-source="),
+        "{shown}"
+    );
+    shown.push_str(&git_details(&mut tty, &result_sha));
     let flat = plain(&shown);
     assert!(
         flat.contains(&base_sha)
             && flat.contains(&result_sha)
-            && flat.contains(&format!("Source branch main stayed at {base_sha}"))
+            && flat.contains(&format!("Source branch main stayed at {:.8}", base_sha))
             && flat.contains("--attr-source=")
             && flat.contains(&format!("git branch NAME {result_sha}"))
             && flat.contains("Merge conflict resolved by an agent · files 1")
@@ -4152,7 +4217,7 @@ fn gallery_conflict() {
         flat_ru.contains(
             &russian("Source branch {branch} stayed at {base}")
                 .replace("{branch}", "main")
-                .replace("{base}", &base_sha)
+                .replace("{base}", &base_sha[..8])
         ) && flat_ru.contains(&russian("Merge conflict resolved by an agent"))
             && flat_ru.contains("channels.json")
             && flat_ru.contains("[\"email\",\"sms\",\"push\"]"),
@@ -4195,7 +4260,7 @@ exec /usr/bin/git "$@"
     tty.expect("Live demos");
     select(&mut tty, "q Quit");
     key(&mut tty, b"\r", "Detach");
-    let mut degraded = tty.expect("Series · complete");
+    let mut degraded = git_result(&mut tty);
     let no_attr_repo = project(&no_attr.home.path().join(".local/share/autopilot/demos"));
     let st = invoke(no_attr.home.path(), &no_attr_repo, &["status"], 0)["data"].take();
     assert_eq!(st["gitResult"]["diff"], Value::Null);
@@ -4207,10 +4272,7 @@ exec /usr/bin/git "$@"
     );
     let b_sha = st["gitResult"]["baseSha"].as_str().unwrap();
     let s_sha = st["gitResult"]["resultSha"].as_str().unwrap();
-    while !plain(&degraded).contains("[\"email\",\"sms\",\"push\"]") {
-        tty.input.write_all(b"\x1b[6~").unwrap();
-        degraded.push_str(&tty.expect("q Back"));
-    }
+    degraded.push_str(&git_details(&mut tty, s_sha));
     let flat_degraded = plain(&degraded);
     assert!(
         flat_degraded.contains("unsupported --attr-source")

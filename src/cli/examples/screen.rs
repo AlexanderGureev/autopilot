@@ -6,6 +6,7 @@ use rustix::termios::{self, OptionalActions};
 use std::io;
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use unicode_width::UnicodeWidthStr;
 
 pub(super) struct Screen<'a> {
     display: Display,
@@ -79,6 +80,27 @@ fn read() -> io::Result<Key> {
     })
 }
 
+// Keep each key with its label when a narrow terminal needs another row.
+fn controls(hints: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in hints.lines() {
+        let mut row = String::new();
+        for label in line.split("   ") {
+            if !row.is_empty() {
+                if row.width() + 3 + label.width() > width {
+                    rows.extend(wrap(&row, width));
+                    row.clear();
+                } else {
+                    row.push_str("   ");
+                }
+            }
+            row.push_str(label);
+        }
+        rows.extend(wrap(&row, width));
+    }
+    rows
+}
+
 impl<'a> Screen<'a> {
     pub fn open(stopped: &'a AtomicBool) -> Result<Self, Error> {
         let output = terminal().map_err(Error::io)?;
@@ -96,6 +118,12 @@ impl<'a> Screen<'a> {
         })
     }
 
+    pub fn columns() -> Result<usize, Error> {
+        termios::tcgetwinsize(io::stdout())
+            .map(|s| usize::from(s.ws_col))
+            .map_err(|e| Error::io(e.into()))
+    }
+
     pub fn key(
         &mut self,
         heading: &str,
@@ -107,7 +135,7 @@ impl<'a> Screen<'a> {
         let width = usize::from(size.ws_col).saturating_sub(3).max(2);
         let height = usize::from(size.ws_row).max(3);
         let mut header = wrap(heading, width);
-        let mut footer = wrap(hints, width);
+        let mut footer = controls(hints, width);
         let mut body = wrap(text, width);
         if select && header.len() + footer.len() + body.len() > height {
             footer.push("↕ PgUp/PgDn".into());

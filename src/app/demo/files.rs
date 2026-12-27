@@ -2,10 +2,10 @@ use super::{
     Add, Artifact, AuditResult, Error, Example, Gallery, Job, Outputs, Requirements, Status,
     bad_reply, changed, materials, occupied,
 };
-use crate::app::Sources;
 use crate::app::environment;
 use crate::app::receipt;
 use crate::app::runs::{self, Entry, Scope};
+use crate::app::{Map, Sources};
 use crate::message::{Message, msg};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -637,6 +637,24 @@ impl Gallery<'_> {
         current.ok_or_else(changed)
     }
 
+    pub fn failure_reason(
+        &self,
+        example: &Example,
+        entry: &Entry,
+        id: &str,
+    ) -> Result<Option<String>, Error> {
+        let a = &entry.address;
+        let reply = self.json(
+            Path::new(&a.workspace),
+            Some(entry),
+            &["inspect", id, "--run", &a.id],
+            &self.read_env(example, entry)?,
+        )?;
+        Ok(reply["data"]["nodes"][id]["state"]["reason"]
+            .as_str()
+            .map(str::to_owned))
+    }
+
     pub fn outputs(
         &self,
         example: &Example,
@@ -648,6 +666,7 @@ impl Gallery<'_> {
         let env = self.read_env(example, entry)?;
         let mut outputs = Outputs::default();
         let mut reusable = false;
+        let mut resources = Map::new();
         for job in &status.jobs {
             let id = &job.job_id;
             let inspected =
@@ -666,6 +685,50 @@ impl Gallery<'_> {
             let is_git_delivery = status.git_result.is_some()
                 || job.accepted.is_some()
                 || data["delivery"].is_object();
+            if !is_git_delivery && status.state == super::RunState::Succeeded {
+                for (step, node) in nodes {
+                    let review = &node["review"];
+                    review_highlights(step, review, &mut outputs.highlights);
+                    if let Some(used) = node["planned"]["resources"]
+                        .as_array()
+                        .filter(|v| !v.is_empty())
+                    {
+                        resources.insert(
+                            step.clone(),
+                            used.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                    }
+                    let attempts = node["attemptIds"].as_array().ok_or_else(changed)?;
+                    if attempts.len() > 1
+                        && (review.is_null() || status.counts.retries.contains_key(step))
+                    {
+                        let first = attempts[0].as_str().ok_or_else(changed)?;
+                        let previous = self.json(
+                            root,
+                            Some(entry),
+                            &["inspect", "--attempt", first, "--run", &a.id],
+                            &env,
+                        )?;
+                        if let Some(message) = previous["data"]["outcome"]["message"].as_str() {
+                            outputs.highlights.push(msg!(
+                                "First attempt · {step} · {message}",
+                                step,
+                                message
+                            ));
+                        }
+                        if review.is_null() {
+                            outputs.highlights.push(msg!(
+                                "Attempts · {step} × {n}",
+                                step,
+                                n = attempts.len()
+                            ));
+                        }
+                    }
+                }
+            }
             if nodes
                 .values()
                 .any(|n| n["diagnostics"]["reuse"]["decision"].is_string())
@@ -708,7 +771,7 @@ impl Gallery<'_> {
                         let file_name = value.as_str().unwrap_or(name);
                         match artifact(&a.id, path, digest) {
                             Ok(contents) => outputs.files.push(Artifact {
-                                job_id: id.clone(),
+                                sha256: digest.to_owned(),
                                 name: file_name.to_owned(),
                                 path: path.to_owned(),
                                 contents,
@@ -730,6 +793,17 @@ impl Gallery<'_> {
                     }
                 }
             }
+        }
+        if status.state == super::RunState::Succeeded
+            && status.jobs.iter().any(|j| !j.after.is_empty())
+        {
+            let events = self.text(
+                root,
+                Some(entry),
+                &["events", "--run", &a.id, "--json"],
+                &env,
+            )?;
+            dispatch_highlights(&events, &status.jobs, &resources, &mut outputs.highlights)?;
         }
         for audit in &status.audits {
             let id = &audit.job_id;
@@ -781,6 +855,83 @@ impl Gallery<'_> {
         }
         Ok(outputs)
     }
+}
+
+// The same review appears on the author and its reviewers.
+fn review_highlights(step: &str, review: &Value, text: &mut Vec<Message>) {
+    if review["author"].as_str() == Some(step) {
+        if let Some(feedback) = review["repair"]["repair"].as_array() {
+            for issue in feedback {
+                if let (Some(check), Some(message)) =
+                    (issue["nodeId"].as_str(), issue["message"].as_str())
+                {
+                    text.push(msg!(
+                        "↩ {check} requested a fix · {message}",
+                        check,
+                        message
+                    ));
+                }
+            }
+        }
+        if let Some(checks) = review["verdicts"].as_object() {
+            let passed = checks
+                .iter()
+                .filter(|(_, v)| v["accepted"] == true)
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
+            if !passed.is_empty() {
+                text.push(msg!(
+                    "✓ Checks passed · {steps}",
+                    steps = passed.join(" + ")
+                ));
+            }
+        }
+    }
+}
+
+// Priority order can differ from the first dispatch of each job.
+fn dispatch_highlights(
+    events: &str,
+    jobs: &[Job],
+    resources: &Map<String>,
+    text: &mut Vec<Message>,
+) -> Result<(), Error> {
+    let label = |job: &Job| job.source.as_ref().map_or(&job.job_id, |s| &s.key).clone();
+    let mut pending: Map<_> = jobs.iter().map(|j| (j.job_id.clone(), label(j))).collect();
+    let mut links = Vec::new();
+    for job in jobs {
+        for dependency in &job.after {
+            if let Some(parent) = pending.get(dependency) {
+                links.push(format!("{} ← {parent}", label(job)));
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    for line in events.lines() {
+        let record: Value = serde_json::from_str(line).map_err(bad_reply)?;
+        let mut batch = Vec::new();
+        for action in record["data"]["actions"].as_array().ok_or_else(changed)? {
+            if action["type"] == "start"
+                && let Some(mut name) = action["jobId"].as_str().and_then(|job| pending.remove(job))
+            {
+                if let Some(used) = action["nodeId"].as_str().and_then(|id| resources.get(id)) {
+                    name.push_str(&format!(" ({used})"));
+                }
+                batch.push(name);
+            }
+        }
+        if !batch.is_empty() {
+            groups.push(batch.join(" + "));
+        }
+    }
+
+    if !links.is_empty() {
+        text.push(msg!("Dependencies · {links}", links = links.join(", ")));
+    }
+    if !groups.is_empty() {
+        text.push(msg!("Start order · {jobs}", jobs = groups.join(" → ")));
+    }
+    Ok(())
 }
 
 fn artifact(id: &str, path: &str, digest: &str) -> io::Result<Message> {

@@ -85,7 +85,7 @@ impl Example {
     pub fn preview(&self) -> String {
         self.preview
             .map(str::to_owned)
-            .unwrap_or_else(|| self.requirements().command(self.name, "plan"))
+            .unwrap_or_else(|| self.requirements().command("ap", self.name, "plan"))
     }
 
     pub(super) fn repository(&self) -> Option<Repository> {
@@ -102,7 +102,7 @@ impl Example {
 
     // In a fresh copy the queue assigns J1, J2, ... . A live import uses
     // the IDs returned by add, even for the very first dependency.
-    pub fn commands(&self) -> Option<String> {
+    pub fn commands(&self, cli: &str) -> Option<String> {
         let demo = self.demo.as_ref()?;
         let prefix = if demo.clients.is_empty() {
             ""
@@ -129,8 +129,8 @@ impl Example {
         if let Start::Queue(_, adds) = demo.start {
             if demo.repository.is_some() && adds.iter().any(|add| !matches!(add, Add::Workflow(_)))
             {
-                lines.push(format!("{prefix}ap available"));
-                lines.push(format!("{prefix}ap add --all --dry-run"));
+                lines.push(format!("{prefix}{cli} available"));
+                lines.push(format!("{prefix}{cli} add --all --dry-run"));
             }
             let mut jobs = Vec::new();
             for add in adds {
@@ -139,7 +139,7 @@ impl Example {
                     .map(|(k, id): &(&str, String)| (*k, id.as_str()))
                     .collect();
                 lines.push(format!(
-                    "{prefix}ap {}",
+                    "{prefix}{cli} {}",
                     add.args(&ids).expect("catalog order").join(" ")
                 ));
                 match add {
@@ -156,7 +156,7 @@ impl Example {
         for command in ["plan", "run"] {
             lines.push(format!(
                 "{prefix}{}",
-                requirements.command(self.name, command)
+                requirements.command(cli, self.name, command)
             ));
         }
         Some(lines.join("\n"))
@@ -211,6 +211,8 @@ pub(crate) struct Status {
     pub live: bool,
     pub counts: Counts,
     pub attention: Vec<super::view::Progress>,
+    #[serde(default)]
+    pub unknown: super::Map<String>,
 
     pub jobs: Vec<Job>,
     #[serde(default)]
@@ -228,6 +230,8 @@ pub(crate) struct Status {
 pub(crate) struct Counts {
     pub steps: super::view::StepCounts,
     pub repairs: super::Map<usize>,
+    #[serde(default)]
+    pub retries: super::Map<usize>,
 }
 
 #[derive(Deserialize)]
@@ -266,13 +270,14 @@ pub(crate) enum Choice<'a> {
 
 #[derive(Default)]
 pub(crate) struct Outputs {
+    pub highlights: Vec<Message>,
     pub text: Vec<Message>,
     pub files: Vec<Artifact>,
     pub audits: Vec<AuditResult>,
 }
 
 pub(crate) struct Artifact {
-    pub job_id: String,
+    pub sha256: String,
     pub name: String,
     pub path: String,
     pub contents: Message,
@@ -954,9 +959,12 @@ impl Requirements {
         args
     }
 
-    fn command(&self, name: &str, command: &str) -> String {
+    fn command(&self, cli: &str, name: &str, command: &str) -> String {
         let args = self.args(name, command);
-        format!("ap {}", shlex::try_join(args).expect("catalog arguments"))
+        format!(
+            "{cli} {}",
+            shlex::try_join(args).expect("catalog arguments")
+        )
     }
 
     fn complete(&self, jobs: &[Job]) -> bool {

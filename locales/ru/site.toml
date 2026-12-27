@@ -228,7 +228,7 @@
 "Install the CLI" = "Установите CLI"
 "The installer checks the archive’s SHA-256 and installs the stable release in <code>~/.local/bin</code>." = "Установщик проверит SHA-256 архива и&nbsp;установит стабильный выпуск в&nbsp;<code>~/.local/bin</code>."
 "Open the gallery" = "Откройте галерею"
-"Choose a demo with the arrows. Press <code>p</code> for the plan or <code>c</code> to save an editable copy." = "Выберите демо стрелками. Нажмите <code>p</code> для просмотра плана или <code>c</code>, чтобы сохранить копию для правок."
+"Choose a demo with the arrows. Press <code>p</code> for the plan, <code>g</code> for an exercise or <code>c</code> for an editable copy." = "Выберите демо стрелками. Нажмите <code>p</code> для просмотра плана, <code>g</code> для упражнения или <code>c</code> для сохранения копии."
 "Run the first demo" = "Запустите первый показ"
 "Press Enter on <code>feature</code>. Two reviewers check a fix before tests run. Press <code>q</code> to return to the gallery while work continues." = "Нажмите Enter на&nbsp;<code>feature</code>. Два ревьюера проверят исправление до&nbsp;запуска тестов. Нажмите <code>q</code>, чтобы вернуться в&nbsp;галерею и&nbsp;оставить задачу в&nbsp;фоне."
 "Stable release" = "Стабильный релиз"

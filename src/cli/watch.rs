@@ -1,7 +1,7 @@
 mod actions;
 mod card;
 mod frame;
-mod graph;
+pub(super) mod graph;
 mod marks;
 mod pages;
 pub(super) mod paint;

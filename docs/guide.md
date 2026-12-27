@@ -37,6 +37,10 @@ For Russian, run `export AUTOPILOT_LANG=ru`. To keep these settings in new termi
 
 `ap demo` opens the gallery. Press `Enter` to start, `p` to preview, `h` for history and `c` for an editable copy. Demos require Python 3, plus Git 2.36+ for `git` and `conflict`. A preview creates a training project and can populate its local queue.
 
+In the gallery, press `g` for an exercise. The copy screen shows the commands for your installation. For `invoices`, run the copy, change 95.00 to 90.00 in `inbox/INV-102.txt` and repeat from the add command. Only that invoice needs preparing again.
+
+In a preview, `g` switches to the full plan and `j` to JSON. During execution, `q` returns to the gallery. Use `h` → `Enter` to follow a running job or read a finished result. There, `f` opens verified files, `w` shows the graph and attempts, and `i` shows paths and the Git commands to compare and save commits before cleanup.
+
 In `agents` and `conflict`, use `ap demo NAME` to return. In their directories and copies, prefix commands with `./bin/demo-env`, including `./bin/demo-env ap resume --run ID`. This selects the simulator even if you have Claude installed.
 
 ## Building a graph

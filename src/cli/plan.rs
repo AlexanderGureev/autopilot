@@ -380,6 +380,25 @@ pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
     }
 }
 
+// A zero automatic budget can still leave a manual Git repair.
+pub(super) fn integration_repair(locale: &Locale, plan: &Plan, id: &str) -> Option<String> {
+    let queue = plan.queue.as_ref()?;
+    let chain = queue.chains.get(plan.job(id))?;
+    if chain.candidate.as_deref() == Some(id) {
+        return Some(match queue.resolver() {
+            Some(resolver) => tr!(
+                locale,
+                "Integration fix ↩ {resolver}  ·  shared maxRepairs = {n}",
+                resolver,
+                n = plan.reviews[id].max_repairs
+            ),
+            None => tr!(locale, "A manual integration fix"),
+        });
+    }
+    (chain.snapshot == id && chain.author.is_none())
+        .then(|| tr!(locale, "A new snapshot after a manual fix"))
+}
+
 // Keep the facts and their order common to the terminal, text and Markdown plans.
 // The terminal can group and wrap them without parsing the printed CLI output.
 pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, String)> {
@@ -604,34 +623,17 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
             tr!(locale, "Checks"),
             tr!(locale, "Checks of one version  {checks}", checks),
         ));
-        let q = plan.queue.as_ref();
-        if let Some(chain) = q.and_then(|q| q.chains.get(plan.job(id)))
-            && chain.candidate.as_deref() == Some(id)
-        {
-            if let Some(resolver) = q.unwrap().resolver() {
-                lines.push((
-                    tr!(locale, "Repair"),
-                    tr!(
-                        locale,
-                        "Integration fix ↩ {resolver}  ·  shared maxRepairs = {n}",
-                        resolver,
-                        n = r.max_repairs
-                    ),
-                ));
-            } else {
-                lines.push((
-                    tr!(locale, "Repair"),
-                    tr!(locale, "A manual integration fix"),
-                ));
-            }
-        } else if q
-            .and_then(|q| q.chains.get(plan.job(id)))
-            .is_some_and(|c| c.snapshot == id && c.author.is_none())
-        {
+        if let Some(action) = integration_repair(locale, plan, id) {
+            lines.push((tr!(locale, "Repair"), action));
+        } else if r.max_repairs == 0 {
             lines.push((
                 tr!(locale, "Repair"),
-                tr!(locale, "A new snapshot after a manual fix"),
+                tr!(
+                    locale,
+                    "Rejection stops this version. No automatic repair (maxRepairs = 0)."
+                ),
             ));
+            return lines;
         } else {
             lines.push((
                 tr!(locale, "Repair"),

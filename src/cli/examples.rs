@@ -60,7 +60,7 @@ pub(super) fn examples(
         .examples()
         .remove(name)
         .expect("example card");
-    if let Some(commands) = e.commands() {
+    if let Some(commands) = e.commands("ap") {
         about.instructions = about
             .instructions
             .replace("{{commands}}", &commands.replace('\n', "\n  "));

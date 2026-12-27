@@ -20,6 +20,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn demo(
     locale: &Locale,
@@ -69,6 +70,27 @@ pub(crate) fn demo(
         }
         failure
     })
+}
+
+// The installer deliberately leaves existing names and the shell PATH alone.
+// Prefer the stable installed link only when it leads to this very executable.
+fn executable() -> Result<String, Error> {
+    let path = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(Error::io)?;
+    if let Some(home) = std::env::var_os("HOME")
+        && std::path::Path::new(&home)
+            .join(".local/bin/autopilot")
+            .canonicalize()
+            .as_ref()
+            .ok()
+            == Some(&path)
+    {
+        return Ok(r#""$HOME/.local/bin/autopilot""#.into());
+    }
+    Ok(shlex::try_quote(&path.to_string_lossy())
+        .expect("path without NUL")
+        .into_owned())
 }
 
 struct Browser<'a> {
@@ -162,7 +184,7 @@ impl Browser<'_> {
         loop {
             let mut screen = Screen::open(self.stopped)?;
             let (key, selected) = loop {
-                let mut text = String::from("\n");
+                let mut text = String::new();
                 let mut selected = None;
                 let mut enter = tr!(l, "Start demo");
                 let mut requirements = examples[index].requirements();
@@ -234,7 +256,7 @@ impl Browser<'_> {
                     parts.push(tr!(l, "Local simulator"));
                 }
                 parts.push(answer);
-                let timing = parts.join("   ·   ");
+                let timing = parts.join(" · ");
                 writeln!(text, "\n  {timing}\n").unwrap();
                 for (label, value) in [
                     (tr!(l, "Task"), &story.task),
@@ -243,16 +265,12 @@ impl Browser<'_> {
                 ] {
                     writeln!(
                         text,
-                        "  {label:<10} {}\n",
+                        "  {label:<10} {}",
                         value.replace('\n', "\n             ")
                     )
                     .unwrap();
                 }
-                let guide = story.guide.as_deref();
-                let mut info = String::new();
-                if guide.is_some() {
-                    info.push_str(&tr!(l, "g Steps   "));
-                }
+                let mut info = tr!(l, "g Steps   ");
                 if selected.is_some() {
                     info.push_str(&tr!(l, "i Paths   "));
                 }
@@ -275,9 +293,8 @@ impl Browser<'_> {
                         screen.follow = true;
                     }
                     Key::Esc | Key::Char('q') => return Ok(()),
-                    Key::Char('g') if guide.is_some() => break (key, selected),
                     Key::Char('i') if selected.is_some() => break (key, selected),
-                    Key::Enter | Key::Char('h' | 'c' | 'p') => break (key, selected),
+                    Key::Enter | Key::Char('h' | 'c' | 'p' | 'g') => break (key, selected),
                     _ => {}
                 }
             };
@@ -287,16 +304,9 @@ impl Browser<'_> {
             let mut id = None;
             let result = match key {
                 Key::Char('c') => self.copy(e),
-                Key::Char('g') => self.note(
-                    &tr!(l, "Steps  /  {name}", name = e.name),
-                    cards[e.name]
-                        .story
-                        .as_ref()
-                        .and_then(|s| s.guide.as_deref())
-                        .expect("card guide"),
-                ),
+                Key::Char('g') => self.guide(e),
                 Key::Char('h') => self.history(e),
-                Key::Char('i') => self.paths(e, selected.as_ref().expect("selected run"), &[]),
+                Key::Char('i') => self.paths(e, selected.as_ref().expect("selected run"), &[], ""),
                 Key::Char('p') => self.open(e, Choice::Plan, &mut id),
                 _ => self.open(e, Choice::Open(selected.as_ref()), &mut id),
             };
@@ -335,9 +345,30 @@ impl Browser<'_> {
                     changed,
                 } => {
                     let mut screen = Screen::open(self.stopped)?;
-                    let overview = overview(l, &plan, &clients)?;
                     let json = serde_json::to_string_pretty(&plan)
                         .map_err(|e| Error::Runtime(e.to_string().into()))?;
+                    let overview = match serde_json::from_value(plan) {
+                        Ok(plan) => overview(l, &plan, &clients)?,
+                        Err(error)
+                            if entry.as_ref().is_some_and(|e| {
+                                !e.closed && e.address.build.version != env!("CARGO_PKG_VERSION")
+                            }) =>
+                        {
+                            format!(
+                                "{}\n\n{text}",
+                                tr!(
+                                    l,
+                                    "Showing the pinned build's full plan. Preview unavailable · {error}",
+                                    error = error.to_string()
+                                )
+                            )
+                        }
+                        Err(error) => {
+                            return Err(Error::Runtime(
+                                msg!("Cannot read the checked plan.").within(error.to_string()),
+                            ));
+                        }
+                    };
                     let mut view = &overview;
                     let hints = match plan_action {
                         PlanAction::Start => {
@@ -433,7 +464,7 @@ impl Browser<'_> {
                 }
                 Key::Char('i') => {
                     drop(screen);
-                    return self.paths(example, entry, &[]);
+                    return self.paths(example, entry, &[], "");
                 }
                 Key::Char('w') if entry.closed => {
                     drop(screen);
@@ -491,9 +522,10 @@ impl Browser<'_> {
     fn partial(&self, example: &Example, entry: &Entry, status: &Status) -> Result<(), Error> {
         let mut screen = Screen::open(self.stopped)?;
         let text = format!(
-            "{}\n{}\n\nap cancel --run {}",
+            "{}\n{}\n\n{} cancel --run {}",
             self.incomplete(status),
             entry.address.workspace,
+            executable()?,
             entry.address.id
         );
         loop {
@@ -519,6 +551,7 @@ impl Browser<'_> {
         example: &Example,
         entry: &Entry,
         files: &[demo::Artifact],
+        details: &str,
     ) -> Result<(), Error> {
         let a = &entry.address;
         let mut text = format!(
@@ -529,13 +562,21 @@ impl Browser<'_> {
         if example.has_clients() {
             writeln!(
                 text,
-                "\nap demo {}\n./bin/demo-env ap watch --run {}\n./bin/demo-env ap resume --run {}",
-                example.name, a.id, a.id
+                "\n{cli} demo {}\n./bin/demo-env {cli} watch --run {}\n./bin/demo-env {cli} resume --run {}",
+                example.name, a.id, a.id, cli = executable()?
             )
             .unwrap();
         }
         for file in files {
-            writeln!(text, "\n{}\n{}", file.name, file.path).unwrap();
+            writeln!(
+                text,
+                "\n{}\n{}\nSHA-256  {}",
+                file.name, file.path, file.sha256
+            )
+            .unwrap();
+        }
+        if !details.is_empty() {
+            write!(text, "\n{details}").unwrap();
         }
         self.note(&tr!(self.locale, "Project and files"), &text)
     }
@@ -574,6 +615,10 @@ impl Browser<'_> {
         if status.state == RunState::Queued {
             return self.open(example, Choice::Plan, &mut None);
         }
+        if status.live && !entry.closed {
+            self.gallery.execute(example, entry, Command::Watch)?;
+            return Ok(());
+        }
         let title = format!(
             "{}  /  {}",
             self.state(example, &status),
@@ -582,6 +627,7 @@ impl Browser<'_> {
         let closed = matches!(status.state, RunState::Succeeded | RunState::Cancelled);
         let mut body = String::new();
         let mut files = Vec::new();
+        let mut details = String::new();
         let has_git =
             status.git_result.is_some() || status.jobs.iter().any(|job| job.accepted.is_some());
         if closed || has_git {
@@ -610,19 +656,27 @@ impl Browser<'_> {
                 )
                 .unwrap();
             }
+            for (step, n) in &status.counts.retries {
+                write!(
+                    body,
+                    "\n  {}",
+                    tr!(l, "Automatic retries · {step} × {n}", step, n)
+                )
+                .unwrap();
+            }
             body.push_str("\n\n");
             let outputs = self.gallery.outputs(example, entry, &status)?;
             files = outputs.files;
             if has_git {
-                render_git(l, &mut body, &status, &files, &outputs.audits);
+                render_git(l, &mut body, &mut details, &status, &outputs.audits);
             }
-            for value in outputs.text {
-                writeln!(
-                    body,
-                    "  {}",
-                    l.text(&value).trim_end().replace('\n', "\n  ")
-                )
-                .unwrap();
+            let only_files = outputs.text.is_empty();
+            for value in outputs.highlights.into_iter().chain(outputs.text) {
+                let mut line = l.text(&value);
+                for file in &files {
+                    line = line.replace(&file.sha256, &format!("{:.12}…", file.sha256));
+                }
+                writeln!(body, "  {}", line.trim_end().replace('\n', "\n  ")).unwrap();
             }
             if !closed && !status.attention.is_empty() {
                 for item in &status.attention {
@@ -631,6 +685,13 @@ impl Browser<'_> {
                         writeln!(body, "\n  ! {node}  {reason}").unwrap();
                     }
                 }
+            }
+            if only_files
+                && files.len() == 1
+                && files[0].name.ends_with(".md")
+                && let Some(title) = l.text(&files[0].contents).lines().next()
+            {
+                writeln!(body, "  {title}").unwrap();
             }
             if !files.is_empty() {
                 let names = files
@@ -663,9 +724,8 @@ impl Browser<'_> {
                     "{}\n{}\n",
                     tr!(
                         l,
-                        "Local simulator runs {clients}. Return with ap demo {name}, or run commands from this directory through ./bin/demo-env.",
-                        clients = status.requirements.clients.join(", "),
-                        name = example.name
+                        "Local simulator runs {clients}. Run commands from this directory through ./bin/demo-env.",
+                        clients = status.requirements.clients.join(", ")
                     ),
                     tr!(
                         l,
@@ -674,12 +734,35 @@ impl Browser<'_> {
                 )
                 .unwrap();
             }
-            body.push_str(&self.gallery.summary(example, entry)?);
+            for item in &status.attention {
+                let Some(id) = item.node_id.as_ref().or(item.job_id.as_ref()) else {
+                    continue;
+                };
+                let reason = item.reason.as_ref().map(|r| l.text(r)).unwrap_or_default();
+                writeln!(body, "\n  {id} · {}", l.phrase(&reason)).unwrap();
+                if let Some(attempt) = item.attempt_id.as_ref() {
+                    if status.unknown.get(id) == Some(attempt) {
+                        writeln!(body, "  {attempt} · {}\n  {}", tr!(l, "effect unknown"),
+                            tr!(l, "Check the external effects before deciding. Approval allows one retry of the action.")).unwrap();
+                    } else if item.kind == crate::app::view::Kind::Failed {
+                        writeln!(body, "  {attempt}").unwrap();
+                        if let Some(reason) = self.gallery.failure_reason(example, entry, id)? {
+                            writeln!(body, "  {reason}").unwrap();
+                        }
+                    }
+                }
+            }
+            if status.attention.is_empty() {
+                body.push_str(&self.gallery.summary(example, entry)?);
+            } else {
+                let next = if status.unknown.is_empty() {
+                    tr!(l, "Press r to resume. Use ? to review a pending question.")
+                } else {
+                    tr!(l, "Press w then ? to review the retry before deciding.")
+                };
+                write!(body, "\n  {next}").unwrap();
+            }
         }
-        let guide = self.cards[example.name]
-            .story
-            .as_ref()
-            .and_then(|s| s.guide.as_deref());
         let mut hints = String::new();
         if !files.is_empty() {
             hints.push_str(&tr!(l, "f View files   "));
@@ -687,9 +770,7 @@ impl Browser<'_> {
         if !closed && !status.live {
             hints.push_str(&tr!(l, "r Resume   "));
         }
-        if guide.is_some() {
-            hints.push_str(&tr!(l, "g Steps   "));
-        }
+        hints.push_str(&tr!(l, "g Steps   "));
         hints.push_str(&tr!(
             l,
             "i Paths   w Graph and attempts   ↑↓ Scroll   q Back"
@@ -702,18 +783,25 @@ impl Browser<'_> {
                 Key::Char('w') => Command::Watch,
                 Key::Char('r') if !closed && !status.live => Command::Resume,
                 Key::Char(c @ ('i' | 'f' | 'g'))
-                    if c == 'i'
-                        || (c == 'f' && !files.is_empty())
-                        || (c == 'g' && guide.is_some()) =>
+                    if c == 'i' || (c == 'f' && !files.is_empty()) || c == 'g' =>
                 {
                     drop(screen);
                     match c {
-                        'i' => self.paths(example, entry, &files)?,
+                        'i' => {
+                            if !closed && !status.attention.is_empty() {
+                                let summary = self.gallery.summary(example, entry)?;
+                                self.paths(
+                                    example,
+                                    entry,
+                                    &files,
+                                    &format!("{summary}\n{details}"),
+                                )?;
+                            } else {
+                                self.paths(example, entry, &files, &details)?;
+                            }
+                        }
                         'f' => self.files(&files)?,
-                        _ => self.note(
-                            &tr!(l, "Steps  /  {name}", name = example.name),
-                            guide.unwrap(),
-                        )?,
+                        _ => self.guide(example)?,
                     }
                     screen = Screen::open(self.stopped)?;
                     continue;
@@ -735,8 +823,31 @@ impl Browser<'_> {
         }
     }
 
+    fn guide(&self, example: &Example) -> Result<(), Error> {
+        let story = self.cards[example.name].story.as_ref().expect("demo card");
+        let cli = executable()?;
+        let mut text = story
+            .guide
+            .clone()
+            .unwrap_or_else(|| format!("{}\n{}\n{}", story.task, story.flow, story.result));
+        write!(
+            text,
+            "\n\n{}\n{}\n\n{} get examples {}",
+            tr!(self.locale, "Back in the gallery, press c to try it"),
+            story.exercise,
+            cli,
+            example.name
+        )
+        .unwrap();
+        self.note(
+            &tr!(self.locale, "Steps  /  {name}", name = example.name),
+            &text.replace("{{cli}}", &cli),
+        )
+    }
+
     fn copy(&self, example: &Example) -> Result<(), Error> {
         let l = self.locale;
+        let program = executable()?;
         let mut name = example.copy_name();
         let mut screen = Screen::open(self.stopped)?;
         let mut editing = false;
@@ -785,22 +896,9 @@ impl Browser<'_> {
                     }
                 },
                 Key::Enter => match self.gallery.copy(example, &name) {
-                    Ok(path) => {
-                        let path = path.display().to_string();
-                        let commands = example.commands().expect("demo");
-                        let extra = if example.has_clients() {
-                            format!(
-                                "\n\n{}\n./bin/demo-env ap watch --run ID\n./bin/demo-env ap answer Q --run ID --text \"...\"\n./bin/demo-env ap resume --run ID\n./bin/demo-env ap retry STEP --run ID",
-                                tr!(l, "Use ./bin/demo-env for the rest of the cycle:")
-                            )
-                        } else {
-                            String::new()
-                        };
+                    Ok(_) => {
                         drop(screen);
-                        return self.note(
-                            &tr!(l, "Copy ready"),
-                            &format!("cd {}\n{commands}{extra}", shlex::try_quote(&path).unwrap()),
-                        );
+                        return self.copy_ready(example, &name, &program);
                     }
                     Err(e) => reason = l.text(&e.into()),
                 },
@@ -809,9 +907,72 @@ impl Browser<'_> {
         }
     }
 
+    fn copy_ready(&self, example: &Example, name: &str, program: &str) -> Result<(), Error> {
+        let l = self.locale;
+        let path = format!("./{name}");
+        let commands_for = |cli: &str| {
+            let mut help = format!("{cli} get examples {}", example.name);
+            if example.has_clients() {
+                write!(help, "\n\n{}\n./bin/demo-env {cli} watch --run ID\n./bin/demo-env {cli} answer Q --run ID --text \"...\"\n./bin/demo-env {cli} resume --run ID\n./bin/demo-env {cli} retry STEP --run ID",
+                    tr!(l, "Use ./bin/demo-env for the rest of the cycle:")).unwrap();
+            }
+            (example.commands(cli).expect("demo"), help)
+        };
+
+        // Prefer a short local shell variable if a command would wrap at 80 columns.
+        let mut cli = program;
+        let (mut commands, mut help) = commands_for(cli);
+        if commands
+            .lines()
+            .chain(help.lines())
+            .any(|line| line.width() > 77)
+        {
+            cli = r#""$AP_BIN""#;
+            (commands, help) = commands_for(cli);
+            commands = format!("AP_BIN={program}\n{commands}");
+        }
+        let exercise = self.cards[example.name]
+            .story
+            .as_ref()
+            .expect("demo card")
+            .exercise
+            .replace("{{cli}}", cli);
+        let commands = format!("cd {}\n{commands}", shlex::try_quote(&path).unwrap());
+        let columns = commands
+            .lines()
+            .chain(help.lines())
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap()
+            + 3;
+        let body = format!(
+            "{commands}\n\n{}\n{exercise}\n\n{help}",
+            tr!(l, "Try it in this copy")
+        );
+        self.show_note(&tr!(l, "Copy ready"), &body, columns)
+    }
+
     fn note(&self, title: &str, body: &str) -> Result<(), Error> {
+        self.show_note(title, body, 0)
+    }
+
+    fn show_note(&self, title: &str, body: &str, columns: usize) -> Result<(), Error> {
         let mut screen = Screen::open(self.stopped)?;
         loop {
+            let warning;
+            let title = if columns > 0 && columns > Screen::columns()? {
+                warning = format!(
+                    "{title}\n{}",
+                    tr!(
+                        self.locale,
+                        "Widen the terminal to {columns} columns before copying commands.",
+                        columns
+                    )
+                );
+                &warning
+            } else {
+                title
+            };
             if matches!(
                 screen.key(
                     title,
@@ -827,17 +988,21 @@ impl Browser<'_> {
     }
 }
 
-// A brief view of ap plan --json. Keep the owner's full text and JSON
-// available for the complete bindings, conditions and program arguments.
-fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String, Error> {
-    let invalid = || Error::Runtime(msg!("Cannot read the checked plan."));
-    let nodes = plan["nodes"].as_object().ok_or_else(invalid)?;
+// Use the same order, visible predecessors and lanes as watch. Keep the
+// owner's complete plan and JSON available even for an older plan format.
+fn overview(locale: &Locale, plan: &crate::app::Plan, clients: &[String]) -> Result<String, Error> {
+    use crate::app::{Condition, Names, Operation};
+    use crate::cli::{command_line, plan, watch::graph::Graph};
+
+    let invalid =
+        |error: String| Error::Runtime(msg!("Cannot read the checked plan.").within(error));
+    let (order, ancestors) = plan.display_order().map_err(invalid)?;
     let mut text = format!(
         "\n  {}\n",
         tr!(
             locale,
             "Parallel limit  {limit}",
-            limit = plan["execution"]["maxParallel"].to_string()
+            limit = plan.execution.max_parallel
         )
     );
     if !clients.is_empty() {
@@ -852,140 +1017,135 @@ fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String,
         )
         .unwrap();
     }
-    if let Some(resources) = plan["resources"].as_object() {
-        for (resource, capacity) in resources {
-            writeln!(
-                text,
-                "  {}",
-                tr!(
-                    locale,
-                    "Resource {resource}  ·  limit {capacity}",
-                    resource,
-                    capacity = capacity.to_string()
-                )
+    for (resource, capacity) in &plan.resources {
+        writeln!(
+            text,
+            "  {}",
+            tr!(
+                locale,
+                "Resource {resource}  ·  limit {capacity}",
+                resource,
+                capacity
             )
-            .unwrap();
-        }
+        )
+        .unwrap();
     }
-    let key = |job: &Value| {
-        job["source"]["key"]
-            .as_str()
-            .or(job["jobId"].as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
+
     let mut sections = Vec::new();
-    if let Some(jobs) = plan["queue"]["jobs"].as_array() {
-        let chains = plan["queue"]["chains"].as_object();
-        for job in jobs {
-            let id = job["jobId"].as_str().ok_or_else(invalid)?;
-            let mut label = key(job);
-            if let Some(chain) = chains.and_then(|c| c.get(id)) {
-                let role = if chain.get("candidate").and_then(Value::as_str).is_some() {
+    if let Some(queue) = &plan.queue {
+        let key = |id: &String| {
+            queue
+                .jobs
+                .iter()
+                .find(|j| j.job_id == *id)
+                .and_then(|j| j.source.as_ref())
+                .map_or(id, |source| &source.key)
+                .clone()
+        };
+        for job in &queue.jobs {
+            let mut label = key(&job.job_id);
+            if let Some(chain) = queue.chains.get(&job.job_id) {
+                let role = if chain.candidate.is_some() {
                     tr!(locale, "Series")
                 } else {
                     tr!(locale, "Independent commit")
                 };
                 write!(label, "   ·   {role}").unwrap();
             }
-            for dep in job["after"].as_array().ok_or_else(invalid)? {
-                let parent = jobs
-                    .iter()
-                    .find(|j| j["jobId"] == *dep)
-                    .ok_or_else(invalid)?;
-                write!(label, "   ←   {}", key(parent)).unwrap();
+            for dep in &job.after {
+                write!(label, "   ←   {}", key(dep)).unwrap();
             }
-            sections.push((format!("{id}/"), label));
+            sections.push((&job.job_id, label));
         }
-        if let Some(audits) = plan["queue"]["audits"].as_object() {
-            for (audit_id, audit) in audits {
-                let workflow = audit["workflow"].as_str().unwrap_or("audit");
-                let mut label = format!("{audit_id} ({workflow})");
-                if let Some(group) = audit["group"].as_array() {
-                    let members = group
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|member| {
-                            jobs.iter()
-                                .find(|j| j["jobId"].as_str() == Some(member))
-                                .map_or_else(|| member.to_owned(), key)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" + ");
-                    if !members.is_empty() {
-                        write!(label, "   ←   {members}").unwrap();
-                    }
-                }
-                sections.push((format!("{audit_id}/"), label));
-            }
+        for (id, audit) in &queue.audits {
+            let group = audit.group.iter().map(key).collect::<Vec<_>>().join(" + ");
+            sections.push((id, format!("{id} ({})   ←   {group}", audit.workflow)));
         }
     } else {
-        let mut label = plan["workflow"].as_str().ok_or_else(invalid)?.to_owned();
-        for (name, value) in plan["inputs"].as_object().ok_or_else(invalid)? {
+        let mut label = plan.workflow.clone();
+        for (name, value) in &plan.inputs {
             write!(label, "   {name}={value}").unwrap();
         }
-        sections.push((String::new(), label));
+        sections.push((&plan.job_id, label));
     }
-    for (prefix, label) in sections {
+
+    for (job, label) in sections {
         writeln!(text, "\n  {label}").unwrap();
-        for (name, node) in nodes
+        let visible = order
             .iter()
-            .filter(|(name, node)| name.starts_with(&prefix) && node["internalTo"].is_null())
-        {
-            let uses = node["uses"].as_str().ok_or_else(invalid)?;
-            let definition = &plan["definitions"][uses];
-            let command = definition["argv"].as_array().map_or_else(
-                || {
-                    definition["executor"]
-                        .as_str()
-                        .map_or_else(|| uses.to_owned(), str::to_owned)
-                },
-                |args| {
-                    args.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                },
-            );
-            let short = |s: &str| s.strip_prefix(&prefix).unwrap_or(s).to_owned();
-            let needs = node["needs"]
-                .as_array()
-                .ok_or_else(invalid)?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(short)
-                .collect::<Vec<_>>();
-            let mut step = short(name);
-            if node["foreach"].is_object() && node["foreach"].get("members").is_none() {
+            .copied()
+            .filter(|id| {
+                plan.nodes[*id].internal_to.is_none()
+                    && (plan.queue.is_none() || (*id != job && plan.job(id) == job))
+            })
+            .collect();
+        let graph = Graph::build(plan, job, visible, &ancestors, &Names::new());
+        let short = |id: &str| id.strip_prefix(&format!("{job}/")).unwrap_or(id).to_owned();
+        for (index, row) in graph.rows.iter().enumerate() {
+            let node = &plan.nodes[&row.id];
+            let operation = &plan.definitions[&node.uses].operation;
+            let command = match operation {
+                Operation::External { argv, .. } | Operation::Command { argv } => {
+                    command_line(argv)
+                }
+                Operation::Local => node.uses.clone(),
+                other => plan::action(locale, other),
+            };
+            let mut step = short(&row.id);
+            if node.foreach.as_ref().is_some_and(|g| g.members.is_none()) {
                 step.push_str(" × N");
             }
-            write!(text, "    {step:<15} {command}").unwrap();
-            let resources: Vec<_> = node["resources"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if !resources.is_empty() {
+            if let Some(before) = &row.before {
+                writeln!(text, "    {before}").unwrap();
+            }
+            let mut rails = row.rails.chars().collect::<Vec<_>>();
+            rails.resize(graph.width, ' ');
+            rails[row.lane * 2] = if matches!(operation, Operation::Approval) {
+                '◇'
+            } else {
+                '○'
+            };
+            let rails: String = rails.into_iter().collect();
+            write!(text, "    {rails}  {step:<15} {command}").unwrap();
+            if !node.resources.is_empty() {
                 write!(
                     text,
                     "   ·   {}",
-                    tr!(locale, "resources {names}", names = resources.join(", "))
+                    tr!(
+                        locale,
+                        "resources {names}",
+                        names = plan::names(&node.resources)
+                    )
                 )
                 .unwrap();
             }
-            if !needs.is_empty() {
-                write!(text, "   ←   {}", needs.join(" + ")).unwrap();
+            if let Some(condition) = &node.when {
+                match condition {
+                    Condition::Equal { from, eq } => write!(
+                        text,
+                        " · when {}={}",
+                        short(from),
+                        plan::literal(locale, eq)
+                    ),
+                    Condition::NonEmpty { non_empty } => {
+                        write!(text, "   ·   when.nonEmpty = {}", short(non_empty))
+                    }
+                }
+                .unwrap();
             }
-            if let Some(retry) = node.get("retry").filter(|r| r.is_object())
-                && let Some(limit) = retry["limit"].as_u64().filter(|&n| n > 0)
+            if let Some(policy) = &node.retry
+                && policy.limit > 0
             {
-                let seconds = retry["delayMs"].as_u64().unwrap_or_default() / 1000;
-                let causes = retry["on"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
+                let causes = policy
+                    .on
+                    .iter()
+                    .map(|cause| {
+                        serde_json::to_value(cause)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 write!(
@@ -994,18 +1154,39 @@ fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String,
                     tr!(
                         locale,
                         "retry {limit} × {seconds} s ({causes})",
-                        limit,
-                        seconds,
+                        limit = policy.limit,
+                        seconds = policy.delay_ms.unwrap_or_default() / 1000,
                         causes
                     )
                 )
                 .unwrap();
             }
             text.push('\n');
+            if row.outgoing.len() > 1
+                || plan.queue.as_ref().is_none_or(|q| q.jobs.len() == 1)
+                    && graph
+                        .rows
+                        .get(index + 1)
+                        .is_some_and(|next| next.before.is_none())
+            {
+                writeln!(text, "    {}", row.after).unwrap();
+            }
         }
     }
-    if let Some(reviews) = plan["reviews"].as_object() {
-        for (name, review) in reviews {
+    for (name, review) in &plan.reviews {
+        if let Some(action) = plan::integration_repair(locale, plan, name) {
+            writeln!(text, "\n  {name}  ·  {action}").unwrap();
+        } else if review.max_repairs == 0 {
+            writeln!(
+                text,
+                "\n  {name}  ·  {}",
+                tr!(
+                    locale,
+                    "Rejection stops this version. No automatic repair (maxRepairs = 0)."
+                )
+            )
+            .unwrap();
+        } else {
             writeln!(
                 text,
                 "\n  ↩ {}",
@@ -1013,37 +1194,26 @@ fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String,
                     locale,
                     "On rejection, return to {step}. Repair limit  {limit}",
                     step = name,
-                    limit = review["maxRepairs"].to_string()
+                    limit = review.max_repairs
                 )
             )
             .unwrap();
         }
     }
-    if let Some(settings) = plan["queue"]["settings"].as_object() {
-        if let Some(argv) = settings.get("verify").and_then(Value::as_array) {
-            let command = argv
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let limit = settings
-                .get("maxRepairs")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            writeln!(
-                text,
-                "\n  {}",
-                tr!(
-                    locale,
-                    "Verify  {command}  ·  project repair limit {n}",
-                    command,
-                    n = limit
-                )
+    if let Some(settings) = plan.queue.as_ref().and_then(|q| q.settings.as_ref()) {
+        writeln!(
+            text,
+            "\n  {}",
+            tr!(
+                locale,
+                "Verify  {command}  ·  project repair limit {n}",
+                command = command_line(&settings.git.verify),
+                n = settings.git.max_repairs
             )
-            .unwrap();
-        }
-        if let Some(key) = settings.get("resolve").and_then(Value::as_str) {
-            let executor = plan["definitions"][key]["executor"].as_str().unwrap_or(key);
+        )
+        .unwrap();
+        if let Some(key) = &settings.resolve {
+            let executor = plan::action(locale, &plan.definitions[key].operation);
             writeln!(
                 text,
                 "  {}  ·  {executor}",
@@ -1058,16 +1228,13 @@ fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String,
 fn render_git(
     locale: &Locale,
     body: &mut String,
+    details: &mut String,
     status: &Status,
-    files: &[demo::Artifact],
     audits: &[AuditResult],
 ) {
-    let mut push_block = |text: &str| {
-        writeln!(body, "  {}\n", text.trim_end().replace('\n', "\n  ")).unwrap();
-    };
     if let Some(result) = &status.git_result {
         let c = &result.comparison;
-        let block = if let Some(sha) = &result.result_sha {
+        if let Some(sha) = &result.result_sha {
             let kind = if result.complete {
                 tr!(locale, "Series · complete")
             } else if result.partial {
@@ -1075,114 +1242,109 @@ fn render_git(
             } else {
                 tr!(locale, "Series · intermediate result")
             };
-            let mut text = format!(
-                "{kind} · {} · {:.8} → {sha:.8}",
-                c.source_branch, c.base_sha
-            );
+            writeln!(body, "  {kind} · {:.8} → {sha:.8}", c.base_sha).unwrap();
             if let Some(warning) = &result.branch_warning {
-                write!(text, "\n{}", locale.text(warning)).unwrap();
+                writeln!(body, "  {}", locale.text(warning)).unwrap();
             } else if result.observed_head.as_deref() == Some(c.base_sha.as_str()) {
-                write!(
-                    text,
-                    "\n{}",
+                writeln!(
+                    body,
+                    "  {}",
                     tr!(
                         locale,
                         "Source branch {branch} stayed at {base}",
                         branch = c.branch(),
-                        base = &c.base_sha
+                        base = format!("{:.8}", c.base_sha)
                     )
                 )
                 .unwrap();
             }
-            write!(
-                text,
-                "\n{}\n{}",
+            if let Some(save) = &result.save {
+                writeln!(details, "{}", observation::save(locale, save)).unwrap();
+            }
+            writeln!(
+                details,
+                "{kind} · {}\n{}\n{}",
+                c.source_branch,
                 observation::stats(locale, c),
                 observation::comparison(locale, c, sha)
             )
             .unwrap();
-            if let Some(save) = &result.save {
-                write!(text, "\n{}", observation::save(locale, save)).unwrap();
-            }
-            text
         } else {
-            tr!(
-                locale,
-                "Series · {branch} · base {base} · nothing accepted yet",
-                branch = &c.source_branch,
-                base = &c.base_sha
-            )
-        };
-        push_block(&block);
-    }
-
-    for job in status
-        .jobs
-        .iter()
-        .filter(|job| job.accepted.as_ref().is_some_and(|v| v.independent))
-    {
-        let accepted = job.accepted.as_ref().unwrap();
-        let mut text = format!("{} ({})", job.job_id, job.workflow);
-        write!(
-            text,
-            "\n{}",
-            observation::candidate(locale, accepted, 8, true)
-        )
-        .unwrap();
-        for file in files.iter().filter(|f| f.job_id == job.job_id) {
-            write!(
-                text,
-                "\n{}",
+            writeln!(
+                body,
+                "  {}",
                 tr!(
                     locale,
-                    "Patch  {name}  ·  {path}",
-                    name = &file.name,
-                    path = &file.path
+                    "Series · {branch} · base {base} · nothing accepted yet",
+                    branch = &c.source_branch,
+                    base = format!("{:.8}", c.base_sha)
                 )
             )
             .unwrap();
         }
-        push_block(&text);
     }
 
-    let ordered = |job_id: &str| {
+    let mut jobs: Vec<_> = status
+        .jobs
+        .iter()
+        .filter_map(|job| Some((job, job.accepted.as_ref()?)))
+        .collect();
+    jobs.sort_by_key(|(job, _)| {
         status
             .order
             .iter()
-            .position(|id| id == job_id)
+            .position(|id| id == &job.job_id)
             .unwrap_or(usize::MAX)
-    };
-    let mut series_jobs: Vec<_> = status
-        .jobs
-        .iter()
-        .filter(|job| job.accepted.as_ref().is_some_and(|v| !v.independent))
-        .collect();
-    series_jobs.sort_by_key(|job| ordered(&job.job_id));
-    for job in series_jobs {
-        let accepted = job.accepted.as_ref().unwrap();
-        let label = match &job.source {
-            Some(source) => format!("{} · {}", job.job_id, source.key),
-            None => job.job_id.clone(),
+    });
+    for (job, accepted) in jobs {
+        let label = if accepted.independent {
+            tr!(locale, "Independent commit")
+        } else {
+            job.source
+                .as_ref()
+                .map_or_else(|| job.job_id.clone(), |s| s.key.clone())
         };
-        let text = format!(
-            "{label}\n{}",
+        let mut line = label.clone();
+        if let Some(sha) = &accepted.candidate_sha {
+            write!(line, " · {sha:.8}").unwrap();
+        }
+        observation::conflict(locale, accepted, 8, &mut line);
+        writeln!(body, "  {}", line.replace('\n', "\n  ")).unwrap();
+        writeln!(
+            details,
+            "\n{} · {label}\n{}",
+            job.job_id,
             observation::candidate(locale, accepted, 8, true)
-        );
-        push_block(&text);
+        )
+        .unwrap();
     }
 
     for audit in audits {
         let group = audit.group.join(", ");
-        let mut text = tr!(
-            locale,
-            "Audit {id} ({group}) · {state}",
-            id = &audit.job_id,
-            group,
-            state = &audit.state
-        );
+        writeln!(
+            body,
+            "  {}",
+            tr!(
+                locale,
+                "Audit {id} ({group}) · {state}",
+                id = &audit.job_id,
+                group,
+                state = if audit.state == "succeeded" {
+                    tr!(locale, "Audit passed")
+                } else {
+                    audit.state.clone()
+                }
+            )
+        )
+        .unwrap();
         for message in &audit.messages {
-            write!(text, "\n{message}").unwrap();
+            writeln!(details, "\n{} · {message}", audit.job_id).unwrap();
         }
-        push_block(&text);
     }
+    writeln!(
+        body,
+        "  {}\n",
+        tr!(locale, "i  Compare and save commits before clean")
+    )
+    .unwrap();
 }
