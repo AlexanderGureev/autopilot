@@ -225,23 +225,16 @@ impl Browser<'_> {
                 } else {
                     tr!(l, "No answer needed")
                 };
-                let timing = if requirements.clients.is_empty() {
-                    tr!(
-                        l,
-                        "≈ {seconds} s   ·   {tools}   ·   Offline   ·   {answer}",
-                        answer,
-                        seconds = requirements.seconds,
-                        tools
-                    )
-                } else {
-                    tr!(
-                        l,
-                        "≈ {seconds} s   ·   {tools}   ·   Offline   ·   Local simulator   ·   {answer}",
-                        answer,
-                        seconds = requirements.seconds,
-                        tools
-                    )
-                };
+                let mut parts = vec![tr!(l, "≈ {seconds} s", seconds = requirements.seconds)];
+                if !tools.is_empty() {
+                    parts.push(tools);
+                }
+                parts.push(tr!(l, "Offline"));
+                if !requirements.clients.is_empty() {
+                    parts.push(tr!(l, "Local simulator"));
+                }
+                parts.push(answer);
+                let timing = parts.join("   ·   ");
                 writeln!(text, "\n  {timing}\n").unwrap();
                 for (label, value) in [
                     (tr!(l, "Task"), &story.task),
@@ -279,7 +272,7 @@ impl Browser<'_> {
                 match key {
                     Key::Up | Key::Down => {
                         navigate(&mut index, examples.len(), key);
-                        screen.scroll = 0;
+                        screen.follow = true;
                     }
                     Key::Esc | Key::Char('q') => return Ok(()),
                     Key::Char('g') if guide.is_some() => break (key, selected),
@@ -434,7 +427,10 @@ impl Browser<'_> {
                 true,
             )? {
                 Key::Esc | Key::Char('q') => return Ok(()),
-                key @ (Key::Up | Key::Down) => navigate(&mut index, entries.len(), key),
+                key @ (Key::Up | Key::Down) => {
+                    navigate(&mut index, entries.len(), key);
+                    screen.follow = true;
+                }
                 Key::Char('i') => {
                     drop(screen);
                     return self.paths(example, entry, &[]);

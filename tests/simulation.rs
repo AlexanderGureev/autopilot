@@ -978,6 +978,23 @@ fn examples() {
     let reference = dir.cli(&["get", "demo"], 0);
     assert_eq!(reference["data"]["help"], help.trim_end());
     let demos = reference["data"]["demos"].as_object().unwrap();
+    let expected_order = [
+        "feature",
+        "agents",
+        "issues",
+        "team",
+        "competitors",
+        "newsroom",
+        "invoices",
+        "recovery",
+        "git",
+        "conflict",
+    ];
+    assert_eq!(demos.len(), expected_order.len());
+    assert!(
+        help.contains(&expected_order.join(", ")),
+        "expected demo order in help: {help}"
+    );
     assert!(demos.contains_key("feature") && demos.contains_key("issues"));
     assert_eq!(demos["competitors"]["inputs"], json!(["topic=cli"]));
     assert_eq!(demos["newsroom"]["inputs"], json!([]));

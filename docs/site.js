@@ -857,15 +857,20 @@ const copied = find('#copied')
 const clipboardButton = find('#clipboard')
 const commands = find('#quickstart').textContent
 
-const script = findAll('.script samp').flatMap((output, chapter) => [
-  { chapter },
-  { kind: 'kbd', text: output.dataset.run, html: escapeText(output.dataset.run).replace(/^(\S+)/, '<b>$1</b>') },
-  { kind: 'samp', html: output.innerHTML.replace(/^\n|\s+$/g, ''), cwd: output.dataset.cwd }
-])
+const script = findAll('.script samp').flatMap((output, chapter) => {
+  const press = output.dataset.key !== undefined
+  const text = press ? output.dataset.key : output.dataset.run
+  const html = press ? escapeText(text) : escapeText(text).replace(/^(\S+)/, '<b>$1</b>')
+  return [
+    { chapter },
+    { kind: 'kbd', press, text, html },
+    { kind: 'samp', html: output.innerHTML.replace(/^\n|\s+$/g, ''), cwd: output.dataset.cwd }
+  ]
+})
 let player = 0
 
 // Plays the script from a position; jumping renders everything before it at once.
-function play(from = 0) {
+function play(from = 0, showAll = false) {
   const take = ++player
   const shown = []
   let chapter = 0
@@ -891,13 +896,13 @@ function play(from = 0) {
       return
     }
 
-    shown.push(item.kind === 'kbd' ? `<kbd>${item.html}</kbd>` : `<samp>${item.html}</samp>`)
+    shown.push(item.kind === 'kbd' ? `<kbd${item.press ? ' class="key"' : ''}>${item.html}</kbd>` : `<samp>${item.html}</samp>`)
     doneInChapter++
     if (item.cwd) directory.textContent = item.cwd
   }
 
   if (quiet.matches) {
-    const end = from + 3
+    const end = showAll ? script.length : from + 3
     script.slice(0, end).forEach(render)
     mark()
     paint()
@@ -953,7 +958,7 @@ function play(from = 0) {
       } else {
         typed += source[char++]
       }
-      paint(`<kbd class="typing">${typed}<span class="caret"></span></kbd>`)
+      paint(`<kbd class="${item.press ? 'key ' : ''}typing">${typed}<span class="caret"></span></kbd>`)
       if (char < source.length) return wait((24 + Math.random() * 50) * pace, type)
       render(item)
       mark()
@@ -965,7 +970,7 @@ function play(from = 0) {
 }
 
 chapters.forEach((item, c) => find('button', item).addEventListener('click', () => play(script.findIndex(x => x.chapter === c))))
-find('#replay').addEventListener('click', () => play(0))
+find('#replay').addEventListener('click', () => play(0, true))
 clipboardButton.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(commands)
@@ -984,11 +989,15 @@ clipboardButton.addEventListener('click', async () => {
   }, 2200)
 })
 
-new IntersectionObserver(([entry], observer) => {
-  if (!entry.isIntersecting) return
-  observer.disconnect()
-  play(0)
-}, { threshold: .35 }).observe(terminal)
+if (quiet.matches) {
+  play(0, true)
+} else {
+  new IntersectionObserver(([entry], observer) => {
+    if (!entry.isIntersecting) return
+    observer.disconnect()
+    play(0, true)
+  }, { threshold: .35 }).observe(terminal)
+}
 
 // The first message to an agent is copied as it reads on the page.
 const brief = find('#brief')

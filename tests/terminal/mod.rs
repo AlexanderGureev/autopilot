@@ -2122,7 +2122,7 @@ pub(super) fn gallery() {
     key(&mut tty, b"q", "Live demos");
     assert_eq!(cli(&feature, &["status"])["runId"], id);
 
-    let issues_card = key(&mut tty, b"\x1b[B", "› issues");
+    let issues_card = key(&mut tty, b"\x1b[B\x1b[B", "› issues");
     if !issues_card
         .split_once("› issues")
         .unwrap()
@@ -2137,7 +2137,7 @@ pub(super) fn gallery() {
     let issues = project("issues");
     let other = cli(&issues, &["status"]);
     assert_ne!(other["runId"], id);
-    key(&mut tty, b"\x1b[A", "› feature");
+    key(&mut tty, b"\x1b[A\x1b[A", "› feature");
     key(&mut tty, b"\r", "Quit");
     tty.input.write_all(b"p").unwrap();
     until(|| cli(&feature, &["status"])["data"]["state"] == "running");
@@ -2237,7 +2237,7 @@ pub(super) fn gallery() {
     // A stale plan must not authorize a smaller queue.
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect("Live demos");
-    key(&mut tty, b"\x1b[B", "› issues");
+    key(&mut tty, b"\x1b[B\x1b[B", "› issues");
     // Drain the first plan through its footer before checking the new one.
     let shown = key(&mut tty, b"p", "Enter Start");
     assert!(
@@ -2273,7 +2273,7 @@ pub(super) fn gallery() {
     // on confirmation, even if the file was changed while viewing the plan.
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect("Live demos");
-    key(&mut tty, b"\x1b[B\x1b[B", "› competitors");
+    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B", "› competitors");
     let preview = key(&mut tty, b"p", "research × N");
     assert!(preview.contains("topic=\"cli\""), "{preview}");
     let plans = project("competitors");
@@ -2377,7 +2377,7 @@ pub(super) fn gallery() {
     fs::write(&graph, original).unwrap();
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect("Live demos");
-    key(&mut tty, b"\x1b[B\x1b[B\x1b[B", "› newsroom");
+    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› newsroom");
     key(&mut tty, b"p", "conflict with active run");
     key(&mut tty, b"q", "Live demos");
     tty.input.write_all(b"q").unwrap();
@@ -2409,7 +2409,7 @@ pub(super) fn gallery() {
             narrow.contains("› feature") && narrow.contains("p "),
             "{narrow}"
         );
-        key(&mut tty, b"\x1b[B", "› issues");
+        key(&mut tty, b"\x1b[B\x1b[B", "› issues");
         key(&mut tty, b"h", "issues");
         let previous = other["runId"].as_str().unwrap();
         key(&mut tty, b"\x1b[A", &format!("› {previous}"));
@@ -2426,6 +2426,28 @@ pub(super) fn gallery() {
                 .trim_end(),
         );
         key(&mut tty, b"\x1b", "› issues");
+        // Scroll down to the 10th demo on the narrow screen: keep selection,
+        // scroll indicator and actions visible, and preserve selection on return.
+        let last_row = key(
+            &mut tty,
+            b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+            "› conflict",
+        );
+        let tail = last_row.split_once("› conflict").unwrap().1;
+        assert!(
+            tail.contains("PgUp/PgDn") && tail.contains("p "),
+            "{last_row}"
+        );
+        key(&mut tty, b"h", &local("No runs yet."));
+        let returned = key(&mut tty, b"\x1b", "› conflict");
+        assert!(
+            returned
+                .split_once("› conflict")
+                .unwrap()
+                .1
+                .contains("PgUp/PgDn"),
+            "{returned}"
+        );
         tty.input.write_all(b"q").unwrap();
         tty.finish(0);
     }
@@ -2474,7 +2496,7 @@ fn gallery_recovery() {
     };
     let select = |tty: &mut Terminal, tail: &str| {
         tty.input
-            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
+            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
             .unwrap();
         tty.expect_matching(&format!("› recovery .. {tail}"), |seen| {
             seen.split_once("› recovery")
@@ -2937,7 +2959,11 @@ fn gallery_git() {
     // verify comparison hints, audit conclusion, patch viewer and paths in EN and RU.
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect("Live demos");
-    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
+    key(
+        &mut tty,
+        b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+        "› git",
+    );
     let plan = key(&mut tty, b"p", "M1-1 (audit)");
     assert!(
         plan.contains("010-r4t3s")
@@ -3059,7 +3085,11 @@ fn gallery_git() {
     dir.language = Some("ru");
     let mut tty = Terminal::open(&dir, &["demo"]);
     tty.expect(&russian("AUTOPILOT   /   Live demos"));
-    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
+    key(
+        &mut tty,
+        b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+        "› git",
+    );
     key(&mut tty, b"h", &run2);
     let ru_result = key(&mut tty, b"\r", &russian("Series · complete"));
     let flat_ru = plain(&ru_result);
@@ -3097,7 +3127,11 @@ exec /usr/bin/git "$@"
 
     let mut tty = Terminal::open(&no_attr, &["demo"]);
     tty.expect("Live demos");
-    key(&mut tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
+    key(
+        &mut tty,
+        b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+        "› git",
+    );
     key(&mut tty, b"\r", "010-r4t3s");
     let mut degraded = tty.expect("Series · complete");
     let no_attr_repo = project(&no_attr.home.path().join(".local/share/autopilot/demos"));
@@ -3191,9 +3225,7 @@ fn gallery_agents() {
         tty.expect(expected)
     };
     let select = |tty: &mut Terminal, tail: &str| {
-        tty.input
-            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
-            .unwrap();
+        tty.input.write_all(b"\x1b[B").unwrap();
         tty.expect_matching(&format!("› agents .. {tail}"), |seen| {
             seen.split_once("› agents")
                 .is_some_and(|(_, rest)| rest.contains(tail))
@@ -3492,9 +3524,7 @@ fn gallery_team() {
         tty.expect(expected)
     };
     let select = |tty: &mut Terminal, tail: &str| {
-        tty.input
-            .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
-            .unwrap();
+        tty.input.write_all(b"\x1b[B\x1b[B\x1b[B").unwrap();
         tty.expect_matching(&format!("› team .. {tail}"), |seen| {
             seen.split_once("› team")
                 .is_some_and(|(_, rest)| rest.contains(tail))

@@ -66,16 +66,18 @@ recovery = "After a failure repeat the preview. If the record is still there, ch
 result = "A single safe run needs no prompt. The common yes covers only safe runs. Check pending and use nextCommand in a terminal for each risky run. Without a terminal or with --json code 3 leaves decisions pending. Refusal returns 4. Preview never asks."
 
 [commands.demo]
-names = "Available demos — {{demos}}. Requires Python 3 (and Git for Git demos). All roles run locally without models or network."
+names = "Available demos in this version — {{demos}}. Requires Python 3 (and Git 2.36+ only for git and conflict). All roles run locally without models or network, saving training files under the Autopilot data and state directories."
 files = """
 In the gallery
- ↑↓ select     Enter start or return    q quit
- p plan        h history                c editable copy
+ ↑↓ select     Enter start, return or repeat    q quit
+ p plan        h history and results            c editable copy
 Preview saves a training project. For queues it also adds the local tasks.
-In the result, f opens files, i shows paths and w opens the graph.
-During a run, q returns to the list and leaves work in the background."""
+In the result, f opens verified files, i shows paths and w opens the graph and sessions.
+During a run, q returns to the list and leaves work in the background.
+If ~/.local/bin is not on PATH, run "$HOME/.local/bin/autopilot" demo (or autopilot demo if ap is taken)."""
 result = """
-ap demo NAME opens one demo directly. Repeating keeps the previous result.
+ap demo NAME opens one demo directly; ap get examples NAME shows its files and ap plan commands.
+For agents and conflict, return via ap demo NAME or run copy and continuation commands through ./bin/demo-env (watch, answer, resume, retry). Connect real models only in an explicitly saved copy (model calls incur usage costs).
 Without a terminal or with --json the default is feature.
 An open run prevents a duplicate. A new start returns the output and exit code of ap run."""
 

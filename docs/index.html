@@ -433,19 +433,21 @@ inputs.document = { from = "approve.subject" }</code></pre>
           <button type="button" class="resume-run" hidden><span>❯</span> ap resume</button>
         </div>
       </div>
+      <p class="footnote">{{An illustration in the browser. Nothing runs on your machine.}}</p>
     </section>
 
     <section id="start" class="start frame" aria-labelledby="quick-start">
       <div class="lesson">
         <p class="eyebrow">{{Quick start}}</p>
         <h2 id="quick-start">{{First run<i>.</i>}}</h2>
-        <p class="lead">{{Copy the script into a terminal. It installs the latest stable version and runs a ready example.}}</p>
+        <p class="lead">{{Copy the block into Bash or Zsh, run it and press Enter in the gallery. It installs the latest stable release and opens local offline demos with no source archive, models or API keys.}}</p>
+        <p class="prereqs">{{Needs macOS, Linux or Windows (WSL&nbsp;2) and Python&nbsp;3; Git is only needed for <code>git</code> and <code>conflict</code>. Demos run local simulators and save real training files under <code>~/.local/share/autopilot/demos</code> and <code>~/.local/state/autopilot</code>. The script checks gallery support first; available demos depend on the installed version (<code>ap get demo</code>). Updating from an old format? Check the <a href="%{root}%{guide}" download="%{document}">guide</a> first.}}</p>
         <div class="training">
           <div class="chapters">
             <ol>
-              <li><button type="button" data-chapter="0"><span>01</span>{{Install the CLI}}<i></i></button><p>{{macOS and Linux, on Windows through WSL&nbsp;2. One file, no server and no sign-up.}}</p></li>
-              <li><button type="button" data-chapter="1"><span>02</span>{{Look at the plan}}<i></i></button><p>{{You see what will run and in which order. Nothing runs yet.}}</p></li>
-              <li><button type="button" data-chapter="2"><span>03</span>{{Run it}}<i></i></button><p>{{Both steps just print their names. Put your own scripts and agents in their place later.}}</p></li>
+              <li><button type="button" data-chapter="0"><span>01</span>{{Install the CLI}}<i></i></button><p>{{Downloads the stable installer over HTTPS with a SHA-256 check. Verifies gallery support before opening it and leaves your shell profile untouched.}}</p></li>
+              <li><button type="button" data-chapter="1"><span>02</span>{{Open the gallery}}<i></i></button><p>{{Starts the installed <code>autopilot demo</code> in the same terminal. Browse with arrows, press <code>p</code> to inspect a checked plan before running, or <code>c</code> to save a copy.}}</p></li>
+              <li><button type="button" data-chapter="2"><span>03</span>{{Run the first demo}}<i></i></button><p>{{Press Enter on <code>feature</code>. A local script plays the author and two reviewers; one catches a bug, the author fixes it and real tests pass. Press <code>q</code> to browse other demos while it runs.}}</p></li>
             </ol>
             <a class="download" href="https://github.com/AlexanderGureev/autopilot/releases/latest"><svg><use href="#download"/></svg>{{Stable release}} <small>GitHub</small></a>
           </div>
@@ -455,59 +457,54 @@ inputs.document = { from = "approve.subject" }</code></pre>
               <span id="directory">~</span>
               <span role="status" id="copied"></span>
               <button id="replay" type="button" aria-label="{{Play again}}" title="{{Play again}}"><svg><use href="#reset"/></svg></button>
-              <button id="clipboard" type="button" aria-label="{{Copy the script}}" title="{{Copy the script}}"><svg><use href="#copy"/></svg></button>
+              <button id="clipboard" type="button" aria-label="{{Copy the quick-start commands}}" title="{{Copy the quick-start commands}}"><svg><use href="#copy"/></svg><span>{{Copy}}</span></button>
             </div>
             <div class="session" aria-live="off">
               <pre class="script" hidden><kbd id="quickstart">(
   set -eu
-  work=$(mktemp -d "${TMPDIR:-/tmp}/autopilot.XXXXXXXX")
-  cd "$work"
-  printf '{{Example directory — %s}}\n' "$work"
-  repo=https://github.com/AlexanderGureev/autopilot
-  download() {
-    curl -qfsSL --proto '=https' --proto-redir '=https' \
-      --connect-timeout 10 --max-time 120 -o "$1" "$repo/$2"
-  }
-  download install.sh "releases/latest/download/install.sh"
-  sh install.sh
-  export PATH="$HOME/.local/bin:$PATH"%{setup}
-
-  version=$(autopilot --version)
-  version=${version#autopilot }
-  download example.tar.gz "archive/refs/tags/v$version.tar.gz"
-  tar -xzf example.tar.gz
-  cd "./autopilot-$version/examples/checks"
-  autopilot plan --workflow checks
-
-  printf '{{Full report — %s/run.json}}\n' "$work"
-  autopilot run --workflow checks --json > "$work/run.json"
-  autopilot status --workflow checks
+  url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
+  installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' \
+    --connect-timeout 10 --max-time 60 "$url")
+  printf '%s\n' "$installer" | sh
+  cli="$HOME/.local/bin/autopilot"
+  if ! "$cli" demo feature --help &gt;/dev/null 2&gt;&amp;1; then
+    printf '%s\n' \
+      '{{The installed release does not include the demo gallery yet.}}' \
+      '{{Check the version with: "$HOME/.local/bin/autopilot" --version}}' &gt;&amp;2
+    exit 1
+  fi
+  %{setup}"$cli" demo
 )</kbd>
 <samp data-run="sh install.sh">
 autopilot %{version}
-Installed at ~/.local/bin/autopilot</samp>
-<samp data-run="autopilot plan --workflow checks" data-cwd="…/examples/checks">
-  <u>format</u>  /bin/echo format
-  <u>test</u>    /bin/echo test
-    format → test (after)</samp>
-<samp data-run="autopilot run --workflow checks">
-  <ins>✓</ins>  format    echo
-  <ins>✓</ins>  test      echo
+Installed at ~/.local/bin/autopilot
+Created the link ~/.local/bin/ap → autopilot</samp>
+<samp data-run="%{setup}&quot;$HOME/.local/bin/autopilot&quot; demo">
+<u>{{AUTOPILOT   /   Live demos}}</u>
+<u>› feature</u>     {{Add JSON and preserve plain text}}      {{Ready to start}}
+  agents      {{Agent team prepares a workshop flyer}}  {{Ready to start}}
+  issues      {{Work through a store queue}}            {{Ready to start}}
+  …
+  {{≈ 13 s}}  ·  Python 3  ·  {{Offline}}  ·  {{No answer needed}}</samp>
+<samp data-key="Enter">
+  <ins>✓</ins>  implement      agent       00:04    {{repair 1}}
+  <ins>✓</ins>  review-json    agent       00:02
+  <ins>✓</ins>  review-text    agent       00:06
+  <ins>✓</ins>  test           agent       00:02
 
-{{Run …  ·  checks}}  ·  <ins>✓ Completed</ins></samp></pre>
+  <ins>✓ {{Completed}}</ins>   {{4 of 4 steps}}   00:13</samp></pre>
               <pre class="screenful"><code></code></pre>
             </div>
           </div>
-          <p class="footnote">{{The button copies the full script with a SHA-256 check. If the <code>autopilot</code> command is not found afterwards, run<code class="whole">export PATH="$HOME/.local/bin:$PATH"</code>Updating from an old version? First check the storage format in the <a href="%{root}%{guide}" download="%{document}">guide</a>.}}</p>
+          <p class="footnote">{{The Copy button copies the full Bash/Zsh block with HTTPS, timeout and SHA-256 checks. Already installed? Run <code>ap demo</code> and press Enter. Reopen the gallery later with <code>ap demo</code>, with <code>autopilot demo</code> if <code>ap</code> is taken, or by full path<code class="whole">"$HOME/.local/bin/autopilot" demo</code>Add <code>~/.local/bin</code> to <code>PATH</code> if you want to keep the short command in new shells.}}</p>
         </div>
 
         <div class="handover">
           <div class="handover-copy">
             <h3><span>04</span>{{Choose your own workflow}}</h3>
-            <p>{{Send this message to your agent or begin with a ready example.}}</p>
-            <p><code>ap get examples generate</code><br>{{A script changes files, and the result becomes a commit.}}</p>
-            <p><code>ap get examples research</code><br>{{A report on a document with a check before the export.}}</p>
-            <p><code>ap get examples drawings</code><br>{{Reports on SVG and PDF drawings, without Git or models.}}</p>
+            <p>{{Explore the rest from your installed CLI or ask your agent to build a graph for your project.}}</p>
+            <p><code>ap get demo</code> · <code>ap demo NAME</code><br>{{See every demo in your version or launch one directly, such as <code>ap demo agents</code>. Press <code>p</code> for the plan, <code>h</code> for history and results, or <code>c</code> for a standalone copy.}}</p>
+            <p><code>ap get examples NAME</code> · <code>ap plan</code><br>{{Read the files and commands of any example. In copies of <code>agents</code> or <code>conflict</code>, run commands through <code>./bin/demo-env</code> so local simulators stay isolated; connect real models only in a copy you choose (real model calls incur usage costs).}}</p>
             <p>{{Run only programs you trust: they work with your rights.}}</p>
           </div>
           <figure class="brief">

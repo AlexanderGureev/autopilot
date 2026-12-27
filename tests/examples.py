@@ -1,10 +1,12 @@
 """Only real files expose lost execute bits, shared report paths and Git attribute lookup."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -2044,6 +2046,197 @@ def packages_example():
     assert artifact("1", r_brief["runId"]) == b"[Report]\nUpdated Research (2 words): One two\n"
 
 
+def gallery_delivery():
+    """Verify all ten gallery demos from the installed binary without the source repo."""
+    expected_order = [
+        "feature",
+        "agents",
+        "issues",
+        "team",
+        "competitors",
+        "newsroom",
+        "invoices",
+        "recovery",
+        "git",
+        "conflict",
+    ]
+    expected_codes = {
+        "feature": 0,
+        "agents": 3,
+        "issues": 0,
+        "team": 3,
+        "competitors": 0,
+        "newsroom": 3,
+        "invoices": 0,
+        "recovery": 1,
+        "git": 0,
+        "conflict": 0,
+    }
+    git_demos = {"git", "conflict"}
+    model_clients = ("claude", "codex", "agy", "opencode2")
+
+    delivery_root = base / "delivery"
+    unrelated_cwd = delivery_root / "unrelated-cwd"
+    unrelated_cwd.mkdir(parents=True)
+    probe_home = delivery_root / "probe-home"
+    probe_home.mkdir()
+    probe_env = {
+        "HOME": str(probe_home),
+        "TMPDIR": str(probe_home),
+        "PATH": "",
+    }
+    demo_help_json = json.loads(
+        subprocess.check_output([cli, "get", "demo", "--json"], cwd=unrelated_cwd, env=probe_env, timeout=60)
+    )["data"]
+    assert set(demo_help_json["demos"]) == set(expected_order), demo_help_json["demos"].keys()
+    assert ", ".join(expected_order) in demo_help_json["help"], demo_help_json["help"]
+    help_text = subprocess.check_output(
+        [cli, "demo", "feature", "--help"], cwd=unrelated_cwd, env=probe_env, text=True, timeout=60
+    ).strip()
+    assert help_text == demo_help_json["help"]
+    assert not (probe_home / ".local").exists()
+
+    all_examples = json.loads(
+        subprocess.check_output([cli, "get", "examples", "--json"], cwd=unrelated_cwd, env=probe_env, timeout=60)
+    )["data"]
+    assert [name for name in all_examples if name in expected_codes] == expected_order
+
+    git_bin = shutil.which("git")
+    assert git_bin, "git is required for git and conflict demos"
+
+    def tree_snapshot(root_dir):
+        snap = {}
+        for path in sorted(root_dir.rglob("*")):
+            rel = path.relative_to(root_dir).as_posix()
+            if rel == ".git" or rel.startswith(".git/") or "__pycache__" in path.parts:
+                continue
+            st = path.lstat()
+            assert not stat.S_ISLNK(st.st_mode), path
+            if stat.S_ISREG(st.st_mode):
+                snap[rel] = (stat.S_IMODE(st.st_mode), path.read_bytes())
+        return snap
+
+    def normalize_plan(plan, sha_map=None):
+        copy = json.loads(json.dumps(plan))
+        copy["workspace"] = "<workspace>"
+        target = copy.get("queue", {}).get("target")
+        if isinstance(target, dict):
+            assert target["branch"] == "refs/heads/main"
+            target["repository"] = "<repository>"
+            target["repositoryId"] = "<repositoryId>"
+        if sha_map:
+            text = json.dumps(copy, sort_keys=True)
+            for old, new in sha_map.items():
+                text = text.replace(old, new)
+            copy = json.loads(text)
+        return copy
+
+    def verify_one(name):
+        card = json.loads(
+            subprocess.check_output(
+                [cli, "get", "examples", name, "--json"], cwd=unrelated_cwd, env=probe_env, timeout=60
+            )
+        )["data"]
+        # Catch any file present in examples/<name> that was omitted from catalog registration.
+        repo_dir = repo / card["directory"]
+        repo_files = tree_snapshot(repo_dir)
+        assert set(card["files"]) == set(repo_files), (name, set(card["files"]) ^ set(repo_files))
+
+        demo_box = delivery_root / name
+        copy_dir = demo_box / "copy"
+        copy_dir.mkdir(parents=True)
+        for rel, body in card["files"].items():
+            dst = copy_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(body.encode())
+            dst.chmod(0o644)
+        for line in card["instructions"].splitlines():
+            if line.strip().startswith("chmod +x "):
+                for key in shlex.split(line)[2:]:
+                    (copy_dir / key).chmod(0o755)
+        copy_snap = tree_snapshot(copy_dir)
+        assert copy_snap == repo_files, name
+
+        tool_bin = demo_box / "tools"
+        tool_bin.mkdir()
+        (tool_bin / "python3").symlink_to(sys.executable)
+        (tool_bin / "ap").symlink_to(cli)
+        if name in git_demos:
+            (tool_bin / "git").symlink_to(git_bin)
+        else:
+            assert shutil.which("git", path=str(tool_bin)) is None
+        for client in model_clients:
+            assert shutil.which(client, path=str(tool_bin)) is None
+
+        copy_home = demo_box / "copy-home"
+        copy_home.mkdir()
+        copy_env = {
+            "HOME": str(copy_home),
+            "TMPDIR": str(copy_home),
+            "PATH": str(tool_bin),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "",
+        }
+        # Follow the card's own commands in the standalone copy to obtain its initial plan.
+        plan_cmd = None
+        for raw_line in card["instructions"].splitlines():
+            line = raw_line.strip()
+            if not line.startswith(("git ", "ap ", "./bin/demo-env ap ")):
+                continue
+            tokens = shlex.split(line)
+            if tokens[:2] in (["git", "init"], ["git", "config"], ["git", "add"], ["git", "commit"]):
+                subprocess.run(tokens, cwd=copy_dir, env=copy_env, check=True, capture_output=True, timeout=60)
+            elif tokens[:2] == ["ap", "add"] or tokens[:3] == ["./bin/demo-env", "ap", "add"]:
+                if "--dry-run" not in tokens and "urgent.txt" not in tokens:
+                    subprocess.run([*tokens, "--json"], cwd=copy_dir, env=copy_env, check=True, capture_output=True, timeout=60)
+            elif (tokens[:2] == ["ap", "plan"] or tokens[:3] == ["./bin/demo-env", "ap", "plan"]) and "--graph" not in tokens:
+                if plan_cmd is None:
+                    plan_cmd = tokens
+        assert plan_cmd is not None, (name, card["instructions"])
+        copy_plan = json.loads(
+            subprocess.check_output([*plan_cmd, "--json"], cwd=copy_dir, env=copy_env, timeout=60)
+        )["data"]
+
+        # Launch the demo from an unrelated directory via the installed binary with the same restricted PATH.
+        demo_home = demo_box / "demo-home"
+        demo_home.mkdir()
+        demo_env = dict(copy_env, HOME=str(demo_home), TMPDIR=str(demo_home))
+        proc = subprocess.run(
+            [cli, "demo", name, "--json"],
+            cwd=unrelated_cwd,
+            env=demo_env,
+            capture_output=True,
+            timeout=120,
+        )
+        assert proc.returncode == expected_codes[name], (
+            name, proc.returncode, proc.stdout[-1200:], proc.stderr[-600:]
+        )
+        assert b"\x1b" not in proc.stdout
+        launched = json.loads(proc.stdout)
+        assert launched["command"] == "run", (name, launched)
+        demo_ws = Path(launched["data"]["status"]["workspace"])
+        assert tree_snapshot(demo_ws) == copy_snap, name
+
+        sha_map = None
+        if name in git_demos:
+            copy_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=copy_dir, env=copy_env, text=True).strip()
+            demo_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=demo_ws, env=demo_env, text=True).strip()
+            sha_map = {demo_sha: copy_sha}
+
+        if name == "competitors":
+            # Direct dynamic foreach expands members during run; compare initial plans directly.
+            demo_initial = json.loads(
+                subprocess.check_output([*plan_cmd, "--json"], cwd=demo_ws, env=demo_env, timeout=60)
+            )["data"]
+            assert normalize_plan(demo_initial) == normalize_plan(copy_plan), name
+        else:
+            assert normalize_plan(launched["data"]["plan"], sha_map) == normalize_plan(copy_plan), name
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(verify_one, expected_order))
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp).resolve()
     archive = tarfile.open(sys.argv[2]) if len(sys.argv) > 2 else None
@@ -2074,11 +2267,12 @@ with tempfile.TemporaryDirectory() as tmp:
     drawings()
     developer()
     packages_example()
+    gallery_delivery()
     if installed_home:
         unpack("generate")
         unpack("analyze")
         assert not list(base.glob("home-*/.local"))
-        print("Installed routes OK (Git result, accept-criteria, approved report, SVG and PDF artifacts)")
+        print("Installed routes OK (Git result, accept-criteria, approved report, SVG and PDF artifacts, all 10 gallery demos)")
     else:
         compare()
         analyze()

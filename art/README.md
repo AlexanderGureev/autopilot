@@ -21,8 +21,8 @@ From the root of the repository run `make landing` and open [127.0.0.1:8000](htt
 ## Checking
 
 - Turn on reduced motion. In the sandbox `checks` has to end with `✓ Completed`. If you change the first line to `version = 2`, the run is blocked.
-- Compare the examples with the CLI. In `examples/checks` run `autopilot plan --workflow checks`. For `implement-heavy`, in the development example with Git set up, use `autopilot add 010 --workflow implement-heavy --dry-run`. A queue starts without `--workflow`.
-- After [publishing](../docs/release.md) check in a clean HOME that the installer and the example are downloaded by one tag. Expect `format → test` and `✓ Completed`.
+- Compare the sandbox examples with the CLI. In `examples/checks` run `autopilot plan --workflow checks`. For `implement-heavy`, in the development example with Git set up, use `autopilot add 010 --workflow implement-heavy --dry-run`. A queue starts without `--workflow`.
+- After [publishing](../docs/release.md) check the copied quick-start block from `/` and `/ru/` in a clean HOME (Bash and Zsh, Python 3 on PATH). It downloads only the Latest installer (no source archive), checks `"$HOME/.local/bin/autopilot" demo feature --help`, opens the live gallery in the matching language without editing the shell profile, and runs `feature` to completion on `Enter`.
 
 ## Graphics
 
@@ -44,7 +44,7 @@ cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv banner.ru.png -o docs/assets/banner.ru.
 
 ## The recording in the README
 
-[demo.tape](demo.tape) records a real `ap demo` in a temporary HOME with [VHS](https://github.com/charmbracelet/vhs). Record it again when the screen or the example changes. Run this in the root of the project.
+[demo.tape](demo.tape) records a real `ap demo` session of the 10-demo gallery (starting `feature`, previewing the checked plan of `agents`, starting `issues`, and returning to the finished `feature` result) in a temporary HOME with [VHS](https://github.com/charmbracelet/vhs). Record both editions again when the gallery screen or the first demos change. Run this in the root of the project.
 
 ```sh
 cargo build --release --locked

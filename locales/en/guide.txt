@@ -49,26 +49,29 @@ Connectable Git packages with workflows and programs (ap sync)
   ap get examples packages
 A nested author, reviews and an export
   ap get examples report
-Offline gallery with Python 3. Enter starts a demo, p previews the plan, c saves a copy
+Offline gallery with Python 3 (Git only for git and conflict). Local simulators, no models.
+Enter starts, p previews plan, h opens history, c saves a copy. Use ./bin/demo-env in agents/conflict copies.
+  ap get demo
   ap demo
   ap demo feature
+  ap demo agents
   ap demo issues
+  ap demo team
   ap demo competitors
   ap demo newsroom
   ap demo invoices
   ap demo recovery
   ap demo git
-  ap demo agents
-  ap demo team
   ap demo conflict
-  ap get examples conflict
-  ap get examples team
-  ap get examples agents
-  ap get examples git
-  ap get examples recovery
-  ap get examples invoices
-  ap get examples newsroom
   ap get examples feature
+  ap get examples agents
+  ap get examples issues
+  ap get examples team
+  ap get examples newsroom
+  ap get examples invoices
+  ap get examples recovery
+  ap get examples git
+  ap get examples conflict
 Development with a manual and a file input, a commit without a model
   ap get examples developer
   ap get examples generate

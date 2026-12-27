@@ -581,36 +581,48 @@ fn quickstart(dir: &Sandbox) {
         .status()
         .unwrap();
     assert!(status.success(), "{status}");
-    let html = fs::read_to_string(site.join("index.html")).unwrap();
-    let (_, html) = html.split_once("<kbd id=\"quickstart\">").unwrap();
-    let (commands, _) = html.split_once("</kbd>").unwrap();
 
     dir.copy("examples/checks");
+    let existing = dir.home.path().join(".local/bin/autopilot");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(
+        &existing,
+        "#!/bin/sh\necho \"$@\" >> \"$HOME/unexpected\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+
     let offline = r#"
 curl() {
-    case "$*" in
-        */install.sh) : > install.sh ;;
-        *) return 22 ;;
-    esac
-}
-autopilot() {
-    if [ "$1" = --version ]; then echo "autopilot 1.0.0"; else echo "$@" >> "$HOME/unexpected"; fi
+    echo "simulated download error" >&2
+    return 22
 }
 "#;
 
-    let output = std::process::Command::new("/bin/sh")
-        .args(["-c", &format!("{offline}\n{commands}")])
-        .current_dir(dir.root.path())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", dir.home.path())
-        .env("TMPDIR", dir.home.path())
-        .output()
-        .unwrap();
+    for page in ["index.html", "ru/index.html"] {
+        let html = fs::read_to_string(site.join(page)).unwrap();
+        let (_, html) = html.split_once("<kbd id=\"quickstart\">").unwrap();
+        let (raw, _) = html.split_once("</kbd>").unwrap();
+        let commands = raw
+            .replace("&gt;", ">")
+            .replace("&lt;", "<")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&");
 
-    assert_eq!(output.status.code(), Some(22), "{output:?}");
-    assert!(!dir.home.path().join("unexpected").exists());
-    assert!(!dir.root.path().join("install.sh").exists());
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{offline}\n{commands}")])
+            .current_dir(dir.root.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.home.path())
+            .env("TMPDIR", dir.home.path())
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(22), "{page}: {output:?}");
+        assert!(!dir.home.path().join("unexpected").exists(), "{page}");
+        assert!(!dir.root.path().join("install.sh").exists(), "{page}");
+    }
 }
 
 fn install_provider(dir: &Sandbox, name: &str, source: &str) {

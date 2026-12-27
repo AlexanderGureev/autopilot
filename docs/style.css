@@ -1300,6 +1300,10 @@ pre strong { color: #fff3db; font-weight: 500; }
 .start h2 { font-size: clamp(56px, 6.05vw, 108px); margin-block: .28em .21em; }
 .start .lead a { color: var(--paper); text-decoration: underline; text-underline-offset: .2em; }
 .start .lead a:hover { color: var(--orange); }
+.start .prereqs { margin-top: 16px; max-width: 58em; font-size: clamp(14px, 1.02vw, 16px); line-height: 1.6; color: var(--dim); letter-spacing: -.01em; }
+.start .prereqs code { color: var(--paper); font-size: .88em; }
+.start .prereqs a { color: var(--paper); text-decoration: underline; text-underline-offset: .2em; }
+.start .prereqs a:hover { color: var(--orange); }
 .training { display: grid; grid-template-columns: 36% 58%; justify-content: space-between; align-items: start; margin-top: 6.4svh; }
 .chapters ol { border-top: 1px solid var(--edge); }
 .chapters li { position: relative; padding-block: 22px; border-bottom: 1px solid var(--edge); }
@@ -1358,20 +1362,25 @@ pre strong { color: #fff3db; font-weight: 500; }
 #directory { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #copied { color: #fdb78f; margin-left: auto; font: 13px Onest, sans-serif; }
 #replay, #clipboard { display: grid; place-items: center; width: 40px; height: 44px; color: var(--dim); }
+#clipboard { display: inline-flex; align-items: center; gap: 7px; width: auto; padding-inline: 8px; font: 500 13px Onest, sans-serif; color: var(--paper); }
+#clipboard svg { color: var(--orange); }
+#clipboard:hover { color: var(--orange); }
 #replay { margin-left: auto; }
 #copied:not(:empty) + #replay { margin-left: 0; }
 #replay svg, #clipboard svg { width: 18px; }
-#replay:hover, #clipboard:hover { color: var(--paper); }
+#replay:hover { color: var(--paper); }
 #replay:hover svg { transform: rotate(-120deg); }
 .session { height: clamp(380px, 46svh, 440px); padding: 24px 5% 24px 0; overflow: auto; scroll-behavior: smooth; mask-image: linear-gradient(transparent, #000 22px); scrollbar-width: thin; }
 .screenful { margin: 0; font-size: clamp(11.5px, .92vw, 14px); line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; color: #9c928a; }
 .screenful code { display: block; }
 .screenful kbd { font: inherit; color: var(--paper); }
 .screenful kbd::before { content: "❯ "; color: var(--orange); }
+.screenful kbd.key::before { content: "↵ "; color: var(--orange); }
 .screenful kbd b { color: #ff794b; font-weight: 520; }
 .screenful samp { font: inherit; }
 .script :is(kbd, samp) { font: inherit; }
 .script samp::before { content: "\A❯ " attr(data-run); color: var(--paper); }
+.script samp[data-key]::before { content: "\A↵ " attr(data-key); color: var(--paper); }
 :is(.screenful, .script) u { text-decoration: none; color: var(--paper); }
 :is(.screenful, .script) ins { text-decoration: none; color: var(--ok); }
 .screenful em { font-style: italic; color: #5f5852; }
@@ -1758,7 +1767,7 @@ body.paused .tour kbd, body.paused .tick { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) {
   :root, .session { scroll-behavior: auto; }
   *, *::before, *::after { transition: none !important; animation: none !important; }
-  .js h1 .line > span, .js h1 i { transform: none; opacity: 1; }
+  .js h1 .line > span, .js h1 i, .js .reveal > span { transform: none; opacity: 1; }
   .js .intro .eyebrow, .js .deck, .js .actions, .js .path, .js header, .js .controls { opacity: 1; }
   [data-power=off] .blackout { opacity: 1; }
   .console[data-power=off] .screen { visibility: hidden; }

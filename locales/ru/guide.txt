@@ -49,26 +49,29 @@ data.uses перечисляет операции, вызывающие сам �
   ap get examples packages
 Вложенный автор, рецензии и экспорт
   ap get examples report
-Галерея локальных демо с Python 3. Enter запускает, p показывает план, c сохраняет копию
+Галерея локальных демо с Python 3 (Git только для git и conflict). Локальные имитаторы, без моделей.
+Enter запускает, p показывает план, h — историю, c сохраняет копию. В копиях agents/conflict используйте ./bin/demo-env.
+  ap get demo
   ap demo
   ap demo feature
+  ap demo agents
   ap demo issues
+  ap demo team
   ap demo competitors
   ap demo newsroom
   ap demo invoices
   ap demo recovery
   ap demo git
-  ap demo agents
-  ap demo team
   ap demo conflict
-  ap get examples conflict
-  ap get examples team
-  ap get examples agents
-  ap get examples git
-  ap get examples recovery
-  ap get examples invoices
-  ap get examples newsroom
   ap get examples feature
+  ap get examples agents
+  ap get examples issues
+  ap get examples team
+  ap get examples newsroom
+  ap get examples invoices
+  ap get examples recovery
+  ap get examples git
+  ap get examples conflict
 Разработка с ручным и файловым входом, коммит без модели
   ap get examples developer
   ap get examples generate

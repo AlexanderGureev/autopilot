@@ -6,31 +6,43 @@
 
 Autopilot runs commands and AI agents on your machine. In TOML you say which steps go one after another, which can run in parallel and where your consent is needed.
 
-![A recording of ap demo showing feature development and the store queue](docs/assets/demo.gif)
+![A recording of ap demo showing the live gallery, feature development, an agents plan preview and the store queue](docs/assets/demo.gif)
 
-In `feature`, the author adds a `--json` flag. Two reviewers check the file in parallel. One spots broken plain text output. The author fixes it and both reviewers check the new version before tests run. In the recording we leave this work in the background, start the store queue and return to the checked script through history. Playback is at 1.5× speed.
+In `feature`, the author adds a `--json` flag. Two reviewers check the file in parallel. One spots broken plain text output. The author fixes it and both reviewers check the new version before tests run. In the recording we start `feature` with `Enter`, leave it in the background with `q`, preview the checked plan of `agents` with `p`, start `issues` and return to the finished `tasks.py` script through history. Playback is at 1.5× speed.
 
 **Public alpha.** Programs work with your rights and may send data to a model. Use only trusted projects and providers. Before an update check that the [storage is compatible](docs/guide.md#moving-to-format-8).
 
 ## First run
 
-You need macOS or Linux (including WSL 2) and Python 3. Run this in Bash or Zsh.
+You need macOS, Linux or Windows (WSL 2), Bash or Zsh, and Python 3 (Git 2.36+ is only needed for `git` and `conflict`). Demos run offline with local simulators and no models or API keys, saving real training files under `~/.local/share/autopilot/demos` and `~/.local/state/autopilot`. Available demos depend on the installed version (`ap get demo`), and the block checks gallery support before opening it. Before updating from an older storage format, check [moving to format 8](docs/guide.md#moving-to-format-8).
 
 ```sh
-curl -fsSL https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-ap demo
+(
+  set -eu
+  url=https://github.com/AlexanderGureev/autopilot/releases/latest/download/install.sh
+  installer=$(curl -qfsSL --proto '=https' --proto-redir '=https' \
+    --connect-timeout 10 --max-time 60 "$url")
+  printf '%s\n' "$installer" | sh
+  cli="$HOME/.local/bin/autopilot"
+  if ! "$cli" demo feature --help >/dev/null 2>&1; then
+    printf '%s\n' \
+      'The installed release does not include the demo gallery yet.' \
+      'Check the version with: "$HOME/.local/bin/autopilot" --version' >&2
+    exit 1
+  fi
+  "$cli" demo
+)
 ```
 
-`ap demo` opens the gallery from any directory. Press `Enter` for `feature` or use the down arrow to try `issues`. In the first demo a [script](examples/feature/bin/agent) plays the author and two reviewers. In the second, two workers check five tickets from a local Jira stand-in. Both demos run offline without models or API keys.
+Already installed? Run `ap demo` and press `Enter`. To reopen the gallery later without editing your profile, run `"$HOME/.local/bin/autopilot" demo`, or add `~/.local/bin` to `PATH` and run `ap demo` (`autopilot demo` if `ap` is taken).
 
-Press `p` in the gallery to preview the plan. This saves a training project and adds tasks for queue demos. During a run, `q` returns to the list and leaves work in the background. Reopen it with `Enter`, `ap demo feature` or `ap demo issues`. Once it finishes, `Enter` repeats the demo and `h` opens history and results. Press `f` in a result to view the files or `i` for their paths.
+`ap demo` opens the gallery from any directory and selects `feature` first, followed by `agents`, `issues`, `team` and the rest of the catalog (`ap get demo` shows every demo in your version). Press `Enter` to start a demo, or `p` to inspect its checked plan first (creating the training project, and queueing local tasks for queue demos). During a run, `q` returns to the list while work continues in the background. Reopen a demo from the list or directly with `ap demo NAME` (for example `ap demo agents`), repeat it after completion with `Enter`, or open history and results with `h` (`f` views verified files, `i` shows paths, `w` opens the graph and sessions). Press `c` to save an editable copy, or use `ap get examples NAME` and `ap plan` to inspect any example.
 
-If the name `ap` is taken, write `autopilot`. [Requirements and a stricter installation](docs/guide.md#installation-and-first-run).
+In `agents` and `conflict`, local simulators stand in for `claude`. Return through `ap demo agents` / `ap demo conflict`, or run commands in their directories and saved copies through `./bin/demo-env` (including continuing after exit with `./bin/demo-env ap watch --run ID`, `./bin/demo-env ap answer Q --run ID --text "..."`, `./bin/demo-env ap resume --run ID` and `./bin/demo-env ap retry STEP --run ID`) so an installed `claude` client is not invoked. [Requirements and standalone installation](docs/guide.md#installation-and-first-run).
 
 ## Connect Codex and Claude
 
-Select `feature` in the gallery, press `c` and confirm the copy to `autopilot-feature`. Make the changes below only in that copy.
+Connect real models only in a copy you explicitly choose to edit. Select `feature` in the gallery, press `c` and confirm the copy to `autopilot-feature`. Make the changes below only in that copy.
 
 Install [Codex CLI](https://github.com/openai/codex) and [Claude Code](https://github.com/anthropics/claude-code) and sign in to both. In `autopilot-feature/autopilot.toml` replace the blocks `implement@1` and `review@1`. Now Codex writes the code and Claude reviews it.
 
@@ -68,7 +80,7 @@ ap plan
 ap run
 ```
 
-The run uses the limits of your subscriptions. Without repairs it makes three model calls, which took 79 seconds for us.
+The run uses your model subscriptions and incurs model usage costs. Without repairs it makes three model calls, which took 79 seconds for us.
 
 ## Get a commit
 

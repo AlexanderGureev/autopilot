@@ -10,6 +10,7 @@ demos repeat, from locales/ru/messages.toml. The page stays static.
     tr(['{n} step', '{n} steps'], { n })
 """
 
+import html
 import json
 from pathlib import Path
 import re
@@ -22,9 +23,10 @@ VALUE = re.compile(r"%\{(\w+)\}")
 STRING = r"'((?:[^'\\\n]|\\.)*)'"
 CALL = re.compile(rf"\btr\((?:{STRING}|\[{STRING}, {STRING}\])")
 EDITIONS = {
-    "en": dict(folder="", root="./", script="latin", locale="en_US", guide="guide.md", document="Autopilot.md", setup=""),
+    "en": dict(folder="", root="./", script="latin", locale="en_US", guide="guide.md", document="Autopilot.md",
+               readme="README.md", setup=""),
     "ru": dict(folder="ru", root="../", script="cyrillic", locale="ru_RU", guide="guide.ru.md", document="Autopilot.ru.md",
-               setup="\n  export AUTOPILOT_LANG=ru"),
+               readme="README.ru.md", setup="AUTOPILOT_LANG=ru "),
 }
 
 
@@ -115,11 +117,20 @@ class Site:
     def check(self):
         """Every file of the site that a page names has to be in docs/."""
         for language, edition in EDITIONS.items():
+            rendered = self.render(language)
             root = re.escape(edition["root"])
-            named = set(re.findall(rf'(?:href|src|content)="{root}([^"#]*\.\w+)"', self.render(language)))
+            named = set(re.findall(rf'(?:href|src|content)="{root}([^"#]*\.\w+)"', rendered))
             missing = sorted(name for name in named if not (self.docs / name).is_file())
             if missing:
                 raise FileNotFoundError(f"docs/ has no {', '.join(missing)} for {language}")
+
+            readme = self.docs.parent / edition["readme"]
+            if not readme.is_file():
+                raise FileNotFoundError(readme)
+            page_block = html.unescape(rendered.split('<kbd id="quickstart">')[1].split("</kbd>")[0]).strip()
+            match = re.search(r"```sh\n(.*?)\n```", readme.read_text(encoding="utf-8"), re.DOTALL)
+            if not match or match[1].strip() != page_block:
+                raise ValueError(f"{edition['readme']}: first ```sh block differs from quickstart in {language}")
 
     def build(self, target, version=None, url=None):
         for language, edition in EDITIONS.items():

@@ -11,6 +11,7 @@ pub(super) struct Screen<'a> {
     display: Display,
     stopped: &'a AtomicBool,
     pub scroll: usize,
+    pub follow: bool,
     last: String,
 }
 
@@ -90,6 +91,7 @@ impl<'a> Screen<'a> {
             display: Display::new(output, saved),
             stopped,
             scroll: 0,
+            follow: true,
             last: String::new(),
         })
     }
@@ -116,6 +118,17 @@ impl<'a> Screen<'a> {
             footer.push("↕ PgUp/PgDn".into());
         }
         let room = height - header.len() - footer.len();
+        if select
+            && self.follow
+            && let Some(selected) = body.iter().position(|line| line.starts_with("› "))
+        {
+            let end = (selected + 2.min(room)).min(body.len());
+            if selected < self.scroll {
+                self.scroll = if selected <= 1 { 0 } else { selected };
+            } else if end > self.scroll + room {
+                self.scroll = end.saturating_sub(room);
+            }
+        }
         let max = body.len().saturating_sub(room);
         self.scroll = self.scroll.min(max);
         let skip = self.scroll;
@@ -177,8 +190,14 @@ impl<'a> Screen<'a> {
             Key::Enter if !self.display.ready() => return Ok(Key::Refresh),
             Key::Up if !select => self.scroll = skip.saturating_sub(1),
             Key::Down if !select => self.scroll = (skip + 1).min(max),
-            Key::PageUp => self.scroll = skip.saturating_sub(room),
-            Key::PageDown => self.scroll = (skip + room).min(max),
+            Key::PageUp => {
+                self.follow = false;
+                self.scroll = skip.saturating_sub(room);
+            }
+            Key::PageDown => {
+                self.follow = false;
+                self.scroll = (skip + room).min(max);
+            }
             _ => return Ok(key),
         }
         Ok(Key::Refresh)
