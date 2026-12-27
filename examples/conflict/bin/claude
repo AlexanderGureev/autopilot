@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Shared offline Claude Code protocol simulator for Autopilot demos."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+sys.dont_write_bytecode = True
+
+FORBIDDEN_ENV = {
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO",
+    "NIX_SSL_CERT_FILE",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "OPENAI_API_KEY",
+}
+
+
+def check_clean_environment():
+    for name in os.environ:
+        upper = name.upper()
+        if name in FORBIDDEN_ENV or upper.endswith("_PROXY") or upper.endswith("_API_KEY"):
+            sys.exit(
+                "Local simulator refused to run with proxy or credential environment variables."
+            )
+
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+
+def parse_args(argv):
+    resume_session = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-p", "--print", "--verbose"):
+            i += 1
+        elif arg in ("--output-format", "--json-schema", "--model", "--effort", "--resume"):
+            if i + 1 >= len(argv):
+                sys.exit(f"Missing value for {arg}")
+            if arg == "--resume":
+                resume_session = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    return resume_session
+
+
+def attempt_number(attempt_id):
+    _, _, tail = attempt_id.rpartition(":")
+    if not tail.isdecimal() or int(tail) < 1:
+        sys.exit(f"Unexpected attemptId: {attempt_id!r}")
+    return int(tail)
+
+
+def emit_http_error(status, message):
+    emit(
+        {
+            "type": "result",
+            "is_error": True,
+            "api_error_status": status,
+            "result": message,
+        }
+    )
+    sys.exit(1)
+
+
+class Session:
+    def __init__(self, sid):
+        self.sid = sid
+
+    def init(self):
+        emit({"type": "system", "subtype": "init", "session_id": self.sid})
+
+    def text(self, body):
+        emit(
+            {
+                "type": "assistant",
+                "session_id": self.sid,
+                "message": {"content": [{"type": "text", "text": body}]},
+            }
+        )
+
+    def tool(self, call_id, name, tool_input, content, is_error=False):
+        emit(
+            {
+                "type": "assistant",
+                "session_id": self.sid,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": call_id,
+                            "name": name,
+                            "input": tool_input,
+                        }
+                    ]
+                },
+            }
+        )
+        emit(
+            {
+                "type": "user",
+                "session_id": self.sid,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": call_id,
+                            "is_error": is_error,
+                            "content": content,
+                        }
+                    ]
+                },
+            }
+        )
+
+    def completed(self, message, outputs=None):
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": self.sid,
+                "structured_output": {
+                    "response": {
+                        "status": "completed",
+                        "message": message,
+                        "outputs": {} if outputs is None else outputs,
+                    }
+                },
+            }
+        )
+
+    def blocked(self, message):
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": self.sid,
+                "structured_output": {
+                    "response": {
+                        "status": "blocked",
+                        "message": message,
+                    }
+                },
+            }
+        )
+
+    def failed(self, message):
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": self.sid,
+                "structured_output": {
+                    "response": {
+                        "status": "failed",
+                        "message": message,
+                    }
+                },
+            }
+        )
+
+
+def load_story():
+    story_path = Path(__file__).resolve().parent / "story.py"
+    try:
+        st = os.lstat(story_path)
+    except OSError as error:
+        sys.exit(f"Local simulator story at {story_path} is unavailable: {error}")
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"Local simulator story at {story_path} must be a regular file, not a link.")
+    spec = importlib.util.spec_from_file_location("autopilot_demo_story", story_path)
+    if spec is None or spec.loader is None:
+        sys.exit(f"Cannot load local simulator story at {story_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main():
+    check_clean_environment()
+    if "--help" in sys.argv[1:]:
+        print(
+            "Usage: claude [OPTIONS]\n"
+            "\n"
+            "Local Claude protocol simulator for Autopilot demos (offline).\n"
+            "\n"
+            "Options:\n"
+            "  -p, --print                Print response and exit\n"
+            "      --output-format <FMT>  Output format (stream-json)\n"
+            "      --verbose              Include full stream events\n"
+            "      --json-schema <JSON>   Structured response JSON schema\n"
+            "      --resume <SESSION_ID>  Resume an existing session\n"
+            "      --model <MODEL>        Model name\n"
+            "      --effort <LEVEL>       Reasoning effort"
+        )
+        return
+
+    resume_session = parse_args(sys.argv[1:])
+    packet = json.load(sys.stdin)
+    story = load_story()
+    story.run(packet, resume_session, sys.modules[__name__])
+
+
+if __name__ == "__main__":
+    main()

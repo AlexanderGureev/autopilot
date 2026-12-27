@@ -88,6 +88,23 @@ def cache_root():
     fail("Choose separate XDG cache, data and state directories.")
 
 
+def project_needs_git(project_root):
+    config = Path(project_root) / "autopilot.toml"
+    try:
+        st = os.lstat(config)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    for raw in config.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line == "[git]":
+            return True
+        if line.startswith("queueWorkspace") and '"git"' in line:
+            return True
+    return False
+
+
 def prepare_tools(tools):
     key = "\n".join(f"{name}={path}" for name, path in sorted(tools.items()))
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -126,6 +143,7 @@ def main():
 
     script = os.path.abspath(__file__)
     bin_dir = os.path.dirname(script)
+    project_root = os.path.dirname(bin_dir)
     try:
         dir_stat = os.lstat(bin_dir)
     except OSError as error:
@@ -154,6 +172,19 @@ def main():
             "Restore execute permissions instead of using a system client."
         )
 
+    story = os.path.join(bin_dir, "story.py")
+    try:
+        story_stat = os.lstat(story)
+    except FileNotFoundError:
+        fail(
+            f"Local simulator story is missing at {story}. "
+            "Restore bin/story.py instead of using a system client."
+        )
+    except OSError as error:
+        fail(f"Local simulator story at {story} is unavailable: {error}")
+    if not stat.S_ISREG(story_stat.st_mode):
+        fail(f"Local simulator story at {story} must be a regular file, not a link.")
+
     command = sys.argv[1]
     if "/" in command:
         resolved_cmd = os.path.abspath(command)
@@ -168,7 +199,15 @@ def main():
     if not (python_exe and os.path.isabs(python_exe) and os.access(python_exe, os.X_OK)):
         fail("Python 3 executable is unavailable.", code=1)
 
-    tools_dir = str(prepare_tools({"python3": python_exe}))
+    tools = {"python3": python_exe}
+    needs_git = project_needs_git(project_root)
+    if needs_git:
+        git_exe = shutil.which("git")
+        if not (git_exe and os.path.isabs(git_exe) and os.access(git_exe, os.X_OK)):
+            fail("Git executable is unavailable on PATH.", code=1)
+        tools["git"] = git_exe
+
+    tools_dir = str(prepare_tools(tools))
     if ":" in bin_dir or ":" in tools_dir:
         fail("Directory paths containing ':' are not supported in PATH.")
     child_path = f"{bin_dir}:{tools_dir}"
@@ -183,6 +222,9 @@ def main():
     for name, value in os.environ.items():
         if name.startswith("LC_"):
             clean_env[name] = value
+    if needs_git:
+        clean_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        clean_env["GIT_CONFIG_NOSYSTEM"] = "1"
     clean_env["PATH"] = child_path
 
     os.execve(resolved_cmd, [command, *sys.argv[2:]], clean_env)

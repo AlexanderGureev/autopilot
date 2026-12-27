@@ -993,6 +993,15 @@ fn examples() {
     assert_eq!(demos["agents"]["clients"], json!(["claude"]));
     assert_eq!(demos["agents"]["jobs"].as_array().unwrap().len(), 1);
     assert_eq!(demos["agents"]["jobs"][0]["key"], "workshop.txt");
+    assert_eq!(demos["conflict"]["tools"], json!(["python3", "git"]));
+    assert_eq!(demos["conflict"]["clients"], json!(["claude"]));
+    assert_eq!(demos["conflict"]["approval"], false);
+    assert!(demos["conflict"].get("answer").is_none());
+    assert_eq!(demos["conflict"]["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(demos["conflict"]["jobs"][0]["key"], "push.txt");
+    assert_eq!(demos["conflict"]["jobs"][0]["after"], json!(null));
+    assert_eq!(demos["conflict"]["jobs"][1]["key"], "sms.txt");
+    assert_eq!(demos["conflict"]["jobs"][1]["after"], json!(null));
     for name in demos.keys() {
         assert!(help.contains(name) && names.contains(&json!(name)));
     }
@@ -1004,7 +1013,7 @@ fn examples() {
             "invalid_request"
         );
     }
-    for name in ["feature", "git"] {
+    for name in ["feature", "git", "conflict"] {
         assert_eq!(dir.cli(&["demo", name], 1)["error"]["code"], "missing_tool");
     }
     assert!(!dir.home.path().join(".local").exists());
@@ -1018,6 +1027,8 @@ fn examples() {
         "competitors",
         "issues",
         "git",
+        "agents",
+        "conflict",
         "report",
         "implement",
         "publish",
@@ -1141,6 +1152,24 @@ fn examples() {
                 assert!(plan["execution"].get("retry").is_none());
                 assert!(nodes["J1/author"].get("retry").is_none());
                 assert!(nodes["J1/publish"].get("retry").is_none());
+                continue;
+            }
+            "conflict" => {
+                // Shared local Claude protocol and demo-env scripts stay byte-identical with agents.
+                for shared in ["bin/claude", "bin/demo-env"] {
+                    assert_eq!(
+                        fs::read(Path::new("examples/agents").join(shared)).unwrap(),
+                        fs::read(Path::new("examples/conflict").join(shared)).unwrap(),
+                        "shared demo script diverged: {shared}"
+                    );
+                }
+                let wf = dir.cli(&["get", "workflows", "conflict"], 0);
+                assert_eq!(wf["data"]["direct"], false);
+                let resolve = dir.cli(&["get", "operations", "resolve@1"], 0);
+                assert_eq!(resolve["data"]["kind"], "agent");
+                assert_eq!(resolve["data"]["executor"], "claude");
+                assert_eq!(resolve["data"]["inputs"], json!({}));
+                assert_eq!(resolve["data"]["outputs"], json!({}));
                 continue;
             }
             "research" => research(files),

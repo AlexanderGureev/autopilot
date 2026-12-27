@@ -244,6 +244,30 @@ The local simulator handles claude inside ./bin/demo-env while Autopilot handles
   ./bin/demo-env ap inspect J1 --run ID
 In the terminal press Enter on author or review to open the session, Enter again to expand tool reads and writes, and [ ] in review to compare the HTTP 429 attempt with the automatic retry. Reviewer checks studio (Clay Yard), day (Saturday), time (11:00), seats (8) and price (25 USD). Distorting a fact in flyer.md causes review to reject with a specific remark and stops publish without retrying author. Copy flyer.md from the path in inspect before clean."""
 
+[conflict]
+purpose = "Agent resolves a Git merge conflict"
+story.task = "Add sms and push (requests/sms.txt, requests/push.txt) to channels.json starting from [\"email\"] in a separate demo Git repo.\nLocal Claude simulator resolves the conflict; no notifications are sent."
+story.flow = "Two parallel authors edit the same line and hit a real Git conflict on channels.json.\nThe simulator combines email, sms and push; the new merge commit is accepted only after re-verification passes both regression tests."
+story.result = "Two accepted jobs, agent resolution on channels.json, final [\"email\",\"sms\",\"push\"], diff and save commands.\nDemo branch main stays at A. Open w → Enter → [ ] for conflict, session and recheck."
+steps = { author = "Adding channel", show = "Reading channels.json" }
+instructions = """
+Save the files with their paths in an empty directory without .git. You need Python 3, Git 2.36 or later, and /usr/bin/env. No Claude Code installation, keys, proxies, network or real notification delivery are used.
+Warning: outside ./bin/demo-env, a regular agent workflow with executor = "claude" may invoke an installed Claude Code client on your PATH. Always run commands in this copy through ./bin/demo-env:
+  chmod +x bin/claude bin/demo-env bin/channels bin/verify
+  {{commands}}
+  ./bin/demo-env ap status
+  ./bin/demo-env ap inspect J1
+  ./bin/demo-env ap inspect J2
+Both requests (requests/push.txt and requests/sms.txt) start from commit A where channels.json contains ["email"]. Each author edits the same line and adds its own regression test (tests/test_push.py or tests/test_sms.py). The first accepted commit enters the series cleanly; the second hits a real Git conflict on channels.json.
+integration.resolve invokes the local Claude simulator (resolve@1) with git.maxRepairs = 1. It reads the conflicted channels.json and both committed versions, keeps email, combines allowed additions into ["email","sms","push"], and rejects unknown content. Autopilot seals the merge commit and re-runs ./bin/verify on a clean copy before acceptance.
+To inspect the conflict, resolution session and recheck, or to resume/retry from another shell without calling a system client:
+  ./bin/demo-env ap watch --run ID
+  ./bin/demo-env ap resume --run ID
+  ./bin/demo-env ap retry STEP --run ID
+Before clean save the verified result commit as a separate branch in this copy:
+  git branch conflict-result RESULT_SHA
+  ./bin/demo-env ap clean --dry-run"""
+
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"
 instructions = """

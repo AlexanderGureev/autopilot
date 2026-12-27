@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Verify channels.json and all present regression tests on a clean commit copy."""
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root))
+
+channels_path = root / "channels.json"
+try:
+    st = os.lstat(channels_path)
+except OSError as error:
+    sys.exit(f"channels.json is unavailable: {error}")
+if not stat.S_ISREG(st.st_mode):
+    sys.exit("channels.json must be a regular file, not a symlink")
+try:
+    line = channels_path.read_bytes().decode("utf-8").strip()
+except UnicodeDecodeError:
+    sys.exit("channels.json is not valid UTF-8")
+
+env = {k: v for k, v in os.environ.items() if k in {"PATH", "TMPDIR"}}
+env.update(
+    LC_ALL="C",
+    GIT_CONFIG_GLOBAL="/dev/null",
+    GIT_CONFIG_NOSYSTEM="1",
+    GIT_ALLOW_PROTOCOL="",
+    GIT_TERMINAL_PROMPT="0",
+)
+head = subprocess.run(
+    ["git", "rev-parse", "HEAD"],
+    cwd=root,
+    env=env,
+    capture_output=True,
+    text=True,
+)
+if head.returncode == 0:
+    sha = head.stdout.strip()
+    print(f"Verifying commit {sha}: channels.json = {line}", flush=True)
+
+suite = unittest.defaultTestLoader.discover(
+    start_dir=str(root / "tests"),
+    pattern="test_*.py",
+)
+result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+if result.testsRun == 0 or not result.wasSuccessful():
+    sys.exit(1)

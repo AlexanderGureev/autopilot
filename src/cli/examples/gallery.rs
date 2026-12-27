@@ -968,6 +968,39 @@ fn overview(locale: &Locale, plan: &Value, clients: &[String]) -> Result<String,
             .unwrap();
         }
     }
+    if let Some(settings) = plan["queue"]["settings"].as_object() {
+        if let Some(argv) = settings.get("verify").and_then(Value::as_array) {
+            let command = argv
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let limit = settings
+                .get("maxRepairs")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            writeln!(
+                text,
+                "\n  {}",
+                tr!(
+                    locale,
+                    "Verify  {command}  ·  project repair limit {n}",
+                    command,
+                    n = limit
+                )
+            )
+            .unwrap();
+        }
+        if let Some(key) = settings.get("resolve").and_then(Value::as_str) {
+            let executor = plan["definitions"][key]["executor"].as_str().unwrap_or(key);
+            writeln!(
+                text,
+                "  {}  ·  {executor}",
+                tr!(locale, "Conflict resolution  {operation}", operation = key)
+            )
+            .unwrap();
+        }
+    }
     Ok(text)
 }
 
