@@ -195,6 +195,21 @@ pub(crate) const EXAMPLES: &[Example] = &[
         "inbox/INV-103.txt",
     ),
     example!(
+        "recovery",
+        "examples/recovery",
+        "ap add 2.4.txt --dry-run",
+        demo = Demo {
+            start: Start::Queue(Inputs::Files("changes"), &[Add::Key("2.4.txt")]),
+            seconds: 10,
+            tools: &["python3"],
+            approval: true,
+        },
+        "autopilot.toml",
+        "workflows/recovery.toml",
+        "bin/recovery",
+        "changes/2.4.txt",
+    ),
+    example!(
         "report",
         "examples/article",
         "ap plan --workflow report",

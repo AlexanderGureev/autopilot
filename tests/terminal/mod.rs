@@ -2411,4 +2411,419 @@ pub(super) fn gallery() {
         tty.input.write_all(b"q").unwrap();
         tty.finish(0);
     }
+
+    gallery_recovery();
+}
+
+// Only a real PTY and live child process group can verify s -> Esc,
+// confirmed s -> Enter group termination, reopening from another directory
+// and combined retry-and-resume on the shipped recovery demo.
+fn gallery_recovery() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+
+    let mut dir = Sandbox::new();
+    let data = dir.home.path().join(".local/share/autopilot/demos");
+    let project = || {
+        let mut builds = fs::read_dir(data.join("recovery")).unwrap();
+        let path = builds.next().unwrap().unwrap().path();
+        assert!(builds.next().is_none());
+        path
+    };
+    let cli = |root: &Path, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+            .args(args)
+            .arg("--json")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", dir.home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{reply}");
+        reply
+    };
+    let key = |tty: &mut Terminal, keys: &[u8], expected: &str| {
+        tty.input.write_all(keys).unwrap();
+        tty.expect(expected)
+    };
+    let select = |tty: &mut Terminal, tail: &str| {
+        let mut frame = key(tty, b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› recovery");
+        if !frame.split_once("› recovery").unwrap().1.contains(tail) {
+            frame.push_str(&tty.expect(tail));
+        }
+        frame
+    };
+
+    // Scenario 1: confirmed HTTP 503 -> resume opens question -> switch screens
+    // without deciding -> reject (no retry) -> reconsider -> approve -> verify result.
+    let mut tty = Terminal::open(&dir, &["demo"]);
+    tty.expect("Live demos");
+    let card = select(&mut tty, "q Quit");
+    assert!(
+        card.contains("Your approval required")
+            && card.contains("HTTP 503")
+            && card.contains("s → Enter"),
+        "{card}"
+    );
+    let plan = key(&mut tty, b"p", "Esc Back");
+    assert!(
+        plan.contains("2.4.txt")
+            && plan.contains("build")
+            && plan.contains("check")
+            && plan.contains("publish")
+            && plan.contains("verify"),
+        "{plan}"
+    );
+    let root = project();
+    key(&mut tty, b"\x1b", "Live demos");
+    assert_eq!(cli(&root, &["status"])["data"]["counts"]["attempts"], 0);
+
+    let mut failed = key(&mut tty, b"\r", "r Resume");
+    if !failed.split_once("r Resume").unwrap().1.contains("q Back") {
+        failed.push_str(&tty.expect("q Back"));
+    }
+    let failed_frame = failed.rsplit("\x1b[2J").next().unwrap_or(&failed);
+    assert!(
+        failed_frame.contains("J1/publish")
+            && failed_frame.contains("The step was not accepted")
+            && failed_frame.contains("J1:J1/publish:1")
+            && failed_frame.contains("w Graph and attempts"),
+        "{failed_frame}"
+    );
+    let id1 = cli(&root, &["status"])["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        cli(&root, &["inspect", "J1", "--run", &id1])["data"]["artifacts"],
+        serde_json::json!([])
+    );
+
+    // Opening the failed graph via w shows the confirmed HTTP 503 cause without retrying.
+    let graph = key(&mut tty, b"w", "Quit");
+    assert!(graph.contains("HTTP 503"), "{graph}");
+    key(&mut tty, b"q", "Live demos");
+    assert_eq!(
+        cli(&root, &["inspect", "J1/publish", "--run", &id1])["data"]["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!(["J1:J1/publish:1"])
+    );
+    key(&mut tty, b"\r", "r Resume");
+
+    key(&mut tty, b"r", "Waiting for an answer");
+    let q1_screen = key(&mut tty, b"?", "Version J1:J1/publish:1:");
+    assert!(
+        q1_screen.contains("HTTP 503")
+            && q1_screen.contains("Allow one retry")
+            && q1_screen.contains("Approval allows the action to be retried.")
+            && q1_screen.contains("J1/publish publish@1"),
+        "{q1_screen}"
+    );
+    let q1 = cli(&root, &["inbox", "--run", &id1])["data"][0].clone();
+    key(&mut tty, b"\x1b", "Waiting for an answer");
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Return from another directory: same run, same open question, reject leaves 1 attempt.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut tty = Terminal::at(&dir, &["demo"], elsewhere.path());
+    tty.expect("Live demos");
+    select(&mut tty, "q Quit");
+    key(&mut tty, b"\r", "Waiting for an answer");
+    assert_eq!(cli(&root, &["inbox", "--run", &id1])["data"][0], q1);
+    key(&mut tty, b"?", "Version J1:J1/publish:1:");
+    key(&mut tty, b"r\r", "rejected, resume");
+    until(|| cli(&root, &["status", "--run", &id1])["data"]["live"] == false);
+    assert_eq!(
+        cli(&root, &["inspect", "J1/publish", "--run", &id1])["data"]["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!(["J1:J1/publish:1"])
+    );
+    key(&mut tty, b"q", "Live demos");
+
+    // Reconsider via standard resume, approve and inspect release.md + receipt.json.
+    key(&mut tty, b"\r", "r Resume");
+    key(&mut tty, b"r", "Waiting for an answer");
+    let q2 = cli(&root, &["inbox", "--run", &id1])["data"][0].clone();
+    assert_ne!(q2["requestId"], q1["requestId"]);
+    key(&mut tty, b"?", "Version J1:J1/publish:1:");
+    let mut done = key(&mut tty, b"a\r", "f View files");
+    if !done
+        .split_once("f View files")
+        .unwrap()
+        .1
+        .contains("q Back")
+    {
+        done.push_str(&tty.expect("q Back"));
+    }
+    assert!(
+        done.contains("Notes 2.4") && done.contains("Receipt verified"),
+        "{done}"
+    );
+    let first_file = key(&mut tty, b"f", "Esc Back");
+    assert!(
+        first_file.contains("receipt.json") && first_file.contains("\"version\": \"2.4\""),
+        "{first_file}"
+    );
+    let second_file = key(&mut tty, b"]", "Esc Back");
+    assert!(
+        second_file.contains("release.md")
+            && second_file.contains("# Notes 2.4")
+            && !second_file.contains("Shared notebooks"),
+        "{second_file}"
+    );
+    key(&mut tty, b"\x1b", "f View files");
+    let release_sha = cli(
+        &root,
+        &["inspect", "--run", &id1, "--attempt", "J1:J1/publish:1"],
+    )["data"]["inputs"]["release"]["artifact"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        cli(
+            &root,
+            &["inspect", "--run", &id1, "--attempt", "J1:J1/publish:2"],
+        )["data"]["inputs"]["release"]["artifact"],
+        release_sha
+    );
+    key(&mut tty, b"q", "Repeat demo");
+
+    // Scenario 2: repeat after completion, wait for real publish start via logs,
+    // verify s -> Esc keeps running, then s -> Enter kills the real process group.
+    tty.input.write_all(b"\r").unwrap();
+    let mut id2 = String::new();
+    until(|| {
+        let status = cli(&root, &["status"]);
+        let run = status["runId"].as_str().unwrap_or("");
+        if run.is_empty() || run == id1 {
+            return false;
+        }
+        let active = status["data"]["executors"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|e| e["attemptId"] == "J1:J1/publish:1"));
+        if !active {
+            return false;
+        }
+        let logs = cli(
+            &root,
+            &["logs", "--run", run, "--attempt", "J1:J1/publish:1"],
+        );
+        if logs["data"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r["line"]
+                    .as_str()
+                    .is_some_and(|l| l.contains("Publishing release.md"))
+            })
+        }) {
+            id2 = run.to_owned();
+            return true;
+        }
+        false
+    });
+    let attempts_root = dir
+        .home
+        .path()
+        .join(".local/state/autopilot")
+        .join(&id2)
+        .join("attempts");
+    let attempt_dir = fs::read_dir(&attempts_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            fs::read_to_string(path.join("stderr"))
+                .is_ok_and(|text| text.contains("Publishing release.md"))
+        })
+        .expect("publish attempt directory");
+    let pgid: i32 = fs::read_to_string(attempt_dir.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(kill(Pid::from_raw(-pgid), None).is_ok());
+
+    let stop_prompt = key(&mut tty, b"s", "Keep running in the background");
+    assert!(
+        stop_prompt.contains("Interrupt current steps")
+            && stop_prompt.contains("Back without changes"),
+        "{stop_prompt}"
+    );
+    key(&mut tty, b"\x1b", "Pause new steps");
+    let still_running = cli(&root, &["status", "--run", &id2])["data"].clone();
+    assert_eq!(still_running["mode"], "normal");
+    assert_eq!(still_running["live"], true);
+
+    key(&mut tty, b"s", "Keep running in the background");
+    tty.input.write_all(b"\r").unwrap();
+    until(|| kill(Pid::from_raw(-pgid), None) == Err(Errno::ESRCH));
+    until(|| cli(&root, &["status", "--run", &id2])["data"]["live"] == false);
+    let mut stopped_screen = tty.expect("w Graph and attempts");
+    if !stopped_screen
+        .split_once("w Graph and attempts")
+        .unwrap()
+        .1
+        .contains("q Back")
+    {
+        stopped_screen.push_str(&tty.expect("q Back"));
+    }
+    let stopped_frame = stopped_screen
+        .rsplit("\x1b[2J")
+        .next()
+        .unwrap_or(&stopped_screen);
+    assert!(
+        stopped_frame.contains("J1/publish")
+            && stopped_frame.contains("J1:J1/publish:1")
+            && stopped_frame.contains("unknown")
+            && stopped_frame.contains("effect unknown")
+            && stopped_frame.contains("w Graph and attempts"),
+        "{stopped_frame}"
+    );
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Before consent: attempt 1 records unknown + confirmed start + stopped group
+    // + verified release.md SHA-256, while no receipt is exported and verify has not run.
+    let attempt = cli(
+        &root,
+        &["inspect", "--run", &id2, "--attempt", "J1:J1/publish:1"],
+    )["data"]
+        .clone();
+    assert_eq!(attempt["outcome"]["status"], "unknown");
+    assert_eq!(attempt["programStart"], "confirmed");
+    assert_eq!(attempt["groupStopped"], true);
+    assert_eq!(attempt["inputs"]["release"]["artifact"], release_sha);
+    assert!(attempt["inputs"]["release"]["version"].is_u64());
+    let before = cli(&root, &["inspect", "J1", "--run", &id2])["data"].clone();
+    assert_eq!(before["artifacts"], serde_json::json!([]));
+    assert_eq!(
+        before["nodes"]["J1/verify"]["attemptIds"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        before["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!(["J1:J1/publish:1"])
+    );
+
+    // Reopen from another directory: w -> R shows combined retry-and-resume, Esc leaves
+    // it stopped without retrying, then ? -> Enter approves, reconciles and finishes.
+    let elsewhere2 = tempfile::tempdir().unwrap();
+    let mut tty = Terminal::at(&dir, &["demo"], elsewhere2.path());
+    tty.expect("Live demos");
+    select(&mut tty, "q Quit");
+    key(&mut tty, b"\r", "w Graph and attempts");
+    key(&mut tty, b"w", "Review retry and resume");
+    let combined = key(&mut tty, b"R", "Leave without answering");
+    assert!(
+        combined.contains("Attempt J1:J1/publish:1")
+            && combined.contains("external action may repeat")
+            && combined.contains("Allow one retry and resume the run"),
+        "{combined}"
+    );
+    key(&mut tty, b"\x1b", "Review retry and resume");
+    assert_eq!(
+        cli(&root, &["status", "--run", &id2])["data"]["mode"],
+        "stopped"
+    );
+    assert_eq!(
+        cli(&root, &["inspect", "J1/publish", "--run", &id2])["data"]["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!(["J1:J1/publish:1"])
+    );
+    key(&mut tty, b"?", "Leave without answering");
+    key(&mut tty, b"\r", "Repeat demo");
+
+    let final_status = cli(&root, &["status", "--run", &id2])["data"].clone();
+    assert_eq!(final_status["state"], "succeeded");
+    let final_job = cli(&root, &["inspect", "J1", "--run", &id2])["data"].clone();
+    assert_eq!(
+        final_job["nodes"]["J1/build"]["attemptIds"],
+        serde_json::json!(["J1:J1/build:1"])
+    );
+    assert_eq!(
+        final_job["nodes"]["J1/check"]["attemptIds"],
+        serde_json::json!(["J1:J1/check:1"])
+    );
+    assert_eq!(
+        final_job["nodes"]["J1/publish"]["attemptIds"],
+        serde_json::json!(["J1:J1/publish:1", "J1:J1/publish:2"])
+    );
+    assert_eq!(
+        final_job["nodes"]["J1/verify"]["attemptIds"],
+        serde_json::json!(["J1:J1/verify:1"])
+    );
+    assert_eq!(
+        cli(
+            &root,
+            &["inspect", "--run", &id2, "--attempt", "J1:J1/publish:2"],
+        )["data"]["inputs"]["release"]["artifact"],
+        release_sha
+    );
+    let artifacts = final_job["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2);
+    let receipt_path = artifacts.iter().find(|a| a["name"] == "receipt").unwrap()["path"]
+        .as_str()
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["sha256"], release_sha);
+
+    let raw_events = Command::new(env!("CARGO_BIN_EXE_autopilot"))
+        .args(["events", "--run", &id2, "--json"])
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", dir.home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(raw_events.status.success());
+    let records: Vec<Value> = String::from_utf8(raw_events.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["data"]["event"].take())
+        .collect();
+    let pos = |kind: &str, attempt: Option<&str>| {
+        records
+            .iter()
+            .position(|e| e["type"] == kind && attempt.is_none_or(|a| e["attemptId"] == a))
+            .unwrap_or_else(|| panic!("{kind} {attempt:?} in {records:?}"))
+    };
+    let answer = pos("answer", None);
+    let resume = pos("resume", None);
+    let admit2 = pos("admit", Some("J1:J1/publish:2"));
+    assert!(answer < resume && resume < admit2, "{records:?}");
+    assert!(
+        records[resume + 1..admit2]
+            .iter()
+            .any(|e| e["type"] == "reconciled" && e["attemptId"] == "J1:J1/publish:1"),
+        "{records:?}"
+    );
+
+    key(&mut tty, b"h", &id2);
+    key(&mut tty, b"\r", "f View files");
+    key(&mut tty, b"f", "receipt.json");
+    key(&mut tty, b"]", "# Notes 2.4");
+    key(&mut tty, b"\x1b", "f View files");
+    key(&mut tty, b"q", "Live demos");
+    tty.input.write_all(b"q").unwrap();
+    tty.finish(0);
+
+    // Russian card keeps both experiences and controls readable.
+    let ru_examples: toml::Value =
+        toml::from_str(include_str!("../../locales/ru/examples.toml")).unwrap();
+    let ru_purpose = ru_examples["recovery"]["purpose"].as_str().unwrap();
+    dir.language = Some("ru");
+    let mut ru = Terminal::open(&dir, &["demo"]);
+    ru.expect(&russian("AUTOPILOT   /   Live demos"));
+    let ru_card = select(&mut ru, "s → Enter");
+    assert!(
+        ru_card.contains(ru_purpose)
+            && ru_card.contains(&russian("Your approval required"))
+            && ru_card.contains("HTTP 503"),
+        "{ru_card}"
+    );
+    ru.input.write_all(b"q").unwrap();
+    ru.finish(0);
 }

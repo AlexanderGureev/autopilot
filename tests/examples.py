@@ -50,7 +50,7 @@ def unpack(name):
                PATH=f"{home}/bin:{Path(sys.executable).parent}:/usr/bin:/bin")
     if name == "empty":
         return
-    if not installed_home and name in {"competitors", "newsroom", "invoices"}:
+    if not installed_home and name in {"competitors", "newsroom", "invoices", "recovery"}:
         (home / "bin/python3").symlink_to(sys.executable)
         env["PATH"] = str(home / "bin")
     card = ap("get", "examples", name)["data"]
@@ -226,6 +226,151 @@ def invoices():
     cartridge.write_text(cartridge.read_text().replace("95.00", "90.00"))
     ap("add", "--all")
     verify(ap("run"), original, corrected=True)
+
+
+def recovery():
+    global project
+    unpack("recovery")
+    original = project
+    if installed_home:
+        return
+
+    # Batch execution returns run exit code 1 on the confirmed HTTP 503 failure
+    # with no receipt exported; resume opens the one-time retry approval.
+    project = base / "recovery-demo"
+    project.mkdir()
+    raw = call(cli, "demo", "recovery", "--json", code=1)
+    assert b"\x1b" not in raw
+    first = json.loads(raw)
+    assert first["command"] == "run"
+    run_id = first["runId"]
+    demo_root = Path(first["data"]["status"]["workspace"])
+    assert first["data"]["status"]["state"] == "attention"
+    assert first["data"]["status"]["mode"] == "normal"
+    assert first["data"]["state"]["attempts"] == {
+        "J1/build": 1,
+        "J1/check": 1,
+        "J1/publish": 1,
+    }
+
+    project = demo_root
+    step = ap("inspect", "J1/publish", "--run", run_id)["data"]
+    pub = step["nodes"]["J1/publish"]
+    assert pub["attemptIds"] == ["J1:J1/publish:1"]
+    assert pub["state"]["status"] == "failed"
+    assert pub["diagnostics"]["exitCode"] == 0
+    assert "HTTP 503" in pub["state"]["reason"]
+    assert not step["artifacts"]
+    assert not ap("inspect", "J1", "--run", run_id)["data"]["artifacts"]
+
+    attempt1 = ap("inspect", "--run", run_id, "--attempt", "J1:J1/publish:1")["data"]
+    assert attempt1["outcome"]["status"] == "failed"
+    assert "HTTP 503" in attempt1["outcome"]["message"]
+    assert attempt1["inputs"]["version"]["value"] == "2.4"
+    release_sha1 = attempt1["inputs"]["release"]["artifact"]
+    release_ver1 = attempt1["inputs"]["release"]["version"]
+
+    # Targeted agent retry is unavailable for an external step.
+    assert ap("retry", "J1/publish", "--run", run_id, code=2)["error"]["code"] == "invalid_request"
+
+    resumed = ap("resume", "--run", run_id, code=3)
+    assert resumed["data"]["state"]["attempts"] == {
+        "J1/build": 1,
+        "J1/check": 1,
+        "J1/publish": 1,
+    }
+    [item] = ap("inbox", "--run", run_id)["data"]
+    assert item["kind"] == "approval" and item["retry"] is True
+    assert item["nodeId"] == "J1/publish" and item["attemptId"] == "J1:J1/publish:1"
+    q = ap("show", item["requestId"], "--run", run_id)["data"]
+    assert q["subject"] == "J1/publish publish@1"
+    assert q["revision"].startswith("J1:J1/publish:1:")
+    assert "repeat" in q["message"]
+
+    # Explicit approval retries the same checked release.md, writes receipt.json,
+    # verifies it and excludes the draft entry.
+    ans = ap("answer", item["requestId"], "--run", run_id, "--approve")["data"]
+    assert ans["accepted"] is True and ans["needsResume"] is True
+    done = ap("resume", "--run", run_id)["data"]
+    assert done["status"]["state"] == "succeeded"
+    assert done["state"]["attempts"] == {
+        "J1/build": 1,
+        "J1/check": 1,
+        "J1/publish": 2,
+        "J1/verify": 1,
+    }
+    attempt2 = ap("inspect", "--run", run_id, "--attempt", "J1:J1/publish:2")["data"]
+    assert attempt2["inputs"]["release"]["artifact"] == release_sha1
+    assert attempt2["inputs"]["release"]["version"] == release_ver1
+
+    inspected = ap("inspect", "J1", "--run", run_id)["data"]
+    exported = {a["name"]: a for a in inspected["artifacts"]}
+    assert set(exported) == {"release", "receipt"}
+    release_bytes = Path(exported["release"]["path"]).read_bytes()
+    assert hashlib.sha256(release_bytes).hexdigest() == exported["release"]["sha256"] == release_sha1
+    release_text = release_bytes.decode()
+    assert "# Notes 2.4" in release_text
+    assert "Tag search across local notes" in release_text
+    assert "Markdown export for any notebook" in release_text
+    assert "Shared notebooks" not in release_text
+
+    receipt_bytes = Path(exported["receipt"]["path"]).read_bytes()
+    assert hashlib.sha256(receipt_bytes).hexdigest() == exported["receipt"]["sha256"]
+    receipt = json.loads(receipt_bytes)
+    assert receipt["version"] == "2.4" and receipt["file"] == "release.md"
+    assert receipt["sha256"] == release_sha1
+    summary = inspected["result"]["outputs"]["summary"]["value"]
+    assert "# Notes 2.4" in summary and release_sha1 in summary
+
+    # Repeating after completion starts a new ID and reproduces the initial HTTP 503.
+    project = base / "recovery-demo"
+    again = ap("demo", "recovery", code=1)
+    assert again["runId"] != run_id
+    assert again["data"]["status"]["workspace"] == str(demo_root)
+    assert again["data"]["state"]["attempts"] == {
+        "J1/build": 1,
+        "J1/check": 1,
+        "J1/publish": 1,
+    }
+
+    # In a separate copy, a receipt with the same name and version but a wrong
+    # SHA-256 must be rejected by verify with no exported artifacts.
+    project = base / "recovery-tampered"
+    shutil.copytree(original, project)
+    script = project / "bin/recovery"
+    script.write_text(script.read_text().replace("sha256=digest,", 'sha256="0" * 64,'))
+    bad_run = ap("add", "2.4.txt")["runId"]
+    ap("run", code=1)
+    ap("resume", "--run", bad_run, code=3)
+    [bad_q] = ap("inbox", "--run", bad_run)["data"]
+    ap("answer", bad_q["requestId"], "--run", bad_run, "--approve")
+    tampered = ap("resume", "--run", bad_run, code=1)["data"]
+    assert tampered["status"]["state"] == "attention"
+    verify_node = ap("inspect", "J1/verify", "--run", bad_run)["data"]["nodes"]["J1/verify"]
+    assert verify_node["state"]["status"] == "failed"
+    assert "Receipt verification failed" in verify_node["state"]["reason"]
+    assert not ap("inspect", "J1", "--run", bad_run)["data"]["artifacts"]
+
+    # Follow the manual copy instructions end-to-end with python3 only.
+    project = original
+    card_instructions = ap("get", "examples", "recovery")["data"]["instructions"]
+    assert "ap add 2.4.txt" in card_instructions and "ap resume --run ID" in card_instructions
+    manual_run = ap("add", "2.4.txt")["runId"]
+    ap("plan")
+    ap("run", code=1)
+    ap("status", "--run", manual_run)
+    ap("inspect", "J1/publish", "--run", manual_run)
+    ap("inspect", "--run", manual_run, "--attempt", "J1:J1/publish:1")
+    ap("resume", "--run", manual_run, code=3)
+    [mq] = ap("inbox", "--run", manual_run)["data"]
+    ap("show", mq["requestId"], "--run", manual_run)
+    ap("answer", mq["requestId"], "--run", manual_run, "--approve")
+    ap("resume", "--run", manual_run)
+    manual_exported = {
+        a["name"]: a for a in ap("inspect", "J1", "--run", manual_run)["data"]["artifacts"]
+    }
+    assert Path(manual_exported["release"]["path"]).read_bytes() == release_bytes
+    assert json.loads(Path(manual_exported["receipt"]["path"]).read_bytes())["sha256"] == release_sha1
 
 
 def research():
@@ -669,7 +814,7 @@ with tempfile.TemporaryDirectory() as tmp:
     files = set()
     unpack("empty")
     for name in ap("get", "examples")["data"]:
-        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "analyze", "packages"}:
+        if name not in {"feature", "issues", "developer", "research", "drawings", "generate", "competitors", "newsroom", "invoices", "recovery", "analyze", "packages"}:
             unpack(name)
             if name == "documents" and not installed_home:
                 # A skipped preparation still requires each real delivery.
@@ -684,6 +829,7 @@ with tempfile.TemporaryDirectory() as tmp:
     competitors()
     newsroom()
     invoices()
+    recovery()
     research()
     drawings()
     developer()

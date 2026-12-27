@@ -983,6 +983,9 @@ fn examples() {
     assert_eq!(demos["newsroom"]["inputs"], json!([]));
     assert_eq!(demos["newsroom"]["approval"], true);
     assert_eq!(demos["invoices"]["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(demos["recovery"]["approval"], true);
+    assert_eq!(demos["recovery"]["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(demos["recovery"]["jobs"][0]["key"], "2.4.txt");
     for name in demos.keys() {
         assert!(help.contains(name) && names.contains(&json!(name)));
     }
@@ -1066,6 +1069,28 @@ fn examples() {
                 let plan = &preview["data"]["plan"];
                 assert_eq!(plan["execution"]["maxParallel"], 2);
                 assert_eq!(plan["nodes"]["J1/export"]["after"], json!(["J1/flag"]));
+                continue;
+            }
+            "recovery" => {
+                let program = dir.root.path().join("bin/recovery");
+                fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+                let preview = dir.cli(&["add", "2.4.txt", "--dry-run"], 0);
+                let plan = &preview["data"]["plan"];
+                let nodes = plan["nodes"].as_object().unwrap();
+                assert_eq!(
+                    nodes.keys().collect::<Vec<_>>(),
+                    vec!["J1", "J1/build", "J1/check", "J1/publish", "J1/verify"]
+                );
+                assert_eq!(
+                    nodes["J1/publish"]["needs"],
+                    json!(["J1/build", "J1/check"])
+                );
+                assert_eq!(
+                    nodes["J1/verify"]["needs"],
+                    json!(["J1/build", "J1/check", "J1/publish"])
+                );
+                assert!(plan["execution"].get("retry").is_none());
+                assert!(nodes["J1/publish"].get("retry").is_none());
                 continue;
             }
             "research" => research(files),

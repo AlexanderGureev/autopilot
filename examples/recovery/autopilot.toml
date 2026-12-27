@@ -1,0 +1,43 @@
+version = 2
+
+[sources.releases]
+adapter = "files"
+directory = "changes"
+workflow = "recovery"
+inputs.changelog = { from = "file" }
+inputs.name = { from = "path" }
+
+[operations."build@1"]
+kind = "external"
+argv = ["./bin/recovery", "build"]
+description = "Build release.md from accepted changelog entries"
+inputs.changelog = { type = "string", format = "artifact" }
+inputs.name = { type = "string", minLength = 1 }
+outputs.release = { type = "string", format = "artifact" }
+outputs.version = { type = "string", minLength = 1 }
+
+[operations."check@1"]
+kind = "external"
+argv = ["./bin/recovery", "check"]
+description = "Check version and accepted items without drafts"
+inputs.changelog = { type = "string", format = "artifact" }
+inputs.release = { type = "string", format = "artifact" }
+inputs.version = { type = "string", minLength = 1 }
+outputs.version = { type = "string", minLength = 1 }
+
+[operations."publish@1"]
+kind = "external"
+argv = ["./bin/recovery", "publish"]
+description = "Publish release.md locally (no network); s then Enter stops first run"
+inputs.release = { type = "string", format = "artifact" }
+inputs.version = { type = "string", minLength = 1 }
+outputs.receipt = { type = "string", format = "artifact" }
+
+[operations."verify@1"]
+kind = "external"
+argv = ["./bin/recovery", "verify"]
+description = "Verify local receipt.json against release.md"
+inputs.release = { type = "string", format = "artifact" }
+inputs.version = { type = "string", minLength = 1 }
+inputs.receipt = { type = "string", format = "artifact" }
+outputs.summary = { type = "string", minLength = 1 }

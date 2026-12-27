@@ -1,0 +1,32 @@
+version = 1
+description = "Build Notes 2.4 release notes, check them, publish locally and verify the receipt"
+inputs = ["changelog", "name"]
+outputs.release = { from = "build.release" }
+outputs.receipt = { from = "publish.receipt" }
+outputs.summary = { from = "verify.summary" }
+
+[[nodes]]
+id = "build"
+uses = "build@1"
+inputs.changelog = { from = "input.changelog" }
+inputs.name = { from = "input.name" }
+
+[[nodes]]
+id = "check"
+uses = "check@1"
+inputs.changelog = { from = "input.changelog" }
+inputs.release = { from = "build.release" }
+inputs.version = { from = "build.version" }
+
+[[nodes]]
+id = "publish"
+uses = "publish@1"
+inputs.release = { from = "build.release" }
+inputs.version = { from = "check.version" }
+
+[[nodes]]
+id = "verify"
+uses = "verify@1"
+inputs.release = { from = "build.release" }
+inputs.version = { from = "check.version" }
+inputs.receipt = { from = "publish.receipt" }

@@ -1,0 +1,4 @@
+version: 2.4
+accepted: Tag search across local notes
+accepted: Markdown export for any notebook
+draft: Shared notebooks for teams

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Prepare Notes 2.4 release notes and simulate a local release host."""
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+
+def parse_changelog(path, expected_name=None):
+    version = None
+    accepted = []
+    drafts = []
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        kind, sep, value = line.partition(":")
+        if not sep or not value.strip():
+            sys.exit(f"Invalid changelog entry: {raw!r}")
+        value = value.strip()
+        if kind == "version":
+            if version is not None:
+                sys.exit("Duplicate version entry")
+            version = value
+        elif kind == "accepted":
+            accepted.append(value)
+        elif kind == "draft":
+            drafts.append(value)
+        else:
+            sys.exit(f"Unknown changelog entry kind: {kind!r}")
+    if not version or not accepted:
+        sys.exit("Expected a version and at least one accepted entry")
+    if expected_name is not None and Path(expected_name).stem != version:
+        sys.exit(f"Changelog name {expected_name!r} does not match version {version!r}")
+    return version, accepted, drafts
+
+
+def render_release(version, accepted):
+    items = "\n".join(f"- {item}" for item in accepted)
+    return f"# Notes {version}\n\n{items}\n"
+
+
+def attempt_number(attempt_id):
+    _, _, number = attempt_id.rpartition(":")
+    if not number.isdecimal() or int(number) < 1:
+        sys.exit(f"Unexpected attemptId: {attempt_id!r}")
+    return int(number)
+
+
+request = json.load(sys.stdin)
+inputs = request["inputs"]
+action = sys.argv[1]
+
+if action == "build":
+    version, accepted, drafts = parse_changelog(inputs["changelog"], inputs["name"])
+    time.sleep(1)
+    release = render_release(version, accepted)
+    (Path(request["artifactDir"]) / "release.md").write_text(release, encoding="utf-8")
+    message = (
+        f"Built release.md for Notes {version} with {len(accepted)} accepted items "
+        f"({len(drafts)} draft omitted)."
+    )
+    reply = dict(
+        status="completed",
+        message=message,
+        outputs={"release": "release.md", "version": version},
+    )
+elif action == "check":
+    version, accepted, drafts = parse_changelog(inputs["changelog"])
+    text = Path(inputs["release"]).read_text(encoding="utf-8")
+    time.sleep(1)
+    expected = render_release(version, accepted)
+    leaked = [item for item in drafts if item in text]
+    if version != inputs["version"]:
+        reply = dict(
+            status="failed",
+            message=f"Version mismatch: build reported {inputs['version']}, changelog has {version}.",
+        )
+    elif leaked:
+        reply = dict(
+            status="failed",
+            message=f"Draft entry leaked into release.md: {leaked[0]}.",
+        )
+    elif text != expected:
+        reply = dict(
+            status="failed",
+            message=f"release.md does not match the accepted items for Notes {version}.",
+        )
+    else:
+        reply = dict(
+            status="completed",
+            message=(
+                f"Verified Notes {version}: {len(accepted)} accepted items present, "
+                f"{len(drafts)} draft excluded."
+            ),
+            outputs={"version": version},
+        )
+elif action == "publish":
+    version = inputs["version"]
+    data = Path(inputs["release"]).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    attempt = attempt_number(request["attemptId"])
+    if attempt == 1:
+        print(
+            f"Publishing release.md for Notes {version} to local release host "
+            f"(attempt 1, no network; press s then Enter to stop)...",
+            file=sys.stderr,
+            flush=True,
+        )
+        time.sleep(6)
+        reply = dict(
+            status="failed",
+            message=(
+                f"Local release host returned HTTP 503 Service Unavailable before writing "
+                f"release.md for Notes {version}; file was not published."
+            ),
+        )
+    else:
+        print(
+            f"Retrying local publish of release.md for Notes {version} "
+            f"(attempt {attempt}, no network)...",
+            file=sys.stderr,
+            flush=True,
+        )
+        time.sleep(1)
+        receipt = dict(
+            version=version,
+            file="release.md",
+            sha256=digest,
+            destination="local simulator (no network)",
+        )
+        (Path(request["artifactDir"]) / "receipt.json").write_text(
+            json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+        )
+        reply = dict(
+            status="completed",
+            message=(
+                f"Published release.md for Notes {version} to local release host "
+                f"(sha256 {digest[:12]}...); wrote receipt.json."
+            ),
+            outputs={"receipt": "receipt.json"},
+        )
+elif action == "verify":
+    version = inputs["version"]
+    release_bytes = Path(inputs["release"]).read_bytes()
+    actual_sha256 = hashlib.sha256(release_bytes).hexdigest()
+    try:
+        receipt = json.loads(Path(inputs["receipt"]).read_text(encoding="utf-8"))
+    except ValueError as error:
+        receipt = {"error": str(error)}
+    time.sleep(1)
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("version") != version
+        or receipt.get("file") != "release.md"
+        or receipt.get("sha256") != actual_sha256
+    ):
+        reply = dict(
+            status="failed",
+            message=(
+                f"Receipt verification failed for Notes {version}: "
+                f"expected release.md with sha256 {actual_sha256}, "
+                f"got {receipt!r}."
+            ),
+        )
+    else:
+        release_text = release_bytes.decode("utf-8").strip()
+        summary = (
+            f"{release_text}\n\n"
+            f"Receipt verified (local simulator, no network)\n"
+            f"Version: {receipt['version']} · File: {receipt['file']}\n"
+            f"SHA-256: {receipt['sha256']}"
+        )
+        reply = dict(
+            status="completed",
+            message=(
+                f"Verified receipt.json matches release.md for Notes {version} "
+                f"(sha256 {actual_sha256[:12]}...)."
+            ),
+            outputs={"summary": summary},
+        )
+else:
+    sys.exit("Unknown action")
+
+print(json.dumps(reply))

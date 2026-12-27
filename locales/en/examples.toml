@@ -173,6 +173,35 @@ Save the files in an empty directory. You need Python 3 and /usr/bin/env.
 Each line holds the item, quantity, unit price and supplier total in USD. Read the report artifact for each job. Only INV-102 needs review. It lists 95 USD for two cartridges at 45 USD each.
 Repeat the commands from ap add --all in the same directory. Open ap inspect J2/prepare --json and compare diagnostics.reuse.decision with the first run. Each check and export runs again. In a copy, change 95.00 to 90.00 in inbox/INV-102.txt and repeat. Only that file needs fresh preparation."""
 
+[recovery]
+purpose = "Stop a release and recover"
+story.task = "Build Notes 2.4 from 2.4.txt, check it, and publish locally (no network)."
+story.flow = "Wait ~6 s on publish for HTTP 503, then press r to review one retry.\nOr press s → Enter during publish to stop (q detaches, Esc cancels stop).\nAfter a stop, open w then ? or R to check unknown effects and approve retry."
+story.result = "One approved retry publishes release.md locally and verifies receipt.json\nwithout redoing build or check. Repeat after completion for the other path."
+steps = { build = "Building release.md", check = "Checking release.md", publish = "Publishing Notes 2.4", verify = "Verifying receipt" }
+instructions = """
+Save the files in an empty directory. You need Python 3 and /usr/bin/env. No network or real hosting is used.
+  chmod +x bin/recovery
+  {{commands}}
+build writes release.md for Notes 2.4 with only the two accepted items (tag search and Markdown export) and skips the draft. check verifies the version and items before publish starts.
+Two paths with the same graph:
+1. Wait ~6 s on the first publish attempt. The local simulator returns a confirmed HTTP 503 failure before writing, and run exits with code 1. Inspect the step and attempt, then run resume to open the one-time retry approval (ap retry is for agents only, not external programs):
+  ap status --run ID
+  ap inspect J1/publish --run ID
+  ap inspect --run ID --attempt J1:J1/publish:1
+  ap resume --run ID
+  ap inbox --run ID
+  ap show Q --run ID
+  ap answer Q --run ID --approve
+  ap resume --run ID
+Use --reject instead of --approve to leave publish undone; resume reopens the decision, or ap cancel --run ID cancels the run.
+2. During the first publish attempt press s then Enter in the terminal (or run ap stop --run ID from another terminal). q leaves the run in the background, Esc cancels only the stop prompt. Stopping interrupts the process group and records outcome unknown.
+Check the saved service record and input SHA-256 with inspect --attempt before deciding. The temporary artifactDir may already be removed, so a missing file does not prove nothing happened. The exported receipt.json path appears in inspect J1 only after the job succeeds.
+In the project directory open watch to review the combined retry-and-resume prompt with ? or R on J1/publish, or answer and resume with the commands above:
+  ap watch --run ID
+  ap inspect J1 --run ID
+After approval, publish retries the same release.md without repeating build or check, writes receipt.json with version 2.4, file name and actual SHA-256, and verify checks it against release.md. Copy release.md and receipt.json from the paths in inspect before clean."""
+
 [report]
 purpose = "Two studies, a nested author, a check and the export of an article"
 instructions = """
