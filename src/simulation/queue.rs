@@ -3609,7 +3609,10 @@ fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(),
         "last removal lost manual job",
     )?;
     let mut invalid = items;
-    invalid.items.retain(|k, _| k == "033");
+    // 002 is only in the archive, a batch has not left it out.
+    invalid
+        .items
+        .retain(|k, _| matches!(k.as_str(), "002" | "033"));
     let nothing = clients::add(
         &mut queued,
         &invalid,
@@ -3621,10 +3624,11 @@ fn edit_results(c: &Catalog, pending: &Session, started: &Session) -> Result<(),
     )?;
     ensure(
         nothing["plan"]["queue"]["jobs"] == json!([])
+            && nothing["change"]["excluded"].as_object().unwrap().len() == 1
             && nothing["change"]["excluded"]["033"]
                 .as_str()
                 .is_some_and(|s| s.contains("999")),
-        "empty --all lost its exclusion",
+        "empty --all lost its exclusion or listed the archive",
     )
 }
 

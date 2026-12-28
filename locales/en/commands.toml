@@ -51,7 +51,7 @@ Checking a batch
 ap add --source NAME --dry-run -- '-file with a space'. A record being available does not guarantee a successful plan or replacement. Dependencies may need --with-deps or a compatible assignment."""
 result = """
 Revisions
-ap available --json shows source, target, provenance and items without the document body. A record has key and references. When something is wrong, see problem. If the hash is unknown, there is no revision, and an assigned record has no changed. Otherwise changed marks a difference. For an assignment see jobId, workflow and generation."""
+ap available --json shows source, target, provenance and items without the document body. A record has key and references. When something is wrong, see problem. If the hash is unknown, there is no revision, and an assigned record has no changed. Otherwise changed marks a difference. For an assignment see jobId, workflow and generation. An archived spec is listed only while it is assigned. If a dependency on it does not count, problem gives the reason."""
 selection = """
 Choosing a record
 ap available --source NAME reads the records to compute SHA-256. For external it starts the program, which may use the network. Check obstacles and changes first, then assignments. add takes the key from the first column. move, remove and --after take a jobId from ap queue."""

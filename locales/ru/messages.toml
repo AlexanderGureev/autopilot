@@ -506,6 +506,7 @@
 "Assigned" = "Назначено"
 "Available" = "Доступно"
 "the list is empty" = "список пуст"
+"There is nothing to add to the queue. The [sources] section of autopilot.toml says where tasks come from." = "Добавлять в очередь нечего. Откуда берутся задачи, указано в разделе [sources] файла autopilot.toml."
 "Available {available} · assigned {assigned} · obstacles or changes {blocked}" = "Доступно {available} · назначено {assigned} · препятствия или изменения {blocked}"
 "Title" = "Название"
 "Requires" = "Требует"

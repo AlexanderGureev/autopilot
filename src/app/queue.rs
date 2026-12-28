@@ -80,7 +80,7 @@ impl Session {
 
         let keys = if add.all {
             items
-                .ordered()
+                .listed(name, q)
                 .into_iter()
                 .map(|(key, _)| key)
                 .filter(|k| items.excluded(q, name, k).is_none())

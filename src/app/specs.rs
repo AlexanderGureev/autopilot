@@ -299,6 +299,9 @@ pub(crate) fn read(dir: &str, docs: &Documents, dirty: &Names, base: Option<&str
         ..Default::default()
     };
     for (id, paths) in groups {
+        let archived = paths
+            .iter()
+            .all(|p| p.rsplit_once('/').unwrap().0 == archive);
         let parsed = if let Some((path, why)) = paths
             .iter()
             .find_map(|p| docs.problems.get(p).map(|why| (p, why)))
@@ -317,6 +320,7 @@ pub(crate) fn read(dir: &str, docs: &Documents, dirty: &Names, base: Option<&str
                     Record {
                         fields: Map::from([("path".into(), paths.first().unwrap().clone().into())]),
                         problem: Some(format!("{id}: {why}")),
+                        archived,
                         ..Default::default()
                     },
                 );
@@ -324,16 +328,17 @@ pub(crate) fn read(dir: &str, docs: &Documents, dirty: &Names, base: Option<&str
             }
         };
         let path = pair.path;
-        let (folder, file) = path.rsplit_once('/').unwrap();
+        let file = path.rsplit_once('/').unwrap().1;
         let text = &docs.files[path];
         let executable = docs.executable.contains(path);
         let mut record = Record {
             fields: Map::from([("path".into(), path.into())]),
             revision: digest(text.as_bytes()),
             references: pair.depends,
+            archived,
             ..Default::default()
         };
-        if folder == archive {
+        if archived {
             let report = log(path);
             if pair.state.as_deref() == Some("completed") {
                 result.accepted.insert(

@@ -97,6 +97,19 @@ fn reject(c: &Catalog, docs: &Documents, reason: &str) -> Result<(), Message> {
             && !problem.contains("private-header-value"),
         "invalid header value leaked through add or available",
     )?;
+    let shown = super::super::public(
+        "available",
+        records.summary("specs", s.plan.queue.as_ref().unwrap()),
+    )?;
+    let rows = shown["items"].as_array().unwrap();
+    ensure(
+        rows.iter()
+            .any(|r| r["key"] == KEY && r["problem"] == problem)
+            && rows
+                .iter()
+                .all(|r| r["path"].as_str().unwrap().starts_with("spec/actual/")),
+        "the list offered an archived record or lost a live one",
+    )?;
     if records.items.contains_key("010") && records.items["010"].problem.is_none() {
         let edit = s.select(c, &mut records, add(&["010"]))?.edit;
         change(&mut s, c, edit)?;
@@ -111,19 +124,52 @@ fn listing(c: &Catalog) -> Result<(), Message> {
         ("002", "'001'"),
         ("003", "'007'"),
         ("004", "'002'"),
+        ("008", "'005'"),
     ] {
         docs.files.insert(
             format!("spec/actual/{id}-item.md"),
             task(deps, "", "private-body"),
         );
     }
+    // 005 and 006 are only in the archive. The log of 009 was left behind.
+    for (path, text) in [
+        ("archive/005-item.md", task("", "", "")),
+        ("archive/005-item-log.md", log("deferred")),
+        ("archive/006-item.md", "# 006. Old".into()),
+        ("archive/009-item.md", task("", "", "")),
+        ("actual/009-item-log.md", log("completed")),
+    ] {
+        docs.files.insert(format!("spec/{path}"), text);
+    }
     let mut s = empty(c);
-    let list = |s: &Session, docs: &Documents| {
+    let view = |s: &Session, mut records: Inventory| {
         let q = s.plan.queue.as_ref().unwrap();
-        let mut records = read(docs);
         records.diagnose(q, "specs", c, &c.config.sources["specs"].workflow)?;
         super::super::public("available", records.summary("specs", q))
     };
+    let list = |s: &Session, docs: &Documents| view(s, read(docs));
+    let shared = view(&s, super::inventory())?;
+    ensure(
+        shared["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["key"].as_str().unwrap(), r["problem"].is_string()))
+            .eq([
+                ("009a", false),
+                ("010", false),
+                ("012", false),
+                ("031", true),
+                ("032", true),
+                ("033", true),
+                ("034", true),
+                ("035", true),
+                ("036", true),
+                ("abcd0001", false),
+                ("abcd0002", false),
+            ]),
+        "the list offered an archived record or hid an error of a live one",
+    )?;
     let before = list(&s, &docs)?;
     let items = before["items"].as_array().unwrap();
     ensure(
@@ -132,7 +178,7 @@ fn listing(c: &Catalog) -> Result<(), Message> {
             && items
                 .iter()
                 .map(|r| r["key"].as_str().unwrap())
-                .eq(["001", "002", "003", "004"])
+                .eq(["001", "002", "003", "004", "008", "009"])
             && items.iter().all(|r| {
                 r.get("source").is_none()
                     && r.get("provenance").is_none()
@@ -142,10 +188,23 @@ fn listing(c: &Catalog) -> Result<(), Message> {
             && items[1]["references"] == serde_json::json!(["001"])
             && items[3]["references"] == serde_json::json!(["002"])
             && items[2]["problem"] == "003 → 007: missing"
+            && items[4]["problem"]
+                == "008 → 005: spec/archive/005-item-log.md: expected state = \"completed\""
+            && items[5]["problem"].is_string()
             && items[2]["revision"]
                 == crate::app::receipt::digest(docs.files["spec/actual/003-item.md"].as_bytes()),
         "source listing lost a key, dependency, diagnosis or known revision",
     )?;
+    for (key, why) in [
+        ("005", "005-item-log.md: expected state"),
+        ("006", "006-item.md: format"),
+    ] {
+        ensure(
+            s.select(c, &mut read(&docs), add(&[key]))
+                .is_err_and(|e| e.english().contains(why)),
+            "an unlisted archived record lost its reason",
+        )?;
+    }
     let edit = s
         .select(
             c,
@@ -167,6 +226,19 @@ fn listing(c: &Catalog) -> Result<(), Message> {
             && rows[0]["generation"] == 0
             && rows[0]["changed"] == false,
         "assignments disagree with dependency closure",
+    )?;
+    let mut deferred = docs.clone();
+    let text = deferred.files.remove("spec/actual/004-item.md").unwrap();
+    for (path, text) in [("004-item.md", text), ("004-item-log.md", log("deferred"))] {
+        deferred.files.insert(format!("spec/archive/{path}"), text);
+    }
+    let row = &list(&s, &deferred)?["items"][3];
+    ensure(
+        row["key"] == "004"
+            && row["jobId"] == "J1"
+            && row["changed"] == false
+            && row["problem"] == "spec/archive/004-item-log.md: expected state = \"completed\"",
+        "an assigned record disappeared from the list with its archive",
     )?;
     docs.files
         .get_mut("spec/actual/001-item.md")

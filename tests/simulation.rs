@@ -689,7 +689,13 @@ fn research(files: &serde_json::Map<String, serde_json::Value>) {
 
     fs::create_dir_all(dir.root.path().join("inbox")).unwrap();
     let empty = dir.start(&["available"]).wait(0);
-    assert!(empty.contains("notes") && empty.contains("the list is empty"));
+    assert!(
+        empty.contains("notes")
+            && empty.contains("the list is empty")
+            && empty.contains("nothing to add")
+            && !empty.contains("ap add"),
+        "{empty}"
+    );
     let key = "-day 'one'.txt";
     dir.write(&format!("inbox/{key}"), "");
     let excluded = dir.start(&["add", "--all", "--dry-run"]).wait(0);
@@ -4748,10 +4754,10 @@ elsif($args=~/symbolic-ref/){
     exit 1 if $b eq "detached";
     print "refs/heads/$b";
 }elsif($args=~/ls-tree/){
-    print "100644 blob 099\tspec/archive/099-\xff.md\0";
+    print "100644 blob 099\tspec/actual/099-\xff.md\0";
     for my $i (1..4){print "100644 blob 00$i\tspec/actual/00$i-task$i.md\0";}
 }elsif($args=~/ls-files --stage/){
-    print "100644 099 0\tspec/archive/099-\xff.md\0";
+    print "100644 099 0\tspec/actual/099-\xff.md\0";
     for my $i (1..4){print "100644 00$i 0\tspec/actual/00$i-task$i.md\0";}
 }elsif($args=~/cat-file --batch/){
     while (<STDIN>) {

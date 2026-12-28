@@ -1457,9 +1457,9 @@ impl<H: Host> Operator<'_, H> {
                         inventory_version = Some(version);
                     }
                     excluded = items
-                        .items
-                        .keys()
-                        .filter_map(|k| {
+                        .listed(name, q)
+                        .into_iter()
+                        .filter_map(|(k, _)| {
                             items.excluded(q, name, k).map(|reason| (k.clone(), reason))
                         })
                         .collect();

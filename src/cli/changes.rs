@@ -96,29 +96,40 @@ pub(super) fn available(locale: &Locale, list: &Available) -> String {
         ));
     }
     if rows.is_empty() {
-        write!(text, " · {}", tr!(locale, "the list is empty")).unwrap();
-    } else {
-        let counts = tr!(
-            locale,
-            "Available {available} · assigned {assigned} · obstacles or changes {blocked}",
-            available = rows.len() - assigned - blocked,
-            assigned,
-            blocked
-        );
-        write!(text, "\n{counts}").unwrap();
-        let title = if list.items.iter().any(|s| s.title.is_some()) {
-            tr!(locale, "Title")
-        } else {
-            String::new()
-        };
-        let deps = if list.items.iter().any(|s| !s.references.is_empty()) {
-            tr!(locale, "Requires")
-        } else {
-            String::new()
-        };
-        let titles = [tr!(locale, "Key"), title, deps, tr!(locale, "State")];
-        detailed_table(&mut text, titles, rows, true);
+        write!(
+            text,
+            " · {}\n\n{}",
+            tr!(locale, "the list is empty"),
+            tr!(
+                locale,
+                "There is nothing to add to the queue. The [sources] section of autopilot.toml says where tasks come from."
+            )
+        )
+        .unwrap();
+        return text;
     }
+
+    let counts = tr!(
+        locale,
+        "Available {available} · assigned {assigned} · obstacles or changes {blocked}",
+        available = rows.len() - assigned - blocked,
+        assigned,
+        blocked
+    );
+    write!(text, "\n{counts}").unwrap();
+    let title = if list.items.iter().any(|s| s.title.is_some()) {
+        tr!(locale, "Title")
+    } else {
+        String::new()
+    };
+    let deps = if list.items.iter().any(|s| !s.references.is_empty()) {
+        tr!(locale, "Requires")
+    } else {
+        String::new()
+    };
+    let titles = [tr!(locale, "Key"), title, deps, tr!(locale, "State")];
+    detailed_table(&mut text, titles, rows, true);
+
     // A NUL cannot cross argv. Such a source could only have been selected implicitly.
     let source = if list.source.contains('\0') {
         String::new()

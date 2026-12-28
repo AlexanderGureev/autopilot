@@ -129,6 +129,8 @@ pub(crate) struct Record {
     pub fields: Values,
     pub references: Names,
     pub problem: Option<String>,
+    // Kept by the source as history. It explains refusals and is no task to offer.
+    pub archived: bool,
     pub document: Option<Document>,
     pub edition: Option<Edition>,
 }
@@ -208,9 +210,14 @@ impl Source {
 }
 
 impl Inventory {
-    // Every view and every choice goes through the records in this order.
-    pub fn ordered(&self) -> Vec<(&String, &Record)> {
-        let mut items: Vec<_> = self.items.iter().collect();
+    // Every view and every choice goes through these records in this order. An
+    // archived one is there only while it is assigned.
+    pub fn listed(&self, name: &str, queue: &super::Queue) -> Vec<(&String, &Record)> {
+        let mut items: Vec<_> = self
+            .items
+            .iter()
+            .filter(|(key, item)| !item.archived || queue.producer(name, key).is_some())
+            .collect();
         items.sort_by_key(|(_, item)| item.place);
         items
     }
@@ -424,7 +431,7 @@ impl Inventory {
 
     pub fn summary(&self, name: &str, queue: &super::Queue) -> Available {
         let items = self
-            .ordered()
+            .listed(name, queue)
             .into_iter()
             .map(|(key, item)| {
                 let job = queue.producer(name, key);
