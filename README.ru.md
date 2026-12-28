@@ -31,6 +31,12 @@ Autopilot — локальный CLI для автоматизации повт�
 
 Чтобы снова открыть галерею на русском, выполните `AUTOPILOT_LANG=ru ~/.local/bin/autopilot demo`. Можно также [настроить короткую команду `ap demo`](docs/guide.ru.md#короткая-команда-ap).
 
+## Панель для Orca
+
+Если вы работаете в Orca, поставьте [плагин Autopilot](https://github.com/AlexanderGureev/orca-autopilot). Он показывает очередь рядом с вашей работой. Там же можно ответить агенту, посмотреть изменения и влить результат.
+
+[![Плагин в Orca: очередь в работе, вопрос агента и проверенный результат](docs/assets/orca.ru.webp)](https://github.com/AlexanderGureev/orca-autopilot)
+
 ## Свой проект
 
 - [Соберите граф из двух шагов](docs/guide.ru.md#составление-графа) или выберите [готовый пример](examples).

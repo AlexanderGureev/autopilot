@@ -31,6 +31,12 @@ Try `invoices` next. Press `c` to save a copy and follow the commands on screen.
 
 To reopen the gallery, run `~/.local/bin/autopilot demo`. You can also [set up the shortcut `ap demo`](docs/guide.md#the-ap-shortcut).
 
+## Panel for Orca
+
+If you work in Orca, install the [Autopilot plugin](https://github.com/AlexanderGureev/orca-autopilot). It shows the queue beside your work. Answer an agent, look at the changes and merge the result right there.
+
+[![The plugin in Orca: the queue at work, a question from an agent and the checked result](docs/assets/orca.webp)](https://github.com/AlexanderGureev/orca-autopilot)
+
 ## Your project
 
 - [Build a two-step workflow](docs/guide.md#building-a-graph) or browse the [examples](examples).

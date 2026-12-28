@@ -51,3 +51,14 @@ cargo build --release --locked
 AUTOPILOT_LANG=en vhs -o docs/assets/demo.gif art/demo.tape
 AUTOPILOT_LANG=ru vhs -o docs/assets/demo.ru.gif art/demo.tape
 ```
+
+## The Orca panel in the README
+
+The picture comes from the demo queue of the [plugin](https://github.com/AlexanderGureev/orca-autopilot). Take it again when the panel changes. Run this in the plugin's folder with its [development setup](https://github.com/AlexanderGureev/orca-autopilot/blob/main/DEVELOPMENT.md) and put the files into `docs/assets/` here.
+
+```sh
+LOCALE=en node dev/tour.mts readme
+LOCALE=ru node dev/tour.mts readme
+cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv dev/shots/readme-en.png -o orca.webp
+cwebp -q 90 -alpha_q 100 -m 6 -sharp_yuv dev/shots/readme-ru.png -o orca.ru.webp
+```
