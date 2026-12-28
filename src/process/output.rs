@@ -12,6 +12,7 @@ use crate::app::steps::Source;
 use crate::message::{Message, msg};
 
 use super::marks::WINDOW;
+use super::provider::Parts;
 
 pub(crate) fn reader(
     root: &Path,
@@ -98,11 +99,18 @@ fn tail_start(file: &File, size: u64, format: Format, mut n: usize, done: bool) 
                 let count = match format {
                     Format::Provider(p) => {
                         let mut batch = Batch::default();
-                        p.activity(&line, None, &mut batch);
+                        p.activity(&line, None, &mut Parts::default(), &mut batch);
+                        // One line may hold only the end of a message, so it
+                        // cannot tell a copy of the result, which is hidden.
+                        let unsure = p.message_from_result();
                         batch
                             .entries
                             .iter()
-                            .filter(|e| !matches!(e.activity, Activity::Damage(_)))
+                            .filter(|e| match e.activity {
+                                Activity::Damage(_) => false,
+                                Activity::Message(_) => !unsure,
+                                _ => true,
+                            })
                             .count()
                     }
                     _ => usize::from(std::str::from_utf8(&line).is_ok() && !line.contains(&0)),
@@ -125,6 +133,7 @@ struct Stream {
     cursor: Cursor,
     line: Vec<u8>,
     skip: bool,
+    parts: Parts,
     time: Option<u64>,
 }
 
@@ -177,7 +186,9 @@ impl Stream {
     fn emit(&mut self, format: Format, stderr: bool, batch: &mut Batch) {
         let time = self.time;
         match format {
-            Format::Provider(provider) => provider.activity(&self.line, time, batch),
+            Format::Provider(provider) => {
+                provider.activity(&self.line, time, &mut self.parts, batch);
+            }
             Format::Text => {
                 batch
                     .entries
@@ -276,6 +287,7 @@ impl Reader {
                 });
                 batch.reset = true;
                 stream.line.clear();
+                stream.parts.clear();
                 stream.skip = false;
                 stream.cursor.offset = size;
             } else if stream.cursor.identity.is_none() && !matches!(kinds[i], Format::Hidden) {
@@ -304,8 +316,28 @@ impl Reader {
                     file.read_exact_at(&mut prefix, 0)?;
                     if let Some(end) = prefix.iter().position(|&b| b == b'\n') {
                         let mut initial = Batch::default();
-                        provider.activity(&prefix[..end], None, &mut initial);
+                        provider.activity(
+                            &prefix[..end],
+                            None,
+                            &mut Parts::default(),
+                            &mut initial,
+                        );
                         batch.session = initial.session;
+                    }
+
+                    // A message can begin before the range. Collect its parts
+                    // from the lines that will not be shown, including one
+                    // that the start of the window has cut.
+                    let mut at = offset.saturating_sub(WINDOW);
+                    let end = size.min(offset + RECORD as u64);
+                    let mut earlier = vec![0; (end - at) as usize];
+                    file.read_exact_at(&mut earlier, at)?;
+                    for line in earlier.split(|&b| b == b'\n') {
+                        if at >= offset {
+                            break;
+                        }
+                        at += line.len() as u64 + 1;
+                        provider.activity(line, None, &mut stream.parts, &mut Batch::default());
                     }
                 }
             }

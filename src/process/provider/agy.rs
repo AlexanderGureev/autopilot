@@ -1,7 +1,8 @@
 use super::{
-    Activity, Adapter, AgentSettings, CallId, Command, File, Invocation, Map, Path, Reply, Value,
-    event_lines, help, io, json, protocol, schema, session_id, strict_reply, supports,
+    Activity, Adapter, AgentSettings, CallId, Command, File, Invocation, Map, Parts, Path, Reply,
+    Value, event_lines, help, io, json, protocol, schema, session_id, strict_reply, supports,
 };
+use crate::app::activity::{RECORD, record_text};
 
 pub(crate) struct Agy;
 
@@ -13,6 +14,16 @@ fn options(call: &Invocation) -> impl Iterator<Item = (&'static str, &str)> {
     ]
     .into_iter()
     .filter_map(|(flag, value)| Some((flag, value.as_deref()?)))
+}
+
+fn finished(step: &Value) -> bool {
+    matches!(step["state"].as_str(), Some("DONE" | "ERROR"))
+}
+
+// The structured reply also arrives as a message. Its text is shown with the
+// outcome. A reply over the limit is incomplete here and cannot be parsed.
+fn is_reply(text: &str) -> bool {
+    text.starts_with('{') && (text.len() > RECORD || protocol::packet(text).is_ok())
 }
 
 impl Adapter for Agy {
@@ -127,6 +138,27 @@ impl Adapter for Agy {
         true
     }
 
+    fn join(&self, event: &mut Value, parts: &mut Parts) {
+        let Some(step) = event
+            .get_mut("step_update")
+            .filter(|step| step["step_type"] == "agent_response")
+        else {
+            return;
+        };
+        let Some(index) = step["step_index"].as_u64() else {
+            return;
+        };
+
+        // A text over the limit is cut later. The rest of it is not needed.
+        let text = parts.entry(index).or_default();
+        if text.len() <= RECORD {
+            text.push_str(step["text_delta"].as_str().unwrap_or_default());
+        }
+        if finished(step) {
+            step["text_delta"] = parts.remove(&index).into();
+        }
+    }
+
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>) {
         match event["event"].as_str() {
             Some("init") => {
@@ -136,6 +168,16 @@ impl Adapter for Agy {
             }
             Some("step_update") => {
                 let step = &event["step_update"];
+                if step["step_type"] == "agent_response" {
+                    if finished(step)
+                        && let Some(text) = step["text_delta"].as_str().map(str::trim)
+                        && !text.is_empty()
+                        && !is_reply(text)
+                    {
+                        entries.push(Activity::Message(record_text(text).into()));
+                    }
+                    return;
+                }
                 let info = &step["tool_info"];
                 let Some(index) = step["step_index"].as_u64() else {
                     return;
@@ -152,13 +194,22 @@ impl Adapter for Agy {
                     (Some("ACTIVE"), Some(name)) => entries.push(Activity::Tool {
                         id,
                         name: name.into(),
-                        target: String::new(),
+                        target: ["CommandLine", "Path"]
+                            .iter()
+                            .find_map(|k| info["parameters"][*k].as_str())
+                            .unwrap_or_default()
+                            .into(),
                     }),
-                    // A short call may only have a terminal event.
+                    // A short call may only have a terminal event, so a failure
+                    // keeps the name of its tool next to the reason.
                     (Some(state @ ("DONE" | "ERROR")), name) => entries.push(Activity::Result {
                         id,
                         success: Some(state == "DONE" && info["error"].is_null()),
-                        output: name.unwrap_or_default().into(),
+                        output: [name, info["error"]["message"].as_str()]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(": "),
                     }),
                     _ => {}
                 }

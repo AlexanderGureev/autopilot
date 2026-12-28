@@ -18,7 +18,7 @@ impl Tool<'_> {
             "read_file" | "Read" => tr!(locale, "Read file"),
             "Grep" | "Glob" | "grep_search" => tr!(locale, "Search"),
             "write_file" | "Write" => tr!(locale, "Write file"),
-            "Edit" | "update" => tr!(locale, "Edit file"),
+            "Edit" | "edit_file" | "update" => tr!(locale, "Edit file"),
             "add" => tr!(locale, "Add file"),
             "delete" => tr!(locale, "Delete file"),
             other => other.into(),
@@ -46,7 +46,9 @@ impl<'a> Actions<'a> {
             "$" | "Bash" | "run_command" => &mut self.commands,
             "read_file" | "Read" => &mut self.reads,
             "Grep" | "Glob" | "grep_search" => &mut self.searches,
-            "write_file" | "Write" | "Edit" | "update" | "add" | "delete" => &mut self.edits,
+            "write_file" | "Write" | "Edit" | "edit_file" | "update" | "add" | "delete" => {
+                &mut self.edits
+            }
             _ => &mut self.other,
         };
         let tool = Tool { name, target };

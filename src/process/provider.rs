@@ -18,6 +18,9 @@ pub(crate) mod opencode2;
 
 pub(crate) type Provider = &'static dyn Adapter;
 
+// Text of unfinished messages by step. It belongs to the reader of one attempt.
+pub(crate) type Parts = BTreeMap<u64, String>;
+
 pub(crate) struct Server {
     pub args: &'static [&'static str],
     pub password_env: &'static str,
@@ -76,6 +79,9 @@ pub(crate) trait Adapter: Sync {
 
     fn parse(&self, stdout: &File, expected: Option<&str>, exit_code: i32)
     -> Result<Reply, String>;
+    // A stream can split one message over several events. Keep the parts and
+    // put the whole text into the last event before it is normalized.
+    fn join(&self, _: &mut Value, _: &mut Parts) {}
     fn normalize(&self, event: &Value, session: &mut Option<String>, entries: &mut Vec<Activity>);
 }
 
@@ -290,8 +296,14 @@ impl dyn Adapter {
         Ok((cmd, bytes, call))
     }
 
-    pub(super) fn activity(&self, line: &[u8], time: Option<u64>, batch: &mut Batch) {
-        let Some(event) = std::str::from_utf8(line)
+    pub(super) fn activity(
+        &self,
+        line: &[u8],
+        time: Option<u64>,
+        parts: &mut Parts,
+        batch: &mut Batch,
+    ) {
+        let Some(mut event) = std::str::from_utf8(line)
             .ok()
             .and_then(|text| self.event(text).ok())
         else {
@@ -301,6 +313,7 @@ impl dyn Adapter {
             });
             return;
         };
+        self.join(&mut event, parts);
         let mut entries = Vec::new();
         self.normalize(&event, &mut batch.session, &mut entries);
         batch

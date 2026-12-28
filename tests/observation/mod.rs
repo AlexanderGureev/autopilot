@@ -532,7 +532,8 @@ inputs.subject={from="draft.draft"}
 
 // Wait for a real subscription, then for its report of the oversized record.
 // Neither marker depends on a delay between the pipe and the journal commit.
-pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) {
+// Return the records of the subscriber and of the finished attempt.
+pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) -> [Vec<Value>; 2] {
     use std::io::{BufRead, BufReader, Read};
 
     let tail = if hidden_stderr { "0" } else { "1" };
@@ -573,6 +574,16 @@ pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) {
             "{current}"
         );
     }
+    // The copy of the reply is hidden and must not use up the tail.
+    let latest = logs("1");
+    assert!(
+        latest
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "result"),
+        "{latest}"
+    );
     dir.write("finish-agent", "");
     reader.read_to_string(&mut text).unwrap();
     assert!(child.wait().unwrap().success());
@@ -608,5 +619,6 @@ pub(super) fn agent(dir: &Sandbox, id: &str, key: &str, hidden_stderr: bool) {
     assert!(entries.iter().any(|r| r["kind"] == "result"
         && r["callId"] == "3"
         && r["success"] == false
-        && r["line"] == "write_file"));
+        && r["line"].as_str().unwrap().starts_with("write_file")));
+    [rows(&text), entries.clone()]
 }

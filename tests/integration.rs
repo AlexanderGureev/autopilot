@@ -1101,7 +1101,34 @@ inputs.topic={value="hidden-input \"A\"\nB"}
     assert_eq!(pending["requestedSession"], "chat-ask");
     assert_eq!(pending["session"]["status"], "pending");
     dir.write("send-init", "");
-    observation::agent(dir, id, "1:ask:2", true);
+    let [live, history] = observation::agent(dir, id, "1:ask:2", true);
+    for (kind, call, line) in [
+        ("result", "3", "write_file: disk is full"),
+        ("tool", "6", "run_command wc -l report.md"),
+        ("result", "6", "run_command"),
+        ("tool", "8", "edit_file docs/report.md"),
+        ("result", "8", "edit_file: no edits were applied"),
+    ] {
+        assert!(
+            history
+                .iter()
+                .any(|r| r["kind"] == kind && r["callId"] == call && r["line"] == line),
+            "{kind} {call} {line}: {history:?}"
+        );
+    }
+    // The parts of one step are one message, even for the subscriber that
+    // came between them.
+    for records in [live, history] {
+        let messages: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "message")
+            .map(|r| r["line"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            messages,
+            ["Checking the report\nand its sources.", "ready in full"]
+        );
+    }
     driver.wait(0);
     let second = info("1:ask:2");
     assert_eq!(
@@ -1115,7 +1142,7 @@ inputs.topic={value="hidden-input \"A\"\nB"}
         40011
     );
     assert_eq!(second["decision"]["status"], "succeeded");
-    terminal::agent(dir, id);
+    terminal::agent(dir, id, "1 command · 1 edit · 1 error");
 
     let calls = provider_calls(dir, "ask");
     assert_eq!(calls.len(), 2);
@@ -1396,7 +1423,7 @@ fn open_code_turns() {
     wait_for_turn(&dir, 3);
     observation::agent(&dir, id, "1:ask:3", false);
     let result = third.wait(0);
-    terminal::agent(&dir, id);
+    terminal::agent(&dir, id, "2 errors");
 
     let servers = stopped_servers(&dir, 3);
     let calls = provider_calls(&dir, "ask");
@@ -1912,7 +1939,8 @@ fn invalid_agy(dir: &Sandbox) {
             "denied" => assert!(
                 reason.contains("structured_output")
                     && reason.contains("denied_actions")
-                    && reason.contains("read_file"),
+                    && reason.contains("read_file")
+                    && !reason.contains("outside the workspace"),
                 "{reason}"
             ),
             _ => assert!(reason.contains("agy"), "{name}: {reason}"),
@@ -1929,9 +1957,21 @@ fn invalid_agy(dir: &Sandbox) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["kind"] == "result" && row["callId"] == "7" && row["success"] == false),
+            .any(|row| row["kind"] == "result"
+                && row["callId"] == "7"
+                && row["success"] == false
+                && row["line"] == "read_file: outside the workspace"),
         "{denied}"
     );
+    let long = denied["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "message")
+        .unwrap()["line"]
+        .as_str()
+        .unwrap();
+    assert!(long.len() <= 32 * 1024 && long.ends_with("[truncated]"));
     let wrong = dir.cli(&["inspect", "--run", id, "--attempt", "1:wrong:1"], 0);
     assert_eq!(wrong["data"]["outcome"]["status"], "completed");
     assert_eq!(wrong["data"]["decision"]["status"], "failed");

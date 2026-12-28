@@ -37,17 +37,33 @@ if (!$answer && $node =~ /^(ask|changed|lost|resume)$/) {
     $reply = {status=>"blocked",message=>"Which version?"};
 } elsif ($node eq "ask") {
     print STDERR "hidden-stderr\n";
-    step(1,step_type=>"agent_response",state=>"ACTIVE",text_delta=>"hidden-delta");
+    step(1,step_type=>"agent_response",state=>"ACTIVE",text_delta=>"Checking ");
     step(2,step_type=>"tool",state=>"ACTIVE",tool_name=>"read_file",
         tool_info=>{parameters=>{path=>"hidden-path"}});
     until (-e "send-result") { select undef,undef,undef,0.01 }
     step(4,step_type=>"tool",state=>"ACTIVE",tool_name=>"read_file");
     step(4,step_type=>"tool",state=>"DONE",tool_name=>"read_file",
-        tool_info=>{error=>{message=>"hidden-error"}});
+        tool_info=>{error=>{message=>"file is missing"}});
     step(2,step_type=>"tool",state=>"DONE",
         tool_info=>{output=>"hidden-tool"},subagent_info=>{subagents=>[{conversation_id=>"child"}]});
     step(3,step_type=>"tool",state=>"DONE",
-        tool_info=>{name=>"write_file",error=>{message=>"hidden-detail"}});
+        tool_info=>{name=>"write_file",error=>{message=>"disk is full"}});
+    step(1,step_type=>"agent_response",state=>"ACTIVE",text_delta=>"the report\nand ");
+    step(1,step_type=>"agent_response",state=>"DONE",text_delta=>"its sources.\n");
+    step(6,step_type=>"tool",state=>"ACTIVE",tool_name=>"run_command",
+        tool_info=>{parameters=>{CommandLine=>"wc -l report.md"}});
+    step(6,step_type=>"tool",state=>"DONE",tool_name=>"run_command",
+        tool_info=>{parameters=>{CommandLine=>"wc -l report.md"},output=>"hidden-tool"});
+    step(7,step_type=>"agent_response",state=>"DONE");
+    step(8,step_type=>"tool",state=>"ACTIVE",tool_name=>"edit_file",
+        tool_info=>{parameters=>{Path=>"docs/report.md"}});
+    step(8,step_type=>"tool",state=>"ERROR",tool_name=>"edit_file",
+        tool_info=>{parameters=>{Path=>"docs/report.md"},error=>{type=>"TOOL_ERROR",message=>"no edits were applied"}});
+    # The reply itself also arrives as text before the result.
+    step(9,step_type=>"agent_response",state=>"ACTIVE",text_delta=>'{"response":{"status":"completed",');
+    step(9,step_type=>"agent_response",state=>"DONE",text_delta=>'"message":"ready in full","outputs":{"text":"hidden-port"}}}');
+    step(10,step_type=>"agent_response",state=>"ACTIVE",text_delta=>'{"response":{"message":"hidden-reply'.("x" x 20000));
+    step(10,step_type=>"agent_response",state=>"DONE",text_delta=>("x" x 20000).'"}}');
     $reply = {status=>"completed",message=>"ready in full",outputs=>{text=>"hidden-port".("x" x 40000)}};
 } elsif ($node eq "lost") {
     step(4,step_type=>"tool",state=>"DONE",tool_name=>"write_file");
@@ -74,8 +90,9 @@ if (-e "$node.reply") {
 }
 delete $result->{structured_output} if $node eq "text";
 if ($node eq "denied") {
+    step(6,step_type=>"agent_response",state=>$_,text_delta=>"\x{42f}" x 10000) for "ACTIVE","DONE";
     step(7,step_type=>"tool",state=>"ERROR",tool_name=>"read_file",
-        tool_info=>{parameters=>{Path=>"hidden-file"},error=>{type=>"TOOL_ERROR",message=>"hidden-denial"}});
+        tool_info=>{parameters=>{Path=>"hidden-file"},error=>{type=>"TOOL_ERROR",message=>"outside the workspace"}});
     $result->{denied_actions} = [{action=>"read_file",display_name=>"hidden-name"}];
     delete $result->{structured_output};
 }

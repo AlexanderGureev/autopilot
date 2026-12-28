@@ -2039,15 +2039,17 @@ pub(super) fn long_message(dir: &Sandbox, id: &str) {
     watch.finish(0);
 }
 
-pub(super) fn agent(dir: &Sandbox, id: &str) {
+pub(super) fn agent(dir: &Sandbox, id: &str, summary: &str) {
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("Open");
     watch.input.write_all(b"\r").unwrap();
     // Interleaved calls and results are one group. The standalone error
     // has no matching start, but still counts as a failure.
-    let compact = watch.expect("2 errors");
+    let compact = watch.expect(summary);
     assert!(
-        compact.contains("2 file reads") && !compact.contains("#4 read_file"),
+        compact.contains("2 file reads")
+            && compact.contains("2 errors")
+            && !compact.contains("#4 read_file"),
         "{compact}"
     );
     watch.input.write_all(b"\r").unwrap();
