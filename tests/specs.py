@@ -339,7 +339,8 @@ def local():
     if sys.platform == "linux":
         (root / "spec/archive").mkdir()
         (root / "spec/archive" / os.fsdecode(b"099-\xff.md")).write_bytes(b"old")
-        assert "UTF-8" in ap("available")["data"]["items"][-1]["problem"]
+        assert [item["key"] for item in ap("available")["data"]["items"]] == ["010"]
+        assert "UTF-8" in ap("add", "099", "--dry-run", code=2)["error"]["message"]
     with (root / "author.py").open("a") as f:
         f.write("""assert not src.exists()
 (home/'seen').write_text(i['body'])
